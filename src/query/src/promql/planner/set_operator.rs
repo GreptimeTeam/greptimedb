@@ -752,24 +752,11 @@ impl PromPlanner {
             // Non-string keys keep each side's own column so DataFusion's join
             // analyzer, the same rule a plain SQL join uses, coerces compatible
             // label types such as Int32 and Int64.
-            let string_value_type = match (left_field, right_field) {
-                (Some((_, left_field)), Some((_, right_field))) => {
-                    let left_value_type = Self::string_value_data_type(left_field.data_type());
-                    let right_value_type = Self::string_value_data_type(right_field.data_type());
-                    match (left_value_type, right_value_type) {
-                        (Some(_), Some(_)) => Self::common_label_data_type(
-                            Some(left_field.data_type()),
-                            Some(right_field.data_type()),
-                        )
-                        .and_then(|data_type| Self::string_value_data_type(&data_type).cloned()),
-                        _ => None,
-                    }
-                }
-                (Some((_, field)), None) | (None, Some((_, field))) => {
-                    Self::string_value_data_type(field.data_type()).cloned()
-                }
-                (None, None) => Some(ArrowDataType::Utf8),
-            };
+            let string_value_type = Self::common_label_data_type(
+                left_field.map(|(_, field)| field.data_type()),
+                right_field.map(|(_, field)| field.data_type()),
+            )
+            .and_then(|data_type| Self::string_value_data_type(&data_type).cloned());
             if let Some(value_type) = string_value_type.as_ref() {
                 left_projection.push(Self::normalized_match_key_expr(
                     label,
@@ -819,6 +806,8 @@ impl PromPlanner {
             .map(Column::from_name)
             .collect::<Vec<_>>();
         left = LogicalPlanBuilder::from(left)
+            .distinct()
+            .context(DataFusionPlanningSnafu)?
             .project(left_projection)
             .context(DataFusionPlanningSnafu)?
             .build()
@@ -843,8 +832,6 @@ impl PromPlanner {
         // All set operations in PromQL are "distinct"
         let result = match op.id() {
             token::T_LAND => LogicalPlanBuilder::from(left)
-                .distinct()
-                .context(DataFusionPlanningSnafu)?
                 .join_detailed(
                     right,
                     JoinType::LeftSemi,
@@ -856,8 +843,6 @@ impl PromPlanner {
                 .build()
                 .context(DataFusionPlanningSnafu),
             token::T_LUNLESS => LogicalPlanBuilder::from(left)
-                .distinct()
-                .context(DataFusionPlanningSnafu)?
                 .join_detailed(
                     right,
                     JoinType::LeftAnti,

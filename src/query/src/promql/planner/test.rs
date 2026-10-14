@@ -37,7 +37,7 @@ use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::datasource::{MemTable, provider_as_source};
 use datafusion::execution::context::SessionContext;
-use datafusion::logical_expr::{Extension, col};
+use datafusion::logical_expr::{Distinct, Extension, col};
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::{ColumnSchema, Schema};
 use promql::extension_plan::HistogramFold;
@@ -65,6 +65,18 @@ fn find_instant_manipulate(plan: &LogicalPlan) -> Option<&InstantManipulate> {
     }
 
     plan.inputs().into_iter().find_map(find_instant_manipulate)
+}
+
+async fn build_set_operator_test_planner() -> PromPlanner {
+    PromPlanner {
+        table_provider: build_test_table_provider_with_fields(
+            &[(DEFAULT_SCHEMA_NAME.to_string(), "dummy".to_string())],
+            &[],
+        )
+        .await,
+        ctx: PromPlannerContext::default(),
+        promql_annotations: None,
+    }
 }
 
 fn build_query_engine_state() -> QueryEngineState {
@@ -7877,15 +7889,7 @@ async fn test_and_unless_match_full_label_sets_and_preserve_left_samples() {
         let PromExpr::Binary(binary) = parser::parse(expression).unwrap() else {
             unreachable!()
         };
-        let mut planner = PromPlanner {
-            table_provider: build_test_table_provider_with_fields(
-                &[(DEFAULT_SCHEMA_NAME.to_string(), "dummy".to_string())],
-                &[],
-            )
-            .await,
-            ctx: PromPlannerContext::default(),
-            promql_annotations: None,
-        };
+        let mut planner = build_set_operator_test_planner().await;
         let left_context = direct_or_context(
             "lhs",
             &left.tags.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
@@ -8187,15 +8191,7 @@ async fn test_set_operator_numeric_and_incompatible_label_types() {
         let PromExpr::Binary(binary) = parser::parse(expression).unwrap() else {
             unreachable!()
         };
-        let mut planner = PromPlanner {
-            table_provider: build_test_table_provider_with_fields(
-                &[(DEFAULT_SCHEMA_NAME.to_string(), "dummy".to_string())],
-                &[],
-            )
-            .await,
-            ctx: PromPlannerContext::default(),
-            promql_annotations: None,
-        };
+        let mut planner = build_set_operator_test_planner().await;
         planner
             .set_op_on_non_field_columns(
                 left,
@@ -8369,6 +8365,144 @@ async fn test_set_operator_numeric_and_incompatible_label_types() {
 }
 
 #[tokio::test]
+async fn test_set_operator_distinct_precedes_match_projection() {
+    fn build_table_plan(name: &'static str, keys: Vec<Option<&'static str>>) -> LogicalPlan {
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new(
+                "ts",
+                ArrowDataType::Timestamp(ArrowTimeUnit::Millisecond, None),
+                false,
+            ),
+            Field::new("job", ArrowDataType::Utf8, true),
+            Field::new("k", ArrowDataType::Utf8, true),
+            Field::new("v", ArrowDataType::Float64, true),
+        ]));
+        let count = keys.len();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(TimestampMillisecondArray::from(vec![1; count])) as ArrayRef,
+                Arc::new(StringArray::from(vec![Some("api"); count])) as ArrayRef,
+                Arc::new(StringArray::from(keys)) as ArrayRef,
+                Arc::new(Float64Array::from(vec![10.0; count])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let provider = Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap());
+        LogicalPlanBuilder::scan(name, provider_as_source(provider), None)
+            .unwrap()
+            .build()
+            .unwrap()
+    }
+
+    for (expression, right_keys) in [
+        ("lhs and on(k) rhs", vec![Some("")]),
+        ("lhs unless on(k) rhs", vec![]),
+    ] {
+        let left = build_table_plan("lhs", vec![None, None, Some(""), Some("")]);
+        let left_schema = left.schema().clone();
+        let right = build_table_plan("rhs", right_keys);
+        let PromExpr::Binary(binary) = parser::parse(expression).unwrap() else {
+            unreachable!()
+        };
+        let mut planner = build_set_operator_test_planner().await;
+        let left_context = direct_or_context("lhs", &["job", "k"], "v");
+        let plan = planner
+            .set_op_on_non_field_columns(
+                left,
+                right,
+                left_context.clone(),
+                direct_or_context("rhs", &["job", "k"], "v"),
+                binary.op,
+                &binary.modifier,
+            )
+            .unwrap();
+        assert_eq!(plan.schema(), &left_schema);
+        assert_eq!(
+            planner.ctx.time_index_column,
+            left_context.time_index_column
+        );
+        assert_eq!(planner.ctx.tag_columns, left_context.tag_columns);
+        assert_eq!(planner.ctx.field_columns, left_context.field_columns);
+
+        let LogicalPlan::Projection(output) = &plan else {
+            panic!("expected output projection, got {plan:?}");
+        };
+        let LogicalPlan::Join(join) = output.input.as_ref() else {
+            panic!("expected set-operation join, got {:?}", output.input);
+        };
+        assert_eq!(
+            join.join_type,
+            if expression.contains("unless") {
+                JoinType::LeftAnti
+            } else {
+                JoinType::LeftSemi
+            }
+        );
+        let LogicalPlan::Projection(left_projection) = join.left.as_ref() else {
+            panic!("expected LHS match-key projection, got {:?}", join.left);
+        };
+        let LogicalPlan::Distinct(Distinct::All(distinct)) = left_projection.input.as_ref() else {
+            panic!(
+                "expected full-row LHS distinct, got {:?}",
+                left_projection.input
+            );
+        };
+        assert_eq!(distinct.input.schema(), &left_schema);
+        let LogicalPlan::Projection(right_projection) = join.right.as_ref() else {
+            panic!("expected RHS match-key projection, got {:?}", join.right);
+        };
+        assert!(matches!(
+            right_projection.input.as_ref(),
+            LogicalPlan::TableScan(_)
+        ));
+
+        let (_, batches) = execute(plan, &build_query_engine_state()).await;
+        let keys = batches
+            .iter()
+            .flat_map(|batch| {
+                let keys = batch
+                    .column_by_name("k")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap();
+                (0..batch.num_rows())
+                    .map(|row| (!keys.is_null(row)).then(|| keys.value(row).to_string()))
+            })
+            .collect::<Vec<_>>();
+        let mut keys = keys;
+        keys.sort();
+        assert_eq!(keys, vec![None, Some(String::new())], "{expression}");
+        assert_eq!(values(&batches, "v"), vec![10.0, 10.0]);
+        assert!(batches.iter().all(|batch| {
+            batch
+                .column_by_name("job")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .iter()
+                .all(|job| job == Some("api"))
+        }));
+        let timestamps = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column_by_name("ts")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<TimestampMillisecondArray>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(timestamps, vec![1, 1]);
+    }
+}
+
+#[tokio::test]
 async fn test_set_operator_distinct_time_index_names() {
     let right_plan = |empty: bool| {
         let schema = Arc::new(ArrowSchema::new(vec![
@@ -8417,15 +8551,7 @@ async fn test_set_operator_distinct_time_index_names() {
         };
         let mut right_context = direct_or_context("rhs", &["job", "ts"], "v");
         right_context.time_index_column = Some("event_ts".to_string());
-        let mut planner = PromPlanner {
-            table_provider: build_test_table_provider_with_fields(
-                &[(DEFAULT_SCHEMA_NAME.to_string(), "dummy".to_string())],
-                &[],
-            )
-            .await,
-            ctx: PromPlannerContext::default(),
-            promql_annotations: None,
-        };
+        let mut planner = build_set_operator_test_planner().await;
         let plan = planner
             .set_op_on_non_field_columns(
                 scan(&left),
@@ -8472,7 +8598,7 @@ async fn test_set_operator_distinct_time_index_names() {
 
 #[tokio::test]
 async fn test_set_operator_preserves_literal_time_index_names() {
-    fn table_plan(table_name: &'static str, time_index: &str, left: bool) -> LogicalPlan {
+    fn build_table_plan(table_name: &'static str, time_index: &str, left: bool) -> LogicalPlan {
         let mut fields = vec![Field::new(
             time_index,
             ArrowDataType::Timestamp(ArrowTimeUnit::Millisecond, None),
@@ -8522,21 +8648,13 @@ async fn test_set_operator_preserves_literal_time_index_names() {
         for (expression, expected_values) in
             [("lhs and rhs", vec![10.0]), ("lhs unless rhs", vec![20.0])]
         {
-            let left = table_plan("otel.m", "ts.time", true);
+            let left = build_table_plan("otel.m", "ts.time", true);
             let left_schema = left.schema().clone();
-            let right = table_plan("otel.r", right_time_index, false);
+            let right = build_table_plan("otel.r", right_time_index, false);
             let PromExpr::Binary(binary) = parser::parse(expression).unwrap() else {
                 unreachable!()
             };
-            let mut planner = PromPlanner {
-                table_provider: build_test_table_provider_with_fields(
-                    &[(DEFAULT_SCHEMA_NAME.to_string(), "dummy".to_string())],
-                    &[],
-                )
-                .await,
-                ctx: PromPlannerContext::default(),
-                promql_annotations: None,
-            };
+            let mut planner = build_set_operator_test_planner().await;
             let mut left_context =
                 direct_or_context("otel.m", &["service.name", "Host", "host"], "v.val");
             left_context.time_index_column = Some("ts.time".to_string());
