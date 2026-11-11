@@ -50,6 +50,9 @@ pub struct ScanRequest {
     /// Requests bounded asynchronous exact-count preparation for a scalar COUNT.
     /// This is an optimization hint; unsupported scans retain normal execution.
     pub metadata_aggr_hint: bool,
+    /// Partition scope captured by distributed query planning. The engine validates
+    /// it against the same immutable metadata snapshot used by the scan.
+    pub expected_partition_expr_version: Option<u64>,
     /// Optional projection information for the scan. `None` reads all root
     /// columns.
     pub projection: Option<Vec<usize>>,
@@ -120,6 +123,14 @@ impl Display for ScanRequest {
         let mut delimiter = Delimiter::None;
 
         write!(f, "ScanRequest {{ ")?;
+        if let Some(version) = self.expected_partition_expr_version {
+            write!(
+                f,
+                "{}expected_partition_expr_version: {}",
+                delimiter.as_str(),
+                version
+            )?;
+        }
         if let Some(projection) = &self.projection {
             write!(f, "{}projection: {:?}", delimiter.as_str(), projection)?;
         }
