@@ -19,6 +19,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroU64;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use common_telemetry::{debug, info, warn};
 use parquet::file::metadata::PageIndexPolicy;
@@ -103,9 +104,10 @@ impl RegionEditQueue {
     }
 
     fn dequeue(&mut self) -> Option<RegionEditRequest> {
-        fn mergeable_import(request: &RegionEditRequest) -> Option<bool> {
+        fn mergeable_import(request: &RegionEditRequest) -> Option<(bool, bool)> {
             let external = match request.kind {
-                RegionEditKind::Import { external } => external,
+                RegionEditKind::Import { external } => (external, false),
+                RegionEditKind::Ingest => (true, true),
                 #[cfg(feature = "enterprise")]
                 RegionEditKind::Compaction(_) => return None,
             };
@@ -347,7 +349,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
 impl<S: LogStore> RegionWorkerLoop<S> {
     fn is_import_without_staging_binding(request: &RegionEditRequest) -> bool {
-        matches!(request.kind, RegionEditKind::Import { .. })
+        matches!(request.kind, RegionEditKind::Import { .. } | RegionEditKind::Ingest)
             && request.staging_partition_expr.is_none()
     }
 
@@ -462,6 +464,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             RegionEditKind::Import { external } => {
                 prepare_region_edit(&region, &mut edit, external)
             }
+            RegionEditKind::Ingest => prepare_region_edit(&region, &mut edit, true),
             #[cfg(feature = "enterprise")]
             RegionEditKind::Compaction(_) => Ok(()),
         };
@@ -470,6 +473,20 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             waiters.reply_with(|| Err(error.clone()).context(EditRegionSnafu { region_id }));
             return RegionEditDispatch::Rejected;
         }
+
+        let ingested_parquet_bytes = if matches!(kind, RegionEditKind::Ingest) {
+            match new_ingested_parquet_bytes(&region, &edit) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    let error = Arc::new(error);
+                    waiters
+                        .reply_with(|| Err(error.clone()).context(EditRegionSnafu { region_id }));
+                    return RegionEditDispatch::Rejected;
+                }
+            }
+        } else {
+            0
+        };
 
         // Allow retrieving `is_staging` before spawn the edit region task.
         let is_staging = region.is_staging();
@@ -495,7 +512,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // Updates manifest in background.
         common_runtime::spawn_global(async move {
             let result = match kind {
-                RegionEditKind::Import { .. } => edit_region(
+                RegionEditKind::Import { .. } | RegionEditKind::Ingest => edit_region(
                     &region,
                     &mut edit,
                     cache_manager,
@@ -515,6 +532,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             let notify = WorkerRequest::Background {
                 region_id,
                 notify: BackgroundNotify::RegionEdit(RegionEditResult {
+                    ingested_parquet_bytes,
                     region_id,
                     origin: region,
                     waiters,
@@ -613,6 +631,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     .any(|file| file.level < file::LEVEL_SHARED);
 
             if written {
+                region
+                    .region_stats
+                    .ingested_parquet_bytes
+                    .fetch_add(edit_result.ingested_parquet_bytes, Ordering::Relaxed);
                 let mut edit = edit_result.edit;
                 // A background publication can be superseded before its notification arrives.
                 let guard = if !edit_result.update_region_state {
@@ -1040,6 +1062,39 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     }
 }
 
+/// Visits only incoming files and uses existing per-level maps for duplicate checks.
+/// A shared file with unknown target coverage cannot be charged in full to every region.
+fn new_ingested_parquet_bytes(region: &MitoRegionRef, edit: &RegionEdit) -> Result<u64> {
+    let version = region.version();
+    let scope = crate::region::parse_partition_expr(version.metadata.partition_expr.as_deref())?;
+    let mut seen = HashSet::with_capacity(edit.files_to_add.len());
+    let mut bytes = 0u64;
+    let mut unscoped_files = 0;
+    for file in &edit.files_to_add {
+        if !seen.insert(file.file_id)
+            || version
+                .ssts
+                .levels()
+                .iter()
+                .any(|level| level.files.contains_key(&file.file_id))
+        {
+            continue;
+        }
+        if file.partition_expr.as_deref() != scope.as_ref() {
+            unscoped_files += 1;
+            continue;
+        }
+        bytes = bytes.saturating_add(file.file_size);
+    }
+    if unscoped_files > 0 {
+        warn!(
+            "Bulk SST write load excludes {unscoped_files} files without matching region scope, region_id: {}",
+            region.region_id
+        );
+    }
+    Ok(bytes)
+}
+
 fn prepare_region_edit(
     region: &MitoRegionRef,
     edit: &mut RegionEdit,
@@ -1340,6 +1395,38 @@ mod tests {
     use super::*;
     use crate::sst::file::{FileMeta, LEVEL_SHARED};
     use crate::test_util::{CreateRequestBuilder, TestEnv};
+
+    #[test]
+    fn test_edit_queue_preserves_ingestion_source() {
+        for kinds in [[false, true], [true, false], [true, true]] {
+            let mut queue = RegionEditQueue::new(RegionId::new(1, 1));
+            let mut receivers = Vec::new();
+            for ingest in kinds {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let mut request =
+                    RegionEditRequest::new(RegionId::new(1, 1), RegionEdit::default(), false, tx);
+                if ingest {
+                    request.kind = RegionEditKind::Ingest;
+                }
+                queue.enqueue(request);
+                receivers.push(rx);
+            }
+            let first = queue.dequeue().unwrap();
+            assert_eq!(matches!(first.kind, RegionEditKind::Ingest), kinds[0]);
+            first.waiters.reply_with(|| Ok(()));
+            assert!(receivers[0].try_recv().unwrap().is_ok());
+            if kinds[0] == kinds[1] {
+                assert!(receivers[1].try_recv().unwrap().is_ok());
+            } else {
+                assert!(receivers[1].try_recv().is_err());
+                let second = queue.dequeue().unwrap();
+                assert_eq!(matches!(second.kind, RegionEditKind::Ingest), kinds[1]);
+                second.waiters.reply_with(|| Ok(()));
+                assert!(receivers[1].try_recv().unwrap().is_ok());
+            }
+            assert!(queue.is_empty());
+        }
+    }
 
     #[test]
     fn test_edit_queue_preserves_staging_bindings_and_import_source() {
