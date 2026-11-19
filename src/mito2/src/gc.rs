@@ -389,6 +389,7 @@ impl LocalGcWorker {
                 removed_files,
                 extension_cleanup_failed,
                 snapshot_changed,
+                completed,
             } = outcome;
             let index_files = removed_files
                 .iter()
@@ -409,7 +410,9 @@ impl LocalGcWorker {
             } else {
                 deleted_files.insert(*region_id, data_files);
                 deleted_indexes.insert(*region_id, index_files);
-                processed_regions.insert(*region_id);
+                if completed {
+                    processed_regions.insert(*region_id);
+                }
             }
             debug!(
                 "GC for region {} took {} secs.",
@@ -433,9 +436,8 @@ impl LocalGcWorker {
 
 /// Per-region outcome of [`LocalGcWorker::do_region_gc`].
 ///
-/// `extension_cleanup_failed` records whether a registered extension's
-/// [`RegionHook::on_region_gc`] could not finish; the caller must then keep the
-/// region un-acknowledged (retry set) so the next GC pass replays the callback.
+/// An entry safety skip is neither completed nor retried; other unfinished
+/// work is retried through `extension_cleanup_failed` or `snapshot_changed`.
 pub(crate) struct RegionGcOutcome {
     /// Files physically deleted this pass.
     pub removed_files: Vec<RemovedFile>,
@@ -447,6 +449,9 @@ pub(crate) struct RegionGcOutcome {
     /// `true` if the manifest snapshot or leadership changed before deletion;
     /// the caller retries the region next pass.
     pub snapshot_changed: bool,
+    /// Whether GC proceeded past the entry safety checks. A skipped pass
+    /// reports `false` so the metasrv does not acknowledge it as fully listed.
+    pub completed: bool,
 }
 
 impl LocalGcWorker {
@@ -476,12 +481,6 @@ impl LocalGcWorker {
         region: Option<MitoRegionRef>,
         tmp_ref_files: &HashSet<FileRef>,
     ) -> Result<RegionGcOutcome> {
-        let mode = if self.full_file_listing {
-            "full_listing"
-        } else {
-            "fast"
-        };
-        GC_RUNS_TOTAL.with_label_values(&[mode]).inc();
         debug!(
             "Doing gc for region {}, {}",
             region_id,
@@ -524,26 +523,38 @@ impl LocalGcWorker {
                     removed_files: vec![],
                     extension_cleanup_failed: false,
                     snapshot_changed: false,
+                    completed: false,
                 });
             }
             // SSTs written for pending tails but not committed yet, and SSTs of a newer
             // manifest, are not in this snapshot, so a full listing would take them for orphans.
-            if self.full_file_listing
-                && (!manifest.pending_tails.is_empty()
-                    || manager.has_update().await.unwrap_or_else(|e| {
-                        warn!(e; "Failed to check manifest updates of region {}", region_id);
-                        true
-                    }))
-            {
-                info!(
-                    "Skip full listing GC for region {}: it has pending WAL tails or a newer manifest may exist",
-                    region_id
-                );
-                return Ok(RegionGcOutcome {
-                    removed_files: vec![],
-                    extension_cleanup_failed: false,
-                    snapshot_changed: false,
-                });
+            if self.full_file_listing {
+                let skip_reason = if !manifest.pending_tails.is_empty() {
+                    Some("pending_tails")
+                } else {
+                    match manager.has_update().await {
+                        Ok(true) => Some("newer_manifest"),
+                        Ok(false) => None,
+                        Err(e) => {
+                            warn!(e; "Failed to check manifest updates of region {}", region_id);
+                            Some("list_failed")
+                        }
+                    }
+                };
+                if let Some(reason) = skip_reason {
+                    info!("Skip full listing GC for region {}: {}", region_id, reason);
+                    GC_ERRORS_TOTAL.with_label_values(&[reason]).inc();
+                    // Leaving full listing unacknowledged keeps its previous timestamp,
+                    // so the next selected GC retries it. Reporting the region in
+                    // `need_retry_regions` instead would keep a repartition tombstone
+                    // for an active region that has never been repartitioned.
+                    return Ok(RegionGcOutcome {
+                        removed_files: vec![],
+                        extension_cleanup_failed: false,
+                        snapshot_changed: false,
+                        completed: false,
+                    });
+                }
             }
             Some(manifest)
         } else {
@@ -566,6 +577,12 @@ impl LocalGcWorker {
         } else {
             vec![]
         };
+        let mode = if self.full_file_listing {
+            "full_listing"
+        } else {
+            "fast"
+        };
+        GC_RUNS_TOTAL.with_label_values(&[mode]).inc();
 
         let recently_removed_files = if let Some(manifest) = &manifest {
             self.get_removed_files_expel_times(manifest).await?
@@ -739,6 +756,7 @@ impl LocalGcWorker {
                 || dropped_files_deferred
                 || narthex_cleanup_pending,
             snapshot_changed,
+            completed: true,
         })
     }
 
