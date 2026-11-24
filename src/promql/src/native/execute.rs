@@ -5058,6 +5058,19 @@ impl NodeState {
         } else {
             0
         };
+        // `gather_bytes` saturates, and the pool adds to what is already reserved without checking:
+        // the sum this site asks for has to be representable before it is asked for.
+        self.buffer
+            .reservation
+            .size()
+            .checked_add(scratch)
+            .ok_or_else(|| {
+                DataFusionError::Execution(
+                    "the buffered series and the gather's workspace do not fit one address \
+                     space: the bytes they would reserve overflow"
+                        .to_string(),
+                )
+            })?;
         self.buffer.grow(scratch)?;
         let metrics = Arc::clone(&self.buffer.metrics);
         let outcome = {
