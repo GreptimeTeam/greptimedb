@@ -235,6 +235,7 @@ async fn test_split_shared_file_single_side_compaction_double_counts_after_merge
             new_partition_exprs: [(left, left_expr.clone()), (right, right_expr.clone())]
                 .into_iter()
                 .collect(),
+            validate_only: false,
         })
         .await
         .unwrap();
@@ -332,6 +333,7 @@ async fn test_split_shared_file_single_side_compaction_double_counts_after_merge
                 .into_iter()
                 .collect(),
             new_partition_exprs: [(merged, whole.clone())].into_iter().collect(),
+            validate_only: false,
         })
         .await
         .unwrap();
