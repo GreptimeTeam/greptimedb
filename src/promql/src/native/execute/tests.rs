@@ -43,11 +43,10 @@ fn is_resources_exhausted(error: &DataFusionError) -> bool {
 }
 
 use super::{
-    BinaryRuntime, Emitted, InputId, InputSlot, InstantRuntime, NativeChunk, NativeExecutionState,
+    BinaryRuntime, InputId, InputSlot, InstantRuntime, NativeChunk, NativeExecutionState,
     NativeExecutor, NodeBuffer, NodeState, PairKernel, Reader, RetainedInput, RuntimeNode,
-    RuntimeOp, SourceFacts, absorb_rebuilds, buffered_fields, buffered_time, evaluated_bytes,
-    grid_chunk_bytes, grid_end_ms, grid_position, map_chunk, map_workspace_bytes, raw_bytes,
-    vector_series_with_k,
+    RuntimeOp, SourceFacts, buffered_fields, buffered_time, evaluated_bytes, grid_chunk_bytes,
+    grid_end_ms, grid_position, map_chunk, map_workspace_bytes, raw_bytes, vector_series_with_k,
     vector_workspace_bytes,
 };
 use crate::evaluated::EvaluatedChunk;
@@ -3053,7 +3052,6 @@ fn node_buffer_does_not_ask_a_full_pool_for_nothing() {
 }
 
 /// A chunk the pool cannot admit fails the execution and gives back everything it already held.
->>>>>>> bbda34137a9 (perf(promql): skip no-op label rebuilds and zero-byte pool accounting)
 ///
 /// [`crate::grid_series::merge_same_labelset`] sorts rows by position and groups them by label set,
 /// so a run that goes backwards or an identity that changes inside one series would come out as a

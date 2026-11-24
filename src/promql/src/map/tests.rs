@@ -766,7 +766,6 @@ fn drop_empty_labels_reuses_clean_labels() {
 /// two scalars that overlap in three positions, against the values it has to answer there. The
 /// fixture is not reachable from a compiled tree -- every scalar a tree produces covers its whole
 /// grid -- so what is pinned here is the kernel's own pairing rather than a query's shape.
->>>>>>> bbda34137a9 (perf(promql): skip no-op label rebuilds and zero-byte pool accounting)
 #[test]
 fn scalar_functions_pair_scalars_by_position() {
     let schema = Arc::new(schema(&["scalar"]));
