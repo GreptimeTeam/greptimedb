@@ -16,7 +16,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 use std::sync::Arc;
 
-use common_query::error::{InvalidFuncArgsSnafu, Result};
+use common_query::error::InvalidFuncArgsSnafu;
 use datafusion_common::arrow::array::{Array, AsArray, StringViewBuilder};
 use datafusion_common::arrow::compute;
 use datafusion_common::arrow::datatypes::{DataType, UInt8Type};
@@ -114,52 +114,41 @@ impl Function for Ipv4ToCidr {
         for i in 0..ip_vec.len() {
             let ip_str = ip_vec.is_valid(i).then(|| ip_vec.value(i));
 
-            let cidr = match (ip_str, subnets) {
-                (None, _) => None,
-                (Some(ip_str), Some(subnets)) => {
-                    if ip_str.is_empty() {
-                        return Err(DataFusionError::Execution("empty IPv4 address".to_string()));
+            let cidr = (|| {
+                let ip_str = ip_str?;
+                let ip_addr = complete_and_parse_ipv4(ip_str)?;
+
+                let subnet_mask = match subnets {
+                    Some(subnets) => {
+                        if subnets.is_null(i) {
+                            return None;
+                        }
+                        subnets.value(i)
                     }
+                    None => {
+                        let ip_bits = u32::from(ip_addr);
+                        let dots = ip_str.chars().filter(|&c| c == '.').count();
 
-                    let ip_addr = complete_and_parse_ipv4(ip_str)?;
-
-                    // A NULL or too long mask (including values that do not fit UInt8) yields NULL
-                    subnets
-                        .is_valid(i)
-                        .then(|| subnets.value(i))
-                        .and_then(|mask| to_cidr(ip_addr.into(), mask))
-                }
-                // Subnet mask column not given, auto-detect
-                (Some(ip_str), None) => {
-                    if ip_str.is_empty() {
-                        return Err(DataFusionError::Execution("empty IPv4 address".to_string()));
-                    }
-
-                    let ip_addr = complete_and_parse_ipv4(ip_str)?;
-
-                    // Determine the subnet mask based on trailing zeros or dots
-                    let ip_bits = u32::from(ip_addr);
-                    let dots = ip_str.chars().filter(|&c| c == '.').count();
-
-                    let subnet_mask = match dots {
-                        0 => 8,  // If just one number like "192", use /8
-                        1 => 16, // If two numbers like "192.168", use /16
-                        2 => 24, // If three numbers like "192.168.1", use /24
-                        _ => {
-                            // For complete addresses, use trailing zeros
-                            let trailing_zeros = ip_bits.trailing_zeros();
-                            // Round to 8-bit boundaries if it's not a complete mask
-                            if trailing_zeros % 8 == 0 {
-                                32 - trailing_zeros.min(32) as u8
-                            } else {
-                                32 - (trailing_zeros as u8 / 8) * 8
+                        match dots {
+                            0 => 8,  // If just one number like "192", use /8
+                            1 => 16, // If two numbers like "192.168", use /16
+                            2 => 24, // If three numbers like "192.168.1", use /24
+                            _ => {
+                                // For complete addresses, use trailing zeros
+                                let trailing_zeros = ip_bits.trailing_zeros();
+                                // Round to 8-bit boundaries if it's not a complete mask
+                                if trailing_zeros % 8 == 0 {
+                                    32 - trailing_zeros.min(32) as u8
+                                } else {
+                                    32 - (trailing_zeros as u8 / 8) * 8
+                                }
                             }
                         }
-                    };
+                    }
+                };
 
-                    to_cidr(ip_addr.into(), subnet_mask)
-                }
-            };
+                to_cidr(ip_addr.into(), subnet_mask)
+            })();
 
             builder.append_option(cidr.as_deref());
         }
@@ -240,35 +229,22 @@ impl Function for Ipv6ToCidr {
         for i in 0..size {
             let ip_str = ip_vec.is_valid(i).then(|| ip_vec.value(i));
 
-            let cidr = match (ip_str, subnets) {
-                (None, _) => None,
-                (Some(ip_str), Some(subnets)) => {
-                    if ip_str.is_empty() {
-                        return Err(DataFusionError::Execution("empty IPv6 address".to_string()));
+            let cidr = (|| {
+                let ip_str = ip_str?;
+                let ip_addr = complete_and_parse_ipv6(ip_str)?;
+
+                let subnet_mask = match subnets {
+                    Some(subnets) => {
+                        if subnets.is_null(i) {
+                            return None;
+                        }
+                        subnets.value(i)
                     }
+                    None => auto_detect_ipv6_subnet(&ip_addr),
+                };
 
-                    let ip_addr = complete_and_parse_ipv6(ip_str)?;
-
-                    // A NULL or too long mask (including values that do not fit UInt8) yields NULL
-                    subnets
-                        .is_valid(i)
-                        .then(|| subnets.value(i))
-                        .and_then(|mask| to_cidr(ip_addr.into(), mask))
-                }
-                // Subnet mask column not given: auto-detect it.
-                (Some(ip_str), None) => {
-                    if ip_str.is_empty() {
-                        return Err(DataFusionError::Execution("empty IPv6 address".to_string()));
-                    }
-
-                    let ip_addr = complete_and_parse_ipv6(ip_str)?;
-
-                    // Determine subnet based on address parts
-                    let subnet_mask = auto_detect_ipv6_subnet(&ip_addr);
-
-                    to_cidr(ip_addr.into(), subnet_mask)
-                }
-            };
+                to_cidr(ip_addr.into(), subnet_mask)
+            })();
 
             builder.append_option(cidr.as_deref());
         }
@@ -279,10 +255,16 @@ impl Function for Ipv6ToCidr {
 
 // Helper functions
 
-fn complete_and_parse_ipv4(ip_str: &str) -> Result<Ipv4Addr> {
+/// Parses an IPv4 address, completing missing octets with zeros ("192.168" -> 192.168.0.0).
+/// Returns `None` for an empty or invalid address.
+fn complete_and_parse_ipv4(ip_str: &str) -> Option<Ipv4Addr> {
+    if ip_str.is_empty() {
+        return None;
+    }
+
     // Try to parse as is
     if let Ok(addr) = Ipv4Addr::from_str(ip_str) {
-        return Ok(addr);
+        return Some(addr);
     }
 
     // Count the dots to see how many octets we have
@@ -296,18 +278,20 @@ fn complete_and_parse_ipv4(ip_str: &str) -> Result<Ipv4Addr> {
         _ => ip_str.to_string(),
     };
 
-    Ipv4Addr::from_str(&completed).map_err(|_| {
-        InvalidFuncArgsSnafu {
-            err_msg: format!("Invalid IPv4 address: {}", ip_str),
-        }
-        .build()
-    })
+    Ipv4Addr::from_str(&completed).ok()
 }
 
-fn complete_and_parse_ipv6(ip_str: &str) -> Result<Ipv6Addr> {
+/// Parses an IPv6 address, completing a partial one with "::" ("2001:db8" -> 2001:db8::).
+/// Returns `None` for an empty or invalid address.
+fn complete_and_parse_ipv6(ip_str: &str) -> Option<Ipv6Addr> {
+    // An empty string would otherwise be completed to "::"
+    if ip_str.is_empty() {
+        return None;
+    }
+
     // If it's already a valid IPv6 address, just parse it
     if let Ok(addr) = Ipv6Addr::from_str(ip_str) {
-        return Ok(addr);
+        return Some(addr);
     }
 
     // For partial addresses, try to complete them
@@ -320,12 +304,7 @@ fn complete_and_parse_ipv6(ip_str: &str) -> Result<Ipv6Addr> {
         ip_str.to_string()
     };
 
-    Ipv6Addr::from_str(&completed).map_err(|_| {
-        InvalidFuncArgsSnafu {
-            err_msg: format!("Invalid IPv6 address: {}", ip_str),
-        }
-        .build()
-    })
+    Ipv6Addr::from_str(&completed).ok()
 }
 
 /// Formats `ip` in CIDR notation with the host bits cleared,
@@ -529,7 +508,7 @@ mod tests {
         let ipv4_func = Ipv4ToCidr::default();
         let ipv6_func = Ipv6ToCidr::default();
 
-        // Empty string should fail
+        // Empty string yields NULL
         let empty_values = vec![""];
         let arg0 = ColumnarValue::Array(Arc::new(StringViewArray::from_iter_values(&empty_values)));
 
@@ -540,13 +519,13 @@ mod tests {
             return_field: Arc::new(Field::new("x", DataType::Utf8View, false)),
             config_options: Arc::new(Default::default()),
         };
-        let ipv4_result = ipv4_func.invoke_with_args(args.clone());
-        let ipv6_result = ipv6_func.invoke_with_args(args);
+        let ipv4_result = ipv4_func.invoke_with_args(args.clone()).unwrap();
+        let ipv6_result = ipv6_func.invoke_with_args(args).unwrap();
 
-        assert!(ipv4_result.is_err());
-        assert!(ipv6_result.is_err());
+        assert!(ipv4_result.to_array(1).unwrap().is_null(0));
+        assert!(ipv6_result.to_array(1).unwrap().is_null(0));
 
-        // Invalid IP formats should fail
+        // Invalid IP formats yield NULL
         let invalid_values = vec!["not an ip", "192.168.1.256", "zzzz::ffff"];
         let arg0 =
             ColumnarValue::Array(Arc::new(StringViewArray::from_iter_values(&invalid_values)));
@@ -558,9 +537,26 @@ mod tests {
             return_field: Arc::new(Field::new("x", DataType::Utf8View, false)),
             config_options: Arc::new(Default::default()),
         };
-        let ipv4_result = ipv4_func.invoke_with_args(args);
+        let ipv4_result = ipv4_func.invoke_with_args(args.clone()).unwrap();
+        let ipv6_result = ipv6_func.invoke_with_args(args).unwrap();
 
-        assert!(ipv4_result.is_err());
+        let ipv4_result = ipv4_result.to_array(3).unwrap();
+        let ipv6_result = ipv6_result.to_array(3).unwrap();
+        assert!((0..3).all(|i| ipv4_result.is_null(i) && ipv6_result.is_null(i)));
+
+        // Empty and invalid IPs yield NULL with an explicit subnet mask too
+        let ip_values = ["", "not an ip"];
+        let subnets: ArrayRef = Arc::new(UInt8Array::from(vec![24, 24]));
+        let ipv4_result = ipv4_func
+            .invoke_with_args(make_subnet_args(&ip_values, subnets.clone()))
+            .unwrap();
+        let ipv6_result = ipv6_func
+            .invoke_with_args(make_subnet_args(&ip_values, subnets))
+            .unwrap();
+
+        let ipv4_result = ipv4_result.to_array(2).unwrap();
+        let ipv6_result = ipv6_result.to_array(2).unwrap();
+        assert!((0..2).all(|i| ipv4_result.is_null(i) && ipv6_result.is_null(i)));
     }
 
     fn make_subnet_args(ip_values: &[&str], subnet_values: ArrayRef) -> ScalarFunctionArgs {
