@@ -48,7 +48,10 @@ use store_api::metric_engine_consts::{
 
 /// Validates every assignment before opening authoritative objects. Missing support is an
 /// error, never permission to read narthex files through the legacy adapter.
-fn file_indices(context: &StreamContext, ranges: &[PartitionRange]) -> Result<BTreeSet<usize>> {
+pub(super) fn file_indices(
+    context: &StreamContext,
+    ranges: &[PartitionRange],
+) -> Result<BTreeSet<usize>> {
     let mut files = BTreeSet::new();
     for range in ranges {
         let range = context
