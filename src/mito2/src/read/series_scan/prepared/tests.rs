@@ -2160,13 +2160,15 @@ async fn authoritative_copy_preserves_source_order(#[case] delete: bool) {
         )
         .await
         .unwrap();
+    // The copy publishes the admission barrier it allocates; the target holds no rows, so the
+    // barrier is its first sequence and no row is attributed to it.
     assert_eq!(
         engine
             .get_region(target)
             .unwrap()
             .version_control
             .committed_sequence(),
-        0
+        1
     );
     for reopen in [false, true] {
         if reopen {
