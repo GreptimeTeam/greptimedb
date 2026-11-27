@@ -59,7 +59,7 @@ use frontend::frontend::{Frontend, FrontendOptions};
 use frontend::instance::Instance as FeInstance;
 use frontend::instance::builder::FrontendBuilder;
 use frontend::server::Services;
-use frontend::service_config::BatcherOptions;
+use frontend::service_config::{BatcherOptions, RollupCacheOptions};
 use futures::TryStreamExt;
 use hyper_util::rt::TokioIo;
 use meta_client::client::MetaClientBuilder;
@@ -266,6 +266,7 @@ pub struct GreptimeDbClusterBuilder {
     metasrv_gc_config: GcSchedulerOptions,
     frontend_auto_create_table: bool,
     table_batcher: BatcherOptions,
+    rollup_cache: Option<RollupCacheOptions>,
     shared_home_dir: Option<Arc<TempDir>>,
     meta_selector: Option<SelectorRef>,
     plugins: Plugins,
@@ -310,6 +311,7 @@ impl GreptimeDbClusterBuilder {
             metasrv_gc_config: GcSchedulerOptions::default(),
             frontend_auto_create_table: true,
             table_batcher: BatcherOptions::default(),
+            rollup_cache: None,
             shared_home_dir: None,
             meta_selector: None,
             plugins: Plugins::default(),
@@ -417,6 +419,15 @@ impl GreptimeDbClusterBuilder {
     #[must_use]
     pub fn with_frontend_plugins(mut self, plugins: Plugins) -> Self {
         self.frontend_plugins = Some(plugins);
+        self
+    }
+
+    /// Enables the frontend-local rollup cache of the cluster's frontend with `options`.
+    ///
+    /// The cache stays disabled unless a test sets it, like the production default.
+    #[must_use]
+    pub fn with_rollup_cache(mut self, options: RollupCacheOptions) -> Self {
+        self.rollup_cache = Some(options);
         self
     }
 
@@ -833,7 +844,13 @@ impl GreptimeDbClusterBuilder {
         }
     }
 
-    fn build_frontend_options(&self) -> FrontendOptions {
+    /// The options the cluster's frontend is built with.
+    ///
+    /// A test that builds a second frontend by hand over the handles of a cluster (see
+    /// `tests::instance_test::test_rollup_cache_probe_across_frontends`) starts from these, so
+    /// that the two frontends read and write the same way and differ only where the test
+    /// overrides them.
+    pub(crate) fn build_frontend_options(&self) -> FrontendOptions {
         let mut fe_opts = FrontendOptions {
             auto_create_table: self.frontend_auto_create_table,
             event_recorder: self.event_recorder_options.clone(),
@@ -841,6 +858,9 @@ impl GreptimeDbClusterBuilder {
             ..Default::default()
         };
         fe_opts.pending_rows_batcher.table = self.table_batcher.clone();
+        if let Some(rollup_cache) = &self.rollup_cache {
+            fe_opts.rollup_cache = rollup_cache.clone();
+        }
 
         // Choose a random unused port between [14000, 24000] for local test to avoid conflicts.
         let port_range = 14000..=24000;
