@@ -2480,34 +2480,48 @@ async fn test_downgrade_flushes_only_with_skip_wal_rows(#[case] skip_wal: bool) 
 
     let region = engine.get_region(region_id).unwrap();
     let last_entry_id = region.version_control.current().last_entry_id;
-    let follower = tokio::spawn({
+    let to_follower = || {
         let engine = engine.clone();
-        async move {
+        tokio::spawn(async move {
             engine
                 .set_region_role_state_gracefully(region_id, SettableRegionRoleState::Follower)
                 .await
-        }
-    });
-    if !skip_wal {
+        })
+    };
+    let wait_for_durability_waits = |count| {
         tokio::time::timeout(
             Duration::from_secs(10),
-            log_store.wait_for_durability_waits(1),
+            log_store.wait_for_durability_waits(count),
+        )
+    };
+    let mut followers = vec![to_follower()];
+    if !skip_wal {
+        wait_for_durability_waits(1).await.unwrap().unwrap();
+        // The wait holds no worker, which still answers the region's requests.
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            engine.handle_request(region_id, RegionRequest::Flush(Default::default())),
         )
         .await
         .unwrap()
-        .unwrap();
-        assert!(!follower.is_finished());
+        .unwrap_err();
+        // A region that is already a Follower waits as well.
+        followers.push(to_follower());
+        wait_for_durability_waits(2).await.unwrap().unwrap();
+        assert!(followers.iter().all(|follower| !follower.is_finished()));
         log_store.seal_open_batch().await.unwrap();
         assert_eq!(
             vec![last_entry_id],
             stored_entry_ids(&log_store, region_id).await
         );
     }
-    let response = follower.await.unwrap().unwrap();
-    let SetRegionRoleStateResponse::Success(success) = response else {
-        panic!("{response:?}");
-    };
-    assert_eq!(Some(last_entry_id), success.last_entry_id());
+    for follower in followers {
+        let response = follower.await.unwrap().unwrap();
+        let SetRegionRoleStateResponse::Success(success) = response else {
+            panic!("{response:?}");
+        };
+        assert_eq!(Some(last_entry_id), success.last_entry_id());
+    }
 }
 
 /// A change to Follower whose last entry cannot become durable fails, and the region stays a
@@ -2542,4 +2556,37 @@ async fn test_follower_change_fails_if_its_last_entry_cannot_become_durable() {
     let response = follower.await.unwrap().unwrap();
     assert!(response.is_invalid_transition(), "{response:?}");
     assert_eq!(Some(RegionRole::Follower), engine.role(region_id));
+}
+
+/// A handover of a region whose options skip the WAL records no tail of its source, so the
+/// downgrade flushes the rows the region logged before the option changed.
+#[tokio::test]
+async fn test_downgrade_flushes_logged_rows_once_the_region_skips_the_wal() {
+    let mut env = TestEnv::with_prefix("downgrade-flushes-skip-wal-option").await;
+    let (engine, _log_store) = new_engine(&mut env).await;
+    let region_id = RegionId::new(1, 1);
+    let (table_dir, schema, _) = create_leased_region_on(&engine, region_id).await;
+    put_range(&engine, region_id, &schema, 0, 3).await;
+    engine
+        .handle_request(region_id, set_skip_wal_request(true))
+        .await
+        .unwrap();
+    let store = env.get_object_store().unwrap();
+    let region_dir = region_dir_from_table_dir(&table_dir, region_id, PathType::Bare);
+    assert_eq!(0, count_ssts(&store, &region_dir).await);
+    assert!(!engine.has_skip_wal_writes(region_id));
+
+    engine
+        .set_region_role_state_gracefully(region_id, SettableRegionRoleState::DowngradingLeader)
+        .await
+        .unwrap();
+    let flush = RegionFlushRequest {
+        reason: Some(RegionFlushReason::Downgrading),
+        ..Default::default()
+    };
+    engine
+        .handle_request(region_id, RegionRequest::Flush(flush))
+        .await
+        .unwrap();
+    assert_eq!(1, count_ssts(&store, &region_dir).await);
 }

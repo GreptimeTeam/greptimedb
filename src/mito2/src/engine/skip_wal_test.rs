@@ -1125,10 +1125,11 @@ async fn test_skip_wal_write_that_installs_nothing_leaves_no_skip_wal_rows() {
         hint: None,
         partition_expr_version: None,
     };
-    engine
+    let error = engine
         .handle_request(region_id, RegionRequest::Put(put))
         .await
         .unwrap_err();
+    assert!(format!("{error:?}").contains("out of range"), "{error:?}");
 
     assert!(
         engine

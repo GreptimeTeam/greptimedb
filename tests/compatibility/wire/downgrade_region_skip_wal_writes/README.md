@@ -18,8 +18,8 @@ cargo nextest run -p common-meta -E 'test(test_has_skip_wal_writes_wire)'
 ```
 
 The test checks that the fixture decodes to a reply without the flag and encodes back to exactly
-the same bytes, so a reply without the flag keeps the encoding of a release without the field,
-and that a true flag is written under its own key, which older readers ignore.
+the same bytes, so a reply without the flag keeps the pre-field layout of the commit above, and
+that a reply with the flag writes it under its own key and decodes in that pre-field layout.
 
 ## Reproduce the fixture
 

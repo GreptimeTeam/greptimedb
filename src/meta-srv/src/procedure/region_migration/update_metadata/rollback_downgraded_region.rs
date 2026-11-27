@@ -156,12 +156,19 @@ mod tests {
         let table_metadata_manager = env.table_metadata_manager();
 
         let procedure_ctx = new_procedure_context();
-        let (next, _) = state.next(&mut ctx, &procedure_ctx).await.unwrap();
+        let (mut next, _) = state.next(&mut ctx, &procedure_ctx).await.unwrap();
 
         let _ = next
             .as_any()
             .downcast_ref::<RegionMigrationAbort>()
             .unwrap();
+        let error = next.next(&mut ctx, &procedure_ctx).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Failed to upgrade the candidate region."),
+            "{error}"
+        );
 
         let table_route = table_metadata_manager
             .table_route_manager()

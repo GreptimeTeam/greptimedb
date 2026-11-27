@@ -1767,12 +1767,10 @@ mod tests {
             "../../../../tests/compatibility/wire/downgrade_region_skip_wal_writes/legacy_downgrade_regions_reply.json"
         );
         let reply: InstructionReply = serde_json::from_slice(legacy).unwrap();
-        // A false flag is not written, so the encoding stays as it was.
         assert_eq!(serde_json::to_vec(&reply).unwrap(), legacy);
         let replies = reply.expect_downgrade_regions_reply();
         assert!(!replies[0].has_skip_wal_writes);
 
-        // A true flag is written under this key, which older readers ignore.
         let flagged = DowngradeRegionReply {
             has_skip_wal_writes: true,
             ..replies[0].clone()

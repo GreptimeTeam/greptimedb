@@ -942,8 +942,8 @@ mod tests {
     }
 
     /// A leader that holds rows that are not in its WAL keeps the region: the procedure rolls the
-    /// migration back at once instead of retrying or taking the region over, whether the
-    /// downgrade failed or not.
+    /// whole batch back at once instead of retrying or taking the region over, whatever an
+    /// earlier reply of the batch says.
     #[tokio::test]
     async fn test_next_rolls_back_if_leader_holds_skip_wal_writes() {
         for error in [
@@ -968,15 +968,21 @@ mod tests {
             let attempts_moved = attempts.clone();
             send_mock_reply(mailbox, rx, move |id| {
                 attempts_moved.fetch_add(1, Ordering::Relaxed);
-                let reply = DowngradeRegionReply {
-                    region_id: RegionId::new(0, 0),
+                let unflagged = DowngradeRegionReply {
+                    region_id: RegionId::new(1024, 1),
                     last_entry_id: error.is_none().then_some(1),
-                    metadata_last_entry_id: None,
                     exists: true,
                     error: error.clone(),
-                    has_skip_wal_writes: true,
+                    ..Default::default()
                 };
-                Ok(new_downgrade_regions_reply(id, vec![reply]))
+                let flagged = DowngradeRegionReply {
+                    region_id: RegionId::new(1024, 2),
+                    last_entry_id: Some(1),
+                    exists: true,
+                    has_skip_wal_writes: true,
+                    ..Default::default()
+                };
+                Ok(new_downgrade_regions_reply(id, vec![unflagged, flagged]))
             });
 
             let procedure_ctx = new_procedure_context();
@@ -984,6 +990,7 @@ mod tests {
             let update_metadata = next.as_any().downcast_ref::<UpdateMetadata>().unwrap();
             assert_matches!(update_metadata, UpdateMetadata::Rollback);
             assert_eq!(attempts.load(Ordering::Relaxed), 1);
+            assert!(ctx.volatile_ctx.leader_region_last_entry_ids.is_empty());
             // The migration aborts with the reason of the rollback.
             let (mut abort, _) = next.next(&mut ctx, &procedure_ctx).await.unwrap();
             let error = abort.next(&mut ctx, &procedure_ctx).await.unwrap_err();

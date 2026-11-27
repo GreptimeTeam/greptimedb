@@ -37,9 +37,9 @@ impl MetricEngineInner {
         }
 
         let metadata_region_id = utils::to_metadata_region_id(region_id);
-        // Flushes the metadata region as well. Its next leader replays none of this node's WAL
-        // (see `mito_catchup_requests`), so a downgrade flushes it in full, as a downgrading
-        // region flushes a request without a reason.
+        // Flushes the metadata region as well. Its catchup names no source, so a handover takes
+        // no tail of this node's WAL for it (see `mito_catchup_requests`), and a downgrade flushes
+        // it in full, as a downgrading region flushes a request without a reason.
         let metadata_req = RegionFlushRequest {
             reason: req
                 .reason
@@ -282,6 +282,33 @@ StorageSstEntry { file_path: "test_metric_region/22_0000000042/metadata/<file_id
             skip_wal,
             memtable_size(utils::to_data_region_id(region_id)) == 0
         );
+        assert!(!engine.has_skip_wal_writes(region_id));
+    }
+
+    /// On the Noop WAL the metadata region's rows are outside the WAL, so the physical region
+    /// reports skip-WAL writes before any data row, and a flush clears them.
+    #[tokio::test]
+    async fn test_metadata_rows_on_noop_wal_are_skip_wal_writes() {
+        let env = TestEnv::new().await;
+        let region_id = RegionId::new(1, 1);
+        env.create_physical_region(
+            region_id,
+            "test_metric_table",
+            vec![(
+                WAL_OPTIONS_KEY.to_string(),
+                serde_json::to_string(&WalOptions::Noop).unwrap(),
+            )],
+        )
+        .await;
+        env.create_logical_region(region_id, RegionId::new(1024, 1))
+            .await;
+        let engine = env.metric();
+        assert!(engine.has_skip_wal_writes(region_id));
+
+        engine
+            .handle_request(region_id, RegionRequest::Flush(Default::default()))
+            .await
+            .unwrap();
         assert!(!engine.has_skip_wal_writes(region_id));
     }
 }

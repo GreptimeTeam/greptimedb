@@ -487,9 +487,11 @@ impl MitoRegion {
 
     /// Returns whether a downgrade has to flush the region. The next leader of a region whose
     /// manifest is published conditionally recovers its unflushed entries from this node's WAL
-    /// once a handover records them as a pending tail, but not the rows that are not in the WAL.
+    /// once a handover records them as a pending tail, but not the rows that are not in the WAL,
+    /// and a handover of a region that skips the WAL records no tail.
     pub(crate) fn downgrade_needs_flush(&self) -> bool {
         !self.manifest_ctx.is_conditional_publication()
+            || self.skip_wal()
             || self.version().memtables.has_skip_wal_writes()
     }
 
