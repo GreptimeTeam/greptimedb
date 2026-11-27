@@ -1658,6 +1658,8 @@ pub(crate) struct CaughtUpAgain {
     pub(crate) result: Result<MitoRegionRef>,
     /// Whether the catchup promotes the region.
     pub(crate) set_writable: bool,
+    /// The candidate lease id of the catchup, which the promotion records.
+    pub(crate) candidate_lease_id: Option<u64>,
     /// What the engine prepared for a takeover, which commits only after its version and while
     /// the latest lease is its candidate's.
     pub(crate) takeover: Option<TakeoverPrepared>,
@@ -1673,6 +1675,8 @@ pub(crate) struct HandedOver {
     pub(crate) region: MitoRegionRef,
     /// The committed handover edit.
     pub(crate) edit: RegionEdit,
+    /// The candidate lease id of the catchup, which the promotion records.
+    pub(crate) candidate_lease_id: Option<u64>,
     /// Receives the result of the catchup.
     pub(crate) sender: OptionOutputTx,
 }

@@ -118,7 +118,8 @@ impl UpgradeRegionsHandler {
 
             // Ignores the catchup requests for writable regions, except those a catchup made
             // writable with no Leader lease since: they may lack what the leader has written
-            // since, and the engine catches them up again.
+            // since, and the engine catches them up again, or, for a catchup of another
+            // migration, hands them over anew.
             if confirmed {
                 warn!(
                     "Region {} is writable, ignores the catchup request",

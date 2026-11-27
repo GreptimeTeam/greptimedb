@@ -35,7 +35,8 @@ use crate::region::catchup::{
 };
 use crate::region::opener::RegionOpener;
 use crate::region::{
-    CatchupRegionsRef, MitoRegion, MitoRegionRef, RegionLeaderState, RegionRoleState,
+    AwaitedPromotion, CatchupRegionsRef, MitoRegion, MitoRegionRef, RegionLeaderState,
+    RegionRoleState,
 };
 use crate::request::{
     BackgroundNotify, BuildIndexRequest, CaughtUpAgain, HandedOver, OptionOutputTx,
@@ -55,8 +56,12 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     /// Catches the region up from its WAL, or, for a region whose manifest is published
     /// conditionally and a catchup that makes it writable and carries the entry its source
     /// reported, hands it over from that source without replaying (see [hand_over]). A region
-    /// that awaits its Leader lease is caught up again into a replacement instance, which
-    /// replaces it only if the replay succeeds, see [Self::catch_up_again]. The replacement holds
+    /// that awaits the Leader lease of a promotion by a catchup with the same candidate lease id
+    /// (a repeat of that migration's catchup) is caught up again into a replacement instance, which
+    /// replaces it only if the replay succeeds, see [Self::catch_up_again]. Any other catchup of a
+    /// region that awaits its Leader lease, as one of a migration after a rolled-back one, or
+    /// without a candidate lease id, takes the path of a region that awaits none. The replacement
+    /// holds
     /// only the rows its WAL replays: unflushed rows written with `skip_wal`, and unflushed rows
     /// under a local WAL, are dropped, while flushed rows stay in its SSTs. Only a catchup with
     /// `set_writable` promotes the region again. The replay of a remote WAL first waits until the
@@ -98,7 +103,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         }
 
         // A Leader lease may have ended the region's wait since the check above.
-        let Some(awaits_leader_lease) = region.manifest_ctx.begin_catchup(region_id) else {
+        let Some(awaited) = region
+            .manifest_ctx
+            .begin_catchup(region_id, request.candidate_lease_id)
+        else {
             debug!("Region {region_id} is writable, skip catchup");
             sender.send(Ok(0));
             return;
@@ -114,12 +122,19 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 return;
             }
         };
-        // A catchup promoted the region and no Leader lease followed, so the region may lack
-        // what the leader has written since, also when a failed catchup again demoted it.
-        if awaits_leader_lease {
-            self.catch_up_again(region, request, entry_receiver, takeover, sender)
-                .await;
-            return;
+        match awaited {
+            // A catchup of this migration promoted the region and no Leader lease followed, so the
+            // region may lack what the leader has written since, also when a failed catchup again
+            // demoted it.
+            AwaitedPromotion::Repeated => {
+                self.catch_up_again(region, request, entry_receiver, takeover, sender)
+                    .await;
+                return;
+            }
+            // A Follower replays no tail, so a replay of the earlier promotion's tails, which
+            // waits for that Leader lease, is asked to end; the refusal below holds until it has.
+            AwaitedPromotion::Other => self.cancel_tail_replay(region_id),
+            AwaitedPromotion::None => {}
         }
 
         // A catchup that makes a region whose manifest is published conditionally writable, and
@@ -128,7 +143,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // of the rows it holds, and a reopen would drop them, which for rows written without the
         // WAL is their only copy. The refused region keeps its rows as a Follower; a retry succeeds
         // once a Leader lease has made it writable again (the catchup is then skipped) or it was
-        // reopened without those rows. A takeover is a handover whose source reported no entry:
+        // reopened without those rows. Rows written while the region awaited another promotion's
+        // Leader lease keep it refused until it is closed. A takeover is a handover whose source reported no entry:
         // the engine prepared it, and it commits after the manifest version it began from once
         // its candidate lease arrives.
         let conditional = request.set_writable && region.manifest_ctx.is_conditional_publication();
@@ -212,6 +228,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                             let notify = BackgroundNotify::HandedOver(HandedOver {
                                 region,
                                 edit,
+                                candidate_lease_id: request.candidate_lease_id,
                                 sender: finish.sender,
                             });
                             notify_worker(&finish.worker_sender, region_id, notify).await;
@@ -246,7 +263,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                         // The region takes writes under the node lease until its next Leader
                         // grant.
                         node_lease.seed(&region.manifest_ctx.leader_deadline);
-                        region.manifest_ctx.promote_after_catchup(region_id)
+                        region
+                            .manifest_ctx
+                            .promote_after_catchup(region_id, request.candidate_lease_id)
                     };
                     finish.run(promoted).await;
                 }
@@ -319,6 +338,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     RegionCatchupTask::new(replacement.clone(), wal, config.allow_stale_entries)
                         .with_entry_receiver(entry_receiver)
                         .with_node_id(node_id)
+                        // A repeat carries the entry the promoting catchup reached, by its replay
+                        // or by its handoff floor, where this replay starts, so it reaches it too.
                         .with_expected_last_entry_id(request.entry_id)
                         .with_set_writable(request.set_writable)
                         .with_replay_checkpoint_entry_id(request.checkpoint.map(|c| c.entry_id))
@@ -338,6 +359,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 last_sequence,
                 result,
                 set_writable: request.set_writable,
+                candidate_lease_id: request.candidate_lease_id,
                 takeover,
                 sender,
             });
@@ -363,6 +385,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             last_sequence,
             result,
             set_writable,
+            candidate_lease_id,
             takeover,
             sender,
         } = caught_up;
@@ -444,8 +467,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // promoting the registered replacement before the promotion below (including while its
         // hook runs); that promotion ends this catchup.
         if set_writable {
-            let begun = replacement.manifest_ctx.begin_catchup(region_id);
-            debug_assert_eq!(begun, Some(false));
+            let begun = replacement
+                .manifest_ctx
+                .begin_catchup(region_id, candidate_lease_id);
+            debug_assert_eq!(begun, Some(AwaitedPromotion::None));
         }
         self.register_region(replacement.clone());
         drop(manager);
@@ -461,7 +486,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             // The region takes writes under the node lease until its next Leader grant.
             self.node_lease
                 .seed(&replacement.manifest_ctx.leader_deadline);
-            replacement.manifest_ctx.promote_after_catchup(region_id)
+            replacement
+                .manifest_ctx
+                .promote_after_catchup(region_id, candidate_lease_id)
         };
         let finish = self.catchup_finish(replacement, sender);
         common_runtime::spawn_global(async move {
@@ -478,6 +505,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         let HandedOver {
             region,
             edit,
+            candidate_lease_id,
             sender,
         } = handed_over;
         let registered = self
@@ -504,7 +532,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             .apply_edit(Some(edit), &[], region.file_purger.clone());
         // The region takes writes under the node lease until its next Leader grant.
         self.node_lease.seed(&region.manifest_ctx.leader_deadline);
-        let promoted = region.manifest_ctx.promote_after_catchup(region_id);
+        let promoted = region
+            .manifest_ctx
+            .promote_after_catchup(region_id, candidate_lease_id);
         let finish = self.catchup_finish(region.clone(), sender);
         let wal = self.wal.clone();
         let node_id = self.file_ref_manager.node_id();
@@ -566,8 +596,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             .await?;
         debug_assert!(!reopened_region.is_writable());
         // Registered below, where a Leader lease can reach it before the catchup ends.
-        let begun = reopened_region.manifest_ctx.begin_catchup(region.region_id);
-        debug_assert_eq!(begun, Some(false));
+        let begun = reopened_region
+            .manifest_ctx
+            .begin_catchup(region.region_id, None);
+        debug_assert_eq!(begun, Some(AwaitedPromotion::None));
         // Preserve allocated sequences without publishing the old memtables.
         reopened_region
             .version_control

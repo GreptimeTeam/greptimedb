@@ -62,9 +62,9 @@ use crate::engine::flush_test::MockRegionHook;
 use crate::engine::index_build_test::async_build_mode_config;
 use crate::engine::listener::EventListener;
 use crate::engine::object_store_wal_test::{
-    count_rows, count_ssts, create_leased_region_on, create_region, is_replaced,
-    next_manifest_version, open_request, put_range, stored_entry_ids, wait_until, wal_config,
-    wal_options,
+    CANDIDATE_LEASE_ID, count_rows, count_ssts, create_leased_region_on, create_region,
+    is_replaced, next_manifest_version, open_request, put_range, stored_entry_ids, wait_until,
+    wal_config, wal_options,
 };
 use crate::engine::pending_tail_test::{add_field, commit_edit, set_pending_tails};
 use crate::engine::region_hook::RegionHookRef;
@@ -454,6 +454,7 @@ impl TestRegion {
         let catchup = RegionRequest::Catchup(RegionCatchupRequest {
             set_writable: true,
             entry_id,
+            candidate_lease_id: Some(CANDIDATE_LEASE_ID),
             ..Default::default()
         });
         self.engine
@@ -765,7 +766,7 @@ async fn test_own_listed_tail_is_cleared_without_lease() {
     assert!(
         mito_region
             .manifest_ctx
-            .promote_after_catchup(region.region_id)
+            .promote_after_catchup(region.region_id, None)
     );
 
     region.start_replay().await;
@@ -3084,6 +3085,16 @@ impl TestRegion {
         entry_id: EntryId,
         source_node_id: Option<u64>,
     ) -> JoinHandle<Result<RegionResponse, BoxedError>> {
+        self.spawn_catchup_of(entry_id, source_node_id, CANDIDATE_LEASE_ID)
+    }
+
+    /// As [Self::spawn_catchup_from], for the migration of candidate `candidate_lease_id`.
+    fn spawn_catchup_of(
+        &self,
+        entry_id: EntryId,
+        source_node_id: Option<u64>,
+        candidate_lease_id: u64,
+    ) -> JoinHandle<Result<RegionResponse, BoxedError>> {
         self.engine
             .renew_node_lease(Instant::now() + Duration::from_secs(10));
         let engine = self.engine.clone();
@@ -3092,6 +3103,7 @@ impl TestRegion {
             set_writable: true,
             entry_id: Some(entry_id),
             source_node_id,
+            candidate_lease_id: Some(candidate_lease_id),
             ..Default::default()
         });
         tokio::spawn(async move { engine.handle_request(region_id, request).await })
@@ -3602,7 +3614,7 @@ async fn test_catchup_replays_wal_after_handoff_floor(#[case] again: bool) {
     if again {
         mito_region
             .manifest_ctx
-            .start_leader_lease_wait_for_test(region.region_id);
+            .start_leader_lease_wait_for_test(region.region_id, Some(CANDIDATE_LEASE_ID));
     }
     region
         .engine
@@ -3646,7 +3658,7 @@ async fn test_catchup_again_with_reported_entry_writes_no_floor() {
     let mito_region = region.engine.get_region(region.region_id).unwrap();
     mito_region
         .manifest_ctx
-        .start_leader_lease_wait_for_test(region.region_id);
+        .start_leader_lease_wait_for_test(region.region_id, Some(CANDIDATE_LEASE_ID));
     let manifest = region.manifest().await;
 
     region
@@ -3948,7 +3960,6 @@ async fn test_handover_commit_conflict_can_be_retried() {
     assert_eq!(9, count_rows(&region.engine, region.region_id).await);
 }
 
-const CANDIDATE_LEASE_ID: u64 = 7;
 const TAKEOVER_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Returns a takeover from [REMOTE_NODE_ID]: a catchup that makes the region writable and names
@@ -4304,7 +4315,7 @@ async fn test_takeover_sent_to_the_worker_directly_fails(#[case] awaiting: bool)
     let mito_region = region.engine.get_region(region.region_id).unwrap();
     if awaiting {
         let manifest_ctx = &mito_region.manifest_ctx;
-        manifest_ctx.start_leader_lease_wait_for_test(region.region_id);
+        manifest_ctx.start_leader_lease_wait_for_test(region.region_id, Some(CANDIDATE_LEASE_ID));
     }
     let catchup = RegionRequest::Catchup(takeover_request(Some(CANDIDATE_LEASE_ID)));
 
@@ -4619,7 +4630,7 @@ async fn test_takeover_of_region_awaiting_leader_lease_fails_on_lease(#[case] be
     let mito_region = region.engine.get_region(region.region_id).unwrap();
     mito_region
         .manifest_ctx
-        .start_leader_lease_wait_for_test(region.region_id);
+        .start_leader_lease_wait_for_test(region.region_id, Some(CANDIDATE_LEASE_ID));
     let version = mito_region
         .manifest_ctx
         .latest_stored_version()
@@ -4662,7 +4673,7 @@ async fn test_takeover_caught_up_again_past_its_version_is_busy() {
     region.flush_and_demote().await;
     let mito_region = region.engine.get_region(region.region_id).unwrap();
     let manifest_ctx = &mito_region.manifest_ctx;
-    manifest_ctx.start_leader_lease_wait_for_test(region.region_id);
+    manifest_ctx.start_leader_lease_wait_for_test(region.region_id, Some(CANDIDATE_LEASE_ID));
     let installed = manifest_ctx.manifest_version().await;
     // Another writer committed after the takeover read its version.
     let store = region.env.get_object_store().unwrap();
@@ -4683,6 +4694,160 @@ async fn test_takeover_caught_up_again_past_its_version_is_busy() {
     assert!(mito_region.is_follower());
     let stored = manifest_ctx.latest_stored_version().await;
     assert_eq!(installed + 1, stored.unwrap());
+}
+
+/// A takeover of another migration (another candidate lease id) reaches a region that a takeover
+/// promoted and that awaits its Leader lease, as a rolled-back migration leaves it: it is not a
+/// repeat, so it takes the region over as one that awaits nothing does. The first attempt asks
+/// the earlier takeover's tail replay, which waits for that Leader lease, to end and is refused;
+/// the retry records a tail of what the source wrote since. A migration recovered after a
+/// metasrv leader change also registers a new id, and its takeover records only a floor.
+#[rstest]
+#[case::another_migration(true)]
+#[case::recovered_repeat(false)]
+#[tokio::test]
+async fn test_takeover_of_region_awaiting_another_promotion(#[case] source_writes: bool) {
+    let region = TestRegion::new("takeover-another-promotion", true, None).await;
+    region.flush_and_demote().await;
+    region.write_handed_over_remote_rows().await;
+    let first_bound = region.remote_listed_bound().await;
+    region.take_over_granting(CANDIDATE_LEASE_ID).await.unwrap();
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+    if source_writes {
+        region
+            .write_remote_rows_after(region.region_id, 9, 12, None)
+            .await;
+    }
+    let bound = region.remote_listed_bound().await;
+    let other = CANDIDATE_LEASE_ID + 1;
+
+    let error = region
+        .take_over(takeover_request(Some(other)))
+        .await
+        .unwrap_err();
+    assert_eq!(StatusCode::RegionBusy, error.status_code(), "{error:?}");
+    wait_until(|| region.listener.ended() == 1).await;
+    let catchup = region.spawn_take_over(takeover_request(Some(other)));
+    region.wait_until_lease_waited().await;
+    region.record_lease(Some(other));
+    tokio::time::timeout(TAKEOVER_TIMEOUT, catchup)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    assert!(!is_replaced(&region.engine, &mito_region));
+    assert!(mito_region.is_writable());
+    let manifest = region.manifest().await;
+    let new_tail = remote_tail(first_bound, bound, UptoKind::Listed);
+    assert_eq!(source_writes, manifest.pending_tails.contains(&new_tail));
+    assert!(manifest.handoff_floors[&NODE_ID] >= bound);
+    region.promote_with_lease();
+    region.wait_until_replayed().await;
+    let rows = if source_writes { 12 } else { 9 };
+    assert_eq!(rows, count_rows(&region.engine, region.region_id).await);
+}
+
+/// A handover of another migration reaches a region that a handover promoted and that awaits its
+/// Leader lease: it is not a repeat, so it records a tail of what the source wrote since and a
+/// floor, without replaying, and is refused while the region holds rows it wrote meanwhile. One
+/// of a migration recovered after a metasrv leader change records only a floor. A repeat, with
+/// the same candidate lease id, catches the region up again into a replacement.
+#[rstest]
+#[case::another_migration(CANDIDATE_LEASE_ID + 1, true, false)]
+#[case::recovered_repeat(CANDIDATE_LEASE_ID + 1, false, false)]
+#[case::repeat(CANDIDATE_LEASE_ID, false, false)]
+#[case::rows_written_while_awaiting(CANDIDATE_LEASE_ID + 1, true, true)]
+#[tokio::test]
+async fn test_handover_of_region_awaiting_another_promotion(
+    #[case] candidate_lease_id: u64,
+    #[case] source_writes: bool,
+    #[case] local_write: bool,
+) {
+    let region = TestRegion::new("handover-another-promotion", true, None).await;
+    region.flush_and_demote().await;
+    let last = region.write_handed_over_remote_rows().await;
+    region
+        .catchup_from(last, Some(REMOTE_NODE_ID))
+        .await
+        .unwrap();
+    // The replay of the reported tail ends while the region awaits its Leader lease.
+    wait_until(|| region.listener.ended() == 1).await;
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+    if local_write {
+        let schema = rows_schema(&CreateRequestBuilder::new().build());
+        put_range(&region.engine, region.region_id, &schema, 12, 15).await;
+    }
+    let upto = if source_writes {
+        let entry_id = region.write_remote_rows_after(region.region_id, 9, 12, None);
+        entry_id.await
+    } else {
+        last
+    };
+    let version = mito_region.manifest_ctx.manifest_version().await;
+
+    let catchup = region.spawn_catchup_of(upto, Some(REMOTE_NODE_ID), candidate_lease_id);
+    let result = catchup.await.unwrap();
+
+    if local_write {
+        assert_eq!(StatusCode::RegionBusy, result.unwrap_err().status_code());
+        assert!(!is_replaced(&region.engine, &mito_region));
+        assert_eq!(version, region.manifest().await.manifest_version);
+        return;
+    }
+    result.unwrap();
+    let repeat = candidate_lease_id == CANDIDATE_LEASE_ID;
+    assert_eq!(repeat, is_replaced(&region.engine, &mito_region));
+    let manifest = region.manifest().await;
+    let tails = if source_writes {
+        vec![remote_tail(last, upto, UptoKind::Reported)]
+    } else {
+        vec![]
+    };
+    assert_eq!(tails, manifest.pending_tails);
+    // This node's floor, or its flushed entry id where the floor is dropped, covers `upto`.
+    assert!(manifest.wal_replay_start(Some(NODE_ID)) >= upto);
+    region.promote_with_lease();
+    region.wait_until_replayed().await;
+    let rows = if source_writes { 12 } else { 9 };
+    assert_eq!(rows, count_rows(&region.engine, region.region_id).await);
+}
+
+/// A catchup of another migration reaches a region whose manifest is not published conditionally
+/// and that awaits its Leader lease: it takes the path of a region that awaits none, which
+/// replaces the region only if it must reopen it, instead of catching it up again.
+#[rstest]
+#[case::repeat(CANDIDATE_LEASE_ID)]
+#[case::another_migration(CANDIDATE_LEASE_ID + 1)]
+#[tokio::test]
+async fn test_catchup_of_unconditional_region_awaiting_another_promotion(
+    #[case] candidate_lease_id: u64,
+) {
+    let region = TestRegion::new("unconditional-another-promotion", false, None).await;
+    region.flush_and_demote().await;
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+    let manifest_ctx = &mito_region.manifest_ctx;
+    manifest_ctx.start_leader_lease_wait_for_test(region.region_id, Some(CANDIDATE_LEASE_ID));
+    region
+        .engine
+        .renew_node_lease(Instant::now() + Duration::from_secs(60));
+
+    let catchup = RegionRequest::Catchup(RegionCatchupRequest {
+        set_writable: true,
+        candidate_lease_id: Some(candidate_lease_id),
+        ..Default::default()
+    });
+    region
+        .engine
+        .handle_request(region.region_id, catchup)
+        .await
+        .unwrap();
+
+    let repeat = candidate_lease_id == CANDIDATE_LEASE_ID;
+    assert_eq!(repeat, is_replaced(&region.engine, &mito_region));
+    let current = region.engine.get_region(region.region_id).unwrap();
+    assert!(current.is_writable());
+    assert_eq!(6, count_rows(&region.engine, region.region_id).await);
 }
 
 /// A catchup that names a source but no entry, on a region whose manifest is not published
