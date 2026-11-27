@@ -227,6 +227,7 @@ pub fn scanned_table_ids(plan: &LogicalPlan) -> BTreeSet<TableId> {
     let mut restricted = BTreeSet::new();
     let mut covered: BTreeMap<TableId, TableId> = BTreeMap::new();
     let mut base = BTreeSet::new();
+    let mut occurrences: BTreeMap<TableId, usize> = BTreeMap::new();
     let mut ambiguous = false;
     let traversal = plan.apply_with_subqueries(|node| {
         match node {
@@ -275,7 +276,9 @@ pub fn scanned_table_ids(plan: &LogicalPlan) -> BTreeSet<TableId> {
                     restricted.extend(scan_restrictions);
                 }
                 if let Some(table) = scanned_base_table(scan) {
-                    base.insert(table.table_info().table_id());
+                    let base_id = table.table_info().table_id();
+                    base.insert(base_id);
+                    *occurrences.entry(base_id).or_default() += 1;
                 }
             }
             _ => {}
@@ -283,6 +286,12 @@ pub fn scanned_table_ids(plan: &LogicalPlan) -> BTreeSet<TableId> {
         Ok(TreeNodeRecursion::Continue)
     });
     if traversal.is_err() || ambiguous {
+        return BTreeSet::new();
+    }
+    // Coverage is keyed by table id, but a restriction belongs to one scan occurrence. Two
+    // scans of the same physical table cannot be told apart here: covering the id would hide
+    // the unrestricted scan, so a restricted plan with a repeated base answers nothing.
+    if !restricted.is_empty() && occurrences.values().any(|count| *count > 1) {
         return BTreeSet::new();
     }
     let mut ids = restricted;
@@ -738,6 +747,41 @@ pub(crate) mod tests {
             BTreeSet::from([logical_id]),
             scanned_table_ids(&plan),
             "a restriction in the scan's filters is the read's identity too"
+        );
+    }
+
+    #[test]
+    fn test_scanned_table_ids_rejects_a_repeated_base_with_a_restriction() {
+        let restricted_source = provider_as_source(Arc::new(DfTableProviderAdapter::new(
+            metric_table_with_id(TABLE_ID),
+        )));
+        let restricted_scan = LogicalPlanBuilder::scan("t", restricted_source, None)
+            .unwrap()
+            .build()
+            .unwrap();
+        let restricted = LogicalPlanBuilder::new(restricted_scan)
+            .filter(col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME).eq(lit(TABLE_ID + 1)))
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let plain_source = provider_as_source(Arc::new(DfTableProviderAdapter::new(
+            metric_table_with_id(TABLE_ID),
+        )));
+        let plain = LogicalPlanBuilder::scan("t2", plain_source, None)
+            .unwrap()
+            .build()
+            .unwrap();
+        let plan = LogicalPlanBuilder::new(restricted)
+            .union(plain)
+            .unwrap()
+            .build()
+            .unwrap();
+
+        assert_eq!(
+            BTreeSet::new(),
+            scanned_table_ids(&plan),
+            "a restriction cannot cover one of two scans of the same physical table"
         );
     }
 
