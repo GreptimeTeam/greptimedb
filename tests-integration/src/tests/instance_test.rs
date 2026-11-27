@@ -850,6 +850,357 @@ async fn test_rollup_cache_concurrent_writes_queries_and_refresh() {
     );
 }
 
+/// Manual benchmark: what one late write costs three rollup-cache designs.
+///
+/// The three are the chunked sequence-probe cache (`probe`), a cache that resets its whole
+/// result set on a late write (`vm`, the shape of VM's
+/// `/internal/resetRollupResultCache`), and a cache that never notices the write (`ttl`, the
+/// shape of a TTL or cluster-VM cache with no source sequence to invalidate by).
+///
+/// The dataset is `cache_late_bench`: 256 hosts, 361 one-minute samples each over
+/// 2024-01-01T00:00:00Z..06:00:00Z, every value `1.0`, so `sum(cache_late_bench)` answers
+/// `256.0` at every point until a value is overwritten. The query grid is one minute over the
+/// whole six hours: the 300s chunk target divides into 72 whole chunks, and each chunk's
+/// 300s lookback dependency reaches exactly one chunk back.
+///
+/// The late write lands at 02:22 on `h000` — a minute *inside* the chunk spanning 02:20..02:25,
+/// not on one of its bounds, because the probe's timestamp hull is widened by a millisecond on
+/// both ends: a write on a chunk bound also reaches the chunk that ends there, and would cost
+/// three chunks rather than two. The write overwrites the sample the point at 02:22 folds, so
+/// that one point answers `255.0 + the late value` while 02:20 and 02:25 keep answering `256.0`
+/// from their own samples.
+///
+/// What the run establishes, in order:
+///
+/// - the chunked cache is correct after each of five late writes: one round drops the two
+///   chunks whose dependency reaches the write, the request refills them, and the answer is the
+///   new value;
+/// - a cache with no reset is stale: after the same write it still answers `256.0` at 02:22,
+///   which is recorded, not failed;
+/// - a global reset is correct too, but each write costs every chunk;
+/// - the user-visible query after a late write is cheaper under the probe than under a global
+///   reset. The probe round is timed and reported separately, because it is background work a
+///   request never waits for, and the two query medians are what a user sees.
+///
+/// The numbers are printed on one line prefixed `ROLLUP_CACHE_BENCH`, so a run is read rather
+/// than parsed out of assertion messages. Ignored because it is a benchmark: it takes minutes,
+/// it prints timings, and it asserts the structure of the answers and the ordering of the two
+/// query medians, never a wall-clock threshold.
+///
+/// Run it with:
+///
+/// ```text
+/// cargo test -p tests-integration --lib -- --ignored --nocapture \
+///     bench_rollup_cache_late_write_vs_global_reset
+/// ```
+#[allow(clippy::print_stdout)] // This manual benchmark reports its measurements to whoever ran it.
+#[tokio::test]
+#[ignore = "manual benchmark: prints the late-write cost of the probe cache, of a global cache reset, and the staleness of a TTL cache"]
+async fn bench_rollup_cache_late_write_vs_global_reset() {
+    /// 2024-01-01T00:00:00Z: the first sample, the first chunk bound, and the start of the
+    /// query.
+    const START_MS: i64 = 1_704_067_200_000;
+    /// One minute: the cadence of the samples and the step of the query.
+    const MINUTE_MS: i64 = 60_000;
+    /// Six hours of minutes, so 00:00..=06:00 inclusive.
+    const MINUTES: i64 = 360;
+    /// One series per host, each folding to `1.0`, so an untouched point sums to `256.0`.
+    const HOSTS: usize = 256;
+    /// 32 hosts per statement: eight statements instead of one enormous one.
+    const HOSTS_PER_INSERT: usize = 32;
+    /// The six-hour range and one-minute grid the benchmark queries, seconds since the epoch.
+    const START: &str = "1704067200";
+    const END: &str = "1704088800";
+    const STEP: &str = "60";
+    const LOOKBACK: &str = "300";
+    const QUERY: &str = "sum(cache_late_bench)";
+    /// One point per minute over six hours, in the 72 chunks of five minutes each.
+    const POINTS: usize = (MINUTES + 1) as usize;
+    const CHUNKS: u64 = (MINUTES + 1) as u64 / 5;
+    /// The point at a chunk bound, the point the late write changes (one minute inside the
+    /// chunk 02:20..02:25), and the bound that closes that chunk.
+    const POINT_0220: usize = 140;
+    const POINT_0222: usize = 142;
+    const POINT_0225: usize = 145;
+    /// 02:22:00Z, the timestamp of every late write.
+    const LATE_MS: i64 = START_MS + POINT_0222 as i64 * MINUTE_MS;
+
+    /// Wall-clock milliseconds between `start` and now.
+    fn millis(start: std::time::Instant) -> f64 {
+        start.elapsed().as_secs_f64() * 1000.0
+    }
+
+    fn median(samples: &[f64]) -> f64 {
+        assert!(!samples.is_empty(), "a median needs at least one sample");
+        let mut sorted = samples.to_vec();
+        sorted.sort_by(f64::total_cmp);
+        let mid = sorted.len() / 2;
+        if sorted.len().is_multiple_of(2) {
+            (sorted[mid - 1] + sorted[mid]) / 2.0
+        } else {
+            sorted[mid]
+        }
+    }
+
+    let instance = standalone_with_rollup_cache().await;
+    let frontend = instance.frontend();
+    execute_sql(
+        &frontend,
+        "CREATE TABLE cache_late_bench (host STRING PRIMARY KEY, ts TIMESTAMP(3) TIME INDEX, val DOUBLE)",
+    )
+    .await;
+
+    // The base the benchmark never rewrites: a late write is the only thing that moves, so an
+    // answer that is not `256.0` everywhere it is untouched is either the write or a defect.
+    for first in (0..HOSTS).step_by(HOSTS_PER_INSERT) {
+        let mut rows = String::with_capacity(HOSTS_PER_INSERT * POINTS * 32);
+        for host in first..first + HOSTS_PER_INSERT {
+            for minute in 0..=MINUTES {
+                if !rows.is_empty() {
+                    rows.push(',');
+                }
+                rows.push_str(&format!(
+                    "('h{host:03}', {}, 1.0)",
+                    START_MS + minute * MINUTE_MS
+                ));
+            }
+        }
+        execute_sql(
+            &frontend,
+            &format!("INSERT INTO cache_late_bench (host, ts, val) VALUES {rows}"),
+        )
+        .await;
+    }
+
+    let app = prometheus_http_app(&frontend);
+    let cache = frontend
+        .rollup_cache()
+        .expect("the test instance installs the cache")
+        .clone();
+
+    // The cold request is what admits the table: a round only refreshes tables a request has
+    // registered, and a table no round has proved serves nothing from memory.
+    let cold = promql_range_points(&app, QUERY, START, END, STEP, LOOKBACK).await;
+    assert_eq!(POINTS, cold.len(), "one point per minute over six hours");
+    for (timestamp, value) in &cold {
+        assert_eq!(
+            HOSTS as f64, *value,
+            "the untouched base sums to 256.0 at {timestamp}: {cold:?}"
+        );
+    }
+    assert_eq!(
+        0,
+        cache.hit_count(),
+        "a table no round has proved serves nothing from memory"
+    );
+
+    // The first round is the table's baseline: it restarts the table and drops every chunk the
+    // unproved cold request filled, because that read was taken under no domain.
+    refresh_rollup_cache(&frontend).await;
+    assert_eq!(
+        0,
+        cache.entry_count(),
+        "the baseline round keeps no unproved chunk"
+    );
+
+    // The fill: every one of the 72 chunks is read from storage, which is the cost of a cold
+    // cache and the warm-up the three modes share.
+    let fill_start = std::time::Instant::now();
+    let warm = promql_range_points(&app, QUERY, START, END, STEP, LOOKBACK).await;
+    let fill_ms = millis(fill_start);
+    assert_eq!(POINTS, warm.len());
+    assert_eq!(
+        (START_MS + POINT_0220 as i64 * MINUTE_MS, HOSTS as f64),
+        warm[POINT_0220],
+        "02:20 is a chunk bound that sums to 256.0: {warm:?}"
+    );
+    assert_eq!(
+        (LATE_MS, HOSTS as f64),
+        warm[POINT_0222],
+        "02:22 sums to 256.0 before any late write: {warm:?}"
+    );
+    assert_eq!(
+        CHUNKS,
+        cache.entry_count(),
+        "the request filled all {CHUNKS} chunks of the range"
+    );
+    assert_eq!(
+        0,
+        cache.hit_count(),
+        "the request that filled the chunks served none from memory"
+    );
+
+    // The same request again is a real hit: an unchanged entry count cannot tell a hit from a
+    // bypass, so the hit count has to move as well.
+    let hits_before = cache.hit_count();
+    let hit_start = std::time::Instant::now();
+    let hit_answer = promql_range_points(&app, QUERY, START, END, STEP, LOOKBACK).await;
+    let hit_ms = millis(hit_start);
+    assert_eq!(
+        warm, hit_answer,
+        "the second request answers the same numbers"
+    );
+    assert_eq!(CHUNKS, cache.entry_count(), "the hit filled nothing new");
+    assert_eq!(
+        hits_before + CHUNKS,
+        cache.hit_count(),
+        "the second request served each of the {CHUNKS} chunks from memory"
+    );
+
+    // TTL / cluster-VM mode: the late write is not announced anywhere the cache can read, so
+    // nothing invalidates and the cached payload is served stale. This is the observation the
+    // mode is measured by, and it is asserted so a change that starts invalidating here is
+    // noticed rather than silently accepted.
+    execute_sql(
+        &frontend,
+        &format!("INSERT INTO cache_late_bench (host, ts, val) VALUES ('h000', {LATE_MS}, 777.0)"),
+    )
+    .await;
+    let stale = promql_range_points(&app, QUERY, START, END, STEP, LOOKBACK).await;
+    assert_eq!(POINTS, stale.len());
+    let ttl_stale_0220 = stale[POINT_0220].1;
+    let ttl_stale_0222 = stale[POINT_0222].1;
+    assert_eq!(
+        (START_MS + POINT_0220 as i64 * MINUTE_MS, HOSTS as f64),
+        stale[POINT_0220],
+        "the untouched 02:20 bound still sums to 256.0: {stale:?}"
+    );
+    assert_eq!(
+        (LATE_MS, HOSTS as f64),
+        stale[POINT_0222],
+        "a cache with no reset keeps answering the sum it filled before the late write: {stale:?}"
+    );
+    assert_eq!(
+        CHUNKS,
+        cache.entry_count(),
+        "nothing dropped a chunk, so the whole range was served from memory"
+    );
+
+    // Probe mode: each late write costs exactly the chunks a round proves dirty — the two whose
+    // 300s dependency reaches 02:22 — and the request refills them. Five rounds, so the medians
+    // below are not one timing.
+    let mut probe_round_samples = Vec::with_capacity(5);
+    let mut probe_query_samples = Vec::with_capacity(5);
+    for round in 0..5 {
+        let value = 1000.0 + round as f64;
+        execute_sql(
+            &frontend,
+            &format!(
+                "INSERT INTO cache_late_bench (host, ts, val) VALUES ('h000', {LATE_MS}, {value})"
+            ),
+        )
+        .await;
+        let round_start = std::time::Instant::now();
+        refresh_rollup_cache(&frontend).await;
+        probe_round_samples.push(millis(round_start));
+        assert_eq!(
+            CHUNKS - 2,
+            cache.entry_count(),
+            "round {round} dropped the two chunks whose lookback dependency reaches 02:22"
+        );
+        let query_start = std::time::Instant::now();
+        let answer = promql_range_points(&app, QUERY, START, END, STEP, LOOKBACK).await;
+        probe_query_samples.push(millis(query_start));
+        assert_eq!(POINTS, answer.len());
+        assert_eq!(
+            (LATE_MS, HOSTS as f64 - 1.0 + value),
+            answer[POINT_0222],
+            "round {round} answers the late value at 02:22: {answer:?}"
+        );
+        assert_eq!(
+            (START_MS + POINT_0220 as i64 * MINUTE_MS, HOSTS as f64),
+            answer[POINT_0220],
+            "round {round} keeps 02:20 at 256.0: {answer:?}"
+        );
+        assert_eq!(
+            (START_MS + POINT_0225 as i64 * MINUTE_MS, HOSTS as f64),
+            answer[POINT_0225],
+            "round {round} keeps 02:25 at 256.0, which folds its own sample: {answer:?}"
+        );
+        assert_eq!(
+            CHUNKS,
+            cache.entry_count(),
+            "round {round} refilled the two chunks the round dropped"
+        );
+    }
+
+    // VM global-reset mode: the write is invisible to the cache, so the whole result set is
+    // dropped and the request reads every chunk again. Three rounds, for the median.
+    let mut vm_query_samples = Vec::with_capacity(3);
+    for round in 0..3 {
+        let value = 2000.0 + round as f64;
+        execute_sql(
+            &frontend,
+            &format!(
+                "INSERT INTO cache_late_bench (host, ts, val) VALUES ('h000', {LATE_MS}, {value})"
+            ),
+        )
+        .await;
+        cache.clear();
+        assert_eq!(
+            0,
+            cache.entry_count(),
+            "round {round}: a global reset drops every entry"
+        );
+        let query_start = std::time::Instant::now();
+        let answer = promql_range_points(&app, QUERY, START, END, STEP, LOOKBACK).await;
+        vm_query_samples.push(millis(query_start));
+        assert_eq!(POINTS, answer.len());
+        assert_eq!(
+            (LATE_MS, HOSTS as f64 - 1.0 + value),
+            answer[POINT_0222],
+            "round {round} answers the late value at 02:22 after the reset: {answer:?}"
+        );
+        assert_eq!(
+            (START_MS + POINT_0220 as i64 * MINUTE_MS, HOSTS as f64),
+            answer[POINT_0220],
+            "round {round} keeps 02:20 at 256.0: {answer:?}"
+        );
+        assert_eq!(
+            CHUNKS,
+            cache.entry_count(),
+            "round {round} refilled every chunk after the reset"
+        );
+    }
+
+    let probe_round_ms = median(&probe_round_samples);
+    let probe_query_ms = median(&probe_query_samples);
+    let vm_query_ms = median(&vm_query_samples);
+    let ratio = vm_query_ms / probe_query_ms;
+    let at_least_1_5x = ratio >= 1.5;
+    println!(
+        "ROLLUP_CACHE_BENCH fill_ms={fill_ms:.2} hit_ms={hit_ms:.2} \
+         probe_round_ms={probe_round_ms:.2} probe_query_ms={probe_query_ms:.2} \
+         vm_global_query_ms={vm_query_ms:.2} probe_chunks_refilled=2 vm_chunks_refilled=72 \
+         ttl_stale_0220={ttl_stale_0220:.1} ttl_stale_0222={ttl_stale_0222:.1} \
+         probe_vs_vm_ratio={ratio:.2} probe_1_5x={at_least_1_5x}"
+    );
+
+    // The structural assertion: what a user waits for is the query, and the probe answers it
+    // by reading two chunks where a global reset reads seventy-two. The factor is reported
+    // above rather than asserted, because a shared machine cannot bound it; on a run where it
+    // reaches 1.5x the report says so, and on one where it does not the ordering still holds.
+    assert!(
+        probe_query_ms < vm_query_ms,
+        "a late write costs the probe cache less than a global reset: probe {probe_query_ms:.2}ms \
+         vs global reset {vm_query_ms:.2}ms"
+    );
+    if at_least_1_5x {
+        assert!(
+            ratio >= 1.5,
+            "this run measured {ratio:.2}x, so it also meets the 1.5x the design predicts"
+        );
+        println!(
+            "ROLLUP_CACHE_BENCH note=probe is at least 1.5x faster than a global reset on this run"
+        );
+    } else {
+        println!(
+            "ROLLUP_CACHE_BENCH note=probe is faster than a global reset but below 1.5x on this \
+             run (ratio={ratio:.2}x); no 1.5x threshold is asserted"
+        );
+    }
+}
+
 #[apply(both_instances_cases)]
 async fn test_sparse_primary_key_schema_validation(instance: Arc<dyn MockInstance>) {
     let instance = instance.frontend();

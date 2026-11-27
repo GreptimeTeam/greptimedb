@@ -1382,6 +1382,27 @@ impl RollupCache {
         self.hits.load(Ordering::SeqCst)
     }
 
+    /// Drops every cached chunk, keeping each source table's readiness, cursors and
+    /// watermarks exactly as they are.
+    ///
+    /// This is a **global data reset, not a selective invalidation**: it empties the whole
+    /// entry map whatever source table, region, sequence or chunk each entry belongs to, so
+    /// the next request fills what it reads again. Nothing a round proved is forgotten — the
+    /// tables stay registered and proved, their cursors stay committed — which is what makes
+    /// it the model of a cache that resets its results wholesale (VM's
+    /// `/internal/resetRollupResultCache`) rather than one that invalidates by source
+    /// sequence: every late write costs the entire cache, not the chunks the write reaches.
+    ///
+    /// A benchmark uses it as the baseline the selective probe is measured against;
+    /// production reads nothing of the sort, so it is not part of the cache's surface.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn clear(&self) {
+        self.entries.invalidate_all();
+        // Moka applies an invalidation lazily, so make it visible to the
+        // [`Self::entry_count`] a test reads right after this.
+        self.entries.run_pending_tasks();
+    }
+
     /// How many query identities `table` still tracks.
     ///
     /// Tests state with it that a query nothing keeps is reclaimed and one with a resident
