@@ -270,19 +270,19 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   (`handle_leader_lease_wait_ended`) to schedule the flushes the wait deferred and, only if the
   region is then a writable leader, start a compaction. The missing indexes, the refused index
   build retries and the backfilled metadata wait in `deferred_lease_work`, which the worker
-  sweeps after each batch (`sweep_deferred_lease_work`). A catchup of a waiting
-  region with the candidate lease id of the catchup that promoted it catches it up again into
-  an unregistered replacement while the region stays registered,
-  demoted unless it is in a transient leader state. The replacement replaces it only if the
-  replay succeeds, the region took no write and made no commit meanwhile and, for a catchup that
-  makes it writable, the replacement's catchup commit succeeds; otherwise the region keeps its
-  memtable for the next Leader lease (`catch_up_again`, `handle_caught_up_again`); the datanode
-  upgrade handler sends that catchup unless `RegionEngine::is_confirmed_leader` is true, so an
-  engine wrapping mito must implement that method from mito's answers (the metric engine requires
-  both regions of the pair). Any other catchup of a waiting region, as one of a migration after
-  a rolled-back one, takes the path of a region that waits for none, after asking its tail replay
-  to end. A Follower lease that carries a `candidate_lease_id` leaves a waiting
-  region alone (`ManifestContext::demote_candidate`); other Follower leases demote it.
+  sweeps after each batch (`sweep_deferred_lease_work`). A catchup of a waiting region with the
+  candidate lease id of the catchup that promoted it catches it up again into an unregistered
+  replacement while the region stays registered, demoted unless it is in a transient leader state.
+  The replacement replaces it only if the replay succeeds, the region took no write and made no
+  commit meanwhile and, for a catchup that makes it writable, the replacement's catchup commit
+  succeeds; otherwise the region keeps its memtable for the next Leader lease (`catch_up_again`,
+  `handle_caught_up_again`); the datanode upgrade handler sends that catchup unless
+  `RegionEngine::is_confirmed_leader` is true, so an engine wrapping mito must implement that
+  method from mito's answers (the metric engine requires both regions of the pair). Any other
+  catchup of a waiting region, as one of a migration after a rolled-back one or one without an id,
+  takes the path of a region that waits for none; after the takeover check, it asks the region's
+  tail replay to end. A Follower lease that carries a `candidate_lease_id` leaves a waiting region
+  alone (`ManifestContext::demote_candidate`); other Follower leases demote it.
 - The latest lease each region received (`GrantedLeases` in `lease.rs`) lives outside the
   region instance, so a reopen during catchup keeps it. Every path that removes a region from
   a worker's region map must also remove its record and its deferred lease work:

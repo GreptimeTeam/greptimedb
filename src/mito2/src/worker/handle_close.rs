@@ -58,7 +58,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         }
 
         // The refusal and the flush decision use one snapshot of the state, so a concurrent role
-        // change cannot skip both.
+        // change cannot skip both. A catchup that began on a region demoted it, so after a refused
+        // one it is a Follower: a close with `flush_on_close` is refused, and any other close drops
+        // its rows written without the WAL.
         let needs_flush = close_needs_flush(&region, &request);
         let state = region.state();
         if request.flush_on_close && needs_flush && !state.is_flushable() {
@@ -73,9 +75,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             // A region that awaits its Leader lease holds rows that exist nowhere else only if
             // it was written to, which happens only after it was routed to; a close, such as the
             // one of a shutdown, must not drop them. It gives up the role as a downgrade does, so
-            // its flush commits under the downgrade's checks. A catchup that began on the region
-            // demoted it, so after a refused one it is a Follower, which does not flush: its rows
-            // written without the WAL are dropped.
+            // its flush commits under the downgrade's checks.
             if region.is_writable() && region.manifest_ctx.awaits_leader_lease() {
                 region.manifest_ctx.begin_downgrade(region_id);
             }

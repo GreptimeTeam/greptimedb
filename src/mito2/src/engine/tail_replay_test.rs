@@ -4712,7 +4712,7 @@ async fn test_takeover_of_region_awaiting_another_promotion(#[case] source_write
     region.flush_and_demote().await;
     region.write_handed_over_remote_rows().await;
     let first_bound = region.remote_listed_bound().await;
-    // The replay of the second takeover's tails commits only once the test reads them.
+    // The replay of the second takeover's tails commits only once `hold_from(0)` releases it.
     region.listener.hold_from(2);
     region.take_over_granting(CANDIDATE_LEASE_ID).await.unwrap();
     // The first takeover's replay waits for its Leader lease.
@@ -4776,7 +4776,7 @@ async fn test_handover_of_region_awaiting_another_promotion(
     let region = TestRegion::new("handover-another-promotion", true, None).await;
     region.flush_and_demote().await;
     let last = region.write_handed_over_remote_rows().await;
-    // The replay of the second handover's tail commits only once the test reads it.
+    // The replay of the second handover's tail commits only once `hold_from(0)` releases it.
     region.listener.hold_from(2);
     region
         .catchup_from(last, Some(REMOTE_NODE_ID))
@@ -4838,7 +4838,8 @@ async fn test_handover_of_region_awaiting_another_promotion(
 /// A catchup that is not a repeat reaches a region whose manifest is not published conditionally
 /// and that awaits its Leader lease: it takes the path of a region that awaits none, which
 /// replaces the region only if it must reopen it, here for rows written after the promotion,
-/// whose WAL it replays, instead of catching it up again.
+/// whose WAL it replays, instead of catching it up again. A repeat catches it up again into a
+/// replacement.
 #[rstest]
 #[case::repeat(Some(CANDIDATE_LEASE_ID), Some(CANDIDATE_LEASE_ID), false)]
 #[case::another_migration(Some(CANDIDATE_LEASE_ID), Some(CANDIDATE_LEASE_ID + 1), false)]

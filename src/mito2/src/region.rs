@@ -2511,9 +2511,10 @@ impl ManifestContext {
 
     /// Begins a catchup with `candidate_lease_id` unless the region is writable (a writable or
     /// staging leader, as [MitoRegion::is_writable]) and does not
-    /// [await its Leader lease](Self::awaits_leader_lease), and returns which promotion's Leader
-    /// lease the region awaits, None if it begins none. Until the catchup ends, Leader leases do
-    /// not promote the region and end no wait, see [Self::promote_after_catchup] and
+    /// [await its Leader lease](Self::awaits_leader_lease), and returns whether the region awaits
+    /// its Leader lease and, if so, whether the catchup repeats the catchup that promoted it
+    /// ([AwaitedPromotion]), None if it begins none. Until the catchup ends, Leader leases do not
+    /// promote the region and end no wait, see [Self::promote_after_catchup] and
     /// [Self::end_catchup]; the caller ends it on every path. A writable region is demoted to
     /// Follower and ignores the Leader leases sent before. A lease that ends the wait of a writable
     /// region holds the same lock.
@@ -2927,8 +2928,9 @@ struct PromotionFence {
     /// Whether the region was stopped (closed, dropped or its worker cleaned up), so no promotion
     /// applies. The manifest manager also knows it, but a promotion decides under this lock only.
     stopped: bool,
-    /// The candidate lease id of the catchup whose promotion the region last took, which is also
-    /// the promotion whose Leader lease it awaits.
+    /// The candidate lease id of the catchup that last promoted the region;
+    /// [ManifestContext::begin_catchup] reads it only while the region awaits that promotion's
+    /// Leader lease.
     promoted_by: Option<u64>,
 }
 
@@ -2936,7 +2938,7 @@ struct PromotionFence {
 /// the region awaits, see [ManifestContext::begin_catchup].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AwaitedPromotion {
-    /// The region awaited no Leader lease.
+    /// The region awaits no Leader lease.
     NotAwaiting,
     /// The catchup carries the candidate lease id of the catchup that promoted the region, so it
     /// repeats that migration's.
