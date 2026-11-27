@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use catalog::CatalogManagerRef;
@@ -25,12 +25,14 @@ use session::context::{QueryContext, QueryContextRef};
 use snafu::ResultExt;
 use table::TableRef;
 use table::dist_table::DistTable;
+use table::metadata::TableId;
 pub use table::metadata::TableType;
 use table::table::PartitionRules;
 use table::table::adapter::DfTableProviderAdapter;
 use table::table_name::TableName;
 
 use crate::error::{CatalogSnafu, Result};
+use crate::promql::planner::table_id_restriction;
 
 struct TableNamesExtractAndRewriter {
     pub(crate) table_names: HashSet<TableName>,
@@ -204,6 +206,57 @@ fn scanned_base_table(scan: &TableScan) -> Option<TableRef> {
     (table.table_type() == TableType::Base).then_some(table)
 }
 
+/// The ids of the catalog tables `plan` reads, as the identity a caller validating the read has
+/// to see.
+///
+/// A metric logical table is not scanned under its own name: both routes read the physical table
+/// and state which logical table the read stands for in a `__table_id = <id>` restriction — in a
+/// filter above the scan in the existing route, and in the scan's own filters in the native one.
+/// That id is the logical table's own, which is the identity a caller validating against the
+/// catalog must see, and never the id of the physical table the scan below it happens to be. A
+/// restriction therefore wins over every scan: a plan that states one names the tables it reads
+/// through it.
+///
+/// Only a plan stating no restriction at all falls back to the ids of the base tables its scans
+/// hold. A scan of an adapter, or of a table that is not a base table, contributes nothing,
+/// because it reads no catalog table a caller could validate.
+///
+/// Answering nothing is the caller's "no identity known": a traversal that cannot finish would
+/// otherwise report a partial set, which names tables the plan does not read.
+pub fn scanned_table_ids(plan: &LogicalPlan) -> BTreeSet<TableId> {
+    let mut restricted = BTreeSet::new();
+    let mut base = BTreeSet::new();
+    let traversal = plan.apply_with_subqueries(|node| {
+        match node {
+            LogicalPlan::Filter(filter) => {
+                if let Some(table_id) = table_id_restriction(&filter.predicate) {
+                    restricted.insert(table_id);
+                }
+            }
+            LogicalPlan::TableScan(scan) => {
+                for filter in &scan.filters {
+                    if let Some(table_id) = table_id_restriction(filter) {
+                        restricted.insert(table_id);
+                    }
+                }
+                if let Some(table) = scanned_base_table(scan) {
+                    base.insert(table.table_info().table_id());
+                }
+            }
+            _ => {}
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    if traversal.is_err() {
+        return BTreeSet::new();
+    }
+    if restricted.is_empty() {
+        base
+    } else {
+        restricted
+    }
+}
+
 fn has_same_partition_columns(left: &TableRef, right: &TableRef) -> bool {
     left.table_info()
         .meta
@@ -271,6 +324,7 @@ pub(crate) mod tests {
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::{ColumnSchema, Schema as TableSchema};
     use session::context::QueryContextBuilder;
+    use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
     use table::test_util::table_info::test_table_info;
 
     use super::*;
@@ -523,6 +577,93 @@ pub(crate) mod tests {
         assert_eq!(original.projected_schema, refreshed.projected_schema);
         assert_eq!(original.filters, refreshed.filters);
         assert_eq!(original.fetch, refreshed.fetch);
+    }
+
+    #[test]
+    fn test_scanned_table_ids_falls_back_to_the_scanned_base_table() {
+        let source = provider_as_source(Arc::new(DfTableProviderAdapter::new(partitioned_table(
+            &["a"],
+            vec![],
+            &[],
+        ))));
+        let plan = LogicalPlanBuilder::scan_with_filters_fetch(
+            "t",
+            source,
+            None,
+            vec![col("a").gt(lit("x"))],
+            None,
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+
+        assert_eq!(
+            BTreeSet::from([TABLE_ID]),
+            scanned_table_ids(&plan),
+            "an ordinary read is the base table it scans"
+        );
+    }
+
+    #[test]
+    fn test_scanned_table_ids_reports_the_logical_table_of_a_restriction() {
+        // The metric rewrite scans the physical table and states which logical table the read
+        // stands for in a `__table_id = <logical id>` restriction above the scan, so the scan's
+        // own table is not the identity of the read.
+        let schema = Schema::new(vec![
+            Field::new(DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DataType::UInt32, true),
+            Field::new("a", DataType::Utf8, true),
+        ]);
+        let source = Arc::new(LogicalTableSource::new(SchemaRef::new(schema)));
+        let logical_id: u32 = TABLE_ID + 1;
+        let plan = LogicalPlanBuilder::scan("t", source, None)
+            .unwrap()
+            .filter(
+                col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
+                    .eq(lit(logical_id))
+                    .and(col("a").gt(lit("x"))),
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+
+        assert_eq!(
+            BTreeSet::from([logical_id]),
+            scanned_table_ids(&plan),
+            "a metric read names its logical table, never the physical table scanned below it"
+        );
+    }
+
+    #[test]
+    fn test_scanned_table_ids_reads_the_restriction_of_a_scan_filter() {
+        // The native route keeps the same `__table_id` restriction in the scan's own filters
+        // instead of a filter above it, and a scan of an adapter contributes no id of its own,
+        // so the restriction is the whole identity of the read.
+        let schema = Schema::new(vec![
+            Field::new(DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DataType::UInt32, true),
+            Field::new("a", DataType::Utf8, true),
+        ]);
+        let source = Arc::new(LogicalTableSource::new(SchemaRef::new(schema)));
+        let logical_id: u32 = TABLE_ID + 1;
+        let plan = LogicalPlanBuilder::scan_with_filters_fetch(
+            "t",
+            source,
+            None,
+            vec![
+                col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
+                    .eq(lit(logical_id))
+                    .and(col("a").gt(lit("x"))),
+            ],
+            None,
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+
+        assert_eq!(
+            BTreeSet::from([logical_id]),
+            scanned_table_ids(&plan),
+            "a restriction in the scan's filters is the read's identity too"
+        );
     }
 
     #[tokio::test]

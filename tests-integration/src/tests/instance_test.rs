@@ -194,8 +194,8 @@ async fn test_rollup_cache_end_to_end_overwrites() {
     );
 
     // One background round proves the table. Its cursors start at sequence zero, so its
-    // delta covers every row the table has ever had, and the chunks the unproved request
-    // filled are dropped rather than served under a proof nothing read.
+    // delta covers every row the table has ever had, and the cold request filled nothing in
+    // the first place: a fill of an unproved table is refused rather than stored.
     refresh_rollup_cache(&frontend).await;
     assert_eq!(
         0,
@@ -593,7 +593,8 @@ async fn test_rollup_cache_metric_logical_table() {
         "a table no round has proved serves nothing from memory"
     );
 
-    // One round proves the logical table, and drops what the unproved request filled.
+    // One round proves the logical table; the cold request above filled nothing, because a
+    // fill of an unproved table is refused.
     refresh_rollup_cache(&frontend).await;
     assert_eq!(
         0,
@@ -632,8 +633,8 @@ async fn test_rollup_cache_metric_logical_table() {
     );
 
     // A second logical table over the same physical table answers its own rows and shares
-    // nothing: its chunks are filled under its own identity, and no entry of the first
-    // table answered any of its points.
+    // nothing. Nothing of it is stored yet either: no round has proved it, so a fill of it is
+    // refused like any other unproved table's, even though it answered every point.
     let other_first =
         promql_range_points(&app, "sum(cache_metric_other)", "900", "1500", "60", "60").await;
     assert_eq!(
@@ -641,9 +642,9 @@ async fn test_rollup_cache_metric_logical_table() {
         "the second logical table answers its own values"
     );
     assert_eq!(
-        filled * 2,
+        filled,
         cache.entry_count(),
-        "the second logical table filled the same chunks under its own identity"
+        "the second logical table's unproved fills were refused, so only the first table's chunks are resident"
     );
     assert_eq!(
         filled,
@@ -652,12 +653,13 @@ async fn test_rollup_cache_metric_logical_table() {
     );
 
     // The round that proves the second table is quiet for the first, so it keeps the first
-    // table's chunks and drops only the second table's unproved fills.
+    // table's chunks; the second table never filled anything, because its fills were refused
+    // while it was unproved.
     refresh_rollup_cache(&frontend).await;
     assert_eq!(
         filled,
         cache.entry_count(),
-        "the round dropped the second table's unproved fills and kept the first table's chunks"
+        "the round kept the first table's chunks and stored nothing of the second"
     );
 
     let other_filled_answer =
@@ -756,12 +758,29 @@ async fn test_rollup_cache_concurrent_writes_queries_and_refresh() {
         .expect("the test instance installs the cache")
         .clone();
 
-    // Prove the table and fill its two five-minute chunks before the race, so the
-    // concurrent requests start from a warm cache instead of all filling at once.
+    // Warm the cache before the race: a cold request admits the table (and fills nothing,
+    // because no round has proved it yet), one round proves it, and the request after that
+    // really fills its two five-minute chunks. The concurrent requests then start from a warm
+    // cache instead of all filling at once.
+    let cold = promql_range_points(&app, "sum(cache_racy)", "900", "1500", "60", "60").await;
+    assert_answer(&cold, Some(1.0));
+    assert_eq!(
+        0,
+        cache.hit_count(),
+        "a table no round has proved serves nothing from memory"
+    );
     refresh_rollup_cache(&frontend).await;
+    assert_eq!(
+        0,
+        cache.entry_count(),
+        "the round proved the table and kept nothing of the cold request"
+    );
     let initial = promql_range_points(&app, "sum(cache_racy)", "900", "1500", "60", "60").await;
     assert_answer(&initial, Some(1.0));
-    assert!(cache.entry_count() > 0, "the warm-up filled the two chunks");
+    assert!(
+        cache.entry_count() > 0,
+        "the warm-up filled the two chunks: a cold fill is refused, only the request after the round fills"
+    );
 
     let barrier = Arc::new(tokio::sync::Barrier::new(3));
     let writer = {
@@ -994,8 +1013,8 @@ async fn bench_rollup_cache_late_write_vs_global_reset() {
         "a table no round has proved serves nothing from memory"
     );
 
-    // The first round is the table's baseline: it restarts the table and drops every chunk the
-    // unproved cold request filled, because that read was taken under no domain.
+    // The first round is the table's baseline: it restarts the table and commits its cursors.
+    // The cold request filled nothing, because a fill of an unproved table is refused.
     refresh_rollup_cache(&frontend).await;
     assert_eq!(
         0,

@@ -89,6 +89,7 @@ use query::QueryEngineRef;
 use query::metrics::{OnDone, terminal_recordbatch_metrics_from_plan};
 use query::options::FLOW_RETURN_REGION_SEQ;
 use query::parser::{PromQuery, QueryStatement};
+use query::plan::scanned_table_ids;
 use query::promql::window::windowed_source_table;
 use query::query_engine::DescribeResult;
 use query::query_engine::options::{QueryOptions, validate_catalog_and_schema};
@@ -121,6 +122,7 @@ use sql::util::{
     extract_tql_exprs_from_statement,
 };
 use sqlparser::ast::{AnalyzeFormat, ObjectName};
+use table::metadata::TableId;
 use tracing::Span;
 
 use crate::error::{
@@ -1985,7 +1987,10 @@ impl Instance {
     ///   [`Instance::windowed_expr_is_bare_selector`].
     ///
     /// The request path never probes a source sequence: whether the table may be
-    /// served comes from [`RollupCache::admit`], which is bookkeeping only.
+    /// served comes from [`RollupCache::admit`], which is bookkeeping only. It does read the
+    /// id of the table incarnation the statement names, because a chunk is keyed by the table
+    /// that produced it and not merely by its name; a request that cannot resolve it keeps its
+    /// original plan.
     ///
     /// A statement that records PromQL warnings or infos does not bypass: the
     /// messages of a chunk travel with its rows
@@ -2040,8 +2045,11 @@ impl Instance {
         if Self::windowed_expr_is_bare_selector(&eval_stmt.expr) {
             return Ok(None);
         }
+        let Some(table_id) = self.rollup_source_table_id(eval_stmt, query_ctx).await else {
+            return Ok(None);
+        };
         let Some(identity) =
-            Self::range_query_identity(query, eval_stmt, alias.clone(), plan, query_ctx)
+            Self::range_query_identity(query, eval_stmt, alias.clone(), plan, query_ctx, table_id)
         else {
             return Ok(None);
         };
@@ -2159,12 +2167,38 @@ impl Instance {
         }
     }
 
+    /// The id of the table incarnation `eval_stmt` reads, or [`None`] when it cannot be
+    /// resolved.
+    ///
+    /// The id is what keys a chunk to the table that produced it: a metric logical table
+    /// rebuilt under its own name keeps the name and moves its id, so a request that cannot
+    /// name the incarnation it reads must not use the cache at all — a name alone would let it
+    /// answer with another table's data.
+    async fn rollup_source_table_id(
+        &self,
+        eval_stmt: &EvalStmt,
+        query_ctx: &QueryContextRef,
+    ) -> Option<TableId> {
+        let source_table = windowed_source_table(&eval_stmt.expr).ok()?;
+        self.catalog_manager
+            .table_id(
+                query_ctx.current_catalog(),
+                &query_ctx.current_schema(),
+                source_table,
+                Some(query_ctx.as_ref()),
+            )
+            .await
+            .ok()
+            .flatten()
+    }
+
     fn range_query_identity(
         query: &PromQuery,
         eval_stmt: &EvalStmt,
         alias: Option<String>,
         plan: &LogicalPlan,
         query_ctx: &QueryContextRef,
+        table_id: TableId,
     ) -> Option<QueryIdentity> {
         Some(QueryIdentity {
             tenant: query_ctx.current_user().username().to_string(),
@@ -2172,6 +2206,7 @@ impl Instance {
             schema: query_ctx.current_schema(),
             query: query.query.clone(),
             source_table: windowed_source_table(&eval_stmt.expr).ok()?.to_string(),
+            table_id,
             step_ms: i64::try_from(eval_stmt.interval.as_millis()).ok()?,
             lookback_ms: i64::try_from(eval_stmt.lookback_delta.as_millis()).ok()?,
             route: plan_route(plan),
@@ -2295,6 +2330,12 @@ impl WindowExecutor for StatementWindowExecutor<'_> {
             .await
             .map_err(BoxedError::new)
             .context(ExecuteQuerySnafu)?;
+        // The tables this window's own plan reads, taken from the plan before it is executed
+        // and before its sort is removed. A window is planned from scratch, so planning it can
+        // resolve another incarnation of the source table than the request was admitted for —
+        // a metric logical table rebuilt under its name keeps the name and moves its id — and a
+        // payload read from the other one must not be published under the admitted one's key.
+        let source_table_ids = scanned_table_ids(&plan);
         // The cached path answers an unordered result only, and its spans are
         // concatenated in time order, which the sort would only undo.
         let plan = promql::remove_output_sort(plan);
@@ -2347,6 +2388,7 @@ impl WindowExecutor for StatementWindowExecutor<'_> {
             rows,
             annotations: CachedAnnotations::new(warnings, infos),
             read_through,
+            source_table_ids,
         })
     }
 }
@@ -3999,17 +4041,16 @@ mod tests {
     fn proved(cache: &crate::query_cache::RollupCache) {
         use std::collections::BTreeMap;
 
-        use crate::query_cache::{DirtySpan, SourceTable};
+        use crate::query_cache::{DirtySpan, SourceTable, TableProof};
 
         cache.record_refresh(
-            &SourceTable::new("greptime", "public", "cpu"),
-            BTreeMap::from([(1, 1)]),
-            // No test moves the schema under a table it proves.
-            0,
-            // Nor rebuilds it under its own name.
-            1024,
-            DirtySpan::Nothing,
-            Instant::now(),
+            &SourceTable::new("greptime", "public", "cpu", 1024),
+            TableProof {
+                cursors: BTreeMap::from([(1, 1)]),
+                // No test moves the schema under a table it proves.
+                source_version: 0,
+                dirty: DirtySpan::Nothing,
+            },
         );
     }
 
@@ -4036,6 +4077,9 @@ mod tests {
         }
     }
 
+    /// The id of the table every identity test reads.
+    const TABLE_ID: TableId = 1024;
+
     #[test]
     fn range_query_identity_uses_source_from_the_statement_across_sliding_windows() {
         let mut query = metric_range_query("sum(rate(cpu[5m]))");
@@ -4048,7 +4092,7 @@ mod tests {
         };
         let context = test_query_ctx(1);
         let plan = LogicalPlanBuilder::empty(false).build().unwrap();
-        let first = Instance::range_query_identity(&query, &stmt, None, &plan, &context)
+        let first = Instance::range_query_identity(&query, &stmt, None, &plan, &context, TABLE_ID)
             .expect("the expression names one admitted table");
         assert_eq!(first.source_table, "cpu");
 
@@ -4057,17 +4101,50 @@ mod tests {
         let mut sliding = stmt.clone();
         sliding.start += Duration::from_secs(300);
         sliding.end += Duration::from_secs(300);
-        let second = Instance::range_query_identity(&query, &sliding, None, &plan, &context)
-            .expect("the sliding expression names the same table");
+        let second =
+            Instance::range_query_identity(&query, &sliding, None, &plan, &context, TABLE_ID)
+                .expect("the sliding expression names the same table");
         assert_eq!(first, second);
         assert_eq!(second.source_table, "cpu");
 
         // The statement expression, not the original query text, is authoritative.
         sliding.expr = promql_parser::parser::parse("sum(rate(memory[5m]))").unwrap();
-        let other = Instance::range_query_identity(&query, &sliding, None, &plan, &context)
-            .expect("the statement names a table");
+        let other =
+            Instance::range_query_identity(&query, &sliding, None, &plan, &context, TABLE_ID)
+                .expect("the statement names a table");
         assert_eq!(other.source_table, "memory");
         assert_ne!(first, other);
+    }
+
+    #[test]
+    fn range_query_identity_keys_on_the_table_id_not_only_its_name() {
+        let query = metric_range_query("sum(rate(cpu[5m]))");
+        let stmt = EvalStmt {
+            expr: promql_parser::parser::parse(&query.query).unwrap(),
+            start: std::time::UNIX_EPOCH + Duration::from_secs(36_000),
+            end: std::time::UNIX_EPOCH + Duration::from_secs(37_740),
+            interval: Duration::from_secs(60),
+            lookback_delta: Duration::from_secs(60),
+        };
+        let context = test_query_ctx(1);
+        let plan = LogicalPlanBuilder::empty(false).build().unwrap();
+        let current =
+            Instance::range_query_identity(&query, &stmt, None, &plan, &context, TABLE_ID)
+                .expect("the expression names one admitted table");
+        // The same name of a rebuilt table is another identity: the metric logical table keeps
+        // its name and its physical regions while its id moves, so a chunk of the old one must
+        // never answer for the new one.
+        let rebuilt =
+            Instance::range_query_identity(&query, &stmt, None, &plan, &context, TABLE_ID + 1)
+                .expect("the rebuilt table is still one admitted table");
+        assert_eq!(rebuilt.source_table, current.source_table);
+        assert_ne!(rebuilt.table_id, current.table_id);
+        assert_ne!(rebuilt, current);
+        assert_ne!(
+            crate::query_cache::SourceTable::from(&rebuilt),
+            crate::query_cache::SourceTable::from(&current),
+            "the table the cache registers is the incarnation, not the name"
+        );
     }
 
     #[test]
@@ -4084,7 +4161,8 @@ mod tests {
                 lookback_delta: Duration::from_secs(60),
             };
             assert!(
-                Instance::range_query_identity(&query, &stmt, None, &plan, &context).is_none(),
+                Instance::range_query_identity(&query, &stmt, None, &plan, &context, TABLE_ID)
+                    .is_none(),
                 "{text}"
             );
         }

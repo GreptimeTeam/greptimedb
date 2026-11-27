@@ -55,6 +55,9 @@
 //! proved yet, and a table whose last round failed all bypass instead of waiting.
 //! A later successful round opens the table again.
 //!
+//! Entries only exist for a proved table: a fill of a table that is not ready is refused
+//! rather than stored, so the cache never holds a payload no round has vouched for.
+//!
 //! # Validity
 //!
 //! Freshness is the background refresher's job. A chunk is served while a round has
@@ -72,6 +75,27 @@
 //! backstop rather than a tuning knob, and an in-memory cache needs no more than the
 //! default hour for it; an entry that reaches it is an age miss
 //! ([`MissReason::Expired`]), not a chunk that went stale in the ordinary sense.
+//!
+//! # The bounded staleness window
+//!
+//! Nothing on the request path compares a version. A schema change, a route change that re-keys
+//! the region domain, and a table rebuilt under its own name are observed by the *background
+//! rounds* and by nothing else: the round that reads a new metadata version or a new domain
+//! restarts the table and drops its entries, and a round that resolves another table id is a
+//! round of another table and commits nothing here.
+//!
+//! The interval between such a change and the next successful round is therefore a bounded
+//! staleness window, stated rather than closed: a request that runs inside it may serve what the
+//! previous proof established, even though that proof describes the old schema, the old route, or
+//! the old incarnation. This is the probe's window and not a read-path version check — a
+//! per-request version probe is exactly the cost this design does not pay — and its bound is one
+//! round, which is also what makes the round interval the freshness parameter.
+//!
+//! A round that *fails* closes serving at once: the table stops being ready and every lookup of it
+//! misses with [`MissReason::TableNotProved`] until a later round proves it. Nothing is dropped by
+//! that closure. The resident entries stay where they are, are not served while the table is
+//! unready, and become servable again exactly as they were once a later proof succeeds — unless
+//! that proof's dirty hull reaches them, which drops them as usual.
 //!
 //! # Invalidation
 //!
@@ -93,70 +117,65 @@
 //! evaluation read; overlap is half-open on both spans, so adjacent spans do not
 //! invalidate each other.
 //!
-//! The source sequence decides what may be published. Two per-query values carry that:
+//! # The publication floor
 //!
-//! - [`QueryState::invalidated_watermark`] is the source sequence the last invalidation of
-//!   the query was committed at, a complete per-region vector — never one number, which
-//!   could hide a region that fell behind;
-//! - [`Entry::read_through`] is the source sequence the read behind a payload reported,
-//!   again per region.
+//! The table's committed cursors are the single source-sequence value that decides what may
+//! be published: a complete per-region vector, never one number, because a region that fell
+//! behind must not be hidden by another region's progress. They are written only by the
+//! rounds, and they serve two purposes at once:
 //!
-//! A fill publishes only when its own read reports exactly the regions the watermark covers —
-//! the same key set, neither a subset nor a superset — and is at least as far as the
-//! watermark in every one of them, equality allowed. A different set of regions is not a
-//! comparison at all: a read that saw fewer regions cannot be shown to describe the same data,
-//! and one that saw more cannot be ordered against the invalidation either. A query whose
-//! watermark is still empty is the exception, because the table had no proved domain when the
-//! fill registered: there is nothing to compare, and the read's own vector is the only bound
-//! there is. Whatever is resident is the second bound: a read replaces it only when it reports
-//! the same regions, is at least as far everywhere, and is strictly further somewhere — an
-//! entry past the age backstop is the one exception, and a read of the same sequence may
-//! refresh it.
+//! - they are the *lower bound* every probe round starts from, so a round's delta covers
+//!   everything written since the last proof;
+//! - they are the *publication floor* every fill is judged against, so a payload materialized
+//!   before a dirty round can never be published after it.
 //!
-//! A payload materialized before an invalidation can therefore never be published after it,
-//! and a read that finished later but got less far cannot replace a newer payload. A read that
+//! A fill publishes only when its read reports exactly the regions the committed cursors
+//! name — the same key set, neither a subset nor a superset — and is at least as far in every
+//! one of them, equality allowed. A different set of regions is not a comparison at all: a
+//! read that saw fewer regions cannot be shown to describe the same data, and one that saw
+//! more cannot be ordered against the committed vector either. Whatever is resident is the
+//! second bound: a read replaces it only when it reports the same regions, is at least as far
+//! everywhere, and is strictly further somewhere — an entry past the age backstop is the one
+//! exception, and a read of the same sequence may refresh it.
+//!
+//! There is no per-query state beyond that. A read of a table that is not proved yet, or that
+//! was restarted or forgotten while the read ran, is refused; a read that finished later but
+//! got less far than the table already committed cannot replace a newer payload; a read that
 //! cannot report its sequence is not published at all. A fill that loses is still returned to
 //! the request that read it.
 //!
-//! The watermark is written only by the rounds. A round that found a dirty hull drops the
-//! entries the hull reaches and moves the watermark of every query of the table to the
-//! probe's high watermark — even when it dropped nothing — and that is the whole of an
-//! invalidation: the hull is the round's input and nothing more, no range is remembered,
-//! and a lookup decides on the readiness of its table and, as a last resort, the age of
-//! the entry.
+//! A dirty round drops the entries its hull reaches and then advances the cursors, and that is
+//! the whole of an invalidation: the hull is the round's input and nothing more, no range is
+//! remembered, and a lookup decides on the readiness of its table and, as a last resort, the
+//! age of the entry.
 //!
 //! # Round proofs
 //!
-//! A round's vector is compared with the cursors the table committed before anything is
-//! committed, whatever the round found — a quiet round included. The key sets have to be the
-//! same and no region may go back: a region that went back is a vector of something the cache
-//! cannot describe, so the table stops being served and neither the cursors nor the watermarks
-//! move.
+//! A round reports a [`TableProof`] — its cursors, the metadata version it read them at, and
+//! what it found dirty — and nothing of it is committed before it is compared with the cursors
+//! the table already committed, whatever the round found. The key sets have to be the same and
+//! no region may go back: a region that went back is a vector of something the cache cannot
+//! describe, so the table stops being served and nothing moves.
 //!
 //! A route that gained or lost a region re-keys the cursors, which makes the round's vector and
-//! everything committed under the old domain incomparable. The table then forgets its entries,
-//! its queries and its cursors and starts again from the round's vector as its baseline, so a
-//! chunk of the old route can never be served for the new one and a fill that was reading
-//! across the change is refused when it tries to publish. The same happens when the table's
-//! metadata version moved, because a schema change can change the value of rows already stored
-//! without moving any sequence: a column dropped and added back with a default answers
-//! differently for the same timestamps. The same happens again when the table's own id moved,
-//! because a metric logical table rebuilt under the same name keeps its version and the physical
-//! regions behind it while its logical identity is another one.
+//! everything committed under the old domain incomparable. The table then forgets its entries
+//! and its cursors and starts again from the round's vector as its baseline, so a chunk of the
+//! old route can never be served for the new one and a fill that was reading across the change
+//! is refused when it tries to publish. The same happens when the table's metadata version
+//! moved, because a schema change can change the value of rows already stored without moving
+//! any sequence: a column dropped and added back with a default answers differently for the same
+//! timestamps. A table rebuilt under its own name is not a restart here at all: its id is part
+//! of the registered [`SourceTable`], so it is simply another table, unproved until its own
+//! first round.
 //!
 //! Such a restart replaces the state the table is registered under instead of emptying it, so a
-//! fill that was admitted before it holds a state of its own for good: another fill of the same
-//! identity that registers after the restart creates its query in the replacement, and the
-//! earlier one still cannot publish into it.
+//! fill that was admitted before it holds a state of its own for good: the registry no longer
+//! holds it, and its publication is refused on the identity of the state alone.
 //!
-//! A table's *first* round is its baseline, and it restarts the table like the rounds above do:
-//! every query that registered while the table had no domain started with an empty watermark,
-//! which bounds nothing, so everything it filled was read under no domain and no later round can
-//! vouch for it. The replacement carries the baseline as its cursors, so a fill that is still
-//! reading is refused when it tries to publish — it holds the state it was admitted under, which
-//! is no longer the registered one — and the payloads the cold reads published are dropped. A
-//! query that registers after the baseline inherits the table's cursors, so the table is never
-//! cold for it.
+//! A table's *first* round is its baseline, and it restarts the table like the rounds above do.
+//! A cold table publishes nothing — [`RollupCache::insert`] refuses a fill of a table that is
+//! not ready — so the baseline cannot be followed by a payload read under no domain, and the
+//! cursors it carries are the floor every fill after it has to cover.
 //!
 //! Nothing on either side waits for the other.
 //!
@@ -170,10 +189,10 @@
 //! # Tables
 //!
 //! Every table a request is admitted for is registered as active, keyed by its
-//! fully qualified name: a bare table name would match the same name in another
-//! catalog or schema. A table no request has admitted for [`IDLE_TABLE_TIMEOUT`]
-//! stops being refreshed and its entries are dropped, so a frontend that once saw
-//! many tables does not probe them forever.
+//! fully qualified name and the id of the incarnation: a bare table name would match the same
+//! name in another catalog or schema, and a name alone would match a table rebuilt under it. A
+//! table no request has admitted for [`IDLE_TABLE_TIMEOUT`] stops being refreshed and its
+//! entries are dropped, so a frontend that once saw many tables does not probe them forever.
 //!
 //! # Concurrency
 //!
@@ -186,8 +205,12 @@
 //!
 //! A refresh round holds the registry lock across its scan and its cursor update, so a
 //! request cannot admit the table, publish into it, or read its state in the middle of
-//! one. A fill that was already running is dealt with by the publication order and by
-//! the identity of the state it captured instead of by waiting for it.
+//! one. A fill that was already running is dealt with by the publication floor and by the
+//! identity of the state it captured instead of by waiting for it.
+//!
+//! A fill starts from the table state it was admitted under and publishes against whatever
+//! cursors that state holds when it returns, so a round that commits in between is enough to
+//! refuse it: there is nothing to register, reclaim, or expire per query.
 //!
 //! # Not covered
 //!
@@ -201,7 +224,7 @@
 //! entry that survives such a write is served until something dirties its dependency,
 //! or, as the last resort, until it reaches [`RollupCacheConfig::max_age`].
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -215,6 +238,7 @@ use moka::sync::Cache;
 use promql_parser::parser::EvalStmt;
 use query::promql::label_values::signed_millis_since_epoch;
 use query::promql::window::{WindowError, WindowGrid, is_windowable};
+use table::metadata::TableId;
 
 /// The placeholder a [`QueryIdentity`] prints instead of its query text.
 const REDACTED_QUERY: &str = "<redacted>";
@@ -269,6 +293,12 @@ pub struct QueryIdentity {
     pub query: String,
     /// The admitted expression's named source table, without catalog or schema.
     pub source_table: String,
+    /// The id of the table incarnation the request reads.
+    ///
+    /// A metric logical table can be rebuilt under its own name: the name stays and
+    /// only its id moves, so an entry keyed by the name alone could answer with data
+    /// of the table that used to carry it. The id is what makes the key an incarnation.
+    pub table_id: TableId,
     /// The evaluation step, in milliseconds.
     ///
     /// It has to be the step the statement is evaluated with: a chunk keyed on one
@@ -302,6 +332,7 @@ impl fmt::Debug for QueryIdentity {
             .field("schema", &self.schema)
             .field("query", &REDACTED_QUERY)
             .field("source_table", &REDACTED_QUERY)
+            .field("table_id", &self.table_id)
             .field("step_ms", &self.step_ms)
             .field("lookback_ms", &self.lookback_ms)
             .field("route", &self.route)
@@ -311,29 +342,34 @@ impl fmt::Debug for QueryIdentity {
     }
 }
 
-/// The fully qualified name of a source table.
+/// The fully qualified name and id of a source table.
 ///
 /// It is what the cache registers a table under and what invalidation matches on:
 /// a bare table name would let a dirty `public.cpu` invalidate another schema's
-/// `cpu`, so every comparison uses all three parts.
+/// `cpu`, so every comparison uses all three parts. The id is part of it too,
+/// because a table rebuilt under its own name is another table: what a round proved
+/// about the old incarnation says nothing about the new one.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SourceTable {
     catalog: String,
     schema: String,
     table: String,
+    table_id: TableId,
 }
 
 impl SourceTable {
-    /// The table `catalog.schema.table`.
+    /// The table `catalog.schema.table` with id `table_id`.
     pub fn new(
         catalog: impl Into<String>,
         schema: impl Into<String>,
         table: impl Into<String>,
+        table_id: TableId,
     ) -> Self {
         Self {
             catalog: catalog.into(),
             schema: schema.into(),
             table: table.into(),
+            table_id,
         }
     }
 
@@ -352,11 +388,17 @@ impl SourceTable {
         &self.table
     }
 
+    /// The id of this table incarnation.
+    pub fn table_id(&self) -> TableId {
+        self.table_id
+    }
+
     /// Whether `identity` reads this table.
     fn owns(&self, identity: &QueryIdentity) -> bool {
         identity.catalog == self.catalog
             && identity.schema == self.schema
             && identity.source_table == self.table
+            && identity.table_id == self.table_id
     }
 }
 
@@ -366,6 +408,7 @@ impl From<&QueryIdentity> for SourceTable {
             identity.catalog.clone(),
             identity.schema.clone(),
             identity.source_table.clone(),
+            identity.table_id,
         )
     }
 }
@@ -474,6 +517,31 @@ fn may_replace(
         further |= now > *previous;
     }
     further || resident_expired
+}
+
+/// Whether the read `read_through` covers the `committed` cursors of a table.
+///
+/// The read has to report exactly the regions the committed cursors name — the same key set,
+/// neither a subset nor a superset — and be at least as far in every one of them: a read that
+/// opened exactly at a committed sequence saw everything that sequence described, so equality
+/// is enough. A different set of regions is not a comparison at all: a read that saw fewer
+/// regions cannot be shown to describe the same data, and one that saw more may have read
+/// regions this table never committed.
+///
+/// Empty cursors are the cold case: a table with no proved domain cannot publish, so a read
+/// that reports anything at all is the most this helper can ask for. It is a documentation of
+/// the last line of defence rather than a path a publication takes, since a table with no
+/// cursors is never ready.
+fn covers(committed: &BTreeMap<u64, u64>, read_through: &BTreeMap<u64, u64>) -> bool {
+    if committed.is_empty() {
+        return !read_through.is_empty();
+    }
+    read_through.len() == committed.len()
+        && committed.iter().all(|(region, sequence)| {
+            read_through
+                .get(region)
+                .is_some_and(|read| read >= sequence)
+        })
 }
 
 /// How one round's `high` vector relates to the cursors a table committed.
@@ -593,6 +661,12 @@ pub enum BypassReason {
     StepMismatch,
     /// The chunk is empty, so nothing was ever materialized for it.
     EmptyChunk,
+    /// The key belongs to another table than the one the request was admitted for.
+    ///
+    /// The key and the admission both name an incarnation, and a chunk may only be served to
+    /// the table that filled it. A key of another name, or of another incarnation of the same
+    /// name, is not this request's to read, whatever the entry map happens to hold.
+    ForeignTable,
 }
 
 impl fmt::Display for BypassReason {
@@ -603,6 +677,7 @@ impl fmt::Display for BypassReason {
             Self::Overflow => f.write_str("a chunk bound overflows the time grid"),
             Self::StepMismatch => f.write_str("the identity's step is not the statement's step"),
             Self::EmptyChunk => f.write_str("the chunk is empty"),
+            Self::ForeignTable => f.write_str("the chunk belongs to another table"),
         }
     }
 }
@@ -855,23 +930,24 @@ pub enum Lookup {
 pub enum Insert {
     /// The payload became the entry of the chunk.
     Stored,
-    /// The fill was not published: the table was invalidated after it was admitted, the
-    /// region domain or the metadata version it read moved under it, or the state — or the
-    /// query state — it registered was reclaimed and replaced, so the read behind the payload may
-    /// answer with data nothing vouches for. A read whose region set is not the committed one is
-    /// refused here too.
+    /// The fill was not published: the key does not belong to the admitted table, the table is
+    /// not proved any more, it was restarted or forgotten after the request was admitted, or the
+    /// read did not cover the committed cursors, so the payload may answer with data nothing
+    /// vouches for.
     Rejected,
     /// The chunk is empty, so nothing was written.
     Bypassed,
 }
 
-/// What one background probe round of a source table proved.
+/// What one background probe round of a source table found changed.
 ///
 /// The probe reports a timestamp hull of the rows written after the round's
 /// cursors, but a sequence can also advance without leaving a timestamp behind (a
 /// DELETE whose row the ordinary scan no longer returns). The three answers keep
 /// those cases apart, because "nothing changed" must not evict and "something
 /// changed somewhere" must.
+///
+/// It is one field of [`TableProof`], the whole of what a round proved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DirtySpan {
     /// Nothing changed since the last successful round: every entry stays.
@@ -883,11 +959,12 @@ pub enum DirtySpan {
     Everything,
 }
 
-/// What the cache remembers about one source table.
+/// What the cache remembers about one source table incarnation.
 ///
-/// The background refresher is the only writer of the cursors, the readiness, and
-/// the per-query invalidated watermarks; the request path only registers the table, reads
-/// its readiness, and compares a read's sequence against that watermark when it publishes.
+/// The background refresher is the only writer of the cursors and the readiness; the
+/// request path only registers the table, reads its readiness, and compares the vector its
+/// read reported with the committed cursors when it publishes. There is no per-query state:
+/// the committed cursors are the single publication floor of the table.
 ///
 /// A round that cannot be applied to what is committed does not empty a state: it registers a
 /// replacement (see [`RollupCache::record_refresh`]), so the state a request was admitted under
@@ -902,42 +979,28 @@ pub(crate) struct TableState {
 struct TableStateInner {
     /// The per-region sequence the background refresher has proved up to.
     ///
-    /// Its keys are the table's committed region domain: every round's vector is compared
-    /// with this one, and a query that registers while it is non-empty starts its own
-    /// watermark here instead of starting cold.
+    /// Its keys are the table's committed region domain, and it is both the probe's lower
+    /// bound and the floor a publication has to cover: a fill publishes only when its read
+    /// reported exactly these regions and is at least as far in every one of them, so a
+    /// payload materialized before a dirty round cannot be published after it. It is empty
+    /// until the table's first round, and a table with no cursors is never ready.
     cursors: BTreeMap<u64, u64>,
     /// The metadata version of the source table these cursors were committed against.
     ///
     /// A schema change moves it without moving any sequence, and a schema change can change
     /// the value of rows that are already stored — a column dropped and added back under the
     /// same name and type answers its default for the same timestamps — so a round of another
-    /// version empties the table exactly like a change it cannot bound.
-    source_version: Option<u64>,
-    /// The id of the source table these cursors were committed against, as the catalog
-    /// resolved it.
+    /// version restarts the table exactly like a change it cannot bound.
     ///
-    /// A metric logical table can be rebuilt under its own name: the name stays, the metadata
-    /// version stays, the physical regions behind it stay, and only its logical id moves. What
-    /// a round proved is therefore a proof about this id too, and a round of another one
-    /// restarts the table exactly like a version change.
-    source_table_id: Option<u32>,
+    /// The table's id needs no field here: it is part of the [`SourceTable`] the state is
+    /// registered under, so a rebuilt table is another table altogether.
+    source_version: Option<u64>,
     /// Whether a background round has proved this table since it was registered.
     ///
-    /// A lookup is answered only for a ready table: an unproved table's entries may
-    /// predate writes that nobody has looked at yet, so serving them would answer
-    /// with data no probe has vouched for.
+    /// A lookup is answered only for a ready table, and so is a publication: an unproved
+    /// table's entries may predate writes that nobody has looked at yet, so serving or
+    /// storing them would answer with data no probe has vouched for.
     ready: bool,
-    /// Per query identity, what decides whether that query's fills may be stored.
-    ///
-    /// It is per query and not per table, so a dirty hull that reaches one query's
-    /// dependencies cannot reject the fills of another query that reads the same
-    /// table but different data.
-    ///
-    /// The map is pruned by every round: a query whose payloads are all gone and that no fill
-    /// has registered for [`IDLE_TABLE_TIMEOUT`] is dropped, and the whole table is forgotten
-    /// once it goes idle, so it is bounded by the identities read in the last
-    /// [`IDLE_TABLE_TIMEOUT`].
-    queries: HashMap<QueryIdentity, QueryState>,
     /// When a request last admitted this table, which is what keeps it active.
     last_used: Option<Instant>,
 }
@@ -953,68 +1016,6 @@ impl TableState {
     /// The table this state belongs to.
     fn table(&self) -> &SourceTable {
         &self.table
-    }
-}
-
-/// The publication state of one query identity on one source table.
-///
-/// It is per query and not per table, so an invalidation of one query cannot reject the
-/// fills of another query that reads the same table but different data.
-#[derive(Debug)]
-struct QueryState {
-    /// The source sequence the last invalidation of this query was committed at, per
-    /// region.
-    ///
-    /// It is the round's high watermark, a complete vector rather than one number: a
-    /// region that fell behind must not be hidden by another region's progress. A fill
-    /// publishes only when its read reported the same regions and is at least as far in
-    /// every one of them, so a payload materialized before the invalidation cannot be
-    /// published after it. It starts at the table's committed cursors — or empty while the
-    /// table has no domain yet, in which case the table's first round drops the query instead of
-    /// committing a watermark over it, because nothing bounds a read taken under no domain — and
-    /// only a round moves it.
-    invalidated_watermark: BTreeMap<u64, u64>,
-    /// When a fill of this query last registered, or when a round last found a payload of it
-    /// resident.
-    ///
-    /// It is what reclaims a query nothing keeps any more: a state with no resident payload
-    /// that no fill has registered for [`IDLE_TABLE_TIMEOUT`] is dropped by a round, so a table
-    /// many identities read once does not keep a watermark per identity for as long as it is
-    /// active.
-    last_used: Instant,
-    /// The marker of this state itself, which every fill of it captures.
-    ///
-    /// A reclaim drops the state and a later fill of the same identity registers another one, so
-    /// a fill that is still reading has to be able to tell its own registration from the one that
-    /// replaced it: it holds this marker and publishes only into the state it took it from (see
-    /// [`RollupCache::insert`]). An `Arc<()>` is enough, because there is nothing in it but its
-    /// address.
-    lifecycle: Arc<()>,
-}
-
-impl QueryState {
-    /// Whether a read that reported `read_through` may be published over this query's last
-    /// invalidation.
-    ///
-    /// The read has to report exactly the regions the invalidation covers — the same key set,
-    /// not a subset and not a superset — and be at least as far in every one of them: a read
-    /// that opened exactly at the invalidated sequence saw everything that invalidation
-    /// described, so equality is enough. A different set of regions cannot be compared at all,
-    /// because a read that saw fewer regions proves less and one that saw more may have read
-    /// regions this table never committed. An empty watermark is the cold case: the table had
-    /// no proved domain when the fill registered, so the read's own vector is the only bound
-    /// there is.
-    fn is_past_watermark(&self, read_through: &BTreeMap<u64, u64>) -> bool {
-        let watermark = &self.invalidated_watermark;
-        if watermark.is_empty() {
-            return !read_through.is_empty();
-        }
-        read_through.len() == watermark.len()
-            && watermark.iter().all(|(region, sequence)| {
-                read_through
-                    .get(region)
-                    .is_some_and(|read| read >= sequence)
-            })
     }
 }
 
@@ -1048,22 +1049,35 @@ impl fmt::Debug for Admission {
     }
 }
 
-/// What one fill declared before it read storage.
+/// What one fill read before it publishes.
 ///
-/// It is created before the read and registers the query, so a round that invalidates while
-/// the fill runs moves the watermark the publication is judged against; it carries the marker of
-/// the registration it made, so a state a round reclaimed and another fill of the same identity
-/// registered again is not its own, and what may be published is decided by the sequence the read
-/// reports.
+/// It holds the table state the request was admitted under, the key it fills, the input
+/// dependency a dirty hull is compared with, and the instant it captured before reading
+/// storage. It registers nothing: the committed cursors of the table are the only floor a
+/// publication is judged against, and the identity of the state is what refuses a fill of a
+/// table that was restarted or forgotten while it read.
 #[derive(Debug)]
 pub struct FillGuard {
     state: Arc<TableState>,
-    identity: QueryIdentity,
-    /// The [`QueryState::lifecycle`] of the registration this fill made.
-    lifecycle: Arc<()>,
-    chunk: TimeChunk,
+    key: TimeChunkKey,
     dependency: TimeChunk,
     captured_at: SystemTime,
+}
+
+/// What one successful background round of a source table proved.
+///
+/// It is the round's whole proof: the complete per-region cursors it reached, the metadata
+/// version it read them at, and what it found changed. A round whose proof cannot be applied
+/// to what the table committed (a region that went back, a vector of another region domain)
+/// is not one of these: it is [`None`], and the caller closes the table instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableProof {
+    /// The per-region sequence the round reached, in the regions a request's read reports.
+    pub cursors: BTreeMap<u64, u64>,
+    /// The metadata version the table had when the round started.
+    pub source_version: u64,
+    /// What the round found changed since the cursors it started from.
+    pub dirty: DirtySpan,
 }
 
 /// Why a [`RollupCacheConfig`] is unusable.
@@ -1301,10 +1315,10 @@ struct Entry {
     filled_at: SystemTime,
     /// The source sequence the read behind the payload reached, per region.
     ///
-    /// It is the payload's source watermark: what the read itself observed, kept with the
-    /// payload as the record of how current it is. Nothing on the lookup path compares it —
-    /// a round invalidates by dropping the entries its hull reaches — and a read that could
-    /// not report it is never published.
+    /// It is what the read itself observed, kept with the payload as the record of how
+    /// current it is. Nothing on the lookup path compares it — a round invalidates by
+    /// dropping the entries its hull reaches — and a read that could not report it is never
+    /// published.
     read_through: BTreeMap<u64, u64>,
 }
 
@@ -1316,15 +1330,14 @@ struct Entry {
 /// which is bounded but not a strict recency ordering.
 ///
 /// Two pieces of state decide what a request may do: the entries, and one
-/// [`TableState`] per source table a request has been admitted for. The background
-/// refresher is the only writer of a table's cursors, its readiness, and its query
-/// watermarks when it invalidates; a request only registers its table, reads its
-/// readiness, and compares the sequence its read reported against that watermark when it
-/// publishes.
+/// [`TableState`] per source table incarnation a request has been admitted for. The
+/// background refresher is the only writer of a table's cursors and its readiness; a request
+/// only registers its table, reads its readiness, and compares the vector its read reported
+/// with the committed cursors when it publishes.
 pub struct RollupCache {
     config: RollupCacheConfig,
     entries: Cache<TimeChunkKey, Entry>,
-    /// The active source tables, keyed by fully qualified name.
+    /// The active source tables, keyed by name and table id.
     ///
     /// The map is the cache's record of what to refresh: a table is registered by
     /// the first request admitted for it, kept active while requests keep admitting
@@ -1382,8 +1395,8 @@ impl RollupCache {
         self.hits.load(Ordering::SeqCst)
     }
 
-    /// Drops every cached chunk, keeping each source table's readiness, cursors and
-    /// watermarks exactly as they are.
+    /// Drops every cached chunk, keeping each source table's readiness and cursors exactly
+    /// as they are.
     ///
     /// This is a **global data reset, not a selective invalidation**: it empties the whole
     /// entry map whatever source table, region, sequence or chunk each entry belongs to, so
@@ -1401,18 +1414,6 @@ impl RollupCache {
         // Moka applies an invalidation lazily, so make it visible to the
         // [`Self::entry_count`] a test reads right after this.
         self.entries.run_pending_tasks();
-    }
-
-    /// How many query identities `table` still tracks.
-    ///
-    /// Tests state with it that a query nothing keeps is reclaimed and one with a resident
-    /// payload is not; production reads nothing of the sort, so it is not part of the cache's
-    /// surface.
-    #[cfg(any(test, feature = "testing"))]
-    pub fn query_count(&self, table: &SourceTable) -> usize {
-        self.table_state(table)
-            .map(|state| state.inner.lock().unwrap().queries.len())
-            .unwrap_or(0)
     }
 
     /// Plans `stmt` of `identity` into chunk keys and direct spans as of `now`.
@@ -1481,7 +1482,14 @@ impl RollupCache {
     /// [`RollupCacheConfig::max_age`] is a [`MissReason::Expired`] age miss, but a
     /// younger entry is not thereby fresh — freshness is what the background rounds
     /// established, and a lookup never re-establishes it.
+    ///
+    /// A key that does not belong to the admitted table — another name, or another
+    /// incarnation of the same name — is refused before the readiness or the entry is read, so a
+    /// caller that pairs the wrong two answers nothing rather than another table's chunk.
     pub fn lookup(&self, admission: &Admission, key: &TimeChunkKey, now: SystemTime) -> Lookup {
+        if !admission.state.table().owns(key.identity()) {
+            return Lookup::Bypass(BypassReason::ForeignTable);
+        }
         if key.chunk().is_empty() {
             return Lookup::Bypass(BypassReason::EmptyChunk);
         }
@@ -1512,26 +1520,16 @@ impl RollupCache {
         }
     }
 
-    /// Registers one fill of `key` as reading storage, before it reads.
+    /// Declares one fill of `key` before it reads storage.
     ///
     /// `dependency` is the span of source data the read touches, which a round compares
     /// with its dirty hull. `captured_at` is the instant the fill captured before it
     /// read, which the entry's age is counted from.
     ///
-    /// The returned [`FillGuard`] is registered with the query, so a round that invalidates
-    /// while the fill runs moves the watermark the publication is judged against, and it carries
-    /// that registration's marker, so a state a round reclaimed is not the one it publishes into.
-    ///
-    /// A query that registers while the table already has a committed domain starts its
-    /// watermark at the table's cursors rather than at nothing: the table is not cold, so a
-    /// read of a new identity has no more right to publish an unproved sequence than one of
-    /// an identity that was already reading it. A table that had no domain yet gets one with
-    /// its first round, and that round restarts the table, so a fill that registered while it
-    /// was cold is dropped with it instead of being judged against the baseline (see
-    /// [`RollupCache::record_refresh`]).
-    ///
-    /// Registering also marks the query as used, which is what keeps a round from reclaiming
-    /// the state of a query that is still being read.
+    /// Nothing is registered: the returned [`FillGuard`] carries the state the request was
+    /// admitted under, and [`RollupCache::insert`] judges the read against the cursors that
+    /// state has committed by the time the fill returns. A table that had no committed domain
+    /// yet, or no longer the one it had, refuses the publication there.
     pub fn begin_fill(
         &self,
         admission: &Admission,
@@ -1539,53 +1537,37 @@ impl RollupCache {
         dependency: TimeChunk,
         captured_at: SystemTime,
     ) -> FillGuard {
-        let lifecycle = {
-            let mut inner = admission.state.inner.lock().unwrap();
-            let watermark = inner.cursors.clone();
-            let now = Instant::now();
-            // Registered before the read: the identity a round has to move the watermark of
-            // exists while this fill runs, and registering is what keeps a state nothing has
-            // filled for a while from being reclaimed under it.
-            let query = inner
-                .queries
-                .entry(key.identity().clone())
-                .or_insert_with(|| QueryState {
-                    invalidated_watermark: watermark,
-                    last_used: now,
-                    lifecycle: Arc::new(()),
-                });
-            query.last_used = now;
-            Arc::clone(&query.lifecycle)
-        };
         FillGuard {
             state: Arc::clone(&admission.state),
-            identity: key.identity().clone(),
-            lifecycle,
-            chunk: key.chunk(),
+            key: key.clone(),
             dependency,
             captured_at,
         }
     }
 
-    /// Stores `payload` as the whole result of the chunk `fill` was registered for.
+    /// Stores `payload` as the whole result of the chunk `fill` was declared for.
     ///
-    /// The payload is published only when its read reported exactly the regions the query's
-    /// invalidated watermark covers and is at least as far in every one of them, and at least
-    /// as far as whatever the chunk holds with at least one region strictly further. A payload
-    /// a round overtook is therefore refused, and so is one of another region domain and one
-    /// that would replace a newer payload; an entry past the age backstop may still be refreshed
-    /// by a read of the same sequence. The request that read a refused payload still gets it;
-    /// the cache just does not keep it.
+    /// The publication is refused unless, under the registry lock and then the table lock:
     ///
-    /// The publication also requires the table to still be registered under the state the
-    /// request was admitted under and that state to still hold the registration this fill made, so
-    /// a state or a query that was reclaimed or restarted rejects the fill instead of publishing
-    /// into its replacement — even when another fill of the same identity has already registered
-    /// its query there. Every check and the store happen without releasing the table lock.
+    /// - the fill's key belongs to the admitted table, so a read of another name or of another
+    ///   incarnation of the same name is never stored under this key;
+    /// - the table is still registered under the state the request was admitted under, so a
+    ///   restarted or forgotten table never receives a read of the one it replaced;
+    /// - the table is ready, so nothing is ever published into a table no round has proved;
+    /// - the read reported exactly the regions the table's committed cursors name and got at
+    ///   least as far in every one of them, so a payload materialized before a dirty round
+    ///   cannot be published after it, and a read of other regions (which cannot be ordered
+    ///   against the cursors at all) is not published either.
     ///
-    /// The entry's input dependency is the span the fill registered: a dirty hull
-    /// invalidates the entry when it reaches that span, not the chunk's own output span,
-    /// because the history a chunk folded can reach before its first point.
+    /// Whatever is resident is the second bound: a read replaces it only when it reports the
+    /// same regions, is at least as far everywhere, and is strictly further somewhere — an
+    /// entry past the age backstop is the one exception, and a read of the same sequence may
+    /// refresh it. The request that read a refused payload still gets it; the cache just does
+    /// not keep it.
+    ///
+    /// The entry's input dependency is the span the fill declared: a dirty hull invalidates
+    /// the entry when it reaches that span, not the chunk's own output span, because the
+    /// history a chunk folded can reach before its first point.
     pub fn insert(
         &self,
         fill: &FillGuard,
@@ -1593,11 +1575,17 @@ impl RollupCache {
         payload: Arc<RecordBatches>,
         annotations: Arc<CachedAnnotations>,
     ) -> Insert {
-        if fill.chunk.is_empty() {
+        if fill.key.chunk().is_empty() {
             return Insert::Bypassed;
         }
+        // The key is the admitted table's, and only a read of that incarnation may be stored
+        // under it: a read of another table would answer this table's requests with rows it
+        // never produced.
+        if !fill.state.table().owns(fill.key.identity()) {
+            return Insert::Rejected;
+        }
         // A read that could not report the source sequence it reached cannot be ordered
-        // against an invalidation, so it is not published at all.
+        // against the committed cursors, so it is not published at all.
         if read_through.is_empty() {
             return Insert::Rejected;
         }
@@ -1607,23 +1595,18 @@ impl RollupCache {
         if !current.is_some_and(|current| Arc::ptr_eq(current, &fill.state)) {
             return Insert::Rejected;
         }
-        let mut inner = fill.state.inner.lock().unwrap();
-        let Some(query) = inner.queries.get_mut(&fill.identity) else {
-            return Insert::Rejected;
-        };
-        // The query has to be the registration this fill made. A reclaim drops the state it
-        // registered, and a later fill of the same identity registers another one whose watermark
-        // admits this read: publishing would store a payload of the reclaimed read into the
-        // registration of the other one.
-        if !Arc::ptr_eq(&query.lifecycle, &fill.lifecycle) {
+        let inner = fill.state.inner.lock().unwrap();
+        // An unproved table has no cursor floor a read could cover, and its entries would
+        // answer with data no round has vouched for.
+        if !inner.ready {
             return Insert::Rejected;
         }
-        if !query.is_past_watermark(read_through) {
-            // The round that invalidated past this read has already committed.
+        // The committed cursors are the publication floor of the table: the read has to have
+        // covered exactly the regions they name, at least as far in each.
+        if !covers(&inner.cursors, read_through) {
             return Insert::Rejected;
         }
-        let key = TimeChunkKey::new(fill.identity.clone(), fill.chunk);
-        if let Some(resident) = self.entries.get(&key) {
+        if let Some(resident) = self.entries.get(&fill.key) {
             // The resident payload's age is measured at the instant this request captured,
             // which is the request's own clock and not the wall clock of the insertion. It
             // decides only whether the last-resort age backstop was reached, which is what
@@ -1645,7 +1628,7 @@ impl RollupCache {
             filled_at: fill.captured_at,
             read_through: read_through.clone(),
         };
-        self.entries.insert(key, entry);
+        self.entries.insert(fill.key.clone(), entry);
         Insert::Stored
     }
 
@@ -1682,6 +1665,9 @@ impl RollupCache {
     }
 
     /// The per-region cursors a background round of `table` starts from.
+    ///
+    /// They are also the floor every fill of the table has to cover, so a round starts exactly
+    /// where the last proved publication could have read up to.
     pub fn cursors(&self, table: &SourceTable) -> BTreeMap<u64, u64> {
         let Some(state) = self.table_state(table) else {
             return BTreeMap::new();
@@ -1691,13 +1677,12 @@ impl RollupCache {
 
     /// Records one successful background round of `table`.
     ///
-    /// A round that proved nothing changed keeps every entry, every watermark, and advances
-    /// nothing but the cursors and the readiness. A round that found a dirty hull, or a
-    /// change it cannot bound, commits one invalidation — the entries whose dependency the
-    /// change reaches are dropped and every query of the table moves its watermark to the
-    /// round's high watermark — and only then advances the cursors and the readiness.
-    /// Nothing here waits for a fill: a fill that is still reading is refused when it tries
-    /// to publish.
+    /// A round that proved nothing changed keeps every entry and advances nothing but the
+    /// cursors, the version, and the readiness. A round that found a dirty hull, or a change
+    /// it cannot bound, first drops the entries whose input dependency the change reaches and
+    /// only then advances the cursors and the readiness. Nothing here waits for a fill: a fill
+    /// that is still reading is refused when it tries to publish, because the cursors it has
+    /// to cover have moved past it.
     ///
     /// Every round, a quiet one included, is first compared with the cursors the table
     /// committed: its vector has to name the same regions and go back in none of them. A
@@ -1705,30 +1690,24 @@ impl RollupCache {
     /// proves nothing, the table stops being served, and nothing at all is advanced.
     ///
     /// A table's first round starts from zero cursors, so its delta covers every row the
-    /// table has ever had, whatever a request filled before the table was proved included — all
-    /// of it read under no domain. That round is the table's baseline, and it restarts the table
-    /// for the same reason the rounds below do: nothing it proves can vouch for a read that was
-    /// taken under no domain.
+    /// table has ever had. That round is the table's baseline, and it restarts the table: cold
+    /// reads publish nothing ([`RollupCache::insert`] refuses them while the table is unready),
+    /// but a fill that was admitted while the table was cold and publishes after the baseline
+    /// would otherwise store a read taken under no domain.
     ///
-    /// Three rounds cannot be applied to what is committed and instead restart the table from
+    /// Two rounds cannot be applied to what is committed and instead restart the table from
     /// their own vector: one whose regions are of another domain — a route that gained or lost a
-    /// region re-keys the cursors — one that read another metadata version, because a schema
+    /// region re-keys the cursors — and one that read another metadata version, because a schema
     /// change can answer differently for rows that are already stored even when no sequence
-    /// moved, and one that read another table id, because a metric logical table rebuilt under its
-    /// own name keeps its version while its logical identity moves. Each replaces the state the
-    /// table is registered under, so nothing read before it can be published or served after it.
-    ///
-    /// A committed round also reclaims the queries of the table that nothing keeps any more: see
-    /// [`RollupCache::reclaim_queries`].
-    pub fn record_refresh(
-        &self,
-        table: &SourceTable,
-        cursors: BTreeMap<u64, u64>,
-        source_version: u64,
-        source_table_id: u32,
-        dirty: DirtySpan,
-        now: Instant,
-    ) -> bool {
+    /// moved. Each replaces the state the table is registered under, so nothing read before it
+    /// can be published or served after it. Another table id restarts nothing here: the id is part
+    /// of the registered [`SourceTable`], so it is a different table altogether.
+    pub fn record_refresh(&self, table: &SourceTable, proof: TableProof) -> bool {
+        let TableProof {
+            cursors,
+            source_version,
+            dirty,
+        } = proof;
         // The registry before the table state, the order [`RollupCache::insert`] uses: a round
         // that restarts the table swaps the state it is registered under while holding both, so
         // neither a publication nor an admission can observe the pair half swapped.
@@ -1752,72 +1731,42 @@ impl RollupCache {
                 inner.ready = false;
                 return false;
             }
-            Domain::Rekeyed => true,
-            // The table's first round: the committed cursors are empty, so everything a request
-            // filled before it was read under no domain at all. It restarts the table instead of
-            // opening the cold one, because nothing it proves can vouch for a cold read.
-            Domain::Baseline => true,
-            // A version or a table id moves no sequence, so it would otherwise pass as a quiet
-            // round.
-            Domain::Same => {
-                inner.source_version != Some(source_version)
-                    || inner.source_table_id != Some(source_table_id)
-            }
+            Domain::Rekeyed | Domain::Baseline => true,
+            // A version moves no sequence, so it would otherwise pass as a quiet round.
+            Domain::Same => inner.source_version != Some(source_version),
         };
         if restart {
-            self.reset_table(
-                &mut tables,
-                table,
-                &mut inner,
-                cursors,
-                source_version,
-                source_table_id,
-            );
+            self.reset_table(&mut tables, table, &mut inner, cursors, source_version);
             return true;
-        }
-        if !matches!(dirty, DirtySpan::Nothing) && !self.can_commit(&inner, &high) {
-            // The round's vector cannot replace what is committed — it is empty, of another
-            // domain, or behind a region — so the table proves nothing: it stops being served,
-            // nothing is committed, and the cursors stay where they were so the next round
-            // sees the same delta.
-            inner.ready = false;
-            return false;
         }
         match dirty {
             DirtySpan::Nothing => {}
-            DirtySpan::Hull(span) => self.invalidate(table, &mut inner, Some(span), &high),
-            DirtySpan::Everything => self.invalidate(table, &mut inner, None, &high),
+            DirtySpan::Hull(span) => self.invalidate(table, Some(span)),
+            DirtySpan::Everything => self.invalidate(table, None),
         }
         inner.cursors = cursors;
         inner.ready = true;
         inner.source_version = Some(source_version);
-        inner.source_table_id = Some(source_table_id);
-        // Committed under the table lock, so a fill that registers after this round — or a query
-        // that is still being read — is seen by the reclamation of this one.
-        self.reclaim_queries(table, &mut inner, now);
         true
     }
 
     /// Replaces the state `table` is registered under, restarting it from the round's `cursors`.
     ///
     /// This is what a round that cannot be applied to the committed state does: the table's first
-    /// round, one of another region domain, one of another metadata version, and one of another
-    /// table id. The entries go because their payloads were materialized from data the baseline,
-    /// the new domain, the new version or the new table may describe differently.
+    /// round, one of another region domain, and one of another metadata version. The entries go
+    /// because their payloads were materialized from data the baseline, the new domain or the new
+    /// version may describe differently.
     ///
     /// The state itself is replaced rather than emptied, and the replacement carries the round's
-    /// vector, version and id as its baseline. A fill that is reading right now holds the state it
-    /// was admitted under: emptying that one in place would let it publish into the tables of a
-    /// state that a later fill of the same identity has registered again, because the identity is
-    /// the same. A replacement makes the publication fail on the identity of the state alone, and
-    /// the queries of the old state are cleared and its readiness closed, so nothing can be
-    /// published into it nor served from it either.
+    /// vector and version as its baseline. A fill that is reading right now holds the state it
+    /// was admitted under: emptying that one in place would let it publish into the cursors of a
+    /// state that a later request was admitted under, because the identity would be the same. A
+    /// replacement makes the publication fail on the identity of the state alone, and the
+    /// readiness of the old state is closed, so nothing can be published into it nor served from
+    /// it either.
     ///
     /// The registry stays held while the entries are dropped, so no publication — of the old state
     /// or of the replacement — can slip between the swap and the removals.
-    // The restart is the round: its vector, its version and its table id are exactly the proof
-    // being committed, and bundling them into another type would only rename them.
-    #[allow(clippy::too_many_arguments)]
     fn reset_table(
         &self,
         tables: &mut HashMap<SourceTable, Arc<TableState>>,
@@ -1825,11 +1774,9 @@ impl RollupCache {
         inner: &mut TableStateInner,
         cursors: BTreeMap<u64, u64>,
         source_version: u64,
-        source_table_id: u32,
     ) {
         let last_used = inner.last_used;
         inner.ready = false;
-        inner.queries.clear();
         let regions = cursors.len();
         tables.insert(
             table.clone(),
@@ -1838,86 +1785,15 @@ impl RollupCache {
                 inner: Mutex::new(TableStateInner {
                     cursors,
                     source_version: Some(source_version),
-                    source_table_id: Some(source_table_id),
                     ready: true,
-                    queries: HashMap::new(),
                     last_used,
                 }),
             }),
         );
         let dropped = self.invalidate_table(table);
         debug!(
-            "Rollup cache restarted table {table} (id {source_table_id}) on {regions} regions of version {source_version} and dropped {dropped} entries",
+            "Rollup cache restarted table {table} on {regions} regions of version {source_version} and dropped {dropped} entries",
         );
-    }
-
-    /// Drops the query states of `table` that nothing keeps any more.
-    ///
-    /// A query state is a watermark and a marker, registered by every fill and removed
-    /// by none, so a table read by many identities would keep one per identity for as long as the
-    /// table is active. A state is kept while a payload of it is resident, or while a fill of it
-    /// registered within [`IDLE_TABLE_TIMEOUT`]; dropping it is safe, because a fill that is
-    /// still reading then finds no query — or one that another fill of its identity registered —
-    /// when it publishes and is refused ([`RollupCache::insert`]), which is a miss rather than a
-    /// payload nothing vouches for.
-    ///
-    /// The scan of the entries only runs when a state is already idle, so a round of a table whose
-    /// queries are all current pays a pass over the query states alone instead of the cache. An
-    /// idle state that the scan does find resident is kept and moved a whole timeout forward, so
-    /// the next rounds read the query states alone again instead of scanning the cache for the
-    /// same answer every round.
-    fn reclaim_queries(&self, table: &SourceTable, inner: &mut TableStateInner, now: Instant) {
-        let idle = |query: &QueryState| {
-            now.saturating_duration_since(query.last_used) > IDLE_TABLE_TIMEOUT
-        };
-        if !inner.queries.values().any(idle) {
-            return;
-        }
-        let held: Vec<Arc<TimeChunkKey>> = self
-            .entries
-            .iter()
-            .filter(|(key, _)| table.owns(key.identity()))
-            .map(|(key, _)| key)
-            .collect();
-        let resident: HashSet<&QueryIdentity> = held.iter().map(|key| key.identity()).collect();
-        let before = inner.queries.len();
-        inner.queries.retain(|identity, query| {
-            if !idle(query) {
-                return true;
-            }
-            if resident.contains(identity) {
-                // Kept, and checked again only after another timeout: the payload is what the
-                // state is kept for, and the next rounds must not scan the cache for it again.
-                query.last_used = now;
-                return true;
-            }
-            false
-        });
-        debug!(
-            "Rollup cache reclaimed {} idle queries of table {table}",
-            before.saturating_sub(inner.queries.len()),
-        );
-    }
-
-    /// Whether the round's `high` may be committed over every query's watermark of `table`.
-    ///
-    /// The new vector has to be complete, cover the same regions as the one it replaces, and
-    /// go no further back in any of them. A round that cannot say that proves nothing, and
-    /// the caller must not serve or advance on it. The vector is assigned, never merged: a
-    /// merged bound would keep an older sequence for a region this round moved past.
-    fn can_commit(&self, inner: &TableStateInner, high: &BTreeMap<u64, u64>) -> bool {
-        if high.is_empty() {
-            return false;
-        }
-        inner.queries.values().all(|query| {
-            let previous = &query.invalidated_watermark;
-            previous.is_empty()
-                || (previous.len() == high.len()
-                    && previous.iter().all(|(region, sequence)| {
-                        high.get(region)
-                            .is_some_and(|committed| committed >= sequence)
-                    }))
-        })
     }
 
     /// Records one failed background round of `table`.
@@ -1940,15 +1816,14 @@ impl RollupCache {
 
     /// Drops what an idle table left behind.
     ///
-    /// The readiness closes, the query watermarks go with the state, and the entries are
-    /// removed. A fill that was admitted under the evicted state is refused by
-    /// [`RollupCache::insert`], because the registry no longer holds the state it captured
-    /// and the fresh state the next request registers is a different one.
+    /// The readiness closes and the entries are removed. A fill that was admitted under the
+    /// evicted state is refused by [`RollupCache::insert`], because the registry no longer
+    /// holds the state it captured and the fresh state the next request registers is a
+    /// different one.
     fn forget_table(&self, state: &Arc<TableState>) {
         let mut inner = state.inner.lock().unwrap();
         inner.ready = false;
         inner.last_used = None;
-        inner.queries.clear();
         self.invalidate_table(state.table());
     }
 
@@ -1958,18 +1833,10 @@ impl RollupCache {
     /// be bounded, so every entry of the table goes. Entries of other tables, and of this
     /// table whose dependency the change does not reach, stay resident.
     ///
-    /// Every query of the table commits the invalidation — even one that had no entry, and
-    /// even when the cache is empty — because a fill the cache cannot see may be reading
-    /// right now: the watermark has to move past it so that its payload is refused at
-    /// [`RollupCache::insert`]. The removals and the watermark move under one table lock,
-    /// so no fill can publish in between and there is nothing to retry.
-    fn invalidate(
-        &self,
-        table: &SourceTable,
-        inner: &mut TableStateInner,
-        hull: Option<TimeChunk>,
-        high: &BTreeMap<u64, u64>,
-    ) {
+    /// The removals happen under the table lock, while the cursors the round proved have not
+    /// been committed yet: a fill that is still reading is refused at [`RollupCache::insert`]
+    /// once they are, so nothing is published between the removals and the commit.
+    fn invalidate(&self, table: &SourceTable, hull: Option<TimeChunk>) {
         let reaches = |dependency: TimeChunk| hull.is_none_or(|span| overlaps(dependency, span));
         // The keys are collected first because the scan borrows the cache that the
         // removals mutate.
@@ -1985,25 +1852,14 @@ impl RollupCache {
                 removed += 1;
             }
         }
-        // Committed after the removals: every query of the table moves its watermark to the
-        // sequence this round proved, so a fill that is still reading — and whose read did
-        // not get that far — is refused when it tries to publish. A query with nothing
-        // resident moves too, and so does one whose entries were all spared: the fill the
-        // watermark has to refuse is one the cache cannot see.
-        // The watermark is assigned rather than merged, because the round's vector is
-        // complete and a region that fell behind must not keep an older bound.
-        for query in inner.queries.values_mut() {
-            query.invalidated_watermark = high.clone();
-        }
         debug!(
-            "Rollup cache dropped {} entries of table {} for {} and advanced {} query watermarks",
+            "Rollup cache dropped {} entries of table {} for {}",
             removed,
             table,
             match hull {
                 Some(span) => format!("[{}, {})", span.start_ms(), span.end_ms()),
                 None => "an unbounded change".to_string(),
             },
-            inner.queries.len(),
         );
     }
 
@@ -2089,6 +1945,7 @@ mod tests {
             schema: "public".to_string(),
             query: "rate(http_requests_total[5m])".to_string(),
             source_table: "http_requests_total".to_string(),
+            table_id: SOURCE_TABLE_ID,
             step_ms: STEP_MS,
             lookback_ms: 300_000,
             route: QueryRoute::Legacy,
@@ -2111,7 +1968,7 @@ mod tests {
     }
 
     fn other_table() -> SourceTable {
-        SourceTable::new("greptime", "public", "other")
+        SourceTable::new("greptime", "public", "other", SOURCE_TABLE_ID)
     }
 
     fn chunk_key() -> TimeChunkKey {
@@ -2157,9 +2014,9 @@ mod tests {
     /// the test says the version moved.
     const SOURCE_VERSION: u64 = 1;
 
-    /// The table id every test round reports, so a round only restarts a table when the test
-    /// says the table was rebuilt under its own name.
-    const SOURCE_TABLE_ID: u32 = 1024;
+    /// The id every test reads and every test round proves, so a table is only another
+    /// incarnation when the test says it was rebuilt under its own name.
+    const SOURCE_TABLE_ID: TableId = 1024;
 
     /// Admits `identity`'s table and opens it, as a background round that proved nothing
     /// changed would.
@@ -2169,18 +2026,29 @@ mod tests {
     /// that is no longer the registered one and neither serves nor fills.
     fn opened(cache: &RollupCache) -> Admission {
         cache.admit(&table(), Instant::now());
-        cache.record_refresh(
-            &table(),
-            BTreeMap::from([(1, 11)]),
-            SOURCE_VERSION,
-            SOURCE_TABLE_ID,
-            DirtySpan::Nothing,
-            Instant::now(),
-        );
+        proved(cache, [1], [11], SOURCE_VERSION, DirtySpan::Nothing);
         cache.admit(&table(), Instant::now())
     }
 
-    /// The source sequence a test read reports, well past every test round's watermark.
+    /// Records one round of the test table with `regions` at `cursors`, `version`, and `dirty`.
+    fn proved(
+        cache: &RollupCache,
+        regions: impl IntoIterator<Item = u64>,
+        cursors: impl IntoIterator<Item = u64>,
+        version: u64,
+        dirty: DirtySpan,
+    ) {
+        cache.record_refresh(
+            &table(),
+            TableProof {
+                cursors: regions.into_iter().zip(cursors).collect(),
+                source_version: version,
+                dirty,
+            },
+        );
+    }
+
+    /// The source sequence a test read reports, well past every test round's cursor.
     fn read_through() -> BTreeMap<u64, u64> {
         BTreeMap::from([(1, 100)])
     }
@@ -2440,32 +2308,36 @@ mod tests {
     }
 
     #[test]
-    fn an_unproved_table_never_serves() {
+    fn an_unproved_table_never_serves_and_never_fills() {
         let cache = cache();
-        // The request fills the chunk, but no round has proved the table yet.
+        // The request reads the chunk, but no round has proved the table yet: the read is not
+        // published, because an entry only exists for a proved table, so nothing is left for a
+        // lookup to answer with either.
         let admission = cache.admit(&table(), Instant::now());
         let key = chunk_key();
-        assert_eq!(fill(&cache, &admission, &key, at(LATER_MS)), Insert::Stored);
+        assert_eq!(
+            fill(&cache, &admission, &key, at(LATER_MS)),
+            Insert::Rejected
+        );
+        assert_eq!(cache.entry_count(), 0);
         assert_eq!(
             cache.lookup(&admission, &key, at(LATER_MS)),
             Lookup::Miss(MissReason::TableNotProved)
         );
-        // The table's first round is its baseline and replaces the state the table is
-        // registered under, so the read taken before it goes and the request that made it is not
-        // admitted any more.
-        cache.record_refresh(
-            &table(),
-            BTreeMap::from([(1, 11)]),
-            SOURCE_VERSION,
-            SOURCE_TABLE_ID,
-            DirtySpan::Nothing,
-            Instant::now(),
-        );
-        assert_eq!(cache.entry_count(), 0, "the baseline drops the cold read");
+        // The table's first round is its baseline: it replaces the state the table is registered
+        // under, so the request that was admitted before it is not admitted any more, and its next
+        // read is refused on the identity of the state alone.
+        proved(&cache, [1], [11], SOURCE_VERSION, DirtySpan::Nothing);
+        assert_eq!(cache.entry_count(), 0, "no cold read was ever stored");
         assert_eq!(
             cache.lookup(&admission, &key, at(LATER_MS)),
             Lookup::Miss(MissReason::TableNotProved),
             "the state the request was admitted under is not the registered one"
+        );
+        assert_eq!(
+            fill(&cache, &admission, &key, at(LATER_MS)),
+            Insert::Rejected,
+            "a fill of the state the baseline replaced publishes nothing"
         );
         // A request admitted after the baseline is served what it fills.
         let admission = cache.admit(&table(), Instant::now());
@@ -2520,11 +2392,11 @@ mod tests {
         let slow = cache.begin_fill(&admission, &key, key.chunk(), at(LATER_MS));
         cache.record_refresh(
             &table(),
-            BTreeMap::from([(1, 12)]),
-            SOURCE_VERSION,
-            SOURCE_TABLE_ID,
-            DirtySpan::Hull(TimeChunk::new(HEAD_MS, HEAD_MS + 1)),
-            Instant::now(),
+            TableProof {
+                cursors: BTreeMap::from([(1, 12)]),
+                source_version: SOURCE_VERSION,
+                dirty: DirtySpan::Hull(TimeChunk::new(HEAD_MS, HEAD_MS + 1)),
+            },
         );
         // The read reached sequence 5 while the round committed up to 12, so its payload
         // predates what the round invalidated and is not kept.
@@ -2538,7 +2410,7 @@ mod tests {
             Lookup::Miss(MissReason::NotFound)
         );
 
-        // The fill that starts after the commit reads past the new watermark and publishes.
+        // The fill that starts after the commit reads past the new cursors and publishes.
         assert_eq!(fill(&cache, &admission, &key, at(LATER_MS)), Insert::Stored);
         assert!(matches!(
             cache.lookup(&admission, &key, at(LATER_MS)),
@@ -2552,7 +2424,7 @@ mod tests {
         let admission = opened(&cache);
         let first = chunk_key_at(0);
         let second = chunk_key_at(1);
-        // Fills do not move the watermark, so both chunks of one request publish.
+        // Fills do not move the cursors, so both chunks of one request publish.
         assert_eq!(
             fill(&cache, &admission, &first, at(LATER_MS)),
             Insert::Stored
@@ -2565,7 +2437,7 @@ mod tests {
     }
 
     #[test]
-    fn a_round_moves_the_watermark_even_with_an_empty_cache() {
+    fn a_dirty_round_moves_the_cursor_floor_even_with_an_empty_cache() {
         let cache = cache();
         let admission = opened(&cache);
         let key = chunk_key();
@@ -2574,13 +2446,13 @@ mod tests {
         assert_eq!(cache.entry_count(), 0);
         cache.record_refresh(
             &table(),
-            BTreeMap::from([(1, 12)]),
-            SOURCE_VERSION,
-            SOURCE_TABLE_ID,
-            DirtySpan::Everything,
-            Instant::now(),
+            TableProof {
+                cursors: BTreeMap::from([(1, 12)]),
+                source_version: SOURCE_VERSION,
+                dirty: DirtySpan::Everything,
+            },
         );
-        // Nothing was dropped, but the watermark moved past this read, so it is refused.
+        // Nothing was dropped, but the cursors moved past this read, so it is refused.
         assert_eq!(cache.entry_count(), 0);
         assert_eq!(
             cache.insert(&slow, &BTreeMap::from([(1, 5)]), payload(), Arc::default()),
@@ -2681,14 +2553,14 @@ mod tests {
         let cache = cache();
         opened(&cache);
         // A second region joins the table's domain, so a read of both regions is what the
-        // table's watermark covers.
+        // table's cursors cover.
         assert!(cache.record_refresh(
             &table(),
-            BTreeMap::from([(1, 11), (2, 11)]),
-            SOURCE_VERSION,
-            SOURCE_TABLE_ID,
-            DirtySpan::Nothing,
-            Instant::now(),
+            TableProof {
+                cursors: BTreeMap::from([(1, 11), (2, 11)]),
+                source_version: SOURCE_VERSION,
+                dirty: DirtySpan::Nothing,
+            },
         ));
         // A route that gained a region restarts the table, so the request that reads it is one
         // admitted after the round.
@@ -2758,8 +2630,8 @@ mod tests {
         let cache = cache();
         let admission = opened(&cache);
         let key = TimeChunkKey::new(other_identity(), chunk_key().chunk());
-        // The identity is new, but the table it reads is not cold: its watermark starts where
-        // the table committed, so neither another domain nor a read behind that sequence is
+        // The identity is new, but the table it reads is not cold: the cursors of the table are
+        // the floor for every query of it, so neither another domain nor a read behind them is
         // published.
         for (read, expected) in [
             (BTreeMap::from([(2, 100)]), Insert::Rejected),
@@ -2773,23 +2645,95 @@ mod tests {
                 "{read:?}"
             );
         }
-        // A table no round has established a domain for is the one place an unproved read is
-        // published — there is nothing for it to be unproved against — which is what
-        // [`an_unproved_table_never_serves`] states from the other side.
+        // There is no other case: a table no round has proved refuses every read, of a new
+        // identity or of an old one ([`an_unproved_table_never_serves_and_never_fills`]).
     }
 
     #[test]
-    fn a_cold_table_keeps_the_unproved_reads_of_a_new_identity() {
+    fn a_cold_table_rejects_every_fill_until_its_first_baseline() {
         let cache = cache();
         let admission = cache.admit(&table(), Instant::now());
-        let key = TimeChunkKey::new(other_identity(), chunk_key().chunk());
-        // No round has established a domain yet, so the query starts with an empty watermark
-        // and its read is the only bound there is.
-        let guard = cache.begin_fill(&admission, &key, key.chunk(), at(LATER_MS));
+        // No round has established a domain yet, so there is no cursor floor a read could
+        // cover: the entry would answer with data nothing has vouched for.
+        let key = chunk_key();
+        let other_key = TimeChunkKey::new(other_identity(), key.chunk());
+        for cold_key in [&key, &other_key] {
+            let guard = cache.begin_fill(&admission, cold_key, cold_key.chunk(), at(LATER_MS));
+            assert_eq!(
+                cache.insert(&guard, &BTreeMap::from([(9, 1)]), payload(), Arc::default()),
+                Insert::Rejected
+            );
+        }
+        assert_eq!(cache.entry_count(), 0, "a cold table holds no entry");
+
+        // The baseline proves the table and commits its cursors, and the first request admitted
+        // after it fills what it reads.
+        proved(&cache, [1], [11], SOURCE_VERSION, DirtySpan::Nothing);
         assert_eq!(
-            cache.insert(&guard, &BTreeMap::from([(9, 1)]), payload(), Arc::default()),
-            Insert::Stored
+            cache.lookup(&admission, &key, at(LATER_MS)),
+            Lookup::Miss(MissReason::TableNotProved),
+            "the state the cold request holds is not the proved one"
         );
+        let admission = cache.admit(&table(), Instant::now());
+        assert_eq!(fill(&cache, &admission, &key, at(LATER_MS)), Insert::Stored);
+        assert_eq!(cache.entry_count(), 1);
+        assert!(matches!(
+            cache.lookup(&admission, &key, at(LATER_MS)),
+            Lookup::Hit { .. }
+        ));
+    }
+
+    #[test]
+    fn a_key_of_another_table_is_never_served_nor_stored() {
+        let cache = cache();
+        let admission = opened(&cache);
+        let key = chunk_key();
+        assert_eq!(fill(&cache, &admission, &key, at(LATER_MS)), Insert::Stored);
+        assert!(matches!(
+            cache.lookup(&admission, &key, at(LATER_MS)),
+            Lookup::Hit { .. }
+        ));
+
+        // Two keys that are not this request's to read: another incarnation of the same name —
+        // a metric logical table rebuilt under it keeps the name and moves the id — and another
+        // name. Neither may be served whatever is resident, and neither may be stored under this
+        // admission's table.
+        let rebuilt = TimeChunkKey::new(
+            QueryIdentity {
+                table_id: SOURCE_TABLE_ID + 1,
+                ..identity()
+            },
+            key.chunk(),
+        );
+        let renamed = TimeChunkKey::new(
+            QueryIdentity {
+                source_table: "other".to_string(),
+                ..identity()
+            },
+            key.chunk(),
+        );
+        for foreign in [&rebuilt, &renamed] {
+            assert_eq!(
+                cache.lookup(&admission, foreign, at(LATER_MS)),
+                Lookup::Bypass(BypassReason::ForeignTable)
+            );
+            let guard = cache.begin_fill(&admission, foreign, foreign.chunk(), at(LATER_MS));
+            assert_eq!(
+                cache.insert(&guard, &read_through(), payload(), Arc::default()),
+                Insert::Rejected
+            );
+            assert_eq!(
+                cache.lookup(&admission, foreign, at(LATER_MS)),
+                Lookup::Bypass(BypassReason::ForeignTable),
+                "a refused fill left no entry behind"
+            );
+        }
+
+        // Neither refusal touched the admitted table's own chunk.
+        assert!(matches!(
+            cache.lookup(&admission, &key, at(LATER_MS)),
+            Lookup::Hit { .. }
+        ));
     }
 
     #[test]
@@ -2865,11 +2809,11 @@ mod tests {
         // A row written one minute into the first chunk dirties only its dependency.
         cache.record_refresh(
             &table(),
-            BTreeMap::from([(1, 12)]),
-            SOURCE_VERSION,
-            SOURCE_TABLE_ID,
-            DirtySpan::Hull(TimeChunk::new(HEAD_MS + STEP_MS, HEAD_MS + STEP_MS + 1)),
-            Instant::now(),
+            TableProof {
+                cursors: BTreeMap::from([(1, 12)]),
+                source_version: SOURCE_VERSION,
+                dirty: DirtySpan::Hull(TimeChunk::new(HEAD_MS + STEP_MS, HEAD_MS + STEP_MS + 1)),
+            },
         );
         assert_eq!(cache.entry_count(), 1);
         assert_eq!(
@@ -2894,11 +2838,11 @@ mod tests {
         let _other = cache.admit(&other_table(), Instant::now());
         cache.record_refresh(
             &other_table(),
-            BTreeMap::from([(1, 3)]),
-            SOURCE_VERSION,
-            SOURCE_TABLE_ID,
-            DirtySpan::Everything,
-            Instant::now(),
+            TableProof {
+                cursors: BTreeMap::from([(1, 3)]),
+                source_version: SOURCE_VERSION,
+                dirty: DirtySpan::Everything,
+            },
         );
         assert_eq!(cache.entry_count(), 1);
         assert!(matches!(
@@ -2915,11 +2859,11 @@ mod tests {
         fill(&cache, &admission, &chunk_key_at(1), at(LATER_MS));
         cache.record_refresh(
             &table(),
-            BTreeMap::from([(1, 12)]),
-            SOURCE_VERSION,
-            SOURCE_TABLE_ID,
-            DirtySpan::Everything,
-            Instant::now(),
+            TableProof {
+                cursors: BTreeMap::from([(1, 12)]),
+                source_version: SOURCE_VERSION,
+                dirty: DirtySpan::Everything,
+            },
         );
         assert_eq!(cache.entry_count(), 0);
     }
@@ -2932,11 +2876,11 @@ mod tests {
         fill(&cache, &admission, &key, at(LATER_MS));
         cache.record_refresh(
             &table(),
-            BTreeMap::from([(1, 11)]),
-            SOURCE_VERSION,
-            SOURCE_TABLE_ID,
-            DirtySpan::Nothing,
-            Instant::now(),
+            TableProof {
+                cursors: BTreeMap::from([(1, 11)]),
+                source_version: SOURCE_VERSION,
+                dirty: DirtySpan::Nothing,
+            },
         );
         assert_eq!(cache.entry_count(), 1);
         assert!(matches!(
@@ -2949,11 +2893,11 @@ mod tests {
         let slow = cache.begin_fill(&admission, &other, other.chunk(), at(LATER_MS));
         cache.record_refresh(
             &table(),
-            BTreeMap::from([(1, 11)]),
-            SOURCE_VERSION,
-            SOURCE_TABLE_ID,
-            DirtySpan::Nothing,
-            Instant::now(),
+            TableProof {
+                cursors: BTreeMap::from([(1, 11)]),
+                source_version: SOURCE_VERSION,
+                dirty: DirtySpan::Nothing,
+            },
         );
         assert_eq!(
             cache.insert(&slow, &read_through(), payload(), Arc::default()),
@@ -2972,11 +2916,11 @@ mod tests {
         // back is a vector of some other history, so the round proves nothing.
         assert!(!cache.record_refresh(
             &table(),
-            BTreeMap::from([(1, 10)]),
-            SOURCE_VERSION,
-            SOURCE_TABLE_ID,
-            DirtySpan::Nothing,
-            Instant::now(),
+            TableProof {
+                cursors: BTreeMap::from([(1, 10)]),
+                source_version: SOURCE_VERSION,
+                dirty: DirtySpan::Nothing,
+            },
         ));
         assert_eq!(
             cache.cursors(&table()),
@@ -2991,11 +2935,11 @@ mod tests {
         // Nor does a round of no regions at all: an empty vector is not a domain.
         assert!(!cache.record_refresh(
             &table(),
-            BTreeMap::new(),
-            SOURCE_VERSION,
-            SOURCE_TABLE_ID,
-            DirtySpan::Nothing,
-            Instant::now(),
+            TableProof {
+                cursors: BTreeMap::new(),
+                source_version: SOURCE_VERSION,
+                dirty: DirtySpan::Nothing,
+            },
         ));
         assert_eq!(cache.cursors(&table()), BTreeMap::from([(1, 11)]));
         assert_eq!(cache.entry_count(), 1, "nothing was dropped either");
@@ -3015,11 +2959,11 @@ mod tests {
         // of the two.
         assert!(cache.record_refresh(
             &table(),
-            BTreeMap::from([(1, 11), (2, 4)]),
-            SOURCE_VERSION,
-            SOURCE_TABLE_ID,
-            DirtySpan::Nothing,
-            Instant::now(),
+            TableProof {
+                cursors: BTreeMap::from([(1, 11), (2, 4)]),
+                source_version: SOURCE_VERSION,
+                dirty: DirtySpan::Nothing,
+            },
         ));
         assert_eq!(cache.entry_count(), 0, "the entries of the old route go");
         assert_eq!(cache.cursors(&table()), BTreeMap::from([(1, 11), (2, 4)]));
@@ -3050,11 +2994,11 @@ mod tests {
         );
         assert!(cache.record_refresh(
             &table(),
-            BTreeMap::from([(1, 12)]),
-            SOURCE_VERSION,
-            SOURCE_TABLE_ID,
-            DirtySpan::Nothing,
-            Instant::now(),
+            TableProof {
+                cursors: BTreeMap::from([(1, 12)]),
+                source_version: SOURCE_VERSION,
+                dirty: DirtySpan::Nothing,
+            },
         ));
         assert_eq!(cache.entry_count(), 0, "a shrunken route drops them too");
         assert_eq!(cache.cursors(&table()), BTreeMap::from([(1, 12)]));
@@ -3073,11 +3017,11 @@ mod tests {
         // longer a proof.
         assert!(cache.record_refresh(
             &table(),
-            BTreeMap::from([(1, 11)]),
-            SOURCE_VERSION + 1,
-            SOURCE_TABLE_ID,
-            DirtySpan::Nothing,
-            Instant::now(),
+            TableProof {
+                cursors: BTreeMap::from([(1, 11)]),
+                source_version: SOURCE_VERSION + 1,
+                dirty: DirtySpan::Nothing,
+            },
         ));
         assert_eq!(cache.entry_count(), 0, "a version change drops every entry");
         assert_eq!(
@@ -3101,63 +3045,85 @@ mod tests {
         // table is.
         assert!(cache.record_refresh(
             &table(),
-            BTreeMap::from([(1, 11)]),
-            SOURCE_VERSION + 1,
-            SOURCE_TABLE_ID,
-            DirtySpan::Nothing,
-            Instant::now(),
+            TableProof {
+                cursors: BTreeMap::from([(1, 11)]),
+                source_version: SOURCE_VERSION + 1,
+                dirty: DirtySpan::Nothing,
+            },
         ));
         let admission = cache.admit(&table(), Instant::now());
         assert_eq!(fill(&cache, &admission, &key, at(LATER_MS)), Insert::Stored);
         assert!(cache.record_refresh(
             &table(),
-            BTreeMap::from([(1, 11)]),
-            SOURCE_VERSION + 1,
-            SOURCE_TABLE_ID,
-            DirtySpan::Nothing,
-            Instant::now(),
+            TableProof {
+                cursors: BTreeMap::from([(1, 11)]),
+                source_version: SOURCE_VERSION + 1,
+                dirty: DirtySpan::Nothing,
+            },
         ));
         assert_eq!(cache.entry_count(), 1, "the same version keeps it");
     }
 
     #[test]
-    fn a_round_of_another_table_id_restarts_the_table() {
+    fn a_rebuilt_table_of_the_same_name_is_another_table() {
         let cache = cache();
         let admission = opened(&cache);
         let key = chunk_key();
         fill(&cache, &admission, &key, at(LATER_MS));
+        assert_eq!(cache.entry_count(), 1);
 
-        // The table was rebuilt under its own name: its logical id moved while its metadata
-        // version and its physical regions stayed the same, so nothing says the entry was read
-        // from the table that carries the name now.
-        assert!(cache.record_refresh(
-            &table(),
-            BTreeMap::from([(1, 11)]),
-            SOURCE_VERSION,
-            SOURCE_TABLE_ID + 1,
-            DirtySpan::Nothing,
-            Instant::now(),
-        ));
-        assert_eq!(cache.entry_count(), 0, "a new table id drops every entry");
+        // The table was rebuilt under its own name: its id moved while its metadata version and
+        // its physical regions stayed the same. The id is part of the registered table, so the new
+        // incarnation is a table of its own: cold, unproved, and unable to serve the entry of the
+        // one it replaced.
+        let rebuilt = SourceTable::new("greptime", "public", "http_requests_total", 1025);
+        let rebuilt_identity = QueryIdentity {
+            table_id: 1025,
+            ..identity()
+        };
+        let rebuilt_key = TimeChunkKey::new(rebuilt_identity, key.chunk());
+        let rebuilt_admission = cache.admit(&rebuilt, Instant::now());
         assert_eq!(
-            cache.lookup(&admission, &key, at(LATER_MS)),
+            cache.lookup(&rebuilt_admission, &rebuilt_key, at(LATER_MS)),
             Lookup::Miss(MissReason::TableNotProved),
-            "the state the request was admitted under is not the registered one any more"
+            "a rebuilt table is unproved"
         );
-
-        // The next round of that id is the baseline, and the one after it keeps what a fill of it
-        // publishes.
-        let admission = cache.admit(&table(), Instant::now());
-        assert_eq!(fill(&cache, &admission, &key, at(LATER_MS)), Insert::Stored);
-        assert!(cache.record_refresh(
-            &table(),
-            BTreeMap::from([(1, 11)]),
-            SOURCE_VERSION,
-            SOURCE_TABLE_ID + 1,
-            DirtySpan::Nothing,
-            Instant::now(),
+        assert_eq!(
+            fill(&cache, &rebuilt_admission, &rebuilt_key, at(LATER_MS)),
+            Insert::Rejected,
+            "and therefore stores nothing"
+        );
+        // The entry of the old incarnation is untouched by the new one, and vice versa.
+        assert_eq!(cache.entry_count(), 1);
+        assert!(matches!(
+            cache.lookup(&admission, &key, at(LATER_MS)),
+            Lookup::Hit { .. }
         ));
-        assert_eq!(cache.entry_count(), 1, "the same table id keeps it");
+
+        // Once the new incarnation is proved it fills and serves its own chunks, and its rounds
+        // spare the entries of the one it replaced.
+        cache.record_refresh(
+            &rebuilt,
+            TableProof {
+                cursors: BTreeMap::from([(1, 11)]),
+                source_version: SOURCE_VERSION,
+                dirty: DirtySpan::Everything,
+            },
+        );
+        let rebuilt_admission = cache.admit(&rebuilt, Instant::now());
+        assert_eq!(
+            fill(&cache, &rebuilt_admission, &rebuilt_key, at(LATER_MS)),
+            Insert::Stored
+        );
+        assert_eq!(
+            cache.entry_count(),
+            2,
+            "the entries of the old incarnation are not the new one's"
+        );
+        assert!(matches!(
+            cache.lookup(&admission, &key, at(LATER_MS)),
+            Lookup::Hit { .. }
+        ));
     }
 
     #[test]
@@ -3171,11 +3137,11 @@ mod tests {
         // The schema moved, so the table restarts.
         assert!(cache.record_refresh(
             &table(),
-            BTreeMap::from([(1, 11)]),
-            SOURCE_VERSION + 1,
-            SOURCE_TABLE_ID,
-            DirtySpan::Nothing,
-            Instant::now(),
+            TableProof {
+                cursors: BTreeMap::from([(1, 11)]),
+                source_version: SOURCE_VERSION + 1,
+                dirty: DirtySpan::Nothing,
+            },
         ));
 
         // The same identity registers a fill of its own on the replacement, and the earlier one
@@ -3199,36 +3165,25 @@ mod tests {
     }
 
     #[test]
-    fn a_first_round_drops_the_reads_a_cold_table_kept() {
+    fn a_first_round_proves_the_table_and_its_cursors_are_the_floor() {
         let cache = cache();
-        // A request reads the table before any round has proved it, so its payload is published:
-        // there is nothing for the read to be unproved against yet.
+        // A request reads the table before any round has proved it. Cold fills are refused, so
+        // there is no unproved payload for the baseline to drop.
         let admission = cache.admit(&table(), Instant::now());
         let key = chunk_key();
         let cold = cache.begin_fill(&admission, &key, key.chunk(), at(LATER_MS));
         assert_eq!(
             cache.insert(&cold, &BTreeMap::from([(9, 1)]), payload(), Arc::default()),
-            Insert::Stored
+            Insert::Rejected
         );
+        assert_eq!(cache.entry_count(), 0, "a cold table holds no entry");
         // A fill that is still reading when the baseline lands.
         let stopped = cache.begin_fill(&admission, &key, key.chunk(), at(LATER_MS));
 
         // The table's first round establishes its baseline, which replaces the state the table is
-        // registered under: nothing that was read under no domain survives it, and no fill that
-        // was registered under one can publish into the replacement.
-        assert!(cache.record_refresh(
-            &table(),
-            BTreeMap::from([(1, 11)]),
-            SOURCE_VERSION,
-            SOURCE_TABLE_ID,
-            DirtySpan::Nothing,
-            Instant::now(),
-        ));
-        assert_eq!(
-            cache.entry_count(),
-            0,
-            "no cold entry survives the baseline"
-        );
+        // registered under: the fill that was admitted under the cold state publishes nothing into
+        // the replacement.
+        proved(&cache, [1], [11], SOURCE_VERSION, DirtySpan::Nothing);
         assert_eq!(
             cache.insert(&stopped, &read_through(), payload(), Arc::default()),
             Insert::Rejected,
@@ -3241,8 +3196,8 @@ mod tests {
             "the baseline opens the table, and the state the cold read holds is not it"
         );
 
-        // A request admitted after the baseline starts its query at the committed cursors, so a
-        // read of another set of regions, or one behind the baseline, is refused.
+        // A request admitted after the baseline is judged against the cursors the baseline
+        // committed: a read of another set of regions, or one behind them, is refused.
         let admission = cache.admit(&table(), Instant::now());
         for read in [
             BTreeMap::from([(9, 1)]),
@@ -3259,8 +3214,8 @@ mod tests {
         // A read of the baseline domain publishes.
         assert_eq!(fill(&cache, &admission, &key, at(LATER_MS)), Insert::Stored);
 
-        // An identity that registers after the baseline inherits the table's cursors instead of
-        // starting cold, so it cannot publish a read of another set of regions either.
+        // The floor is the table's, not a query's: an identity read after the baseline is judged
+        // against the same cursors, so it cannot publish another set of regions either.
         let later = TimeChunkKey::new(other_identity(), key.chunk());
         let subset = cache.begin_fill(&admission, &later, later.chunk(), at(LATER_MS));
         assert_eq!(
@@ -3294,162 +3249,6 @@ mod tests {
             Insert::Rejected
         );
         assert_eq!(cache.entry_count(), 0);
-    }
-
-    #[test]
-    fn a_query_state_nothing_keeps_is_reclaimed_by_a_round() {
-        let cache = cache();
-        let admission = opened(&cache);
-        let resident = chunk_key();
-        // One identity keeps a payload, one has a fill that has not come back yet, and many read
-        // the table once and published nothing.
-        assert_eq!(
-            fill(&cache, &admission, &resident, at(LATER_MS)),
-            Insert::Stored
-        );
-        let in_flight_key = TimeChunkKey::new(other_identity(), resident.chunk());
-        let in_flight = cache.begin_fill(
-            &admission,
-            &in_flight_key,
-            in_flight_key.chunk(),
-            at(LATER_MS),
-        );
-        for index in 0..8 {
-            let identity = QueryIdentity {
-                query: format!("query_{index}"),
-                ..identity()
-            };
-            let key = TimeChunkKey::new(identity, chunk_key().chunk());
-            cache.begin_fill(&admission, &key, key.chunk(), at(LATER_MS));
-        }
-        assert_eq!(cache.query_count(&table()), 10);
-
-        // A quiet round long after those fills reclaims the states nothing keeps.
-        let idle = Instant::now() + IDLE_TABLE_TIMEOUT + Duration::from_secs(1);
-        assert!(cache.record_refresh(
-            &table(),
-            BTreeMap::from([(1, 11)]),
-            SOURCE_VERSION,
-            SOURCE_TABLE_ID,
-            DirtySpan::Nothing,
-            idle,
-        ));
-        assert_eq!(
-            cache.query_count(&table()),
-            1,
-            "only the identity with a resident payload is kept"
-        );
-        // The fill that was still reading when its state was reclaimed finds no query and is
-        // refused: the request still gets its own rows, the cache keeps nothing.
-        assert_eq!(
-            cache.insert(&in_flight, &read_through(), payload(), Arc::default()),
-            Insert::Rejected
-        );
-        // The identity that is still resident is served, and a reclaim of its query would have
-        // made the next publication of it fail.
-        assert!(matches!(
-            cache.lookup(&admission, &resident, at(LATER_MS)),
-            Lookup::Hit { .. }
-        ));
-        // A reclaimed identity is not lost: its next fill registers a state again and publishes.
-        let guard = cache.begin_fill(
-            &admission,
-            &in_flight_key,
-            in_flight_key.chunk(),
-            at(LATER_MS),
-        );
-        assert_eq!(
-            cache.insert(&guard, &read_through(), payload(), Arc::default()),
-            Insert::Stored
-        );
-    }
-
-    #[test]
-    fn a_fill_of_a_reclaimed_query_cannot_publish_after_another_registered() {
-        let cache = cache();
-        let admission = opened(&cache);
-        let key = chunk_key();
-        // A fill registers its query and goes reading, publishing nothing.
-        let stale = cache.begin_fill(&admission, &key, key.chunk(), at(LATER_MS));
-
-        // A round long after it finds nothing resident, so the query state is reclaimed.
-        let idle = Instant::now() + IDLE_TABLE_TIMEOUT + Duration::from_secs(1);
-        assert!(cache.record_refresh(
-            &table(),
-            BTreeMap::from([(1, 11)]),
-            SOURCE_VERSION,
-            SOURCE_TABLE_ID,
-            DirtySpan::Nothing,
-            idle,
-        ));
-        assert_eq!(
-            cache.query_count(&table()),
-            0,
-            "the idle query is reclaimed"
-        );
-
-        // The same identity registers again on the same table state, so the fill that comes back
-        // first finds a query of its identity — but not its own registration.
-        let fresh = cache.begin_fill(&admission, &key, key.chunk(), at(LATER_MS));
-        assert_eq!(
-            cache.insert(&stale, &read_through(), payload(), Arc::default()),
-            Insert::Rejected,
-            "a fill whose query was reclaimed never publishes into its replacement"
-        );
-        assert_eq!(cache.entry_count(), 0);
-
-        // The registration that is still its own publishes.
-        assert_eq!(
-            cache.insert(&fresh, &read_through(), payload(), Arc::default()),
-            Insert::Stored
-        );
-        assert_eq!(cache.entry_count(), 1);
-    }
-
-    #[test]
-    fn a_reclaim_scan_defers_an_idle_query_that_still_has_a_payload() {
-        let cache = cache();
-        let admission = opened(&cache);
-        let key = chunk_key();
-        assert_eq!(fill(&cache, &admission, &key, at(LATER_MS)), Insert::Stored);
-
-        // A round long after the fill finds the query idle, but its payload is resident, so it
-        // keeps the state and moves its next check a whole timeout away.
-        let idle = Instant::now() + IDLE_TABLE_TIMEOUT + Duration::from_secs(1);
-        let round = |cursors: BTreeMap<u64, u64>, dirty: DirtySpan, now: Instant| {
-            assert!(cache.record_refresh(
-                &table(),
-                cursors,
-                SOURCE_VERSION,
-                SOURCE_TABLE_ID,
-                dirty,
-                now,
-            ));
-        };
-        round(BTreeMap::from([(1, 11)]), DirtySpan::Nothing, idle);
-        assert_eq!(cache.query_count(&table()), 1);
-
-        // The payload goes, but the state is not idle again yet: a round keeps it without
-        // scanning the cache for it, which is the whole point of moving the check forward.
-        round(
-            BTreeMap::from([(1, 12)]),
-            DirtySpan::Everything,
-            idle + Duration::from_secs(1),
-        );
-        assert_eq!(cache.entry_count(), 0);
-        assert_eq!(
-            cache.query_count(&table()),
-            1,
-            "the next check is a timeout away, not the next round"
-        );
-
-        // Once that timeout passes, a round that finds nothing resident drops it.
-        round(
-            BTreeMap::from([(1, 13)]),
-            DirtySpan::Nothing,
-            idle + IDLE_TABLE_TIMEOUT + Duration::from_secs(2),
-        );
-        assert_eq!(cache.query_count(&table()), 0);
     }
 
     #[test]
@@ -3502,15 +3301,20 @@ mod tests {
 
         // The same bare name in another schema owns another state and another set of
         // entries, so a change of it reaches nothing here.
-        let elsewhere = SourceTable::new("greptime", "metrics", "http_requests_total");
+        let elsewhere = SourceTable::new(
+            "greptime",
+            "metrics",
+            "http_requests_total",
+            SOURCE_TABLE_ID,
+        );
         let _elsewhere = cache.admit(&elsewhere, Instant::now());
         cache.record_refresh(
             &elsewhere,
-            BTreeMap::from([(1, 2)]),
-            SOURCE_VERSION,
-            SOURCE_TABLE_ID,
-            DirtySpan::Everything,
-            Instant::now(),
+            TableProof {
+                cursors: BTreeMap::from([(1, 2)]),
+                source_version: SOURCE_VERSION,
+                dirty: DirtySpan::Everything,
+            },
         );
         assert_eq!(cache.entry_count(), 1);
         assert_eq!(cache.cursors(&elsewhere), BTreeMap::from([(1, 2)]));
@@ -3537,11 +3341,11 @@ mod tests {
         // A change inside the first chunk reaches only that chunk's query.
         cache.record_refresh(
             &table(),
-            BTreeMap::from([(1, 12)]),
-            SOURCE_VERSION,
-            SOURCE_TABLE_ID,
-            DirtySpan::Hull(TimeChunk::new(HEAD_MS, HEAD_MS + 1)),
-            Instant::now(),
+            TableProof {
+                cursors: BTreeMap::from([(1, 12)]),
+                source_version: SOURCE_VERSION,
+                dirty: DirtySpan::Hull(TimeChunk::new(HEAD_MS, HEAD_MS + 1)),
+            },
         );
         assert_eq!(
             cache.lookup(&admission, &key, at(LATER_MS)),

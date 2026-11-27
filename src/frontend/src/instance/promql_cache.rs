@@ -23,9 +23,10 @@
 //!   the chunk is neither planned nor executed a second time;
 //! - a **miss** executes the chunk's own subwindow ([`windowed_eval_stmt`]), fully
 //!   consumes it, and only then inserts it, under the version it took *before* it read
-//!   and only when the read reported the source sequence it reached: a payload whose
-//!   read cannot be ordered against a background invalidation is never published, and
-//!   the request answers from the rows it read;
+//!   and only when the read reported the source sequence it reached and named exactly
+//!   the table the request was admitted for: a payload whose read cannot be ordered
+//!   against a background invalidation, or that was read from another incarnation of the
+//!   name, is never published, and the request answers from the rows it read;
 //! - a **direct span** (the partial chunks at either end of the request and the
 //!   whole tail) executes its subwindow and is never inserted, because a partial
 //!   chunk must not be keyed as a full one.
@@ -57,7 +58,7 @@
 //!
 //! [`windowed_eval_stmt`]: query::promql::window::windowed_eval_stmt
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -69,6 +70,7 @@ use promql_parser::parser::EvalStmt;
 use query::promql::window::{WindowGrid, max_input_range_ms, windowed_eval_stmt};
 use servers::error::{self as server_error, ExecuteQuerySnafu, UnexpectedResultSnafu};
 use snafu::ResultExt;
+use table::metadata::TableId;
 
 use crate::query_cache::{
     Admission, CachedAnnotations, ChunkPlan, DirectSpan, Lookup, QueryIdentity, RollupCache,
@@ -104,6 +106,15 @@ pub(crate) struct WindowOutput {
     /// invalidation must not be served. A window served from memory publishes nothing, so
     /// it reports nothing.
     pub read_through: BTreeMap<u64, u64>,
+    /// The catalog tables the window's own plan read.
+    ///
+    /// A fill publishes only when this is exactly the one table the request was admitted
+    /// for: a replan can resolve another incarnation of the same name — a metric logical
+    /// table rebuilt under it — and a payload read from *that* table must not be stored
+    /// under the key of the admitted one. Empty means the plan reported no identity at
+    /// all, which is the same refusal. A window served from memory publishes nothing, so
+    /// it reports nothing.
+    pub source_table_ids: BTreeSet<TableId>,
 }
 
 /// What a cache-aware range execution produced.
@@ -137,8 +148,8 @@ pub(crate) enum RangeOutcome {
 ///
 /// `admission` is the state of the request's source table, captured before the request
 /// read anything: whether a chunk may be served is re-read from the table under its
-/// lock on every lookup, and every fill of the request takes its publication number
-/// from the query's state before it reads.
+/// lock on every lookup, and every fill of the request is judged against the cursors that
+/// state has committed by the time it returns.
 pub(crate) async fn execute_range<E>(
     executor: &E,
     cache: &RollupCache,
@@ -208,8 +219,11 @@ where
 /// The rows of one cacheable `key`, served from memory when the table may be
 /// served and filled otherwise.
 ///
-/// The fill takes its publication number before it reads, so a payload a background
-/// round already invalidated is never published over one that replaces it.
+/// The fill is declared before it reads, so the cursors of the table when it returns are
+/// the floor its read has to cover: a payload a background round already invalidated is
+/// never published over one that replaces it. The same holds for the identity of what it
+/// read: the key is the admitted table's, and a read of any other table is never stored
+/// under it.
 #[allow(clippy::too_many_arguments)]
 async fn chunk_rows<E>(
     executor: &E,
@@ -230,12 +244,13 @@ where
     } = cache.lookup(admission, key, now)
     {
         // The rows and the messages of one read are served together, so a hit reports what
-        // the read it replaces reported. Nothing is published for a hit, so it reports no
-        // sequence.
+        // the read it replaces reported. Nothing is published for a hit, so it reports
+        // neither a sequence nor a table.
         return Ok(WindowOutput {
             rows: clone_rows(&payload)?,
             annotations: (*annotations).clone(),
             read_through: BTreeMap::new(),
+            source_table_ids: BTreeSet::new(),
         });
     }
     let chunk = key.chunk();
@@ -248,16 +263,28 @@ where
     );
     let fill = cache.begin_fill(admission, key, dependency, now);
     let window = execute_span(executor, stmt, grid, chunk).await?;
-    // Only a fully consumed chunk is inserted: `execute_span` returns rows it read to
-    // the end, and a failure returned above without inserting anything. Its
-    // annotations are stored beside them, and the same ones are returned, so the
-    // request that filled the chunk reports them exactly as a later hit does.
-    cache.insert(
-        &fill,
-        &window.read_through,
-        Arc::new(clone_rows(&window.rows)?),
-        Arc::new(window.annotations.clone()),
-    );
+    // The key is the admitted table's incarnation, and planning the window again is what could
+    // resolve another one under the same name: a metric logical table rebuilt under it keeps the
+    // name and only moves its id, so the replanned window may read table B while the key would
+    // store its rows as table A's. Only a window that read exactly the admitted table is
+    // published; one that read nothing identifiable, another table, or several tables answers
+    // the request with the rows it read and leaves the cache alone.
+    if window.source_table_ids.len() == 1
+        && window
+            .source_table_ids
+            .contains(&admission.table().table_id())
+    {
+        // Only a fully consumed chunk is inserted: `execute_span` returns rows it read to
+        // the end, and a failure returned above without inserting anything. Its
+        // annotations are stored beside them, and the same ones are returned, so the
+        // request that filled the chunk reports them exactly as a later hit does.
+        cache.insert(
+            &fill,
+            &window.read_through,
+            Arc::new(clone_rows(&window.rows)?),
+            Arc::new(window.annotations.clone()),
+        );
+    }
     Ok(window)
 }
 
@@ -441,6 +468,7 @@ mod tests {
             query: query.to_string(),
             // All admitted test queries read cpu. Bypassed test queries never fill.
             source_table: "cpu".to_string(),
+            table_id: SOURCE_TABLE_ID,
             step_ms: STEP_MS,
             lookback_ms: 300_000,
             route: QueryRoute::Legacy,
@@ -498,7 +526,6 @@ mod tests {
     }
 
     /// An executor that records the windows it was asked to plan and execute.
-    #[derive(Default)]
     struct RecordingExecutor {
         windows: Mutex<Vec<(i64, i64)>>,
         /// The zero-based call at which the executor fails, when one is set.
@@ -506,9 +533,26 @@ mod tests {
         /// The warning every window the executor runs records.
         warns: Option<String>,
         /// The source sequence every window reports, as a real read's terminal region
-        /// metrics would. It is well past the test rounds' watermarks, so a fill of this
+        /// metrics would. It is well past the test rounds' cursors, so a fill of this
         /// executor is publishable.
         read_through: BTreeMap<u64, u64>,
+        /// The catalog tables every window reports reading.
+        ///
+        /// The default is the one table every test statement is admitted for, so a fill of
+        /// this executor is publishable; a test that wants a foreign read overrides it.
+        source_table_ids: BTreeSet<TableId>,
+    }
+
+    impl Default for RecordingExecutor {
+        fn default() -> Self {
+            Self {
+                windows: Mutex::new(Vec::new()),
+                fail_at: None,
+                warns: None,
+                read_through: BTreeMap::new(),
+                source_table_ids: BTreeSet::from([SOURCE_TABLE_ID]),
+            }
+        }
     }
 
     impl RecordingExecutor {
@@ -524,6 +568,16 @@ mod tests {
         fn warning(warning: &str) -> Self {
             Self {
                 warns: Some(warning.to_string()),
+                ..Default::default()
+            }
+        }
+
+        /// An executor whose every window reports reading `ids`, as a window replanned into
+        /// another incarnation of the admitted name — or into no identifiable table at all —
+        /// would.
+        fn reading(ids: BTreeSet<TableId>) -> Self {
+            Self {
+                source_table_ids: ids,
                 ..Default::default()
             }
         }
@@ -560,6 +614,7 @@ mod tests {
                 } else {
                     self.read_through.clone()
                 },
+                source_table_ids: self.source_table_ids.clone(),
             })
         }
     }
@@ -587,7 +642,8 @@ mod tests {
     /// The metadata version every test round reports: no test moves the schema under a
     /// table it is filling.
     const SOURCE_VERSION: u64 = 0;
-    /// The table id every test round reports: no test rebuilds a table under its own name.
+    /// The table id every test reads and every test round reports: no test rebuilds a table
+    /// under its own name.
     const SOURCE_TABLE_ID: u32 = 1024;
 
     /// Admits the test table and opens it, as a background round that proved nothing
@@ -599,11 +655,11 @@ mod tests {
         cache.admit(&table(), Instant::now());
         cache.record_refresh(
             &table(),
-            std::collections::BTreeMap::from([(1, 1)]),
-            SOURCE_VERSION,
-            SOURCE_TABLE_ID,
-            crate::query_cache::DirtySpan::Nothing,
-            Instant::now(),
+            crate::query_cache::TableProof {
+                cursors: std::collections::BTreeMap::from([(1, 1)]),
+                source_version: SOURCE_VERSION,
+                dirty: crate::query_cache::DirtySpan::Nothing,
+            },
         );
         cache.admit(&table(), Instant::now())
     }
@@ -640,11 +696,11 @@ mod tests {
     fn dirty(cache: &RollupCache, hull: TimeChunk) {
         cache.record_refresh(
             &table(),
-            std::collections::BTreeMap::from([(1, 2)]),
-            SOURCE_VERSION,
-            SOURCE_TABLE_ID,
-            crate::query_cache::DirtySpan::Hull(hull),
-            Instant::now(),
+            crate::query_cache::TableProof {
+                cursors: std::collections::BTreeMap::from([(1, 2)]),
+                source_version: SOURCE_VERSION,
+                dirty: crate::query_cache::DirtySpan::Hull(hull),
+            },
         );
     }
 
@@ -692,6 +748,42 @@ mod tests {
                 .collect::<Vec<_>>(),
             points(&warm_rows)
         );
+    }
+
+    #[tokio::test]
+    async fn a_fill_of_another_table_answers_the_request_without_being_published() {
+        // The window is planned again by the executor, so planning it can resolve another
+        // incarnation of the admitted name. Its rows still answer this request, and none of
+        // them may be stored under the admitted table's key.
+        for read in [
+            BTreeSet::new(),
+            BTreeSet::from([SOURCE_TABLE_ID + 1]),
+            BTreeSet::from([SOURCE_TABLE_ID, SOURCE_TABLE_ID + 1]),
+        ] {
+            let cache = test_cache();
+            let stmt = range_stmt("cpu", HEAD_MS, 10, STEP_MS);
+            let executor = RecordingExecutor::reading(read.clone());
+
+            let rows = merged(run(&executor, &cache, &stmt, "cpu").await.unwrap());
+            assert_eq!(
+                10,
+                points(&rows).len(),
+                "the request answers the rows it read for {read:?}"
+            );
+            assert_eq!(
+                vec![
+                    (HEAD_MS, HEAD_MS + CHUNK_MS - STEP_MS),
+                    (HEAD_MS + CHUNK_MS, HEAD_MS + 2 * CHUNK_MS - STEP_MS)
+                ],
+                executor.windows(),
+                "every chunk of the coverage was executed for {read:?}"
+            );
+            assert_eq!(
+                0,
+                cache.entry_count(),
+                "a read of {read:?} is not the admitted table's and must not be published"
+            );
+        }
     }
 
     #[tokio::test]

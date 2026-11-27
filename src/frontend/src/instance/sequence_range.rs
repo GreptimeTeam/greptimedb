@@ -44,7 +44,7 @@ use super::{Instance, parse_stmt};
 use crate::error::{
     CatalogSnafu, CollectRecordbatchSnafu, Error, ExternalSnafu, Result, TableNotFoundSnafu,
 };
-use crate::query_cache::{DirtySpan, RollupCache, SourceTable, TimeChunk};
+use crate::query_cache::{DirtySpan, RollupCache, SourceTable, TableProof, TimeChunk};
 
 /// How many regions one probe round reports on.
 fn probe_regions(table_id: u32, route: &RegionRoute) -> u64 {
@@ -258,17 +258,10 @@ impl Instance {
                     }
                 };
             match probed {
-                // A round that cannot commit its vector leaves the cursors where they were:
+                // A round that cannot commit its proof leaves the cursors where they were:
                 // the next round sees the same delta and retries.
-                Some((cursors, source_version, source_table_id, dirty)) => {
-                    if !cache.record_refresh(
-                        &table,
-                        cursors,
-                        source_version,
-                        source_table_id,
-                        dirty,
-                        Instant::now(),
-                    ) {
+                Some(proof) => {
+                    if !cache.record_refresh(&table, proof) {
                         debug!("Rollup cache could not commit a round of {table}");
                     }
                 }
@@ -277,8 +270,8 @@ impl Instance {
         }
     }
 
-    /// Probes one source table and answers its new cursors, the metadata version and the
-    /// table id it read them at, and what the probe found changed.
+    /// Probes one source table and answers what the round proved: its new cursors, the
+    /// metadata version it read them at, and what the probe found changed.
     ///
     /// [`None`] means the round proved nothing, and the caller must close the
     /// table's readiness. A round never advances a cursor without a proof: a removed
@@ -294,7 +287,9 @@ impl Instance {
     /// The id is part of the proof for the same reason the version is: a metric logical table
     /// rebuilt under its own name keeps its version and the physical regions behind it, and
     /// only its logical id moves, so a round of another id proves nothing about what an entry
-    /// was read from. [`RollupCache::record_refresh`] therefore restarts the table on it.
+    /// was read from. The cache does not compare it, because the id is already part of the
+    /// registered [`SourceTable`]: a round that resolves another id is a round of another
+    /// table, and it proves nothing about this one.
     ///
     /// The probe asks about the table's own regions — the logical ones of a metric
     /// logical table — while the cursors it starts from, and the ones it answers, are
@@ -304,7 +299,7 @@ impl Instance {
         &self,
         cache: &RollupCache,
         table: &SourceTable,
-    ) -> Option<(BTreeMap<u64, u64>, u64, u32, DirtySpan)> {
+    ) -> Option<TableProof> {
         let table_name = TableName::new(table.catalog(), table.schema(), table.table());
         // The probe is not a request: it runs as the frontend, under the catalog and
         // schema the table lives in, and reads nothing that depends on who asked.
@@ -321,6 +316,14 @@ impl Instance {
             .ok()??;
         let info = resolved.table_info();
         let table_id = info.table_id();
+        // A name can outlive the table that carried it: a metric logical table rebuilt under
+        // its own name keeps the name and the physical regions behind it while its logical id
+        // moves. What a request read under the old id is therefore no proof about the table the
+        // name resolves to now, and a round that resolves another id closes the table instead of
+        // committing cursors of one incarnation under the name of the other.
+        if table_id != table.table_id() {
+            return None;
+        }
         // Taken before the probe and not after: a schema change that lands while the probe
         // runs then shows up as a version change in the next round, whereas a version read
         // after it would commit the new schema against rows read under the old one.
@@ -372,7 +375,11 @@ impl Instance {
             // A half hull is not a proof.
             _ => DirtySpan::Everything,
         };
-        Some((high, source_version, table_id, dirty))
+        Some(TableProof {
+            cursors: high,
+            source_version,
+            dirty,
+        })
     }
 }
 
