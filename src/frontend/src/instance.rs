@@ -34,7 +34,7 @@ mod region_query;
 mod schema_selection;
 mod sequence_range;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::pin::Pin;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock, atomic};
@@ -2048,6 +2048,15 @@ impl Instance {
         let Some(table_id) = self.rollup_source_table_id(eval_stmt, query_ctx).await else {
             return Ok(None);
         };
+        // The original plan and the id the name resolves to must name the same table
+        // incarnation. A table can be rebuilt under its name between planning this request
+        // and resolving that name; admitting the new incarnation here would let the request
+        // hit its chunks even though its own plan read the old table. The window replan is
+        // checked again before publication, because the name can move once more while the
+        // request reads.
+        if scanned_table_ids(plan) != BTreeSet::from([table_id]) {
+            return Ok(None);
+        }
         let Some(identity) =
             Self::range_query_identity(query, eval_stmt, alias.clone(), plan, query_ctx, table_id)
         else {
