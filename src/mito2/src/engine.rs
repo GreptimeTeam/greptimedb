@@ -645,13 +645,25 @@ impl MitoEngine {
     /// Other region editing intention will result in an "invalid request" error.
     /// Also note that if a region is to be edited directly, we MUST not write data to it thereafter.
     pub async fn edit_region(&self, region_id: RegionId, edit: RegionEdit) -> Result<()> {
-        self.edit_region_with_kind(region_id, edit, RegionEditKind::Import { external: true }, true)
+        self.edit_region_with_kind(region_id, edit, RegionEditKind::Import { external: true }, true, None)
             .await
     }
 
     /// Publishes newly ingested SSTs and accounts their Parquet bytes as write load.
     /// Repartition and compaction must use their existing publication paths instead.
     pub async fn ingest_ssts(&self, region_id: RegionId, edit: RegionEdit) -> Result<()> {
+        self.ingest_ssts_with_partition_version(region_id, edit, None)
+            .await
+    }
+
+    /// Validates the producer's routing decision at the point the region worker
+    /// applies the edit. `Some(0)` pins an unpartitioned region.
+    pub async fn ingest_ssts_with_partition_version(
+        &self,
+        region_id: RegionId,
+        edit: RegionEdit,
+        expected_partition_expr_version: Option<u64>,
+    ) -> Result<()> {
         ensure!(
             edit.files_to_remove.is_empty(),
             InvalidRequestSnafu {
@@ -664,6 +676,7 @@ impl MitoEngine {
             edit,
             RegionEditKind::Ingest,
             *INGEST_PRELOAD_SST_CACHE,
+            expected_partition_expr_version,
         )
         .await
     }
@@ -674,6 +687,7 @@ impl MitoEngine {
         edit: RegionEdit,
         kind: RegionEditKind,
         preload_sst_cache: bool,
+        expected_partition_expr_version: Option<u64>,
     ) -> Result<()> {
         let _timer = HANDLE_REQUEST_ELAPSED
             .with_label_values(&["edit_region"])
@@ -690,6 +704,7 @@ impl MitoEngine {
         let (tx, rx) = oneshot::channel();
         let mut request = RegionEditRequest::new(region_id, edit, preload_sst_cache, tx);
         request.kind = kind;
+        request.expected_partition_expr_version = expected_partition_expr_version;
         let request = WorkerRequest::EditRegion(request);
         self.inner
             .workers
