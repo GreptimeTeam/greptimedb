@@ -55,17 +55,16 @@ use crate::worker::{
 impl<S: LogStore> RegionWorkerLoop<S> {
     /// Catches the region up from its WAL, or, for a region whose manifest is published
     /// conditionally and a catchup that makes it writable and carries the entry its source
-    /// reported, hands it over from that source without replaying (see [hand_over]). A region
-    /// that awaits the Leader lease of a promotion by a catchup with the same candidate lease id
-    /// (a repeat of that migration's catchup) is caught up again into a replacement instance, which
-    /// replaces it only if the replay succeeds, see [Self::catch_up_again]. Any other catchup of a
-    /// region that awaits its Leader lease, as one of a migration after a rolled-back one, or
-    /// without a candidate lease id, takes the path of a region that awaits none. The replacement
-    /// holds
+    /// reported, hands it over from that source without replaying (see [hand_over]). A region that
+    /// awaits the Leader lease of a promotion by a catchup with the same candidate lease id (a
+    /// repeat of that migration's catchup) is caught up again into a replacement instance, which
+    /// replaces it only if the replay succeeds, see [Self::catch_up_again]. The replacement holds
     /// only the rows its WAL replays: unflushed rows written with `skip_wal`, and unflushed rows
-    /// under a local WAL, are dropped, while flushed rows stay in its SSTs. Only a catchup with
-    /// `set_writable` promotes the region again. The replay of a remote WAL first waits until the
-    /// entries the region acknowledged are durable.
+    /// under a local WAL, are dropped, while flushed rows stay in its SSTs. Any other catchup of a
+    /// region that awaits its Leader lease, as one of a migration after a rolled-back one, or one
+    /// without a candidate lease id, takes the path of a region that awaits none. Only a catchup
+    /// with `set_writable` promotes the region again. The replay of a remote WAL first waits until
+    /// the entries the region acknowledged are durable.
     ///
     /// A catchup that makes such a region writable and names its source but no reported entry is a
     /// takeover. `takeover` carries what the engine prepared for it (see [TakeoverPrepared]): the
@@ -126,15 +125,15 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             // A catchup of this migration promoted the region and no Leader lease followed, so the
             // region may lack what the leader has written since, also when a failed catchup again
             // demoted it.
-            AwaitedPromotion::Repeated => {
+            AwaitedPromotion::Repeat => {
                 self.catch_up_again(region, request, entry_receiver, takeover, sender)
                     .await;
                 return;
             }
-            // A Follower replays no tail, so a replay of the earlier promotion's tails, which
-            // waits for that Leader lease, is asked to end; the refusal below holds until it has.
-            AwaitedPromotion::Other => self.cancel_tail_replay(region_id),
-            AwaitedPromotion::None => {}
+            // A Follower replays no tail, so the replay of the earlier promotion's tails is asked
+            // to end; a handover or takeover is refused below until it has.
+            AwaitedPromotion::NotRepeat => self.cancel_tail_replay(region_id),
+            AwaitedPromotion::NotAwaiting => {}
         }
 
         // A catchup that makes a region whose manifest is published conditionally writable, and
@@ -144,9 +143,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // WAL is their only copy. The refused region keeps its rows as a Follower; a retry succeeds
         // once a Leader lease has made it writable again (the catchup is then skipped) or it was
         // reopened without those rows. Rows written while the region awaited another promotion's
-        // Leader lease keep it refused until it is closed. A takeover is a handover whose source reported no entry:
-        // the engine prepared it, and it commits after the manifest version it began from once
-        // its candidate lease arrives.
+        // Leader lease keep it refused until it is closed. A takeover is a handover whose source
+        // reported no entry: the engine prepared it, and it commits after the manifest version it
+        // began from once its candidate lease arrives.
         let conditional = request.set_writable && region.manifest_ctx.is_conditional_publication();
         let handover = match (request.entry_id, takeover) {
             (_, Some(prepared)) => Some((prepared.bound, Some(prepared))),
@@ -470,7 +469,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             let begun = replacement
                 .manifest_ctx
                 .begin_catchup(region_id, candidate_lease_id);
-            debug_assert_eq!(begun, Some(AwaitedPromotion::None));
+            debug_assert_eq!(begun, Some(AwaitedPromotion::NotAwaiting));
         }
         self.register_region(replacement.clone());
         drop(manager);
@@ -599,7 +598,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         let begun = reopened_region
             .manifest_ctx
             .begin_catchup(region.region_id, None);
-        debug_assert_eq!(begun, Some(AwaitedPromotion::None));
+        debug_assert_eq!(begun, Some(AwaitedPromotion::NotAwaiting));
         // Preserve allocated sequences without publishing the old memtables.
         reopened_region
             .version_control

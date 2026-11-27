@@ -271,7 +271,8 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   region is then a writable leader, start a compaction. The missing indexes, the refused index
   build retries and the backfilled metadata wait in `deferred_lease_work`, which the worker
   sweeps after each batch (`sweep_deferred_lease_work`). A catchup of a waiting
-  region with the candidate lease id of the catchup that promoted it catches it up again into an unregistered replacement while the region stays registered,
+  region with the candidate lease id of the catchup that promoted it catches it up again into
+  an unregistered replacement while the region stays registered,
   demoted unless it is in a transient leader state. The replacement replaces it only if the
   replay succeeds, the region took no write and made no commit meanwhile and, for a catchup that
   makes it writable, the replacement's catchup commit succeeds; otherwise the region keeps its

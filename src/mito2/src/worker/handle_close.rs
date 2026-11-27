@@ -73,7 +73,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             // A region that awaits its Leader lease holds rows that exist nowhere else only if
             // it was written to, which happens only after it was routed to; a close, such as the
             // one of a shutdown, must not drop them. It gives up the role as a downgrade does, so
-            // its flush commits under the downgrade's checks.
+            // its flush commits under the downgrade's checks. A catchup that began on the region
+            // demoted it, so after a refused one it is a Follower, which does not flush: its rows
+            // written without the WAL are dropped.
             if region.is_writable() && region.manifest_ctx.awaits_leader_lease() {
                 region.manifest_ctx.begin_downgrade(region_id);
             }
