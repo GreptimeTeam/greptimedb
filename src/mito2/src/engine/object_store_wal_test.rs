@@ -48,8 +48,9 @@ use store_api::region_engine::{
 };
 use store_api::region_request::{
     EnterStagingRequest, PathType, RegionCatchupRequest, RegionCleanUpRequest, RegionCloseRequest,
-    RegionCompactRequest, RegionDropRequest, RegionFlushRequest, RegionOpenRequest, RegionRequest,
-    RegionTruncateRequest, StagingPartitionDirective,
+    RegionCompactRequest, RegionDropRequest, RegionFlushReason, RegionFlushRequest,
+    RegionOpenRequest, RegionPutRequest, RegionRequest, RegionTruncateRequest,
+    StagingPartitionDirective,
 };
 use store_api::storage::{FileId, RegionId, ScanRequest};
 use tokio::sync::{Notify, oneshot};
@@ -2425,4 +2426,120 @@ async fn test_end_of_staging_conflict_reloads_region() {
 
     assert!(response.is_invalid_transition(), "{response:?}");
     wait_until(|| is_replaced(&engine, &old)).await;
+}
+
+/// A downgrade's flush of a region whose manifest is published conditionally writes the memtable
+/// only if it holds rows that are not in the WAL, and the region reports its last entry once the
+/// WAL holds it.
+#[rstest]
+#[case::logged(false)]
+#[case::skip_wal(true)]
+#[tokio::test]
+async fn test_downgrade_flushes_only_with_skip_wal_rows(#[case] skip_wal: bool) {
+    let mut env = TestEnv::with_prefix("downgrade-flushes-skip-wal-rows").await;
+    let (engine, log_store) = env
+        .create_engine_with_object_store_wal(MitoConfig::default(), &held_wal_config())
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let (table_dir, schema, _) = create_leased_region_on(&engine, region_id).await;
+    let put = RegionPutRequest {
+        skip_wal,
+        rows: Rows {
+            schema,
+            rows: build_rows(0, 3),
+        },
+        hint: None,
+        partition_expr_version: None,
+    };
+    engine
+        .handle_request(region_id, RegionRequest::Put(put))
+        .await
+        .unwrap();
+    assert_eq!(skip_wal, engine.has_skip_wal_writes(region_id));
+
+    engine
+        .set_region_role_state_gracefully(region_id, SettableRegionRoleState::DowngradingLeader)
+        .await
+        .unwrap();
+    let flush = RegionFlushRequest {
+        reason: Some(RegionFlushReason::Downgrading),
+        ..Default::default()
+    };
+    // A flush of the logged rows would wait for the held upload.
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        engine.handle_request(region_id, RegionRequest::Flush(flush)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let store = env.get_object_store().unwrap();
+    let region_dir = region_dir_from_table_dir(&table_dir, region_id, PathType::Bare);
+    assert_eq!(usize::from(skip_wal), count_ssts(&store, &region_dir).await);
+    assert!(!engine.has_skip_wal_writes(region_id));
+
+    let region = engine.get_region(region_id).unwrap();
+    let last_entry_id = region.version_control.current().last_entry_id;
+    let follower = tokio::spawn({
+        let engine = engine.clone();
+        async move {
+            engine
+                .set_region_role_state_gracefully(region_id, SettableRegionRoleState::Follower)
+                .await
+        }
+    });
+    if !skip_wal {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            log_store.wait_for_durability_waits(1),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!follower.is_finished());
+        log_store.seal_open_batch().await.unwrap();
+        assert_eq!(
+            vec![last_entry_id],
+            stored_entry_ids(&log_store, region_id).await
+        );
+    }
+    let response = follower.await.unwrap().unwrap();
+    let SetRegionRoleStateResponse::Success(success) = response else {
+        panic!("{response:?}");
+    };
+    assert_eq!(Some(last_entry_id), success.last_entry_id());
+}
+
+/// A change to Follower whose last entry cannot become durable fails, and the region stays a
+/// Follower.
+#[tokio::test]
+async fn test_follower_change_fails_if_its_last_entry_cannot_become_durable() {
+    let mut env = TestEnv::with_prefix("follower-change-wal-crash").await;
+    let (engine, log_store) = env
+        .create_engine_with_object_store_wal(MitoConfig::default(), &held_wal_config())
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let (_, schema, _) = create_leased_region_on(&engine, region_id).await;
+    put_range(&engine, region_id, &schema, 0, 3).await;
+
+    let follower = tokio::spawn({
+        let engine = engine.clone();
+        async move {
+            engine
+                .set_region_role_state_gracefully(region_id, SettableRegionRoleState::Follower)
+                .await
+        }
+    });
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        log_store.wait_for_durability_waits(1),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    log_store.crash().await;
+
+    let response = follower.await.unwrap().unwrap();
+    assert!(response.is_invalid_transition(), "{response:?}");
+    assert_eq!(Some(RegionRole::Follower), engine.role(region_id));
 }

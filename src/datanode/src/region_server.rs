@@ -549,6 +549,14 @@ impl RegionServer {
             .and_then(|engine| engine.is_confirmed_leader(region_id))
     }
 
+    /// See [`RegionEngine::has_skip_wal_writes`](store_api::region_engine::RegionEngine::has_skip_wal_writes).
+    pub fn has_skip_wal_writes(&self, region_id: RegionId) -> bool {
+        self.inner
+            .region_map
+            .get(&region_id)
+            .is_some_and(|engine| engine.has_skip_wal_writes(region_id))
+    }
+
     pub fn set_region_role(&self, region_id: RegionId, role: RegionRole) -> Result<()> {
         let engine = self
             .inner

@@ -1954,7 +1954,9 @@ pub enum RegionFlushReason {
     RemoteWalPrune,
     /// Flush region before closing region.
     Closing,
-    /// Flush region before downgrading region.
+    /// Flush region before downgrading region. The engine may skip the whole flush when the
+    /// region's next leader recovers every row of the memtable from this node's WAL; otherwise it
+    /// flushes the whole memtable.
     Downgrading,
 }
 

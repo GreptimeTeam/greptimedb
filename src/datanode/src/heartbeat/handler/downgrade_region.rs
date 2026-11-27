@@ -20,7 +20,7 @@ use common_telemetry::tracing::info;
 use common_telemetry::{error, warn};
 use futures::future::join_all;
 use store_api::region_engine::{SetRegionRoleStateResponse, SettableRegionRoleState};
-use store_api::region_request::{RegionFlushRequest, RegionRequest};
+use store_api::region_request::{RegionFlushReason, RegionFlushRequest, RegionRequest};
 use store_api::storage::RegionId;
 
 use crate::heartbeat::handler::{HandlerContext, InstructionHandler};
@@ -41,10 +41,8 @@ impl DowngradeRegionsHandler {
             warn!("Region: {region_id} is not found");
             return DowngradeRegionReply {
                 region_id,
-                last_entry_id: None,
-                metadata_last_entry_id: None,
                 exists: false,
-                error: None,
+                ..Default::default()
             };
         };
 
@@ -77,30 +75,26 @@ impl DowngradeRegionsHandler {
                 warn!("Region: {region_id} is not found");
                 return DowngradeRegionReply {
                     region_id,
-                    last_entry_id: None,
-                    metadata_last_entry_id: None,
                     exists: false,
-                    error: None,
+                    ..Default::default()
                 };
             }
             Ok(SetRegionRoleStateResponse::InvalidTransition(err)) => {
                 error!(err; "Failed to convert region to downgrading leader - invalid transition");
                 return DowngradeRegionReply {
                     region_id,
-                    last_entry_id: None,
-                    metadata_last_entry_id: None,
                     exists: true,
                     error: Some(InstructionError::from_error(&err)),
+                    ..Default::default()
                 };
             }
             Err(err) => {
                 error!(err; "Failed to convert region to downgrading leader");
                 return DowngradeRegionReply {
                     region_id,
-                    last_entry_id: None,
-                    metadata_last_entry_id: None,
                     exists: true,
                     error: Some(InstructionError::from_error(&err)),
+                    ..Default::default()
                 };
             }
         }
@@ -114,7 +108,10 @@ impl DowngradeRegionsHandler {
                     region_server_moved
                         .handle_request(
                             region_id,
-                            RegionRequest::Flush(RegionFlushRequest::default()),
+                            RegionRequest::Flush(RegionFlushRequest {
+                                reason: Some(RegionFlushReason::Downgrading),
+                                ..Default::default()
+                            }),
                         )
                         .await?;
 
@@ -133,21 +130,19 @@ impl DowngradeRegionsHandler {
         match result {
             WaitResult::Timeout => DowngradeRegionReply {
                 region_id,
-                last_entry_id: None,
-                metadata_last_entry_id: None,
                 exists: true,
                 error: Some(InstructionError::legacy_internal_retryable(format!(
                     "Flush region timeout, region: {region_id}, timeout: {:?}",
                     flush_timeout
                 ))),
+                ..Default::default()
             },
             WaitResult::Finish(Ok(_)) => ctx.downgrade_to_follower_gracefully(region_id).await,
             WaitResult::Finish(Err(err)) => DowngradeRegionReply {
                 region_id,
-                last_entry_id: None,
-                metadata_last_entry_id: None,
                 exists: true,
                 error: Some(InstructionError::from_error(&err)),
+                ..Default::default()
             },
         }
     }
@@ -164,7 +159,17 @@ impl InstructionHandler for DowngradeRegionsHandler {
     ) -> Option<InstructionReply> {
         let futures = downgrade_regions
             .into_iter()
-            .map(|downgrade_region| Self::handle_downgrade_region(ctx, downgrade_region));
+            .map(|downgrade_region| async move {
+                let reply = Self::handle_downgrade_region(ctx, downgrade_region).await;
+                // Read after the downgrade, whose flush persists such rows, and whatever its
+                // outcome: rows still outside the WAL are lost if another node takes the region
+                // over.
+                let has_skip_wal_writes = ctx.region_server.has_skip_wal_writes(reply.region_id);
+                DowngradeRegionReply {
+                    has_skip_wal_writes,
+                    ..reply
+                }
+            });
         // Join all futures; parallelism is governed by the underlying flush scheduler.
         let results = join_all(futures).await;
 
@@ -186,36 +191,32 @@ impl HandlerContext {
                 last_entry_id: success.last_entry_id(),
                 metadata_last_entry_id: success.metadata_last_entry_id(),
                 exists: true,
-                error: None,
+                ..Default::default()
             },
             Ok(SetRegionRoleStateResponse::NotFound) => {
                 warn!("Region: {region_id} is not found");
                 DowngradeRegionReply {
                     region_id,
-                    last_entry_id: None,
-                    metadata_last_entry_id: None,
                     exists: false,
-                    error: None,
+                    ..Default::default()
                 }
             }
             Ok(SetRegionRoleStateResponse::InvalidTransition(err)) => {
                 error!(err; "Failed to convert region to follower - invalid transition");
                 DowngradeRegionReply {
                     region_id,
-                    last_entry_id: None,
-                    metadata_last_entry_id: None,
                     exists: true,
                     error: Some(InstructionError::from_error(&err)),
+                    ..Default::default()
                 }
             }
             Err(err) => {
                 error!(err; "Failed to convert region to {}", SettableRegionRoleState::Follower);
                 DowngradeRegionReply {
                     region_id,
-                    last_entry_id: None,
-                    metadata_last_entry_id: None,
                     exists: true,
                     error: Some(InstructionError::from_error(&err)),
+                    ..Default::default()
                 }
             }
         }
@@ -228,17 +229,20 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use api::v1::Rows;
     use common_meta::heartbeat::handler::{HandleControl, HeartbeatResponseHandler};
     use common_meta::heartbeat::mailbox::MessageMeta;
     use common_meta::instruction::{DowngradeRegion, Instruction};
     use common_meta::kv_backend::memory::MemoryKvBackend;
     use mito2::config::MitoConfig;
     use mito2::engine::MITO_ENGINE_NAME;
-    use mito2::test_util::{CreateRequestBuilder, TestEnv};
+    use mito2::test_util::{CreateRequestBuilder, TestEnv, build_rows, rows_schema};
     use store_api::region_engine::{
         RegionEngine, RegionRole, SetRegionRoleStateResponse, SetRegionRoleStateSuccess,
     };
-    use store_api::region_request::RegionRequest;
+    use store_api::region_request::{
+        RegionFlushReason, RegionFlushRequest, RegionPutRequest, RegionRequest,
+    };
     use store_api::storage::RegionId;
     use tokio::time::Instant;
 
@@ -604,5 +608,109 @@ mod tests {
 
         assert_eq!(engine.role(region_id).unwrap(), RegionRole::Follower);
         assert_eq!(engine.role(region_id1).unwrap(), RegionRole::Follower);
+    }
+
+    #[tokio::test]
+    async fn test_failed_downgrade_flush_reports_skip_wal_writes() {
+        let mock_region_server = mock_region_server();
+        let region_id = RegionId::new(1024, 1);
+        let (mock_engine, _) =
+            MockRegionEngine::with_custom_apply_fn(MITO_ENGINE_NAME, |region_engine| {
+                region_engine.mock_role = Some(Some(RegionRole::Leader));
+                region_engine.mock_skip_wal_writes = true;
+                region_engine.handle_request_mock_fn = Some(Box::new(|_, request| {
+                    let violated = match request {
+                        RegionRequest::Flush(RegionFlushRequest {
+                            reason: Some(RegionFlushReason::Downgrading),
+                            ..
+                        }) => "mock flush failed",
+                        _ => "not a downgrade's flush",
+                    };
+                    error::UnexpectedSnafu { violated }.fail()
+                }));
+                region_engine.handle_set_readonly_gracefully_mock_fn = Some(Box::new(|_| {
+                    Ok(SetRegionRoleStateResponse::success(
+                        SetRegionRoleStateSuccess::mito(1024),
+                    ))
+                }))
+            });
+        mock_region_server.register_test_region(region_id, mock_engine);
+        let kv_backend = Arc::new(MemoryKvBackend::new());
+        let handler_context = HandlerContext::new_for_test(mock_region_server, kv_backend);
+
+        let reply = DowngradeRegionsHandler
+            .handle(
+                &handler_context,
+                vec![DowngradeRegion {
+                    region_id,
+                    flush_timeout: Some(Duration::from_secs(1)),
+                }],
+            )
+            .await;
+        let reply = &reply.unwrap().expect_downgrade_regions_reply()[0];
+        let error = reply.error.as_ref().unwrap();
+        assert!(error.message.contains("mock flush failed"), "{error:?}");
+        assert!(reply.has_skip_wal_writes);
+    }
+
+    /// A downgrade reports the skip-WAL rows the region still holds after it: a follower cannot
+    /// flush them, while a writable leader flushes them and reports none.
+    #[tokio::test]
+    async fn test_downgrade_reports_skip_wal_writes_left_after_it() {
+        let mut region_server = mock_region_server();
+        let mut engine_env = TestEnv::with_prefix("downgrade-skip-wal-writes").await;
+        let engine = engine_env.create_engine(MitoConfig::default()).await;
+        region_server.register_engine(Arc::new(engine.clone()));
+        let logged = RegionId::new(1024, 1);
+        let skipped = RegionId::new(1024, 2);
+        let flushed = RegionId::new(1024, 3);
+        for (region_id, skip_wal) in [(logged, false), (skipped, true), (flushed, true)] {
+            let request = CreateRequestBuilder::new().build();
+            let schema = rows_schema(&request);
+            region_server
+                .handle_request(region_id, RegionRequest::Create(request))
+                .await
+                .unwrap();
+            let put = RegionPutRequest {
+                skip_wal,
+                rows: Rows {
+                    schema,
+                    rows: build_rows(0, 3),
+                },
+                hint: None,
+                partition_expr_version: None,
+            };
+            region_server
+                .handle_request(region_id, RegionRequest::Put(put))
+                .await
+                .unwrap();
+            if region_id != flushed {
+                engine
+                    .set_region_role(region_id, RegionRole::Follower)
+                    .unwrap();
+            }
+        }
+        let kv_backend = Arc::new(MemoryKvBackend::new());
+        let handler_context = HandlerContext::new_for_test(region_server, kv_backend);
+
+        let downgrades = [logged, skipped, flushed]
+            .map(|region_id| DowngradeRegion {
+                region_id,
+                flush_timeout: Some(Duration::from_secs(10)),
+            })
+            .to_vec();
+        let reply = DowngradeRegionsHandler
+            .handle(&handler_context, downgrades)
+            .await;
+        let replies = reply.unwrap().expect_downgrade_regions_reply();
+        assert!(replies.iter().all(|reply| reply.error.is_none()));
+        assert_eq!(
+            vec![(logged, false), (skipped, true), (flushed, false)],
+            replies
+                .iter()
+                .map(|reply| (reply.region_id, reply.has_skip_wal_writes))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(Some(RegionRole::Follower), engine.role(flushed));
     }
 }

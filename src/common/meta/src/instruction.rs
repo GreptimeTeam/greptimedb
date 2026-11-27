@@ -161,7 +161,7 @@ impl Display for RegionIdent {
 }
 
 /// The result of downgrade leader region.
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone)]
+#[derive(Debug, Default, Serialize, Deserialize, PartialEq, Eq, Clone)]
 pub struct DowngradeRegionReply {
     /// The [RegionId].
     /// For compatibility, it is defaulted to [RegionId::new(0, 0)].
@@ -175,6 +175,10 @@ pub struct DowngradeRegionReply {
     pub exists: bool,
     /// Return error if any during the operation.
     pub error: Option<InstructionError>,
+    /// Whether the region still holds rows that are not in its WAL, which a takeover would lose,
+    /// so the migration rolls back instead. Omitted from the serialized form when false.
+    #[serde(default, skip_serializing_if = "store_api::is_false")]
+    pub has_skip_wal_writes: bool,
 }
 
 impl Display for DowngradeRegionReply {
@@ -1731,6 +1735,7 @@ mod tests {
                 metadata_last_entry_id: None,
                 exists: true,
                 error: None,
+                has_skip_wal_writes: false,
             }),
         );
 
@@ -1752,6 +1757,43 @@ mod tests {
             r#"{"type":"upgrade_regions","replies":[{"region_id":4398046511105,"ready":true,"exists":true,"error":null}]}"#,
             serialized
         );
+    }
+
+    #[test]
+    fn test_has_skip_wal_writes_wire() {
+        // A generated encoding in the layout before the field (see the fixture's README), not a
+        // capture from a release.
+        let legacy: &[u8] = include_bytes!(
+            "../../../../tests/compatibility/wire/downgrade_region_skip_wal_writes/legacy_downgrade_regions_reply.json"
+        );
+        let reply: InstructionReply = serde_json::from_slice(legacy).unwrap();
+        // A false flag is not written, so the encoding stays as it was.
+        assert_eq!(serde_json::to_vec(&reply).unwrap(), legacy);
+        let replies = reply.expect_downgrade_regions_reply();
+        assert!(!replies[0].has_skip_wal_writes);
+
+        // A true flag is written under this key, which older readers ignore.
+        let flagged = DowngradeRegionReply {
+            has_skip_wal_writes: true,
+            ..replies[0].clone()
+        };
+        let encoded = serde_json::to_value(&flagged).unwrap();
+        assert_eq!(
+            encoded["has_skip_wal_writes"],
+            serde_json::Value::Bool(true)
+        );
+        // An older reader decodes it in the layout before the field.
+        #[allow(dead_code)]
+        #[derive(Deserialize)]
+        struct LegacyDowngradeRegionReply {
+            #[serde(default)]
+            region_id: RegionId,
+            last_entry_id: Option<u64>,
+            metadata_last_entry_id: Option<u64>,
+            exists: bool,
+            error: Option<InstructionError>,
+        }
+        serde_json::from_value::<LegacyDowngradeRegionReply>(encoded).unwrap();
     }
 
     #[test]
@@ -1865,6 +1907,7 @@ mod tests {
                 metadata_last_entry_id: None,
                 exists: true,
                 error: None,
+                has_skip_wal_writes: false,
             }),
         );
         assert_eq!(downgrade_region_instruction_reply, downgrade_region_reply);

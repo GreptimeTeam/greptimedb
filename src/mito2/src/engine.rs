@@ -2049,6 +2049,11 @@ impl RegionEngine for MitoEngine {
             .map(|region| region.is_confirmed_leader())
     }
 
+    fn has_skip_wal_writes(&self, region_id: RegionId) -> bool {
+        self.find_region(region_id)
+            .is_some_and(|region| region.version().memtables.has_skip_wal_writes())
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }

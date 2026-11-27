@@ -200,6 +200,11 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   version, one heartbeat request, one WAL listing per source, even after ALTER enables skip_wal)
   and waits for its candidate lease (`GrantedLeases::wait_for_candidate_lease`) before it
   commits after that version.
+- A downgrade's flush (`RegionFlushReason::Downgrading`) of a region whose manifest is published
+  conditionally writes nothing unless the memtable holds rows that are not in the WAL
+  (`MitoRegion::downgrade_needs_flush`); the next leader's handover records the rest as a tail of
+  this node. A change to Follower reports the last entry id only once the WAL is durable through
+  it (`set_role_state_gracefully` in `worker.rs`).
 - A leader that is writable, altering or editing replays its pending tails in one
   background task (`tail_replay.rs`), started by the worker when a lease, catchup or
   role change makes the region writable, or when it registers a region created or opened

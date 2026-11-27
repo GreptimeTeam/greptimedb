@@ -14,7 +14,9 @@
 
 use snafu::ResultExt;
 use store_api::region_engine::RegionEngine;
-use store_api::region_request::{AffectedRows, RegionFlushRequest, RegionRequest};
+use store_api::region_request::{
+    AffectedRows, RegionFlushReason, RegionFlushRequest, RegionRequest,
+};
 use store_api::storage::RegionId;
 
 use crate::engine::MetricEngineInner;
@@ -35,9 +37,17 @@ impl MetricEngineInner {
         }
 
         let metadata_region_id = utils::to_metadata_region_id(region_id);
-        // Flushes the metadata region as well
+        // Flushes the metadata region as well. Its next leader replays none of this node's WAL
+        // (see `mito_catchup_requests`), so a downgrade flushes it in full, as a downgrading
+        // region flushes a request without a reason.
+        let metadata_req = RegionFlushRequest {
+            reason: req
+                .reason
+                .filter(|reason| *reason != RegionFlushReason::Downgrading),
+            ..req.clone()
+        };
         self.mito
-            .handle_request(metadata_region_id, RegionRequest::Flush(req.clone()))
+            .handle_request(metadata_region_id, RegionRequest::Flush(metadata_req))
             .await
             .context(MitoFlushOperationSnafu)
             .map(|response| response.affected_rows)?;
@@ -53,9 +63,19 @@ impl MetricEngineInner {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use api::v1::Rows;
+    use common_wal::config::object_store::{FIXED_DIRECTORY_GENERATION, ObjectStoreWalConfig};
+    use common_wal::options::{ObjectStoreWalOptions, WAL_OPTIONS_KEY, WalOptions};
     use futures_util::TryStreamExt;
     use itertools::Itertools as _;
+    use log_store::ObjectStoreLogStore;
+    use mito2::config::MitoConfig;
+    use mito2::test_util::TestEnv as MitoTestEnv;
+    use object_store::ObjectStore;
+    use object_store::services::Memory;
+    use store_api::region_engine::{RegionRole, SettableRegionRoleState};
     use store_api::region_request::RegionPutRequest;
 
     use super::*;
@@ -173,5 +193,95 @@ StorageSstEntry { file_path: "test_metric_region/22_0000000042/data/<file_id>.pa
 StorageSstEntry { file_path: "test_metric_region/22_0000000042/data/index/<file_id>.puffin", file_size: None, last_modified_ms: None, node_id: None }
 StorageSstEntry { file_path: "test_metric_region/22_0000000042/metadata/<file_id>.parquet", file_size: None, last_modified_ms: None, node_id: None }"#
         );
+    }
+
+    /// A downgrade's flush of a physical region whose regions publish their manifests
+    /// conditionally flushes the metadata region, whose next leader replays none of this node's
+    /// WAL, and the data region only if it holds rows that are not in the WAL.
+    #[rstest::rstest]
+    #[case::logged(false)]
+    #[case::skip_wal(true)]
+    #[tokio::test]
+    async fn test_downgrade_flushes_metadata_region(#[case] skip_wal: bool) {
+        let config = ObjectStoreWalConfig::default();
+        let wal = ObjectStoreLogStore::try_new(
+            ObjectStore::new(Memory::default()).unwrap(),
+            &config,
+            0,
+            FIXED_DIRECTORY_GENERATION,
+        )
+        .await
+        .unwrap();
+        let mut mito_env = MitoTestEnv::with_prefix("metric-downgrade-flush").await;
+        let mito = mito_env
+            .create_engine_with_log_store(MitoConfig::default(), wal)
+            .await;
+        mito.require_write_lease();
+        let now = Instant::now();
+        mito.freeze_lease_clock(now);
+        let env = TestEnv::with_mito_engine(mito_env, mito.clone());
+        let region_id = RegionId::new(1, 1);
+        let wal_options = WalOptions::ObjectStore(ObjectStoreWalOptions::new(
+            "wal/datanodes/0/epochs/0".to_string(),
+        ));
+        env.create_physical_region(
+            region_id,
+            "test_metric_table",
+            vec![(
+                WAL_OPTIONS_KEY.to_string(),
+                serde_json::to_string(&wal_options).unwrap(),
+            )],
+        )
+        .await;
+        let engine = env.metric();
+        engine
+            .set_region_role_with_lease(
+                region_id,
+                RegionRole::Leader,
+                now,
+                now + Duration::from_secs(10),
+                None,
+            )
+            .unwrap();
+        // The logical region's creation writes to the metadata region, its rows to the data region.
+        let logical_region_id = RegionId::new(1024, 1);
+        env.create_logical_region(region_id, logical_region_id)
+            .await;
+        let request = RegionRequest::Put(RegionPutRequest {
+            skip_wal,
+            rows: Rows {
+                schema: row_schema_with_tags(&["job"]),
+                rows: build_rows(1, 10),
+            },
+            hint: None,
+            partition_expr_version: None,
+        });
+        engine
+            .handle_request(logical_region_id, request)
+            .await
+            .unwrap();
+        assert_eq!(skip_wal, engine.has_skip_wal_writes(region_id));
+        let memtable_size = |region_id| mito.region_statistic(region_id).unwrap().memtable_size;
+        let metadata_region_id = utils::to_metadata_region_id(region_id);
+        assert_ne!(0, memtable_size(metadata_region_id));
+
+        engine
+            .set_region_role_state_gracefully(region_id, SettableRegionRoleState::DowngradingLeader)
+            .await
+            .unwrap();
+        let flush = RegionFlushRequest {
+            reason: Some(RegionFlushReason::Downgrading),
+            ..Default::default()
+        };
+        engine
+            .handle_request(region_id, RegionRequest::Flush(flush))
+            .await
+            .unwrap();
+        assert_eq!(0, memtable_size(metadata_region_id));
+        assert_eq!(
+            skip_wal,
+            memtable_size(utils::to_data_region_id(region_id)) == 0
+        );
+        assert!(!engine.has_skip_wal_writes(region_id));
     }
 }

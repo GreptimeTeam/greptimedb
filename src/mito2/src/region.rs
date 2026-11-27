@@ -485,6 +485,14 @@ impl MitoRegion {
         self.is_staging() || self.manifest_ctx.awaits_leader_lease()
     }
 
+    /// Returns whether a downgrade has to flush the region. The next leader of a region whose
+    /// manifest is published conditionally recovers its unflushed entries from this node's WAL
+    /// once a handover records them as a pending tail, but not the rows that are not in the WAL.
+    pub(crate) fn downgrade_needs_flush(&self) -> bool {
+        !self.manifest_ctx.is_conditional_publication()
+            || self.version().memtables.has_skip_wal_writes()
+    }
+
     /// Returns whether the region is in a staging session: staging, ending staging, or in a
     /// staged edit.
     pub(crate) fn in_staging_session(&self) -> bool {

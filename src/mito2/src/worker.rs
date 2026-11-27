@@ -1923,6 +1923,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             #[cfg(feature = "hdfs-object-store")]
             let sweep_limiter = self.sweep_limiter.clone();
             let request_sender = self.sender.clone();
+            let durability_barrier = self.wal.durability_barrier(region_id, &region.provider);
             // We need to do this in background as we need the manifest lock.
             common_runtime::spawn_global(async move {
                 let drain = drain_ended_staging(&request_sender, region_id);
@@ -1932,9 +1933,22 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 {
                     Ok(()) => {
                         let last_entry_id = region.version_control.current().last_entry_id;
-                        let _ = sender.send(SetRegionRoleStateResponse::success(
-                            SetRegionRoleStateSuccess::mito(last_entry_id),
-                        ));
+                        // The next leader may read the entries up to the reported one from this
+                        // node's WAL.
+                        let durable = if region_role_state == SettableRegionRoleState::Follower {
+                            durability_barrier.wait(last_entry_id).await
+                        } else {
+                            Ok(())
+                        };
+                        let _ = sender.send(match durable {
+                            Ok(()) => SetRegionRoleStateResponse::success(
+                                SetRegionRoleStateSuccess::mito(last_entry_id),
+                            ),
+                            Err(e) => {
+                                error!(e; "Failed to wait for the WAL of region {} through entry {}", region_id, last_entry_id);
+                                SetRegionRoleStateResponse::invalid_transition(BoxedError::new(e))
+                            }
+                        });
                         // Only a writable leader reclaims what a writer that died
                         // before it renamed its temporary file left behind.
                         #[cfg(feature = "hdfs-object-store")]
