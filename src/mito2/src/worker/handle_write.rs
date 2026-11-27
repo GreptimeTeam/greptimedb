@@ -833,7 +833,7 @@ fn check_op_type(append_mode: bool, request: &WriteRequest) -> Result<()> {
     Ok(())
 }
 
-fn check_partition_expr_version(
+pub(crate) fn check_partition_expr_version(
     region_id: RegionId,
     expected_version: u64,
     request_version: Option<u64>,

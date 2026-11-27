@@ -1616,6 +1616,8 @@ pub(crate) struct RegionEditRequest {
     pub(crate) preload_sst_cache: bool,
     /// The waiters that are waiting for this region edit's result.
     pub(crate) waiters: Waiters,
+    /// Scope used by a region-local SST producer when it routed the rows.
+    pub(crate) expected_partition_expr_version: Option<u64>,
     /// The partition expression of the staging this edit belongs to, if any.
     /// The edit must not run unless the region is staging for that expression.
     pub(crate) staging_partition_expr: Option<String>,
@@ -1635,6 +1637,7 @@ impl RegionEditRequest {
             kind: RegionEditKind::Import { external: true },
             waiters: Waiters::one(waiter),
             staging_partition_expr: None,
+            expected_partition_expr_version: None,
         }
     }
 

@@ -140,6 +140,7 @@ impl RegionEditQueue {
         // Merging must preserve the source and staging binding of every import.
         while let Some(request) = self.requests.pop_front_if(|request| {
             mergeable_import(request) == Some(external)
+                && request.expected_partition_expr_version == merged.expected_partition_expr_version
                 && request.staging_partition_expr == merged.staging_partition_expr
         }) {
             merged.edit.files_to_add.extend(request.edit.files_to_add);
@@ -452,7 +453,25 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             waiters,
             preload_sst_cache,
             staging_partition_expr: _,
+            expected_partition_expr_version,
         } = request;
+        if expected_partition_expr_version.is_some() {
+            if region.in_staging_session() || region.is_enter_staging() {
+                waiters.reply_with(|| RejectWriteInStagingSnafu { region_id }.fail());
+                return RegionEditDispatch::Rejected;
+            }
+            let current = region.expected_partition_expr_version();
+            if expected_partition_expr_version != Some(current) {
+                waiters.reply_with(|| {
+                    super::handle_write::check_partition_expr_version(
+                        region_id,
+                        current,
+                        expected_partition_expr_version,
+                    )
+                });
+                return RegionEditDispatch::Rejected;
+            }
+        }
         let external = match kind {
             RegionEditKind::Import { external } => external,
             RegionEditKind::Ingest => true,
@@ -1348,6 +1367,33 @@ mod tests {
     use super::*;
     use crate::sst::file::FileMeta;
     use crate::test_util::{CreateRequestBuilder, TestEnv};
+
+    #[test]
+    fn edit_queue_keeps_partition_fences_separate() {
+        let region_id = RegionId::new(1, 0);
+        for (left, right, merged) in [
+            (None, Some(0), false),
+            (Some(0), Some(1), false),
+            (Some(1), Some(1), true),
+        ] {
+            let mut queue = RegionEditQueue::new(region_id);
+            let mut callers = Vec::new();
+            for version in [left, right] {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let mut edit = RegionEditRequest::new(region_id, RegionEdit::default(), false, tx);
+                edit.kind = RegionEditKind::Ingest;
+                edit.expected_partition_expr_version = version;
+                assert!(matches!(queue.enqueue(edit), RegionEditDispatch::Queued));
+                callers.push(rx);
+            }
+            let request = queue.dequeue().unwrap();
+            assert_eq!(request.expected_partition_expr_version, left);
+            request.waiters.reply_with(|| Ok(()));
+            assert!(callers[0].try_recv().unwrap().is_ok());
+            assert_eq!(callers[1].try_recv().is_ok(), merged);
+            assert_eq!(queue.dequeue().is_none(), merged);
+        }
+    }
 
     #[test]
     fn test_edit_queue_preserves_ingestion_source() {

@@ -2374,6 +2374,26 @@ async fn test_bulk_ingestion_write_statistics() {
         files_to_add: files,
         ..Default::default()
     };
+    // A stale scoped write must be rejected before installing data or charging write load.
+    let stale_file = file(250);
+    let rejection = engine
+        .ingest_ssts_with_partition_version(region_id, edit(vec![stale_file.clone()]), Some(42))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        rejection,
+        crate::error::Error::PartitionExprVersionMismatch { .. }
+    ));
+    assert!(
+        !engine
+            .get_region(region_id)
+            .unwrap()
+            .version()
+            .ssts
+            .levels()[0]
+            .files
+            .contains_key(&stale_file.file_id)
+    );
     let imported = file(100);
     engine
         .edit_region(region_id, edit(vec![imported.clone()]))
