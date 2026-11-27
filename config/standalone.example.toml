@@ -1233,8 +1233,10 @@ max_bytes = "256MiB"
 ## cacheable, and the actual chunk stays fixed for that step.
 chunk = "5m"
 ## Output points this close to wall-clock now may still be receiving data, so they are executed directly and never cached.
-tail = "10m"
+## Default is `5m`: the most recent 5 minutes of a range query bypass the cache and are read from storage.
+tail = "5m"
 ## How long a cached chunk is served, counted from the read that produced it. Nothing probes
 ## the source, so this age is the cache's whole freshness rule: a write reaches a served chunk
 ## within it, and a late write can stay invisible for that long.
-ttl = "1h"
+## Default is `30m`, which bounds how long a cached chunk is served, and therefore how stale a served answer may be.
+ttl = "30m"

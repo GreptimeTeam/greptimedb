@@ -25,11 +25,19 @@ use crate::query_cache::{ConfigError, RollupCacheConfig};
 /// in the window allowlist is cut into canonical chunks, and a chunk a request has
 /// read is reused until it reaches `ttl`.
 ///
+/// The defaults are the transitional, VM-style bounds of that opt-in cache: output
+/// points within 5 minutes (`tail`) of wall-clock now bypass the cache, and a cached
+/// chunk can be served for at most 30 minutes (`ttl`) from the read that produced it.
+///
 /// Nothing probes the source: a chunk is served without the frontend asking whether
 /// the data behind it moved, and `ttl` is the whole freshness rule. The cache is
 /// therefore a bounded-staleness one — a write reaches a served chunk within `ttl`,
 /// and a late write can stay invisible for that long — which is the trade it makes
-/// for never reading the source on the request path.
+/// for never reading the source on the request path. It does not detect late or
+/// backfill writes: no automatic late/backfill invalidation, no per-write or
+/// cross-frontend broadcast, and no epoch are added, so an entry leaves by aging out
+/// or through the existing manual reset endpoint
+/// (`POST /internal/resetRollupResultCache`), which remains the escape hatch.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct RollupCacheOptions {
@@ -43,10 +51,12 @@ pub struct RollupCacheOptions {
     #[serde(with = "humantime_serde")]
     pub chunk: Duration,
     /// Output points this close to wall-clock now may still be receiving data,
-    /// so they are executed directly and never cached.
+    /// so they are executed directly and never cached. The default is 5 minutes:
+    /// that recent window is always read from storage and never enters the cache.
     #[serde(with = "humantime_serde")]
     pub tail: Duration,
     /// How long a cached chunk is served, counted from the read that produced it.
+    /// The default is 30 minutes, which bounds how long a cached chunk can be served.
     ///
     /// It is the cache's whole freshness rule: no probe decides that a chunk is still
     /// current, so this age alone bounds how stale a served answer may be. An entry
@@ -66,8 +76,8 @@ impl Default for RollupCacheOptions {
             enable: false,
             max_bytes: ReadableSize::mb(256),
             chunk: Duration::from_secs(300),
-            tail: Duration::from_secs(600),
-            ttl: Duration::from_secs(3_600),
+            tail: Duration::from_secs(300),
+            ttl: Duration::from_secs(1_800),
             reset_token: None,
         }
     }
@@ -90,15 +100,15 @@ mod tests {
         assert!(!options.enable);
         assert_eq!(ReadableSize::mb(256), options.max_bytes);
         assert_eq!(Duration::from_secs(300), options.chunk);
-        assert_eq!(Duration::from_secs(600), options.tail);
-        assert_eq!(Duration::from_secs(3_600), options.ttl);
+        assert_eq!(Duration::from_secs(300), options.tail);
+        assert_eq!(Duration::from_secs(1_800), options.ttl);
         assert!(options.config().is_ok());
     }
 
     #[test]
     fn the_ttl_is_the_whole_freshness_bound() {
         let options = RollupCacheOptions::default();
-        // An hour, and nothing else bounds staleness: no probe shortens it, so the
+        // Half an hour, and nothing else bounds staleness: no probe shortens it, so the
         // configured age is the age a served chunk may reach.
         assert_eq!(options.ttl, options.config().unwrap().ttl());
         assert!(
