@@ -210,11 +210,7 @@ async fn promql_query_as_batches(
     )
     .await
     .unwrap();
-    match output.data {
-        OutputData::Stream(stream) => collect_batches(stream).await.unwrap(),
-        OutputData::RecordBatches(recordbatches) => recordbatches,
-        _ => unreachable!(),
-    }
+    rows_batches(output).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -299,11 +295,7 @@ async fn histogram_fraction_binary_join_preserves_partitioned_rows() {
                     .await
                     .remove(0)
                     .unwrap();
-                let batches = match output.data {
-                    OutputData::Stream(stream) => collect_batches(stream).await.unwrap(),
-                    OutputData::RecordBatches(batches) => batches,
-                    other => panic!("expected result batches, got {other:?}"),
-                };
+                let batches = rows_batches(output).await;
                 let mut rows = batches
                     .iter()
                     .flat_map(|batch| {
@@ -1269,11 +1261,7 @@ async fn promql_stale_marker_excludes_series_across_flushes(instance: Arc<dyn Mo
         .await
         .remove(0)
         .unwrap();
-    let raw_batches = match raw_output.data {
-        OutputData::Stream(stream) => collect_batches(stream).await.unwrap(),
-        OutputData::RecordBatches(recordbatches) => recordbatches,
-        _ => unreachable!(),
-    };
+    let raw_batches = rows_batches(raw_output).await;
     let raw_samples = extract_samples(raw_batches);
     assert_eq!(raw_samples.len(), 2, "{raw_samples:?}");
     let stale_marker = raw_samples
@@ -1505,11 +1493,7 @@ async fn f06_ordered_rows(
         .await
         .remove(0)
         .unwrap_or_else(|err| panic!("F06: query failed: {err}\n{sql}"));
-    let batches = match output.data {
-        OutputData::Stream(stream) => collect_batches(stream).await.unwrap(),
-        OutputData::RecordBatches(batches) => batches,
-        _ => unreachable!("F06: expected a query result"),
-    };
+    let batches = rows_batches(output).await;
 
     let mut rows = Vec::new();
     for batch in batches.iter() {
@@ -1543,11 +1527,7 @@ async fn f06_ordered_lag_rows(
         .await
         .remove(0)
         .unwrap_or_else(|err| panic!("F06: query failed: {err}\n{sql}"));
-    let batches = match output.data {
-        OutputData::Stream(stream) => collect_batches(stream).await.unwrap(),
-        OutputData::RecordBatches(batches) => batches,
-        _ => unreachable!("F06: expected a query result"),
-    };
+    let batches = rows_batches(output).await;
 
     let mut rows = Vec::new();
     for batch in batches.iter() {
@@ -1958,11 +1938,7 @@ async fn native_tql_output(instance: &Arc<Instance>, sql: &str, enabled: bool) -
 }
 
 async fn native_output_text(output: Output) -> String {
-    let batches = match output.data {
-        OutputData::Stream(stream) => collect_batches(stream).await.unwrap(),
-        OutputData::RecordBatches(batches) => batches,
-        _ => unreachable!("query returns record batches"),
-    };
+    let batches = rows_batches(output).await;
     batches.pretty_print().unwrap()
 }
 
@@ -1984,6 +1960,11 @@ async fn rows_batches(output: Output) -> common_recordbatch::RecordBatches {
         OutputData::RecordBatches(batches) => batches,
         _ => unreachable!("TQL EVAL returns record batches"),
     }
+}
+
+/// [`rows_batches`] for a caller that cannot await.
+fn batches_blocking(output: Output) -> common_recordbatch::RecordBatches {
+    futures::executor::block_on(rows_batches(output))
 }
 
 /// The position of the answer's metric-name column, refused unless it reports exactly `reported`.
@@ -2174,11 +2155,7 @@ async fn assert_native_decline(instance: &Arc<Instance>, sql: &str, reason: &str
 
 /// Like [`native_result_rows`], with both label columns of the discovery fixture.
 async fn native_site_rows(output: Output) -> Vec<(i64, String, String, f64)> {
-    let batches = match output.data {
-        OutputData::Stream(stream) => collect_batches(stream).await.unwrap(),
-        OutputData::RecordBatches(batches) => batches,
-        _ => unreachable!("TQL EVAL returns record batches"),
-    };
+    let batches = rows_batches(output).await;
     let mut rows = batches
         .iter()
         .flat_map(|batch| {
@@ -2239,11 +2216,7 @@ async fn native_rows_and_names(
     output: Output,
     label: Option<&str>,
 ) -> (Vec<(i64, String, f64)>, Option<Vec<Option<String>>>) {
-    let batches = match output.data {
-        OutputData::Stream(stream) => collect_batches(stream).await.unwrap(),
-        OutputData::RecordBatches(batches) => batches,
-        _ => unreachable!("TQL EVAL returns record batches"),
-    };
+    let batches = rows_batches(output).await;
     let declares_name = batches
         .schema()
         .arrow_schema()
@@ -2498,11 +2471,7 @@ async fn native_promql_clamp_aggregates_execute_on_native_segments() {
         let sql = format!("TQL EVAL (0, 0, '1s') {query}");
         observer.clear();
         let output = native_tql_output(&instance, &sql, true).await;
-        let batches = match output.data {
-            OutputData::Stream(stream) => collect_batches(stream).await.unwrap(),
-            OutputData::RecordBatches(batches) => batches,
-            _ => unreachable!("TQL EVAL returns record batches"),
-        };
+        let batches = rows_batches(output).await;
         assert_eq!(
             batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
             1
@@ -4418,11 +4387,7 @@ async fn native_promql_instant_selector_keeps_null_rows() {
 /// The timestamp is found by type rather than by name: the native route names the time index of a
 /// statement that reads nothing `time`, while the existing planner names it `ts`.
 async fn native_timestamp_rows(output: Output) -> Vec<(i64, f64)> {
-    let batches = match output.data {
-        OutputData::Stream(stream) => collect_batches(stream).await.unwrap(),
-        OutputData::RecordBatches(batches) => batches,
-        _ => unreachable!("TQL EVAL returns record batches"),
-    };
+    let batches = rows_batches(output).await;
     let mut rows = batches
         .iter()
         .flat_map(|batch| {
@@ -4463,11 +4428,7 @@ async fn native_timestamp_rows(output: Output) -> Vec<(i64, f64)> {
 
 /// [`native_result_rows`] plus each row's OTLP temporality marker, sorted by label then time.
 async fn native_marker_rows(output: Output) -> Vec<(i64, String, String, f64)> {
-    let batches = match output.data {
-        OutputData::Stream(stream) => collect_batches(stream).await.unwrap(),
-        OutputData::RecordBatches(batches) => batches,
-        _ => unreachable!("TQL EVAL returns record batches"),
-    };
+    let batches = rows_batches(output).await;
     let mut rows = Vec::new();
     for batch in batches.iter() {
         let timestamps = batch
@@ -5190,11 +5151,7 @@ async fn native_test_instance_with_options(
 }
 
 async fn native_scalar_rows(output: Output) -> Vec<(i64, f64)> {
-    let batches = match output.data {
-        OutputData::Stream(stream) => collect_batches(stream).await.unwrap(),
-        OutputData::RecordBatches(batches) => batches,
-        _ => unreachable!("PromQL query returns record batches"),
-    };
+    let batches = rows_batches(output).await;
     let mut rows = Vec::new();
     for batch in batches {
         let timestamps = batch
@@ -5824,11 +5781,7 @@ async fn native_promql_composed_binary_canonical_operand() {
         .await
         .remove(0)
         .unwrap();
-    let batches = match output.data {
-        OutputData::Stream(stream) => collect_batches(stream).await.unwrap(),
-        OutputData::RecordBatches(batches) => batches,
-        _ => unreachable!(),
-    };
+    let batches = rows_batches(output).await;
     let mut rows = Vec::new();
     for batch in batches.iter() {
         let batch = batch.df_record_batch();
@@ -6492,11 +6445,7 @@ async fn native_promql_composed_histogram_reset_warning() {
         .await
         .remove(0)
         .unwrap();
-    let batches = match output.data {
-        OutputData::Stream(stream) => collect_batches(stream).await.unwrap(),
-        OutputData::RecordBatches(batches) => batches,
-        _ => unreachable!(),
-    };
+    let batches = rows_batches(output).await;
     assert_eq!(
         batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
         0
@@ -6804,11 +6753,7 @@ async fn histogram_label_rows(output: Output) -> Vec<(i64, Vec<String>, f64, f64
     use common_query::native_histogram::read_histogram;
     use datatypes::arrow::array::StructArray;
 
-    let batches = match output.data {
-        OutputData::Stream(stream) => collect_batches(stream).await.unwrap(),
-        OutputData::RecordBatches(batches) => batches,
-        _ => unreachable!("PromQL answers record batches"),
-    };
+    let batches = rows_batches(output).await;
     let mut rows = Vec::new();
     for batch in batches.iter() {
         let batch = batch.df_record_batch();
@@ -7881,11 +7826,7 @@ async fn distributed_native_promql_metric_discovery_reconciles_mixed_ordering() 
             native_plan_shape(plan).fused >= 1,
             "a discovery aggregate stays native: {plan:?}"
         );
-        let batches = match output.data {
-            OutputData::Stream(stream) => collect_batches(stream).await.unwrap(),
-            OutputData::RecordBatches(batches) => batches,
-            _ => unreachable!("PromQL returns record batches"),
-        };
+        let batches = rows_batches(output).await;
         // Neither column is located by position: the result puts `__name__` last. A row whose series
         // reports no name carries a null there - the column is declared for every samples root, so a
         // null, not a missing column, is exactly "no metric name".
@@ -8038,11 +7979,7 @@ async fn distributed_native_promql_remote_answers_a_name_grouping_over_a_native_
 /// The columns and `(timestamp, value)` rows of a statement that reads no table, whose time column
 /// is the statement's own rather than a table's.
 async fn data_free_rows(output: Output) -> (Vec<String>, Vec<(i64, f64)>) {
-    let batches = match output.data {
-        OutputData::Stream(stream) => collect_batches(stream).await.unwrap(),
-        OutputData::RecordBatches(batches) => batches,
-        _ => unreachable!("PromQL query returns record batches"),
-    };
+    let batches = rows_batches(output).await;
     let mut columns = Vec::new();
     let mut rows = Vec::new();
     for batch in batches {
@@ -8508,11 +8445,7 @@ async fn native_promql_label_rewrites_reach_the_native_route_and_keep_prometheus
     ] {
         observer.clear();
         let output = run_two(expr).await;
-        let batches = match output.data {
-            OutputData::Stream(stream) => collect_batches(stream).await.unwrap(),
-            OutputData::RecordBatches(batches) => batches,
-            _ => unreachable!("TQL EVAL returns record batches"),
-        };
+        let batches = rows_batches(output).await;
         let schema_names = batches
             .schema()
             .column_schemas()
@@ -9301,13 +9234,7 @@ async fn native_promql_sort_absent_and_histogram_quantile_match_legacy() {
         );
         let legacy = native_tql_output(&instance, sql, false).await;
         if shape.starts_with("histogram_quantile") {
-            let collect = |output: Output| async move {
-                match output.data {
-                    OutputData::Stream(stream) => collect_batches(stream).await.unwrap(),
-                    OutputData::RecordBatches(batches) => batches,
-                    _ => unreachable!("query returns record batches"),
-                }
-            };
+            let collect = |output: Output| async move { rows_batches(output).await };
             let native = collect(native).await;
             let legacy = collect(legacy).await;
             let native_schema = native.schema();
@@ -9449,13 +9376,7 @@ async fn native_promql_sort_absent_and_histogram_quantile_match_legacy() {
             } else {
                 ReportedName::Metric("native_shapes")
             };
-            let collect = |output: Output| async move {
-                match output.data {
-                    OutputData::Stream(stream) => collect_batches(stream).await.unwrap(),
-                    OutputData::RecordBatches(batches) => batches,
-                    _ => unreachable!("query returns record batches"),
-                }
-            };
+            let collect = |output: Output| async move { rows_batches(output).await };
             let rows = |batches: &common_recordbatch::RecordBatches, reported: ReportedName<'_>| {
                 batches
                     .iter()
@@ -10109,11 +10030,7 @@ async fn native_promql_binary_join_uses_two_independent_scans() {
 
 /// `(ts, host, kind, value)` of every row, sorted, since a set result keeps `kind`.
 async fn native_kind_rows(output: Output) -> Vec<(i64, String, String, f64)> {
-    let batches = match output.data {
-        OutputData::Stream(stream) => collect_batches(stream).await.unwrap(),
-        OutputData::RecordBatches(batches) => batches,
-        _ => unreachable!("TQL EVAL returns record batches"),
-    };
+    let batches = rows_batches(output).await;
     let mut rows = Vec::new();
     for batch in batches.iter() {
         let timestamps = batch
@@ -11066,11 +10983,7 @@ async fn native_labelled_rows(
     Vec<String>,
     Vec<(i64, std::collections::BTreeMap<String, String>, f64)>,
 ) {
-    let batches = match output.data {
-        OutputData::Stream(stream) => collect_batches(stream).await.unwrap(),
-        OutputData::RecordBatches(batches) => batches,
-        _ => unreachable!("TQL EVAL returns record batches"),
-    };
+    let batches = rows_batches(output).await;
     let mut columns = batches
         .schema()
         .arrow_schema()
@@ -12478,11 +12391,7 @@ async fn native_promql_repeated_selector_binary_uses_independent_scans() {
     /// route's rows layout declares the per-row name column: the native route does, and the
     /// existing plan answers the same rows without it.
     async fn unlabeled_rows(output: Output, declared_name: bool) -> Vec<(i64, f64)> {
-        let batches = match output.data {
-            OutputData::Stream(stream) => collect_batches(stream).await.unwrap(),
-            OutputData::RecordBatches(batches) => batches,
-            _ => unreachable!("TQL EVAL returns record batches"),
-        };
+        let batches = rows_batches(output).await;
         // The rows root always declares the per-row metric-name column after the labels, so the
         // answer of a computed value is timestamp, value and that one column - which names nothing
         // here, because a subtraction answers a value of its own and `on()` keeps no labels.
@@ -13453,11 +13362,7 @@ const CTE_NATIVE_ARROW_TYPE_STATEMENT: &str = "WITH tql AS (TQL EVAL (0, 3, '1s'
 
 /// The type names `arrow_typeof` reports for the columns of [`CTE_NATIVE_STATEMENT`].
 async fn cte_native_arrow_types(output: Output) -> Vec<String> {
-    let batches = match output.data {
-        OutputData::Stream(stream) => collect_batches(stream).await.unwrap(),
-        OutputData::RecordBatches(batches) => batches,
-        _ => unreachable!("TQL EVAL returns record batches"),
-    };
+    let batches = rows_batches(output).await;
     let batch = batches.iter().next().expect("one row of type names");
     ["host", "ts", "val"]
         .iter()
@@ -13480,7 +13385,6 @@ fn cte_native_arrow_types_expected() -> Vec<String> {
 }
 
 /// The rows of a TQL result in the order the statement published them.
-/// The rows of a TQL result in the order the statement published them.
 ///
 /// The time index, the one value column and the label set are found by type, so the statement's own
 /// column names - or the names a CTE gave them - do not matter, and a route that orders its rows
@@ -13488,11 +13392,7 @@ fn cte_native_arrow_types_expected() -> Vec<String> {
 async fn cte_native_rows(
     output: Output,
 ) -> Vec<(i64, std::collections::BTreeMap<String, String>, f64)> {
-    let batches = match output.data {
-        OutputData::Stream(stream) => collect_batches(stream).await.unwrap(),
-        OutputData::RecordBatches(batches) => batches,
-        _ => unreachable!("TQL EVAL returns record batches"),
-    };
+    let batches = rows_batches(output).await;
     let mut rows = Vec::new();
     for batch in batches.iter() {
         let batch = batch.df_record_batch();
@@ -15894,11 +15794,7 @@ async fn native_promql_columnar_partial_index_float64_matches_legacy(
 /// One row of a native or legacy answer as (time, host, value): the host is empty for an unlabelled
 /// series, and the value is rendered so a NaN compares equal to a NaN.
 async fn dynamic_scalar_rows(output: Output) -> Vec<(i64, String, String)> {
-    let batches = match output.data {
-        OutputData::Stream(stream) => collect_batches(stream).await.unwrap(),
-        OutputData::RecordBatches(batches) => batches,
-        _ => unreachable!("TQL EVAL returns record batches"),
-    };
+    let batches = rows_batches(output).await;
     let mut rows = Vec::new();
     for batch in batches.iter() {
         let schema = batch.df_record_batch().schema();
@@ -16128,11 +16024,7 @@ async fn native_promql_same_table_partitioned_scalar_broadcast_gathers_whole_vec
 /// groups nothing also has no label column, which `native_result_rows` needs, so this reads the
 /// two columns an aggregate answers with.
 fn eval_values(output: Output) -> Vec<(i64, f64)> {
-    let batches = match output.data {
-        OutputData::Stream(stream) => futures::executor::block_on(collect_batches(stream)).unwrap(),
-        OutputData::RecordBatches(batches) => batches,
-        _ => unreachable!("TQL EVAL returns record batches"),
-    };
+    let batches = batches_blocking(output);
     batches
         .iter()
         .flat_map(|batch| {
@@ -16181,11 +16073,7 @@ fn eval_text_rows(output: Output, reported: ReportedName<'_>) -> String {
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
 
-    let batches = match output.data {
-        OutputData::Stream(stream) => futures::executor::block_on(collect_batches(stream)).unwrap(),
-        OutputData::RecordBatches(batches) => batches,
-        _ => unreachable!("TQL EVAL returns record batches"),
-    };
+    let batches = batches_blocking(output);
     let mut named: Option<Vec<String>> = None;
     let mut rows: Vec<Vec<String>> = Vec::new();
     for batch in batches {
@@ -16295,11 +16183,7 @@ async fn native_promql_sum_topk_uses_global_topk_segment() {
         let sql = format!("TQL EVAL (0, 1, '1s') sum(topk(1, {table}))");
         observer.clear();
         let native_output = native_tql_output(&instance, &sql, true).await;
-        let batches = match native_output.data {
-            OutputData::Stream(stream) => collect_batches(stream).await.unwrap(),
-            OutputData::RecordBatches(batches) => batches,
-            _ => unreachable!("TQL EVAL returns record batches"),
-        };
+        let batches = rows_batches(native_output).await;
         let rows = batches
             .iter()
             .flat_map(|batch| {
