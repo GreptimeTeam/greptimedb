@@ -418,6 +418,11 @@ async fn test_edit_region_fill_cache(
                 .iter()
                 .any(|level| level.files.contains_key(&file_id))
         );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), rx)
+                .await
+                .is_err()
+        );
         let cache_manager = engine.cache_manager();
         let file_cache = cache_manager.write_cache().unwrap().file_cache();
         assert!(!file_cache.contains_key(&IndexKey::new(region_id, file_id, FileType::Parquet)));
