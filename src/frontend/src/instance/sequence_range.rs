@@ -340,8 +340,10 @@ impl Instance {
         // spans only have to be finer than the entries they invalidate, and one fixed width
         // keeps the probe's plan stable and its cost independent of the delta.
         let bucket_width = cache.config().chunk();
+        // The spans-carrying form of the probe, because a round has to tell an answer that
+        // outgrew what it retains apart from one that found nothing.
         let (high, spans) = self
-            .probe_sequence_range(&table_name, &lower, bucket_width, &query_ctx)
+            .probe_sequence_range_spans(&table_name, &lower, bucket_width, &query_ctx)
             .await
             .ok()?;
         if high.len() != lower.len()
@@ -365,6 +367,33 @@ impl Instance {
     }
 }
 
+/// How many spans one round retains from a grouped answer.
+///
+/// A delta of continuously dirty buckets answers one group per bucket, so at the default
+/// five-minute chunk target a cap of 256 spans is about 21 hours of continuously dirty
+/// buckets. A delta that outgrows it is a bulk rewrite of most of the table rather than late
+/// writes, and evicting the table is cheaper than invalidating it span by span, so the cap is
+/// where the round stops bounding the delta and evicts instead.
+const MAX_RETAINED_SPANS: usize = 256;
+
+/// What one grouped answer proved about the timestamps of its delta.
+///
+/// The two cases are different answers and not one answer with a flag: an answer with no
+/// group at all says the delta changed no timestamp, while an answer with more groups than
+/// [`MAX_RETAINED_SPANS`] says the delta reaches more of the table than spans can describe.
+/// A plain `Vec` could not carry both, because both would be empty.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProbeSpans {
+    /// Every occupied group of the delta, merged: at most [`MAX_RETAINED_SPANS`] spans.
+    Bounded(Vec<TimeChunk>),
+    /// The delta had more groups than a round retains.
+    ///
+    /// None of its spans are kept, not even the first ones: a prefix of the delta would
+    /// invalidate that prefix and keep every entry after it, so the answer is the whole
+    /// table's invalidation instead.
+    Unbounded,
+}
+
 /// What one round's grouped answer proves, given whether its cursors moved.
 ///
 /// One span per occupied group is what keeps two far-apart late writes from invalidating
@@ -376,14 +405,16 @@ impl Instance {
 /// about erasure: a cursor that moved without a timestamp can hide removed rows, so every
 /// entry of the table goes, while a cursor that did not move proved a no-op and keeps the
 /// entries it did not touch.
-fn dirty_span(changed: bool, spans: Vec<TimeChunk>) -> DirtySpan {
-    if !spans.is_empty() {
-        return DirtySpan::Hulls(spans);
-    }
-    if changed {
-        DirtySpan::Everything
-    } else {
-        DirtySpan::Nothing
+///
+/// A delta too wide to bound goes the same way as a cursor that moved with no timestamp:
+/// [`ProbeSpans::Unbounded`] evicts every entry whatever the cursors did, since the spans it
+/// dropped may reach any of them.
+fn dirty_span(changed: bool, spans: ProbeSpans) -> DirtySpan {
+    match spans {
+        ProbeSpans::Unbounded => DirtySpan::Everything,
+        ProbeSpans::Bounded(spans) if !spans.is_empty() => DirtySpan::Hulls(spans),
+        ProbeSpans::Bounded(_) if changed => DirtySpan::Everything,
+        ProbeSpans::Bounded(_) => DirtySpan::Nothing,
     }
 }
 
@@ -401,6 +432,12 @@ impl Instance {
     ///
     /// This projection cannot prove the timestamps of erased rows. Callers must bypass or
     /// fully evict when rows may have been removed since `lower`.
+    ///
+    /// A delta too wide to bound — more than [`MAX_RETAINED_SPANS`] occupied groups — is an
+    /// error here rather than a span list, because this form of the answer cannot say that
+    /// the spans it carries are not the whole delta. A caller of it must bypass or fully
+    /// evict, which is exactly what a failed probe means to it. A round uses
+    /// [`Instance::probe_sequence_range_spans`], which tells that case apart.
     pub async fn probe_sequence_range(
         &self,
         table: &TableName,
@@ -408,6 +445,31 @@ impl Instance {
         bucket_width: Duration,
         query_ctx: &QueryContextRef,
     ) -> Result<(BTreeMap<u64, u64>, Vec<TimeChunk>)> {
+        let (high, spans) = self
+            .probe_sequence_range_spans(table, lower, bucket_width, query_ctx)
+            .await?;
+        match spans {
+            ProbeSpans::Bounded(spans) => Ok((high, spans)),
+            ProbeSpans::Unbounded => Err(unavailable(format!(
+                "the delta has more than {MAX_RETAINED_SPANS} timestamp spans"
+            ))),
+        }
+    }
+
+    /// The probe behind [`Instance::probe_sequence_range`], answering the spans it retained,
+    /// or that it retained none because the delta outgrew them, rather than failing for the
+    /// latter.
+    ///
+    /// Everything the public entry point documents about the probe holds here too; the one
+    /// difference is how a delta too wide to bound is reported, so that a round can evict the
+    /// table instead of treating the answer as a failed probe.
+    async fn probe_sequence_range_spans(
+        &self,
+        table: &TableName,
+        lower: &BTreeMap<u64, u64>,
+        bucket_width: Duration,
+        query_ctx: &QueryContextRef,
+    ) -> Result<(BTreeMap<u64, u64>, ProbeSpans)> {
         if lower.is_empty() {
             return Err(unavailable("no lower region bounds"));
         }
@@ -528,12 +590,14 @@ fn probe_width_millis(bucket_width: Duration) -> Result<i64> {
 ///
 /// Every batch, empty ones included, is drained before the terminal metrics are read: the
 /// answer is only a proof once the whole stream has arrived, and a stream that fails
-/// half-way commits nothing at all.
+/// half-way commits nothing at all. Draining does not stop at the cap either: an answer that
+/// outgrows the spans a round retains still ends with the watermarks its terminal metrics
+/// prove, and only its spans are given up.
 async fn collect_sequence_range(
     output: Output,
     lower: &BTreeMap<u64, u64>,
-) -> Result<(BTreeMap<u64, u64>, Vec<TimeChunk>)> {
-    let mut spans = Vec::new();
+) -> Result<(BTreeMap<u64, u64>, ProbeSpans)> {
+    let mut spans = SpanFold::new();
     let mut stream_metrics = None;
     match output.data {
         OutputData::AffectedRows(_) => {
@@ -561,7 +625,54 @@ async fn collect_sequence_range(
         .or(stream_metrics)
         .ok_or_else(|| unavailable("timestamp aggregate returned no region metrics"))?;
     let high = validate_watermarks(lower, &metrics)?;
-    Ok((high, merge_spans(spans)))
+    Ok((high, spans.finish()))
+}
+
+/// The spans one answer has folded so far, and whether it already outgrew them.
+///
+/// The fold is what bounds a round's memory by the cap: an answer is dropped as soon as it
+/// holds one group more than [`MAX_RETAINED_SPANS`], so a delta of a million groups costs no
+/// more than a delta of a few hundred. What it keeps is deliberately nothing rather than the
+/// first few hundred spans — a prefix of the delta would invalidate that prefix and keep
+/// every entry after it — and [`SpanFold::finish`] reports the answer as unbounded instead.
+#[derive(Debug, Default)]
+struct SpanFold {
+    spans: Vec<TimeChunk>,
+    unbounded: bool,
+}
+
+impl SpanFold {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds the span of one occupied group, or drops it once the answer is unbounded.
+    ///
+    /// A group beyond the cap is not retained, but it is still read first: the caller folds
+    /// every row of every batch, so a malformed group stays a failed probe instead of being
+    /// quietly skipped. The cap is on the answer, not on reading it.
+    fn push(&mut self, span: TimeChunk) {
+        if self.unbounded {
+            return;
+        }
+        if self.spans.len() == MAX_RETAINED_SPANS {
+            // Give up the spans already folded, so nothing of the answer is retained as a
+            // prefix of a delta this round cannot describe.
+            self.spans = Vec::new();
+            self.unbounded = true;
+            return;
+        }
+        self.spans.push(span);
+    }
+
+    /// What the answer proved: its merged spans, unless it outgrew them.
+    fn finish(self) -> ProbeSpans {
+        if self.unbounded {
+            ProbeSpans::Unbounded
+        } else {
+            ProbeSpans::Bounded(merge_spans(self.spans))
+        }
+    }
 }
 
 /// Folds every row of one grouped batch into `spans`, an empty batch included.
@@ -570,7 +681,7 @@ async fn collect_sequence_range(
 /// asked for, so any other arity, and any row that does not hold two ordered timestamps, is
 /// a failed probe rather than an empty one. No row at all is the ordinary answer of a delta
 /// that changed no timestamp, and it proves no span.
-fn absorb_grouped_spans(batch: &RecordBatch, spans: &mut Vec<TimeChunk>) -> Result<()> {
+fn absorb_grouped_spans(batch: &RecordBatch, spans: &mut SpanFold) -> Result<()> {
     if batch.num_columns() != 2 {
         return Err(unavailable(
             "timestamp aggregate did not answer two columns",
@@ -1016,13 +1127,38 @@ mod tests {
         );
     }
 
-    /// The spans `batches` fold into, or why they fold into nothing.
-    fn fold(batches: &[RecordBatch]) -> Result<Vec<TimeChunk>> {
-        let mut spans = Vec::new();
+    /// What `batches` prove about the delta: the spans they fold into, or that they fold
+    /// into more of them than a round retains.
+    fn classify(batches: &[RecordBatch]) -> Result<ProbeSpans> {
+        let mut spans = SpanFold::new();
         for batch in batches {
             absorb_grouped_spans(batch, &mut spans)?;
         }
-        Ok(merge_spans(spans))
+        Ok(spans.finish())
+    }
+
+    /// The spans `batches` fold into, or why they fold into nothing.
+    ///
+    /// The tests that fold a small answer all assert its spans, so an answer that outgrows
+    /// the cap fails the test rather than answering the spans it retained.
+    fn fold(batches: &[RecordBatch]) -> Result<Vec<TimeChunk>> {
+        match classify(batches)? {
+            ProbeSpans::Bounded(spans) => Ok(spans),
+            ProbeSpans::Unbounded => panic!("the answer should stay within the retained spans"),
+        }
+    }
+
+    /// `count` groups spread far enough apart that no two of them merge into one span, one
+    /// per `(start, start)` group.
+    fn far_apart_groups(count: usize) -> RecordBatch {
+        const GAP_MS: i64 = 60_000;
+        let rows = (0..count)
+            .map(|index| {
+                let at = index as i64 * GAP_MS;
+                (Some(at), Some(at))
+            })
+            .collect::<Vec<_>>();
+        groups(&rows)
     }
 
     #[test]
@@ -1161,13 +1297,100 @@ mod tests {
     #[test]
     fn sequence_range_maps_a_grouped_answer_to_its_dirty_span() {
         let span = TimeChunk::new(1000, 1001);
+        let bounded = |spans: Vec<TimeChunk>| ProbeSpans::Bounded(spans);
         // Occupied groups are the spans, whether or not the cursors also moved.
-        assert_eq!(dirty_span(true, vec![span]), DirtySpan::Hulls(vec![span]));
-        assert_eq!(dirty_span(false, vec![span]), DirtySpan::Hulls(vec![span]));
+        assert_eq!(
+            dirty_span(true, bounded(vec![span])),
+            DirtySpan::Hulls(vec![span])
+        );
+        assert_eq!(
+            dirty_span(false, bounded(vec![span])),
+            DirtySpan::Hulls(vec![span])
+        );
         // No group at all: a quiet round keeps every entry, and a cursor that moved anyway
         // can only be describing rows the probe cannot see.
-        assert_eq!(dirty_span(false, Vec::new()), DirtySpan::Nothing);
-        assert_eq!(dirty_span(true, Vec::new()), DirtySpan::Everything);
+        assert_eq!(dirty_span(false, bounded(Vec::new())), DirtySpan::Nothing);
+        assert_eq!(dirty_span(true, bounded(Vec::new())), DirtySpan::Everything);
+    }
+
+    #[test]
+    fn sequence_range_evicts_everything_for_a_delta_it_cannot_bound() {
+        // A delta with more groups than a round retains is not a quiet round and not the
+        // spans it dropped: the entries those spans reached are unknown, so every entry of
+        // the table goes, whether or not the cursors moved.
+        assert_eq!(
+            dirty_span(false, ProbeSpans::Unbounded),
+            DirtySpan::Everything
+        );
+        assert_eq!(
+            dirty_span(true, ProbeSpans::Unbounded),
+            DirtySpan::Everything
+        );
+    }
+
+    #[test]
+    fn sequence_range_retains_exactly_the_cap_and_no_more() {
+        // The cap itself is a bounded answer: the round still invalidates by spans.
+        let at_cap = classify(&[far_apart_groups(MAX_RETAINED_SPANS)]).unwrap();
+        let spans = match &at_cap {
+            ProbeSpans::Bounded(spans) => spans.clone(),
+            ProbeSpans::Unbounded => panic!("an answer of exactly the cap is bounded"),
+        };
+        assert_eq!(spans.len(), MAX_RETAINED_SPANS);
+        assert_eq!(dirty_span(false, at_cap), DirtySpan::Hulls(spans));
+
+        // One group more outgrows it, and the answer is no longer a span list.
+        let over_cap = classify(&[far_apart_groups(MAX_RETAINED_SPANS + 1)]).unwrap();
+        assert_eq!(over_cap, ProbeSpans::Unbounded);
+        assert_eq!(dirty_span(false, over_cap), DirtySpan::Everything);
+    }
+
+    #[test]
+    fn sequence_range_retains_no_prefix_of_an_answer_that_outgrows_the_cap() {
+        // The cap is crossed half-way through the second batch. Every row of both batches is
+        // still folded — reading them is what keeps a malformed group a failed probe — but
+        // the spans folded before the cap are given up rather than kept as a prefix.
+        let mut fold = SpanFold::new();
+        let half = MAX_RETAINED_SPANS / 2;
+        absorb_grouped_spans(&far_apart_groups(half), &mut fold).unwrap();
+        absorb_grouped_spans(&far_apart_groups(half), &mut fold).unwrap();
+        assert_eq!(fold.spans.len(), MAX_RETAINED_SPANS);
+        assert!(!fold.unbounded);
+        absorb_grouped_spans(&far_apart_groups(1), &mut fold).unwrap();
+        assert!(fold.unbounded);
+        assert!(
+            fold.spans.is_empty(),
+            "no span of an answer past the cap is retained"
+        );
+        assert_eq!(fold.finish(), ProbeSpans::Unbounded);
+
+        // Rows after the cap are still read: a malformed one fails the probe instead of
+        // being skipped along with the spans.
+        let mut fold = SpanFold::new();
+        absorb_grouped_spans(&far_apart_groups(MAX_RETAINED_SPANS + 1), &mut fold).unwrap();
+        assert!(absorb_grouped_spans(&groups(&[(Some(1000), None)]), &mut fold).is_err());
+        // Neither is an answer that outgrew the cap folded with the wrong arity.
+        assert!(absorb_grouped_spans(&empty_batch(3), &mut fold).is_err());
+    }
+
+    #[test]
+    fn sequence_range_counts_the_cap_per_group_not_per_merged_span() {
+        // The cap counts the groups the engine answered — one row per occupied bucket — not
+        // the spans they merge into, so a table dirty for longer than the cap's worth of
+        // buckets evicts itself even though its buckets touch and would merge into one span.
+        let buckets = MAX_RETAINED_SPANS + 1;
+        let rows = (0..buckets)
+            .map(|index| {
+                let start = (index as i64) * 300_000;
+                (Some(start), Some(start + 299_999))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(classify(&[groups(&rows)]).unwrap(), ProbeSpans::Unbounded);
+        // One bucket fewer is bounded, and its touching buckets still merge into one span.
+        assert_eq!(
+            classify(&[groups(&rows[..MAX_RETAINED_SPANS])]).unwrap(),
+            ProbeSpans::Bounded(vec![TimeChunk::new(0, MAX_RETAINED_SPANS as i64 * 300_000)])
+        );
     }
 
     #[test]
@@ -1228,7 +1451,7 @@ mod tests {
         let schema = batch.schema.clone();
         // The first group arrives and the stream then fails: half an answer is no answer,
         // so neither the spans nor the watermarks reach the caller.
-        let stream: SendableRecordBatchStream = Box::pin(PartialStream {
+        let stream: SendableRecordBatchStream = Box::pin(ProbeStream {
             schema,
             batches: VecDeque::from([
                 Ok(batch),
@@ -1237,6 +1460,7 @@ mod tests {
                 }
                 .build()),
             ]),
+            metrics: Some(metrics(&[(1, Some(3))])),
         });
         // The probe stream's own error, not a proof: it carries no spans and no cursors.
         assert_eq!(
@@ -1248,14 +1472,70 @@ mod tests {
         );
     }
 
-    /// A record batch stream that yields `batches` and then fails, as a probe whose
-    /// region read broke mid-answer does.
-    struct PartialStream {
-        schema: SchemaRef,
-        batches: VecDeque<common_recordbatch::error::Result<RecordBatch>>,
+    #[tokio::test]
+    async fn sequence_range_drains_a_split_answer_past_the_cap_and_proves_its_watermarks() {
+        let lower = BTreeMap::from([(1, 0)]);
+        // The delta outgrows the cap in its second batch and a final empty batch follows it.
+        // Every batch is still drained, so the watermarks the terminal metrics prove are the
+        // answer's — and the spans are given up as unbounded rather than kept as a prefix.
+        let first = far_apart_groups(MAX_RETAINED_SPANS / 2);
+        let schema = first.schema.clone();
+        let stream: SendableRecordBatchStream = Box::pin(ProbeStream {
+            schema,
+            batches: VecDeque::from([
+                Ok(first),
+                Ok(far_apart_groups(MAX_RETAINED_SPANS / 2 + 1)),
+                Ok(empty_groups()),
+            ]),
+            metrics: Some(metrics(&[(1, Some(7))])),
+        });
+        let (high, spans) = collect_sequence_range(Output::new_with_stream(stream), &lower)
+            .await
+            .unwrap();
+        // The answer advanced the cursor, and it is still an unbounded one: the table goes.
+        assert_eq!(high, BTreeMap::from([(1, 7)]));
+        assert_eq!(spans, ProbeSpans::Unbounded);
+        assert_eq!(dirty_span(high != lower, spans), DirtySpan::Everything);
     }
 
-    impl Stream for PartialStream {
+    #[tokio::test]
+    async fn sequence_range_commits_nothing_for_an_answer_that_fails_past_the_cap() {
+        let lower = BTreeMap::from([(1, 0)]);
+        // Outgrowing the cap is no reason to stop reading: the stream still has to end before
+        // the answer is a proof, so a stream that breaks after the cap proves nothing at all —
+        // not the cursors, and not the whole-table eviction an unbounded answer would carry.
+        let first = far_apart_groups(MAX_RETAINED_SPANS + 1);
+        let schema = first.schema.clone();
+        let stream: SendableRecordBatchStream = Box::pin(ProbeStream {
+            schema,
+            batches: VecDeque::from([
+                Ok(first),
+                Err(CreateRecordBatchesSnafu {
+                    reason: "the probe stream broke past the cap".to_string(),
+                }
+                .build()),
+            ]),
+            metrics: Some(metrics(&[(1, Some(7))])),
+        });
+        assert_eq!(
+            collect_sequence_range(Output::new_with_stream(stream), &lower)
+                .await
+                .unwrap_err()
+                .status_code(),
+            StatusCode::Internal
+        );
+    }
+
+    /// A record batch stream that yields `batches` and then ends, failing when the last item
+    /// is an error, as a probe whose region read broke mid-answer does. `metrics` is the
+    /// terminal proof it reports once it is drained.
+    struct ProbeStream {
+        schema: SchemaRef,
+        batches: VecDeque<common_recordbatch::error::Result<RecordBatch>>,
+        metrics: Option<RecordBatchMetrics>,
+    }
+
+    impl Stream for ProbeStream {
         type Item = common_recordbatch::error::Result<RecordBatch>;
 
         fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
@@ -1263,7 +1543,7 @@ mod tests {
         }
     }
 
-    impl RecordBatchStream for PartialStream {
+    impl RecordBatchStream for ProbeStream {
         fn schema(&self) -> SchemaRef {
             self.schema.clone()
         }
@@ -1273,7 +1553,7 @@ mod tests {
         }
 
         fn metrics(&self) -> Option<RecordBatchMetrics> {
-            None
+            self.metrics.clone()
         }
     }
 }
