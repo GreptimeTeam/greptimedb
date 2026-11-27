@@ -692,14 +692,14 @@ mod tests {
         execute_range(executor, cache, identity, stmt, at(NOW_MS), &admission).await
     }
 
-    /// Records a background round of the test table that found `hull` dirty.
-    fn dirty(cache: &RollupCache, hull: TimeChunk) {
+    /// Records a background round of the test table that found `span` dirty.
+    fn dirty(cache: &RollupCache, span: TimeChunk) {
         cache.record_refresh(
             &table(),
             crate::query_cache::TableProof {
                 cursors: std::collections::BTreeMap::from([(1, 2)]),
                 source_version: SOURCE_VERSION,
-                dirty: crate::query_cache::DirtySpan::Hull(hull),
+                dirty: crate::query_cache::DirtySpan::Hulls(vec![span]),
             },
         );
     }

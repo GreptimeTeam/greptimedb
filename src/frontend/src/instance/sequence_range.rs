@@ -336,8 +336,12 @@ impl Instance {
         let paired = paired_regions(table_id, physical_table_id, &route.region_routes)?;
 
         let lower = logical_lower(&paired, &cache.cursors(table));
-        let (high, min, max) = self
-            .probe_sequence_range(&table_name, &lower, &query_ctx)
+        // The grouping width is the cache's chunk target, not anything a query chose: the
+        // spans only have to be finer than the entries they invalidate, and one fixed width
+        // keeps the probe's plan stable and its cost independent of the delta.
+        let bucket_width = cache.config().chunk();
+        let (high, spans) = self
+            .probe_sequence_range(&table_name, &lower, bucket_width, &query_ctx)
             .await
             .ok()?;
         if high.len() != lower.len()
@@ -352,29 +356,7 @@ impl Instance {
         // commits and the read it compares against all speak the physical one.
         let changed = high != lower;
         let high = physical_watermarks(&paired, &high)?;
-        let dirty = match (min, max) {
-            (Some(min), Some(max)) => {
-                let min_ms = min.convert_to(TimeUnit::Millisecond)?;
-                let max_ms = max.convert_to(TimeUnit::Millisecond)?;
-                // Round outward: a sub-millisecond timestamp still lies inside the
-                // span, and an extra millisecond only costs a later miss. A put that
-                // overwrites a row at the same timestamp is caught by the same span;
-                // an explicit DELETE whose timestamp the ordinary scan hides is the
-                // one operation a timestamp hull cannot represent, and it is out of
-                // scope.
-                DirtySpan::Hull(TimeChunk::new(
-                    min_ms.value().saturating_sub(1),
-                    max_ms.value().saturating_add(1),
-                ))
-            }
-            // A sequence advance without a timestamp can mean erased rows. Do not
-            // guess a span: no entry of this table may survive. An unchanged empty
-            // delta is a proven no-op and keeps the entries it did not touch.
-            (None, None) if changed => DirtySpan::Everything,
-            (None, None) => DirtySpan::Nothing,
-            // A half hull is not a proof.
-            _ => DirtySpan::Everything,
-        };
+        let dirty = dirty_span(changed, spans);
         Some(TableProof {
             cursors: high,
             source_version,
@@ -383,22 +365,53 @@ impl Instance {
     }
 }
 
+/// What one round's grouped answer proves, given whether its cursors moved.
+///
+/// One span per occupied group is what keeps two far-apart late writes from invalidating
+/// everything between them. What a group cannot show is a row that is gone: a DELETE hidden
+/// from the ordinary scan leaves no group, so a non-empty answer never proves that no other
+/// timestamp was erased — a DELETE mixed with a distant visible write can still miss the
+/// entry of the erased row, and that stays out of scope of this probe rather than being
+/// claimed correct. An answer with no group at all is therefore the only one that speaks
+/// about erasure: a cursor that moved without a timestamp can hide removed rows, so every
+/// entry of the table goes, while a cursor that did not move proved a no-op and keeps the
+/// entries it did not touch.
+fn dirty_span(changed: bool, spans: Vec<TimeChunk>) -> DirtySpan {
+    if !spans.is_empty() {
+        return DirtySpan::Hulls(spans);
+    }
+    if changed {
+        DirtySpan::Everything
+    } else {
+        DirtySpan::Nothing
+    }
+}
+
 impl Instance {
-    /// Reads the timestamp hull for one table over each region's exclusive lower
+    /// Reads the timestamp spans of one table's writes over each region's exclusive lower
     /// sequence and scan-open high watermark. An error means the caller must bypass or
     /// fully evict, never advance a cursor from a partial proof.
     ///
-    /// This projection cannot prove the timestamps of erased rows. Callers must bypass
-    /// or fully evict when rows may have been removed since `lower`.
+    /// The delta is grouped by `bucket_width` — a fixed width derived from the cache's chunk
+    /// target, never from a query — and every occupied group answers the extrema of its own
+    /// rows, so two far-apart late writes become two spans instead of one hull over
+    /// everything between them. The width only decides how much of the gap one span may
+    /// cover: a wider group invalidates more, never less, and the origin is the UTC epoch, so
+    /// the buckets need no step, phase or per-query probe.
+    ///
+    /// This projection cannot prove the timestamps of erased rows. Callers must bypass or
+    /// fully evict when rows may have been removed since `lower`.
     pub async fn probe_sequence_range(
         &self,
         table: &TableName,
         lower: &BTreeMap<u64, u64>,
+        bucket_width: Duration,
         query_ctx: &QueryContextRef,
-    ) -> Result<(BTreeMap<u64, u64>, Option<Timestamp>, Option<Timestamp>)> {
+    ) -> Result<(BTreeMap<u64, u64>, Vec<TimeChunk>)> {
         if lower.is_empty() {
             return Err(unavailable("no lower region bounds"));
         }
+        let width_ms = probe_width_millis(bucket_width)?;
 
         // Reusing snapshot maps can silently fence the query at an old high or mutate
         // the caller's snapshots. Construct an independent context while retaining the
@@ -442,12 +455,16 @@ impl Instance {
             .timestamp_column()
             .ok_or_else(|| unavailable(format!("table {table} has no time-index column")))?;
         let quote = query_ctx.quote_style();
-        // Aggregate in the engine: the probe only ever needs the hull of the
-        // incremental delta, and pulling every changed timestamp back to the
-        // frontend to fold it row by row turns a cheap probe into a wide scan.
+        // Aggregate in the engine: the probe only ever needs the spans of the incremental
+        // delta, and pulling every changed timestamp back to the frontend to fold it row by
+        // row turns a cheap probe into a wide scan. The bucket label stays in the engine —
+        // the spans come from the extrema of each group, and nothing downstream orders,
+        // keys or invalidates by a bucket.
         let quoted_timestamp = Ident::with_quote(quote, &timestamp.name);
         let sql = format!(
-            "SELECT MIN({quoted_timestamp}), MAX({quoted_timestamp}) FROM {}.{}.{}",
+            "SELECT MIN({quoted_timestamp}), MAX({quoted_timestamp}) \
+             FROM {}.{}.{} \
+             GROUP BY date_bin(INTERVAL '{width_ms} milliseconds', {quoted_timestamp})",
             Ident::with_quote(quote, &table.catalog_name),
             Ident::with_quote(quote, &table.schema_name),
             Ident::with_quote(quote, &table.table_name),
@@ -485,12 +502,38 @@ fn unavailable(reason: impl Into<String>) -> Error {
     )))
 }
 
-/// Folds the aggregate's answer into the cursors and the timestamp hull it proved.
+/// The bucket width of the grouped probe, in whole milliseconds.
+///
+/// The width decides how much of the gap between two late writes one span may cover, so it
+/// has to be a positive number of milliseconds the interval literal can carry: a zero or
+/// unrepresentable width would answer a plan nobody asked for, and the caller closes the
+/// table instead of probing with one. A positive target finer than the grid is grouped at one
+/// millisecond, the finest bucket the probe has; a narrower group would only make the
+/// invalidation finer, never wrong.
+fn probe_width_millis(bucket_width: Duration) -> Result<i64> {
+    if bucket_width.is_zero() {
+        return Err(unavailable(
+            "the rollup chunk target is not a positive span",
+        ));
+    }
+    let millis = bucket_width.as_millis();
+    if millis == 0 {
+        return Ok(1);
+    }
+    i64::try_from(millis)
+        .map_err(|_| unavailable("the rollup chunk target does not fit in milliseconds"))
+}
+
+/// Folds the grouped aggregate's answer into the cursors and the timestamp spans it proved.
+///
+/// Every batch, empty ones included, is drained before the terminal metrics are read: the
+/// answer is only a proof once the whole stream has arrived, and a stream that fails
+/// half-way commits nothing at all.
 async fn collect_sequence_range(
     output: Output,
     lower: &BTreeMap<u64, u64>,
-) -> Result<(BTreeMap<u64, u64>, Option<Timestamp>, Option<Timestamp>)> {
-    let mut hull = None;
+) -> Result<(BTreeMap<u64, u64>, Vec<TimeChunk>)> {
+    let mut spans = Vec::new();
     let mut stream_metrics = None;
     match output.data {
         OutputData::AffectedRows(_) => {
@@ -498,18 +541,16 @@ async fn collect_sequence_range(
         }
         OutputData::RecordBatches(batches) => {
             for batch in batches.iter() {
-                absorb_timestamp_hull(batch, &mut hull)?;
+                absorb_grouped_spans(batch, &mut spans)?;
             }
         }
         OutputData::Stream(mut stream) => {
             while let Some(batch) = stream.try_next().await.context(CollectRecordbatchSnafu)? {
-                absorb_timestamp_hull(&batch, &mut hull)?;
+                absorb_grouped_spans(&batch, &mut spans)?;
             }
             stream_metrics = stream.metrics();
         }
     }
-    let (min_ts, max_ts) =
-        hull.ok_or_else(|| unavailable("timestamp aggregate returned no rows"))?;
     // The stream's terminal metrics contain the same merged proof as the plan when
     // available. Prefer the plan's correctness-first merge; non-stream outputs only
     // expose this plan after execution.
@@ -520,64 +561,89 @@ async fn collect_sequence_range(
         .or(stream_metrics)
         .ok_or_else(|| unavailable("timestamp aggregate returned no region metrics"))?;
     let high = validate_watermarks(lower, &metrics)?;
-    Ok((high, min_ts, max_ts))
+    Ok((high, merge_spans(spans)))
 }
 
-/// Folds the aggregate's one `(MIN, MAX)` row into the hull.
+/// Folds every row of one grouped batch into `spans`, an empty batch included.
 ///
-/// The aggregate answers exactly one row over its whole output, so a second row, a
-/// second batch, or a batch that does not hold the two timestamp columns it was asked
-/// for is a failed probe rather than an empty one.
-fn absorb_timestamp_hull(
-    batch: &RecordBatch,
-    hull: &mut Option<(Option<Timestamp>, Option<Timestamp>)>,
-) -> Result<()> {
+/// The aggregate answers one row per occupied bucket over the two timestamp columns it was
+/// asked for, so any other arity, and any row that does not hold two ordered timestamps, is
+/// a failed probe rather than an empty one. No row at all is the ordinary answer of a delta
+/// that changed no timestamp, and it proves no span.
+fn absorb_grouped_spans(batch: &RecordBatch, spans: &mut Vec<TimeChunk>) -> Result<()> {
     if batch.num_columns() != 2 {
         return Err(unavailable(
             "timestamp aggregate did not answer two columns",
         ));
     }
-    if batch.num_rows() != 1 || hull.is_some() {
-        return Err(unavailable(
-            "timestamp aggregate answered more than one row",
-        ));
+    for row in 0..batch.num_rows() {
+        spans.push(group_span(batch, row)?);
     }
-    let min = timestamp_or_null(&timestamp_of(batch, 0)?)?;
-    let max = timestamp_or_null(&timestamp_of(batch, 1)?)?;
-    match (&min, &max) {
-        // A MIN above MAX cannot be a hull of any row set, so the pair proves nothing.
-        (Some(min), Some(max)) if min > max => {
-            return Err(unavailable("timestamp aggregate answered MIN above MAX"));
-        }
-        // A half hull is not a proof: it says a bound exists without saying which rows
-        // lie inside it, so the caller must treat the change as unbounded.
-        (Some(_), None) | (None, Some(_)) => {
-            return Err(unavailable("timestamp aggregate answered half a hull"));
-        }
-        _ => {}
-    }
-    *hull = Some((min, max));
     Ok(())
 }
 
-/// The `MIN` or `MAX` value of the aggregate's single row, as a [`Value`].
+/// The half-open span one group occupies: the timestamps of its own rows, in milliseconds.
 ///
-/// A batch hands out arrow arrays, so the cell is read through the datatypes helper that
-/// reads a value out of one.
-fn timestamp_of(batch: &RecordBatch, index: usize) -> Result<Value> {
-    let column = batch.column(index);
-    let scalar = ScalarValue::try_from_array(column, 0)
-        .map_err(|error| unavailable(format!("the hull cell is unreadable: {error}")))?;
-    Value::try_from(scalar)
-        .map_err(|error| unavailable(format!("the hull cell is not a value: {error}")))
+/// Both bounds are floored to the millisecond that contains them, and the span ends one
+/// millisecond past the last one, so a sub-millisecond timestamp stays inside it and an
+/// extra millisecond only costs a later miss. A group whose upper bound cannot be carried is
+/// a failed probe: a span that silently stopped short would miss the rows beyond it.
+fn group_span(batch: &RecordBatch, row: usize) -> Result<TimeChunk> {
+    let min = group_timestamp(batch, 0, row)?;
+    let max = group_timestamp(batch, 1, row)?;
+    // MIN above MAX cannot be a hull of any row set, so the pair proves nothing.
+    if min > max {
+        return Err(unavailable("timestamp aggregate answered MIN above MAX"));
+    }
+    let min_ms = min
+        .convert_to(TimeUnit::Millisecond)
+        .ok_or_else(|| unavailable("the group's lower bound is not representable"))?;
+    let max_ms = max
+        .convert_to(TimeUnit::Millisecond)
+        .ok_or_else(|| unavailable("the group's upper bound is not representable"))?;
+    let end_ms = max_ms
+        .value()
+        .checked_add(1)
+        .ok_or_else(|| unavailable("the group's upper bound is not representable"))?;
+    Ok(TimeChunk::new(min_ms.value(), end_ms))
 }
 
-/// The timestamp of one aggregate answer, or `None` for the `NULL` an empty delta folds
-/// to.
-fn timestamp_or_null(value: &Value) -> Result<Option<Timestamp>> {
+/// The spans of one grouped answer, sorted and merged.
+///
+/// Groups that overlap, and groups that merely touch — `[a, b)` and `[b, c)` — become one
+/// span, because a dependency reaching either of them reaches the join. Two groups with a
+/// gap between them never do: keeping that gap is the whole reason the delta is grouped.
+fn merge_spans(mut spans: Vec<TimeChunk>) -> Vec<TimeChunk> {
+    spans.sort_by_key(|span| (span.start_ms(), span.end_ms()));
+    let mut merged: Vec<TimeChunk> = Vec::with_capacity(spans.len());
+    for span in spans {
+        match merged.last_mut() {
+            Some(last) if span.start_ms() <= last.end_ms() => {
+                if span.end_ms() > last.end_ms() {
+                    let start_ms = last.start_ms();
+                    *last = TimeChunk::new(start_ms, span.end_ms());
+                }
+            }
+            _ => merged.push(span),
+        }
+    }
+    merged
+}
+
+/// The `MIN` or `MAX` value of one group row, as a timestamp.
+///
+/// A batch hands out arrow arrays, so the cell is read through the datatypes helper that
+/// reads a value out of one. A `NULL` extremum is not a proof — it names no millisecond of
+/// the group — and neither is a column that answered some other type.
+fn group_timestamp(batch: &RecordBatch, column: usize, row: usize) -> Result<Timestamp> {
+    let array = batch.column(column);
+    let scalar = ScalarValue::try_from_array(array, row)
+        .map_err(|error| unavailable(format!("the group cell is unreadable: {error}")))?;
+    let value = Value::try_from(scalar)
+        .map_err(|error| unavailable(format!("the group cell is not a value: {error}")))?;
     match value {
-        Value::Null => Ok(None),
-        Value::Timestamp(timestamp) => Ok(Some(*timestamp)),
+        Value::Timestamp(timestamp) => Ok(timestamp),
+        Value::Null => Err(unavailable("timestamp aggregate answered a NULL extremum")),
         other => Err(unavailable(format!(
             "timestamp aggregate answered {other:?} instead of a timestamp"
         ))),
@@ -631,39 +697,81 @@ fn validate_watermarks(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
     use common_error::ext::ErrorExt;
     use common_meta::rpc::router::Region;
-    use common_recordbatch::RecordBatches;
     use common_recordbatch::adapter::RegionWatermarkEntry;
+    use common_recordbatch::error::CreateRecordBatchesSnafu;
+    use common_recordbatch::{
+        OrderOption, RecordBatchStream, RecordBatches, SendableRecordBatchStream,
+    };
+    use datatypes::arrow::array::TimestampMillisecondArray;
     use datatypes::prelude::ConcreteDataType;
-    use datatypes::schema::{ColumnSchema, Schema};
-    use datatypes::vectors::{Int64Vector, NullVector, TimestampMillisecondVector, VectorRef};
+    use datatypes::schema::{ColumnSchema, Schema, SchemaRef};
+    use datatypes::vectors::{Int64Vector, TimestampMillisecondVector, VectorRef};
+    use futures::Stream;
 
     use super::*;
 
-    /// A two-column aggregate answer holding `(MIN, MAX)`.
-    fn hull(min: Option<i64>, max: Option<i64>) -> RecordBatch {
-        let column = |value: Option<i64>| -> VectorRef {
-            match value {
-                Some(millis) => Arc::new(TimestampMillisecondVector::from_values([millis])),
-                None => Arc::new(NullVector::new(1)),
-            }
-        };
-        let columns = vec![column(min), column(max)];
-        let schema = Arc::new(Schema::new(
-            columns
+    /// A two-column grouped answer: one `(MIN, MAX)` row per pair, `None` for a NULL.
+    fn groups(rows: &[(Option<i64>, Option<i64>)]) -> RecordBatch {
+        let column = |index: usize| -> VectorRef {
+            let values = rows
                 .iter()
-                .enumerate()
-                .map(|(index, column)| {
-                    ColumnSchema::new(format!("c{index}"), column.data_type(), true)
+                .map(|row| if index == 0 { row.0 } else { row.1 })
+                .collect::<Vec<_>>();
+            Arc::new(TimestampMillisecondVector::from(
+                TimestampMillisecondArray::from(values),
+            ))
+        };
+        let columns = vec![column(0), column(1)];
+        let schema = Arc::new(Schema::new(
+            (0..2)
+                .map(|index| {
+                    ColumnSchema::new(
+                        format!("c{index}"),
+                        ConcreteDataType::timestamp_millisecond_datatype(),
+                        true,
+                    )
                 })
                 .collect::<Vec<_>>(),
         ));
         RecordBatch::new(schema, columns).unwrap()
     }
 
-    /// An aggregate answer whose columns are integers rather than timestamps.
-    fn non_timestamp_hull() -> RecordBatch {
+    /// A grouped answer of two timestamp columns and no row at all.
+    fn empty_groups() -> RecordBatch {
+        groups(&[])
+    }
+
+    /// A batch of `columns` timestamp columns and no row at all.
+    fn empty_batch(columns: usize) -> RecordBatch {
+        let vectors: Vec<VectorRef> = (0..columns)
+            .map(|_| {
+                Arc::new(TimestampMillisecondVector::from(
+                    TimestampMillisecondArray::from(Vec::<Option<i64>>::new()),
+                )) as VectorRef
+            })
+            .collect();
+        let schema = Arc::new(Schema::new(
+            (0..columns)
+                .map(|index| {
+                    ColumnSchema::new(
+                        format!("c{index}"),
+                        ConcreteDataType::timestamp_millisecond_datatype(),
+                        true,
+                    )
+                })
+                .collect::<Vec<_>>(),
+        ));
+        RecordBatch::new(schema, vectors).unwrap()
+    }
+
+    /// A grouped answer whose columns are integers rather than timestamps.
+    fn non_timestamp_groups() -> RecordBatch {
         let columns: Vec<VectorRef> = vec![
             Arc::new(Int64Vector::from_vec(vec![1000])),
             Arc::new(Int64Vector::from_vec(vec![2000])),
@@ -908,47 +1016,107 @@ mod tests {
         );
     }
 
-    /// The hull `batches` fold into, or why they fold into nothing.
-    fn fold(batches: &[RecordBatch]) -> Result<(Option<Timestamp>, Option<Timestamp>)> {
-        let mut hull = None;
+    /// The spans `batches` fold into, or why they fold into nothing.
+    fn fold(batches: &[RecordBatch]) -> Result<Vec<TimeChunk>> {
+        let mut spans = Vec::new();
         for batch in batches {
-            absorb_timestamp_hull(batch, &mut hull)?;
+            absorb_grouped_spans(batch, &mut spans)?;
         }
-        hull.ok_or_else(|| unavailable("timestamp aggregate returned no rows"))
+        Ok(merge_spans(spans))
     }
 
     #[test]
-    fn sequence_range_folds_min_and_max_into_a_hull() {
+    fn sequence_range_folds_each_group_into_its_own_span() {
         assert_eq!(
-            fold(&[hull(Some(1000), Some(3000))]).unwrap(),
-            (
-                Some(Timestamp::new_millisecond(1000)),
-                Some(Timestamp::new_millisecond(3000))
-            )
+            fold(&[groups(&[
+                (Some(1000), Some(3000)),
+                (Some(5000), Some(5000))
+            ])])
+            .unwrap(),
+            vec![TimeChunk::new(1000, 3001), TimeChunk::new(5000, 5001)]
         );
-        // An empty delta aggregates to a single `(NULL, NULL)` row, which is a proven
-        // no-op rather than an unproved hull.
-        assert_eq!(fold(&[hull(None, None)]).unwrap(), (None, None));
+        // A singleton group is one millisecond wide, and the span is half-open: the
+        // millisecond of the row is inside it, the next one is not.
+        let singleton = fold(&[groups(&[(Some(7000), Some(7000))])]).unwrap();
+        assert_eq!(singleton, vec![TimeChunk::new(7000, 7001)]);
+        assert!(singleton[0].start_ms() <= 7000 && 7000 < singleton[0].end_ms());
+        assert_eq!(singleton[0].end_ms(), 7001);
     }
 
     #[test]
-    fn sequence_range_rejects_half_null_inverted_and_non_timestamp_hulls() {
+    fn sequence_range_sorts_unordered_groups_across_batches() {
+        // The engine answers the groups in no promised order, and one delta may arrive as
+        // several batches.
+        assert_eq!(
+            fold(&[
+                groups(&[(Some(9000), Some(9100)), (Some(1000), Some(1100))]),
+                empty_groups(),
+                groups(&[(Some(5000), Some(5000))]),
+            ])
+            .unwrap(),
+            vec![
+                TimeChunk::new(1000, 1101),
+                TimeChunk::new(5000, 5001),
+                TimeChunk::new(9000, 9101),
+            ]
+        );
+    }
+
+    #[test]
+    fn sequence_range_merges_touching_and_overlapping_groups_but_never_bridges_a_gap() {
+        // Adjacent spans join: `[0, 100)` and `[100, 200)` describe one stretch.
+        assert_eq!(
+            fold(&[groups(&[(Some(0), Some(99)), (Some(100), Some(199))])]).unwrap(),
+            vec![TimeChunk::new(0, 200)]
+        );
+        // So do overlapping ones, whichever order they arrive in.
+        assert_eq!(
+            fold(&[groups(&[
+                (Some(100), Some(299)),
+                (Some(0), Some(199)),
+                (Some(150), Some(160)),
+            ])])
+            .unwrap(),
+            vec![TimeChunk::new(0, 300)]
+        );
+        // One millisecond of gap is a gap: the two groups stay two spans.
+        assert_eq!(
+            fold(&[groups(&[(Some(0), Some(99)), (Some(101), Some(199))])]).unwrap(),
+            vec![TimeChunk::new(0, 100), TimeChunk::new(101, 200)]
+        );
+    }
+
+    #[test]
+    fn sequence_range_proves_no_span_for_an_empty_delta() {
+        // Zero rows is the ordinary answer of a delta that changed no timestamp: it proves
+        // no span rather than failing the probe.
+        assert_eq!(fold(&[]).unwrap(), Vec::new());
+        assert_eq!(fold(&[empty_groups()]).unwrap(), Vec::new());
+        assert_eq!(fold(&[empty_groups(), empty_groups()]).unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn sequence_range_rejects_null_inverted_and_non_timestamp_extrema() {
         for batch in [
-            hull(Some(1000), None),
-            hull(None, Some(3000)),
+            // A NULL bound names no millisecond of the group, so it proves no span.
+            groups(&[(Some(1000), None)]),
+            groups(&[(None, Some(3000))]),
+            groups(&[(None, None)]),
+            // One well-formed group does not excuse a malformed one beside it.
+            groups(&[(Some(1000), Some(1000)), (Some(3000), None)]),
             // MIN above MAX cannot be a hull of any row set.
-            hull(Some(3000), Some(1000)),
-            non_timestamp_hull(),
+            groups(&[(Some(3000), Some(1000))]),
+            non_timestamp_groups(),
         ] {
             assert!(
                 fold(&[batch]).is_err(),
-                "the batch should not fold into a hull"
+                "the batch should not fold into spans"
             );
         }
     }
 
     #[test]
-    fn sequence_range_rejects_wrong_arity_and_row_count() {
+    fn sequence_range_rejects_wrong_arity() {
         for batches in [
             // One column.
             vec![timestamp_batch(1, &[vec![Some(1000)]])],
@@ -957,21 +1125,49 @@ mod tests {
                 3,
                 &[vec![Some(1000), Some(1000), Some(2000)]],
             )],
-            // No row at all: the aggregate always emits one.
-            vec![timestamp_batch(2, &[])],
-            // Two rows in one batch.
-            vec![timestamp_batch(
-                2,
-                &[vec![Some(1000), Some(1000)], vec![Some(2000), Some(2000)]],
-            )],
-            // One row split over two batches is still two rows.
-            vec![hull(Some(1000), Some(1000)), hull(Some(2000), Some(2000))],
+            // An empty batch still has to hold the two columns it was asked for.
+            vec![groups(&[(Some(1000), Some(1000))]), empty_batch(1)],
+            vec![empty_batch(3)],
         ] {
             assert!(
                 fold(&batches).is_err(),
-                "the batches should not fold into a hull"
+                "the batches should not fold into spans"
             );
         }
+    }
+
+    #[test]
+    fn sequence_range_rejects_an_upper_bound_it_cannot_carry() {
+        // The span ends one millisecond past MAX, so a MAX at the end of the range cannot
+        // become a span without silently dropping the row behind it.
+        assert!(fold(&[groups(&[(Some(0), Some(i64::MAX))])]).is_err());
+    }
+
+    #[test]
+    fn sequence_range_width_is_a_positive_number_of_milliseconds() {
+        assert_eq!(
+            probe_width_millis(Duration::from_millis(300_000)).unwrap(),
+            300_000
+        );
+        // A positive target finer than the bucket grid groups at one millisecond.
+        assert_eq!(probe_width_millis(Duration::from_nanos(1)).unwrap(), 1);
+        assert_eq!(probe_width_millis(Duration::from_micros(999)).unwrap(), 1);
+        assert_eq!(probe_width_millis(Duration::from_micros(1_500)).unwrap(), 1);
+        // Zero is not a width, and neither is a span no millisecond count can carry.
+        assert!(probe_width_millis(Duration::ZERO).is_err());
+        assert!(probe_width_millis(Duration::MAX).is_err());
+    }
+
+    #[test]
+    fn sequence_range_maps_a_grouped_answer_to_its_dirty_span() {
+        let span = TimeChunk::new(1000, 1001);
+        // Occupied groups are the spans, whether or not the cursors also moved.
+        assert_eq!(dirty_span(true, vec![span]), DirtySpan::Hulls(vec![span]));
+        assert_eq!(dirty_span(false, vec![span]), DirtySpan::Hulls(vec![span]));
+        // No group at all: a quiet round keeps every entry, and a cursor that moved anyway
+        // can only be describing rows the probe cannot see.
+        assert_eq!(dirty_span(false, Vec::new()), DirtySpan::Nothing);
+        assert_eq!(dirty_span(true, Vec::new()), DirtySpan::Everything);
     }
 
     #[test]
@@ -1011,9 +1207,9 @@ mod tests {
                 .status_code(),
             StatusCode::TableUnavailable
         );
-        // A well-formed hull without terminal region metrics proves nothing about which
+        // Well-formed spans without terminal region metrics prove nothing about which
         // regions participated.
-        let batch = hull(Some(1000), Some(3000));
+        let batch = groups(&[(Some(1000), Some(3000))]);
         let schema = batch.schema.clone();
         let batches = RecordBatches::try_new(schema, vec![batch]).unwrap();
         assert_eq!(
@@ -1023,5 +1219,61 @@ mod tests {
                 .status_code(),
             StatusCode::TableUnavailable
         );
+    }
+
+    #[tokio::test]
+    async fn sequence_range_commits_nothing_for_a_partial_stream() {
+        let lower = BTreeMap::from([(1, 0)]);
+        let batch = groups(&[(Some(1000), Some(3000))]);
+        let schema = batch.schema.clone();
+        // The first group arrives and the stream then fails: half an answer is no answer,
+        // so neither the spans nor the watermarks reach the caller.
+        let stream: SendableRecordBatchStream = Box::pin(PartialStream {
+            schema,
+            batches: VecDeque::from([
+                Ok(batch),
+                Err(CreateRecordBatchesSnafu {
+                    reason: "the probe stream broke".to_string(),
+                }
+                .build()),
+            ]),
+        });
+        // The probe stream's own error, not a proof: it carries no spans and no cursors.
+        assert_eq!(
+            collect_sequence_range(Output::new_with_stream(stream), &lower)
+                .await
+                .unwrap_err()
+                .status_code(),
+            StatusCode::Internal
+        );
+    }
+
+    /// A record batch stream that yields `batches` and then fails, as a probe whose
+    /// region read broke mid-answer does.
+    struct PartialStream {
+        schema: SchemaRef,
+        batches: VecDeque<common_recordbatch::error::Result<RecordBatch>>,
+    }
+
+    impl Stream for PartialStream {
+        type Item = common_recordbatch::error::Result<RecordBatch>;
+
+        fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Ready(self.batches.pop_front())
+        }
+    }
+
+    impl RecordBatchStream for PartialStream {
+        fn schema(&self) -> SchemaRef {
+            self.schema.clone()
+        }
+
+        fn output_ordering(&self) -> Option<&[OrderOption]> {
+            None
+        }
+
+        fn metrics(&self) -> Option<RecordBatchMetrics> {
+            None
+        }
     }
 }

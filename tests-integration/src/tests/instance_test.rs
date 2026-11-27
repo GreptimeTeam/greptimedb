@@ -15,6 +15,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::sync::Arc;
+use std::time::Duration;
 
 use client::{DEFAULT_SCHEMA_NAME, OutputData};
 use common_catalog::consts::{DEFAULT_CATALOG_NAME, METRICS_EXEMPLARS_TABLE};
@@ -50,7 +51,6 @@ use crate::tests::test_util::{
 
 #[apply(standalone_instance_case)]
 async fn test_sequence_range_probe_standalone(instance: Arc<dyn MockInstance>) {
-    use common_time::Timestamp;
     use query::options::FLOW_SINK_TABLE_ID;
 
     let frontend = instance.frontend();
@@ -69,43 +69,62 @@ async fn test_sequence_range_probe_standalone(instance: Arc<dyn MockInstance>) {
     context.set_snapshot(region, u64::MAX);
     context.set_extension(FLOW_SINK_TABLE_ID, table_id.to_string());
     let context = Arc::new(context);
-    let (initial, min, max) = frontend
-        .probe_sequence_range(&name, &lower, &context)
+    // The grouping width the frontend derives from the rollup cache's chunk target.
+    let chunk = Duration::from_secs(300);
+    let (initial, spans) = frontend
+        .probe_sequence_range(&name, &lower, chunk, &context)
         .await
         .unwrap();
-    assert_eq!((min, max), (None, None));
+    assert!(spans.is_empty());
     assert!(initial.contains_key(&region));
     assert_eq!(context.get_snapshot(region), Some(u64::MAX));
 
     execute_sql(&frontend, r#"INSERT INTO sequence_probe (host, "observed""At", val) VALUES ('a', 3000, 1), ('b', 1000, 2), ('c', 2000, 3)"#).await;
-    let (high, min, max) = frontend
-        .probe_sequence_range(&name, &lower, &context)
+    let (high, spans) = frontend
+        .probe_sequence_range(&name, &lower, chunk, &context)
         .await
         .unwrap();
     assert!(high[&region] > lower[&region]);
-    assert_eq!(min, Some(Timestamp::new_millisecond(1000)));
-    assert_eq!(max, Some(Timestamp::new_millisecond(3000)));
+    // Three timestamps inside one five-minute bucket answer one span, its extrema padded
+    // to a half-open millisecond range.
+    assert_eq!(
+        bounds(spans.iter().map(|span| (span.start_ms(), span.end_ms()))),
+        vec![(1000, 3001)]
+    );
     assert_eq!(context.get_snapshot(region), Some(u64::MAX));
 
-    let (unchanged, min, max) = frontend
-        .probe_sequence_range(&name, &high, &context)
+    let (unchanged, spans) = frontend
+        .probe_sequence_range(&name, &high, chunk, &context)
         .await
         .unwrap();
     assert_eq!(unchanged, high);
-    assert_eq!((min, max), (None, None));
+    assert!(spans.is_empty());
     let above = BTreeMap::from([(region, high[&region] + 1)]);
     assert!(
         frontend
-            .probe_sequence_range(&name, &above, &context)
+            .probe_sequence_range(&name, &above, chunk, &context)
             .await
             .is_err()
     );
     let missing = BTreeMap::from([(RegionId::new(table_id, 99).as_u64(), 0)]);
     assert!(
         frontend
-            .probe_sequence_range(&name, &missing, &context)
+            .probe_sequence_range(&name, &missing, chunk, &context)
             .await
             .is_err()
+    );
+
+    // Two late writes far apart in time: the delta is grouped, so the probe answers one
+    // span per occupied bucket instead of one hull over everything between them. The gap
+    // between the spans is what keeps an entry in the middle from being invalidated.
+    execute_sql(&frontend, r#"INSERT INTO sequence_probe (host, "observed""At", val) VALUES ('d', 1000, 4), ('e', 3600000, 5)"#).await;
+    let (_, spans) = frontend
+        .probe_sequence_range(&name, &high, chunk, &context)
+        .await
+        .unwrap();
+    assert_eq!(
+        bounds(spans.iter().map(|span| (span.start_ms(), span.end_ms()))),
+        vec![(1000, 1001), (3_600_000, 3_600_001)]
     );
 
     // The internal probe opts non-append deduplicating tables into a
@@ -123,16 +142,25 @@ async fn test_sequence_range_probe_standalone(instance: Arc<dyn MockInstance>) {
         DEFAULT_SCHEMA_NAME,
         "sequence_probe_dedup",
     );
-    let (_, min, max) = frontend
+    let (_, spans) = frontend
         .probe_sequence_range(
             &dedup_name,
             &BTreeMap::from([(dedup_region, 0)]),
+            chunk,
             &QueryContext::arc(),
         )
         .await
         .unwrap();
-    assert_eq!(min, Some(Timestamp::new_millisecond(1000)));
-    assert_eq!(max, Some(Timestamp::new_millisecond(1000)));
+    assert_eq!(
+        bounds(spans.iter().map(|span| (span.start_ms(), span.end_ms()))),
+        vec![(1000, 1001)]
+    );
+}
+
+/// The half-open bounds of the spans a probe answered, as pairs a test can compare
+/// without naming the cache-internal span type.
+fn bounds(spans: impl IntoIterator<Item = (i64, i64)>) -> Vec<(i64, i64)> {
+    spans.into_iter().collect()
 }
 
 /// The points a cache test's range query evaluates: one per minute from 15 to 25 minutes,
@@ -882,10 +910,10 @@ async fn test_rollup_cache_concurrent_writes_queries_and_refresh() {
 /// whole six hours: the 300s chunk target divides into 72 whole chunks, and each chunk's
 /// 300s lookback dependency reaches exactly one chunk back.
 ///
-/// The late write lands at 02:22 on `h000` — a minute *inside* the chunk spanning 02:20..02:25,
-/// not on one of its bounds, because the probe's timestamp hull is widened by a millisecond on
-/// both ends: a write on a chunk bound also reaches the chunk that ends there, and would cost
-/// three chunks rather than two. The write overwrites the sample the point at 02:22 folds, so
+/// The late write lands at 02:22 on `h000` — a minute inside the chunk spanning 02:20..02:25.
+/// Its output reaches two chunks through the 300s lookback: the chunk containing 02:22 and the
+/// next one, whose input dependency starts at 02:20. The write overwrites the sample the point
+/// at 02:22 folds, so
 /// that one point answers `255.0 + the late value` while 02:20 and 02:25 keep answering `256.0`
 /// from their own samples.
 ///

@@ -61,7 +61,7 @@
 //! # Validity
 //!
 //! Freshness is the background refresher's job. A chunk is served while a round has
-//! proved its table and while no later round's dirty hull reached its input
+//! proved its table and while no later round's dirty spans reached its input
 //! dependency; a lookup checks nothing about freshness itself, since it reads the
 //! table's readiness and one entry and never probes a sequence.
 //!
@@ -95,18 +95,26 @@
 //! misses with [`MissReason::TableNotProved`] until a later round proves it. Nothing is dropped by
 //! that closure. The resident entries stay where they are, are not served while the table is
 //! unready, and become servable again exactly as they were once a later proof succeeds — unless
-//! that proof's dirty hull reaches them, which drops them as usual.
+//! that proof's dirty spans reach them, which drops them as usual.
 //!
 //! # Invalidation
 //!
 //! A per-region sequence cursor says that *something* changed; it cannot say which
 //! chunks that change reached. Each background round of a table asks
-//! [`Instance::probe_sequence_range`] for the timestamp hull of everything after its
-//! cursors, and [`RollupCache::record_refresh`] removes every entry of that table
-//! whose *input dependency* overlaps the hull ([`DirtySpan`]). Every other chunk,
-//! and every other table, stays resident. A round that proves nothing changed
-//! removes nothing, and a round whose change has no boundable timestamp removes
-//! every entry of the table.
+//! [`Instance::probe_sequence_range`] for the timestamps of everything after its
+//! cursors, grouped by a fixed width derived from the configured chunk target, and
+//! [`RollupCache::record_refresh`] removes every entry of that table whose *input
+//! dependency* overlaps any of the spans those groups occupy ([`DirtySpan::Hulls`]).
+//! Every other chunk, and every other table, stays resident — including the chunks
+//! between two far-apart late writes, which a single hull over both would have taken.
+//! A round that proves nothing changed removes nothing, and a round whose change has
+//! no boundable timestamp removes every entry of the table.
+//!
+//! The spans bound the timestamps a delta *returns*, and the rows a delta removed are
+//! not among them: a DELETE whose row the ordinary scan already hides leaves no group
+//! behind, so a non-empty answer proves nothing about it, and the guarantee against
+//! erasure is the empty-and-advanced case ([`DirtySpan::Everything`]) plus the age
+//! backstop above, not the hulls.
 //!
 //! The input dependency is the span of source data the payload was materialized
 //! from, recorded when the entry is stored. Deriving it from the evaluation window
@@ -144,8 +152,8 @@
 //! cannot report its sequence is not published at all. A fill that loses is still returned to
 //! the request that read it.
 //!
-//! A dirty round drops the entries its hull reaches and then advances the cursors, and that is
-//! the whole of an invalidation: the hull is the round's input and nothing more, no range is
+//! A dirty round drops the entries its spans reach and then advances the cursors, and that is
+//! the whole of an invalidation: the spans are the round's input and nothing more, no range is
 //! remembered, and a lookup decides on the readiness of its table and, as a last resort, the
 //! age of the entry.
 //!
@@ -220,7 +228,7 @@
 //!
 //! A rename or a reuse of a physical table, a truncate, a TTL or compaction removal,
 //! and a DELETE mixed with a distant PUT can all erase or move input that the
-//! timestamp hull of a sequence probe does not describe. None of them is detected: an
+//! timestamp spans a sequence probe reports do not describe. None of them is detected: an
 //! entry that survives such a write is served until something dirties its dependency,
 //! or, as the last resort, until it reaches [`RollupCacheConfig::max_age`].
 
@@ -941,19 +949,25 @@ pub enum Insert {
 
 /// What one background probe round of a source table found changed.
 ///
-/// The probe reports a timestamp hull of the rows written after the round's
+/// The probe reports the timestamp spans of the rows written after the round's
 /// cursors, but a sequence can also advance without leaving a timestamp behind (a
 /// DELETE whose row the ordinary scan no longer returns). The three answers keep
 /// those cases apart, because "nothing changed" must not evict and "something
 /// changed somewhere" must.
 ///
 /// It is one field of [`TableProof`], the whole of what a round proved.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DirtySpan {
     /// Nothing changed since the last successful round: every entry stays.
     Nothing,
-    /// Only rows inside this half-open timestamp hull changed.
-    Hull(TimeChunk),
+    /// Only rows inside these half-open timestamp spans changed.
+    ///
+    /// The spans are the probe's occupied groups after it merged the overlapping and
+    /// adjacent ones, and there is at least one of them: a round with no span at all
+    /// found no timestamp to bound and is one of the other two cases. Grouping the delta
+    /// instead of folding it into one hull is what keeps two far-apart late writes from
+    /// invalidating everything between them.
+    Hulls(Vec<TimeChunk>),
     /// Rows changed at timestamps the probe cannot bound, so every entry of the
     /// table goes.
     Everything,
@@ -1052,7 +1066,7 @@ impl fmt::Debug for Admission {
 /// What one fill read before it publishes.
 ///
 /// It holds the table state the request was admitted under, the key it fills, the input
-/// dependency a dirty hull is compared with, and the instant it captured before reading
+/// dependency a dirty span is compared with, and the instant it captured before reading
 /// storage. It registers nothing: the committed cursors of the table are the only floor a
 /// publication is judged against, and the identity of the state is what refuses a fill of a
 /// table that was restarted or forgotten while it read.
@@ -1317,7 +1331,7 @@ struct Entry {
     ///
     /// It is what the read itself observed, kept with the payload as the record of how
     /// current it is. Nothing on the lookup path compares it — a round invalidates by
-    /// dropping the entries its hull reaches — and a read that could not report it is never
+    /// dropping the entries its spans reach — and a read that could not report it is never
     /// published.
     read_through: BTreeMap<u64, u64>,
 }
@@ -1523,7 +1537,7 @@ impl RollupCache {
     /// Declares one fill of `key` before it reads storage.
     ///
     /// `dependency` is the span of source data the read touches, which a round compares
-    /// with its dirty hull. `captured_at` is the instant the fill captured before it
+    /// with its dirty spans. `captured_at` is the instant the fill captured before it
     /// read, which the entry's age is counted from.
     ///
     /// Nothing is registered: the returned [`FillGuard`] carries the state the request was
@@ -1565,7 +1579,7 @@ impl RollupCache {
     /// refresh it. The request that read a refused payload still gets it; the cache just does
     /// not keep it.
     ///
-    /// The entry's input dependency is the span the fill declared: a dirty hull invalidates
+    /// The entry's input dependency is the span the fill declared: a dirty span invalidates
     /// the entry when it reaches that span, not the chunk's own output span, because the
     /// history a chunk folded can reach before its first point.
     pub fn insert(
@@ -1678,7 +1692,7 @@ impl RollupCache {
     /// Records one successful background round of `table`.
     ///
     /// A round that proved nothing changed keeps every entry and advances nothing but the
-    /// cursors, the version, and the readiness. A round that found a dirty hull, or a change
+    /// cursors, the version, and the readiness. A round that found dirty spans, or a change
     /// it cannot bound, first drops the entries whose input dependency the change reaches and
     /// only then advances the cursors and the readiness. Nothing here waits for a fill: a fill
     /// that is still reading is refused when it tries to publish, because the cursors it has
@@ -1741,7 +1755,11 @@ impl RollupCache {
         }
         match dirty {
             DirtySpan::Nothing => {}
-            DirtySpan::Hull(span) => self.invalidate(table, Some(span)),
+            // `Hulls` is nonempty by construction, but an empty list must not turn a round
+            // that advanced its cursors into a silent no-op. Treat a broken invariant as an
+            // unbounded change rather than publishing entries the round did not cover.
+            DirtySpan::Hulls(spans) if spans.is_empty() => self.invalidate(table, None),
+            DirtySpan::Hulls(spans) => self.invalidate(table, Some(&spans)),
             DirtySpan::Everything => self.invalidate(table, None),
         }
         inner.cursors = cursors;
@@ -1827,17 +1845,22 @@ impl RollupCache {
         self.invalidate_table(state.table());
     }
 
-    /// Invalidates `table` for `hull` and drops the entries whose dependency it reaches.
+    /// Invalidates `table` for `hulls` and drops the entries whose dependency any of them
+    /// reaches.
     ///
-    /// `hull` is the half-open span the round found dirty; `None` means the change cannot
-    /// be bounded, so every entry of the table goes. Entries of other tables, and of this
-    /// table whose dependency the change does not reach, stay resident.
+    /// `hulls` are the half-open spans the round found dirty; `None` means the change cannot
+    /// be bounded, so every entry of the table goes. An entry goes if its input dependency
+    /// overlaps *any* span, and stays otherwise: entries of other tables, of this table whose
+    /// dependency reaches none of the spans, and the chunks between two far-apart spans all
+    /// stay resident.
     ///
     /// The removals happen under the table lock, while the cursors the round proved have not
     /// been committed yet: a fill that is still reading is refused at [`RollupCache::insert`]
     /// once they are, so nothing is published between the removals and the commit.
-    fn invalidate(&self, table: &SourceTable, hull: Option<TimeChunk>) {
-        let reaches = |dependency: TimeChunk| hull.is_none_or(|span| overlaps(dependency, span));
+    fn invalidate(&self, table: &SourceTable, hulls: Option<&[TimeChunk]>) {
+        let reaches = |dependency: TimeChunk| {
+            hulls.is_none_or(|spans| spans.iter().any(|span| overlaps(dependency, *span)))
+        };
         // The keys are collected first because the scan borrows the cache that the
         // removals mutate.
         let mut dirty = Vec::new();
@@ -1856,8 +1879,15 @@ impl RollupCache {
             "Rollup cache dropped {} entries of table {} for {}",
             removed,
             table,
-            match hull {
-                Some(span) => format!("[{}, {})", span.start_ms(), span.end_ms()),
+            match hulls {
+                Some(spans) => format!(
+                    "[{}]",
+                    spans
+                        .iter()
+                        .map(|span| format!("[{}, {})", span.start_ms(), span.end_ms()))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
                 None => "an unbounded change".to_string(),
             },
         );
@@ -2395,7 +2425,7 @@ mod tests {
             TableProof {
                 cursors: BTreeMap::from([(1, 12)]),
                 source_version: SOURCE_VERSION,
-                dirty: DirtySpan::Hull(TimeChunk::new(HEAD_MS, HEAD_MS + 1)),
+                dirty: DirtySpan::Hulls(vec![TimeChunk::new(HEAD_MS, HEAD_MS + 1)]),
             },
         );
         // The read reached sequence 5 while the round committed up to 12, so its payload
@@ -2812,7 +2842,10 @@ mod tests {
             TableProof {
                 cursors: BTreeMap::from([(1, 12)]),
                 source_version: SOURCE_VERSION,
-                dirty: DirtySpan::Hull(TimeChunk::new(HEAD_MS + STEP_MS, HEAD_MS + STEP_MS + 1)),
+                dirty: DirtySpan::Hulls(vec![TimeChunk::new(
+                    HEAD_MS + STEP_MS,
+                    HEAD_MS + STEP_MS + 1,
+                )]),
             },
         );
         assert_eq!(cache.entry_count(), 1);
@@ -2824,6 +2857,69 @@ mod tests {
             cache.lookup(&admission, &second, at(LATER_MS)),
             Lookup::Hit { .. }
         ));
+    }
+
+    #[test]
+    fn an_empty_hull_list_falls_back_to_unbounded_invalidation() {
+        let cache = cache();
+        let admission = opened(&cache);
+        let key = chunk_key();
+        fill(&cache, &admission, &key, at(LATER_MS));
+        assert_eq!(cache.entry_count(), 1);
+
+        // `Hulls` is nonempty by construction. If a caller ever breaks that invariant, a
+        // cursor advance must still not leave an entry the round could not cover.
+        proved(
+            &cache,
+            [1],
+            [12],
+            SOURCE_VERSION,
+            DirtySpan::Hulls(Vec::new()),
+        );
+        assert_eq!(cache.entry_count(), 0);
+    }
+
+    #[test]
+    fn two_far_apart_late_writes_drop_only_the_chunks_each_span_reaches() {
+        let cache = cache();
+        let admission = opened(&cache);
+        let before = chunk_key_at(-1);
+        let middle = chunk_key_at(0);
+        let after = chunk_key_at(1);
+        for key in [&before, &middle, &after] {
+            fill(&cache, &admission, key, at(LATER_MS));
+        }
+        assert_eq!(cache.entry_count(), 3);
+
+        // Two late writes a chunk apart: the probe grouped the delta, so the round carries
+        // one span per write instead of one hull over both.
+        cache.record_refresh(
+            &table(),
+            TableProof {
+                cursors: BTreeMap::from([(1, 12)]),
+                source_version: SOURCE_VERSION,
+                dirty: DirtySpan::Hulls(vec![
+                    TimeChunk::new(HEAD_MS - CHUNK_MS, HEAD_MS - CHUNK_MS + 1),
+                    TimeChunk::new(HEAD_MS + CHUNK_MS, HEAD_MS + CHUNK_MS + 1),
+                ]),
+            },
+        );
+
+        for key in [&before, &after] {
+            assert_eq!(
+                cache.lookup(&admission, key, at(LATER_MS)),
+                Lookup::Miss(MissReason::NotFound),
+                "a write inside {} reaches its own chunk",
+                key.chunk().start_ms()
+            );
+        }
+        // The chunk between the two writes depends on neither span, so it is still served:
+        // a single hull over both writes would have taken it.
+        assert!(matches!(
+            cache.lookup(&admission, &middle, at(LATER_MS)),
+            Lookup::Hit { .. }
+        ));
+        assert_eq!(cache.entry_count(), 1);
     }
 
     #[test]
@@ -3344,7 +3440,7 @@ mod tests {
             TableProof {
                 cursors: BTreeMap::from([(1, 12)]),
                 source_version: SOURCE_VERSION,
-                dirty: DirtySpan::Hull(TimeChunk::new(HEAD_MS, HEAD_MS + 1)),
+                dirty: DirtySpan::Hulls(vec![TimeChunk::new(HEAD_MS, HEAD_MS + 1)]),
             },
         );
         assert_eq!(
