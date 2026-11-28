@@ -266,10 +266,7 @@ pub fn sql_data_type_to_concrete_data_type(data_type: &SqlDataType) -> Result<Co
                 ExactNumberInfo::Precision(p) => (*p, 0),
                 ExactNumberInfo::PrecisionAndScale(p, s) => (*p, *s),
             };
-            u8::try_from(precision)
-                .ok()
-                .zip(i8::try_from(scale).ok())
-                .and_then(|(precision, scale)| Decimal128Type::try_new(precision, scale))
+            Decimal128Type::try_new(precision, scale)
                 .map(ConcreteDataType::Decimal128)
                 .with_context(|| error::SqlTypeNotSupportedSnafu {
                     t: data_type.clone(),

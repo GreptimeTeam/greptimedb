@@ -478,11 +478,11 @@ impl TryFrom<&ArrowDataType> for ConcreteDataType {
             ArrowDataType::Utf8View => Self::String(StringType::utf8_view()),
             ArrowDataType::LargeUtf8 => Self::String(StringType::large_utf8()),
             ArrowDataType::List(field) => Self::List(ListType::new(Arc::new(
-                ConcreteDataType::from_arrow_type(field.data_type()),
+                ConcreteDataType::try_from(field.data_type())?,
             ))),
             ArrowDataType::Dictionary(key_type, value_type) => {
-                let key_type = ConcreteDataType::from_arrow_type(key_type);
-                let value_type = ConcreteDataType::from_arrow_type(value_type);
+                let key_type = ConcreteDataType::try_from(key_type.as_ref())?;
+                let value_type = ConcreteDataType::try_from(value_type.as_ref())?;
                 Self::Dictionary(DictionaryType::new(key_type, value_type))
             }
             ArrowDataType::Time32(u) => ConcreteDataType::Time(TimeType::from_unit(u.into())),

@@ -46,8 +46,12 @@ impl Decimal128Type {
         Decimal128Type { precision, scale }
     }
 
-    /// Returns `None` if the precision or scale is out of the range [`Decimal128Type::new`] accepts.
-    pub fn try_new(precision: u8, scale: i8) -> Option<Self> {
+    /// Returns `None` if the precision or scale is out of the range [`Decimal128Type::new`] accepts,
+    /// including values that do not fit into `u8` or `i8`.
+    pub fn try_new(precision: impl TryInto<u8>, scale: impl TryInto<i8>) -> Option<Self> {
+        let (Ok(precision), Ok(scale)) = (precision.try_into(), scale.try_into()) else {
+            return None;
+        };
         let is_valid = precision > 0
             && precision <= DECIMAL128_MAX_PRECISION
             && scale >= 0

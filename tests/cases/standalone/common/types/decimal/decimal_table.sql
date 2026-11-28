@@ -383,3 +383,5 @@ CREATE TABLE invalid_decimals(d DECIMAL(5,-1), ts timestamp time index);
 SELECT CAST(1 AS DECIMAL(5,-2));
 
 SELECT arrow_cast(1, 'Decimal128(10,-2)');
+
+SELECT [arrow_cast(1, 'Decimal128(10,-2)')];

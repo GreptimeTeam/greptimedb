@@ -24,7 +24,8 @@ use datatypes::json::value::{JsonNumber, JsonValue, JsonValueRef, JsonVariant, J
 use datatypes::prelude::{ConcreteDataType, ValueRef};
 use datatypes::types::json_type::JsonNativeType;
 use datatypes::types::{
-    IntervalType, JsonFormat, JsonType, StructField, StructType, TimeType, TimestampType,
+    Decimal128Type, IntervalType, JsonFormat, JsonType, StructField, StructType, TimeType,
+    TimestampType,
 };
 use datatypes::value::{ListValueRef, OrderedF32, OrderedF64, StructValueRef, Value};
 use datatypes::vectors::VectorRef;
@@ -58,6 +59,18 @@ impl ColumnDataTypeWrapper {
     pub fn try_new(datatype: i32, datatype_ext: Option<ColumnDataTypeExtension>) -> Result<Self> {
         let datatype = ColumnDataType::try_from(datatype)
             .context(error::UnknownColumnDataTypeSnafu { datatype })?;
+        if datatype == ColumnDataType::Decimal128
+            && let Some(TypeExt::DecimalType(d)) =
+                datatype_ext.as_ref().and_then(|ext| ext.type_ext.as_ref())
+        {
+            ensure!(
+                Decimal128Type::try_new(d.precision, d.scale).is_some(),
+                error::InvalidDecimalTypeSnafu {
+                    precision: d.precision,
+                    scale: d.scale,
+                }
+            );
+        }
         Ok(Self {
             datatype,
             datatype_ext,

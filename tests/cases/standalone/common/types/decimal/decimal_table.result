@@ -460,3 +460,7 @@ SELECT arrow_cast(1, 'Decimal128(10,-2)');
 
 Error: 1001(Unsupported), Unsupported arrow data type, type: Decimal128(10, -2)
 
+SELECT [arrow_cast(1, 'Decimal128(10,-2)')];
+
+Error: 1001(Unsupported), Unsupported arrow data type, type: Decimal128(10, -2)
+
