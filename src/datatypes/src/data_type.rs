@@ -942,6 +942,13 @@ mod tests {
                 "{arrow_type} should be rejected"
             );
         }
+        let invalid_decimal = ArrowDataType::Decimal128(10, -2);
+        let list_type =
+            ArrowDataType::List(Arc::new(Field::new("item", invalid_decimal.clone(), true)));
+        assert!(ConcreteDataType::try_from(&list_type).is_err());
+        let dictionary_type =
+            ArrowDataType::Dictionary(Box::new(ArrowDataType::Int32), Box::new(invalid_decimal));
+        assert!(ConcreteDataType::try_from(&dictionary_type).is_err());
     }
 
     #[test]

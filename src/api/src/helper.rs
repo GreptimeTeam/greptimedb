@@ -1558,6 +1558,30 @@ mod tests {
     }
 
     #[test]
+    fn test_try_new_decimal_column_datatype() {
+        let decimal_ext = |precision, scale| {
+            ColumnDataTypeWrapper::decimal128_datatype(precision, scale).datatype_ext
+        };
+        let wrapper =
+            ColumnDataTypeWrapper::try_new(ColumnDataType::Decimal128 as i32, decimal_ext(10, 2))
+                .unwrap();
+        assert_eq!(
+            ConcreteDataType::decimal128_datatype(10, 2),
+            ConcreteDataType::from(wrapper)
+        );
+        for (precision, scale) in [(0, 0), (39, 0), (65, 30), (266, 2), (5, -1), (5, 6)] {
+            assert!(
+                ColumnDataTypeWrapper::try_new(
+                    ColumnDataType::Decimal128 as i32,
+                    decimal_ext(precision, scale)
+                )
+                .is_err(),
+                "Decimal({precision}, {scale}) should be rejected"
+            );
+        }
+    }
+
+    #[test]
     fn test_column_datatype_from_concrete_datatype() {
         assert_eq!(
             ColumnDataTypeWrapper::boolean_datatype(),
