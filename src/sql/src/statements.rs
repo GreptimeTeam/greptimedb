@@ -43,9 +43,9 @@ use datatypes::json::JsonSettings;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::{COMMENT_KEY, ColumnSchema};
 use datatypes::types::json_type::JsonNativeType;
-use datatypes::types::{JsonFormat, JsonType, TimestampType};
+use datatypes::types::{Decimal128Type, JsonFormat, JsonType, TimestampType};
 use datatypes::value::Value;
-use snafu::ResultExt;
+use snafu::{OptionExt, ResultExt};
 use sqlparser::ast::{ExactNumberInfo, Ident};
 
 use crate::ast::{
@@ -258,15 +258,23 @@ pub fn sql_data_type_to_concrete_data_type(data_type: &SqlDataType) -> Result<Co
             .map(|t| ConcreteDataType::timestamp_datatype(t.unit()))
             .unwrap_or(ConcreteDataType::timestamp_millisecond_datatype())),
         SqlDataType::Interval { .. } => Ok(ConcreteDataType::interval_month_day_nano_datatype()),
-        SqlDataType::Decimal(exact_info) => match exact_info {
-            ExactNumberInfo::None => Ok(ConcreteDataType::decimal128_default_datatype()),
-            // refer to https://dev.mysql.com/doc/refman/8.0/en/fixed-point-types.html
-            // In standard SQL, the syntax DECIMAL(M) is equivalent to DECIMAL(M,0).
-            ExactNumberInfo::Precision(p) => Ok(ConcreteDataType::decimal128_datatype(*p as u8, 0)),
-            ExactNumberInfo::PrecisionAndScale(p, s) => {
-                Ok(ConcreteDataType::decimal128_datatype(*p as u8, *s as i8))
-            }
-        },
+        SqlDataType::Decimal(exact_info) => {
+            let (precision, scale) = match exact_info {
+                ExactNumberInfo::None => return Ok(ConcreteDataType::decimal128_default_datatype()),
+                // refer to https://dev.mysql.com/doc/refman/8.0/en/fixed-point-types.html
+                // In standard SQL, the syntax DECIMAL(M) is equivalent to DECIMAL(M,0).
+                ExactNumberInfo::Precision(p) => (*p, 0),
+                ExactNumberInfo::PrecisionAndScale(p, s) => (*p, *s),
+            };
+            u8::try_from(precision)
+                .ok()
+                .zip(i8::try_from(scale).ok())
+                .and_then(|(precision, scale)| Decimal128Type::try_new(precision, scale))
+                .map(ConcreteDataType::Decimal128)
+                .with_context(|| error::SqlTypeNotSupportedSnafu {
+                    t: data_type.clone(),
+                })
+        }
         SqlDataType::JSON => Ok(ConcreteDataType::Json(JsonType::new(JsonFormat::Jsonb))),
         // Vector type and JSON2 type
         SqlDataType::Custom(name, args) if name.0.len() == 1 => {

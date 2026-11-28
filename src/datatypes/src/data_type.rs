@@ -25,6 +25,7 @@ use common_time::timestamp::TimeUnit;
 use enum_dispatch::enum_dispatch;
 use paste::paste;
 use serde::{Deserialize, Serialize};
+use snafu::OptionExt;
 
 use crate::error::{self, Error, Result};
 use crate::type_id::LogicalTypeId;
@@ -490,7 +491,11 @@ impl TryFrom<&ArrowDataType> for ConcreteDataType {
                 ConcreteDataType::Duration(DurationType::from_unit(u.into()))
             }
             ArrowDataType::Decimal128(precision, scale) => {
-                ConcreteDataType::decimal128_datatype(*precision, *scale)
+                Decimal128Type::try_new(*precision, *scale)
+                    .map(ConcreteDataType::Decimal128)
+                    .with_context(|| error::UnsupportedArrowTypeSnafu {
+                        arrow_type: dt.clone(),
+                    })?
             }
             ArrowDataType::Struct(fields) => {
                 ConcreteDataType::Struct(StructType::try_from_arrow_fields(fields)?)
