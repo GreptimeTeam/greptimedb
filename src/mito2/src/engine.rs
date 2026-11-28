@@ -127,7 +127,6 @@ use futures::FutureExt;
 use futures::future::{self, join_all, try_join_all};
 use futures::stream::{self, Stream, StreamExt};
 use object_store::manager::ObjectStoreManagerRef;
-use object_store::util::normalize_dir;
 use region_hook::RegionHookRef;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::ManifestVersion;
@@ -453,11 +452,8 @@ impl MitoEngine {
 
         let workers = &self.inner.workers;
         let file_ref_manager = workers.file_ref_manager();
-        let region_dir = region_dir_from_table_dir(
-            &normalize_dir(&request.table_dir),
-            region_id,
-            request.path_type,
-        );
+        let region_dir =
+            region_dir_from_table_dir(&request.table_dir, region_id, request.path_type);
         let manifest = RegionMetadataLoader::new(
             self.inner.config.clone(),
             workers.object_store_manager().clone(),

@@ -1622,8 +1622,13 @@ pub trait RegionEngine: Send + Sync {
 
     /// Returns the entry id through which this node may release the WAL of `region_id`:
     /// `entry_id`, lowered below every entry of this node's WAL that the latest persisted state
-    /// of the region still needs. Returns `None` if no persisted state exists where `request`,
-    /// the request that would open the region on this engine, locates it.
+    /// of the region records as still needed. Returns `None` if no persisted state exists where
+    /// `request`, the request that would open the region on this engine, locates it.
+    ///
+    /// The bound does not keep the entries this node would replay if it opened the region again.
+    /// The caller uses it only after this node has stopped writing the region and the region's
+    /// persisted state records every entry still needed from this node, and bounds how many
+    /// calls run concurrently, since each reads the persisted state.
     ///
     /// The implementor reads the latest persisted state rather than any opened or cached copy,
     /// and changes no region state. The default reports that the engine has no such bound.

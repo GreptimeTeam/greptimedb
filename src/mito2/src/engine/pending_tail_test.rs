@@ -472,12 +472,18 @@ async fn test_wal_release_bound_caps_at_own_tails() {
 async fn test_wal_release_bound_reads_legacy_history_with_a_gap() {
     let mut env = TestEnv::new().await.with_node_id(NODE_ID);
     let (engine, region_id, table_dir) = create_follower_region(&mut env, vec![]).await;
-    // Without a lease the region publishes in legacy mode, whose history can skip a version:
-    // the next version is 2.
+    // Without a lease the region publishes in legacy mode, whose history can skip a version.
+    let skipped = next_manifest_version(&engine.get_region(region_id).unwrap()).await;
     let edit = RegionMetaAction::Edit(pending_tails_edit(vec![tail(NODE_ID, 4, 5)]));
     let delta = encode_delta(RegionMetaActionList::with_action(edit)).await;
     let region_dir = region_dir_from_table_dir(&table_dir, region_id, PathType::Bare);
-    publish_delta(&env.get_object_store().unwrap(), &region_dir, 3, delta).await;
+    publish_delta(
+        &env.get_object_store().unwrap(),
+        &region_dir,
+        skipped + 1,
+        delta,
+    )
+    .await;
 
     let bound = engine
         .wal_release_bound(region_id, &mito_open_request(table_dir), 20)
@@ -502,6 +508,27 @@ async fn test_wal_release_bound_without_manifest_is_none() {
         .unwrap();
 
     assert_eq!(None, bound);
+}
+
+#[tokio::test]
+async fn test_wal_release_bound_of_unreadable_manifest_fails() {
+    let mut env = TestEnv::new().await.with_node_id(NODE_ID);
+    let (engine, _) = new_engine(&mut env).await;
+    let region_id = RegionId::new(1, 1);
+    let region_dir = region_dir_from_table_dir("unreadable/", region_id, PathType::Bare);
+    publish_delta(
+        &env.get_object_store().unwrap(),
+        &region_dir,
+        0,
+        b"not gzip".to_vec(),
+    )
+    .await;
+
+    let result = engine
+        .wal_release_bound(region_id, &mito_open_request("unreadable/".to_string()), 20)
+        .await;
+
+    assert!(result.is_err(), "{result:?}");
 }
 
 #[tokio::test]
