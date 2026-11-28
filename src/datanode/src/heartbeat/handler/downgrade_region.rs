@@ -160,7 +160,24 @@ impl InstructionHandler for DowngradeRegionsHandler {
         let futures = downgrade_regions
             .into_iter()
             .map(|downgrade_region| async move {
-                let reply = Self::handle_downgrade_region(ctx, downgrade_region).await;
+                let region_id = downgrade_region.region_id;
+                let flush_timeout = downgrade_region.flush_timeout;
+                let downgrade = Self::handle_downgrade_region(ctx, downgrade_region);
+                // One bound, no shorter than the metasrv's, covers the flush and the change to
+                // Follower, so an abandoned downgrade frees what it holds.
+                let reply = match flush_timeout {
+                    Some(timeout) => tokio::time::timeout(timeout, downgrade)
+                        .await
+                        .unwrap_or_else(|_| DowngradeRegionReply {
+                            region_id,
+                            exists: true,
+                            error: Some(InstructionError::legacy_internal_retryable(format!(
+                                "Downgrade region timeout, region: {region_id}, timeout: {timeout:?}"
+                            ))),
+                            ..Default::default()
+                        }),
+                    None => downgrade.await,
+                };
                 // Read after the downgrade, whose flush persists such rows, and whatever its
                 // outcome: rows still outside the WAL are lost if another node takes the region
                 // over.
@@ -234,14 +251,22 @@ mod tests {
     use common_meta::heartbeat::mailbox::MessageMeta;
     use common_meta::instruction::{DowngradeRegion, Instruction};
     use common_meta::kv_backend::memory::MemoryKvBackend;
+    use common_wal::config::object_store::{
+        AckMode, FIXED_DIRECTORY_GENERATION, ObjectStoreWalConfig,
+    };
+    use common_wal::options::{ObjectStoreWalOptions, WAL_OPTIONS_KEY, WalOptions};
+    use log_store::ObjectStoreLogStore;
     use mito2::config::MitoConfig;
     use mito2::engine::MITO_ENGINE_NAME;
     use mito2::test_util::{CreateRequestBuilder, TestEnv, build_rows, rows_schema};
+    use object_store::ObjectStore;
+    use object_store::services::Memory;
     use store_api::region_engine::{
         RegionEngine, RegionRole, SetRegionRoleStateResponse, SetRegionRoleStateSuccess,
     };
     use store_api::region_request::{
-        RegionFlushReason, RegionFlushRequest, RegionPutRequest, RegionRequest,
+        AlterKind, RegionAlterRequest, RegionFlushReason, RegionFlushRequest, RegionPutRequest,
+        RegionRequest, SetRegionOption,
     };
     use store_api::storage::RegionId;
     use tokio::time::Instant;
@@ -653,64 +678,174 @@ mod tests {
         assert!(reply.has_skip_wal_writes);
     }
 
-    /// A downgrade reports the skip-WAL rows the region still holds after it: a follower cannot
-    /// flush them, while a writable leader flushes them and reports none.
+    /// A downgrade reports the rows the region still holds after it that no other node can recover
+    /// from the WAL: a follower cannot flush its skip-WAL rows, or its logged rows once its options
+    /// skip the WAL, while a writable leader flushes them and reports none.
     #[tokio::test]
     async fn test_downgrade_reports_skip_wal_writes_left_after_it() {
         let mut region_server = mock_region_server();
         let mut engine_env = TestEnv::with_prefix("downgrade-skip-wal-writes").await;
         let engine = engine_env.create_engine(MitoConfig::default()).await;
         region_server.register_engine(Arc::new(engine.clone()));
-        let logged = RegionId::new(1024, 1);
-        let skipped = RegionId::new(1024, 2);
-        let flushed = RegionId::new(1024, 3);
-        for (region_id, skip_wal) in [(logged, false), (skipped, true), (flushed, true)] {
+        // Each region: whether its rows skip the WAL (no rows if none), whether it stays a writable
+        // leader, whether its options then skip the WAL, and the flag its downgrade reports.
+        let regions = [
+            (Some(false), false, false, false),
+            (Some(true), false, false, true),
+            (Some(true), true, false, false),
+            (Some(false), false, true, true),
+            (None, false, true, false),
+        ];
+        for (number, (rows, leader, skip_wal_option, _)) in (1..).zip(regions) {
+            let region_id = RegionId::new(1024, number);
             let request = CreateRequestBuilder::new().build();
             let schema = rows_schema(&request);
             region_server
                 .handle_request(region_id, RegionRequest::Create(request))
                 .await
                 .unwrap();
-            let put = RegionPutRequest {
-                skip_wal,
-                rows: Rows {
-                    schema,
-                    rows: build_rows(0, 3),
-                },
-                hint: None,
-                partition_expr_version: None,
-            };
-            region_server
-                .handle_request(region_id, RegionRequest::Put(put))
-                .await
-                .unwrap();
-            if region_id != flushed {
+            if let Some(skip_wal) = rows {
+                let put = RegionPutRequest {
+                    skip_wal,
+                    rows: Rows {
+                        schema,
+                        rows: build_rows(0, 3),
+                    },
+                    hint: None,
+                    partition_expr_version: None,
+                };
+                region_server
+                    .handle_request(region_id, RegionRequest::Put(put))
+                    .await
+                    .unwrap();
+            }
+            if !leader {
                 engine
                     .set_region_role(region_id, RegionRole::Follower)
+                    .unwrap();
+            }
+            if skip_wal_option {
+                let alter = RegionAlterRequest {
+                    kind: AlterKind::SetRegionOptions {
+                        options: vec![SetRegionOption::SkipWal(true)],
+                    },
+                };
+                region_server
+                    .handle_request(region_id, RegionRequest::Alter(alter))
+                    .await
                     .unwrap();
             }
         }
         let kv_backend = Arc::new(MemoryKvBackend::new());
         let handler_context = HandlerContext::new_for_test(region_server, kv_backend);
 
-        let downgrades = [logged, skipped, flushed]
-            .map(|region_id| DowngradeRegion {
-                region_id,
+        let downgrades = (1..)
+            .take(regions.len())
+            .map(|number| DowngradeRegion {
+                region_id: RegionId::new(1024, number),
                 flush_timeout: Some(Duration::from_secs(10)),
             })
-            .to_vec();
+            .collect();
         let reply = DowngradeRegionsHandler
             .handle(&handler_context, downgrades)
             .await;
         let replies = reply.unwrap().expect_downgrade_regions_reply();
         assert!(replies.iter().all(|reply| reply.error.is_none()));
         assert_eq!(
-            vec![(logged, false), (skipped, true), (flushed, false)],
+            regions.map(|(_, _, _, flag)| flag).to_vec(),
             replies
                 .iter()
-                .map(|reply| (reply.region_id, reply.has_skip_wal_writes))
+                .map(|reply| reply.has_skip_wal_writes)
                 .collect::<Vec<_>>()
         );
-        assert_eq!(Some(RegionRole::Follower), engine.role(flushed));
+        assert_eq!(
+            Some(RegionRole::Follower),
+            engine.role(RegionId::new(1024, 3))
+        );
+    }
+
+    /// A downgrade whose change to Follower waits for an upload past its timeout replies with a
+    /// retryable error, and the task that waited releases the region.
+    #[tokio::test]
+    async fn test_downgrade_timeout_releases_the_durability_wait() {
+        let config = ObjectStoreWalConfig {
+            ack_mode: AckMode::Enqueued,
+            ..Default::default()
+        };
+        let log_store = ObjectStoreLogStore::try_new(
+            ObjectStore::new(Memory::default()).unwrap(),
+            &config,
+            0,
+            FIXED_DIRECTORY_GENERATION,
+        )
+        .await
+        .unwrap();
+        let mut engine_env = TestEnv::with_prefix("downgrade-timeout").await;
+        let engine = engine_env
+            .create_engine_with_log_store(MitoConfig::default(), log_store.clone())
+            .await;
+        let mut region_server = mock_region_server();
+        region_server.register_engine(Arc::new(engine.clone()));
+        let region_id = RegionId::new(1024, 1);
+        let wal_options = WalOptions::ObjectStore(ObjectStoreWalOptions::new(
+            config.node_prefix(0, FIXED_DIRECTORY_GENERATION),
+        ));
+        let request = CreateRequestBuilder::new()
+            .insert_option(
+                WAL_OPTIONS_KEY,
+                &serde_json::to_string(&wal_options).unwrap(),
+            )
+            .build();
+        let schema = rows_schema(&request);
+        region_server
+            .handle_request(region_id, RegionRequest::Create(request))
+            .await
+            .unwrap();
+        // The put is acknowledged once enqueued; its upload never completes.
+        log_store.hold_creates();
+        let put = RegionPutRequest {
+            skip_wal: false,
+            rows: Rows {
+                schema,
+                rows: build_rows(0, 3),
+            },
+            hint: None,
+            partition_expr_version: None,
+        };
+        region_server
+            .handle_request(region_id, RegionRequest::Put(put))
+            .await
+            .unwrap();
+        engine
+            .set_region_role(region_id, RegionRole::Follower)
+            .unwrap();
+        let region = engine.find_region(region_id).unwrap();
+        let references = Arc::strong_count(&region);
+        let kv_backend = Arc::new(MemoryKvBackend::new());
+        let handler_context = HandlerContext::new_for_test(region_server, kv_backend);
+
+        let reply = tokio::time::timeout(
+            Duration::from_secs(10),
+            DowngradeRegionsHandler.handle(
+                &handler_context,
+                vec![DowngradeRegion {
+                    region_id,
+                    flush_timeout: Some(Duration::from_millis(200)),
+                }],
+            ),
+        )
+        .await
+        .unwrap();
+        let reply = &reply.unwrap().expect_downgrade_regions_reply()[0];
+        let error = reply.error.as_ref().unwrap();
+        assert!(error.message.contains("timeout"), "{error:?}");
+        log_store.wait_for_durability_waits(1).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while Arc::strong_count(&region) > references {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
     }
 }

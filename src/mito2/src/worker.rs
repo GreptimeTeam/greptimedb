@@ -1904,7 +1904,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         &mut self,
         region_id: RegionId,
         region_role_state: SettableRegionRoleState,
-        sender: oneshot::Sender<SetRegionRoleStateResponse>,
+        mut sender: oneshot::Sender<SetRegionRoleStateResponse>,
     ) {
         if let Some(region) = self.regions.get_region(region_id) {
             if matches!(
@@ -1923,7 +1923,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             #[cfg(feature = "hdfs-object-store")]
             let sweep_limiter = self.sweep_limiter.clone();
             let request_sender = self.sender.clone();
-            let durability_barrier = self.wal.durability_barrier(region_id, &region.provider);
+            // The next leader may read the entries up to the last entry a Follower reports from
+            // this node's WAL.
+            let durability_barrier = (region_role_state == SettableRegionRoleState::Follower)
+                .then(|| self.wal.durability_barrier(region_id, &region.provider));
             // We need to do this in background as we need the manifest lock.
             common_runtime::spawn_global(async move {
                 let drain = drain_ended_staging(&request_sender, region_id);
@@ -1933,22 +1936,30 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 {
                     Ok(()) => {
                         let last_entry_id = region.version_control.current().last_entry_id;
-                        // The next leader may read the entries up to the reported one from this
-                        // node's WAL.
-                        let durable = if region_role_state == SettableRegionRoleState::Follower {
-                            durability_barrier.wait(last_entry_id).await
-                        } else {
-                            Ok(())
+                        // Waiting after the region became a Follower loses nothing: writes are
+                        // already fenced, and a failed wait leaves it a Follower, which the
+                        // migration then takes over.
+                        let durable = match &durability_barrier {
+                            Some(barrier) => tokio::select! {
+                                result = barrier.wait(last_entry_id) => Some(result),
+                                // Nobody waits for the reply any more.
+                                _ = sender.closed() => None,
+                            },
+                            None => Some(Ok(())),
                         };
-                        let _ = sender.send(match durable {
-                            Ok(()) => SetRegionRoleStateResponse::success(
-                                SetRegionRoleStateSuccess::mito(last_entry_id),
-                            ),
-                            Err(e) => {
-                                error!(e; "Failed to wait for the WAL of region {} through entry {}", region_id, last_entry_id);
-                                SetRegionRoleStateResponse::invalid_transition(BoxedError::new(e))
-                            }
-                        });
+                        if let Some(durable) = durable {
+                            let _ = sender.send(match durable {
+                                Ok(()) => SetRegionRoleStateResponse::success(
+                                    SetRegionRoleStateSuccess::mito(last_entry_id),
+                                ),
+                                Err(e) => {
+                                    error!(e; "Failed to wait for the WAL of region {} through entry {}", region_id, last_entry_id);
+                                    SetRegionRoleStateResponse::invalid_transition(
+                                        BoxedError::new(e),
+                                    )
+                                }
+                            });
+                        }
                         // Only a writable leader reclaims what a writer that died
                         // before it renamed its temporary file left behind.
                         #[cfg(feature = "hdfs-object-store")]

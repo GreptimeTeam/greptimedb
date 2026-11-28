@@ -175,8 +175,9 @@ pub struct DowngradeRegionReply {
     pub exists: bool,
     /// Return error if any during the operation.
     pub error: Option<InstructionError>,
-    /// Whether the region still holds rows that are not in its WAL, which a takeover would lose,
-    /// so the migration rolls back instead. Omitted from the serialized form when false.
+    /// Whether rows that are not in the region's WAL, which a takeover would lose, may remain on
+    /// the region, so the migration rolls back instead; false means exactly that none remain.
+    /// Omitted from the serialized form when false.
     #[serde(default, skip_serializing_if = "store_api::is_false")]
     pub has_skip_wal_writes: bool,
 }
@@ -1780,7 +1781,6 @@ mod tests {
             encoded["has_skip_wal_writes"],
             serde_json::Value::Bool(true)
         );
-        // An older reader decodes it in the layout before the field.
         #[allow(dead_code)]
         #[derive(Deserialize)]
         struct LegacyDowngradeRegionReply {

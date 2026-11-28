@@ -1956,7 +1956,9 @@ pub enum RegionFlushReason {
     Closing,
     /// Flush region before downgrading region. The engine may skip the whole flush when the
     /// region's next leader recovers every row of the memtable from this node's WAL; otherwise it
-    /// flushes the whole memtable.
+    /// flushes the whole memtable. Sent to a region already set to DowngradingLeader; an engine
+    /// may answer RegionBusy for a region in another state, such as a staging region with
+    /// unflushed rows.
     Downgrading,
 }
 

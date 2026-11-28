@@ -2558,8 +2558,9 @@ async fn test_follower_change_fails_if_its_last_entry_cannot_become_durable() {
     assert_eq!(Some(RegionRole::Follower), engine.role(region_id));
 }
 
-/// A handover of a region whose options skip the WAL records no tail of its source, so the
-/// downgrade flushes the rows the region logged before the option changed.
+/// A handover of a region whose options skip the WAL records no tail of its source, so the rows
+/// the region logged before the option changed count as skip-WAL rows, which the downgrade
+/// flushes.
 #[tokio::test]
 async fn test_downgrade_flushes_logged_rows_once_the_region_skips_the_wal() {
     let mut env = TestEnv::with_prefix("downgrade-flushes-skip-wal-option").await;
@@ -2574,7 +2575,7 @@ async fn test_downgrade_flushes_logged_rows_once_the_region_skips_the_wal() {
     let store = env.get_object_store().unwrap();
     let region_dir = region_dir_from_table_dir(&table_dir, region_id, PathType::Bare);
     assert_eq!(0, count_ssts(&store, &region_dir).await);
-    assert!(!engine.has_skip_wal_writes(region_id));
+    assert!(engine.has_skip_wal_writes(region_id));
 
     engine
         .set_region_role_state_gracefully(region_id, SettableRegionRoleState::DowngradingLeader)
@@ -2589,4 +2590,5 @@ async fn test_downgrade_flushes_logged_rows_once_the_region_skips_the_wal() {
         .await
         .unwrap();
     assert_eq!(1, count_ssts(&store, &region_dir).await);
+    assert!(!engine.has_skip_wal_writes(region_id));
 }

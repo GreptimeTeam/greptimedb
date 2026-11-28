@@ -422,7 +422,7 @@ mod tests {
     use common_meta::key::table_route::TableRouteValue;
     use common_meta::key::test_utils::new_test_table_info;
     use common_meta::peer::Peer;
-    use common_meta::rpc::router::{Region, RegionRoute};
+    use common_meta::rpc::router::{LeaderState, Region, RegionRoute};
     use common_meta::wal_provider::RegionWalOptions;
     use store_api::storage::RegionId;
     use tokio::time::Instant;
@@ -450,14 +450,17 @@ mod tests {
     }
 
     async fn prepare_table_metadata(ctx: &Context, wal_options: RegionWalOptions) {
-        let region_id = ctx.persistent_ctx.region_ids[0];
-        let table_info = new_test_table_info(region_id.table_id());
-        let region_routes = vec![RegionRoute {
-            region: Region::new_test(region_id),
-            leader_peer: Some(ctx.persistent_ctx.from_peer.clone()),
-            follower_peers: vec![ctx.persistent_ctx.to_peer.clone()],
-            ..Default::default()
-        }];
+        let region_ids = &ctx.persistent_ctx.region_ids;
+        let table_info = new_test_table_info(region_ids[0].table_id());
+        let region_routes = region_ids
+            .iter()
+            .map(|region_id| RegionRoute {
+                region: Region::new_test(*region_id),
+                leader_peer: Some(ctx.persistent_ctx.from_peer.clone()),
+                follower_peers: vec![ctx.persistent_ctx.to_peer.clone()],
+                ..Default::default()
+            })
+            .collect();
         ctx.table_metadata_manager
             .create_table_metadata(
                 table_info,
@@ -528,7 +531,6 @@ mod tests {
         assert_matches!(err, Error::ExceededDeadline { .. });
         assert!(!err.is_retryable());
 
-        // The migration rolls back and aborts with the exceeded deadline.
         let procedure_ctx = new_procedure_context();
         let (mut rollback, _) = state.next(&mut ctx, &procedure_ctx).await.unwrap();
         let (mut abort, _) = rollback.next(&mut ctx, &procedure_ctx).await.unwrap();
@@ -951,12 +953,48 @@ mod tests {
             Some(InstructionError::legacy_internal_retryable("flush failed")),
         ] {
             let mut state = Box::<DowngradeLeaderRegion>::default();
-            let persistent_context = new_persistent_context();
+            let region_ids = vec![RegionId::new(1024, 1), RegionId::new(1024, 2)];
+            let persistent_context = PersistentContext::new(
+                vec![("greptime".into(), "public".into())],
+                Peer::empty(1),
+                Peer::empty(2),
+                region_ids.clone(),
+                Duration::from_millis(1000),
+                RegionMigrationTriggerReason::Unknown,
+            );
             let from_peer_id = persistent_context.from_peer.id;
 
             let mut env = TestingEnv::new();
             let mut ctx = env.context_factory().new_context(persistent_context);
             prepare_table_metadata(&ctx, HashMap::default()).await;
+            let procedure_ctx = new_procedure_context();
+            UpdateMetadata::Downgrade
+                .downgrade_leader_region(&mut ctx, &procedure_ctx.provider)
+                .await
+                .unwrap();
+            let table_metadata_manager = env.table_metadata_manager().clone();
+            let leader_states = || async {
+                let table_route = table_metadata_manager
+                    .table_route_manager()
+                    .table_route_storage()
+                    .get(1024)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                table_route
+                    .region_routes()
+                    .unwrap()
+                    .iter()
+                    .map(|route| (route.region.id, route.leader_state))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                region_ids
+                    .iter()
+                    .map(|region_id| (*region_id, Some(LeaderState::Downgrading)))
+                    .collect::<Vec<_>>(),
+                leader_states().await
+            );
             let mailbox_ctx = env.mailbox_context();
             let mailbox = mailbox_ctx.mailbox().clone();
             let (tx, rx) = tokio::sync::mpsc::channel(1);
@@ -985,14 +1023,19 @@ mod tests {
                 Ok(new_downgrade_regions_reply(id, vec![unflagged, flagged]))
             });
 
-            let procedure_ctx = new_procedure_context();
             let (mut next, _) = state.next(&mut ctx, &procedure_ctx).await.unwrap();
             let update_metadata = next.as_any().downcast_ref::<UpdateMetadata>().unwrap();
             assert_matches!(update_metadata, UpdateMetadata::Rollback);
             assert_eq!(attempts.load(Ordering::Relaxed), 1);
             assert!(ctx.volatile_ctx.leader_region_last_entry_ids.is_empty());
-            // The migration aborts with the reason of the rollback.
             let (mut abort, _) = next.next(&mut ctx, &procedure_ctx).await.unwrap();
+            assert_eq!(
+                region_ids
+                    .iter()
+                    .map(|region_id| (*region_id, None))
+                    .collect::<Vec<_>>(),
+                leader_states().await
+            );
             let error = abort.next(&mut ctx, &procedure_ctx).await.unwrap_err();
             assert!(error.to_string().contains("not in the WAL"), "{error}");
         }

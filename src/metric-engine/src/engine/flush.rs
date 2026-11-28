@@ -222,7 +222,7 @@ StorageSstEntry { file_path: "test_metric_region/22_0000000042/metadata/<file_id
         let env = TestEnv::with_mito_engine(mito_env, mito.clone());
         let region_id = RegionId::new(1, 1);
         let wal_options = WalOptions::ObjectStore(ObjectStoreWalOptions::new(
-            "wal/datanodes/0/epochs/0".to_string(),
+            config.node_prefix(0, FIXED_DIRECTORY_GENERATION),
         ));
         env.create_physical_region(
             region_id,

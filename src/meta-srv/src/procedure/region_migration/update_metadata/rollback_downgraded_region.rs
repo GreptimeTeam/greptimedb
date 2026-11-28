@@ -163,11 +163,9 @@ mod tests {
             .downcast_ref::<RegionMigrationAbort>()
             .unwrap();
         let error = next.next(&mut ctx, &procedure_ctx).await.unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("Failed to upgrade the candidate region."),
-            "{error}"
+        assert_matches!(
+            error,
+            Error::MigrationAbort { reason, .. } if reason == "Failed to upgrade the candidate region."
         );
 
         let table_route = table_metadata_manager
