@@ -39,14 +39,15 @@ use store_api::storage::{RegionId, ScanRequest};
 
 use crate::config::MitoConfig;
 use crate::engine::object_store_wal_test::{
-    create_leased_region_on, create_region, new_engine, open_request, wal_config, wal_options,
+    create_leased_region_on, create_region, new_engine, next_manifest_version, open_request,
+    wal_config, wal_options,
 };
 use crate::engine::{MITO_ENGINE_NAME, MitoEngine};
 use crate::error::Error;
 use crate::manifest::action::{
     HandoffFloor, PendingTail, RegionEdit, RegionMetaAction, RegionMetaActionList, UptoKind,
 };
-use crate::manifest::storage::{LAST_CHECKPOINT_FILE, manifest_dir};
+use crate::manifest::storage::{LAST_CHECKPOINT_FILE, delta_file, manifest_dir};
 use crate::region::RegionLeaderState;
 use crate::sst::location::region_dir_from_table_dir;
 use crate::test_util::{
@@ -433,22 +434,31 @@ fn mito_open_request(table_dir: String) -> RegionOpenRequest {
     }
 }
 
+/// Creates a region on the object store WAL with `pending_tails` and demotes it, so this node no
+/// longer writes its WAL. Returns the engine, the region and its table dir.
+async fn create_follower_region(
+    env: &mut TestEnv,
+    pending_tails: Vec<PendingTail>,
+) -> (MitoEngine, RegionId, String) {
+    let (engine, _) = new_engine(env).await;
+    let region_id = RegionId::new(1, 1);
+    let (table_dir, _) = create_region(&engine, region_id).await;
+    set_pending_tails(&engine, region_id, pending_tails).await;
+    engine
+        .set_region_role(region_id, RegionRole::Follower)
+        .unwrap();
+    (engine, region_id, table_dir)
+}
+
 #[tokio::test]
 async fn test_wal_release_bound_caps_at_own_tails() {
     let mut env = TestEnv::new().await.with_node_id(NODE_ID);
-    let (engine, _) = new_engine(&mut env).await;
-    let region_id = RegionId::new(1, 1);
-    let (table_dir, _) = create_region(&engine, region_id).await;
     let tails = vec![
         tail(NODE_ID, 5, 6),
         tail(NODE_ID, 9, 10),
         tail(NODE_ID + 1, 2, 3),
     ];
-    set_pending_tails(&engine, region_id, tails).await;
-    // The region may still be open here, as a follower.
-    engine
-        .set_region_role(region_id, RegionRole::Follower)
-        .unwrap();
+    let (engine, region_id, table_dir) = create_follower_region(&mut env, tails).await;
 
     let bound = engine
         .wal_release_bound(region_id, &mito_open_request(table_dir), 20)
@@ -475,6 +485,24 @@ async fn test_wal_release_bound_without_manifest_is_none() {
     assert_eq!(None, bound);
 }
 
+#[tokio::test]
+async fn test_wal_release_bound_sanitizes_options_as_open() {
+    let mut env = TestEnv::new().await.with_node_id(NODE_ID);
+    let (engine, region_id, table_dir) = create_follower_region(&mut env, vec![]).await;
+    let mut request = mito_open_request(table_dir);
+    request.options.extend(
+        [("append_mode", "true"), ("merge_mode", "last_non_null")]
+            .map(|(key, value)| (key.to_string(), value.to_string())),
+    );
+
+    let bound = engine
+        .wal_release_bound(region_id, &request, 20)
+        .await
+        .unwrap();
+
+    assert_eq!(Some(20), bound);
+}
+
 #[rstest]
 #[case::other_engine(METRIC_ENGINE_NAME, wal_options())]
 #[case::other_wal(MITO_ENGINE_NAME, HashMap::new())]
@@ -484,9 +512,7 @@ async fn test_wal_release_bound_rejects_request(
     #[case] options: HashMap<String, String>,
 ) {
     let mut env = TestEnv::new().await.with_node_id(NODE_ID);
-    let (engine, _) = new_engine(&mut env).await;
-    let region_id = RegionId::new(1, 1);
-    let (table_dir, _) = create_region(&engine, region_id).await;
+    let (engine, region_id, table_dir) = create_follower_region(&mut env, vec![]).await;
     let request = RegionOpenRequest {
         engine: engine_name.to_string(),
         options,
@@ -499,6 +525,19 @@ async fn test_wal_release_bound_rejects_request(
         .unwrap_err();
 
     assert!(matches!(err, Error::InvalidRequest { .. }), "{err:?}");
+}
+
+#[tokio::test]
+#[should_panic(expected = "is writable here")]
+async fn test_wal_release_bound_of_writable_region_panics() {
+    let mut env = TestEnv::new().await.with_node_id(NODE_ID);
+    let (engine, _) = new_engine(&mut env).await;
+    let region_id = RegionId::new(1, 1);
+    let (table_dir, _) = create_region(&engine, region_id).await;
+
+    let _ = engine
+        .wal_release_bound(region_id, &mito_open_request(table_dir), 20)
+        .await;
 }
 
 #[tokio::test]
@@ -518,24 +557,33 @@ async fn test_wal_release_bound_reads_highest_checkpoint() {
         let mut manager = region.manifest_ctx.manifest_manager.write().await;
         manager.wait_for_pending_checkpoint().await;
     };
-    let pointer = format!(
-        "{}{LAST_CHECKPOINT_FILE}",
-        manifest_dir(&region_dir_from_table_dir(
-            &table_dir,
-            region_id,
-            PathType::Bare
-        ))
-    );
+    let manifest_dir = manifest_dir(&region_dir_from_table_dir(
+        &table_dir,
+        region_id,
+        PathType::Bare,
+    ));
+    let pointer = format!("{manifest_dir}{LAST_CHECKPOINT_FILE}");
     let store = env.get_object_store().unwrap();
     commit_edit(&engine, region_id, RegionEdit::default()).await;
     wait_for_checkpoint().await;
     let stale_pointer = store.read(&pointer).await.unwrap().to_vec();
     // Checkpoints cover the delta that added the tail and delete it.
+    let tail_version = next_manifest_version(&region).await;
     set_pending_tails(&engine, region_id, vec![tail(NODE_ID, 7, 8)]).await;
     wait_for_checkpoint().await;
     commit_edit(&engine, region_id, RegionEdit::default()).await;
     wait_for_checkpoint().await;
     store.write(&pointer, stale_pointer).await.unwrap();
+    let tail_delta = delta_file(tail_version);
+    let deltas = store.list(&manifest_dir).await.unwrap();
+    assert!(
+        deltas
+            .iter()
+            .all(|entry| !entry.name().starts_with(&tail_delta))
+    );
+    engine
+        .set_region_role(region_id, RegionRole::Follower)
+        .unwrap();
 
     let bound = engine
         .wal_release_bound(region_id, &mito_open_request(table_dir), 20)

@@ -35,8 +35,8 @@ use crate::error::{Error, Result};
 use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
 use crate::manifest::manager::{RegionManifestManager, RegionManifestOptions};
 use crate::manifest::storage::{
-    LAST_CHECKPOINT_FILE, ManifestObjectStore, delta_file, gen_path, is_checkpoint_file,
-    is_delta_file,
+    LAST_CHECKPOINT_FILE, ManifestObjectStore, checkpoint_file, delta_file, gen_path,
+    is_checkpoint_file, is_delta_file,
 };
 use crate::manifest::tests::utils::{basic_region_metadata, fail_manifest_reads_layer};
 use crate::sst::FormatType;
@@ -339,14 +339,18 @@ async fn test_recovery_fails_when_listed_checkpoint_is_gone() {
 }
 
 /// A reader lists the checkpoints and then the deltas, so another writer can save a checkpoint
-/// and delete the deltas it covers in between. The reader then sees only a suffix of them.
+/// and delete the deltas it covers in between, possibly stopping halfway.
 #[rstest]
-#[case::without_checkpoint(false, [0, 1])]
-#[case::after_checkpoint(true, [2, 3])]
+#[case::without_checkpoint(false, [0, 1], 0, 2, false)]
+#[case::middle(false, [1, 2], 1, 3, true)]
+#[case::after_checkpoint(true, [2, 3], 2, 4, true)]
 #[tokio::test]
 async fn test_recovery_fails_on_a_gap_in_deltas(
     #[case] checkpoint: bool,
     #[case] removed: [ManifestVersion; 2],
+    #[case] expected_version: ManifestVersion,
+    #[case] found_version: ManifestVersion,
+    #[case] legacy_has_metadata: bool,
 ) {
     let (_dir, store) = temp_store();
     let compress_type = CompressionType::Gzip;
@@ -359,6 +363,8 @@ async fn test_recovery_fails_on_a_gap_in_deltas(
             .unwrap();
         manager.wait_for_pending_checkpoint().await;
     }
+    let checkpoint_key = gen_path("/", &checkpoint_file(1), compress_type);
+    assert_eq!(checkpoint, store.exists(&checkpoint_key).await.unwrap());
     for version in removed {
         store.delete(&delta_key(version)).await.unwrap();
     }
@@ -368,15 +374,20 @@ async fn test_recovery_fails_on_a_gap_in_deltas(
         .unwrap_err();
 
     assert!(
-        matches!(error, Error::ManifestVersionGap { .. }),
+        matches!(
+            error,
+            Error::ManifestVersionGap { expected, found, .. }
+                if expected == expected_version && found == found_version
+        ),
         "{error:?}"
     );
     assert_eq!(StatusCode::StorageUnavailable, error.status_code());
     assert!(error.retry_hint().is_retryable());
     let legacy = options(&store, compress_type, 1, false);
-    RegionManifestManager::open(legacy, &Default::default())
+    let recovered = RegionManifestManager::open(legacy, &Default::default())
         .await
         .unwrap();
+    assert_eq!(legacy_has_metadata, recovered.is_some());
 }
 
 #[tokio::test]

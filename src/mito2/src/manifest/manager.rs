@@ -364,10 +364,12 @@ impl RegionManifestManager {
         // apply actions from storage
         let manifests = store.fetch_manifests(version, MAX_VERSION).await?;
         if store.is_conditional_publication() {
-            // Another writer can save a checkpoint and delete the deltas it covers between the
-            // listing of the checkpoints and that of the deltas. Conditional commits take
-            // consecutive versions and cleanup only removes a prefix, so a gap means the deltas
-            // read are only a suffix of the manifest.
+            // Cleanup deletes the deltas below a checkpoint and can stop halfway. Another writer
+            // can save a checkpoint and run it between the listing of the checkpoints and that of
+            // the deltas, so deltas the replay needs can be missing. Conditional commits take
+            // consecutive versions, so a hole after the replay start means that. Legacy history
+            // can have holes of its own, since a legacy commit takes its version before it saves,
+            // so the check applies only under conditional publication.
             for (expected, (found, _)) in (replay_start_version..).zip(&manifests) {
                 ensure!(
                     *found == expected,

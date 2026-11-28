@@ -87,7 +87,7 @@ use crate::manifest::action::{
 };
 use crate::manifest::manager::{RegionManifestManager, RegionManifestOptions};
 use crate::manifest::storage::{
-    LAST_CHECKPOINT_FILE, delta_file, is_checkpoint_file, is_delta_file,
+    LAST_CHECKPOINT_FILE, delta_file, gen_path, is_checkpoint_file, is_delta_file, manifest_dir,
 };
 use crate::read::{Batch, BatchBuilder};
 use crate::region::opener::{PartitionExprFetcher, PartitionExprFetcherRef};
@@ -98,6 +98,24 @@ use crate::sst::index::intermediate::IntermediateManager;
 use crate::sst::index::puffin_manager::PuffinManagerFactory;
 use crate::time_provider::{StdTimeProvider, TimeProviderRef};
 use crate::worker::WorkerGroup;
+
+/// Stores `bytes` as manifest version `version` of the region, as another writer would.
+pub async fn publish_delta(store: &ObjectStore, region_dir: &str, version: u64, bytes: Vec<u8>) {
+    let path = gen_path(
+        &manifest_dir(region_dir),
+        &delta_file(version),
+        CompressionType::Gzip,
+    );
+    store.write(&path, bytes).await.unwrap();
+}
+
+/// Encodes `action_list` as the content of a manifest delta.
+pub async fn encode_delta(action_list: RegionMetaActionList) -> Vec<u8> {
+    CompressionType::Gzip
+        .encode(&action_list.encode().unwrap()[..])
+        .await
+        .unwrap()
+}
 
 /// Returns a pending tail of node `node_id` whose upper bound a source reported.
 pub fn tail(node_id: u64, after: EntryId, upto: EntryId) -> PendingTail {

@@ -411,19 +411,27 @@ impl MitoEngine {
     /// of the region. Returns `None` if no manifest exists at the location of the region.
     ///
     /// `request` is the request that would open the region on this engine. The manifest is read
-    /// from the object store, bypassing the manifest cache and whether the region is open here,
-    /// with the location, options and publication mode an open with `request` would use. The
-    /// publication mode follows the lease setting of this engine, and the cap uses the node id
-    /// of this engine.
+    /// from the object store, without the manifest cache and regardless of whether the region is
+    /// open here, with the location, options and publication mode an open with `request` would
+    /// use. The publication mode follows the lease setting of this engine, and the cap uses the
+    /// node id of this engine.
     ///
-    /// The region may be open on this engine, for example as a follower. The caller must ensure
-    /// that this node no longer writes the WAL of the region.
+    /// The bound keeps only the pending tails of this node, not the entries above the flushed
+    /// entry id that no tail covers. The caller must ensure that this node no longer writes the
+    /// WAL of the region, so the region is not writable here, and that a takeover by another
+    /// node has recorded, as pending tails of this node, the entries the region still needs;
+    /// entries this node would replay on its own reopen are not kept.
     pub async fn wal_release_bound(
         &self,
         region_id: RegionId,
         request: &RegionOpenRequest,
         entry_id: EntryId,
     ) -> Result<Option<EntryId>> {
+        debug_assert!(
+            self.find_region(region_id)
+                .is_none_or(|region| !region.is_writable()),
+            "region {region_id} is writable here, so this node still writes its WAL"
+        );
         ensure!(
             request.engine == MITO_ENGINE_NAME,
             InvalidRequestSnafu {

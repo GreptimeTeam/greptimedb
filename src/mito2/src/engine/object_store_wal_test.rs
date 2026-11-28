@@ -68,8 +68,8 @@ use crate::request::{BackgroundNotify, RegionEditRequest, WorkerRequest};
 use crate::sst::file::FileMeta;
 use crate::sst::location::region_dir_from_table_dir;
 use crate::test_util::{
-    CheckpointTaskBlocker, CreateRequestBuilder, TestEnv, build_rows, flush_region, nop_action,
-    put_rows, reopen_region, rows_schema, set_skip_wal_request,
+    CheckpointTaskBlocker, CreateRequestBuilder, TestEnv, build_rows, encode_delta, flush_region,
+    nop_action, publish_delta, put_rows, reopen_region, rows_schema, set_skip_wal_request,
 };
 use crate::time_provider::StdTimeProvider;
 use crate::time_provider::mock::MockTimeProvider;
@@ -882,28 +882,6 @@ pub(crate) async fn next_manifest_version(region: &MitoRegionRef) -> u64 {
         .await
         .last_version()
         + 1
-}
-
-/// Stores `bytes` as manifest version `version` of the region, as another writer would.
-pub(crate) async fn publish_delta(
-    store: &ObjectStore,
-    region_dir: &str,
-    version: u64,
-    bytes: Vec<u8>,
-) {
-    let path = gen_path(
-        &manifest_dir(region_dir),
-        &delta_file(version),
-        CompressionType::Gzip,
-    );
-    store.write(&path, bytes).await.unwrap();
-}
-
-pub(crate) async fn encode_delta(action_list: RegionMetaActionList) -> Vec<u8> {
-    CompressionType::Gzip
-        .encode(&action_list.encode().unwrap()[..])
-        .await
-        .unwrap()
 }
 
 /// Enters staging with a new partition expression, which saves a staging manifest.
