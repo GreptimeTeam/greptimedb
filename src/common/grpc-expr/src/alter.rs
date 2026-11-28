@@ -223,9 +223,12 @@ pub fn alter_expr_to_request(
             let modify_column_type_requests = modify_column_types
                 .into_iter()
                 .map(|cct| {
-                    let target_type =
-                        ColumnDataTypeWrapper::new(cct.target_type(), cct.target_type_extension)
-                            .into();
+                    let target_type = ColumnDataTypeWrapper::try_new(
+                        cct.target_type,
+                        cct.target_type_extension,
+                    )
+                    .context(error::ColumnDataTypeSnafu)?
+                    .into();
 
                     Ok(ModifyColumnTypeRequest {
                         column_name: cct.column_name,
