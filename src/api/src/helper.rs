@@ -59,18 +59,7 @@ impl ColumnDataTypeWrapper {
     pub fn try_new(datatype: i32, datatype_ext: Option<ColumnDataTypeExtension>) -> Result<Self> {
         let datatype = ColumnDataType::try_from(datatype)
             .context(error::UnknownColumnDataTypeSnafu { datatype })?;
-        if datatype == ColumnDataType::Decimal128
-            && let Some(TypeExt::DecimalType(d)) =
-                datatype_ext.as_ref().and_then(|ext| ext.type_ext.as_ref())
-        {
-            ensure!(
-                Decimal128Type::try_new(d.precision, d.scale).is_some(),
-                error::InvalidDecimalTypeSnafu {
-                    precision: d.precision,
-                    scale: d.scale,
-                }
-            );
-        }
+        ensure_valid_decimal(datatype, datatype_ext.as_ref())?;
         Ok(Self {
             datatype,
             datatype_ext,
@@ -98,6 +87,43 @@ impl ColumnDataTypeWrapper {
     pub fn into_parts(self) -> (ColumnDataType, Option<ColumnDataTypeExtension>) {
         (self.datatype, self.datatype_ext)
     }
+}
+
+/// Rejects an out-of-range decimal precision or scale anywhere in the column type, because
+/// converting the wrapper into a [`ConcreteDataType`] asserts the range.
+fn ensure_valid_decimal(
+    datatype: ColumnDataType,
+    datatype_ext: Option<&ColumnDataTypeExtension>,
+) -> Result<()> {
+    let Some(type_ext) = datatype_ext.and_then(|ext| ext.type_ext.as_ref()) else {
+        return Ok(());
+    };
+    match (datatype, type_ext) {
+        (ColumnDataType::Decimal128, TypeExt::DecimalType(d)) => ensure!(
+            Decimal128Type::try_new(d.precision, d.scale).is_some(),
+            error::InvalidDecimalTypeSnafu {
+                precision: d.precision,
+                scale: d.scale,
+            }
+        ),
+        (ColumnDataType::List, TypeExt::ListType(d)) => {
+            ensure_valid_decimal(d.datatype(), d.datatype_extension.as_deref())?
+        }
+        (ColumnDataType::Struct, TypeExt::StructType(d)) => {
+            for field in &d.fields {
+                ensure_valid_decimal(field.datatype(), field.datatype_extension.as_ref())?;
+            }
+        }
+        (ColumnDataType::Dictionary, TypeExt::DictionaryType(d)) => {
+            ensure_valid_decimal(d.key_datatype(), d.key_datatype_extension.as_deref())?;
+            ensure_valid_decimal(d.value_datatype(), d.value_datatype_extension.as_deref())?;
+        }
+        (ColumnDataType::Json, TypeExt::JsonNativeType(d)) => {
+            ensure_valid_decimal(d.datatype(), d.datatype_extension.as_deref())?
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Returns the time unit if `datatype` is a timestamp type.
