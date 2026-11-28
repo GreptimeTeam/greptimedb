@@ -481,6 +481,18 @@ impl RegionEngine for MetricEngine {
         }
     }
 
+    async fn wal_release_bound(
+        &self,
+        region_id: RegionId,
+        request: RegionOpenRequest,
+        entry_id: EntryId,
+    ) -> Result<Option<EntryId>, BoxedError> {
+        self.inner
+            .wal_release_bound(region_id, request, entry_id)
+            .await
+            .map_err(BoxedError::new)
+    }
+
     async fn set_region_role_state_gracefully(
         &self,
         region_id: RegionId,
@@ -608,19 +620,6 @@ impl MetricEngine {
 
     pub fn mito(&self) -> MitoEngine {
         self.inner.mito.clone()
-    }
-
-    /// [MitoEngine::wal_release_bound] for `region_id`, the data or the metadata region of the
-    /// physical region that `request` opens.
-    pub async fn wal_release_bound(
-        &self,
-        region_id: RegionId,
-        request: RegionOpenRequest,
-        entry_id: EntryId,
-    ) -> Result<Option<EntryId>> {
-        self.inner
-            .wal_release_bound(region_id, request, entry_id)
-            .await
     }
 
     /// Writes all physical-region groups and retains each group's outcome.

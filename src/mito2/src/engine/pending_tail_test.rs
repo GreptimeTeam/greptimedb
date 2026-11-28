@@ -51,8 +51,8 @@ use crate::manifest::storage::{LAST_CHECKPOINT_FILE, delta_file, manifest_dir};
 use crate::region::RegionLeaderState;
 use crate::sst::location::region_dir_from_table_dir;
 use crate::test_util::{
-    CreateRequestBuilder, LogStoreImpl, TestEnv, build_rows, flush_region, pending_tails_edit,
-    put_rows, reopen_region, rows_schema, tail,
+    CreateRequestBuilder, LogStoreImpl, TestEnv, build_rows, encode_delta, flush_region,
+    pending_tails_edit, publish_delta, put_rows, reopen_region, rows_schema, tail,
 };
 use crate::wal::EntryId;
 
@@ -469,6 +469,25 @@ async fn test_wal_release_bound_caps_at_own_tails() {
 }
 
 #[tokio::test]
+async fn test_wal_release_bound_reads_legacy_history_with_a_gap() {
+    let mut env = TestEnv::new().await.with_node_id(NODE_ID);
+    let (engine, region_id, table_dir) = create_follower_region(&mut env, vec![]).await;
+    // Without a lease the region publishes in legacy mode, whose history can skip a version:
+    // the next version is 2.
+    let edit = RegionMetaAction::Edit(pending_tails_edit(vec![tail(NODE_ID, 4, 5)]));
+    let delta = encode_delta(RegionMetaActionList::with_action(edit)).await;
+    let region_dir = region_dir_from_table_dir(&table_dir, region_id, PathType::Bare);
+    publish_delta(&env.get_object_store().unwrap(), &region_dir, 3, delta).await;
+
+    let bound = engine
+        .wal_release_bound(region_id, &mito_open_request(table_dir), 20)
+        .await
+        .unwrap();
+
+    assert_eq!(Some(4), bound);
+}
+
+#[tokio::test]
 async fn test_wal_release_bound_without_manifest_is_none() {
     let mut env = TestEnv::new().await.with_node_id(NODE_ID);
     let (engine, _) = new_engine(&mut env).await;
@@ -527,6 +546,7 @@ async fn test_wal_release_bound_rejects_request(
     assert!(matches!(err, Error::InvalidRequest { .. }), "{err:?}");
 }
 
+#[cfg(debug_assertions)]
 #[tokio::test]
 #[should_panic(expected = "is writable here")]
 async fn test_wal_release_bound_of_writable_region_panics() {

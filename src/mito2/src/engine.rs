@@ -420,7 +420,8 @@ impl MitoEngine {
     /// entry id that no tail covers. The caller must ensure that this node no longer writes the
     /// WAL of the region, so the region is not writable here, and that a takeover by another
     /// node has recorded, as pending tails of this node, the entries the region still needs;
-    /// entries this node would replay on its own reopen are not kept.
+    /// entries this node would replay on its own reopen are not kept. Each call reads the
+    /// manifest as a region open does, so the caller bounds how many run concurrently.
     pub async fn wal_release_bound(
         &self,
         region_id: RegionId,
@@ -1952,6 +1953,17 @@ impl RegionEngine for MitoEngine {
     ) -> Result<RemapManifestsResponse, BoxedError> {
         self.inner
             .remap_manifests(request)
+            .await
+            .map_err(BoxedError::new)
+    }
+
+    async fn wal_release_bound(
+        &self,
+        region_id: RegionId,
+        request: RegionOpenRequest,
+        entry_id: EntryId,
+    ) -> Result<Option<EntryId>, BoxedError> {
+        MitoEngine::wal_release_bound(self, region_id, &request, entry_id)
             .await
             .map_err(BoxedError::new)
     }

@@ -288,6 +288,8 @@ impl MetricEngineInner {
         )
     }
 
+    /// [MitoEngine::wal_release_bound](mito2::engine::MitoEngine::wal_release_bound) for
+    /// `region_id`, the data or the metadata region of the physical region that `request` opens.
     pub(crate) async fn wal_release_bound(
         &self,
         region_id: RegionId,

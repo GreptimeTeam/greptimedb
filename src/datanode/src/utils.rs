@@ -117,7 +117,7 @@ fn get_replay_checkpoint(
 /// Builds the request that opens `region_id` of a table with `region_info`, with the WAL
 /// options of the region if `region_info` has them. The request does not skip the WAL replay
 /// and has no replay checkpoint.
-pub(crate) fn region_open_request(
+pub(crate) fn build_region_open_request(
     region_id: RegionId,
     region_info: &RegionInfo,
 ) -> Result<RegionOpenRequest> {
@@ -164,7 +164,7 @@ pub async fn build_region_open_requests(
             );
             regions.push((
                 region_id,
-                region_open_request(region_id, &table_value.region_info)?,
+                build_region_open_request(region_id, &table_value.region_info)?,
             ));
         }
 
@@ -178,7 +178,7 @@ pub async fn build_region_open_requests(
             );
             follower_regions.push((
                 region_id,
-                region_open_request(region_id, &table_value.region_info)?,
+                build_region_open_request(region_id, &table_value.region_info)?,
             ));
         }
     }
@@ -219,34 +219,28 @@ pub async fn build_region_open_requests(
         .as_ref()
         .map(|values| region_pruned_entry_ids(&topic_regions, values));
 
-    let mut leader_region_requests = Vec::with_capacity(regions.len());
-    for (region_id, mut request) in regions {
+    for (region_id, request) in &mut regions {
         let pruned_entry_id = region_pruned_entry_ids
             .as_ref()
-            .and_then(|values| values.get(&region_id).copied());
+            .and_then(|values| values.get(region_id).copied());
         let checkpoint = get_replay_checkpoint(
-            region_id,
+            *region_id,
             &topic_region_values,
             pruned_entry_id,
             request.engine == METRIC_ENGINE_NAME,
         );
         info!("region_id: {}, checkpoint: {:?}", region_id, checkpoint);
         request.checkpoint = checkpoint;
-        leader_region_requests.push((region_id, request));
     }
 
     #[cfg(feature = "enterprise")]
-    let follower_region_requests = follower_regions
-        .into_iter()
-        .map(|(region_id, mut request)| {
-            request.skip_wal_replay = true;
-            (region_id, request)
-        })
-        .collect();
+    for (_, request) in &mut follower_regions {
+        request.skip_wal_replay = true;
+    }
 
     Ok(RegionOpenRequests {
-        leader_regions: leader_region_requests,
+        leader_regions: regions,
         #[cfg(feature = "enterprise")]
-        follower_regions: follower_region_requests,
+        follower_regions,
     })
 }

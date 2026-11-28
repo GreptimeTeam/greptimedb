@@ -110,7 +110,7 @@ use crate::query_stream::QueryRuntimeStream;
 use crate::region_server::catalog::{NameAwareCatalogList, NameAwareDataSourceInjectorBuilder};
 use crate::region_server::registrations::RemoteDynFilterRegistry;
 use crate::region_server::remote_dyn_filter::wrap_remote_dyn_filter_guarded_stream;
-use crate::utils::region_open_request;
+use crate::utils::build_region_open_request;
 
 const QUERY_RUNTIME_STREAM_BUFFER_SIZE: usize = 8;
 
@@ -211,9 +211,11 @@ impl RegionServer {
         }
     }
 
-    /// [MitoEngine::wal_release_bound] for `region_id`, the id the region's WAL entries carry,
-    /// for example a metric metadata region in group 1, on the engine of `region_info`. The open
-    /// request is built for the region's id in group 0, which keys the table metadata.
+    /// [`RegionEngine::wal_release_bound`](store_api::region_engine::RegionEngine::wal_release_bound)
+    /// of the engine registered under `region_info.engine`, for `region_id`, the id the region's
+    /// WAL entries carry, for example a metric metadata region in group 1. The open request is
+    /// built for the region's id in group 0, which keys the table metadata; a mito table has no
+    /// region in another group.
     ///
     /// `region_info` is the [RegionInfo] of the table on any datanode and must carry the WAL
     /// options of the region. The caller takes `entry_id` before it reads the table route it
@@ -235,55 +237,27 @@ impl RegionServer {
                 violated: format!("the region info has no WAL options of region {region_id}"),
             }
         );
-        let request = region_open_request(route_id, region_info)?;
-        let bound = match region_info.engine.as_str() {
-            MITO_ENGINE_NAME => {
-                ensure!(
-                    region_id == route_id,
-                    UnexpectedSnafu {
-                        violated: format!("mito region {region_id} is not in group 0"),
-                    }
-                );
-                let mito = self.mito_engine().context(RegionEngineNotFoundSnafu {
-                    name: MITO_ENGINE_NAME,
-                })?;
-                mito.wal_release_bound(region_id, &request, entry_id)
-                    .await
-                    .map_err(BoxedError::new)
+        ensure!(
+            region_info.engine != MITO_ENGINE_NAME || region_id == route_id,
+            UnexpectedSnafu {
+                violated: format!("mito region {region_id} is not in group 0"),
             }
-            METRIC_ENGINE_NAME => {
-                let engine = self
-                    .inner
-                    .engines
-                    .read()
-                    .unwrap()
-                    .get(METRIC_ENGINE_NAME)
-                    .cloned()
-                    .context(RegionEngineNotFoundSnafu {
-                        name: METRIC_ENGINE_NAME,
-                    })?;
-                let metric_engine = engine
-                    .as_any()
-                    .downcast_ref::<MetricEngine>()
-                    .context(UnexpectedSnafu {
-                        violated: "Failed to downcast to MetricEngine",
-                    })?
-                    .clone();
-                metric_engine
-                    .wal_release_bound(region_id, request, entry_id)
-                    .await
-                    .map_err(BoxedError::new)
-            }
-            engine => {
-                return UnexpectedSnafu {
-                    violated: format!(
-                        "region {region_id} of engine {engine} has no WAL to release"
-                    ),
-                }
-                .fail();
-            }
-        };
-        bound.context(HandleRegionRequestSnafu { region_id })
+        );
+        let request = build_region_open_request(route_id, region_info)?;
+        let engine = self
+            .inner
+            .engines
+            .read()
+            .unwrap()
+            .get(&region_info.engine)
+            .cloned()
+            .context(RegionEngineNotFoundSnafu {
+                name: &region_info.engine,
+            })?;
+        engine
+            .wal_release_bound(region_id, request, entry_id)
+            .await
+            .context(HandleRegionRequestSnafu { region_id })
     }
 
     #[tracing::instrument(skip_all)]
@@ -3934,15 +3908,19 @@ mod tests {
             MetricEngine::try_new(mito.clone(), metric_engine::config::EngineConfig::default())
                 .unwrap(),
         ));
-        let region_info = |engine: &str, region_options: HashMap<String, String>| RegionInfo {
+        server.register_engine(MockRegionEngine::new(FILE_ENGINE_NAME).0);
+        let region_info = |engine: &str, region_options, region_id: RegionId| RegionInfo {
             engine: engine.to_string(),
             region_storage_path: "greptime/public".to_string(),
             region_options,
-            region_wal_options: HashMap::from([(0, serde_json::from_str(&wal_options).unwrap())]),
+            region_wal_options: HashMap::from([(
+                region_id.region_number(),
+                serde_json::from_str(&wal_options).unwrap(),
+            )]),
         };
         let table_dir = |table_id| store_api::path_utils::table_dir("greptime/public", table_id);
-        let mito_region = RegionId::new(9, 0);
-        let mito_info = region_info(MITO_ENGINE_NAME, HashMap::new());
+        let mito_region = RegionId::new(9, 2);
+        let mito_info = region_info(MITO_ENGINE_NAME, HashMap::new(), mito_region);
         let mut create = CreateRequestBuilder::new().build();
         create.table_dir = table_dir(mito_region.table_id());
         create
@@ -3952,9 +3930,9 @@ mod tests {
             .handle_request(mito_region, RegionRequest::Create(create))
             .await
             .unwrap();
-        let physical = RegionId::new(10, 0);
+        let physical = RegionId::new(10, 3);
         let mut create = metric_physical_create_request(table_dir(physical.table_id()));
-        let metric_info = region_info(METRIC_ENGINE_NAME, create.options.clone());
+        let metric_info = region_info(METRIC_ENGINE_NAME, create.options.clone(), physical);
         create
             .options
             .insert(WAL_OPTIONS_KEY.to_string(), wal_options.clone());
@@ -4020,16 +3998,25 @@ mod tests {
             .await
             .unwrap_err();
         assert_matches!(err, error::Error::Unexpected { .. });
-        for (region_id, region_info) in [
-            (in_group(mito_region, 1), &mito_info),
-            (in_group(physical, 2), &metric_info),
+        let err = server
+            .wal_release_bound(in_group(mito_region, 1), &mito_info, 20)
+            .await
+            .unwrap_err();
+        assert_matches!(err, error::Error::Unexpected { .. });
+        let file_info = region_info(FILE_ENGINE_NAME, HashMap::new(), mito_region);
+        for (region_id, region_info, status_code) in [
+            (mito_region, &file_info, StatusCode::Unsupported),
+            (
+                in_group(physical, 2),
+                &metric_info,
+                StatusCode::InvalidArguments,
+            ),
         ] {
-            assert!(
-                server
-                    .wal_release_bound(region_id, region_info, 20)
-                    .await
-                    .is_err()
-            );
+            let err = server
+                .wal_release_bound(region_id, region_info, 20)
+                .await
+                .unwrap_err();
+            assert_eq!(status_code, err.status_code());
         }
     }
 

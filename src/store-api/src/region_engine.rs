@@ -24,7 +24,8 @@ use std::time::Instant;
 use api::greptime_proto::v1::meta::{GrantedRegion as PbGrantedRegion, RegionRole as PbRegionRole};
 use api::region::RegionResponse;
 use async_trait::async_trait;
-use common_error::ext::BoxedError;
+use common_error::ext::{BoxedError, PlainError};
+use common_error::status_code::StatusCode;
 use common_recordbatch::adapter::RegionQueryStatCounters;
 use common_recordbatch::{EmptyRecordBatchStream, QueryMemoryTracker, SendableRecordBatchStream};
 use common_time::Timestamp;
@@ -1618,6 +1619,28 @@ pub trait RegionEngine: Send + Sync {
         &self,
         request: RemapManifestsRequest,
     ) -> Result<RemapManifestsResponse, BoxedError>;
+
+    /// Returns the entry id through which this node may release the WAL of `region_id`:
+    /// `entry_id`, lowered below every entry of this node's WAL that the latest persisted state
+    /// of the region still needs. Returns `None` if no persisted state exists where `request`,
+    /// the request that would open the region on this engine, locates it.
+    ///
+    /// The implementor reads the latest persisted state rather than any opened or cached copy,
+    /// and changes no region state. The default reports that the engine has no such bound.
+    async fn wal_release_bound(
+        &self,
+        region_id: RegionId,
+        _request: RegionOpenRequest,
+        _entry_id: entry::Id,
+    ) -> Result<Option<entry::Id>, BoxedError> {
+        Err(BoxedError::new(PlainError::new(
+            format!(
+                "engine {} has no WAL release bound for region {region_id}",
+                self.name()
+            ),
+            StatusCode::Unsupported,
+        )))
+    }
 
     /// Sets region role state gracefully.
     ///
