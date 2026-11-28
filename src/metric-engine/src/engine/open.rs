@@ -288,8 +288,8 @@ impl MetricEngineInner {
         )
     }
 
-    /// [MitoEngine::wal_release_bound](mito2::engine::MitoEngine::wal_release_bound) for
-    /// `region_id`, the data or the metadata region of the physical region that `request` opens.
+    /// Returns the bound of `region_id`, the data or the metadata region of the physical region
+    /// `request` opens. See [RegionEngine::wal_release_bound].
     pub(crate) async fn wal_release_bound(
         &self,
         region_id: RegionId,
@@ -308,10 +308,8 @@ impl MetricEngineInner {
             }
             .fail();
         };
-        self.mito
-            .wal_release_bound(region_id, &request, entry_id)
+        RegionEngine::wal_release_bound(&self.mito, region_id, request, entry_id)
             .await
-            .map_err(BoxedError::new)
             .context(MitoReadOperationSnafu)
     }
 

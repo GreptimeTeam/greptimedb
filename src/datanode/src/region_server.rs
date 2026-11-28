@@ -211,17 +211,17 @@ impl RegionServer {
         }
     }
 
+    /// Returns the WAL release bound of `region_id` from the engine registered under
+    /// `region_info.engine`; see
     /// [`RegionEngine::wal_release_bound`](store_api::region_engine::RegionEngine::wal_release_bound)
-    /// of the engine registered under `region_info.engine`, for `region_id`, the id the region's
-    /// WAL entries carry, for example a metric metadata region in group 1. The open request is
-    /// built for the region's id in group 0, which keys the table metadata; a mito table has no
-    /// region in another group.
+    /// for what the bound keeps and the caller's conditions.
     ///
-    /// `region_info` is the [RegionInfo] of the table on any datanode and must carry the WAL
-    /// options of the region. The caller takes `entry_id` before it reads the table route it
-    /// uses to decide that this node no longer writes the region, and must ensure that a
-    /// takeover by another node has recorded, as pending tails of this node, the entries the
-    /// region still needs; entries this node would replay on its own reopen are not kept.
+    /// `region_id` is the id the region's WAL entries carry, for example a metric metadata region
+    /// in group 1. The open request is built for the region's id in group 0, which keys the table
+    /// metadata, and a mito region outside group 0 is refused before dispatch, since a mito table
+    /// has no region in another group. `region_info` is the [RegionInfo] of the table on any
+    /// datanode and must carry the WAL options of the region. The caller takes `entry_id` before
+    /// it reads the table route it uses to decide that this node no longer writes the region.
     pub async fn wal_release_bound(
         &self,
         region_id: RegionId,
@@ -3947,8 +3947,8 @@ mod tests {
             physical,
             store_api::metric_engine_consts::METRIC_METADATA_REGION_GROUP,
         );
-        // Gives each region a pending tail of this node. The test writes the deltas itself, as a
-        // writer of the region would, because `edit_region` refuses pending-tail edits.
+        // Gives each region a pending tail of this node. The test writes the deltas itself,
+        // because `edit_region` refuses pending-tail edits.
         let regions = [
             (mito_region, PathType::Bare, &mito_info, 3),
             (physical, PathType::Data, &metric_info, 5),

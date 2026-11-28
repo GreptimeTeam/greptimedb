@@ -421,7 +421,7 @@ impl MitoEngine {
     /// node has recorded, as pending tails of this node, the entries the region still needs;
     /// entries this node would replay on its own reopen are not kept. Each call reads the
     /// manifest as a region open does, so the caller bounds how many run concurrently.
-    pub async fn wal_release_bound(
+    pub(crate) async fn wal_release_bound(
         &self,
         region_id: RegionId,
         request: &RegionOpenRequest,

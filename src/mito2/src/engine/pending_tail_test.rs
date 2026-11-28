@@ -528,7 +528,10 @@ async fn test_wal_release_bound_of_unreadable_manifest_fails() {
         .wal_release_bound(region_id, &mito_open_request("unreadable/".to_string()), 20)
         .await;
 
-    assert!(result.is_err(), "{result:?}");
+    assert!(
+        matches!(result, Err(Error::DecompressObject { .. })),
+        "{result:?}"
+    );
 }
 
 #[tokio::test]

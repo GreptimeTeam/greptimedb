@@ -1621,9 +1621,11 @@ pub trait RegionEngine: Send + Sync {
     ) -> Result<RemapManifestsResponse, BoxedError>;
 
     /// Returns the entry id through which this node may release the WAL of `region_id`:
-    /// `entry_id`, lowered below every entry of this node's WAL that the latest persisted state
-    /// of the region records as still needed. Returns `None` if no persisted state exists where
-    /// `request`, the request that would open the region on this engine, locates it.
+    /// `entry_id`, or less: the bound is below every entry of this node's WAL that the latest
+    /// persisted state of the region records as still needed. Returns `None` if no persisted
+    /// state exists where `request` locates it. `request` is the request that would open, on
+    /// this engine, the region whose WAL entries carry `region_id`; `region_id` need not be the
+    /// id `request` is opened under.
     ///
     /// The bound does not keep the entries this node would replay if it opened the region again.
     /// The caller uses it only after this node has stopped writing the region and the region's
