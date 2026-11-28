@@ -448,6 +448,33 @@ mod tests {
             ),
             ConcreteDataType::vector_datatype(3),
         );
+        check_type(
+            SqlDataType::Decimal(ExactNumberInfo::Precision(10)),
+            ConcreteDataType::decimal128_datatype(10, 0),
+        );
+        check_type(
+            SqlDataType::Decimal(ExactNumberInfo::PrecisionAndScale(38, 38)),
+            ConcreteDataType::decimal128_datatype(38, 38),
+        );
+    }
+
+    #[test]
+    pub fn test_invalid_decimal_to_concrete_data_type() {
+        for info in [
+            ExactNumberInfo::Precision(0),
+            ExactNumberInfo::Precision(39),
+            ExactNumberInfo::Precision(266),
+            ExactNumberInfo::PrecisionAndScale(65, 30),
+            ExactNumberInfo::PrecisionAndScale(266, 2),
+            ExactNumberInfo::PrecisionAndScale(5, -1),
+            ExactNumberInfo::PrecisionAndScale(5, 6),
+        ] {
+            let sql_type = SqlDataType::Decimal(info);
+            assert!(
+                sql_data_type_to_concrete_data_type(&sql_type).is_err(),
+                "{sql_type} should be rejected"
+            );
+        }
     }
 
     #[test]

@@ -925,6 +925,21 @@ mod tests {
     }
 
     #[test]
+    fn test_from_arrow_decimal() {
+        assert_eq!(
+            ConcreteDataType::decimal128_datatype(10, 2),
+            ConcreteDataType::try_from(&ArrowDataType::Decimal128(10, 2)).unwrap()
+        );
+        for (precision, scale) in [(0, 0), (39, 0), (10, -2), (5, 6)] {
+            let arrow_type = ArrowDataType::Decimal128(precision, scale);
+            assert!(
+                ConcreteDataType::try_from(&arrow_type).is_err(),
+                "{arrow_type} should be rejected"
+            );
+        }
+    }
+
+    #[test]
     fn test_is_null() {
         assert!(ConcreteDataType::null_datatype().is_null());
         assert!(!ConcreteDataType::int32_datatype().is_null());
