@@ -63,9 +63,7 @@ use crate::engine::object_store_wal_test::{
     next_manifest_version, publish_delta, put_range, stored_entry_ids, wait_until, wal_config,
     wal_options,
 };
-use crate::engine::pending_tail_test::{
-    add_field, commit_edit, pending_tails_edit, set_pending_tails,
-};
+use crate::engine::pending_tail_test::{add_field, commit_edit, set_pending_tails};
 use crate::engine::region_hook::RegionHookRef;
 use crate::error::Error;
 use crate::manifest::action::{
@@ -80,8 +78,8 @@ use crate::sst::file::RegionFileId;
 use crate::sst::location::region_dir_from_table_dir;
 use crate::test_util::{
     CheckpointTaskBlocker, CreateRequestBuilder, DeltaFaults, Gate, TestEnv, build_rows,
-    build_rows_for_key, flush_region, nop_action, put_rows, reopen_region, reopen_region_with,
-    rows_schema, set_skip_wal_request,
+    build_rows_for_key, flush_region, nop_action, pending_tails_edit, put_rows, reopen_region,
+    reopen_region_with, rows_schema, set_skip_wal_request,
 };
 use crate::time_provider::StdTimeProvider;
 use crate::wal::{EntryId, Wal};

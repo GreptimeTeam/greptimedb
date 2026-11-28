@@ -39,6 +39,7 @@ use bytes::Bytes;
 use common_error::ext::{BoxedError, ErrorExt};
 use common_error::status_code::StatusCode;
 use common_meta::datanode::TopicStatsReporter;
+use common_meta::key::datanode_table::RegionInfo;
 use common_query::OutputData;
 use common_query::request::QueryRequest;
 use common_recordbatch::adapter::RecordBatchMetrics;
@@ -76,6 +77,7 @@ use session::context::{
     FLIGHT_METRICS_HEARTBEAT_INTERVAL, QueryContext, QueryContextBuilder, QueryContextRef,
 };
 use snafu::{IntoError, OptionExt, ResultExt, ensure};
+use store_api::logstore::EntryId;
 use store_api::metric_engine_consts::{
     FILE_ENGINE_NAME, LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_NAME, RELATIONAL_ENGINE_NAME,
 };
@@ -108,6 +110,7 @@ use crate::query_stream::QueryRuntimeStream;
 use crate::region_server::catalog::{NameAwareCatalogList, NameAwareDataSourceInjectorBuilder};
 use crate::region_server::registrations::RemoteDynFilterRegistry;
 use crate::region_server::remote_dyn_filter::wrap_remote_dyn_filter_guarded_stream;
+use crate::utils::region_open_request;
 
 const QUERY_RUNTIME_STREAM_BUFFER_SIZE: usize = 8;
 
@@ -206,6 +209,70 @@ impl RegionServer {
                     mito
                 })
         }
+    }
+
+    /// [MitoEngine::wal_release_bound] for `region_id` as the WAL lists it, on the engine of
+    /// `region_info`. The open request is built for the region's id in group 0, which keys the
+    /// table metadata.
+    ///
+    /// `region_info` is the [RegionInfo] of the table on any datanode and must carry the WAL
+    /// options of the region. The caller takes `entry_id` before it reads the route that shows
+    /// the region no longer writes the WAL of this node.
+    pub async fn wal_release_bound(
+        &self,
+        region_id: RegionId,
+        region_info: &RegionInfo,
+        entry_id: EntryId,
+    ) -> Result<Option<EntryId>> {
+        let route_id = RegionId::new(region_id.table_id(), region_id.region_sequence());
+        let request = region_open_request(route_id, region_info)?;
+        let bound =
+            match region_info.engine.as_str() {
+                MITO_ENGINE_NAME => {
+                    ensure!(
+                        region_id == route_id,
+                        UnexpectedSnafu {
+                            violated: format!("mito region {region_id} is not in group 0"),
+                        }
+                    );
+                    let mito = self.mito_engine().context(RegionEngineNotFoundSnafu {
+                        name: MITO_ENGINE_NAME,
+                    })?;
+                    mito.wal_release_bound(region_id, &request, entry_id)
+                        .await
+                        .map_err(BoxedError::new)
+                }
+                METRIC_ENGINE_NAME => {
+                    let engine = self
+                        .inner
+                        .engines
+                        .read()
+                        .expect("holders of the engine map only look up, clone or insert engines")
+                        .get(METRIC_ENGINE_NAME)
+                        .cloned()
+                        .context(RegionEngineNotFoundSnafu {
+                            name: METRIC_ENGINE_NAME,
+                        })?;
+                    let metric_engine = engine.as_any().downcast_ref::<MetricEngine>().context(
+                        UnexpectedSnafu {
+                            violated: "Failed to downcast to MetricEngine",
+                        },
+                    )?;
+                    metric_engine
+                        .wal_release_bound(region_id, request, entry_id)
+                        .await
+                        .map_err(BoxedError::new)
+                }
+                engine => {
+                    return UnexpectedSnafu {
+                        violated: format!(
+                            "region {region_id} of engine {engine} has no WAL to release"
+                        ),
+                    }
+                    .fail();
+                }
+            };
+        bound.context(HandleRegionRequestSnafu { region_id })
     }
 
     #[tracing::instrument(skip_all)]
@@ -411,6 +478,17 @@ impl RegionServer {
             self.inner.initializing_regions.insert(region_id);
         }
         RegionInitializationGuard(self.inner.initializing_regions.clone())
+    }
+
+    /// Returns whether the start-up open, when it runs in the background, has a region that is
+    /// neither registered nor failed to register.
+    ///
+    /// A region tracked by the start-up open leaves when it registers or fails to register, and
+    /// all leave when the opener ends for any reason. The regions are tracked before the
+    /// datanode is returned, so a caller holding the datanode sees `false` only after each of
+    /// them has registered or failed to register, or the opener has ended.
+    pub fn has_initializing_regions(&self) -> bool {
+        !self.inner.initializing_regions.is_empty()
     }
 
     /// Returns initialization requests that are queued or not yet reportable.
@@ -2477,6 +2555,7 @@ mod tests {
 
     use api::v1::region::{InsertRequest, InsertRequests};
     use api::v1::{PartitionExprVersion, Rows, SemanticType};
+    use common_datasource::compression::CompressionType;
     use common_error::ext::{ErrorExt, RetryHint};
     use common_recordbatch::RecordBatches;
     use common_recordbatch::adapter::{RecordBatchMetrics, RegionWatermarkEntry};
@@ -2488,15 +2567,21 @@ mod tests {
     use futures_util::StreamExt;
     use log_store::ObjectStoreLogStore;
     use mito2::config::MitoConfig;
-    use mito2::test_util::{CreateRequestBuilder, TestEnv, build_rows, rows_schema};
+    use mito2::manifest::action::{RegionMetaAction, RegionMetaActionList};
+    use mito2::manifest::storage::{delta_file, gen_path, manifest_dir};
+    use mito2::sst::location::region_dir_from_table_dir;
+    use mito2::test_util::{
+        CreateRequestBuilder, TestEnv, build_rows, pending_tails_edit, rows_schema, tail,
+    };
     use object_store::ObjectStore;
     use object_store::services::Memory;
     use query::options::FLOW_RETURN_REGION_SEQ;
     use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataBuilder};
     use store_api::region_engine::RegionEngine;
     use store_api::region_request::{
-        PathType, RegionCleanUpRequest, RegionCompactRequest, RegionDeleteRequest,
-        RegionDropRequest, RegionOpenRequest, RegionPutRequest, RegionTruncateRequest,
+        PathType, RegionCleanUpRequest, RegionCompactRequest, RegionCreateRequest,
+        RegionDeleteRequest, RegionDropRequest, RegionOpenRequest, RegionPutRequest,
+        RegionTruncateRequest,
     };
     use store_api::storage::RegionId;
 
@@ -2744,7 +2829,9 @@ mod tests {
         let server = mock_region_server();
         let queued = RegionId::new(1, 1);
         let opening = RegionId::new(1, 2);
+        assert!(!server.has_initializing_regions());
         let guard = server.track_region_initialization([queued, opening]);
+        assert!(server.has_initializing_regions());
         let (mut engine, _receiver) = MockRegionEngine::new(MITO_ENGINE_NAME);
         Arc::get_mut(&mut engine).unwrap().mock_role = Some(None);
         let engine: RegionEngineRef = engine;
@@ -2784,12 +2871,15 @@ mod tests {
             .unwrap();
         assert!(!server.inner.initializing_regions.contains(&queued));
         assert!(server.opening_regions().is_empty());
+        assert!(!server.has_initializing_regions());
 
         // Keep one unfinished request to verify guard cleanup.
         server.inner.initializing_regions.insert(opening);
         assert_eq!(server.opening_regions(), vec![opening]);
+        assert!(server.has_initializing_regions());
         drop(guard);
         assert!(server.opening_regions().is_empty());
+        assert!(!server.has_initializing_regions());
     }
 
     #[tokio::test]
@@ -3787,6 +3877,120 @@ mod tests {
         }
     }
 
+    /// Returns a request that creates a metric engine physical region in `table_dir`.
+    fn metric_physical_create_request(table_dir: String) -> RegionCreateRequest {
+        let mut create = CreateRequestBuilder::new().build();
+        create.engine = METRIC_ENGINE_NAME.to_string();
+        create.column_metadatas = vec![
+            ColumnMetadata {
+                column_id: 0,
+                semantic_type: SemanticType::Timestamp,
+                column_schema: ColumnSchema::new(
+                    "greptime_timestamp",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+            },
+            ColumnMetadata {
+                column_id: 1,
+                semantic_type: SemanticType::Field,
+                column_schema: ColumnSchema::new(
+                    "greptime_value",
+                    ConcreteDataType::float64_datatype(),
+                    false,
+                ),
+            },
+        ];
+        create.primary_key.clear();
+        create.table_dir = table_dir;
+        create.options = HashMap::from([(
+            store_api::metric_engine_consts::PHYSICAL_TABLE_METADATA_KEY.to_string(),
+            String::new(),
+        )]);
+        create
+    }
+
+    #[tokio::test]
+    async fn test_wal_release_bound_of_metric_regions() {
+        const NODE_ID: u64 = 1;
+        let mut env = TestEnv::with_prefix("region-server-wal-release-bound")
+            .await
+            .with_node_id(NODE_ID);
+        let (mut server, _log_store, wal_options) =
+            region_server_on_object_store_wal(&mut env, MitoConfig::default()).await;
+        let mito = server.mito_engine().unwrap();
+        server.register_engine(Arc::new(
+            MetricEngine::try_new(mito.clone(), metric_engine::config::EngineConfig::default())
+                .unwrap(),
+        ));
+        let physical = RegionId::new(10, 0);
+        let region_info = RegionInfo {
+            engine: METRIC_ENGINE_NAME.to_string(),
+            region_storage_path: "greptime/public".to_string(),
+            region_options: HashMap::from([(
+                store_api::metric_engine_consts::PHYSICAL_TABLE_METADATA_KEY.to_string(),
+                String::new(),
+            )]),
+            region_wal_options: HashMap::from([(
+                physical.region_number(),
+                serde_json::from_str(&wal_options).unwrap(),
+            )]),
+        };
+        let table_dir =
+            store_api::path_utils::table_dir(&region_info.region_storage_path, physical.table_id());
+        let mut create = metric_physical_create_request(table_dir.clone());
+        create
+            .options
+            .insert(WAL_OPTIONS_KEY.to_string(), wal_options);
+        server
+            .handle_request(physical, RegionRequest::Create(create))
+            .await
+            .unwrap();
+        let data = physical;
+        let metadata = RegionId::with_group_and_seq(
+            physical.table_id(),
+            store_api::metric_engine_consts::METRIC_METADATA_REGION_GROUP,
+            physical.region_sequence(),
+        );
+        // Gives each region a pending tail of this node. The test writes the deltas itself, as a
+        // writer of the region would, because `edit_region` refuses pending-tail edits.
+        for (region_id, path_type, after) in
+            [(data, PathType::Data, 5), (metadata, PathType::Metadata, 7)]
+        {
+            let Some(RegionManifestInfo::Mito {
+                manifest_version, ..
+            }) = mito.region_statistic(region_id).map(|stat| stat.manifest)
+            else {
+                unreachable!()
+            };
+            let edit = pending_tails_edit(vec![tail(NODE_ID, after, after + 1)]);
+            let region_dir = region_dir_from_table_dir(&table_dir, region_id, path_type);
+            let path = gen_path(
+                &manifest_dir(&region_dir),
+                &delta_file(manifest_version + 1),
+                CompressionType::Uncompressed,
+            );
+            let delta = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit))
+                .encode()
+                .unwrap();
+            mito.object_store_manager()
+                .default_object_store()
+                .write(&path, delta)
+                .await
+                .unwrap();
+        }
+
+        for (region_id, bound) in [(data, 5), (metadata, 7)] {
+            assert_eq!(
+                Some(bound),
+                server
+                    .wal_release_bound(region_id, &region_info, 20)
+                    .await
+                    .unwrap()
+            );
+        }
+    }
+
     #[tokio::test]
     async fn test_metric_physical_drop_and_close_unregister_logical_regions() {
         for mode in ["drop", "close", "batch_drop"] {
@@ -3802,34 +4006,7 @@ mod tests {
             for table in [10, 20] {
                 let physical = RegionId::new(table, 0);
                 let logical = RegionId::new(table + 1, 0);
-                let mut create = CreateRequestBuilder::new().build();
-                create.engine = METRIC_ENGINE_NAME.to_string();
-                create.column_metadatas = vec![
-                    store_api::metadata::ColumnMetadata {
-                        column_id: 0,
-                        semantic_type: SemanticType::Timestamp,
-                        column_schema: ColumnSchema::new(
-                            "greptime_timestamp",
-                            ConcreteDataType::timestamp_millisecond_datatype(),
-                            false,
-                        ),
-                    },
-                    store_api::metadata::ColumnMetadata {
-                        column_id: 1,
-                        semantic_type: SemanticType::Field,
-                        column_schema: ColumnSchema::new(
-                            "greptime_value",
-                            ConcreteDataType::float64_datatype(),
-                            false,
-                        ),
-                    },
-                ];
-                create.primary_key.clear();
-                create.table_dir = format!("metric-drop/{table}/");
-                create.options = HashMap::from([(
-                    store_api::metric_engine_consts::PHYSICAL_TABLE_METADATA_KEY.to_string(),
-                    String::new(),
-                )]);
+                let mut create = metric_physical_create_request(format!("metric-drop/{table}/"));
                 server
                     .handle_request(physical, RegionRequest::Create(create.clone()))
                     .await
@@ -3998,34 +4175,7 @@ mod tests {
         for table in [10, 20] {
             let physical = RegionId::new(table, 0);
             let logical = RegionId::new(table + 1, 0);
-            let mut create = CreateRequestBuilder::new().build();
-            create.engine = METRIC_ENGINE_NAME.to_string();
-            create.column_metadatas = vec![
-                store_api::metadata::ColumnMetadata {
-                    column_id: 0,
-                    semantic_type: SemanticType::Timestamp,
-                    column_schema: ColumnSchema::new(
-                        "greptime_timestamp",
-                        ConcreteDataType::timestamp_millisecond_datatype(),
-                        false,
-                    ),
-                },
-                store_api::metadata::ColumnMetadata {
-                    column_id: 1,
-                    semantic_type: SemanticType::Field,
-                    column_schema: ColumnSchema::new(
-                        "greptime_value",
-                        ConcreteDataType::float64_datatype(),
-                        false,
-                    ),
-                },
-            ];
-            create.primary_key.clear();
-            create.table_dir = format!("metric-results/{table}/");
-            create.options = HashMap::from([(
-                store_api::metric_engine_consts::PHYSICAL_TABLE_METADATA_KEY.to_string(),
-                String::new(),
-            )]);
+            let mut create = metric_physical_create_request(format!("metric-results/{table}/"));
             server
                 .handle_request(physical, RegionRequest::Create(create.clone()))
                 .await

@@ -338,6 +338,47 @@ async fn test_recovery_fails_when_listed_checkpoint_is_gone() {
     assert!(error.retry_hint().is_retryable());
 }
 
+/// A reader lists the checkpoints and then the deltas, so another writer can save a checkpoint
+/// and delete the deltas it covers in between. The reader then sees only a suffix of them.
+#[rstest]
+#[case::without_checkpoint(false, [0, 1])]
+#[case::after_checkpoint(true, [2, 3])]
+#[tokio::test]
+async fn test_recovery_fails_on_a_gap_in_deltas(
+    #[case] checkpoint: bool,
+    #[case] removed: [ManifestVersion; 2],
+) {
+    let (_dir, store) = temp_store();
+    let compress_type = CompressionType::Gzip;
+    let conditional = options(&store, compress_type, 1, true);
+    let mut manager = create_manager(conditional.clone()).await;
+    for allow_checkpoint in [checkpoint, false, false, false] {
+        manager
+            .update_with_verification(nop_action(), false, allow_checkpoint, || false)
+            .await
+            .unwrap();
+        manager.wait_for_pending_checkpoint().await;
+    }
+    for version in removed {
+        store.delete(&delta_key(version)).await.unwrap();
+    }
+
+    let error = RegionManifestManager::open(conditional, &Default::default())
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(error, Error::ManifestVersionGap { .. }),
+        "{error:?}"
+    );
+    assert_eq!(StatusCode::StorageUnavailable, error.status_code());
+    assert!(error.retry_hint().is_retryable());
+    let legacy = options(&store, compress_type, 1, false);
+    RegionManifestManager::open(legacy, &Default::default())
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn test_backend_without_conditional_create_is_refused_at_open() {
     let (_dir, store) = temp_store();

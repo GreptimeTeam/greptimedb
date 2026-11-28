@@ -101,7 +101,7 @@ fn object_store_provider(region_id: RegionId) -> Provider {
     Provider::object_store_provider(region_id, node_prefix())
 }
 
-fn open_request(table_dir: String) -> RegionOpenRequest {
+pub(crate) fn open_request(table_dir: String) -> RegionOpenRequest {
     RegionOpenRequest {
         engine: String::new(),
         table_dir,

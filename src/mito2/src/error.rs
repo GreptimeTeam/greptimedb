@@ -175,6 +175,17 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display(
+        "Manifest delta {expected} in {manifest_dir} is missing, the next delta listed is {found}"
+    ))]
+    ManifestVersionGap {
+        expected: ManifestVersion,
+        found: ManifestVersion,
+        manifest_dir: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Failed to serialize manifest, region_id: {}", region_id))]
     SerializeManifest {
         region_id: RegionId,
@@ -1713,6 +1724,7 @@ impl ErrorExt for Error {
             | ManifestDeltaNotFound { .. }
             | ManifestVersionConflict { .. }
             | ManifestCheckpointVanished { .. }
+            | ManifestVersionGap { .. }
             | ReadParquet { .. } => StatusCode::StorageUnavailable,
             WriteWal { source, .. }
             | ReadWal { source, .. }
@@ -1954,7 +1966,8 @@ impl ErrorExt for Error {
             | MetadataCopyFileNotFound { .. }
             | ManifestDeltaNotFound { .. }
             | ManifestVersionConflict { .. }
-            | ManifestCheckpointVanished { .. } => RetryHint::Retryable,
+            | ManifestCheckpointVanished { .. }
+            | ManifestVersionGap { .. } => RetryHint::Retryable,
 
             OpenDal { error, .. }
             | DeleteSsts { error, .. }

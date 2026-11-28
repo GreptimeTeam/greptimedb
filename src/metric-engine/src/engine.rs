@@ -42,6 +42,7 @@ use mito2::engine::MitoEngine;
 pub(crate) use options::IndexOptions;
 use snafu::{OptionExt, ResultExt};
 pub(crate) use state::MetricEngineState;
+use store_api::logstore::EntryId;
 use store_api::metadata::RegionMetadataRef;
 use store_api::metric_engine_consts::METRIC_ENGINE_NAME;
 use store_api::region_engine::{
@@ -607,6 +608,19 @@ impl MetricEngine {
 
     pub fn mito(&self) -> MitoEngine {
         self.inner.mito.clone()
+    }
+
+    /// [MitoEngine::wal_release_bound] for `region_id`, the data or the metadata region of the
+    /// physical region that `request` opens.
+    pub async fn wal_release_bound(
+        &self,
+        region_id: RegionId,
+        request: RegionOpenRequest,
+        entry_id: EntryId,
+    ) -> Result<Option<EntryId>> {
+        self.inner
+            .wal_release_bound(region_id, request, entry_id)
+            .await
     }
 
     /// Writes all physical-region groups and retains each group's outcome.

@@ -27,8 +27,8 @@ use store_api::{MAX_VERSION, MIN_VERSION, ManifestVersion};
 use crate::cache::manifest_cache::ManifestCache;
 use crate::config::MitoConfig;
 use crate::error::{
-    EndStagingPendingSnafu, InstallManifestToSnafu, NoCheckpointSnafu, NoManifestsSnafu,
-    RegionStoppedSnafu, Result,
+    EndStagingPendingSnafu, InstallManifestToSnafu, ManifestVersionGapSnafu, NoCheckpointSnafu,
+    NoManifestsSnafu, RegionStoppedSnafu, Result,
 };
 use crate::manifest::action::{
     RegionChange, RegionCheckpoint, RegionEdit, RegionManifest, RegionManifestBuilder,
@@ -363,6 +363,22 @@ impl RegionManifestManager {
 
         // apply actions from storage
         let manifests = store.fetch_manifests(version, MAX_VERSION).await?;
+        if store.is_conditional_publication() {
+            // Another writer can save a checkpoint and delete the deltas it covers between the
+            // listing of the checkpoints and that of the deltas. Conditional commits take
+            // consecutive versions and cleanup only removes a prefix, so a gap means the deltas
+            // read are only a suffix of the manifest.
+            for (expected, (found, _)) in (replay_start_version..).zip(&manifests) {
+                ensure!(
+                    *found == expected,
+                    ManifestVersionGapSnafu {
+                        expected,
+                        found: *found,
+                        manifest_dir: &options.manifest_dir,
+                    }
+                );
+            }
+        }
         let replayed_deltas = manifests.len();
 
         for (manifest_version, raw_action_list) in manifests {
