@@ -1592,6 +1592,34 @@ mod tests {
                 "Decimal({precision}, {scale}) should be rejected"
             );
         }
+        let invalid_decimal = || ColumnDataTypeWrapper::decimal128_datatype(65, 30);
+        let json_native = ColumnDataTypeWrapper::new(
+            ColumnDataType::Json,
+            Some(ColumnDataTypeExtension {
+                type_ext: Some(TypeExt::JsonNativeType(Box::new(JsonNativeTypeExtension {
+                    datatype: ColumnDataType::Decimal128 as i32,
+                    datatype_extension: invalid_decimal().datatype_ext.map(Box::new),
+                }))),
+            }),
+        );
+        for nested in [
+            ColumnDataTypeWrapper::list_datatype(invalid_decimal()),
+            ColumnDataTypeWrapper::struct_datatype(vec![("a".to_string(), invalid_decimal())]),
+            ColumnDataTypeWrapper::dictionary_datatype(
+                ColumnDataTypeWrapper::int32_datatype(),
+                invalid_decimal(),
+            ),
+            json_native,
+        ] {
+            assert!(
+                ColumnDataTypeWrapper::try_new(
+                    nested.datatype() as i32,
+                    nested.datatype_ext.clone()
+                )
+                .is_err(),
+                "{nested:?} should be rejected"
+            );
+        }
     }
 
     #[test]
