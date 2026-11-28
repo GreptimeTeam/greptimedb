@@ -24,7 +24,6 @@ use store_api::region_request::{RegionFlushReason, RegionFlushRequest, RegionReq
 use store_api::storage::RegionId;
 
 use crate::heartbeat::handler::{HandlerContext, InstructionHandler};
-use crate::heartbeat::task_tracker::WaitResult;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DowngradeRegionsHandler;
@@ -58,9 +57,9 @@ impl DowngradeRegionsHandler {
         }
 
         // If flush_timeout is not set, directly convert region to follower.
-        let Some(flush_timeout) = flush_timeout else {
+        if flush_timeout.is_none() {
             return ctx.downgrade_to_follower_gracefully(region_id).await;
-        };
+        }
 
         // Sets region to downgrading,
         // the downgrading region will reject all write requests.
@@ -124,21 +123,11 @@ impl DowngradeRegionsHandler {
             warn!("Another flush task is running for the region: {region_id}");
         }
 
+        // The caller bounds the wait; the flush keeps running for a retry to join.
         let mut watcher = register_result.into_watcher();
-        let result = ctx.downgrade_tasks.wait(&mut watcher, flush_timeout).await;
-
-        match result {
-            WaitResult::Timeout => DowngradeRegionReply {
-                region_id,
-                exists: true,
-                error: Some(InstructionError::legacy_internal_retryable(format!(
-                    "Flush region timeout, region: {region_id}, timeout: {:?}",
-                    flush_timeout
-                ))),
-                ..Default::default()
-            },
-            WaitResult::Finish(Ok(_)) => ctx.downgrade_to_follower_gracefully(region_id).await,
-            WaitResult::Finish(Err(err)) => DowngradeRegionReply {
+        match ctx.downgrade_tasks.wait_until_finish(&mut watcher).await {
+            Ok(_) => ctx.downgrade_to_follower_gracefully(region_id).await,
+            Err(err) => DowngradeRegionReply {
                 region_id,
                 exists: true,
                 error: Some(InstructionError::from_error(&err)),
@@ -164,17 +153,20 @@ impl InstructionHandler for DowngradeRegionsHandler {
                 let flush_timeout = downgrade_region.flush_timeout;
                 let downgrade = Self::handle_downgrade_region(ctx, downgrade_region);
                 // One bound, no shorter than the metasrv's, covers the flush and the change to
-                // Follower, so an abandoned downgrade frees what it holds.
+                // Follower, so an abandoned downgrade stops waiting for either.
                 let reply = match flush_timeout {
                     Some(timeout) => tokio::time::timeout(timeout, downgrade)
                         .await
-                        .unwrap_or_else(|_| DowngradeRegionReply {
+                        .unwrap_or_else(|_| {
+                            warn!("Downgrade region {region_id} timed out after {timeout:?}");
+                            DowngradeRegionReply {
                             region_id,
                             exists: true,
                             error: Some(InstructionError::legacy_internal_retryable(format!(
                                 "Downgrade region timeout, region: {region_id}, timeout: {timeout:?}"
                             ))),
                             ..Default::default()
+                        }
                         }),
                     None => downgrade.await,
                 };
@@ -247,6 +239,7 @@ mod tests {
     use std::time::Duration;
 
     use api::v1::Rows;
+    use common_error::ext::RetryHint;
     use common_meta::heartbeat::handler::{HandleControl, HeartbeatResponseHandler};
     use common_meta::heartbeat::mailbox::MessageMeta;
     use common_meta::instruction::{DowngradeRegion, Instruction};
@@ -824,22 +817,34 @@ mod tests {
         let kv_backend = Arc::new(MemoryKvBackend::new());
         let handler_context = HandlerContext::new_for_test(region_server, kv_backend);
 
-        let reply = tokio::time::timeout(
+        let downgrade = tokio::spawn(async move {
+            DowngradeRegionsHandler
+                .handle(
+                    &handler_context,
+                    vec![DowngradeRegion {
+                        region_id,
+                        flush_timeout: Some(Duration::from_secs(2)),
+                    }],
+                )
+                .await
+        });
+        // The change to Follower waits for the upload before the downgrade times out.
+        tokio::time::timeout(
             Duration::from_secs(10),
-            DowngradeRegionsHandler.handle(
-                &handler_context,
-                vec![DowngradeRegion {
-                    region_id,
-                    flush_timeout: Some(Duration::from_millis(200)),
-                }],
-            ),
+            log_store.wait_for_durability_waits(1),
         )
         .await
+        .unwrap()
         .unwrap();
+        assert!(!downgrade.is_finished());
+        let reply = tokio::time::timeout(Duration::from_secs(10), downgrade)
+            .await
+            .unwrap()
+            .unwrap();
         let reply = &reply.unwrap().expect_downgrade_regions_reply()[0];
         let error = reply.error.as_ref().unwrap();
+        assert_eq!(RetryHint::Retryable, error.retry_hint, "{error:?}");
         assert!(error.message.contains("timeout"), "{error:?}");
-        log_store.wait_for_durability_waits(1).await.unwrap();
         tokio::time::timeout(Duration::from_secs(10), async {
             while Arc::strong_count(&region) > references {
                 tokio::time::sleep(Duration::from_millis(10)).await;

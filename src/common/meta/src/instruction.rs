@@ -175,9 +175,10 @@ pub struct DowngradeRegionReply {
     pub exists: bool,
     /// Return error if any during the operation.
     pub error: Option<InstructionError>,
-    /// Whether rows that are not in the region's WAL, which a takeover would lose, may remain on
-    /// the region, so the migration rolls back instead; false means exactly that none remain.
-    /// Omitted from the serialized form when false.
+    /// Whether rows that a takeover may not recover from the WAL may remain on the region, so the
+    /// migration rolls back instead; false from a datanode that sets the field means exactly that
+    /// none remain. A datanode that predates the field never sets it, so the rollback protects
+    /// such rows only once datanodes are upgraded. Omitted from the serialized form when false.
     #[serde(default, skip_serializing_if = "store_api::is_false")]
     pub has_skip_wal_writes: bool,
 }
@@ -354,9 +355,9 @@ impl OpenRegion {
 pub struct DowngradeRegion {
     /// The [RegionId].
     pub region_id: RegionId,
-    /// The timeout of waiting for flush the region.
+    /// The timeout of the whole downgrade: the flush and the change to follower.
     ///
-    /// `None` stands for don't flush before downgrading the region.
+    /// `None` stands for don't flush before downgrading the region, with no timeout.
     #[serde(default)]
     pub flush_timeout: Option<Duration>,
 }

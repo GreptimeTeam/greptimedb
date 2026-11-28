@@ -1936,13 +1936,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 {
                     Ok(()) => {
                         let last_entry_id = region.version_control.current().last_entry_id;
-                        // Waiting after the region became a Follower loses nothing: writes are
-                        // already fenced, and a failed wait leaves it a Follower, which the
-                        // migration then takes over.
+                        // Read after writes are fenced, and reported only once it is durable.
                         let durable = match &durability_barrier {
                             Some(barrier) => tokio::select! {
                                 result = barrier.wait(last_entry_id) => Some(result),
-                                // Nobody waits for the reply any more.
                                 _ = sender.closed() => None,
                             },
                             None => Some(Ok(())),

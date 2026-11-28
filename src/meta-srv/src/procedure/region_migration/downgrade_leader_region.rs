@@ -1013,10 +1013,11 @@ mod tests {
                     error: error.clone(),
                     ..Default::default()
                 };
+                // A failed downgrade flush leaves the rows and reports its error with the flag.
                 let flagged = DowngradeRegionReply {
                     region_id: RegionId::new(1024, 2),
-                    last_entry_id: Some(1),
                     exists: true,
+                    error: Some(InstructionError::legacy_internal_retryable("flush failed")),
                     has_skip_wal_writes: true,
                     ..Default::default()
                 };
@@ -1037,7 +1038,10 @@ mod tests {
                 leader_states().await
             );
             let error = abort.next(&mut ctx, &procedure_ctx).await.unwrap_err();
-            assert!(error.to_string().contains("not in the WAL"), "{error}");
+            assert!(
+                error.to_string().contains("cannot recover from the WAL"),
+                "{error}"
+            );
         }
     }
 }

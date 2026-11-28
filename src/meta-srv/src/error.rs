@@ -378,7 +378,7 @@ pub enum Error {
     },
 
     #[snafu(display(
-        "Leader {} of region {} holds rows that are not in the WAL",
+        "Leader {} of region {} may hold rows its candidate cannot recover from the WAL",
         peer_id,
         region_id
     ))]
