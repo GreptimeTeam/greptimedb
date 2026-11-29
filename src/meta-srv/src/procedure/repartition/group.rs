@@ -34,7 +34,6 @@ use common_meta::key::datanode_table::{DatanodeTableValue, RegionInfo};
 use common_meta::key::table_route::TableRouteValue;
 use common_meta::key::{DeserializedValueWithBytes, TableMetadataManagerRef};
 use common_meta::lock_key::{CatalogLock, RegionLock, SchemaLock};
-use common_meta::node_manager::NodeManagerRef;
 use common_meta::peer::Peer;
 use common_meta::rpc::router::RegionRoute;
 use common_procedure::error::{FromJsonSnafu, ToJsonSnafu};
@@ -46,7 +45,6 @@ use common_telemetry::{error, info};
 use serde::{Deserialize, Serialize};
 use snafu::{OptionExt, ResultExt};
 use store_api::storage::{RegionId, TableId};
-use table::metadata::TableInfoRef;
 use uuid::Uuid;
 
 use crate::error::{self, Result};
@@ -166,11 +164,7 @@ struct RepartitionGroupDataOwned {
 impl RepartitionGroupProcedure {
     pub(crate) const TYPE_NAME: &'static str = "metasrv-procedure::RepartitionGroup";
 
-    pub fn new(
-        persistent_context: PersistentContext,
-        context: &repartition::Context,
-        unchecked_sparse_table: Option<TableInfoRef>,
-    ) -> Self {
+    pub fn new(persistent_context: PersistentContext, context: &repartition::Context) -> Self {
         let state = Box::new(RepartitionStart);
 
         Self {
@@ -182,11 +176,7 @@ impl RepartitionGroupProcedure {
                 mailbox: context.mailbox.clone(),
                 server_addr: context.server_addr.clone(),
                 start_time: Instant::now(),
-                volatile_ctx: VolatileContext {
-                    sparse_source_check: unchecked_sparse_table
-                        .map(|table| (context.node_manager.clone(), table)),
-                    ..Default::default()
-                },
+                volatile_ctx: VolatileContext::default(),
             },
         }
     }
@@ -302,10 +292,9 @@ pub struct Context {
     pub volatile_ctx: VolatileContext,
 }
 
-#[derive(Clone, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct VolatileContext {
     pub metrics: Metrics,
-    sparse_source_check: Option<(NodeManagerRef, TableInfoRef)>,
 }
 
 impl Context {

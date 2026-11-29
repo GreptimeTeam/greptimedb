@@ -58,6 +58,17 @@ pub struct Exemplar {
     pub labels: BTreeMap<String, String>,
 }
 
+impl Exemplar {
+    /// Computes the metric-engine series identifier from sorted `series_labels`.
+    pub fn tsid(&self) -> u64 {
+        TsidGenerator::from_sorted_tags(
+            self.series_labels
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str())),
+        )
+    }
+}
+
 /// Validated batch of exemplars kept in sparse normalized form through schema reconciliation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExemplarBatch {
@@ -135,7 +146,7 @@ impl ExemplarBatch {
         &self.sources
     }
 
-    pub fn distinct_tags(&self) -> &BTreeSet<String> {
+    pub(crate) fn distinct_tags(&self) -> &BTreeSet<String> {
         &self.distinct_tags
     }
 
@@ -294,12 +305,7 @@ impl ExemplarBatch {
                             exemplar.metric
                         ),
                     })?;
-                let tsid = TsidGenerator::from_sorted_tags(
-                    exemplar
-                        .series_labels
-                        .iter()
-                        .map(|(k, v)| (k.as_str(), v.as_str())),
-                );
+                let tsid = exemplar.tsid();
                 let timestamp = Timestamp::new_nanosecond(exemplar.timestamp)
                     .convert_to(target_unit)
                     .with_context(|| InvalidInsertRequestSnafu {
@@ -334,7 +340,8 @@ impl ExemplarBatch {
     }
 }
 
-fn is_reserved_exemplar_tag(name: &str) -> bool {
+/// Returns whether `name` collides with a reserved or internal column on the exemplar table.
+pub fn is_reserved_exemplar_tag(name: &str) -> bool {
     [
         greptime_timestamp(),
         greptime_value(),

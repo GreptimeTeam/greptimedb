@@ -234,7 +234,7 @@ impl OpenTelemetryProtocolHandler for Instance {
             ctx
         };
         let exemplar_rows = exemplars.len();
-        let exemplars = servers::exemplar::prepare(exemplars)?;
+        let exemplars = servers::exemplar::ExemplarBatch::try_new(exemplars)?;
         let total_rows = rows.checked_add(exemplar_rows).ok_or_else(|| {
             error::InvalidOtlpMetricInputSnafu {
                 reason: "combined metric and exemplar row count overflow",

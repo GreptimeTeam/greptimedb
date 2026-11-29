@@ -544,26 +544,6 @@ impl PromStoreProtocolHandler for Instance {
             .context(error::ExecuteGrpcQuerySnafu)
     }
 
-    async fn check_exemplar_sources(
-        &self,
-        sources: &std::collections::BTreeSet<String>,
-        ctx: QueryContextRef,
-    ) -> ServerResult<()> {
-        let targets = sources
-            .iter()
-            .map(|name| {
-                PermissionTableTarget::new(ctx.current_catalog(), ctx.current_schema(), name)
-            })
-            .collect();
-        self.check_table_permission(
-            &ctx,
-            PermissionReq::Action(PROM_STORE_WRITE),
-            PermissionTableTargets::resolved(targets),
-        )
-        .context(AuthSnafu)?;
-        Ok(())
-    }
-
     async fn write_exemplars_prepared(
         &self,
         exemplars: ExemplarBatch,
@@ -602,15 +582,19 @@ impl PromStoreProtocolHandler for Instance {
         if exemplars.is_empty() {
             return Ok(());
         }
-        let target = PermissionTableTarget::new(
+        let mut targets = Vec::with_capacity(1 + exemplars.sources().len());
+        targets.push(PermissionTableTarget::new(
             ctx.current_catalog(),
             ctx.current_schema(),
             METRICS_EXEMPLARS_TABLE,
-        );
+        ));
+        targets.extend(exemplars.sources().iter().map(|name| {
+            PermissionTableTarget::new(ctx.current_catalog(), ctx.current_schema(), name)
+        }));
         self.check_table_permission(
             &ctx,
             PermissionReq::Action(PROM_STORE_WRITE),
-            PermissionTableTargets::resolved(vec![target]),
+            PermissionTableTargets::resolved(targets),
         )
         .context(AuthSnafu)?;
         Ok(())

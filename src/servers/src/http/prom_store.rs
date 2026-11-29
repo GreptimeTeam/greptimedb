@@ -1150,13 +1150,6 @@ mod exemplar_accounting_tests {
         ) -> Result<()> {
             Ok(())
         }
-        async fn check_exemplar_sources(
-            &self,
-            _: &std::collections::BTreeSet<String>,
-            _: QueryContextRef,
-        ) -> Result<()> {
-            Ok(())
-        }
         async fn write_exemplars_prepared(
             &self,
             exemplars: operator::insert::ExemplarBatch,
@@ -1642,15 +1635,6 @@ mod tests {
             Ok(())
         }
 
-        // Intentionally inherit destination preflight even though source checks succeed.
-        async fn check_exemplar_sources(
-            &self,
-            _: &std::collections::BTreeSet<String>,
-            _: QueryContextRef,
-        ) -> Result<()> {
-            Ok(())
-        }
-
         async fn write_exemplars_prepared(
             &self,
             exemplars: operator::insert::ExemplarBatch,
@@ -1774,14 +1758,6 @@ mod tests {
                 crate::exemplar::estimated_row_bytes(std::iter::once(exemplars.exemplars()))
                     .unwrap();
             assert!(self.limiter.used_bytes() >= estimated as u64);
-            Ok(())
-        }
-
-        async fn check_exemplar_sources(
-            &self,
-            _: &std::collections::BTreeSet<String>,
-            _: QueryContextRef,
-        ) -> Result<()> {
             Ok(())
         }
 

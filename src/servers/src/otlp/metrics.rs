@@ -1654,7 +1654,7 @@ mod tests {
             conversion.exemplars[0].series_labels["defaulted_host"],
             "unknown"
         );
-        let exemplars = crate::exemplar::prepare(conversion.exemplars).unwrap();
+        let exemplars = crate::exemplar::ExemplarBatch::try_new(conversion.exemplars).unwrap();
         assert_eq!(exemplars.exemplars()[0].metric.as_ref(), "accepted");
         let descriptors = conversion.resource_info.unwrap();
         let rows = descriptors.inserts[0].rows.as_ref().unwrap();
@@ -3012,7 +3012,7 @@ mod tests {
                 ],
             };
             assert_eq!(conversion.exemplars.len(), expected.len(), "{mode}");
-            let exemplars = crate::exemplar::prepare(conversion.exemplars).unwrap();
+            let exemplars = crate::exemplar::ExemplarBatch::try_new(conversion.exemplars).unwrap();
             let mut actual = Vec::new();
             for exemplar in exemplars.exemplars() {
                 assert_eq!(exemplar.metric.as_ref(), "histogram_bucket");

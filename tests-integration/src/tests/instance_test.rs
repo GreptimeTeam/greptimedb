@@ -5069,7 +5069,7 @@ async fn test_exemplar_precreated_table_options(
 ) {
     use std::collections::BTreeMap;
 
-    use servers::exemplar::{Exemplar, prepare};
+    use servers::exemplar::{Exemplar, ExemplarBatch};
     use servers::query_handler::PromStoreProtocolHandler;
 
     use crate::standalone::GreptimeDbStandaloneBuilder;
@@ -5083,7 +5083,7 @@ async fn test_exemplar_precreated_table_options(
     execute_sql(frontend, &format!(
         "CREATE TABLE {METRICS_EXEMPLARS_TABLE} (__table_id INT UNSIGNED NOT NULL, __tsid BIGINT UNSIGNED NOT NULL, greptime_metric STRING, greptime_timestamp TIMESTAMP({precision}) TIME INDEX, greptime_value DOUBLE, greptime_exemplar_labels JSON2, PRIMARY KEY (__table_id, __tsid, greptime_metric)) ENGINE=mito WITH ('append_mode'='{append_mode}', 'primary_key_encoding'='{encoding}', 'compaction.type'='twcs')"
     )).await;
-    let request = prepare(vec![Exemplar {
+    let request = ExemplarBatch::try_new(vec![Exemplar {
         metric: "metric_source".into(),
         series_labels: BTreeMap::from([("job".into(), "api".into())]).into(),
         timestamp: 1_234_567_890,
@@ -5135,7 +5135,7 @@ async fn test_exemplar_precreated_table_options(
 async fn test_exemplar_source_identity_policy() {
     use std::collections::BTreeMap;
 
-    use servers::exemplar::{Exemplar, prepare};
+    use servers::exemplar::{Exemplar, ExemplarBatch};
     use servers::query_handler::PromStoreProtocolHandler;
 
     use crate::standalone::GreptimeDbStandaloneBuilder;
@@ -5145,7 +5145,7 @@ async fn test_exemplar_source_identity_policy() {
         .await;
     let frontend = instance.fe_instance();
     let request = |name: &str| {
-        prepare(vec![Exemplar {
+        ExemplarBatch::try_new(vec![Exemplar {
             metric: name.into(),
             series_labels: BTreeMap::from([("job".into(), "api".into())]).into(),
             timestamp: 1,
@@ -5193,7 +5193,7 @@ async fn test_exemplar_source_identity_policy() {
     execute_sql(frontend, create).await;
     let replacement = get_table(frontend, "metric_source").await.table_info();
     assert_ne!(source.table_id(), replacement.table_id());
-    let missing_tag_request = prepare(vec![Exemplar {
+    let missing_tag_request = ExemplarBatch::try_new(vec![Exemplar {
         metric: "metric_source".into(),
         series_labels: BTreeMap::from([
             ("job".into(), "api".into()),
@@ -5660,9 +5660,8 @@ async fn create_exemplar_source(frontend: &Arc<Instance>, schema: &str, name: &s
 async fn test_exemplar_source_tag_reconciliation() {
     use std::collections::BTreeMap;
 
-    use mito_codec::row_converter::TsidGenerator;
     use servers::exemplar::query::Query;
-    use servers::exemplar::{Exemplar, prepare};
+    use servers::exemplar::{Exemplar, ExemplarBatch};
     use servers::prometheus_handler::PrometheusHandler;
     use servers::query_handler::PromStoreProtocolHandler;
     use table::requests::AUTO_CREATE_TABLE_KEY;
@@ -5688,18 +5687,10 @@ async fn test_exemplar_source_tag_reconciliation() {
         exemplar("second", "second_only", "present"),
         exemplar("first", "later", "present"),
     ];
-    let requests = prepare(exemplars.clone()).unwrap();
+    let requests = ExemplarBatch::try_new(exemplars.clone()).unwrap();
     let tsids = exemplars
         .iter()
-        .map(|exemplar| {
-            TsidGenerator::from_sorted_tags(
-                exemplar
-                    .series_labels
-                    .iter()
-                    .map(|(name, value)| (name.as_str(), value.as_str())),
-            )
-            .to_string()
-        })
+        .map(|exemplar| exemplar.tsid().to_string())
         .collect::<Vec<_>>();
     frontend
         .write_exemplars_prepared(requests, QueryContext::arc())
@@ -5748,20 +5739,20 @@ async fn test_exemplar_source_tag_reconciliation() {
     let source = get_table(frontend, "first").await.table_info();
     let mut ctx = QueryContext::arc().fork();
     ctx.set_extension(AUTO_CREATE_TABLE_KEY, "false");
-    let blocked = prepare(vec![exemplar("first", "blocked", "present")]).unwrap();
+    let blocked = ExemplarBatch::try_new(vec![exemplar("first", "blocked", "present")]).unwrap();
     assert!(
         frontend
             .write_exemplars_prepared(blocked, Arc::new(ctx))
             .await
             .is_err()
     );
-    assert!(prepare(vec![exemplar("first", "__table_id", "present")]).is_err());
+    assert!(ExemplarBatch::try_new(vec![exemplar("first", "__table_id", "present")]).is_err());
     let after = get_table(frontend, "first").await.table_info();
     assert_eq!(source, after);
 
     execute_sql(frontend, "CREATE TABLE conflict_physical (ts TIMESTAMP TIME INDEX, occupied_field DOUBLE) ENGINE=metric WITH ('physical_metric_table'='')").await;
     execute_sql(frontend, "CREATE TABLE conflicting_source (ts TIMESTAMP TIME INDEX, occupied_field DOUBLE) ENGINE=metric WITH ('on_physical_table'='conflict_physical')").await;
-    let request = prepare(vec![exemplar(
+    let request = ExemplarBatch::try_new(vec![exemplar(
         "conflicting_source",
         "occupied_field",
         "present",
@@ -6430,7 +6421,7 @@ async fn test_exemplar_concurrent_ddl_and_precreated_contract() {
     use std::collections::BTreeMap;
 
     use servers::exemplar::query::Query;
-    use servers::exemplar::{Exemplar, prepare};
+    use servers::exemplar::{Exemplar, ExemplarBatch};
     use servers::prometheus_handler::PrometheusHandler;
     use servers::query_handler::PromStoreProtocolHandler;
 
@@ -6442,7 +6433,7 @@ async fn test_exemplar_concurrent_ddl_and_precreated_contract() {
     let frontend = instance.fe_instance();
     create_exemplar_source(frontend, "public", "concurrent").await;
     let request = |tag: String, timestamp: i64| {
-        prepare(vec![Exemplar {
+        ExemplarBatch::try_new(vec![Exemplar {
             metric: "concurrent".into(),
             series_labels: BTreeMap::from([(tag, "present".into())]).into(),
             timestamp,
@@ -6600,7 +6591,7 @@ async fn test_exemplar_precreated_precision_and_label_defaults(
     use frontend::service_config::BatcherOptions;
     use servers::batcher::BatchingProtocol;
     use servers::exemplar::query::Query;
-    use servers::exemplar::{Exemplar, prepare};
+    use servers::exemplar::{Exemplar, ExemplarBatch};
     use servers::prometheus_handler::PrometheusHandler;
     use servers::query_handler::PromStoreProtocolHandler;
     use table::requests::AUTO_CREATE_TABLE_KEY;
@@ -6640,7 +6631,7 @@ async fn test_exemplar_precreated_precision_and_label_defaults(
             ),
         )
         .await;
-        let request = prepare(vec![Exemplar {
+        let request = ExemplarBatch::try_new(vec![Exemplar {
             metric: "metric".into(),
             series_labels: BTreeMap::new().into(),
             timestamp: -1,
@@ -6687,7 +6678,7 @@ async fn test_exemplar_cross_schema_exact_identity() {
     use std::collections::BTreeMap;
 
     use servers::exemplar::query::Query;
-    use servers::exemplar::{Exemplar, prepare};
+    use servers::exemplar::{Exemplar, ExemplarBatch};
     use servers::prometheus_handler::PrometheusHandler;
     use servers::query_handler::PromStoreProtocolHandler;
 
@@ -6723,7 +6714,7 @@ async fn test_exemplar_cross_schema_exact_identity() {
                 })
             })
             .collect();
-        let requests = prepare(observations).unwrap();
+        let requests = ExemplarBatch::try_new(observations).unwrap();
         let ctx = Arc::new(QueryContext::with("greptime", schema));
         frontend
             .write_exemplars_prepared(requests, ctx)

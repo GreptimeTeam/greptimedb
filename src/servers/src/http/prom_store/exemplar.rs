@@ -56,11 +56,6 @@ impl Outcome {
     }
 }
 
-enum PreparedBatch {
-    Rows(RowInsertRequests),
-    Exemplars(ExemplarBatch),
-}
-
 enum PreparedWrite {
     Metric(PreparedMetricInserts),
     Rows(RowInsertRequests),
@@ -84,7 +79,7 @@ pub(super) async fn write(
             let mut source_failed = false;
             for (kind, ctx, batch) in writes {
                 match (kind != 2 && metric_engine, batch) {
-                    (true, PreparedBatch::Rows(request)) => {
+                    (true, PreparedWrite::Rows(request)) => {
                         let (pinned, other): (Vec<_>, Vec<_>) =
                             request.inserts.into_iter().partition(|request| {
                                 targets.contains(&(
@@ -115,11 +110,8 @@ pub(super) async fn write(
                             prepared.push((kind, ctx, result.map(PreparedWrite::Metric)));
                         }
                     }
-                    (_, PreparedBatch::Rows(request)) => {
-                        prepared.push((kind, ctx, Ok(PreparedWrite::Rows(request))));
-                    }
-                    (_, PreparedBatch::Exemplars(batch)) => {
-                        prepared.push((kind, ctx, Ok(PreparedWrite::Exemplars(batch))));
+                    (_, write) => {
+                        prepared.push((kind, ctx, Ok(write)));
                     }
                 }
             }
@@ -246,20 +238,19 @@ async fn prepare(
     exemplars: ExemplarRequests,
     ctx: QueryContextRef,
 ) -> Result<(
-    Vec<(usize, QueryContextRef, PreparedBatch)>,
+    Vec<(usize, QueryContextRef, PreparedWrite)>,
     HashSet<(String, String, String)>,
 )> {
-    let mut kinds = Vec::new();
-    let mut prepared = Vec::new();
+    let mut writes = Vec::new();
     let mut targets = HashSet::new();
     for (kind, batches) in [samples, histograms].into_iter().enumerate() {
         for (ctx, request) in batches {
             handler.pre_write(&request, ctx.clone()).await?;
-            kinds.push(kind);
             // Keep per-batch routing options when admitting database-wide totals.
-            prepared.push((
+            writes.push((
+                kind,
                 Arc::new(ctx.with_confirmed_writes()),
-                PreparedBatch::Rows(request),
+                PreparedWrite::Rows(request),
             ));
         }
     }
@@ -268,15 +259,10 @@ async fn prepare(
         if let Some(schema) = schema {
             target.set_current_schema(&schema);
         }
-        let batch = crate::exemplar::prepare(exemplars)?;
+        let batch = ExemplarBatch::try_new(exemplars)?;
         let target = Arc::new(target);
         handler.pre_write_exemplars(&batch, target.clone()).await?;
         let target = Arc::new(target.with_confirmed_writes());
-        if !batch.sources().is_empty() {
-            handler
-                .check_exemplar_sources(batch.sources(), target.clone())
-                .await?;
-        }
         targets.extend(batch.sources().iter().map(|name| {
             (
                 target.current_catalog().to_string(),
@@ -284,13 +270,12 @@ async fn prepare(
                 name.clone(),
             )
         }));
-        kinds.push(2);
-        prepared.push((target, PreparedBatch::Exemplars(batch)));
+        writes.push((2, target, PreparedWrite::Exemplars(batch)));
     }
-    let mut counts = Vec::with_capacity(prepared.len());
-    for (_, batch) in &prepared {
-        let count = match batch {
-            PreparedBatch::Rows(requests) => requests
+    let counts = writes
+        .iter()
+        .map(|(_, _, write)| match write {
+            PreparedWrite::Rows(requests) => requests
                 .inserts
                 .iter()
                 .filter_map(|r| r.rows.as_ref())
@@ -301,25 +286,20 @@ async fn prepare(
                         }
                         .build()
                     })
-                })?,
-            PreparedBatch::Exemplars(batch) => batch.len() as u64,
-        };
-        counts.push(count);
-    }
+                }),
+            PreparedWrite::Exemplars(batch) => Ok(batch.len() as u64),
+            PreparedWrite::Metric(_) => unreachable!(),
+        })
+        .collect::<Result<Vec<_>>>()?;
     operator::insert::admit_insert_row_counts(
-        prepared
+        writes
             .iter_mut()
             .zip(counts)
-            .map(|((ctx, _), count)| (ctx, count)),
+            .map(|((_, ctx, _), count)| (ctx, count)),
     )
     .await
     .map_err(BoxedError::new)
     .context(error::ExecuteGrpcQuerySnafu)?;
-    let writes = kinds
-        .into_iter()
-        .zip(prepared)
-        .map(|(kind, (ctx, batch))| (kind, ctx, batch))
-        .collect();
     Ok((writes, targets))
 }
 
@@ -471,6 +451,7 @@ mod tests {
                 .unwrap()
                 .push(format!("pre:{}", ctx.current_schema()));
             assert!(!exemplars.is_empty());
+            assert_eq!(exemplars.sources(), &BTreeSet::from(["metric".into()]));
             if self.deny_schema && ctx.current_schema() == "other" {
                 return error::InvalidPromRemoteRequestSnafu {
                     msg: "denied destination",
@@ -480,19 +461,6 @@ mod tests {
             if let Some(schema) = ctx.extension("resolved_schema") {
                 ctx.set_current_schema(schema);
             }
-            Ok(())
-        }
-
-        async fn check_exemplar_sources(
-            &self,
-            sources: &BTreeSet<String>,
-            ctx: QueryContextRef,
-        ) -> Result<()> {
-            assert_eq!(sources, &BTreeSet::from(["metric".into()]));
-            self.events
-                .lock()
-                .unwrap()
-                .push(format!("source:{}", ctx.current_schema()));
             Ok(())
         }
 
@@ -654,8 +622,9 @@ mod tests {
             assert!(ctx.confirmed_writes());
             assert_eq!(ctx.write_rows_to_admit("greptime", "tenant", 1), 0);
             match request {
-                PreparedBatch::Rows(request) => assert_eq!(request.inserts.len(), 1),
-                PreparedBatch::Exemplars(batch) => assert_eq!(batch.len(), 1),
+                PreparedWrite::Rows(request) => assert_eq!(request.inserts.len(), 1),
+                PreparedWrite::Exemplars(batch) => assert_eq!(batch.len(), 1),
+                PreparedWrite::Metric(_) => unreachable!(),
             }
         }
     }
@@ -1008,10 +977,7 @@ mod tests {
             } else {
                 assert_eq!(outcome.written, [1, 0, 0]);
                 assert_eq!(outcome.cost, 2);
-                assert_eq!(
-                    *events,
-                    ["pre:public", "pre:public", "source:public", "metric"]
-                );
+                assert_eq!(*events, ["pre:public", "pre:public", "metric"]);
             }
         }
     }

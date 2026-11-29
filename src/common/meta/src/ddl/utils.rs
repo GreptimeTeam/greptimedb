@@ -13,7 +13,8 @@
 // limitations under the License.
 
 pub(crate) mod raw_table_info;
-pub mod region_metadata_lister;
+#[allow(dead_code)]
+pub(crate) mod region_metadata_lister;
 pub(crate) mod table_id;
 pub(crate) mod table_info;
 

@@ -148,18 +148,6 @@ pub trait PromStoreProtocolHandler {
         self.write_exemplars_prepared(exemplars, ctx).await
     }
 
-    /// Authorizes source series, including inputs with no metric samples.
-    async fn check_exemplar_sources(
-        &self,
-        _sources: &std::collections::BTreeSet<String>,
-        _ctx: QueryContextRef,
-    ) -> Result<()> {
-        crate::error::NotSupportedSnafu {
-            feat: "exemplar source authorization",
-        }
-        .fail()
-    }
-
     async fn write_exemplars_prepared(
         &self,
         _exemplars: operator::insert::ExemplarBatch,
@@ -171,7 +159,7 @@ pub trait PromStoreProtocolHandler {
         .fail()
     }
 
-    /// Runs routing hooks and authorizes the resulting exemplar destination.
+    /// Runs routing hooks and authorizes both the exemplar destination and source metric tables.
     /// Handlers that accept exemplars must override this; [`Self::pre_write`] only sees metric rows.
     async fn pre_write_exemplars(
         &self,

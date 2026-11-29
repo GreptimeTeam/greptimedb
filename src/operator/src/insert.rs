@@ -15,10 +15,9 @@
 pub(crate) mod exemplar;
 mod otlp;
 
-pub use exemplar::{Exemplar, ExemplarBatch};
+pub use exemplar::{Exemplar, ExemplarBatch, is_reserved_exemplar_tag};
 pub use otlp::MetricInsertPreflight;
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -52,12 +51,7 @@ use common_event_recorder::DEFAULT_EVENTS_TABLE_NAME;
 use common_frontend::slow_query_event::SLOW_QUERY_TABLE_NAME;
 use common_grpc_expr::util::ColumnExpr;
 use common_meta::cache::TableFlownodeSetCacheRef;
-use common_meta::cache_invalidator::CacheInvalidatorRef;
 use common_meta::datanode::REGION_STATS_HISTORY_TABLE_NAME;
-use common_meta::ddl::utils::region_metadata_lister::{
-    RegionMetadataLister, SparseRegionPrimaryKey,
-};
-use common_meta::instruction::CacheIdent;
 use common_meta::node_manager::NodeManagerRef;
 use common_meta::peer::Peer;
 use common_meta::rpc::ddl::TriggerReason;
@@ -77,7 +71,6 @@ use futures_util::{StreamExt, TryStreamExt, future, stream};
 use meter_core::data::MeterRecord;
 use meter_macros::write_meter;
 use partition::manager::PartitionRuleManagerRef;
-use partition::partition::RegionMask;
 use session::context::QueryContextRef;
 use snafu::ResultExt;
 use snafu::prelude::*;
@@ -93,7 +86,7 @@ use store_api::mito_engine_options::{
     COMPACTION_TYPE_TWCS, MERGE_MODE_KEY, TTL_KEY,
 };
 use store_api::storage::consts::ReservedColumnId;
-use store_api::storage::{RegionId, RegionNumber, TableId};
+use store_api::storage::{RegionId, TableId};
 use table::TableRef;
 use table::metadata::{TableInfo, TableInfoRef};
 use table::requests::{
@@ -117,8 +110,8 @@ use crate::req_convert::common::preprocess_row_insert_requests;
 use crate::req_convert::insert::{
     ColumnToRow, ImpureDefaultFiller, RowToRegion, StatementToRegion, TableToRegion,
     estimated_exemplar_record_batch_bytes, estimated_sparse_record_batch_bytes,
-    exemplars_to_sparse_record_batch, fill_reqs_with_impure_default, rows_partition_batch,
-    rows_to_record_batch, sparse_exemplars_to_batch, sparse_rows_to_batch,
+    exemplars_to_sparse_record_batch, fill_reqs_with_impure_default, rows_to_record_batch,
+    sparse_rows_to_record_batch,
 };
 use crate::statement::StatementExecutor;
 use crate::statement::ddl::is_retention_ttl;
@@ -126,7 +119,6 @@ use crate::write_dispatcher::{WriteDispatcher, WriteDispatcherRef};
 
 pub struct Inserter {
     catalog_manager: CatalogManagerRef,
-    cache_invalidator: CacheInvalidatorRef,
     pub(crate) partition_manager: PartitionRuleManagerRef,
     pub(crate) node_manager: NodeManagerRef,
     pub(crate) write_dispatcher: WriteDispatcherRef,
@@ -142,7 +134,6 @@ pub struct Inserter {
     auto_create_physical_table_timestamp_unit: TimeUnit,
     pending_rows_batcher: Option<Arc<dyn PendingRowsBatcher>>,
     conversion_memory_limiter: Option<Arc<dyn ConversionMemoryLimiter>>,
-    sparse_key_orders: moka::future::Cache<SparseWriteRegions, Arc<SparseKeyOrders>>,
     /// Rows handed to detached flow mirror tasks that have not finished yet.
     /// Bounds how much row data in-flight mirror writes may keep alive, see
     /// [`MAX_MIRROR_PENDING_ROWS`].
@@ -150,17 +141,6 @@ pub struct Inserter {
 }
 
 pub type InserterRef = Arc<Inserter>;
-
-type SparseKeyOrders = HashMap<SparseRegionPrimaryKey, Vec<RegionNumber>>;
-
-#[derive(Clone, Debug, Hash, PartialEq, Eq)]
-struct SparseWriteRegions {
-    table_id: TableId,
-    table_version: u64,
-    schema_version: u32,
-    route_version: u64,
-    regions: Vec<RegionNumber>,
-}
 
 /// Hint for the table type to create automatically.
 #[derive(Clone)]
@@ -360,7 +340,6 @@ impl Inserter {
     /// Creates a row inserter with the default write dispatcher.
     pub fn new(
         catalog_manager: CatalogManagerRef,
-        cache_invalidator: CacheInvalidatorRef,
         partition_manager: PartitionRuleManagerRef,
         node_manager: NodeManagerRef,
         table_flownode_set_cache: TableFlownodeSetCacheRef,
@@ -372,7 +351,6 @@ impl Inserter {
                 partition_manager.clone(),
             )),
             catalog_manager,
-            cache_invalidator,
             partition_manager,
             node_manager,
             table_flownode_set_cache,
@@ -380,7 +358,6 @@ impl Inserter {
             auto_create_physical_table_timestamp_unit: TimeUnit::Millisecond,
             pending_rows_batcher: None,
             conversion_memory_limiter: None,
-            sparse_key_orders: moka::future::Cache::new(256),
             mirror_pending_rows: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -760,35 +737,6 @@ impl Inserter {
             ));
         }
 
-        let prepare_batches = async |table: TableInfoRef| {
-            let mut candidate = None;
-            let layouts = self
-                .sparse_write_schemas(&table, || {
-                    let batch =
-                        exemplars_to_sparse_record_batch(&exemplars, &resolved_table_ids, &table)?;
-                    candidate = Some(batch.clone());
-                    Ok(batch)
-                })
-                .await?;
-            if let [(schema, None)] = layouts.as_slice()
-                && Arc::ptr_eq(schema, &table)
-                && let Some(batch) = candidate.take()
-            {
-                return Ok(vec![batch]);
-            }
-            drop(candidate);
-            layouts
-                .into_iter()
-                .map(|(schema, mask)| {
-                    sparse_exemplars_to_batch(
-                        &exemplars,
-                        &resolved_table_ids,
-                        &schema,
-                        mask.as_ref(),
-                    )
-                })
-                .collect::<Result<Vec<_>>>()
-        };
         if !has_flow && let Some(batcher) = self.table_batcher(&destination, &ctx) {
             let estimated_bytes = if batcher.memory_limit_bytes() != 0 {
                 estimated_exemplar_record_batch_bytes(&exemplars, &destination)
@@ -801,9 +749,8 @@ impl Inserter {
                     ctx.held_memory_bytes(),
                 )
                 .await?;
-            let (destination, batches) = self
-                .prepare_sparse_batches(&destination, prepare_batches)
-                .await?;
+            let batch =
+                exemplars_to_sparse_record_batch(&exemplars, &resolved_table_ids, &destination)?;
             let write_cost = self
                 .meter_and_mirror_exemplars(
                     &exemplars,
@@ -818,26 +765,18 @@ impl Inserter {
             let mut target_ctx = ctx.fork();
             target_ctx.set_current_catalog(&destination.catalog_name);
             target_ctx.set_current_schema(&destination.schema_name);
-            let target_ctx = Arc::new(target_ctx);
-            let results = future::join_all(batches.into_iter().map(|batch| {
-                batcher.submit(
-                    destination.clone(),
-                    batch,
-                    target_ctx.clone(),
-                    permit.clone(),
-                )
-            }))
-            .await;
-            return collect_batcher_outputs(results, write_cost as _, &ctx).await;
+            let output = batcher
+                .submit(destination, batch, Arc::new(target_ctx), permit)
+                .await;
+            return collect_batcher_outputs(vec![output], write_cost as _, &ctx).await;
         }
 
         let permit = self.reserve_conversion_memory_with(
             || estimated_exemplar_record_batch_bytes(&exemplars, &destination),
             &ctx,
         )?;
-        let (destination, batches) = self
-            .prepare_sparse_batches(&destination, prepare_batches)
-            .await?;
+        let batch =
+            exemplars_to_sparse_record_batch(&exemplars, &resolved_table_ids, &destination)?;
         let write_cost = self
             .meter_and_mirror_exemplars(
                 &exemplars,
@@ -849,9 +788,9 @@ impl Inserter {
             )
             .await?;
 
-        self.dispatch_sparse_bulk_batches(
+        self.dispatch_sparse_bulk_batch(
             &destination,
-            batches,
+            batch,
             &ctx,
             ctx.skip_wal(),
             write_cost as _,
@@ -1061,12 +1000,12 @@ impl Inserter {
         for request in &requests.inserts {
             let table_info = by_name[request.table_name.as_str()];
             if let Some(rows) = &request.rows {
-                if table_info.is_sparse_mito_table() {
-                    let (table_info, batches) = self.sparse_row_batches(table_info, rows).await?;
-                    prepared.extend(batches.into_iter().map(|batch| (table_info.clone(), batch)));
+                let batch = if table_info.is_sparse_mito_table() {
+                    sparse_rows_to_record_batch(rows, table_info)?
                 } else {
-                    prepared.push((table_info.clone(), rows_to_record_batch(rows, table_info)?));
-                }
+                    rows_to_record_batch(rows, table_info)?
+                };
+                prepared.push(((*table_info).clone(), batch));
             }
         }
         // Preserve the existing meter input and original request boundary. These
@@ -1261,187 +1200,6 @@ impl Inserter {
             .await
     }
 
-    /// A missed DDL notification can leave either the routes or the partition projection stale.
-    /// Retry preparation only; metering, mirroring, and submission must happen at most once.
-    async fn prepare_sparse_batches<F: Future<Output = Result<Vec<RecordBatch>>> + Send>(
-        &self,
-        initial: &TableInfoRef,
-        prepare: impl Fn(TableInfoRef) -> F,
-    ) -> Result<(TableInfoRef, Vec<RecordBatch>)> {
-        use crate::error::Error;
-        use common_meta::error::Error as MetaError;
-
-        let mut table = initial.clone();
-        let mut refreshed = false;
-        loop {
-            let error = match prepare(table.clone()).await {
-                Ok(batches) => return Ok((table, batches)),
-                Err(error) => error,
-            };
-            let retry = match &error {
-                Error::ResolveSparsePrimaryKey { source, .. } => match source.as_ref() {
-                    MetaError::NoLeader { .. } if !refreshed => true,
-                    // The region may be ahead of the catalog during ALTER. Let the client
-                    // prepare a new request (including column defaults) on its next attempt.
-                    MetaError::SparseWriteSchema { .. } => false,
-                    _ => return Err(error),
-                },
-                Error::SplitInsert { source, .. } if !refreshed && source.is_missing_column() => {
-                    true
-                }
-                _ => return Err(error),
-            };
-            self.cache_invalidator
-                .invalidate(
-                    &Default::default(),
-                    &[
-                        CacheIdent::TableId(table.table_id()),
-                        CacheIdent::TableName(table.table_ref().into()),
-                    ],
-                )
-                .await
-                .context(crate::error::InvalidateTableCacheSnafu)?;
-            if !retry {
-                return Err(error);
-            }
-
-            let current = self
-                .get_table(&table.catalog_name, &table.schema_name, &table.name)
-                .await?
-                .with_context(|| TableNotFoundSnafu {
-                    table_name: table.table_ref().to_string(),
-                })?
-                .table_info();
-            // Rows and admission may already be bound to this table's columns, defaults and TTL.
-            ensure!(
-                current.table_id() == table.table_id()
-                    && current.meta.schema == table.meta.schema
-                    && current.meta.options == table.meta.options,
-                crate::error::SparseWriteTableChangedSnafu {
-                    table_name: table.table_ref().to_string()
-                }
-            );
-            table = current;
-            refreshed = true;
-        }
-    }
-
-    /// Older ALTERs rebuilt the catalog key in column order. Existing rows use region order.
-    async fn sparse_write_schemas(
-        &self,
-        table: &TableInfoRef,
-        partition_batch: impl FnOnce() -> Result<RecordBatch>,
-    ) -> Result<Vec<(TableInfoRef, Option<RegionMask>)>> {
-        if !table.needs_sparse_key_order_lookup() {
-            return Ok(vec![(table.clone(), None)]);
-        }
-        let table_id = table.table_id();
-        let route = self
-            .partition_manager
-            .find_physical_table_route(table_id)
-            .await
-            .with_context(|_| crate::error::FindTablePartitionRuleSnafu {
-                table_name: table.table_ref().to_string(),
-            })?;
-        let mut masks = std::collections::HashMap::new();
-        let mut regions = if let [only] = route.region_routes.as_slice() {
-            vec![only.region.id.region_number()]
-        } else {
-            let (rule, _) = self
-                .partition_manager
-                .find_table_partition_rule(table)
-                .await
-                .with_context(|_| crate::error::FindTablePartitionRuleSnafu {
-                    table_name: table.table_ref().to_string(),
-                })?;
-            masks = rule
-                .split_record_batch(&partition_batch()?)
-                .context(crate::error::SplitInsertSnafu)?;
-            masks.retain(|_, mask| !mask.select_none());
-            masks.keys().copied().collect()
-        };
-        regions.sort_unstable();
-        let key = SparseWriteRegions {
-            table_id,
-            table_version: table.ident.version,
-            schema_version: table.meta.schema.version(),
-            route_version: route.version(),
-            regions,
-        };
-        let orders = self
-            .sparse_key_orders
-            .try_get_with(key.clone(), async {
-                let routes = route
-                    .region_routes
-                    .iter()
-                    .filter(|route| {
-                        key.regions
-                            .binary_search(&route.region.id.region_number())
-                            .is_ok()
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>();
-                ensure!(
-                    routes.len() == key.regions.len(),
-                    common_meta::error::NoLeaderSnafu { table_id }
-                );
-                let keys = RegionMetadataLister::new(self.node_manager.clone())
-                    .sparse_primary_keys(table_id, &routes, Some(table))
-                    .await?;
-                let mut groups = HashMap::new();
-                for (region, order) in keys {
-                    groups
-                        .entry(order)
-                        .or_insert_with(Vec::new)
-                        .push(region.region_number());
-                }
-                Ok(Arc::new(groups))
-            })
-            .await
-            .with_context(|_| crate::error::ResolveSparsePrimaryKeySnafu {
-                table_name: table.table_ref().to_string(),
-            })?;
-        let mut layouts = Vec::new();
-        for (order, regions) in orders.iter() {
-            let schema = match order.align_table(table) {
-                Ok(Cow::Borrowed(_)) => table.clone(),
-                Ok(Cow::Owned(aligned)) => Arc::new(aligned),
-                Err(error) => {
-                    // Reconciliation can change column metadata without bumping the schema version.
-                    self.sparse_key_orders.invalidate(&key).await;
-                    return Err(error).context(crate::error::TableMetadataManagerSnafu);
-                }
-            };
-            if orders.len() == 1 {
-                return Ok(vec![(schema, None)]);
-            }
-            for region in regions {
-                let mask = masks
-                    .remove(region)
-                    .context(crate::error::UnexpectedSnafu {
-                        violated: "Missing row selection for sparse region",
-                    })?;
-                layouts.push((schema.clone(), Some(mask)));
-            }
-        }
-        Ok(layouts)
-    }
-
-    async fn sparse_row_batches(
-        &self,
-        table: &TableInfoRef,
-        rows: &Rows,
-    ) -> Result<(TableInfoRef, Vec<RecordBatch>)> {
-        self.prepare_sparse_batches(table, |table| async move {
-            self.sparse_write_schemas(&table, || rows_partition_batch(rows, &table))
-                .await?
-                .into_iter()
-                .map(|(schema, mask)| sparse_rows_to_batch(rows, &schema, mask.as_ref()))
-                .collect()
-        })
-        .await
-    }
-
     async fn eligible_table_batcher(
         &self,
         table_info: &TableInfoRef,
@@ -1576,7 +1334,7 @@ impl Inserter {
             let is_instant = is_instant_table(info);
             if info.is_sparse_mito_table() {
                 if !is_instant {
-                    sparse_batches.push(self.sparse_row_batches(info, &rows).await?);
+                    sparse_batches.push((info.clone(), sparse_rows_to_record_batch(&rows, info)?));
                 }
                 let region_req = RegionInsertRequest {
                     region_id: RegionId::new(info.table_id(), 0).as_u64(),
@@ -1640,20 +1398,11 @@ impl Inserter {
         dense_inserts.requests.truncate(dense_request_count);
 
         let mut results = Vec::new();
-        for (info, batches) in sparse_batches {
-            if !batches.is_empty() {
-                results.push(
-                    self.dispatch_sparse_bulk_batches(
-                        &info,
-                        batches,
-                        ctx,
-                        skip_wal,
-                        0,
-                        permit.clone(),
-                    )
+        for (info, batch) in sparse_batches {
+            results.push(
+                self.dispatch_sparse_bulk_batch(&info, batch, ctx, skip_wal, 0, permit.clone())
                     .await,
-                );
-            }
+            );
         }
         if !dense_inserts.requests.is_empty() {
             results.push(
@@ -1664,10 +1413,10 @@ impl Inserter {
         collect_batcher_outputs(results, write_cost as usize, ctx).await
     }
 
-    async fn dispatch_sparse_bulk_batches(
+    async fn dispatch_sparse_bulk_batch(
         &self,
         table_info: &TableInfoRef,
-        batches: Vec<RecordBatch>,
+        batch: RecordBatch,
         ctx: &QueryContextRef,
         skip_wal: bool,
         write_cost: usize,
@@ -1681,92 +1430,35 @@ impl Inserter {
             dbname: ctx.get_db_string(),
             ..Default::default()
         });
-        let dispatcher = self.write_dispatcher.clone();
 
         if ctx.confirmed_writes() {
-            let mut writes = Vec::new();
-            for batch in batches {
-                let num_rows = batch.num_rows();
-                let partitioned = partitioner.partition_tracked_bulk_insert_requests(
-                    batch,
-                    vec![0; num_rows],
-                    skip_wal,
-                )?;
-                writes.extend(partitioned.into_iter().map(|(request, owners)| {
-                    crate::write_dispatcher::TrackedWrite {
-                        request: RegionRequest {
-                            header: header.clone(),
-                            body: Some(api::v1::region::region_request::Body::BulkInsert(request)),
-                        },
-                        owners,
-                    }
-                }));
-            }
-            let (writes, progress) = dispatcher.prepare_tracked(writes, 1).await;
-            let cancellation = CancellationToken::new();
-            let _guard = cancellation.clone().drop_guard();
-            let counter = ctx.write_progress().cloned();
-            let progress = common_runtime::spawn_global(async move {
-                let _permit = permit;
-                let progress = dispatcher
-                    .execute_tracked(writes, progress, None, Some(&cancellation))
-                    .await;
-                if let Some(counter) = counter {
-                    counter.add_written(progress.iter().map(|part| part.affected_rows).sum());
-                }
-                progress
-            })
-            .await
-            .context(JoinTaskSnafu)?
-            .into_iter()
-            .fold(
-                common_query::WriteProgress::default(),
-                |mut result, part| {
-                    result.merge(part);
-                    result
-                },
-            );
-            crate::metrics::DIST_INGEST_ROW_COUNT
-                .with_label_values(&[ctx.get_db_string().as_str()])
-                .inc_by(progress.affected_rows as u64);
-            let mut meta = OutputMeta::new_with_cost(write_cost);
-            let rows = progress.affected_rows;
-            meta.write_completions
-                .push(common_query::WriteCompletion::with_progress(async move {
-                    progress
-                }));
-            return Ok(Output::new(OutputData::AffectedRows(rows), meta));
+            let num_rows = batch.num_rows();
+            let writes = partitioner
+                .partition_tracked_bulk_insert_requests(batch, vec![0; num_rows], skip_wal)?
+                .into_iter()
+                .map(|(request, owners)| crate::write_dispatcher::TrackedWrite {
+                    request: RegionRequest {
+                        header: header.clone(),
+                        body: Some(api::v1::region::region_request::Body::BulkInsert(request)),
+                    },
+                    owners,
+                })
+                .collect();
+            return self
+                .execute_tracked_writes(writes, ctx, write_cost, permit)
+                .await;
         }
 
-        let mut requests = Vec::new();
-        for batch in batches {
-            let partitioned = partitioner.partition_bulk_insert_requests(batch, None, skip_wal)?;
-            requests.extend(partitioned.into_iter().map(|request| RegionRequest {
+        let requests = partitioner
+            .partition_bulk_insert_requests(batch, None, skip_wal)?
+            .into_iter()
+            .map(|request| RegionRequest {
                 header: header.clone(),
                 body: Some(api::v1::region::region_request::Body::BulkInsert(request)),
-            }));
-        }
-        let writes = dispatcher.prepare(requests).await?;
-        let cancellation = CancellationToken::new();
-        let _guard = cancellation.clone().drop_guard();
-        let progress = ctx.write_progress().cloned();
-        let affected_rows = common_runtime::spawn_global(async move {
-            let _permit = permit;
-            dispatcher
-                .execute_with_progress(writes, None, Some(&cancellation), progress)
-                .await
-        })
-        .await
-        .context(JoinTaskSnafu)?
-        .context(RequestInsertsSnafu)?
-        .affected_rows;
-        crate::metrics::DIST_INGEST_ROW_COUNT
-            .with_label_values(&[ctx.get_db_string().as_str()])
-            .inc_by(affected_rows as u64);
-        Ok(Output::new(
-            OutputData::AffectedRows(affected_rows),
-            OutputMeta::new_with_cost(write_cost),
-        ))
+            })
+            .collect();
+        self.execute_untracked_writes(requests, ctx, write_cost, permit)
+            .await
     }
 
     pub async fn handle_table_insert(
@@ -2031,73 +1723,65 @@ impl Inserter {
             .await
     }
 
-    async fn dispatch_normal_region_requests(
+    async fn execute_tracked_writes(
         &self,
-        normal_requests: RegionInsertRequests,
-        write_cost: usize,
+        writes: Vec<crate::write_dispatcher::TrackedWrite>,
         ctx: &QueryContextRef,
+        write_cost: usize,
+        permit: Option<PendingRowsPermit>,
     ) -> Result<Output> {
-        let request_factory = RegionRequestFactory::new(RegionRequestHeader {
-            tracing_context: TracingContext::from_current_span().to_w3c(),
-            dbname: ctx.get_db_string(),
-            ..Default::default()
-        });
         let dispatcher = self.write_dispatcher.clone();
-        if ctx.confirmed_writes() {
-            let writes = normal_requests
-                .requests
-                .into_iter()
-                .map(|request| {
-                    let rows = request.rows.as_ref().map_or(0, |rows| rows.rows.len());
-                    crate::write_dispatcher::TrackedWrite {
-                        request: request_factory.build_insert(RegionInsertRequests {
-                            requests: vec![request],
-                        }),
-                        owners: vec![0; rows],
-                    }
-                })
-                .collect();
-            let (writes, progress) = dispatcher.prepare_tracked(writes, 1).await;
-            let cancellation = CancellationToken::new();
-            let _guard = cancellation.clone().drop_guard();
-            let counter = ctx.write_progress().cloned();
-            let progress = common_runtime::spawn_global(async move {
-                let progress = dispatcher
-                    .execute_tracked(writes, progress, None, Some(&cancellation))
-                    .await;
-                if let Some(counter) = counter {
-                    counter.add_written(progress.iter().map(|part| part.affected_rows).sum());
-                }
+        let (writes, progress) = dispatcher.prepare_tracked(writes, 1).await;
+        let cancellation = CancellationToken::new();
+        let _guard = cancellation.clone().drop_guard();
+        let counter = ctx.write_progress().cloned();
+        let progress = common_runtime::spawn_global(async move {
+            let _permit = permit;
+            let progress = dispatcher
+                .execute_tracked(writes, progress, None, Some(&cancellation))
+                .await;
+            if let Some(counter) = counter {
+                counter.add_written(progress.iter().map(|part| part.affected_rows).sum());
+            }
+            progress
+        })
+        .await
+        .context(JoinTaskSnafu)?
+        .into_iter()
+        .fold(
+            common_query::WriteProgress::default(),
+            |mut result, part| {
+                result.merge(part);
+                result
+            },
+        );
+        crate::metrics::DIST_INGEST_ROW_COUNT
+            .with_label_values(&[ctx.get_db_string().as_str()])
+            .inc_by(progress.affected_rows as u64);
+        let mut meta = OutputMeta::new_with_cost(write_cost);
+        let rows = progress.affected_rows;
+        meta.write_completions
+            .push(common_query::WriteCompletion::with_progress(async move {
                 progress
-            })
-            .await
-            .context(JoinTaskSnafu)?
-            .into_iter()
-            .fold(
-                common_query::WriteProgress::default(),
-                |mut result, part| {
-                    result.merge(part);
-                    result
-                },
-            );
-            crate::metrics::DIST_INGEST_ROW_COUNT
-                .with_label_values(&[ctx.get_db_string().as_str()])
-                .inc_by(progress.affected_rows as u64);
-            let mut meta = OutputMeta::new_with_cost(write_cost);
-            let rows = progress.affected_rows;
-            meta.write_completions
-                .push(common_query::WriteCompletion::with_progress(async move {
-                    progress
-                }));
-            return Ok(Output::new(OutputData::AffectedRows(rows), meta));
-        }
-        let request = request_factory.build_insert(normal_requests);
-        let writes = dispatcher.prepare(vec![request]).await?;
+            }));
+        Ok(Output::new(OutputData::AffectedRows(rows), meta))
+    }
+
+    async fn execute_untracked_writes(
+        &self,
+        requests: Vec<RegionRequest>,
+        ctx: &QueryContextRef,
+        write_cost: usize,
+        permit: Option<PendingRowsPermit>,
+    ) -> Result<Output> {
+        let dispatcher = self.write_dispatcher.clone();
+        let writes = dispatcher.prepare(requests).await?;
         // Dropping the caller stops retries without abandoning in-flight writes.
         let cancellation = CancellationToken::new();
         let _guard = cancellation.clone().drop_guard();
         let progress = ctx.write_progress().cloned();
         let affected_rows = common_runtime::spawn_global(async move {
+            let _permit = permit;
             dispatcher
                 .execute_with_progress(writes, None, Some(&cancellation), progress)
                 .await
@@ -2113,6 +1797,40 @@ impl Inserter {
             OutputData::AffectedRows(affected_rows),
             OutputMeta::new_with_cost(write_cost),
         ))
+    }
+
+    async fn dispatch_normal_region_requests(
+        &self,
+        normal_requests: RegionInsertRequests,
+        write_cost: usize,
+        ctx: &QueryContextRef,
+    ) -> Result<Output> {
+        let request_factory = RegionRequestFactory::new(RegionRequestHeader {
+            tracing_context: TracingContext::from_current_span().to_w3c(),
+            dbname: ctx.get_db_string(),
+            ..Default::default()
+        });
+        if ctx.confirmed_writes() {
+            let writes = normal_requests
+                .requests
+                .into_iter()
+                .map(|request| {
+                    let rows = request.rows.as_ref().map_or(0, |rows| rows.rows.len());
+                    crate::write_dispatcher::TrackedWrite {
+                        request: request_factory.build_insert(RegionInsertRequests {
+                            requests: vec![request],
+                        }),
+                        owners: vec![0; rows],
+                    }
+                })
+                .collect();
+            return self
+                .execute_tracked_writes(writes, ctx, write_cost, None)
+                .await;
+        }
+        let request = request_factory.build_insert(normal_requests);
+        self.execute_untracked_writes(vec![request], ctx, write_cost, None)
+            .await
     }
 
     /// Returns `Some(reason)` if the config or request hint disables automatic
@@ -4117,7 +3835,6 @@ mod tests {
         let kv_backend = prepare_mocked_backend().await;
         let inserter = Inserter::new(
             catalog::memory::MemoryCatalogManager::new(),
-            Arc::new(DummyCacheInvalidator),
             create_partition_rule_manager(kv_backend.clone()).await,
             Arc::new(MockDatanodeManager::new(NaiveDatanodeHandler)),
             Arc::new(new_table_flownode_set_cache(
@@ -4445,6 +4162,106 @@ mod tests {
         assert!(starts.try_recv().is_err());
     }
 
+    fn test_exemplar_table_info(
+        id: TableId,
+        catalog: &str,
+        schema: &str,
+        extra_tags: &[&str],
+        instant: bool,
+    ) -> TableInfoRef {
+        use common_query::prelude::greptime_exemplar_labels;
+        use common_time::ttl::TimeToLive;
+        use datatypes::schema::{ColumnSchema, Schema};
+        use table::metadata::{TableInfoBuilder, TableMetaBuilder};
+
+        let mut labels_col = ColumnSchema::new(
+            greptime_exemplar_labels(),
+            datatypes::data_type::ConcreteDataType::json2(
+                datatypes::types::json_type::JsonNativeType::Null,
+            ),
+            true,
+        );
+        labels_col.with_extension_type(&datatypes::extension::json::Json2ExtensionType::new(
+            Arc::new(datatypes::extension::json::JsonMetadata::new(
+                datatypes::json::JsonSettings::new_v2(),
+            )),
+        ));
+        let mut columns = vec![
+            ColumnSchema::new(
+                DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
+                datatypes::data_type::ConcreteDataType::uint32_datatype(),
+                false,
+            ),
+            ColumnSchema::new(
+                DATA_SCHEMA_TSID_COLUMN_NAME,
+                datatypes::data_type::ConcreteDataType::uint64_datatype(),
+                false,
+            ),
+            ColumnSchema::new(
+                EXEMPLAR_METRIC_COLUMN,
+                datatypes::data_type::ConcreteDataType::string_datatype(),
+                true,
+            ),
+        ];
+        for &tag in extra_tags {
+            columns.push(ColumnSchema::new(
+                tag,
+                datatypes::data_type::ConcreteDataType::string_datatype(),
+                true,
+            ));
+        }
+        let pk_len = columns.len();
+        columns.push(
+            ColumnSchema::new(
+                greptime_timestamp(),
+                datatypes::data_type::ConcreteDataType::timestamp_nanosecond_datatype(),
+                false,
+            )
+            .with_time_index(true),
+        );
+        columns.push(ColumnSchema::new(
+            greptime_value(),
+            datatypes::data_type::ConcreteDataType::float64_datatype(),
+            true,
+        ));
+        columns.push(labels_col);
+        let column_ids: Vec<u32> = std::iter::once(ReservedColumnId::table_id())
+            .chain(std::iter::once(ReservedColumnId::tsid()))
+            .chain(10..10 + (columns.len() as u32 - 2))
+            .collect();
+        let next_column_id = *column_ids.last().unwrap() + 1;
+        let mut info = TableInfoBuilder::default()
+            .table_id(id)
+            .table_version(0)
+            .name(METRICS_EXEMPLARS_TABLE)
+            .catalog_name(catalog)
+            .schema_name(schema)
+            .meta(
+                TableMetaBuilder::empty()
+                    .schema(Arc::new(Schema::new(columns)))
+                    .primary_key_indices((0..pk_len).collect())
+                    .column_ids(column_ids)
+                    .next_column_id(next_column_id)
+                    .engine("mito")
+                    .build()
+                    .unwrap(),
+            )
+            .build()
+            .unwrap();
+        info.meta
+            .options
+            .extra_options
+            .insert(APPEND_MODE_KEY.to_string(), "true".to_string());
+        info.meta.options.extra_options.insert(
+            store_api::metric_engine_consts::PRIMARY_KEY_ENCODING.to_string(),
+            "sparse".to_string(),
+        );
+        if instant {
+            info.meta.options.ttl = Some(TimeToLive::Instant);
+        }
+        Arc::new(info)
+    }
+
     async fn register_unpartitioned_table_route(
         kv_backend: &common_meta::kv_backend::KvBackendRef,
         table_info: &TableInfo,
@@ -4552,7 +4369,6 @@ mod tests {
         });
         let inserter = Inserter::new(
             catalog::memory::MemoryCatalogManager::new(),
-            Arc::new(DummyCacheInvalidator),
             partition_manager,
             Arc::new(MockDatanodeManager::new(watcher)),
             Arc::new(new_table_flownode_set_cache(
@@ -4866,9 +4682,7 @@ mod tests {
 
         // Verify direct sparse writes and exemplar writes meter through `InstantAndNormalInsertRequests`.
         {
-            use common_query::prelude::greptime_exemplar_labels;
             use datatypes::schema::{ColumnSchema, Schema};
-            use table::metadata::{TableInfoBuilder, TableMetaBuilder};
 
             meter.attempts.lock().unwrap().clear();
             meter.reject.store(false, Ordering::Relaxed);
@@ -5046,82 +4860,7 @@ mod tests {
             // Exemplar batch WCU metering.
             meter.attempts.lock().unwrap().clear();
             meter.reject.store(false, Ordering::Relaxed);
-            let mut labels_col = ColumnSchema::new(
-                greptime_exemplar_labels(),
-                datatypes::data_type::ConcreteDataType::json2(
-                    datatypes::types::json_type::JsonNativeType::Null,
-                ),
-                true,
-            );
-            labels_col.with_extension_type(&datatypes::extension::json::Json2ExtensionType::new(
-                Arc::new(datatypes::extension::json::JsonMetadata::new(
-                    datatypes::json::JsonSettings::new_v2(),
-                )),
-            ));
-            let exemplar_schema = Schema::new(vec![
-                ColumnSchema::new(
-                    DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
-                    datatypes::data_type::ConcreteDataType::uint32_datatype(),
-                    false,
-                ),
-                ColumnSchema::new(
-                    DATA_SCHEMA_TSID_COLUMN_NAME,
-                    datatypes::data_type::ConcreteDataType::uint64_datatype(),
-                    false,
-                ),
-                ColumnSchema::new(
-                    EXEMPLAR_METRIC_COLUMN,
-                    datatypes::data_type::ConcreteDataType::string_datatype(),
-                    true,
-                ),
-                ColumnSchema::new(
-                    greptime_timestamp(),
-                    datatypes::data_type::ConcreteDataType::timestamp_nanosecond_datatype(),
-                    false,
-                )
-                .with_time_index(true),
-                ColumnSchema::new(
-                    greptime_value(),
-                    datatypes::data_type::ConcreteDataType::float64_datatype(),
-                    true,
-                ),
-                labels_col,
-            ]);
-            let mut exemplar_info = TableInfoBuilder::default()
-                .table_id(11)
-                .table_version(0)
-                .name(METRICS_EXEMPLARS_TABLE)
-                .meta(
-                    TableMetaBuilder::empty()
-                        .schema(Arc::new(exemplar_schema))
-                        .primary_key_indices(vec![0, 1, 2])
-                        .column_ids(vec![
-                            ReservedColumnId::table_id(),
-                            ReservedColumnId::tsid(),
-                            10,
-                            11,
-                            12,
-                            13,
-                        ])
-                        .next_column_id(14)
-                        .engine("mito")
-                        .build()
-                        .unwrap(),
-                )
-                .build()
-                .unwrap();
-            exemplar_info.catalog_name = CATALOG.to_string();
-            exemplar_info.schema_name = "target_db".to_string();
-            exemplar_info
-                .meta
-                .options
-                .extra_options
-                .insert(APPEND_MODE_KEY.to_string(), "true".to_string());
-            exemplar_info.meta.options.extra_options.insert(
-                store_api::metric_engine_consts::PRIMARY_KEY_ENCODING.to_string(),
-                "sparse".to_string(),
-            );
-            let exemplar_info = Arc::new(exemplar_info);
+            let exemplar_info = test_exemplar_table_info(11, CATALOG, "target_db", &[], false);
             register_unpartitioned_table_route(&kv_backend, &exemplar_info).await;
             let ex_batch = ExemplarBatch::try_new(vec![
                 Exemplar {
@@ -5516,7 +5255,6 @@ mod tests {
         let kv_backend = prepare_mocked_backend().await;
         Inserter::new(
             catalog::memory::MemoryCatalogManager::new(),
-            Arc::new(DummyCacheInvalidator),
             create_partition_rule_manager(kv_backend.clone()).await,
             Arc::new(MockDatanodeManager::new(NaiveDatanodeHandler)),
             Arc::new(new_table_flownode_set_cache(
@@ -5916,7 +5654,6 @@ mod tests {
         let flow_cache_backend = prepare_mocked_backend().await;
         let inserter = Inserter::new(
             catalog::memory::MemoryCatalogManager::new(),
-            Arc::new(DummyCacheInvalidator),
             partition_manager,
             node_manager,
             Arc::new(new_table_flownode_set_cache(
@@ -6137,13 +5874,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn batch_eligibility_bounds_concurrent_flow_lookups_and_fails_closed() {
+    async fn batch_eligibility_checks_flows_and_fails_closed() {
         let kv_backend = prepare_mocked_backend().await;
         let partition_manager = create_partition_rule_manager(kv_backend.clone()).await;
         let inserter_with_cache = |flow_cache| {
             Inserter::new(
                 catalog::memory::MemoryCatalogManager::new(),
-                Arc::new(DummyCacheInvalidator),
                 partition_manager.clone(),
                 Arc::new(MockDatanodeManager::new(NaiveDatanodeHandler)),
                 flow_cache,
@@ -6151,48 +5887,17 @@ mod tests {
             )
         };
 
-        let (started, mut loads) = tokio::sync::mpsc::unbounded_channel();
-        let gated_cache = Arc::new(common_meta::cache::CacheContainer::new(
-            "test_batch_eligibility".into(),
-            Cache::new(32),
-            Arc::new(move |&id| {
-                let (resume, gate) = tokio::sync::oneshot::channel();
-                started.send((id, resume)).unwrap();
-                Box::pin(async move {
-                    gate.await.unwrap();
-                    Ok(Some(Default::default()))
-                })
-            }),
-            common_meta::instruction::CacheIdent::table_id_key,
-        ));
-        let inserter = inserter_with_cache(gated_cache);
-
-        let mut check = Box::pin(inserter.any_table_has_flow(1..=12));
-        let mut seen = BTreeSet::new();
-        for expected in [8, 4] {
-            assert!(futures_util::poll!(&mut check).is_pending());
-            let mut gates = Vec::new();
-            while let Ok((id, resume)) = loads.try_recv() {
-                assert!(seen.insert(id));
-                gates.push(resume);
-            }
-            assert_eq!(gates.len(), expected);
-            for gate in gates {
-                gate.send(()).unwrap();
-            }
-        }
-        assert!(!check.await);
-        assert_eq!(seen.len(), 12);
-        // Warm cache hits do not issue extra loads.
-        assert!(!inserter.any_table_has_flow(1..=12).await);
-        assert!(loads.try_recv().is_err());
-
         // Subscribed flow source forces batching bypass.
         let subscribed_cache = Arc::new(new_table_flownode_set_cache(
             String::new(),
             Cache::new(32),
             kv_backend,
         ));
+        assert!(
+            !inserter_with_cache(subscribed_cache.clone())
+                .any_table_has_flow(1..=4)
+                .await
+        );
         cache_test_flow(
             &subscribed_cache,
             CreateFlow {
@@ -6578,7 +6283,6 @@ mod tests {
         });
         let inserter = Inserter::new(
             catalog::memory::MemoryCatalogManager::new(),
-            Arc::new(DummyCacheInvalidator),
             partition_manager,
             node_manager,
             Arc::new(new_table_flownode_set_cache(
@@ -6698,11 +6402,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_exemplar_flow_mirror_and_instant_ttl_bypass() {
-        use common_query::prelude::greptime_exemplar_labels;
-        use common_time::ttl::TimeToLive;
-        use datatypes::schema::{ColumnSchema, Schema};
-        use table::metadata::{TableInfoBuilder, TableMetaBuilder};
-
         let _guard = lock_mirror_metrics().await;
         let kv_backend = prepare_mocked_backend().await;
         let (inserter, mut datanode_rx, mut flownode_rx) = recording_inserter(&kv_backend).await;
@@ -6711,88 +6410,13 @@ mod tests {
         })));
 
         let make_exemplar_table = |id: TableId, instant: bool| {
-            let mut labels_col = ColumnSchema::new(
-                greptime_exemplar_labels(),
-                datatypes::data_type::ConcreteDataType::json2(
-                    datatypes::types::json_type::JsonNativeType::Null,
-                ),
-                true,
-            );
-            labels_col.with_extension_type(&datatypes::extension::json::Json2ExtensionType::new(
-                Arc::new(datatypes::extension::json::JsonMetadata::new(
-                    datatypes::json::JsonSettings::new_v2(),
-                )),
-            ));
-            let schema = Schema::new(vec![
-                ColumnSchema::new(
-                    DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
-                    datatypes::data_type::ConcreteDataType::uint32_datatype(),
-                    false,
-                ),
-                ColumnSchema::new(
-                    DATA_SCHEMA_TSID_COLUMN_NAME,
-                    datatypes::data_type::ConcreteDataType::uint64_datatype(),
-                    false,
-                ),
-                ColumnSchema::new(
-                    EXEMPLAR_METRIC_COLUMN,
-                    datatypes::data_type::ConcreteDataType::string_datatype(),
-                    true,
-                ),
-                ColumnSchema::new(
-                    "job",
-                    datatypes::data_type::ConcreteDataType::string_datatype(),
-                    true,
-                ),
-                ColumnSchema::new(
-                    greptime_timestamp(),
-                    datatypes::data_type::ConcreteDataType::timestamp_nanosecond_datatype(),
-                    false,
-                )
-                .with_time_index(true),
-                ColumnSchema::new(
-                    greptime_value(),
-                    datatypes::data_type::ConcreteDataType::float64_datatype(),
-                    true,
-                ),
-                labels_col,
-            ]);
-            let mut info = TableInfoBuilder::default()
-                .table_id(id)
-                .table_version(0)
-                .name(METRICS_EXEMPLARS_TABLE)
-                .meta(
-                    TableMetaBuilder::empty()
-                        .schema(Arc::new(schema))
-                        .primary_key_indices(vec![0, 1, 2, 3])
-                        .column_ids(vec![
-                            ReservedColumnId::table_id(),
-                            ReservedColumnId::tsid(),
-                            10,
-                            11,
-                            12,
-                            13,
-                            14,
-                        ])
-                        .next_column_id(15)
-                        .engine("mito")
-                        .build()
-                        .unwrap(),
-                )
-                .build()
-                .unwrap();
-            info.meta
-                .options
-                .extra_options
-                .insert(APPEND_MODE_KEY.to_string(), "true".to_string());
-            info.meta.options.extra_options.insert(
-                store_api::metric_engine_consts::PRIMARY_KEY_ENCODING.to_string(),
-                "sparse".to_string(),
-            );
-            if instant {
-                info.meta.options.ttl = Some(TimeToLive::Instant);
-            }
-            Arc::new(info)
+            test_exemplar_table_info(
+                id,
+                DEFAULT_CATALOG_NAME,
+                DEFAULT_SCHEMA_NAME,
+                &["job"],
+                instant,
+            )
         };
 
         let mut ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);

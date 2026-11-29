@@ -18,7 +18,7 @@ use api::v1::value::ValueData;
 use api::v1::{JsonValue, Rows, json_value};
 use arrow::datatypes::DataType;
 use arrow_schema::extension::ExtensionType;
-use common_query::prelude::{EXEMPLAR_METRIC_COLUMN, greptime_exemplar_labels, greptime_value};
+use common_query::prelude::{greptime_exemplar_labels, greptime_value};
 use datatypes::extension::json::Json2ExtensionType;
 use datatypes::json::value::JsonVariant;
 use datatypes::json::{JSON2_DEFAULT_MAX_AUTO_EXPANDED_PATHS, JsonSettings};
@@ -51,8 +51,8 @@ pub(crate) fn estimated_record_batch_bytes(rows: &Rows, table: &TableInfo) -> Op
     estimate_rows_record_batch_bytes(rows, table, false)
 }
 
-/// Estimates Arrow conversion bytes for an ordinary sparse table written as `__primary_key`,
-/// retained partition primary-key columns, and non-tag columns.
+/// Estimates Arrow conversion bytes for an ordinary sparse table written as `__primary_key`
+/// and non-tag columns.
 pub(crate) fn estimated_sparse_record_batch_bytes(rows: &Rows, table: &TableInfo) -> Option<usize> {
     estimate_rows_record_batch_bytes(rows, table, true)
 }
@@ -92,11 +92,6 @@ fn estimate_rows_record_batch_bytes(rows: &Rows, table: &TableInfo, sparse: bool
     let row_count = rows.rows.len();
     let pk_set: HashSet<usize> = if sparse {
         table.meta.primary_key_indices.iter().copied().collect()
-    } else {
-        HashSet::new()
-    };
-    let partition_set: HashSet<usize> = if sparse {
-        table.meta.partition_key_indices.iter().copied().collect()
     } else {
         HashSet::new()
     };
@@ -157,9 +152,7 @@ fn estimate_rows_record_batch_bytes(rows: &Rows, table: &TableInfo, sparse: bool
                     .checked_add(values.payload.checked_mul(2)?)?;
                 pk_scratch = pk_scratch.checked_add(values.scratch)?;
             }
-            if !partition_set.contains(&index) {
-                continue;
-            }
+            continue;
         }
 
         let extension = column.extension_type::<Json2ExtensionType>().ok()?;
@@ -208,32 +201,6 @@ pub(crate) fn estimated_exemplar_record_batch_bytes(
     let ts_idx = schema.timestamp_index();
     let val_idx = schema.column_index_by_name(greptime_value());
     let labels_idx = schema.column_index_by_name(greptime_exemplar_labels());
-    let mut seen_partition = HashSet::new();
-    let mut partition_columns = Vec::new();
-    for &idx in &meta.partition_key_indices {
-        if Some(idx) == ts_idx
-            || Some(idx) == val_idx
-            || Some(idx) == labels_idx
-            || !meta.primary_key_indices.contains(&idx)
-            || !seen_partition.insert(idx)
-        {
-            continue;
-        }
-        let column = schema.column_schemas().get(idx)?;
-        let field = arrow_schema.fields().get(idx)?;
-        let col_id = meta.column_ids.get(idx).copied();
-        let is_metric = column.name == EXEMPLAR_METRIC_COLUMN;
-        let is_active_tag = !is_reserved_sparse_column(column, col_id)
-            && !is_metric
-            && exemplars.distinct_tags().contains(column.name.as_str());
-        partition_columns.push((
-            column,
-            field,
-            is_metric,
-            is_active_tag,
-            ValueSize::default(),
-        ));
-    }
 
     let mut pk_encoded_bytes = 0usize;
     let mut label_values = ValueSize::default();
@@ -247,15 +214,6 @@ pub(crate) fn estimated_exemplar_record_batch_bytes(
             pk_encoded_bytes = pk_encoded_bytes
                 .checked_add(SPARSE_PK_TAG_OVERHEAD_BYTES)?
                 .checked_add(value.len().checked_mul(2)?)?;
-        }
-        for (column, _, is_metric, is_active_tag, part_values) in &mut partition_columns {
-            if *is_metric {
-                part_values.payload(exemplar.metric.len())?;
-            } else if *is_active_tag
-                && let Some(value) = exemplar.series_labels.get(column.name.as_str())
-            {
-                part_values.payload(value.len())?;
-            }
         }
         label_values.scratch = label_values.scratch.checked_add(VALUE_SCRATCH_BYTES)?;
         for (k, v) in &exemplar.labels {
@@ -311,24 +269,6 @@ pub(crate) fn estimated_exemplar_record_batch_bytes(
             field.size(),
             settings,
             &label_values,
-        )?)?;
-    }
-    for (column, field, is_metric, is_active_tag, mut part_values) in partition_columns {
-        if !is_metric
-            && !is_active_tag
-            && let Some(ColumnDefaultConstraint::Value(value)) = column.default_constraint()
-        {
-            part_values.default_value(value)?;
-            part_values.payload = part_values.payload.checked_mul(row_count)?;
-            part_values.items = part_values.items.checked_mul(row_count)?;
-            part_values.scratch = part_values.scratch.checked_mul(row_count)?;
-        }
-        total = total.checked_add(estimate_column_arrow_bytes(
-            field.data_type(),
-            row_count,
-            field.size(),
-            None,
-            &part_values,
         )?)?;
     }
     Some(total)

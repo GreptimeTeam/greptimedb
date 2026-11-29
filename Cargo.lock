@@ -15564,7 +15564,6 @@ dependencies = [
  "loki-proto",
  "meta-client",
  "meta-srv",
- "mito-codec",
  "mito2",
  "mysql_async",
  "object-store",

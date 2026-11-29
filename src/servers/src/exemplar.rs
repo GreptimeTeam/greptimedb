@@ -18,16 +18,10 @@ pub mod query;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use common_query::prelude::{
-    EXEMPLAR_METRIC_COLUMN, greptime_exemplar_labels, greptime_timestamp, greptime_value,
-};
 use datatypes::json;
+use operator::insert::is_reserved_exemplar_tag;
 pub use operator::insert::{Exemplar, ExemplarBatch};
 use snafu::{OptionExt, ensure};
-use store_api::metric_engine_consts::{
-    DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME,
-};
-use store_api::storage::consts::is_internal_column;
 
 use crate::error::{InvalidPromRemoteRequestSnafu, Result};
 
@@ -90,16 +84,7 @@ where
             );
         } else {
             ensure!(
-                ![
-                    greptime_timestamp(),
-                    greptime_value(),
-                    EXEMPLAR_METRIC_COLUMN,
-                    greptime_exemplar_labels(),
-                    DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
-                    DATA_SCHEMA_TSID_COLUMN_NAME,
-                ]
-                .contains(&name.as_str())
-                    && !is_internal_column(&name),
+                !is_reserved_exemplar_tag(&name),
                 InvalidPromRemoteRequestSnafu {
                     msg: format!("inherited exemplar label collides with reserved column: {name}"),
                 }
@@ -136,14 +121,13 @@ pub fn timestamp_from_millis(timestamp: i64) -> Result<i64> {
         })
 }
 
-/// Validates exemplar observations into a sparse [`ExemplarBatch`].
-pub fn prepare(exemplars: Vec<Exemplar>) -> Result<ExemplarBatch> {
-    Ok(ExemplarBatch::try_new(exemplars)?)
-}
-
 #[cfg(test)]
 mod tests {
+    use common_query::prelude::{EXEMPLAR_METRIC_COLUMN, greptime_exemplar_labels};
     use metric_engine::row_modifier::TsidGenerator;
+    use store_api::metric_engine_consts::{
+        DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME,
+    };
 
     use super::*;
     use crate::prom_remote_write::validation::validate_label_name;
@@ -212,19 +196,9 @@ mod tests {
         let mut other = exemplar.clone();
         other.metric = "memory".into();
         other.labels.insert("trace_id".into(), "b".into());
-        let batch = prepare(vec![exemplar, other]).unwrap();
+        let batch = ExemplarBatch::try_new(vec![exemplar, other]).unwrap();
         assert_eq!(batch.sources().len(), 2);
-        let tsids: Vec<u64> = batch
-            .exemplars()
-            .iter()
-            .map(|e| {
-                TsidGenerator::from_sorted_tags(
-                    e.series_labels
-                        .iter()
-                        .map(|(name, value)| (name.as_str(), value.as_str())),
-                )
-            })
-            .collect();
+        let tsids: Vec<u64> = batch.exemplars().iter().map(Exemplar::tsid).collect();
         let expected = TsidGenerator::from_sorted_tags([("job", "api")].into_iter());
         assert_eq!(tsids, vec![expected, expected]);
     }

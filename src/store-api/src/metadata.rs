@@ -329,7 +329,7 @@ impl RegionMetadata {
     }
 
     /// ALTER appends tags. A writer using the earlier key can omit only a NULL-default suffix.
-    pub fn sparse_key_prefix_for_write(&self, width: usize) -> Result<&[ColumnId]> {
+    fn sparse_key_prefix_for_write(&self, width: usize) -> Result<&[ColumnId]> {
         let changed = || SparseKeySchemaChangedSnafu {
             region_id: self.region_id,
             write_width: width,
@@ -1377,7 +1377,7 @@ impl ErrorExt for MetadataError {
 
     fn retry_hint(&self) -> RetryHint {
         match self {
-            Self::SparseKeySchemaChanged { .. } => RetryHint::Retryable,
+            Self::SparseKeySchemaChanged { .. } => RetryHint::RetryAfterRouteRefresh,
             _ => RetryHint::NonRetryable,
         }
     }
@@ -1545,7 +1545,7 @@ mod test {
         let mismatch = metadata
             .check_sparse_key_order(&format!("{table_id},1,{tsid}"))
             .unwrap_err();
-        assert_eq!(mismatch.retry_hint(), RetryHint::Retryable);
+        assert_eq!(mismatch.retry_hint(), RetryHint::RetryAfterRouteRefresh);
         let json = serde_json::to_string(&metadata).unwrap();
         assert_eq!(
             metadata,
