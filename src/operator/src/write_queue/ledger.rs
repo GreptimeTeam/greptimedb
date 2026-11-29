@@ -17,24 +17,42 @@ use std::sync::{Arc, Mutex};
 
 use crate::write_queue::lock;
 
-/// Fixed overhead charged for the record and its queue ownership.
+/// Estimated fixed overhead charged for the record and its queue bookkeeping.
 const PER_RECORD_OVERHEAD: u64 = 256;
 
-/// Fixed overhead charged while a caller can still wait for completion.
+/// Estimated fixed overhead charged while a caller can still wait for
+/// completion. Covers the completion entry, including its terminal settlement
+/// and the instant at which that settlement was recorded.
 const PER_COMPLETION_OVERHEAD: u64 = 128;
 
 /// Why a candidate record was not admitted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RejectReason {
+    /// The queue is closed.
     Closed,
+    /// The queue is draining, or the record is not eligible for admission.
     Unavailable,
+    /// The record budget is exhausted by already-admitted records.
     FullRecords,
+    /// The byte budget is exhausted by already-retained charges.
     FullBytes,
+    /// The whole record charge cannot fit the byte budget even in an empty
+    /// ledger.
     RecordTooLarge,
+    /// The record's retained footprint cannot be measured.
     Unmeasurable,
 }
 
-/// Tracks retained bytes and records for the process-local write queue.
+/// Tracks the estimated retained charge of the process-local write queue.
+///
+/// The byte budget bounds an estimate of retained allocations, not process
+/// RSS: a record is charged its exclusive payload bytes plus fixed per-record
+/// and per-completion overheads, and an allocation shared by several records
+/// is charged once through the guard they share.
+///
+/// The record budget counts an admitted record until its record-slot charge is
+/// released, including a record whose payload is already gone while a caller
+/// still holds its completion handle. Clones share one accounting state.
 #[derive(Clone)]
 pub struct MemoryLedger {
     max_bytes: u64,
@@ -48,10 +66,11 @@ struct LedgerState {
     retained_records: u64,
 }
 
-/// Releases one ledger charge when the last owner drops it.
+/// Holds one reservation in a [`MemoryLedger`] and releases it when dropped.
 #[derive(Debug)]
 pub struct ChargeGuard {
     ledger: Arc<Mutex<LedgerState>>,
+    /// Taken by the drop path, so the reservation is returned exactly once.
     charge: Option<Charge>,
 }
 
@@ -63,8 +82,11 @@ enum Charge {
 
 /// Charges acquired atomically for one record publication.
 pub(crate) struct AdmissionCharges {
+    /// Exclusive payload bytes plus the per-record overhead.
     pub payload: ChargeGuard,
+    /// The per-completion overhead held for the completion observer.
     pub completion: ChargeGuard,
+    /// The charge for one admitted record.
     pub record_slot: ChargeGuard,
 }
 
@@ -109,13 +131,15 @@ impl MemoryLedger {
         let payload_bytes = exclusive_bytes
             .checked_add(PER_RECORD_OVERHEAD)
             .ok_or(RejectReason::RecordTooLarge)?;
-        if payload_bytes > self.max_bytes {
+        let total_bytes = payload_bytes
+            .checked_add(PER_COMPLETION_OVERHEAD)
+            .ok_or(RejectReason::RecordTooLarge)?;
+        // A record that cannot fit in an empty ledger is too large; a record
+        // that fits alone can only be rejected by the current retained usage.
+        if total_bytes > self.max_bytes {
             return Err(RejectReason::RecordTooLarge);
         }
 
-        let total_bytes = payload_bytes
-            .checked_add(PER_COMPLETION_OVERHEAD)
-            .ok_or(RejectReason::FullBytes)?;
         let mut state = lock(&self.state);
         let retained_records = state
             .retained_records
@@ -154,6 +178,11 @@ impl MemoryLedger {
         lock(&self.state).retained_records
     }
 
+    /// Returns whether `guard` charges this ledger.
+    pub(crate) fn owns(&self, guard: &ChargeGuard) -> bool {
+        Arc::ptr_eq(&self.state, &guard.ledger)
+    }
+
     fn charge(&self, charge: Charge) -> ChargeGuard {
         ChargeGuard {
             ledger: Arc::clone(&self.state),
@@ -171,7 +200,7 @@ impl ChargeGuard {
         }
     }
 
-    /// Releases this charge explicitly.
+    /// Releases this charge explicitly; equivalent to dropping the guard.
     pub fn release(self) {
         drop(self);
     }

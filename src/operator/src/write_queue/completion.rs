@@ -35,21 +35,43 @@ pub enum CompletionError {
 pub enum CompletionWait {
     Applied,
     NonApplied(FinalSettlement),
+    /// The deadline passed without a settlement recorded before it. The record
+    /// is not cancelled.
     Timeout,
 }
 
 /// The single terminal settlement observed by all waiters for one entry.
+///
+/// The time at which the settlement was recorded decides whether it counts as
+/// observed before a waiter's deadline; the time at which a waiter happens to
+/// be scheduled does not. The instant is sampled while the entry's state lock
+/// is held, so it is the logical linearization point of the settlement.
+#[derive(Debug, Clone, Copy)]
+struct CompletionState {
+    settlement: FinalSettlement,
+    settled_at: Instant,
+}
+
+/// The completion state shared by the queue owner and every observer of one
+/// record.
+///
+/// Settlement is published once; waiters only observe it. The charges are held
+/// by [`CompletionHandle`], not by this entry.
 pub(crate) struct CompletionEntry {
-    state: Mutex<Option<FinalSettlement>>,
+    state: Mutex<Option<CompletionState>>,
     notify: Notify,
 }
 
-/// Keeps one caller attached to a record's completion state.
+/// Keeps one observer attached to a record's completion state.
+///
+/// Settlement is published once by the queue owner; a handle only observes it
+/// and never cancels the record.
 pub struct CompletionHandle {
     entry: Arc<CompletionEntry>,
-    /// Keeps the record slot charged while the caller can still wait.
+    /// Keeps the record slot charged until the handle is dropped.
     _record_slot: Arc<ChargeGuard>,
-    /// Keeps the completion state charged until the caller detaches.
+    /// Keeps the completion state charged until the handle is dropped or
+    /// detached.
     _completion_charge: ChargeGuard,
 }
 
@@ -62,14 +84,71 @@ impl CompletionEntry {
     }
 
     pub(crate) fn settle(&self, settlement: FinalSettlement) -> Result<(), CompletionError> {
+        self.store(settlement, None)
+    }
+
+    /// Records a settlement at an explicit time. Tests use this to model
+    /// settlements that were recorded before or after a waiter's deadline
+    /// without sleeping.
+    #[cfg(test)]
+    pub(crate) fn settle_at(
+        &self,
+        settlement: FinalSettlement,
+        settled_at: Instant,
+    ) -> Result<(), CompletionError> {
+        self.store(settlement, Some(settled_at))
+    }
+
+    /// Publishes the single terminal state. The settlement instant is sampled
+    /// while the state lock is held, so the recorded time and the published
+    /// settlement become visible to waiters together. A second call returns
+    /// [`CompletionError::AlreadySettled`] and leaves the original state
+    /// unchanged.
+    fn store(
+        &self,
+        settlement: FinalSettlement,
+        settled_at: Option<Instant>,
+    ) -> Result<(), CompletionError> {
         let mut state = lock(&self.state);
         if state.is_some() {
             return Err(CompletionError::AlreadySettled);
         }
-        *state = Some(settlement);
+        let settled_at = settled_at.unwrap_or_else(Instant::now);
+        *state = Some(CompletionState {
+            settlement,
+            settled_at,
+        });
         drop(state);
         self.notify.notify_waiters();
         Ok(())
+    }
+
+    /// Classifies the entry against `deadline`, or returns `None` while the
+    /// caller should keep waiting.
+    ///
+    /// The state read and the deadline check happen under the same lock that
+    /// serializes settlement publication. A settlement visible to this read is
+    /// classified by its recorded time; a settlement published later samples
+    /// its time after this check, so it cannot be mistaken for a timely one.
+    fn observe(&self, deadline: Instant) -> Option<CompletionWait> {
+        let state = lock(&self.state);
+        if let Some(settled) = *state {
+            return Some(if settled.settled_at < deadline {
+                match settled.settlement {
+                    FinalSettlement::Applied => CompletionWait::Applied,
+                    other => CompletionWait::NonApplied(other),
+                }
+            } else {
+                CompletionWait::Timeout
+            });
+        }
+
+        // Still holding the lock: no settlement exists at this instant, so any
+        // later one is recorded after this clock reading.
+        if Instant::now() >= deadline {
+            return Some(CompletionWait::Timeout);
+        }
+        None
     }
 }
 
@@ -87,28 +166,25 @@ impl CompletionHandle {
     }
 
     /// Waits for the record's settlement without cancelling the record.
+    ///
+    /// A settlement counts as observed only if it was recorded strictly before
+    /// `deadline`. Both the notification and the timer arm re-check the entry,
+    /// so whichever arm wakes first cannot discard an already recorded
+    /// settlement.
     pub async fn wait(&self, deadline: Instant) -> CompletionWait {
         loop {
             let notified = self.entry.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
 
-            let settlement = *lock(&self.entry.state);
-            if let Some(settlement) = settlement {
-                return match settlement {
-                    FinalSettlement::Applied => CompletionWait::Applied,
-                    other => CompletionWait::NonApplied(other),
-                };
-            }
-
-            if Instant::now() >= deadline {
-                return CompletionWait::Timeout;
+            if let Some(wait) = self.entry.observe(deadline) {
+                return wait;
             }
 
             let sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
             tokio::select! {
                 _ = notified.as_mut() => {}
-                _ = sleep => return CompletionWait::Timeout,
+                _ = sleep => {}
             }
         }
     }

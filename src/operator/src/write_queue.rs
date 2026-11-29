@@ -12,11 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Process-local write retry queue core.
+//! Core of the process-local retry queue for failed region write requests.
 //!
-//! This module provides the record shape, bounded ledger, admission boundary,
-//! and completion/settlement foundations. Replay execution, RPC transport,
-//! capture, and Frontend integration are added by later PRs.
+//! A queued record retains its original region request and the planning-time
+//! state needed to replay it. [`Admission::publish`] charges the retained
+//! footprint against a [`MemoryLedger`] before the record becomes visible to
+//! replay, and each charge is released when its last holder drops it. Replay
+//! execution, RPC transport, capture, and Frontend integration are added by
+//! later PRs.
 
 mod admission;
 mod completion;
@@ -39,6 +42,10 @@ pub use record::{
 pub use settlement::{FinalSettlement, GiveUpReason, SettlementEvidence, final_settlement};
 pub use state::{QueueState, QueueStateError, RecordState, RecordStateError};
 
+/// Locks a queue mutex, recovering from poison.
+///
+/// The guarded values are lifecycle states and counters; a panic in one lock
+/// holder must not make the queue permanently unusable for every later caller.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }

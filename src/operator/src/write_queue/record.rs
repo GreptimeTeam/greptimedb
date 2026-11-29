@@ -24,13 +24,18 @@ use common_meta::peer::Peer;
 use datatypes::schema::ColumnSchema;
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::storage::{ColumnId, RegionId};
-use table::metadata::{TableId, TableIdent};
+use table::metadata::TableIdent;
 
 use crate::write_dispatcher::WriteAttribution;
 use crate::write_queue::ledger::ChargeGuard;
 use crate::write_queue::state::{RecordState, RecordStateError};
 
-/// Identifies one queued record for the lifetime of the frontend process.
+/// Identifies one queued record for the lifetime of the admission that
+/// assigned it and that admission's clones.
+///
+/// Independently constructed admissions do not share the id counter, so ids
+/// assigned by separate admissions are not guaranteed to be unique, even when
+/// those admissions share one ledger.
 pub type EntryId = u64;
 
 /// The first-round outcome that makes a region request eligible for the queue.
@@ -82,7 +87,8 @@ pub struct ColumnCompatibility {
 /// Planning-time schema and route identity retained for same-region replay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompatibilitySidecar {
-    /// The table identity observed at planning time.
+    /// The authoritative planning-time table identity. Admission requires its
+    /// table id to match the record's [`Record::region_id`].
     pub table: TableIdent,
     /// The route version used to build the original region request.
     pub route_version: u64,
@@ -93,6 +99,8 @@ pub struct CompatibilitySidecar {
 }
 
 /// A charge reserved by the ledger and possibly shared by several records.
+///
+/// The charge is released when the last clone of the guard is dropped.
 pub type SharedCharge = Arc<ChargeGuard>;
 
 /// The retained-charge estimate supplied when a record is constructed.
@@ -102,7 +110,8 @@ pub enum RecordCharge {
     Measured {
         /// Retained bytes owned exclusively by this record.
         exclusive_bytes: u64,
-        /// Guards for allocations shared with other queue records.
+        /// Guards for allocations shared with other queue records. Every guard
+        /// must belong to the ledger used by the admitting `Admission`.
         shared: Vec<SharedCharge>,
     },
     /// The payload cannot be measured safely; admission must fail closed.
@@ -122,8 +131,6 @@ impl RecordCharge {
 
 /// One original region request and the state needed to replay it.
 pub struct Record {
-    /// The table that owns the region.
-    pub table_id: TableId,
     /// The region targeted by the retained request.
     pub region_id: RegionId,
     /// The peer that received the original attempt.
@@ -147,10 +154,16 @@ pub struct Record {
     /// The monotonic time at which the retry window starts. `Record::new` writes
     /// a provisional value; `Admission::publish` resets it at admission.
     pub admitted_at: Instant,
-    /// The absolute deadline after which no replay may be authorized.
+    /// The absolute deadline after which no replay may be authorized. Derived
+    /// from [`Record::admitted_at`] and the retry budget, so publication
+    /// restarts it together with the window.
     pub deadline: Instant,
+    /// The retained-charge estimate; taken by [`Record::take_charge`] at
+    /// settlement.
     charge: Option<RecordCharge>,
+    /// Assigned at publication; `None` before.
     entry_id: Option<EntryId>,
+    /// The retry lifetime used to derive the deadline.
     retry_budget: Duration,
     state: RecordState,
 }
@@ -158,7 +171,6 @@ pub struct Record {
 impl fmt::Debug for Record {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Record")
-            .field("table_id", &self.table_id)
             .field("region_id", &self.region_id)
             .field("first_peer_id", &self.first_peer.id)
             .field("first_round_ordinal", &self.first_round_ordinal)
@@ -180,8 +192,6 @@ impl fmt::Debug for Record {
 
 /// The inputs that are fixed when a region request becomes a queue candidate.
 pub struct RecordInit {
-    /// The table that owns the region.
-    pub table_id: TableId,
     /// The region targeted by the retained request.
     pub region_id: RegionId,
     /// The peer that received the original attempt.
@@ -209,10 +219,10 @@ pub struct RecordInit {
 }
 
 impl Record {
-    /// Creates a record in the admitted, not-yet-published state.
+    /// Creates a record in the admitted, not-yet-published state. The retry
+    /// window written here is provisional until publication restarts it.
     pub fn new(init: RecordInit) -> Self {
         let RecordInit {
-            table_id,
             region_id,
             first_peer,
             first_round_ordinal,
@@ -230,7 +240,6 @@ impl Record {
         let deadline = admitted_at.checked_add(retry_budget).unwrap_or(admitted_at);
 
         Self {
-            table_id,
             region_id,
             first_peer,
             first_round_ordinal,
@@ -271,12 +280,21 @@ impl Record {
         self.charge.as_ref().and_then(RecordCharge::exclusive_bytes)
     }
 
+    /// Returns the shared charges retained by this record.
+    pub(crate) fn shared_charges(&self) -> &[SharedCharge] {
+        match self.charge.as_ref() {
+            Some(RecordCharge::Measured { shared, .. }) => shared,
+            Some(RecordCharge::Unmeasurable) | None => &[],
+        }
+    }
+
     /// Assigns the queue entry id before the record becomes runnable.
     pub fn assign_entry_id(&mut self, entry_id: EntryId) {
         self.entry_id = Some(entry_id);
     }
 
-    /// Removes and returns the retained charge owned by this record.
+    /// Removes the retained-charge estimate from the record. Dropping the
+    /// returned value releases the shared charges this record held.
     pub fn take_charge(&mut self) -> Option<RecordCharge> {
         self.charge.take()
     }

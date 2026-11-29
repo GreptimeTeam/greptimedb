@@ -24,6 +24,9 @@ use crate::write_queue::settlement::FinalSettlement;
 use crate::write_queue::state::{QueueState, QueueStateError, RecordState};
 
 /// The admission boundary for the process-local write queue.
+///
+/// [`Self::publish`] is the only path that turns a [`Record`] into a runnable
+/// queue entry. Clones share one queue state, ledger and entry-id counter.
 #[derive(Clone)]
 pub struct Admission {
     inner: Arc<AdmissionInner>,
@@ -31,11 +34,13 @@ pub struct Admission {
 
 /// A published record plus the charges and observer owned by its caller.
 ///
-/// Dropping this value releases the payload, record-slot, and, if still
-/// attached, completion charges, but it does not settle the completion entry.
-/// Waiters then observe `Timeout`. The queue owner must call [`Self::settle`];
-/// PR2's worker and coordinator failure paths are responsible for settling as
-/// `FinalSettlement::IssueUnknown`.
+/// Dropping this value releases its payload charge and its own references, but
+/// it does not settle the completion entry. If the completion handle was taken,
+/// the record-slot and completion charges remain charged until that handle is
+/// dropped; otherwise dropping this value releases them too. Waiters observe
+/// `Timeout` once their deadline passes without a settlement. The queue owner
+/// must call [`Self::settle`]; PR2's worker and coordinator failure paths are
+/// responsible for settling as `FinalSettlement::IssueUnknown`.
 pub struct AdmittedRecord {
     record: Record,
     entry: Arc<CompletionEntry>,
@@ -47,6 +52,8 @@ pub struct AdmittedRecord {
 struct AdmissionInner {
     state: Mutex<QueueState>,
     ledger: MemoryLedger,
+    /// Unique only within this admission and its clones; see
+    /// [`EntryId`](crate::write_queue::record::EntryId).
     next_entry_id: AtomicU64,
 }
 
@@ -70,8 +77,15 @@ impl Admission {
         Ok(())
     }
 
-    /// Atomically charges the ledger, allocates the entry id and publishes the record.
+    /// Atomically charges the ledger, allocates the entry id and publishes the
+    /// record in the `Runnable` state.
+    ///
+    /// A record whose region id and planning-time sidecar disagree on the
+    /// owning table is rejected before any charge is taken, and every
+    /// rejection path returns before the ledger is charged.
     pub fn publish(&self, mut record: Record) -> Result<AdmittedRecord, RejectReason> {
+        // Held across the ledger charge: publication must not race a concurrent
+        // close, and the ledger lock is the only nested lock.
         let state = lock(&self.inner.state);
         match *state {
             QueueState::Open => {}
@@ -81,9 +95,21 @@ impl Admission {
         if record.state() != RecordState::Admitted {
             return Err(RejectReason::Unavailable);
         }
+        if record.region_id.table_id() != record.sidecar.table.table_id {
+            return Err(RejectReason::Unavailable);
+        }
         record.start_admission_window(Instant::now());
 
         let exclusive_bytes = record.exclusive_bytes().ok_or(RejectReason::Unmeasurable)?;
+        // Shared guards are charged on their original ledger. Admitting one
+        // from another ledger would under-count this queue's byte bound.
+        if !record
+            .shared_charges()
+            .iter()
+            .all(|charge| self.inner.ledger.owns(charge))
+        {
+            return Err(RejectReason::Unavailable);
+        }
         let charges = self.inner.ledger.reserve_admission(exclusive_bytes)?;
         let entry_id = self.inner.next_entry_id.fetch_add(1, Ordering::Relaxed);
         let entry = Arc::new(CompletionEntry::new());
@@ -118,15 +144,27 @@ impl AdmittedRecord {
         &self.record
     }
 
-    /// Moves the caller completion observer out of the queue owner.
+    /// Moves the completion handle out of this value; later calls return `None`.
+    ///
+    /// The returned handle then owns the completion charge and one reference to
+    /// the record slot, so both stay charged until it is dropped or detached.
     pub fn take_completion(&mut self) -> Option<CompletionHandle> {
         self.completion.take()
     }
 
-    /// Settles once, notifies waiters, releases every record-owned charge, and
-    /// drops the record (including its retained request and sidecar).
+    /// Settles once, notifies waiters, releases the charges still held by this
+    /// value, and drops the record (including its retained request and sidecar).
+    /// This releases the payload charge and this value's record-slot reference.
+    /// If [`Self::take_completion`] moved the completion handle out, that handle
+    /// holds the other record-slot reference and the completion charge; both
+    /// remain charged until the handle is dropped or detached. If the handle is
+    /// still attached, dropping this value releases the completion charge too.
     ///
     /// Extract bounded metadata with [`Self::record`] before calling this method.
+    /// The `Result` is defensive under the current publication contract: the
+    /// record is `Runnable` and this consuming method is its only settler.
+    /// PR2 owns any later path that expands reachable mutation and must keep
+    /// the completion outcome unambiguous.
     pub fn settle(self, settlement: FinalSettlement) -> Result<(), CompletionError> {
         let mut this = self;
         this.record.transition(RecordState::Settled)?;

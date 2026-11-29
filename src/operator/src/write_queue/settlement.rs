@@ -23,6 +23,9 @@ pub enum FinalSettlement {
 }
 
 /// Why the queue stopped replaying a record.
+///
+/// This records the stopping condition only. The [`FinalSettlement`] reported
+/// to waiters is derived separately from [`SettlementEvidence`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GiveUpReason {
     Deadline,
@@ -42,7 +45,9 @@ pub struct SettlementEvidence {
     pub observed_failure: bool,
 }
 
-/// Applies the settlement precedence required by the RFC.
+/// Derives the settlement from the evidence using the RFC precedence:
+/// applied, then issue unknown, then stale target, then observed failure, and
+/// replay-not-sent when no fact is set.
 pub fn final_settlement(evidence: SettlementEvidence) -> FinalSettlement {
     if evidence.applied {
         FinalSettlement::Applied

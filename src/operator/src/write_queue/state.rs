@@ -55,6 +55,7 @@ pub struct RecordStateError {
 }
 
 impl QueueState {
+    /// Applies the one-way `Open -> Draining -> Closed` transition.
     pub fn transition(self, next: Self) -> Result<Self, QueueStateError> {
         let allowed = matches!(
             (self, next),
@@ -73,10 +74,14 @@ impl QueueState {
 }
 
 impl RecordState {
+    /// Returns whether no transition can leave this state.
     pub fn is_terminal(self) -> bool {
         matches!(self, Self::Settled | Self::CancelledBeforePublication)
     }
 
+    /// Applies one record lifecycle transition. Replay may cycle between
+    /// [`RecordState::Runnable`] and [`RecordState::InFlight`]; an
+    /// [`RecordState::Admitted`] record may be cancelled instead of published.
     pub fn transition(self, next: Self) -> Result<Self, RecordStateError> {
         let allowed = matches!(
             (self, next),

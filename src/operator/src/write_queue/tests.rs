@@ -24,8 +24,21 @@ use common_error::ext::RetryHint;
 use common_meta::peer::Peer;
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::storage::RegionId;
+use table::metadata::TableIdent;
 
+use super::completion::CompletionEntry;
 use super::*;
+
+/// Ledger overhead contract asserted by these tests. These values are kept
+/// independent from the production ledger constants so a change to either
+/// side fails the tests instead of moving the expectation with it.
+const TEST_RECORD_OVERHEAD: u64 = 256;
+const TEST_COMPLETION_OVERHEAD: u64 = 128;
+const TEST_TABLE_ID: u32 = 1024;
+
+fn expected_record_bytes(exclusive_bytes: u64) -> u64 {
+    exclusive_bytes + TEST_RECORD_OVERHEAD + TEST_COMPLETION_OVERHEAD
+}
 
 struct CountingWaker(AtomicBool);
 
@@ -50,9 +63,8 @@ fn record_with_shared(exclusive_bytes: u64, shared: Vec<SharedCharge>) -> Record
 }
 
 fn record_with_charge(charge: RecordCharge) -> Record {
-    let region_id = RegionId::new(1024, 1);
+    let region_id = RegionId::new(TEST_TABLE_ID, 1);
     Record::new(RecordInit {
-        table_id: region_id.table_id(),
         region_id,
         first_peer: Peer {
             id: 1,
@@ -65,7 +77,10 @@ fn record_with_charge(charge: RecordCharge) -> Record {
         attribution: Default::default(),
         request: Arc::new(RegionRequest::default()),
         sidecar: CompatibilitySidecar {
-            table: Default::default(),
+            table: TableIdent {
+                table_id: TEST_TABLE_ID,
+                version: 0,
+            },
             route_version: 1,
             partition_expr_version: 2,
             columns: BTreeMap::new(),
@@ -82,20 +97,19 @@ fn record_with_charge(charge: RecordCharge) -> Record {
     })
 }
 
-fn record_total_bytes(exclusive_bytes: u64) -> u64 {
-    let ledger = MemoryLedger::new(u64::MAX, 1);
-    let admission = Admission::new(ledger.clone());
-    let admitted = admission.publish(record(exclusive_bytes)).unwrap();
-    let bytes = ledger.retained_bytes();
-    drop(admitted);
-    bytes
+fn completion_entry_handle(ledger: &MemoryLedger) -> (Arc<CompletionEntry>, CompletionHandle) {
+    let entry = Arc::new(CompletionEntry::new());
+    let record_slot = Arc::new(ledger.reserve(1).unwrap());
+    let completion_charge = ledger.reserve_completion().unwrap();
+    let handle = CompletionHandle::new(Arc::clone(&entry), record_slot, completion_charge);
+    (entry, handle)
 }
 
 #[test]
 fn test_record_keeps_first_round_shape() {
     let record = record(10);
 
-    assert_eq!(record.region_id.table_id(), record.table_id);
+    assert_eq!(record.region_id.table_id(), record.sidecar.table.table_id);
     assert_eq!(record.first_peer.id, 1);
     assert_eq!(record.first_round_ordinal, 7);
     assert_eq!(record.peer_batch_slot, 3);
@@ -242,8 +256,125 @@ fn test_admission_rejects_unmeasurable_and_oversized_records() {
 }
 
 #[test]
+fn test_record_too_large_when_completion_overhead_exceeds_budget() {
+    // The payload fits, but the completion charge pushes the whole record past
+    // the budget of an empty ledger.
+    let budget = 10 + TEST_RECORD_OVERHEAD + TEST_COMPLETION_OVERHEAD - 1;
+    let ledger = MemoryLedger::new(budget, 10);
+    let admission = Admission::new(ledger.clone());
+
+    match admission.publish(record(10)) {
+        Err(reason) => assert_eq!(reason, RejectReason::RecordTooLarge),
+        Ok(_) => panic!("expected a record that cannot fit an empty ledger to be too large"),
+    }
+    assert_eq!(ledger.retained_bytes(), 0);
+    assert_eq!(ledger.retained_records(), 0);
+}
+
+#[test]
+fn test_record_with_total_equal_to_budget_is_admitted() {
+    let ledger = MemoryLedger::new(expected_record_bytes(10), 10);
+    let admission = Admission::new(ledger.clone());
+
+    let admitted = admission.publish(record(10)).unwrap();
+    assert_eq!(
+        ledger.retained_bytes(),
+        10 + TEST_RECORD_OVERHEAD + TEST_COMPLETION_OVERHEAD
+    );
+    assert_eq!(ledger.retained_records(), 1);
+
+    drop(admitted);
+    assert_eq!(ledger.retained_bytes(), 0);
+    assert_eq!(ledger.retained_records(), 0);
+}
+
+#[test]
+fn test_full_bytes_only_when_current_charge_blocks_admission() {
+    let total = expected_record_bytes(10);
+    let ledger = MemoryLedger::new(total * 2 - 1, 10);
+    let admission = Admission::new(ledger.clone());
+
+    let first = admission.publish(record(10)).unwrap();
+    assert_eq!(ledger.retained_bytes(), total);
+    assert_eq!(ledger.retained_records(), 1);
+
+    // The second record fits an empty ledger, so the rejection is caused only
+    // by the bytes already retained.
+    match admission.publish(record(10)) {
+        Err(reason) => assert_eq!(reason, RejectReason::FullBytes),
+        Ok(_) => panic!("expected the retained bytes to reject the second record"),
+    }
+    assert_eq!(ledger.retained_bytes(), total);
+    assert_eq!(ledger.retained_records(), 1);
+
+    drop(first);
+    assert_eq!(ledger.retained_bytes(), 0);
+    assert_eq!(ledger.retained_records(), 0);
+}
+
+#[test]
+fn test_arithmetic_overflow_is_record_too_large() {
+    let ledger = MemoryLedger::new(u64::MAX, 10);
+    let admission = Admission::new(ledger.clone());
+
+    // `exclusive_bytes + PER_RECORD_OVERHEAD` overflows.
+    match admission.publish(record(u64::MAX)) {
+        Err(reason) => assert_eq!(reason, RejectReason::RecordTooLarge),
+        Ok(_) => panic!("expected payload arithmetic overflow to be too large"),
+    }
+
+    // The payload fits exactly at `u64::MAX`, but adding the completion charge
+    // overflows.
+    match admission.publish(record(u64::MAX - TEST_RECORD_OVERHEAD)) {
+        Err(reason) => assert_eq!(reason, RejectReason::RecordTooLarge),
+        Ok(_) => panic!("expected total arithmetic overflow to be too large"),
+    }
+
+    assert_eq!(ledger.retained_bytes(), 0);
+    assert_eq!(ledger.retained_records(), 0);
+}
+
+#[test]
+fn test_admission_rejects_mismatched_table_identity_without_accounting_changes() {
+    let ledger = MemoryLedger::new(u64::MAX, 10);
+    let admission = Admission::new(ledger.clone());
+
+    let mut mismatched = record(10);
+    let other_table = mismatched.region_id.table_id() + 1;
+    mismatched.sidecar.table = TableIdent {
+        table_id: other_table,
+        version: 0,
+    };
+
+    match admission.publish(mismatched) {
+        Err(reason) => assert_eq!(reason, RejectReason::Unavailable),
+        Ok(_) => panic!("expected a mismatched table identity to be rejected"),
+    }
+    assert_eq!(ledger.retained_bytes(), 0);
+    assert_eq!(ledger.retained_records(), 0);
+}
+
+#[test]
+fn test_admission_accepts_consistent_table_identity() {
+    let ledger = MemoryLedger::new(u64::MAX, 10);
+    let admission = Admission::new(ledger.clone());
+
+    let admitted = admission.publish(record(10)).unwrap();
+    assert_eq!(
+        admitted.record().region_id.table_id(),
+        admitted.record().sidecar.table.table_id
+    );
+    assert_eq!(admitted.record().state(), RecordState::Runnable);
+    assert_eq!(ledger.retained_records(), 1);
+
+    drop(admitted);
+    assert_eq!(ledger.retained_bytes(), 0);
+    assert_eq!(ledger.retained_records(), 0);
+}
+
+#[test]
 fn test_byte_budget_is_exact_and_rejection_restores_reservation() {
-    let total = record_total_bytes(100);
+    let total = expected_record_bytes(100);
     let ledger = MemoryLedger::new(total, 10);
     let admission = Admission::new(ledger.clone());
 
@@ -268,7 +399,7 @@ fn test_byte_budget_is_exact_and_rejection_restores_reservation() {
 
 #[test]
 fn test_record_budget_is_exact_and_rejection_restores_reservation() {
-    let total = record_total_bytes(100);
+    let total = expected_record_bytes(100);
     let ledger = MemoryLedger::new(total * 10, 1);
     let admission = Admission::new(ledger.clone());
 
@@ -300,15 +431,16 @@ fn test_charge_guard_releases_exactly_once() {
     assert_eq!(ledger.retained_bytes(), 0);
 
     let completion = ledger.reserve_completion().unwrap();
-    assert!(completion.bytes() > 0);
-    assert!(ledger.retained_bytes() > 0);
+    assert_eq!(completion.bytes(), TEST_COMPLETION_OVERHEAD);
+    assert_eq!(ledger.retained_bytes(), TEST_COMPLETION_OVERHEAD);
     drop(completion);
     assert_eq!(ledger.retained_bytes(), 0);
+    assert_eq!(ledger.retained_records(), 0);
 }
 
 #[test]
 fn test_shared_charge_is_counted_once_and_released_after_last_record() {
-    let total = record_total_bytes(10);
+    let total = expected_record_bytes(10);
     let ledger = MemoryLedger::new(u64::MAX, 10);
     let admission = Admission::new(ledger.clone());
 
@@ -333,8 +465,98 @@ fn test_shared_charge_is_counted_once_and_released_after_last_record() {
 }
 
 #[test]
+fn test_admission_rejects_foreign_shared_charge_without_accounting_changes() {
+    let total = expected_record_bytes(10);
+    let foreign = MemoryLedger::new(u64::MAX, 10);
+    let ledger = MemoryLedger::new(u64::MAX, 10);
+    let admission = Admission::new(ledger.clone());
+
+    let foreign_charge = Arc::new(foreign.reserve(50).unwrap());
+    assert_eq!(foreign.retained_bytes(), 50);
+
+    match admission.publish(record_with_shared(10, vec![Arc::clone(&foreign_charge)])) {
+        Err(reason) => assert_eq!(reason, RejectReason::Unavailable),
+        Ok(_) => panic!("expected a foreign-ledger shared charge to be rejected"),
+    }
+    assert_eq!(ledger.retained_bytes(), 0);
+    assert_eq!(ledger.retained_records(), 0);
+    assert_eq!(foreign.retained_bytes(), 50);
+
+    let local_charge = Arc::new(ledger.reserve(25).unwrap());
+    let admitted = admission
+        .publish(record_with_shared(10, vec![Arc::clone(&local_charge)]))
+        .unwrap();
+    assert_eq!(ledger.retained_bytes(), 25 + total);
+    assert_eq!(ledger.retained_records(), 1);
+
+    drop(local_charge);
+    assert_eq!(ledger.retained_bytes(), 25 + total);
+    admitted.settle(FinalSettlement::Applied).unwrap();
+    assert_eq!(ledger.retained_bytes(), 0);
+    assert_eq!(ledger.retained_records(), 0);
+
+    drop(foreign_charge);
+    assert_eq!(foreign.retained_bytes(), 0);
+}
+
+#[test]
+fn test_admission_rejects_mixed_ledger_shared_charges_atomically() {
+    let ledger_a = MemoryLedger::new(u64::MAX, 10);
+    let ledger_b = MemoryLedger::new(u64::MAX, 10);
+    let admission = Admission::new(ledger_b.clone());
+
+    let shared_a = Arc::new(ledger_a.reserve(40).unwrap());
+    let shared_b = Arc::new(ledger_b.reserve(25).unwrap());
+    assert_eq!(ledger_a.retained_bytes(), 40);
+    assert_eq!(ledger_b.retained_bytes(), 25);
+
+    match admission.publish(record_with_shared(
+        10,
+        vec![Arc::clone(&shared_a), Arc::clone(&shared_b)],
+    )) {
+        Err(reason) => assert_eq!(reason, RejectReason::Unavailable),
+        Ok(_) => panic!("expected a mixed-ledger shared charge to be rejected"),
+    }
+    assert_eq!(ledger_a.retained_bytes(), 40);
+    assert_eq!(ledger_a.retained_records(), 0);
+    assert_eq!(ledger_b.retained_bytes(), 25);
+    assert_eq!(ledger_b.retained_records(), 0);
+
+    drop(shared_a);
+    assert_eq!(ledger_a.retained_bytes(), 0);
+    assert_eq!(ledger_b.retained_bytes(), 25);
+
+    drop(shared_b);
+    assert_eq!(ledger_b.retained_bytes(), 0);
+}
+
+#[test]
+fn test_duplicate_shared_charge_arc_is_counted_once() {
+    let total = expected_record_bytes(10);
+    let ledger = MemoryLedger::new(u64::MAX, 10);
+    let admission = Admission::new(ledger.clone());
+
+    let shared = Arc::new(ledger.reserve(50).unwrap());
+    let admitted = admission
+        .publish(record_with_shared(
+            10,
+            vec![Arc::clone(&shared), Arc::clone(&shared)],
+        ))
+        .unwrap();
+    assert_eq!(ledger.retained_bytes(), 50 + total);
+    assert_eq!(ledger.retained_records(), 1);
+
+    drop(shared);
+    assert_eq!(ledger.retained_bytes(), 50 + total);
+
+    admitted.settle(FinalSettlement::Applied).unwrap();
+    assert_eq!(ledger.retained_bytes(), 0);
+    assert_eq!(ledger.retained_records(), 0);
+}
+
+#[test]
 fn test_completion_only_record_remains_counted_until_detach() {
-    let total = record_total_bytes(10);
+    let completion_bytes = TEST_COMPLETION_OVERHEAD;
     let ledger = MemoryLedger::new(u64::MAX, 1);
     let admission = Admission::new(ledger.clone());
 
@@ -342,8 +564,7 @@ fn test_completion_only_record_remains_counted_until_detach() {
     let completion = first.take_completion().unwrap();
     first.settle(FinalSettlement::Applied).unwrap();
     assert_eq!(ledger.retained_records(), 1);
-    assert!(ledger.retained_bytes() > 0);
-    assert!(ledger.retained_bytes() < total);
+    assert_eq!(ledger.retained_bytes(), completion_bytes);
 
     match admission.publish(record(10)) {
         Err(reason) => assert_eq!(reason, RejectReason::FullRecords),
@@ -358,9 +579,36 @@ fn test_completion_only_record_remains_counted_until_detach() {
     drop(second);
 }
 
+#[tokio::test]
+async fn test_unsettled_drop_keeps_completion_charges_until_handle_drop() {
+    let completion_bytes = TEST_COMPLETION_OVERHEAD;
+    let ledger = MemoryLedger::new(u64::MAX, 1);
+    let admission = Admission::new(ledger.clone());
+
+    let mut admitted = admission.publish(record(10)).unwrap();
+    let completion = admitted.take_completion().unwrap();
+    drop(admitted);
+
+    assert_eq!(ledger.retained_records(), 1);
+    assert_eq!(ledger.retained_bytes(), completion_bytes);
+
+    match admission.publish(record(10)) {
+        Err(reason) => assert_eq!(reason, RejectReason::FullRecords),
+        Ok(_) => panic!("completion-only record must still consume the record budget"),
+    }
+
+    assert_eq!(
+        completion.wait(Instant::now()).await,
+        CompletionWait::Timeout
+    );
+
+    drop(completion);
+    assert_eq!(ledger.retained_bytes(), 0);
+    assert_eq!(ledger.retained_records(), 0);
+}
+
 #[test]
 fn test_detach_releases_completion_charge_only() {
-    let total = record_total_bytes(10);
     let ledger = MemoryLedger::new(u64::MAX, 2);
     let admission = Admission::new(ledger.clone());
 
@@ -368,8 +616,7 @@ fn test_detach_releases_completion_charge_only() {
     let completion = admitted.take_completion().unwrap();
     completion.detach();
 
-    assert!(ledger.retained_bytes() > 0);
-    assert!(ledger.retained_bytes() < total);
+    assert_eq!(ledger.retained_bytes(), 10 + TEST_RECORD_OVERHEAD);
     assert_eq!(ledger.retained_records(), 1);
 
     admitted.settle(FinalSettlement::Applied).unwrap();
@@ -470,10 +717,162 @@ async fn test_wait_wakes_from_pending_after_settlement() {
     );
 }
 
+#[tokio::test]
+async fn test_wait_race_prefers_settlement_recorded_before_deadline() {
+    let ledger = MemoryLedger::new(u64::MAX, 10);
+    let (entry, completion) = completion_entry_handle(&ledger);
+    let deadline = Instant::now();
+    entry
+        .settle_at(
+            FinalSettlement::Applied,
+            deadline - Duration::from_millis(1),
+        )
+        .unwrap();
+
+    // The waiter is polled only after the deadline, so the notification and
+    // the timer are both ready. The settlement was recorded before the
+    // deadline, so the outcome must not depend on which arm wins.
+    assert_eq!(completion.wait(deadline).await, CompletionWait::Applied);
+}
+
+#[tokio::test]
+async fn test_wait_times_out_for_settlement_recorded_after_deadline() {
+    let ledger = MemoryLedger::new(u64::MAX, 10);
+    let (entry, completion) = completion_entry_handle(&ledger);
+    let deadline = Instant::now();
+    entry
+        .settle_at(
+            FinalSettlement::Applied,
+            deadline + Duration::from_millis(1),
+        )
+        .unwrap();
+
+    assert_eq!(completion.wait(deadline).await, CompletionWait::Timeout);
+}
+
+#[tokio::test]
+async fn test_wait_times_out_for_applied_settlement_recorded_at_deadline() {
+    let ledger = MemoryLedger::new(u64::MAX, 10);
+    let (entry, completion) = completion_entry_handle(&ledger);
+    let deadline = Instant::now();
+    entry.settle_at(FinalSettlement::Applied, deadline).unwrap();
+
+    // Only settlements recorded strictly before the deadline count.
+    assert_eq!(completion.wait(deadline).await, CompletionWait::Timeout);
+}
+
+#[tokio::test]
+async fn test_wait_times_out_for_non_applied_settlement_recorded_at_deadline() {
+    let ledger = MemoryLedger::new(u64::MAX, 10);
+    let (entry, completion) = completion_entry_handle(&ledger);
+    let deadline = Instant::now();
+    entry
+        .settle_at(FinalSettlement::IssueUnknown, deadline)
+        .unwrap();
+
+    assert_eq!(completion.wait(deadline).await, CompletionWait::Timeout);
+}
+
+#[tokio::test]
+async fn test_concurrent_waiters_agree_on_settlement_before_deadline() {
+    let ledger = MemoryLedger::new(u64::MAX, 10);
+    let (entry, completion) = completion_entry_handle(&ledger);
+    let deadline = Instant::now();
+    entry
+        .settle_at(
+            FinalSettlement::Applied,
+            deadline - Duration::from_millis(1),
+        )
+        .unwrap();
+
+    // Both waiters observe the same terminal state with a deadline that has
+    // already passed, so the notification and the timer are both ready.
+    let (first, second) = tokio::join!(completion.wait(deadline), completion.wait(deadline));
+    assert_eq!(first, CompletionWait::Applied);
+    assert_eq!(second, CompletionWait::Applied);
+}
+
+#[tokio::test]
+async fn test_wait_returns_non_applied_settled_before_deadline() {
+    let ledger = MemoryLedger::new(u64::MAX, 10);
+    let (entry, completion) = completion_entry_handle(&ledger);
+    let deadline = Instant::now();
+    entry
+        .settle_at(
+            FinalSettlement::IssueUnknown,
+            deadline - Duration::from_millis(1),
+        )
+        .unwrap();
+
+    assert_eq!(
+        completion.wait(deadline).await,
+        CompletionWait::NonApplied(FinalSettlement::IssueUnknown)
+    );
+}
+
+#[tokio::test]
+async fn test_wait_times_out_after_deadline_without_settlement() {
+    let ledger = MemoryLedger::new(u64::MAX, 10);
+    let (_, completion) = completion_entry_handle(&ledger);
+    let deadline = Instant::now() - Duration::from_secs(1);
+
+    assert_eq!(completion.wait(deadline).await, CompletionWait::Timeout);
+}
+
+#[tokio::test]
+async fn test_wait_wakes_from_pending_and_rechecks_settlement_time() {
+    let ledger = MemoryLedger::new(u64::MAX, 10);
+    let (entry, completion) = completion_entry_handle(&ledger);
+    let deadline = Instant::now() + Duration::from_secs(60);
+
+    let mut wait = Box::pin(completion.wait(deadline));
+    let wake_flag = Arc::new(CountingWaker(AtomicBool::new(false)));
+    let waker = Waker::from(Arc::clone(&wake_flag));
+    let mut context = Context::from_waker(&waker);
+    assert!(wait.as_mut().poll(&mut context).is_pending());
+
+    entry
+        .settle_at(
+            FinalSettlement::Applied,
+            deadline - Duration::from_millis(1),
+        )
+        .unwrap();
+    assert!(wake_flag.0.load(Ordering::SeqCst));
+    assert_eq!(
+        wait.as_mut().poll(&mut context),
+        Poll::Ready(CompletionWait::Applied)
+    );
+}
+
+#[tokio::test]
+async fn test_completion_wait_zero_is_an_immediate_snapshot() {
+    let ledger = MemoryLedger::new(u64::MAX, 10);
+
+    // Without a settlement, a zero-length wait returns immediately.
+    let (_, completion) = completion_entry_handle(&ledger);
+    assert_eq!(
+        completion.wait(Instant::now()).await,
+        CompletionWait::Timeout
+    );
+
+    // A settlement recorded before the snapshot time is observed.
+    let (entry, completion) = completion_entry_handle(&ledger);
+    entry
+        .settle_at(
+            FinalSettlement::Applied,
+            Instant::now() - Duration::from_millis(1),
+        )
+        .unwrap();
+    assert_eq!(
+        completion.wait(Instant::now()).await,
+        CompletionWait::Applied
+    );
+}
+
 #[test]
 fn test_concurrent_admission_never_overcommits() {
-    let total = record_total_bytes(100);
-    let capacity = total * 2;
+    // Two records of 100 exclusive bytes: 2 * (100 + 256 + 128).
+    let capacity = 968;
     let ledger = MemoryLedger::new(capacity, 8);
     let admission = Admission::new(ledger.clone());
     let barrier = Arc::new(Barrier::new(8));
