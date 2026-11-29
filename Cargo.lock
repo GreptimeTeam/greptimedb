@@ -12556,7 +12556,6 @@ dependencies = [
  "common-telemetry",
  "common-test-util",
  "common-time",
- "datafusion-physical-plan",
  "datatypes",
  "mysql_async",
  "object-store",

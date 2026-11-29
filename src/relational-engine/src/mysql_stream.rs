@@ -26,12 +26,12 @@ use common_recordbatch::{RecordBatch, RecordBatchStreamWrapper, SendableRecordBa
 use datatypes::prelude::{ConcreteDataType, MutableVector, Value};
 use datatypes::schema::{ColumnSchema, SchemaRef};
 use mysql_async::prelude::Queryable;
-use snafu::{GenerateImplicitData, Location, ResultExt};
+use snafu::{GenerateImplicitData, IntoError, Location, ResultExt};
 use tokio::sync::mpsc;
 
 use crate::connection::{CONNECT_TIMEOUT, QUERY_TIMEOUT, box_foreign_error, box_timeout_error};
 use crate::convert;
-use crate::error::{DecodeRowSnafu, Error};
+use crate::error::{DecodeRowSnafu, Error, FetchRowsSnafu};
 
 /// Flush a batch once either threshold is reached.
 const ROWS_PER_BATCH: usize = 8192;
@@ -142,11 +142,12 @@ async fn stream_task(
 
     if let Err(e) = conn.exec_drop("SET SESSION time_zone = '+00:00'", ()).await {
         let _ = tx
-            .send(Err(external(Error::FetchRows {
-                remote_table: remote_table.clone(),
-                source: box_foreign_error(e, &connection),
-                location: Location::generate(),
-            })))
+            .send(Err(external(
+                FetchRowsSnafu {
+                    remote_table: remote_table.clone(),
+                }
+                .into_error(box_foreign_error(e, &connection)),
+            )))
             .await;
         let _ = conn.disconnect().await;
         return;
@@ -159,22 +160,27 @@ async fn stream_task(
             Ok(Ok(result)) => result,
             Ok(Err(e)) => {
                 let _ = tx
-                    .send(Err(external(Error::FetchRows {
-                        remote_table: remote_table.clone(),
-                        source: box_foreign_error(e, &connection),
-                        location: Location::generate(),
-                    })))
+                    .send(Err(external(
+                        FetchRowsSnafu {
+                            remote_table: remote_table.clone(),
+                        }
+                        .into_error(box_foreign_error(e, &connection)),
+                    )))
                     .await;
                 let _ = conn.disconnect().await;
                 return;
             }
             Err(_) => {
                 let _ = tx
-                    .send(Err(external(Error::FetchRows {
-                        remote_table: remote_table.clone(),
-                        source: box_timeout_error("querying the remote database", QUERY_TIMEOUT),
-                        location: Location::generate(),
-                    })))
+                    .send(Err(external(
+                        FetchRowsSnafu {
+                            remote_table: remote_table.clone(),
+                        }
+                        .into_error(box_timeout_error(
+                            "querying the remote database",
+                            QUERY_TIMEOUT,
+                        )),
+                    )))
                     .await;
                 let _ = conn.disconnect().await;
                 return;
@@ -198,11 +204,12 @@ async fn stream_task(
             Ok(None) => break,
             Err(e) => {
                 let _ = tx
-                    .send(Err(external(Error::FetchRows {
-                        remote_table: remote_table.clone(),
-                        source: box_foreign_error(e, &connection),
-                        location: Location::generate(),
-                    })))
+                    .send(Err(external(
+                        FetchRowsSnafu {
+                            remote_table: remote_table.clone(),
+                        }
+                        .into_error(box_foreign_error(e, &connection)),
+                    )))
                     .await;
                 drop(result);
                 let _ = conn.disconnect().await;
