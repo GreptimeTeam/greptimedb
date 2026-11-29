@@ -24,11 +24,27 @@ use snafu::ResultExt;
 use store_api::storage::{RegionId, TableId};
 
 use crate::expr::PartitionExpr;
-use crate::manager::PartitionInfoWithVersion;
+use crate::manager::{PartitionInfo, PartitionInfoWithVersion};
 
 #[derive(Debug, Clone)]
 pub struct PhysicalPartitionInfo {
+    /// Partitions that participate in write routing.
+    ///
+    /// Regions marked as `IgnoreAllWrites` are intentionally excluded.
     pub partitions: Vec<PartitionInfoWithVersion>,
+    /// All parsed partitions, including regions marked as `IgnoreAllWrites`.
+    ///
+    /// This is the read-side view used by distributed pruning. `None` means
+    /// at least one region route had an unparsable partition expression; the
+    /// reader must conservatively fall back to all regions instead of failing
+    /// writes that never needed that route.
+    pub read_partitions: Option<Vec<PartitionInfo>>,
+    /// Version of the table route snapshot these partitions were parsed from.
+    ///
+    /// Readers may load the route and this cache independently. Comparing
+    /// versions lets them detect a snapshot mismatch and fall back to scanning
+    /// all regions instead of pruning with expressions for a different region set.
+    pub route_version: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -55,32 +71,65 @@ pub fn create_partitions_with_version_from_region_routes(
     table_id: TableId,
     region_routes: &[RegionRoute],
 ) -> common_meta::error::Result<Vec<PartitionInfoWithVersion>> {
-    let mut partitions = Vec::with_capacity(region_routes.len());
+    create_partition_info_from_region_routes(table_id, region_routes).map(|(writable, _)| writable)
+}
+
+/// Parses partition expressions once and returns both the writable and the
+/// read-side partition views.
+///
+/// Read-side pruning must see `IgnoreAllWrites` regions because they can still
+/// contain historical rows. A malformed expression on such a region must not
+/// fail the write cache, so the read view becomes unavailable and callers
+/// conservatively fall back to all regions.
+pub(crate) fn create_partition_info_from_region_routes(
+    table_id: TableId,
+    region_routes: &[RegionRoute],
+) -> common_meta::error::Result<(Vec<PartitionInfoWithVersion>, Option<Vec<PartitionInfo>>)> {
+    let mut writable = Vec::with_capacity(region_routes.len());
+    let mut read = Some(Vec::with_capacity(region_routes.len()));
+
     for r in region_routes {
+        let expr_json = r.region.partition_expr();
+        let partition_expr = match PartitionExpr::from_json_str(expr_json.as_str()) {
+            Ok(expr) => expr,
+            Err(err) => {
+                if r.is_ignore_all_writes() {
+                    // Writes deliberately ignore this route. Do not turn a
+                    // malformed read-only route into a write-path failure.
+                    read = None;
+                    continue;
+                }
+                return Err(BoxedError::new(err)).context(common_meta::error::ExternalSnafu);
+            }
+        };
+        let id = RegionId::new(table_id, r.region.id.region_number());
+
+        if let Some(read) = &mut read {
+            read.push(PartitionInfo {
+                id,
+                partition_expr: partition_expr.clone(),
+            });
+        }
+
         // Ignore regions marked as reject-all-writes; they should not participate
         // in writable partition-cache construction.
         if r.is_ignore_all_writes() {
             continue;
         }
 
-        let expr_json = r.region.partition_expr();
         let partition_expr_version = if expr_json.is_empty() {
             None
         } else {
             Some(partition_expr_version(Some(expr_json.as_str())))
         };
-        let partition_expr = PartitionExpr::from_json_str(expr_json.as_str())
-            .map_err(BoxedError::new)
-            .context(common_meta::error::ExternalSnafu)?;
-        let id = RegionId::new(table_id, r.region.id.region_number());
-        partitions.push(PartitionInfoWithVersion {
+        writable.push(PartitionInfoWithVersion {
             id,
             partition_expr,
             partition_expr_version,
         });
     }
 
-    Ok(partitions)
+    Ok((writable, read))
 }
 
 fn init_factory(
@@ -95,12 +144,16 @@ fn init_factory(
 
             let cached = match table_route.as_ref() {
                 TableRoute::Physical(physical) => {
-                    let partitions = create_partitions_with_version_from_region_routes(
+                    let (partitions, read_partitions) = create_partition_info_from_region_routes(
                         *table_id,
                         &physical.region_routes,
                     )?;
 
-                    CachedPartitionInfo::Physical(Arc::new(PhysicalPartitionInfo { partitions }))
+                    CachedPartitionInfo::Physical(Arc::new(PhysicalPartitionInfo {
+                        partitions,
+                        read_partitions,
+                        route_version: physical.version(),
+                    }))
                 }
                 TableRoute::Logical(logical) => {
                     let table_id = logical.physical_table_id();
@@ -132,7 +185,9 @@ mod tests {
     use common_meta::rpc::router::{Region, RegionRoute, WriteRoutePolicy};
     use store_api::storage::RegionId;
 
-    use super::create_partitions_with_version_from_region_routes;
+    use super::{
+        create_partition_info_from_region_routes, create_partitions_with_version_from_region_routes,
+    };
 
     #[test]
     fn test_create_partitions_with_version_excludes_reject_all_writes() {
@@ -170,5 +225,96 @@ mod tests {
             Some(partition_expr_version(Some(expr_json))),
             partitions[0].partition_expr_version
         );
+    }
+
+    #[test]
+    fn test_read_partitions_include_ignore_all_writes() {
+        let table_id = 1024;
+        let expr_json =
+            r#"{"Expr":{"lhs":{"Column":"a"},"op":"GtEq","rhs":{"Value":{"UInt32":10}}}}"#;
+        let region_routes = vec![
+            RegionRoute {
+                region: Region {
+                    id: RegionId::new(table_id, 1),
+                    partition_expr: expr_json.to_string(),
+                    ..Default::default()
+                },
+                write_route_policy: Some(WriteRoutePolicy::IgnoreAllWrites),
+                ..Default::default()
+            },
+            RegionRoute {
+                region: Region {
+                    id: RegionId::new(table_id, 2),
+                    partition_expr: expr_json.to_string(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ];
+
+        let (writable, read) =
+            create_partition_info_from_region_routes(table_id, &region_routes).unwrap();
+        assert_eq!(1, writable.len());
+        assert_eq!(RegionId::new(table_id, 2), writable[0].id);
+
+        let read = read.expect("read partitions should be available");
+        assert_eq!(2, read.len());
+        assert!(
+            read.iter()
+                .any(|part| part.id == RegionId::new(table_id, 1))
+        );
+        assert!(
+            read.iter()
+                .any(|part| part.id == RegionId::new(table_id, 2))
+        );
+    }
+
+    #[test]
+    fn test_malformed_ignore_all_writes_does_not_fail_writable_partitions() {
+        let table_id = 1024;
+        let expr_json =
+            r#"{"Expr":{"lhs":{"Column":"a"},"op":"GtEq","rhs":{"Value":{"UInt32":10}}}}"#;
+        let region_routes = vec![
+            RegionRoute {
+                region: Region {
+                    id: RegionId::new(table_id, 1),
+                    // A malformed expression on a reject-all-writes route must
+                    // not break the write cache; the read view becomes unavailable.
+                    partition_expr: "{not-json".to_string(),
+                    ..Default::default()
+                },
+                write_route_policy: Some(WriteRoutePolicy::IgnoreAllWrites),
+                ..Default::default()
+            },
+            RegionRoute {
+                region: Region {
+                    id: RegionId::new(table_id, 2),
+                    partition_expr: expr_json.to_string(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ];
+
+        let (writable, read) =
+            create_partition_info_from_region_routes(table_id, &region_routes).unwrap();
+        assert_eq!(1, writable.len());
+        assert_eq!(RegionId::new(table_id, 2), writable[0].id);
+        assert!(read.is_none());
+    }
+
+    #[test]
+    fn test_malformed_writable_route_still_fails() {
+        let table_id = 1024;
+        let region_routes = vec![RegionRoute {
+            region: Region {
+                id: RegionId::new(table_id, 1),
+                partition_expr: "{not-json".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }];
+
+        assert!(create_partition_info_from_region_routes(table_id, &region_routes).is_err());
     }
 }
