@@ -754,7 +754,7 @@ async fn test_wait_wakes_from_pending_after_settlement() {
 async fn test_wait_race_prefers_settlement_recorded_before_deadline() {
     let ledger = MemoryLedger::new(u64::MAX, 10);
     let (entry, completion) = completion_entry_handle(&ledger);
-    let deadline = Instant::now() + Duration::from_millis(100);
+    let deadline = Instant::now() + Duration::from_millis(500);
 
     let mut wait = Box::pin(completion.wait(deadline));
     let wake_flag = Arc::new(CountingWaker(AtomicBool::new(false)));
@@ -766,6 +766,9 @@ async fn test_wait_race_prefers_settlement_recorded_before_deadline() {
     assert!(!wake_flag.0.load(Ordering::SeqCst));
 
     // Record the settlement through the clock while the waiter is pending.
+    // The margin keeps a CI pause between deadline creation and this point
+    // from turning the expected Applied into a Timeout.
+    assert!(Instant::now() < deadline);
     entry.settle(FinalSettlement::Applied).unwrap();
     assert!(wake_flag.0.load(Ordering::SeqCst));
 
@@ -822,7 +825,7 @@ async fn test_wait_times_out_for_non_applied_settlement_recorded_at_deadline() {
 async fn test_concurrent_waiters_agree_on_settlement_before_deadline() {
     let ledger = MemoryLedger::new(u64::MAX, 10);
     let (entry, completion) = completion_entry_handle(&ledger);
-    let deadline = Instant::now() + Duration::from_millis(100);
+    let deadline = Instant::now() + Duration::from_millis(500);
 
     let mut first = Box::pin(completion.wait(deadline));
     let mut second = Box::pin(completion.wait(deadline));
@@ -840,6 +843,9 @@ async fn test_concurrent_waiters_agree_on_settlement_before_deadline() {
     assert!(!second_flag.0.load(Ordering::SeqCst));
 
     // Record the settlement through the clock while both waiters are pending.
+    // The margin keeps a CI pause between deadline creation and this point
+    // from turning the expected Applied into a Timeout.
+    assert!(Instant::now() < deadline);
     entry.settle(FinalSettlement::Applied).unwrap();
     assert!(first_flag.0.load(Ordering::SeqCst));
     assert!(second_flag.0.load(Ordering::SeqCst));
