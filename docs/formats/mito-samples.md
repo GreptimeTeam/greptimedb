@@ -29,40 +29,9 @@ and operation types in single-series blocks bounded by rows and decoded bytes.
 
 ## Artifact manifest
 
-The catalog identifier is `columnar-samples`. Its file and manifest version is 1,
-independent of the series format's version and both formats' codec identifiers.
-Existing `parquet` and `columnar-series` identifiers keep their meaning.
-
-An artifact is derived either from one immutable source SST (legacy) or from
-a bounded group of snapshot SSTs contributing to one UTC day. It owns
-these objects:
-
-```text
-<region_id>/samples/<generation>/manifest.json
-<region_id>/samples/<generation>/part-0.samples
-<region_id>/samples/<generation>/part-1.samples
-...
-```
-
-Daily catalog entries add `source_file_ids` (the complete, sorted source SST
-set) and `window` (signed UTC day number since the Unix epoch). Missing fields
-retain legacy whole-SST semantics. The catalog key and manifest owner ID for a
-daily artifact are its unique generation ID, not an individual source SST.
-Each source group is merged once and rows are routed to nonempty days; sequence numbers, deletion markers,
-and duplicate versions are preserved. Blocks and parts retain their existing
-size bounds. An SST crossing midnight contributes to multiple artifacts.
-
-Publication uses the existing atomic samples catalog, which also commits series
-and range indexes. Readers pin each generation once. A grouped artifact is
-ineligible if any source SST is absent from the query's data snapshot; exact
-sequence-range or SST-sequence-pruned scans fall back to the existing path.
-Maintenance retains complete visible groups and groups only uncovered sources,
-with at most 64 sources per merge. One anchor entry per group records `source_windows`, the
-actual populated days for every source in its group. Other daily entries share
-the same ordered source set without repeating the coverage map. Coverage checks use this
-record rather than enumerating the timestamp span. Earlier daily entries without
-this record require rebuilding. Publication commits all days together; retired
-objects remain pinned until readers release them. Source Parquet SSTs are unchanged.
+The region manifest publishes each samples file and its object sizes. The file's
+manifest and parts share its generation directory. Readers pin the SST while
+using those objects.
 
 The source file ID and generation use existing `FileId` serialization. The
 generation is unique for each build. A manifest contains:
@@ -73,8 +42,8 @@ generation is unique for each build. A manifest contains:
 | `version` | Integer 1 |
 | `identity_encoding` | String `exact-sparse-key-area`; required, never defaulted. It names the identity *and* the layout that stores it, so `exact-sparse-key` (keys inline in the block descriptors) is different and not readable |
 | `region_id` | Physical region ID, u64 |
-| `source_file_id` | Artifact owner ID matching `SamplesEntry.file_id`; the SST ID for legacy artifacts, or the generation ID for daily artifacts |
-| `generation` | `FileId` matching the catalog artifact generation |
+| `source_file_id` | Physical samples SST file ID |
+| `generation` | Physical samples SST file ID, using `FileId` serialization |
 | `timestamp` | Object with `column_id`, `name`, and `unit` |
 | `fields` | Ordered objects with `column_id`, `name`, `type`, and `nullable` |
 | `files` | Ordered part descriptors, defined below |
@@ -122,7 +91,7 @@ Readers consider every matching part rather than choosing a unique owner.
 the artifact's `file_size` is their checked sum. An empty artifact has an empty
 file list and no part files. The manifest is at most 64 MiB.
 
-Region, source SST, and generation must match the catalog entry. The artifact
+Region, source SST, and generation must match the owning SST metadata. The artifact
 object list must contain exactly the derived manifest and part paths, without
 duplicates, extra objects, or inconsistent size totals. Part order comes from
 the manifest.
@@ -627,24 +596,4 @@ references must not be interpreted as omitted all-null columns.
 New column encodings or compression methods receive new IDs. Structural changes,
 changed field meanings, or incompatible limits require a new version. Deeper
 metadata trees require an explicit reader-support and rollout decision; an
-unchanged layout alone does not make them readable by implementations of this version.
-
-The local cache root contains a layout-version marker. Startup clears the entire
-series-index cache when this marker is absent or incompatible, then rebuilds
-artifacts through existing maintenance. Source SST identity remains in metadata.
-
-### Local cache rollout
-
-Daily consolidation is the only layout the opt-in columnar samples backend
-writes, including manual reconciliation. Legacy-format defaults are unchanged. A day may
-contain several generations with disjoint source sets (at most 64 SSTs per merge),
-and each generation may contain multiple bounded part files. Source Parquet files
-are never rewritten.
-
-The samples manifest version identifies this grouped layout. Earlier sample
-parts require rebuilding or rewriting before use with this reader.
-
-A prepared scan uses a grouped artifact only when all of its sources belong to
-that scan's assignment or were excluded solely by its time filter. Partial coverage
-or a stale source set selects the
-ordinary SST path until reconciliation supplies complete valid coverage.
+unchanged layout alone does not make them readable by version-1 implementations.
