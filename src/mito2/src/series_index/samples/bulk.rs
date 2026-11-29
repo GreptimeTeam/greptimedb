@@ -34,7 +34,7 @@ use super::{ValueColumn, codec, histogram, invalid};
 use crate::error::{ComputeArrowSnafu, NewRecordBatchSnafu, Result};
 
 #[derive(Debug, Clone)]
-pub(crate) struct NarthexBulkPart(Arc<MemoryArtifact>);
+pub(crate) struct NarthexBulkPart(Arc<MemoryArtifact>, usize);
 
 #[derive(Debug)]
 pub(super) struct MemoryArtifact {
@@ -65,7 +65,23 @@ impl BulkWriter {
 
 impl NarthexBulkPart {
     pub(super) fn new(artifact: MemoryArtifact) -> Self {
-        Self(Arc::new(artifact))
+        let retained_bytes = size_of::<MemoryArtifact>()
+            + artifact.manifest.len()
+            + artifact.parts.capacity() * size_of::<Bytes>()
+            + artifact.parts.iter().map(Bytes::len).sum::<usize>()
+            + artifact.blocks.capacity() * size_of::<(usize, Block)>()
+            + artifact
+                .blocks
+                .iter()
+                .map(|(_, b)| b.columns.capacity() * size_of::<super::metadata::Column>())
+                .sum::<usize>()
+            + artifact.fields.capacity() * size_of::<ValueColumn>()
+            + artifact
+                .fields
+                .iter()
+                .map(|f| f.name.capacity() + f.data_type.capacity())
+                .sum::<usize>();
+        Self(Arc::new(artifact), retained_bytes)
     }
 
     pub(crate) async fn upload(
@@ -125,17 +141,7 @@ impl NarthexBulkPart {
     }
 
     pub(crate) fn size_bytes(&self) -> usize {
-        self.0.manifest.len()
-            + self.0.parts.iter().map(Bytes::len).sum::<usize>()
-            + self
-                .0
-                .blocks
-                .iter()
-                .map(|(_, block)| {
-                    size_of::<(usize, Block)>()
-                        + block.columns.capacity() * size_of::<super::metadata::Column>()
-                })
-                .sum::<usize>()
+        self.1
     }
 
     fn key(&self, part: usize, block: &Block) -> Bytes {

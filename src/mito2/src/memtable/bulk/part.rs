@@ -1327,7 +1327,7 @@ impl EncodedBulkPart {
         }
     }
 
-    /// Only Parquet parts can use the existing direct-upload shortcut.
+    /// Returns the single encoded object for a Parquet part.
     pub fn data(&self) -> Option<&Bytes> {
         match &self.payload {
             EncodedBulkPayload::Parquet(part) => Some(&part.data),

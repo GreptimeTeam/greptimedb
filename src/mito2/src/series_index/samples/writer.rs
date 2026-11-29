@@ -93,7 +93,12 @@ impl Destination {
             Self::Memory {
                 current, objects, ..
             } => {
-                objects.push(current.take().expect("open memory object").into());
+                objects.push(Bytes::from(
+                    current
+                        .take()
+                        .expect("open memory object")
+                        .into_boxed_slice(),
+                ));
                 Ok(())
             }
         }
