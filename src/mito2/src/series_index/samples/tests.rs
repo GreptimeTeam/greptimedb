@@ -285,10 +285,7 @@ fn part_groups(bytes: &[u8]) -> Vec<Group> {
 
 /// Reads the descriptor and root page of a one-part artifact, plus the part's bytes. Tests
 /// use it to inspect what the reader decodes and to rewrite a stored page.
-async fn root_page(
-    store: &ObjectStore,
-    handle: &FileHandle,
-) -> (Manifest, Group, Page, Vec<u8>) {
+async fn root_page(store: &ObjectStore, handle: &FileHandle) -> (Manifest, Group, Page, Vec<u8>) {
     let manifest = manifest(store, handle).await;
     assert_eq!(
         1,
