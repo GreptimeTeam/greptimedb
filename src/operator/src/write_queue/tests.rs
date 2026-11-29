@@ -98,12 +98,12 @@ fn record_with_charge(charge: RecordCharge) -> Record {
 }
 
 fn completion_entry_handle(ledger: &MemoryLedger) -> (Arc<CompletionEntry>, CompletionHandle) {
-    let entry = Arc::new(CompletionEntry::new());
     // `Charge::Record` is private to the ledger, so a byte reservation stands
     // in for the record slot; these tests only exercise the handle lifetime.
     let record_slot = Arc::new(ledger.reserve(1).unwrap());
     let completion_charge = ledger.reserve_completion().unwrap();
-    let handle = CompletionHandle::new(Arc::clone(&entry), record_slot, completion_charge);
+    let entry = Arc::new(CompletionEntry::new(completion_charge));
+    let handle = CompletionHandle::new(Arc::clone(&entry), record_slot);
     (entry, handle)
 }
 
@@ -641,7 +641,7 @@ async fn test_unsettled_drop_keeps_completion_charges_until_handle_drop() {
 }
 
 #[test]
-fn test_detach_releases_completion_charge_only() {
+fn test_detach_keeps_completion_charge_until_record_is_released() {
     let ledger = MemoryLedger::new(u64::MAX, 2);
     let admission = Admission::new(ledger.clone());
 
@@ -649,10 +649,54 @@ fn test_detach_releases_completion_charge_only() {
     let completion = admitted.take_completion().unwrap();
     completion.detach();
 
-    assert_eq!(ledger.retained_bytes(), 10 + TEST_RECORD_OVERHEAD);
+    // The admitted record still holds the completion entry, so detaching the
+    // observer does not release the entry's completion charge.
+    assert_eq!(ledger.retained_bytes(), expected_record_bytes(10));
     assert_eq!(ledger.retained_records(), 1);
 
     admitted.settle(FinalSettlement::Applied).unwrap();
+    assert_eq!(ledger.retained_bytes(), 0);
+    assert_eq!(ledger.retained_records(), 0);
+}
+
+#[test]
+fn test_settle_with_attached_handle_releases_all_charges() {
+    let ledger = MemoryLedger::new(u64::MAX, 1);
+    let admission = Admission::new(ledger.clone());
+
+    let admitted = admission.publish(record(10)).unwrap();
+    assert_eq!(ledger.retained_bytes(), expected_record_bytes(10));
+    assert_eq!(ledger.retained_records(), 1);
+
+    admitted.settle(FinalSettlement::Applied).unwrap();
+    assert_eq!(ledger.retained_bytes(), 0);
+    assert_eq!(ledger.retained_records(), 0);
+}
+
+#[test]
+fn test_drop_with_attached_handle_releases_all_charges() {
+    let ledger = MemoryLedger::new(u64::MAX, 1);
+    let admission = Admission::new(ledger.clone());
+
+    let admitted = admission.publish(record(10)).unwrap();
+    drop(admitted);
+    assert_eq!(ledger.retained_bytes(), 0);
+    assert_eq!(ledger.retained_records(), 0);
+}
+
+#[test]
+fn test_detach_as_last_reference_releases_completion_charge() {
+    let ledger = MemoryLedger::new(u64::MAX, 1);
+    let admission = Admission::new(ledger.clone());
+
+    let mut admitted = admission.publish(record(10)).unwrap();
+    let completion = admitted.take_completion().unwrap();
+    drop(admitted);
+    assert_eq!(ledger.retained_bytes(), TEST_COMPLETION_OVERHEAD);
+    assert_eq!(ledger.retained_records(), 1);
+
+    // The handle is now the only owner of the entry and the record slot.
+    completion.detach();
     assert_eq!(ledger.retained_bytes(), 0);
     assert_eq!(ledger.retained_records(), 0);
 }

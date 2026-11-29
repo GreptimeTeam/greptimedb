@@ -35,13 +35,13 @@ pub struct Admission {
 
 /// A published record plus the charges and observer owned by its caller.
 ///
-/// Dropping this value releases its payload charge and its own references, but
-/// it does not settle the completion entry. If the completion handle was taken,
-/// the record-slot and completion charges remain charged until that handle is
-/// dropped; otherwise dropping this value releases them too. Waiters observe
-/// `Timeout` once their deadline passes without a settlement. The queue owner
-/// must call [`Self::settle`]; without a replay outcome, the settlement is
-/// [`FinalSettlement::IssueUnknown`].
+/// Dropping this value releases its payload charge, but it does not settle the
+/// completion entry. The completion and record-slot charges stay accounted
+/// until the completion entry and the record slot have no remaining owner or
+/// observer; a handle moved out with [`Self::take_completion`] holds one
+/// reference to each. Waiters observe `Timeout` once their deadline passes
+/// without a settlement. The queue owner must call [`Self::settle`]; without a
+/// replay outcome, the settlement is [`FinalSettlement::IssueUnknown`].
 pub struct AdmittedRecord {
     record: Record,
     entry: Arc<CompletionEntry>,
@@ -114,7 +114,6 @@ impl Admission {
         }
         let charges = self.inner.ledger.reserve_admission(exclusive_bytes)?;
         let entry_id = self.inner.next_entry_id.fetch_add(1, Ordering::Relaxed);
-        let entry = Arc::new(CompletionEntry::new());
 
         record.assign_entry_id(entry_id);
         if record.transition(RecordState::Runnable).is_err() {
@@ -126,9 +125,9 @@ impl Admission {
             completion,
             record_slot,
         } = charges;
+        let entry = Arc::new(CompletionEntry::new(completion));
         let record_slot = Arc::new(record_slot);
-        let handle =
-            CompletionHandle::new(Arc::clone(&entry), Arc::clone(&record_slot), completion);
+        let handle = CompletionHandle::new(Arc::clone(&entry), Arc::clone(&record_slot));
 
         Ok(AdmittedRecord {
             record,
@@ -148,19 +147,21 @@ impl AdmittedRecord {
 
     /// Moves the completion handle out of this value; later calls return `None`.
     ///
-    /// The returned handle then owns the completion charge and one reference to
-    /// the record slot, so both stay charged until it is dropped or detached.
+    /// The returned handle holds one reference to the completion entry and to
+    /// the record slot, so both stay charged until this value and the handle
+    /// have been released.
     pub fn take_completion(&mut self) -> Option<CompletionHandle> {
         self.completion.take()
     }
 
     /// Settles once, notifies waiters, releases the charges still held by this
     /// value, and drops the record (including its retained request and sidecar).
-    /// This releases the payload charge and this value's record-slot reference.
-    /// If [`Self::take_completion`] moved the completion handle out, that handle
-    /// holds the other record-slot reference and the completion charge; both
-    /// remain charged until the handle is dropped or detached. If the handle is
-    /// still attached, dropping this value releases the completion charge too.
+    /// This releases the payload charge and this value's references to the
+    /// completion entry and record slot. If [`Self::take_completion`] moved the
+    /// handle out, the handle keeps its references, so the completion charge
+    /// stays with the entry and the record slot stays charged until that handle
+    /// is dropped or detached. If the handle is still attached, this value holds
+    /// the only remaining references and both charges are released here.
     ///
     /// Extract bounded metadata with [`Self::record`] before calling this method.
     /// The `Result` is defensive under the current publication contract: the

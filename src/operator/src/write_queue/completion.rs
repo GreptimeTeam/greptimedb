@@ -60,11 +60,15 @@ struct CompletionState {
 /// The completion state shared by the queue owner and every observer of one
 /// record.
 ///
-/// Settlement is published once; waiters only observe it. The charges are held
-/// by [`CompletionHandle`], not by this entry.
+/// Settlement is published once; waiters only observe it. The entry owns its
+/// completion charge, so the charge is released exactly when the last owner or
+/// observer drops the entry; the record-slot charge is shared with
+/// [`CompletionHandle`].
 pub(crate) struct CompletionEntry {
     state: Mutex<Option<CompletionState>>,
     notify: Notify,
+    /// Charged for this entry; released when the entry is dropped.
+    _completion_charge: ChargeGuard,
 }
 
 /// Keeps one observer attached to a record's completion state.
@@ -75,16 +79,14 @@ pub struct CompletionHandle {
     entry: Arc<CompletionEntry>,
     /// Keeps the record slot charged until the handle is dropped.
     _record_slot: Arc<ChargeGuard>,
-    /// Keeps the completion state charged until the handle is dropped or
-    /// detached.
-    _completion_charge: ChargeGuard,
 }
 
 impl CompletionEntry {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(completion_charge: ChargeGuard) -> Self {
         Self {
             state: Mutex::new(None),
             notify: Notify::new(),
+            _completion_charge: completion_charge,
         }
     }
 
@@ -160,15 +162,10 @@ impl CompletionEntry {
 }
 
 impl CompletionHandle {
-    pub(crate) fn new(
-        entry: Arc<CompletionEntry>,
-        record_slot: Arc<ChargeGuard>,
-        completion_charge: ChargeGuard,
-    ) -> Self {
+    pub(crate) fn new(entry: Arc<CompletionEntry>, record_slot: Arc<ChargeGuard>) -> Self {
         Self {
             entry,
             _record_slot: record_slot,
-            _completion_charge: completion_charge,
         }
     }
 
@@ -201,7 +198,9 @@ impl CompletionHandle {
 
     /// Detaches only this observer, leaving the record eligible for replay.
     ///
-    /// Dropping the handle releases its charges; the record is not cancelled.
+    /// Dropping the handle releases its record-slot reference and its reference
+    /// to the completion entry; the record is not cancelled. The completion
+    /// charge remains accounted while another reference to the entry exists.
     pub fn detach(self) {}
 }
 
@@ -230,10 +229,12 @@ impl From<RecordStateError> for CompletionError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::write_queue::ledger::MemoryLedger;
 
     #[test]
     fn test_completion_entry_settles_once() {
-        let entry = Arc::new(CompletionEntry::new());
+        let ledger = MemoryLedger::new(u64::MAX, 1);
+        let entry = Arc::new(CompletionEntry::new(ledger.reserve_completion().unwrap()));
 
         entry.settle(FinalSettlement::Applied).unwrap();
         assert_eq!(
