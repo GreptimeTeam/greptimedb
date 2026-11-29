@@ -25,6 +25,7 @@ use arrow::compute::{self, CastOptions, cast_with_options, take_arrays};
 use arrow_schema::{DataType, Field, Schema, SchemaRef, SortOptions, TimeUnit};
 use common_function::aggrs::aggr_wrapper::get_aggr_func;
 use common_recordbatch::DfSendableRecordBatchStream;
+use common_time::interval::NANOS_PER_MILLI;
 use datafusion::catalog::Session;
 use datafusion::common::Result as DataFusionResult;
 use datafusion::error::Result as DfResult;
@@ -49,9 +50,11 @@ use datafusion_physical_expr::{
     create_physical_expr, create_physical_sort_expr,
 };
 use datatypes::arrow::array::{
-    Array, ArrayRef, TimestampMillisecondArray, TimestampMillisecondBuilder, UInt32Builder,
+    Array, ArrayRef, AsArray, TimestampMillisecondArray, TimestampMillisecondBuilder, UInt32Builder,
 };
-use datatypes::arrow::datatypes::{ArrowPrimitiveType, TimestampMillisecondType};
+use datatypes::arrow::datatypes::{
+    ArrowPrimitiveType, TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
+};
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::arrow::row::{OwnedRow, RowConverter, SortField};
 use futures::{Stream, ready};
@@ -1012,16 +1015,27 @@ impl RangeSelectStream {
         let mut hashes = vec![0; num_rows];
         create_hashes(&by_arrays, &self.random_state, &mut hashes)?;
         let by_rows = self.row_converter.convert_columns(&by_arrays)?;
-        let mut ts_column = batch.column(self.time_index).clone();
-        if !matches!(
-            ts_column.data_type(),
-            DataType::Timestamp(TimeUnit::Millisecond, _)
-        ) {
-            ts_column = compute::cast(
+        let ts_column = batch.column(self.time_index);
+        // `compute::cast` divides toward zero, so a pre-1970 value with a sub-millisecond part
+        // moves up by 1ms, and one in the last millisecond before a slot start lands in the next
+        // slot. Floor them instead.
+        let ts_column: ArrayRef = match ts_column.data_type() {
+            DataType::Timestamp(TimeUnit::Millisecond, _) => ts_column.clone(),
+            DataType::Timestamp(TimeUnit::Microsecond, _) => Arc::new(
+                ts_column
+                    .as_primitive::<TimestampMicrosecondType>()
+                    .unary::<_, TimestampMillisecondType>(|v| v.div_euclid(1_000)),
+            ),
+            DataType::Timestamp(TimeUnit::Nanosecond, _) => Arc::new(
+                ts_column
+                    .as_primitive::<TimestampNanosecondType>()
+                    .unary::<_, TimestampMillisecondType>(|v| v.div_euclid(NANOS_PER_MILLI)),
+            ),
+            _ => compute::cast(
                 ts_column.as_ref(),
                 &DataType::Timestamp(TimeUnit::Millisecond, None),
-            )?;
-        }
+            )?,
+        };
         let ts_column_ref = ts_column
             .as_any()
             .downcast_ref::<TimestampMillisecondArray>()
