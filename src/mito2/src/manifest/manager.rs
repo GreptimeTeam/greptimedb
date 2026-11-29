@@ -363,11 +363,10 @@ impl RegionManifestManager {
         );
 
         // apply actions from storage
-        let deltas = &store.delta_storage;
-        let entries = deltas.scan(version, MAX_VERSION).await?;
-        let manifests = deltas.fetch_manifests_from_entries(&entries).await?;
-        if store.is_conditional_publication() {
-            for (expected, (found, _)) in (replay_start_version..).zip(&manifests) {
+        let deltas = store.delta_storage();
+        let entries = if store.is_conditional_publication() {
+            let entries = store.scan_conditional(version, !has_checkpoint).await?;
+            for (expected, (found, _)) in (replay_start_version..).zip(&entries) {
                 ensure!(
                     *found == expected,
                     ManifestVersionGapSnafu {
@@ -377,26 +376,28 @@ impl RegionManifestManager {
                     }
                 );
             }
-            // Even a consecutive range can contain a fenced writer's recreated delta.
-            let checkpoint = match store.find_checkpoint(replay_start_version, true).await {
-                Err(e) if !has_checkpoint && manifests.is_empty() && e.is_object_not_found() => {
-                    None
-                }
-                result => result?,
-            };
-            if let Some((checkpoint_version, _)) = checkpoint {
-                if let Some(cache) = &options.manifest_cache {
-                    for (_, entry) in &entries {
-                        cache.remove(entry.path()).await;
-                    }
-                }
-                return ManifestCheckpointAdvancedSnafu {
-                    checkpoint_version,
-                    replay_start_version,
-                    manifest_dir: &options.manifest_dir,
-                }
-                .fail();
+            entries
+        } else {
+            deltas.scan(version, MAX_VERSION).await?
+        };
+        let manifests = deltas.fetch_manifests_from_entries(&entries).await?;
+        // A fenced writer can recreate a listed delta before its payload is read.
+        if store.is_conditional_publication()
+            && let Some((checkpoint_version, _)) = store
+                .find_checkpoint(version, true, !has_checkpoint && manifests.is_empty())
+                .await?
+        {
+            drop(manifests);
+            if let Some(cache) = &options.manifest_cache {
+                let keys: Vec<_> = entries.iter().map(|(_, e)| e.path().to_owned()).collect();
+                cache.remove_batch(&keys).await;
             }
+            return ManifestCheckpointAdvancedSnafu {
+                checkpoint_version,
+                replay_start_version,
+                manifest_dir: &options.manifest_dir,
+            }
+            .fail();
         }
         let replayed_deltas = manifests.len();
 

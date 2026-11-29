@@ -25,7 +25,8 @@ use common_test_util::temp_dir::{TempDir, create_temp_dir};
 use object_store::ObjectStore;
 use object_store::layers::CapabilityOverrideLayer;
 use object_store::layers::mock::{
-    Error as MockError, ErrorKind, MockLayer, MockLayerBuilder, Result as MockResult, oio,
+    Error as MockError, ErrorKind, MetadataBuilder, MockLayer, MockLayerBuilder,
+    Result as MockResult, oio,
 };
 use object_store::services::Fs;
 use rstest::rstest;
@@ -129,17 +130,20 @@ fn counting_store() -> (TempDir, ObjectStore, Arc<AtomicUsize>, Arc<AtomicUsize>
     (dir, store.layer(layer), writes, lists)
 }
 
-struct FailingLister(ErrorKind);
+struct FailingLister(ErrorKind, Option<oio::Entry>);
 
 impl oio::List for FailingLister {
     async fn next(&mut self) -> MockResult<Option<oio::Entry>> {
+        if let Some(entry) = self.1.take() {
+            return Ok(Some(entry));
+        }
         Err(MockError::new(self.0, "mock list failure"))
     }
 }
 
 fn failing_list_layer(kind: ErrorKind) -> MockLayer {
     MockLayerBuilder::default()
-        .lister_factory(Arc::new(move |_, _, _| Box::new(FailingLister(kind))))
+        .lister_factory(Arc::new(move |_, _, _| Box::new(FailingLister(kind, None))))
         .build()
         .unwrap()
 }
@@ -360,7 +364,7 @@ async fn test_recovery_fails_on_a_gap_in_deltas(
 ) {
     let (_dir, store) = temp_store();
     let compress_type = CompressionType::Gzip;
-    let conditional = options(&store, compress_type, 1, true);
+    let mut conditional = options(&store, compress_type, 1, true);
     let mut manager = create_manager(conditional.clone()).await;
     for allow_checkpoint in [checkpoint, false, false, false] {
         manager
@@ -375,6 +379,9 @@ async fn test_recovery_fails_on_a_gap_in_deltas(
         store.delete(&delta_key(version)).await.unwrap();
     }
 
+    conditional.object_store = store
+        .clone()
+        .layer(fail_manifest_reads_layer(is_delta_file));
     let error = try_open(conditional).await.unwrap_err();
 
     assert!(
@@ -462,10 +469,14 @@ async fn test_checkpoint_advances_during_open(#[case] start: u64, #[case] recrea
 }
 
 #[rstest]
+#[case::delta_creation_after_checkpoint(1, true)]
+#[case::final_poll_after_checkpoint(1, false)]
+#[case::final_poll_after_deltas(0, false)]
 #[tokio::test]
-async fn test_final_checkpoint_list_error(
+async fn test_manifest_list_error_after_observed_state(
     #[values(ErrorKind::NotFound, ErrorKind::Unexpected)] kind: ErrorKind,
-    #[values(0, 1)] checkpoint_distance: u64,
+    #[case] checkpoint_distance: u64,
+    #[case] fail_delta_creation: bool,
 ) {
     let (_dir, store) = temp_store();
     let mut opts = options(&store, CompressionType::Gzip, checkpoint_distance, true);
@@ -477,12 +488,15 @@ async fn test_final_checkpoint_list_error(
     opts.manifest_cache = Some(cache.clone());
     let lists = AtomicUsize::new(0);
     let layer = MockLayerBuilder::default()
-        .lister_factory(Arc::new(move |_, _, inner| {
-            if lists.fetch_add(1, Ordering::Relaxed) == 2 {
-                Box::new(FailingLister(kind))
-            } else {
-                inner
+        .try_lister_factory(Arc::new(move |_, _, inner| {
+            let call = lists.fetch_add(1, Ordering::Relaxed);
+            if fail_delta_creation && call == 1 {
+                return Err(MockError::new(kind, "delta list creation"));
             }
+            if !fail_delta_creation && call == 2 {
+                return Ok(Box::new(FailingLister(kind, None)));
+            }
+            Ok(inner)
         }))
         .build()
         .unwrap();
@@ -494,6 +508,30 @@ async fn test_final_checkpoint_list_error(
     assert_eq!(cached.is_some(), checkpoint_distance == 0);
 }
 
+#[rstest]
+#[case::initial_checkpoint(0)]
+#[case::deltas(1)]
+#[case::final_checkpoint(2)]
+#[tokio::test]
+async fn test_interrupted_manifest_listing(#[case] fail_at: usize) {
+    let (_dir, store) = temp_store();
+    let calls = AtomicUsize::new(0);
+    let layer = MockLayerBuilder::default()
+        .lister_factory(Arc::new(move |_, _, inner| {
+            if calls.fetch_add(1, Ordering::Relaxed) == fail_at {
+                let entry = oio::Entry::new(&delta_file(0), MetadataBuilder::file(1).build());
+                Box::new(FailingLister(ErrorKind::NotFound, Some(entry)))
+            } else {
+                inner
+            }
+        }))
+        .build()
+        .unwrap();
+    let opts = options(&store.layer(layer), CompressionType::Gzip, 1, true);
+    let err = try_open(opts).await.unwrap_err();
+    assert!(matches!(err, Error::OpenDal { error, .. } if error.kind() == ErrorKind::NotFound));
+}
+
 #[tokio::test]
 async fn test_conditional_open_absent_manifest_directory() {
     let (_dir, store) = temp_store();
@@ -501,7 +539,9 @@ async fn test_conditional_open_absent_manifest_directory() {
     opts.manifest_dir = "absent/".into();
     assert!(try_open(opts.clone()).await.unwrap().is_none());
     opts.object_store = store.layer(failing_list_layer(ErrorKind::NotFound));
-    assert!(try_open(opts).await.unwrap().is_none());
+    assert!(try_open(opts.clone()).await.unwrap().is_none());
+    opts.conditional_publication = false;
+    assert!(try_open(opts).await.unwrap_err().is_object_not_found());
 }
 
 #[tokio::test]
