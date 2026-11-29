@@ -17,6 +17,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use common_base::readable_size::ReadableSize;
 use common_datasource::compression::CompressionType;
 use common_error::ext::ErrorExt;
 use common_error::status_code::StatusCode;
@@ -31,6 +32,7 @@ use rstest::rstest;
 use store_api::ManifestVersion;
 use store_api::storage::FileId;
 
+use crate::cache::manifest_cache::ManifestCache;
 use crate::error::{Error, Result};
 use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
 use crate::manifest::manager::{RegionManifestManager, RegionManifestOptions};
@@ -41,7 +43,7 @@ use crate::manifest::storage::{
 use crate::manifest::tests::utils::{basic_region_metadata, fail_manifest_reads_layer};
 use crate::sst::FormatType;
 use crate::sst::file::FileMeta;
-use crate::test_util::{DeltaFaults, nop_action};
+use crate::test_util::{DeltaFaults, encode_delta, nop_action};
 
 fn temp_store() -> (TempDir, ObjectStore) {
     let dir = create_temp_dir("");
@@ -388,6 +390,78 @@ async fn test_recovery_fails_on_a_gap_in_deltas(
         .await
         .unwrap();
     assert_eq!(legacy_has_metadata, recovered.is_some());
+}
+
+#[rstest]
+#[case::recreated(11, true)]
+#[case::empty_after_checkpoint(11, false)]
+#[case::empty_from_zero(0, false)]
+#[tokio::test]
+async fn test_checkpoint_advances_during_open(#[case] start: u64, #[case] recreate: bool) {
+    let (dir, store) = temp_store();
+    let mut opts = options(&store, CompressionType::Gzip, 10, true);
+    let mut writer = create_manager(opts.clone()).await;
+    let latest = start + 1;
+    for _ in 0..latest {
+        commit(&mut writer).await.unwrap();
+        writer.wait_for_pending_checkpoint().await;
+    }
+    let checkpoint = crate::manifest::action::RegionCheckpoint {
+        last_version: latest,
+        compacted_actions: 2,
+        checkpoint: Some(writer.manifest().as_ref().clone()),
+    };
+    let bytes = checkpoint.encode().unwrap();
+    let stale = encode_delta(import(FileId::random())).await;
+    let root = dir.path().to_path_buf();
+    let lists = AtomicUsize::new(0);
+    let layer = MockLayerBuilder::default()
+        .lister_factory(Arc::new(move |_, _, inner| {
+            if lists.fetch_add(1, Ordering::Relaxed) == 1 {
+                // Publish after the reader selected its checkpoint, before it lists deltas.
+                std::fs::write(root.join(checkpoint_file(latest)), &bytes).unwrap();
+                let path = root.join(delta_key(start).trim_start_matches('/'));
+                std::fs::remove_file(&path).unwrap();
+                if recreate {
+                    std::fs::write(path, &stale).unwrap();
+                } else {
+                    std::fs::remove_file(root.join(delta_key(latest).trim_start_matches('/')))
+                        .unwrap();
+                }
+            }
+            inner
+        }))
+        .build()
+        .unwrap();
+    let (_cache_dir, local) = temp_store();
+    let cache = ManifestCache::new(local, ReadableSize::mb(1), None, true).await;
+    opts.manifest_cache = Some(cache.clone());
+    opts.object_store = store.layer(layer);
+    let error = RegionManifestManager::open(opts.clone(), &Default::default())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::ManifestCheckpointAdvanced {
+        replay_start_version, checkpoint_version, ..
+    } if replay_start_version == start && checkpoint_version == latest),
+        "{error:?}"
+    );
+    assert_eq!(StatusCode::StorageUnavailable, error.status_code());
+    assert!(error.retry_hint().is_retryable());
+    let key = delta_key(start);
+    assert!(cache.get(key.trim_start_matches('/')).await.is_none());
+    assert_eq!(latest, open_manager(opts).await.last_version());
+}
+
+#[tokio::test]
+async fn test_conditional_open_absent_manifest_directory() {
+    let (_dir, store) = temp_store();
+    let mut opts = options(&store, CompressionType::Gzip, 1, true);
+    opts.manifest_dir = "absent/".into();
+    let opened = RegionManifestManager::open(opts, &Default::default())
+        .await
+        .unwrap();
+    assert!(opened.is_none());
 }
 
 #[tokio::test]

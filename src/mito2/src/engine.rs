@@ -424,7 +424,7 @@ impl MitoEngine {
     pub(crate) async fn wal_release_bound(
         &self,
         region_id: RegionId,
-        request: &RegionOpenRequest,
+        mut request: RegionOpenRequest,
         entry_id: EntryId,
     ) -> Result<Option<EntryId>> {
         debug_assert!(
@@ -439,9 +439,8 @@ impl MitoEngine {
                 reason: format!("the request is for engine {}", request.engine),
             }
         );
-        let mut options = request.options.clone();
-        sanitize_open_request_options(&mut options);
-        let options = RegionOptions::try_from_options(region_id, &options)?;
+        sanitize_open_request_options(&mut request.options);
+        let options = RegionOptions::try_from_options(region_id, &request.options)?;
         ensure!(
             matches!(options.wal_options, WalOptions::ObjectStore(_)),
             InvalidRequestSnafu {
@@ -1959,7 +1958,7 @@ impl RegionEngine for MitoEngine {
         request: RegionOpenRequest,
         entry_id: EntryId,
     ) -> Result<Option<EntryId>, BoxedError> {
-        MitoEngine::wal_release_bound(self, region_id, &request, entry_id)
+        MitoEngine::wal_release_bound(self, region_id, request, entry_id)
             .await
             .map_err(BoxedError::new)
     }

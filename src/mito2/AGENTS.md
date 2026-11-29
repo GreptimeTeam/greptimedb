@@ -152,9 +152,10 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   each manifest version has one fixed object name, created conditionally. A late
   create can succeed again once checkpoint cleanup frees the name, so a commit
   checks its result (`ensure_version_not_checkpointed` in `manifest/storage.rs`).
-  Recovery requires the deltas after the replay start, when they were written under conditional
-  publication, to be consecutive and fails retryably otherwise (`ManifestVersionGap`), so
-  checkpoint cleanup must only remove deltas below a checkpoint.
+  A conditional open lists checkpoints, fetches deltas, then lists checkpoints again. It
+  fails retryably if the fetched versions from the replay start are not consecutive (including
+  legacy deltas), or if a checkpoint now covers the replay start. Cleanup may only delete
+  deltas below a checkpoint.
 - In those regions a commit after the region's Leader deadline sends nothing, and a version
   conflict fences the region (`ManifestContext::fence_for_reload`): no lease or catchup promotes
   it until the worker swaps in an instance reloaded from the new manifest

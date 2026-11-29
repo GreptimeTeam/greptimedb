@@ -362,15 +362,10 @@ impl RegionManifestManager {
         );
 
         // apply actions from storage
-        let manifests = store.fetch_manifests(version, MAX_VERSION).await?;
+        let deltas = store.delta_storage();
+        let entries = deltas.scan(version, MAX_VERSION).await?;
+        let manifests = deltas.fetch_manifests_from_entries(&entries).await?;
         if store.is_conditional_publication() {
-            // Cleanup deletes the deltas below a checkpoint and can stop halfway. Another writer
-            // can save a checkpoint and run its cleanup between the listing of the checkpoints and
-            // that of the deltas, so deltas the replay needs can be missing. Conditional commits
-            // take consecutive versions, so when the deltas after the replay start were written
-            // under conditional publication, a hole among them means such a cleanup ran. Legacy
-            // history can have holes of its own, since a legacy commit takes its version before it
-            // saves, so the check applies only under conditional publication.
             for (expected, (found, _)) in (replay_start_version..).zip(&manifests) {
                 ensure!(
                     *found == expected,
@@ -380,6 +375,18 @@ impl RegionManifestManager {
                         manifest_dir: &options.manifest_dir,
                     }
                 );
+            }
+            // Cleanup can remove every delta or let a fenced writer recreate a deleted name.
+            // In either case the fetched versions can still be consecutive.
+            if let Err(e) = store.check_replay_start(replay_start_version).await
+                && !e.is_object_not_found()
+            {
+                if let Some(cache) = &options.manifest_cache {
+                    for (_, entry) in &entries {
+                        cache.remove(entry.path()).await;
+                    }
+                }
+                return Err(e);
             }
         }
         let replayed_deltas = manifests.len();

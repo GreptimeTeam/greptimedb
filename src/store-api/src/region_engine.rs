@@ -1628,9 +1628,10 @@ pub trait RegionEngine: Send + Sync {
     /// id `request` is opened under.
     ///
     /// The bound does not keep the entries this node would replay if it opened the region again.
-    /// The caller uses it only after this node has stopped writing the region and the region's
-    /// persisted state records every entry still needed from this node, and bounds how many
-    /// calls run concurrently, since each reads the persisted state.
+    /// The caller uses it only after this node has stopped writing the region and the caller knows
+    /// the new writer has recorded every entry still needed from this node in persisted state,
+    /// for example because its takeover completed. The caller bounds concurrency since each
+    /// call reads the persisted state.
     ///
     /// The implementor reads the latest persisted state rather than any opened or cached copy,
     /// and changes no region state. The default reports that the engine has no such bound.

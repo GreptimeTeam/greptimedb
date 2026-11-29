@@ -461,7 +461,7 @@ async fn test_wal_release_bound_caps_at_own_tails() {
     let (engine, region_id, table_dir) = create_follower_region(&mut env, tails).await;
 
     let bound = engine
-        .wal_release_bound(region_id, &mito_open_request(table_dir), 20)
+        .wal_release_bound(region_id, mito_open_request(table_dir), 20)
         .await
         .unwrap();
 
@@ -486,7 +486,7 @@ async fn test_wal_release_bound_reads_legacy_history_with_a_gap() {
     .await;
 
     let bound = engine
-        .wal_release_bound(region_id, &mito_open_request(table_dir), 20)
+        .wal_release_bound(region_id, mito_open_request(table_dir), 20)
         .await
         .unwrap();
 
@@ -501,7 +501,7 @@ async fn test_wal_release_bound_without_manifest_is_none() {
     let bound = engine
         .wal_release_bound(
             RegionId::new(1, 1),
-            &mito_open_request("absent/".to_string()),
+            mito_open_request("absent/".to_string()),
             20,
         )
         .await
@@ -525,7 +525,7 @@ async fn test_wal_release_bound_of_unreadable_manifest_fails() {
     .await;
 
     let result = engine
-        .wal_release_bound(region_id, &mito_open_request("unreadable/".to_string()), 20)
+        .wal_release_bound(region_id, mito_open_request("unreadable/".to_string()), 20)
         .await;
 
     assert!(
@@ -545,7 +545,7 @@ async fn test_wal_release_bound_sanitizes_options_as_open() {
     );
 
     let bound = engine
-        .wal_release_bound(region_id, &request, 20)
+        .wal_release_bound(region_id, request, 20)
         .await
         .unwrap();
 
@@ -569,7 +569,7 @@ async fn test_wal_release_bound_rejects_request(
     };
 
     let err = engine
-        .wal_release_bound(region_id, &request, 20)
+        .wal_release_bound(region_id, request, 20)
         .await
         .unwrap_err();
 
@@ -586,7 +586,7 @@ async fn test_wal_release_bound_of_writable_region_panics() {
     let (table_dir, _) = create_region(&engine, region_id).await;
 
     let _ = engine
-        .wal_release_bound(region_id, &mito_open_request(table_dir), 20)
+        .wal_release_bound(region_id, mito_open_request(table_dir), 20)
         .await;
 }
 
@@ -636,7 +636,7 @@ async fn test_wal_release_bound_reads_highest_checkpoint() {
         .unwrap();
 
     let bound = engine
-        .wal_release_bound(region_id, &mito_open_request(table_dir), 20)
+        .wal_release_bound(region_id, mito_open_request(table_dir), 20)
         .await
         .unwrap();
 

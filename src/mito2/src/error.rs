@@ -176,7 +176,18 @@ pub enum Error {
     },
 
     #[snafu(display(
-        "Manifest delta {expected} in {manifest_dir} is missing, the next delta listed is {found}"
+        "Manifest checkpoint {checkpoint_version} in {manifest_dir} covers replay start {replay_start_version}"
+    ))]
+    ManifestCheckpointAdvanced {
+        replay_start_version: ManifestVersion,
+        checkpoint_version: ManifestVersion,
+        manifest_dir: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "Manifest deltas in {manifest_dir} are not consecutive: expected version {expected}, found {found}"
     ))]
     ManifestVersionGap {
         expected: ManifestVersion,
@@ -1723,6 +1734,7 @@ impl ErrorExt for Error {
             | MetadataCopyFileNotFound { .. }
             | ManifestDeltaNotFound { .. }
             | ManifestVersionConflict { .. }
+            | ManifestCheckpointAdvanced { .. }
             | ManifestCheckpointVanished { .. }
             | ManifestVersionGap { .. }
             | ReadParquet { .. } => StatusCode::StorageUnavailable,
@@ -1966,6 +1978,7 @@ impl ErrorExt for Error {
             | MetadataCopyFileNotFound { .. }
             | ManifestDeltaNotFound { .. }
             | ManifestVersionConflict { .. }
+            | ManifestCheckpointAdvanced { .. }
             | ManifestCheckpointVanished { .. }
             | ManifestVersionGap { .. } => RetryHint::Retryable,
 

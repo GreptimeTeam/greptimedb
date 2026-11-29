@@ -3983,13 +3983,13 @@ mod tests {
         }
 
         for (region_id, _, region_info, bound) in regions {
-            assert_eq!(
-                Some(bound),
-                server
-                    .wal_release_bound(region_id, region_info, 20)
+            for (entry_id, expected) in [(20, bound), (2, 2)] {
+                let actual = server
+                    .wal_release_bound(region_id, region_info, entry_id)
                     .await
-                    .unwrap()
-            );
+                    .unwrap();
+                assert_eq!(Some(expected), actual);
+            }
         }
         let mut without_wal_options = metric_info.clone();
         without_wal_options.region_wal_options.clear();
