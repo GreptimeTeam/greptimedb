@@ -68,9 +68,10 @@ use crate::error::{
 use crate::memtable::bulk::context::{BulkIterContext, BulkIterContextRef};
 use crate::memtable::bulk::part_reader::ParquetBulkPartIter;
 use crate::memtable::time_series::{ValueBuilder, Values};
-use crate::memtable::{BoxedRecordBatchIterator, MemScanMetrics, MemtableStats};
+use crate::memtable::{BoxedRecordBatchIterator, EncodedData, MemScanMetrics, MemtableStats};
 use crate::region::options::MergeMode;
 use crate::sst::SeriesEstimator;
+use crate::sst::file::{FileFormat, NarthexPartMeta, NarthexSamplesMeta};
 use crate::sst::index::IndexOutput;
 use crate::sst::parquet::flat_format::primary_key_column_index;
 use crate::sst::parquet::format::{PrimaryKeyArray, PrimaryKeyArrayBuilder};
@@ -1354,8 +1355,7 @@ impl EncodedBulkPart {
         }
     }
 
-    pub(crate) fn encoded_data(&self) -> crate::memtable::EncodedData {
-        use crate::memtable::EncodedData;
+    pub(crate) fn encoded_data(&self) -> EncodedData {
         match &self.payload {
             EncodedBulkPayload::Parquet(part) => EncodedData::Parquet(part.data.clone()),
             EncodedBulkPayload::Narthex(part) => {
@@ -1366,7 +1366,6 @@ impl EncodedBulkPart {
 
     pub(crate) fn to_sst_info(&self, file_id: FileId) -> Option<SstInfo> {
         if let EncodedBulkPayload::Narthex(part) = &self.payload {
-            use crate::sst::file::{FileFormat, NarthexPartMeta, NarthexSamplesMeta};
             let unit = self.metadata.region_metadata.time_index_type().unit();
             let manifest_size = part.manifest().len() as u64;
             return Some(SstInfo {

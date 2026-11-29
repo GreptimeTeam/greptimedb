@@ -32,6 +32,7 @@ use super::metadata::Block;
 use super::writer::SamplesWriter;
 use super::{ValueColumn, codec, histogram, invalid};
 use crate::error::{ComputeArrowSnafu, NewRecordBatchSnafu, Result};
+use crate::series_index::artifact_writer::Outputs;
 
 #[derive(Debug, Clone)]
 pub(crate) struct NarthexBulkPart(Arc<MemoryArtifact>, usize);
@@ -89,7 +90,6 @@ impl NarthexBulkPart {
         store: object_store::ObjectStore,
         prefix: &str,
     ) -> Result<()> {
-        use crate::series_index::artifact_writer::Outputs;
         let mut outputs = Outputs {
             store,
             active: None,

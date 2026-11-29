@@ -53,12 +53,13 @@ use crate::engine::region_hook::{RegionGcInfo, RegionHook, RegionHookRef, SstFil
 use crate::error::Error;
 use crate::manifest::action::RegionMetaActionList;
 use crate::memtable::RangesOptions;
+use crate::test_util::sst_util::new_sparse_primary_key;
 use crate::test_util::{
     CreateRequestBuilder, LogStoreFactory, MockWriteBufferManager, TestEnv,
     build_delete_rows_for_key, build_rows, build_rows_for_key, build_rows_with_fields, delete_rows,
     delete_rows_schema, flush_region, kafka_log_store_factory, multiple_log_store_factories,
     prepare_test_for_kafka_log_store, put_rows, raft_engine_log_store_factory, reopen_region,
-    rows_schema, single_kafka_log_store_factory,
+    rows_schema, single_kafka_log_store_factory, sparse_metric_create_request, sparse_metric_put,
 };
 use crate::time_provider::TimeProvider;
 use crate::time_provider::mock::MockTimeProvider;
@@ -69,9 +70,6 @@ use crate::worker::MAX_INITIAL_CHECK_DELAY_SECS;
 #[case::lost_reply(ManifestWriteFailure::AfterWrite)]
 #[tokio::test]
 async fn direct_narthex_flush_manifest_failure(#[case] failure: ManifestWriteFailure) {
-    use crate::test_util::{
-        sparse_metric_create_request, sparse_metric_put, sst_util::new_sparse_primary_key,
-    };
     let armed = Arc::new(AtomicBool::new(false));
     let inject = armed.clone();
     let layer = object_store::layers::mock::MockLayerBuilder::default()
