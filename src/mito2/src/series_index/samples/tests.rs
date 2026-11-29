@@ -462,8 +462,9 @@ fn sample_codecs_preserve_bits_and_reject_corruption() {
         );
     }
 }
+#[rstest::rstest]
 #[tokio::test]
-async fn lossless_round_trip_all_units_and_input_batches() {
+async fn lossless_round_trip_all_units_and_input_batches(#[values(false, true)] direct: bool) {
     for timestamp_type in [
         ConcreteDataType::timestamp_second_datatype(),
         ConcreteDataType::timestamp_millisecond_datatype(),
@@ -490,13 +491,32 @@ async fn lossless_round_trip_all_units_and_input_batches() {
             (1, 42, 0, 7, 1, Some(u64::MAX)),
             (2, 42, 5, u64::MAX, 1, None),
         ];
-        let handle = build(
-            &format,
-            &store,
-            m.clone(),
-            &[batch(&m, &rows[..2], false), batch(&m, &rows[2..], true)],
-        )
-        .await;
+        let batches = [batch(&m, &rows[..2], false), batch(&m, &rows[2..], true)];
+        let handle = if direct {
+            let mut writer = super::writer::SamplesWriter::memory(
+                m.clone(),
+                ColumnarSamplesFormat {
+                    part_bytes: 1,
+                    ..format.clone()
+                },
+            )
+            .unwrap();
+            for batch in &batches {
+                writer.push_memory(batch).unwrap();
+            }
+            let part = writer.finish_memory().unwrap();
+            assert!(part.duplicates());
+            assert!(part.parts().len() > 1);
+            let prefix = location::narthex_file_dir(REGION_DIR, part.file_id());
+            part.upload(store.clone(), &prefix).await.unwrap();
+            samples_handle(
+                RegionFileId::new(m.region_id, part.file_id()),
+                part.manifest().len() as u64,
+                part.parts().iter().map(|p| p.len() as u64),
+            )
+        } else {
+            build(&format, &store, m.clone(), &batches).await
+        };
         let reader = format.reader(store.clone(), handle.clone()).await.unwrap();
         let result = reader
             .read(full_request())
@@ -1491,8 +1511,9 @@ impl mock::Write for FaultyWriter {
         self.inner.abort().await
     }
 }
+#[rstest::rstest]
 #[tokio::test]
-async fn output_failures_and_cancelled_finish_clean_up() {
+async fn output_failures_and_cancelled_finish_clean_up(#[values(false, true)] direct: bool) {
     let m = metadata();
     let format = ColumnarSamplesFormat::default();
     for (manifest_only, fail_write, cancel) in [
@@ -1500,6 +1521,7 @@ async fn output_failures_and_cancelled_finish_clean_up() {
         (false, false, false),
         (true, false, false),
         (false, false, true),
+        (true, false, true),
     ] {
         let store = store();
         let closing = Arc::new(tokio::sync::Notify::new());
@@ -1521,28 +1543,44 @@ async fn output_failures_and_cancelled_finish_clean_up() {
         let id = FileId::random();
         let generation = FileId::random();
         let prefix = format!("{}/samples/{generation}/", m.region_id.as_u64());
-        let mut writer = format
-            .writer(
-                m.clone(),
-                store.clone().layer(layer),
-                &prefix,
-                id,
-                generation,
-            )
-            .unwrap();
-        writer
-            .write(&batch(&m, &[(1, 1, 0, 1, 1, Some(7))], false))
-            .await
-            .unwrap();
+        let target = store.clone().layer(layer);
+        let batch = batch(
+            &m,
+            &[(1, 1, 0, 1, 1, Some(7)), (1, 2, 0, 2, 0, None)],
+            false,
+        );
+        let prefix_for_write = prefix.clone();
+        let metadata = m.clone();
+        let format = format.clone();
+        let write = async move {
+            if direct {
+                let mut writer = super::writer::SamplesWriter::memory(
+                    metadata,
+                    ColumnarSamplesFormat {
+                        part_bytes: 1,
+                        ..Default::default()
+                    },
+                )?;
+                writer.push_memory(&batch)?;
+                let part = writer.finish_memory()?;
+                assert_eq!(part.parts().len(), 2);
+                part.upload(target, &prefix_for_write).await
+            } else {
+                let mut writer =
+                    format.writer(metadata, target, &prefix_for_write, id, generation)?;
+                writer.write(&batch).await?;
+                writer.finish().await.map(|_| ())
+            }
+        };
         if cancel {
-            let task = tokio::spawn(async move { writer.finish().await });
+            let task = tokio::spawn(write);
             tokio::time::timeout(Duration::from_secs(5), closing.notified())
                 .await
                 .unwrap();
             task.abort();
             assert!(task.await.unwrap_err().is_cancelled());
         } else {
-            assert!(writer.finish().await.is_err());
+            assert!(write.await.is_err());
         }
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -2462,6 +2500,17 @@ async fn native_histogram_fields_round_trip_and_split_by_chunk_limit() {
         ],
     )
     .unwrap();
+    let mut bulk = super::bulk::BulkWriter::new(m.clone()).unwrap();
+    bulk.push(&input).unwrap();
+    let encoded = bulk.finish().unwrap();
+    let batches = encoded
+        .read(input.schema())
+        .collect::<crate::error::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(
+        input,
+        datatypes::arrow::compute::concat_batches(&input.schema(), &batches).unwrap()
+    );
     let store = store();
     let format = ColumnarSamplesFormat::default();
     // Two input batches, so a block also concatenates rows borrowed from different batches.

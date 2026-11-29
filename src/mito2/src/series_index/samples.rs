@@ -312,6 +312,10 @@ struct Manifest {
     fields: Vec<ValueColumn>,
     files: Vec<Part>,
 }
+fn part_path(prefix: &str, id: u32) -> String {
+    format!("{prefix}part-{id}.samples")
+}
+
 impl Manifest {
     fn retained_size(&self) -> usize {
         std::mem::size_of::<Self>()
@@ -330,7 +334,7 @@ impl Manifest {
         location::narthex_manifest_path(&self.prefix)
     }
     fn part_path(&self, id: u32) -> String {
-        format!("{}part-{id}.samples", self.prefix)
+        part_path(&self.prefix, id)
     }
     fn validate_schema(&self) -> Result<()> {
         require(

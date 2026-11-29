@@ -48,8 +48,8 @@ use crate::error::{
 use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
 use crate::memtable::bulk::ENCODE_ROW_THRESHOLD;
 use crate::memtable::{
-    BoxedRecordBatchIterator, EncodedRange, MemtableRange, MemtableRanges, RangesOptions,
-    group_by_sequence,
+    BoxedRecordBatchIterator, EncodedData, EncodedRange, MemtableRange, MemtableRanges,
+    RangesOptions, group_by_sequence,
 };
 use crate::metrics::{
     FLUSH_BYTES_TOTAL, FLUSH_ELAPSED, FLUSH_FAILURE_TOTAL, FLUSH_FILE_TOTAL, FLUSH_REQUESTS_TOTAL,
@@ -955,21 +955,36 @@ impl MemtableSstWriter {
             });
             // Index creation runs after the SST is uploaded, so cancellation can land after the
             // upload. Own the files before uploading them.
-            uncommitted.track_before_upload(encoded.sst_info.file_id, index_build_params.is_some());
+            match &encoded.data {
+                EncodedData::Parquet(_) => uncommitted
+                    .track_before_upload(encoded.sst_info.file_id, index_build_params.is_some()),
+                EncodedData::Narthex(..) => {
+                    uncommitted.track(std::slice::from_ref(&encoded.sst_info))
+                }
+            }
             let task = common_runtime::spawn_global(async move {
                 let _permit = semaphore.acquire().await.unwrap();
                 let mut metrics = Metrics::new(write_type);
-                access_layer
-                    .put_sst(
-                        &encoded.data,
-                        region_id,
-                        &mut encoded.sst_info,
-                        &cache_manager,
-                        write_buffer_size,
-                        index_build_params,
-                        &mut metrics,
-                    )
-                    .await?;
+                match &encoded.data {
+                    EncodedData::Narthex(part, _) => {
+                        let start = Instant::now();
+                        access_layer.put_narthex_part(region_id, part).await?;
+                        metrics.write_batch = start.elapsed();
+                    }
+                    EncodedData::Parquet(data) => {
+                        access_layer
+                            .put_sst(
+                                data,
+                                region_id,
+                                &mut encoded.sst_info,
+                                &cache_manager,
+                                write_buffer_size,
+                                index_build_params,
+                                &mut metrics,
+                            )
+                            .await?
+                    }
+                }
                 uncommitted.track(std::slice::from_ref(&encoded.sst_info));
                 file_total.inc();
                 Ok((max_sequence, smallvec![encoded.sst_info], metrics))
@@ -1151,25 +1166,34 @@ fn memtable_flat_sources(
         sources: SmallVec::new(),
         encoded: SmallVec::new(),
     };
+    let components: Vec<_> = components
+        .into_iter()
+        .map(|component| {
+            let direct = match component.as_slice() {
+                [range] => range.encoded().filter(|encoded| match &encoded.data {
+                    EncodedData::Parquet(_) => options.sst_format != Some(FormatType::Narthex),
+                    EncodedData::Narthex(part, version) => {
+                        options.sst_format == Some(FormatType::Narthex)
+                            && *version == metadata.schema_version
+                            && (options.append_mode || !part.duplicates())
+                            && part.claim_upload()
+                    }
+                }),
+                _ => None,
+            };
+            (component, direct)
+        })
+        .collect();
     let mut rows_remaining = components
         .iter()
-        .filter(|component| {
-            options.sst_format == Some(FormatType::Narthex)
-                || component.len() != 1
-                || component[0].encoded().is_none()
-        })
-        .flatten()
+        .filter(|(_, direct)| direct.is_none())
+        .flat_map(|(component, _)| component.iter())
         .map(MemtableRange::num_rows)
         .sum::<usize>();
     let mut pending = Vec::new();
     let mut pending_rows = 0;
-    for component in components {
-        // A standalone encoded component is an ordering barrier. Do not merge
-        // raw ranges on either side while uploading the intervening rows as-is.
-        if options.sst_format != Some(FormatType::Narthex)
-            && component.len() == 1
-            && let Some(encoded) = component[0].encoded()
-        {
+    for (component, direct) in components {
+        if let Some(encoded) = direct {
             if !pending.is_empty() {
                 flat_sources.sources.push(build_flush_source(
                     &schema,
@@ -2729,7 +2753,7 @@ mod tests {
 
             fn encoded_range(&self) -> Option<EncodedRange> {
                 self.batch.is_none().then(|| EncodedRange {
-                    data: Bytes::new(),
+                    data: EncodedData::Parquet(Bytes::new()),
                     sst_info: SstInfo::default(),
                     _charges: Vec::new(),
                 })

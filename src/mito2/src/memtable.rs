@@ -695,10 +695,15 @@ pub(crate) struct MemScanMetricsData {
     pub(crate) prefilter_rows_filtered: usize,
 }
 
+pub(crate) enum EncodedData {
+    Parquet(Bytes),
+    Narthex(crate::series_index::samples::bulk::NarthexBulkPart, u64),
+}
+
 /// Encoded range in the memtable.
 pub struct EncodedRange {
     /// Encoded file data.
-    pub data: Bytes,
+    pub(crate) data: EncodedData,
     /// Metadata of the encoded range.
     pub sst_info: SstInfo,
     /// Keeps the write buffer charged for `data`.

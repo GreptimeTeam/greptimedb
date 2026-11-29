@@ -548,6 +548,8 @@ async fn check_sparse_upsert_after_adding_nullable_tag(format: &str) -> Whatever
     let engine = env.create_engine(MitoConfig::default()).await;
     let region_id = RegionId::new(1024, 0);
     let request = sparse_metric_create_request(format);
+    let table_dir = request.table_dir.clone();
+    let mut encoded = None;
     engine
         .handle_request(region_id, RegionRequest::Create(request))
         .await?;
@@ -568,9 +570,11 @@ async fn check_sparse_upsert_after_adding_nullable_tag(format: &str) -> Whatever
             let ranges = memtable.ranges(None, crate::memtable::RangesOptions::default())?;
             assert_eq!(ranges.ranges.len(), 1);
             let range = ranges.ranges.values().next().unwrap();
-            // Two input parts were merged and encoded, but narthex parts cannot
-            // use the Parquet direct-upload shortcut.
-            assert!(range.encoded().is_none());
+            let crate::memtable::EncodedData::Narthex(part, _) = range.encoded().unwrap().data
+            else {
+                panic!("expected a native encoded range");
+            };
+            encoded = Some(part);
             let decoded = range
                 .build_record_batch_iter(None, None)?
                 .collect::<crate::error::Result<Vec<_>>>()?;
@@ -588,6 +592,37 @@ async fn check_sparse_upsert_after_adding_nullable_tag(format: &str) -> Whatever
         assert!(batches.pretty_print()?.contains("1.0"));
     }
     test_util::flush_region(&engine, region_id, None).await;
+    if let Some(encoded) = encoded {
+        reopen_region(&engine, region_id, table_dir, true, HashMap::new()).await;
+        let region = engine.get_region(region_id).unwrap();
+        let version = region.version();
+        let file = version.ssts.levels()[0].files.values().next().unwrap();
+        assert_eq!(file.meta_ref().file_id, encoded.file_id());
+        let layer = &region.access_layer;
+        let prefix = crate::sst::location::narthex_file_dir(
+            &layer.build_region_dir(region_id),
+            encoded.file_id(),
+        );
+        let store = layer.object_store();
+        assert_eq!(
+            &store
+                .read(&crate::sst::location::narthex_manifest_path(&prefix))
+                .await
+                .unwrap()
+                .to_bytes(),
+            encoded.manifest()
+        );
+        for (i, part) in encoded.parts().iter().enumerate() {
+            assert_eq!(
+                &store
+                    .read(&format!("{prefix}part-{i}.samples"))
+                    .await
+                    .unwrap()
+                    .to_bytes(),
+                part
+            );
+        }
+    }
     engine
         .handle_request(
             region_id,

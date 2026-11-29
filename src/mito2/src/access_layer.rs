@@ -583,6 +583,19 @@ impl AccessLayer {
         Ok(sst_info)
     }
 
+    /// Uploads the complete sample parts before making their codec manifest available.
+    pub(crate) async fn put_narthex_part(
+        &self,
+        region: RegionId,
+        artifact: &crate::series_index::samples::bulk::NarthexBulkPart,
+    ) -> Result<()> {
+        let prefix = crate::sst::location::narthex_file_dir(
+            &self.build_region_dir(region),
+            artifact.file_id(),
+        );
+        artifact.upload(self.object_store.clone(), &prefix).await
+    }
+
     /// Puts encoded SST bytes to the write cache (if enabled) and uploads it to the object store.
     ///
     /// Builds the SST's indexes from `data` into `sst_info.index_metadata` when

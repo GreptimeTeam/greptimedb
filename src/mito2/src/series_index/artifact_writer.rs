@@ -76,12 +76,12 @@ impl Outputs {
         );
         Ok(())
     }
-    pub(super) async fn write(&mut self, bytes: Vec<u8>) -> Result<()> {
+    pub(super) async fn write(&mut self, bytes: impl Into<Bytes> + Send) -> Result<()> {
         self.active
             .as_mut()
             .and_then(|f| f.writer.as_mut())
             .ok_or_else(|| invalid("artifact output is not open"))?
-            .write(Bytes::from(bytes))
+            .write(bytes.into())
             .await
             .context(OpenDalSnafu)?;
         Ok(())
