@@ -13,6 +13,9 @@
 // limitations under the License.
 
 /// The terminal outcome of a queued region request.
+///
+/// A record has one settlement: once recorded, it is what every waiter
+/// observes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FinalSettlement {
     Applied,
@@ -37,6 +40,9 @@ pub enum GiveUpReason {
 }
 
 /// Typed facts used to derive a settlement.
+///
+/// The default leaves every fact unset, which derives
+/// [`FinalSettlement::ReplayNotSent`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SettlementEvidence {
     pub applied: bool,

@@ -88,7 +88,8 @@ pub struct ColumnCompatibility {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompatibilitySidecar {
     /// The authoritative planning-time table identity. Admission requires its
-    /// table id to match the record's [`Record::region_id`].
+    /// table id to match the record's [`Record::region_id`]; `version` is
+    /// retained but not compared at admission.
     pub table: TableIdent,
     /// The route version used to build the original region request.
     pub route_version: u64,
@@ -288,7 +289,8 @@ impl Record {
         }
     }
 
-    /// Assigns the queue entry id before the record becomes runnable.
+    /// Assigns the queue entry id before the record becomes runnable. Admission
+    /// publication is its only intended caller.
     pub fn assign_entry_id(&mut self, entry_id: EntryId) {
         self.entry_id = Some(entry_id);
     }

@@ -123,7 +123,8 @@ impl MemoryLedger {
         self.reserve(PER_COMPLETION_OVERHEAD)
     }
 
-    /// Reserves payload, completion state and one record slot without overcommitting.
+    /// Reserves payload, completion state and one record slot without
+    /// overcommitting. A rejected reservation leaves both counters unchanged.
     pub(crate) fn reserve_admission(
         &self,
         exclusive_bytes: u64,

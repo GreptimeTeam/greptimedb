@@ -69,7 +69,7 @@ impl Admission {
         }
     }
 
-    /// Applies one queue lifecycle transition.
+    /// Applies one queue lifecycle transition to the state shared by all clones.
     pub fn transition(&self, next: QueueState) -> Result<(), QueueStateError> {
         let mut state = lock(&self.inner.state);
         let next = state.transition(next)?;

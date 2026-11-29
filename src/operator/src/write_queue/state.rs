@@ -26,6 +26,10 @@ pub enum QueueState {
 }
 
 /// Lifecycle of one queued region request.
+///
+/// Admission and settlement use `Admitted`, `Runnable`, `Settled` and
+/// `CancelledBeforePublication`; `InFlight` marks a replay invocation in
+/// flight and is not reached by those paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordState {
     /// The record exists but is not yet visible to the replay worker.

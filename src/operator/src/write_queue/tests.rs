@@ -99,6 +99,8 @@ fn record_with_charge(charge: RecordCharge) -> Record {
 
 fn completion_entry_handle(ledger: &MemoryLedger) -> (Arc<CompletionEntry>, CompletionHandle) {
     let entry = Arc::new(CompletionEntry::new());
+    // `Charge::Record` is private to the ledger, so a byte reservation stands
+    // in for the record slot; these tests only exercise the handle lifetime.
     let record_slot = Arc::new(ledger.reserve(1).unwrap());
     let completion_charge = ledger.reserve_completion().unwrap();
     let handle = CompletionHandle::new(Arc::clone(&entry), record_slot, completion_charge);
@@ -165,6 +167,8 @@ fn test_record_state_transitions_and_cancellation() {
 fn test_publication_starts_retry_window() {
     let ledger = MemoryLedger::new(10_000, 10);
     let admission = Admission::new(ledger);
+    // Simulate a record whose planning-time window has already expired;
+    // publication must restart it.
     let mut stale_record = record(10);
     let stale = Instant::now() - Duration::from_secs(3_600);
     stale_record.admitted_at = stale;
@@ -907,6 +911,9 @@ fn test_concurrent_admission_never_overcommits() {
 
 #[test]
 fn test_settlement_priority_table() {
+    // Exhaustive truth table over (applied, issue_unknown, stale_target,
+    // observed_failure, expected): the precedence contract is what the queue
+    // reports when several facts hold at once.
     let cases = [
         (false, false, false, false, FinalSettlement::ReplayNotSent),
         (true, false, false, false, FinalSettlement::Applied),

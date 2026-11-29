@@ -119,6 +119,8 @@ impl CompletionEntry {
             settled_at,
         });
         drop(state);
+        // Notify after releasing the lock so a woken waiter can take the lock
+        // in `observe` without waiting on the publishing thread.
         self.notify.notify_waiters();
         Ok(())
     }
@@ -175,6 +177,9 @@ impl CompletionHandle {
         loop {
             let notified = self.entry.notify.notified();
             tokio::pin!(notified);
+            // Register before reading the state: a settlement published after
+            // the read but before the select would otherwise notify a waiter
+            // that is not yet registered, and the wake-up would be lost.
             notified.as_mut().enable();
 
             if let Some(wait) = self.entry.observe(deadline) {
