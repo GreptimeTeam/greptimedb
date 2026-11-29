@@ -95,7 +95,7 @@ async fn test_repair_sparse_key_order_after_split(
         .await;
     let source = RegionId::new(1, 1);
     let target = RegionId::new(1, 2);
-    let (metadata, row_schema) = create_two_phase_sparse_region(&engine, target).await;
+    let (metadata, row_schema) = create_sparse_region(&engine, target).await;
     let sync = |column_metadatas| {
         RegionRequest::Alter(RegionAlterRequest {
             kind: AlterKind::SyncColumns { column_metadatas },
