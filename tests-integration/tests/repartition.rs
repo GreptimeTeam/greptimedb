@@ -1075,8 +1075,9 @@ async fn test_mixed_legacy_sparse_partitions() {
 
     // The other key order elsewhere in the table must not block a split and merge within one layout.
     for sql in [
-        "ALTER TABLE sparse_writes MERGE PARTITION (host >= 'm' AND host < 's', host >= 's')",
+        // Each child must own its SSTs before the merge can combine them.
         "ADMIN COMPACT_TABLE('sparse_writes', 'swcs', '3600')",
+        "ALTER TABLE sparse_writes MERGE PARTITION (host >= 'm' AND host < 's', host >= 's')",
     ] {
         run_sql(instance, sql, QueryContext::arc()).await.unwrap();
     }
