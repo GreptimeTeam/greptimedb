@@ -100,6 +100,57 @@ impl PredicateExtractor {
         Ok(partition_exprs)
     }
 
+    /// Extracts literal equalities that every matching row of a single scan must satisfy.
+    pub(crate) fn extract_scan_equalities(
+        plan: &LogicalPlan,
+        partition_columns: &[String],
+    ) -> Vec<PartitionExpr> {
+        Self::scan_filters(plan)
+            .into_iter()
+            .flat_map(split_conjunction)
+            .filter_map(|predicate| {
+                let Expr::BinaryExpr(binary) = predicate else {
+                    return None;
+                };
+                if binary.op != Operator::Eq {
+                    return None;
+                }
+                let expr = DataFusionExprConverter::convert(predicate).ok()?;
+                let (Operand::Column(column), Operand::Value(_)) = (expr.lhs(), expr.rhs()) else {
+                    return None;
+                };
+                partition_columns.contains(column).then_some(expr)
+            })
+            .collect()
+    }
+
+    fn scan_filters(mut plan: &LogicalPlan) -> Vec<&Expr> {
+        let mut predicates = Vec::new();
+        loop {
+            match plan {
+                LogicalPlan::TableScan(scan) => {
+                    if scan.fetch.is_some() {
+                        predicates.clear();
+                    }
+                    predicates.extend(&scan.filters);
+                    return predicates;
+                }
+                LogicalPlan::Filter(filter) => {
+                    predicates.push(&filter.predicate);
+                    plan = &filter.input;
+                }
+                _ => {
+                    // Filters across e.g. a projection or limit need not constrain the scan.
+                    predicates.clear();
+                    let [input] = plan.inputs()[..] else {
+                        return Vec::new();
+                    };
+                    plan = input;
+                }
+            }
+        }
+    }
+
     /// Collect all filter expressions from a logical plan.
     ///
     /// Besides explicit [`LogicalPlan::Filter`] nodes, this must also collect

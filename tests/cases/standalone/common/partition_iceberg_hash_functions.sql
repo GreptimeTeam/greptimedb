@@ -69,4 +69,30 @@ WHERE table_id IN (
 )
 ORDER BY region_number;
 
+-- 'b' and the omitted-key route share one region. The SQL predicate still rejects NULL.
+-- SQLNESS REPLACE (?s)^.*?(MergeScanExec:\speers=\[[^\]]*\]).*$ $1
+-- SQLNESS REPLACE \d+\(\d+,\s+(\d+)\) r$1
+EXPLAIN SELECT "host-name", v FROM hash_function_rules WHERE 'b' = "host-name";
+
+SELECT "host-name", v FROM hash_function_rules WHERE 'b' = "host-name";
+
 DROP TABLE hash_function_rules;
+
+-- An omitted key can route as NULL to region 1 before the region fills the default.
+-- The old row must still be found after the default is dropped.
+CREATE TABLE hash_equality_default (
+  host STRING DEFAULT 'a',
+  ts TIMESTAMP TIME INDEX,
+  PRIMARY KEY (host)
+)
+PARTITION ON COLUMNS (host) (
+  iceberg_hash(host) >= 1073741824,
+  iceberg_hash(host) < 0,
+  iceberg_hash(host) >= 0 AND iceberg_hash(host) < 1073741824
+);
+
+INSERT INTO hash_equality_default (ts) VALUES (1);
+ALTER TABLE hash_equality_default MODIFY COLUMN host DROP DEFAULT;
+SELECT host FROM hash_equality_default WHERE host = 'a';
+
+DROP TABLE hash_equality_default;
