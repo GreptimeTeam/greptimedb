@@ -4315,6 +4315,43 @@ mod tests {
     }
 
     #[test]
+    fn range_average_preserves_deferred_empty_buckets_when_it_overflows_before_a_downscale() {
+        let sample = |schema, sum, offset, buckets: Vec<f64>| {
+            let mut h = sample_histogram(2.0 * buckets.iter().sum::<f64>(), sum, buckets);
+            h.schema = schema;
+            h.positive_spans[0].offset = offset;
+            h.negative_spans.clone_from(&h.positive_spans);
+            h.negative_buckets.clone_from(&h.positive_buckets);
+            h
+        };
+        let tiny = f64::from_bits(1);
+        let mut first = sample(8, f64::MAX, -1, vec![0.0, 1e16, tiny]);
+        first.negative_buckets.swap(0, 2);
+        // At index -1 the positive zero is deferred on sample two. The negative bucket
+        // underflows to zero when sample three overflows the sum and scales the running mean.
+        let samples = vec![
+            first,
+            sample(8, 0.0, 0, vec![3.0]),
+            sample(8, f64::MAX, 0, vec![3.0]),
+            sample(7, 0.0, 0, vec![f64::EPSILON / 2.0]),
+        ];
+        let (reference, _) = histogram_eval::sum_or_avg(
+            HistogramAggregate::Avg,
+            samples.iter().map(legacy_bridge::float_histogram),
+            None,
+        )
+        .unwrap();
+        let mut reference = reference.unwrap();
+        reference.compact();
+
+        let avg = run_histogram_range_udf(NativeHistogramAvgOverTime::scalar_udf(), samples);
+        assert_eq!(avg, legacy_bridge::legacy_histogram(&reference));
+        // Downscaling indices -1 and 0 folds the leading zero before the live bucket's correction.
+        assert_eq!(avg.positive_buckets, [2_500_000_000_000_001.0]);
+        assert_eq!(avg.negative_buckets, avg.positive_buckets);
+    }
+
+    #[test]
     fn range_average_matches_prometheus_at_the_largest_finite_sum() {
         let mut sample = sample_histogram(1.0, f64::MAX, vec![1.0]);
         sample.schema = CUSTOM_BUCKETS_SCHEMA;
