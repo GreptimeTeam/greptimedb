@@ -377,6 +377,35 @@ fn test_admission_accepts_consistent_table_identity() {
 }
 
 #[test]
+fn test_admission_accepts_same_table_with_different_version() {
+    let ledger = MemoryLedger::new(u64::MAX, 10);
+    let admission = Admission::new(ledger.clone());
+
+    // Admission compares the table id only; a metadata version change is not a
+    // rejection condition.
+    let mut versioned = record(10);
+    let original_version = versioned.sidecar.table.version;
+    versioned.sidecar.table.version = original_version + 1;
+    assert_eq!(
+        versioned.region_id.table_id(),
+        versioned.sidecar.table.table_id
+    );
+
+    let admitted = admission.publish(versioned).unwrap();
+    assert_eq!(admitted.record().state(), RecordState::Runnable);
+    assert_eq!(
+        admitted.record().sidecar.table.version,
+        original_version + 1
+    );
+    assert_eq!(ledger.retained_bytes(), expected_record_bytes(10));
+    assert_eq!(ledger.retained_records(), 1);
+
+    drop(admitted);
+    assert_eq!(ledger.retained_bytes(), 0);
+    assert_eq!(ledger.retained_records(), 0);
+}
+
+#[test]
 fn test_byte_budget_is_exact_and_rejection_restores_reservation() {
     let total = expected_record_bytes(100);
     let ledger = MemoryLedger::new(total, 10);
@@ -725,18 +754,30 @@ async fn test_wait_wakes_from_pending_after_settlement() {
 async fn test_wait_race_prefers_settlement_recorded_before_deadline() {
     let ledger = MemoryLedger::new(u64::MAX, 10);
     let (entry, completion) = completion_entry_handle(&ledger);
-    let deadline = Instant::now();
-    entry
-        .settle_at(
-            FinalSettlement::Applied,
-            deadline - Duration::from_millis(1),
-        )
-        .unwrap();
+    let deadline = Instant::now() + Duration::from_millis(100);
 
-    // The waiter is polled only after the deadline, so the notification and
-    // the timer are both ready. The settlement was recorded before the
-    // deadline, so the outcome must not depend on which arm wins.
-    assert_eq!(completion.wait(deadline).await, CompletionWait::Applied);
+    let mut wait = Box::pin(completion.wait(deadline));
+    let wake_flag = Arc::new(CountingWaker(AtomicBool::new(false)));
+    let waker = Waker::from(Arc::clone(&wake_flag));
+    let mut context = Context::from_waker(&waker);
+
+    // Register the waiter before publishing the settlement.
+    assert!(wait.as_mut().poll(&mut context).is_pending());
+    assert!(!wake_flag.0.load(Ordering::SeqCst));
+
+    // Record the settlement through the clock while the waiter is pending.
+    entry.settle(FinalSettlement::Applied).unwrap();
+    assert!(wake_flag.0.load(Ordering::SeqCst));
+
+    // Do not poll again yet: let the timer pass the deadline so that both the
+    // notification and the timer are ready at the next poll.
+    tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    assert_eq!(
+        wait.as_mut().poll(&mut context),
+        Poll::Ready(CompletionWait::Applied)
+    );
 }
 
 #[tokio::test]
@@ -781,19 +822,41 @@ async fn test_wait_times_out_for_non_applied_settlement_recorded_at_deadline() {
 async fn test_concurrent_waiters_agree_on_settlement_before_deadline() {
     let ledger = MemoryLedger::new(u64::MAX, 10);
     let (entry, completion) = completion_entry_handle(&ledger);
-    let deadline = Instant::now();
-    entry
-        .settle_at(
-            FinalSettlement::Applied,
-            deadline - Duration::from_millis(1),
-        )
-        .unwrap();
+    let deadline = Instant::now() + Duration::from_millis(100);
 
-    // Both waiters observe the same terminal state with a deadline that has
-    // already passed, so the notification and the timer are both ready.
-    let (first, second) = tokio::join!(completion.wait(deadline), completion.wait(deadline));
-    assert_eq!(first, CompletionWait::Applied);
-    assert_eq!(second, CompletionWait::Applied);
+    let mut first = Box::pin(completion.wait(deadline));
+    let mut second = Box::pin(completion.wait(deadline));
+    let first_flag = Arc::new(CountingWaker(AtomicBool::new(false)));
+    let second_flag = Arc::new(CountingWaker(AtomicBool::new(false)));
+    let first_waker = Waker::from(Arc::clone(&first_flag));
+    let second_waker = Waker::from(Arc::clone(&second_flag));
+    let mut first_context = Context::from_waker(&first_waker);
+    let mut second_context = Context::from_waker(&second_waker);
+
+    // Register both waiters before publishing the settlement.
+    assert!(first.as_mut().poll(&mut first_context).is_pending());
+    assert!(second.as_mut().poll(&mut second_context).is_pending());
+    assert!(!first_flag.0.load(Ordering::SeqCst));
+    assert!(!second_flag.0.load(Ordering::SeqCst));
+
+    // Record the settlement through the clock while both waiters are pending.
+    entry.settle(FinalSettlement::Applied).unwrap();
+    assert!(first_flag.0.load(Ordering::SeqCst));
+    assert!(second_flag.0.load(Ordering::SeqCst));
+
+    // Do not poll again yet: let the timer pass the deadline so that the
+    // notification and the timer are both ready at the next poll.
+    tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    assert_eq!(
+        first.as_mut().poll(&mut first_context),
+        Poll::Ready(CompletionWait::Applied)
+    );
+    assert_eq!(
+        second.as_mut().poll(&mut second_context),
+        Poll::Ready(CompletionWait::Applied)
+    );
 }
 
 #[tokio::test]
