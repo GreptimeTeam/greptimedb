@@ -108,7 +108,7 @@ pub type SharedCharge = Arc<ChargeGuard>;
 #[derive(Debug)]
 pub enum RecordCharge {
     /// The queue can account for all allocations owned by this record.
-    Measured {
+    Estimated {
         /// Retained bytes owned exclusively by this record.
         exclusive_bytes: u64,
         /// Guards for allocations shared with other queue records. Every guard
@@ -122,7 +122,7 @@ pub enum RecordCharge {
 impl RecordCharge {
     fn exclusive_bytes(&self) -> Option<u64> {
         match self {
-            Self::Measured {
+            Self::Estimated {
                 exclusive_bytes, ..
             } => Some(*exclusive_bytes),
             Self::Unmeasurable => None,
@@ -284,7 +284,7 @@ impl Record {
     /// Returns the shared charges retained by this record.
     pub(crate) fn shared_charges(&self) -> &[SharedCharge] {
         match self.charge.as_ref() {
-            Some(RecordCharge::Measured { shared, .. }) => shared,
+            Some(RecordCharge::Estimated { shared, .. }) => shared,
             Some(RecordCharge::Unmeasurable) | None => &[],
         }
     }

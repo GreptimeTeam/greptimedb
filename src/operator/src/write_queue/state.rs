@@ -32,15 +32,15 @@ pub enum QueueState {
 /// flight and is not reached by those paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordState {
-    /// The record exists but is not yet visible to the replay worker.
+    /// The record exists but has not passed admission.
     Admitted,
-    /// The record is visible and may be selected for replay.
+    /// The record passed admission and is eligible for selection by replay.
     Runnable,
     /// A replay invocation is in flight.
     InFlight,
     /// The record reached a terminal settlement.
     Settled,
-    /// The record was cancelled before it became visible.
+    /// The record was cancelled before it passed admission.
     CancelledBeforePublication,
 }
 

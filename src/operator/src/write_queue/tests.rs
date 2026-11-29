@@ -49,14 +49,14 @@ impl Wake for CountingWaker {
 }
 
 fn record(exclusive_bytes: u64) -> Record {
-    record_with_charge(RecordCharge::Measured {
+    record_with_charge(RecordCharge::Estimated {
         exclusive_bytes,
         shared: Vec::new(),
     })
 }
 
 fn record_with_shared(exclusive_bytes: u64, shared: Vec<SharedCharge>) -> Record {
-    record_with_charge(RecordCharge::Measured {
+    record_with_charge(RecordCharge::Estimated {
         exclusive_bytes,
         shared,
     })

@@ -25,8 +25,9 @@ use crate::write_queue::state::{QueueState, QueueStateError, RecordState};
 
 /// The admission boundary for the process-local write queue.
 ///
-/// [`Self::publish`] is the only path that turns a [`Record`] into a runnable
-/// queue entry. Clones share one queue state, ledger and entry-id counter.
+/// [`Self::publish`] is the only path that admits a [`Record`] and makes it
+/// eligible for replay. Clones share one queue state, ledger and entry-id
+/// counter.
 #[derive(Clone)]
 pub struct Admission {
     inner: Arc<AdmissionInner>,
@@ -39,8 +40,8 @@ pub struct Admission {
 /// the record-slot and completion charges remain charged until that handle is
 /// dropped; otherwise dropping this value releases them too. Waiters observe
 /// `Timeout` once their deadline passes without a settlement. The queue owner
-/// must call [`Self::settle`]; PR2's worker and coordinator failure paths are
-/// responsible for settling as `FinalSettlement::IssueUnknown`.
+/// must call [`Self::settle`]; without a replay outcome, the settlement is
+/// [`FinalSettlement::IssueUnknown`].
 pub struct AdmittedRecord {
     record: Record,
     entry: Arc<CompletionEntry>,
@@ -77,8 +78,9 @@ impl Admission {
         Ok(())
     }
 
-    /// Atomically charges the ledger, allocates the entry id and publishes the
-    /// record in the `Runnable` state.
+    /// Atomically charges the ledger, allocates the entry id and admits the
+    /// record in the `Runnable` state. Publication only makes the record
+    /// eligible for replay; it does not start replay execution.
     ///
     /// A record whose region id and planning-time sidecar disagree on the
     /// owning table is rejected before any charge is taken, and every
@@ -162,9 +164,9 @@ impl AdmittedRecord {
     ///
     /// Extract bounded metadata with [`Self::record`] before calling this method.
     /// The `Result` is defensive under the current publication contract: the
-    /// record is `Runnable` and this consuming method is its only settler.
-    /// PR2 owns any later path that expands reachable mutation and must keep
-    /// the completion outcome unambiguous.
+    /// record is `Runnable` and this consuming method is its only settler. Any
+    /// path that mutates a published record must preserve a single terminal
+    /// completion outcome.
     pub fn settle(self, settlement: FinalSettlement) -> Result<(), CompletionError> {
         let mut this = self;
         this.record.transition(RecordState::Settled)?;

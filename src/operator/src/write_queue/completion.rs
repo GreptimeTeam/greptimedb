@@ -34,6 +34,11 @@ pub enum CompletionError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompletionWait {
     Applied,
+    /// The recorded settlement is not [`FinalSettlement::Applied`].
+    ///
+    /// [`FinalSettlement::IssueUnknown`] does not mean the write definitely
+    /// failed: the outcome is unknown, so this variant must not be used to
+    /// conclude that the write was not applied.
     NonApplied(FinalSettlement),
     /// The deadline passed without a settlement recorded before it. The record
     /// is not cancelled.
@@ -76,7 +81,7 @@ pub struct CompletionHandle {
 }
 
 impl CompletionEntry {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             state: Mutex::new(None),
             notify: Notify::new(),

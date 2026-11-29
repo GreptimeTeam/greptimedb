@@ -14,12 +14,10 @@
 
 //! Core of the process-local retry queue for failed region write requests.
 //!
-//! A queued record retains its original region request and the planning-time
+//! An admitted record retains its original region request and the planning-time
 //! state needed to replay it. [`Admission::publish`] charges the retained
-//! footprint against a [`MemoryLedger`] before the record becomes visible to
-//! replay, and each charge is released when its last holder drops it. Replay
-//! execution, RPC transport, capture, and Frontend integration are added by
-//! later PRs.
+//! footprint against a [`MemoryLedger`] before the record becomes eligible for
+//! replay, and each charge is released when its last holder drops it.
 
 mod admission;
 mod completion;
