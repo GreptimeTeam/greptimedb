@@ -27,8 +27,8 @@ use store_api::{MAX_VERSION, MIN_VERSION, ManifestVersion};
 use crate::cache::manifest_cache::ManifestCache;
 use crate::config::MitoConfig;
 use crate::error::{
-    EndStagingPendingSnafu, InstallManifestToSnafu, ManifestVersionGapSnafu, NoCheckpointSnafu,
-    NoManifestsSnafu, RegionStoppedSnafu, Result,
+    EndStagingPendingSnafu, InstallManifestToSnafu, ManifestCheckpointAdvancedSnafu,
+    ManifestVersionGapSnafu, NoCheckpointSnafu, NoManifestsSnafu, RegionStoppedSnafu, Result,
 };
 use crate::manifest::action::{
     RegionChange, RegionCheckpoint, RegionEdit, RegionManifest, RegionManifestBuilder,
@@ -333,6 +333,7 @@ impl RegionManifestManager {
         // calculate the manifest size from the latest checkpoint
         let mut version = MIN_VERSION;
         let checkpoint = Self::last_checkpoint(&mut store).await?;
+        let has_checkpoint = checkpoint.is_some();
         let last_checkpoint_version = checkpoint
             .as_ref()
             .map(|checkpoint| checkpoint.last_version)
@@ -362,7 +363,7 @@ impl RegionManifestManager {
         );
 
         // apply actions from storage
-        let deltas = store.delta_storage();
+        let deltas = &store.delta_storage;
         let entries = deltas.scan(version, MAX_VERSION).await?;
         let manifests = deltas.fetch_manifests_from_entries(&entries).await?;
         if store.is_conditional_publication() {
@@ -376,17 +377,25 @@ impl RegionManifestManager {
                     }
                 );
             }
-            // Cleanup can remove every delta or let a fenced writer recreate a deleted name.
-            // In either case the fetched versions can still be consecutive.
-            if let Err(e) = store.check_replay_start(replay_start_version).await
-                && !e.is_object_not_found()
-            {
+            // Even a consecutive range can contain a fenced writer's recreated delta.
+            let checkpoint = match store.find_checkpoint(replay_start_version, true).await {
+                Err(e) if !has_checkpoint && manifests.is_empty() && e.is_object_not_found() => {
+                    None
+                }
+                result => result?,
+            };
+            if let Some((checkpoint_version, _)) = checkpoint {
                 if let Some(cache) = &options.manifest_cache {
                     for (_, entry) in &entries {
                         cache.remove(entry.path()).await;
                     }
                 }
-                return Err(e);
+                return ManifestCheckpointAdvancedSnafu {
+                    checkpoint_version,
+                    replay_start_version,
+                    manifest_dir: &options.manifest_dir,
+                }
+                .fail();
             }
         }
         let replayed_deltas = manifests.len();

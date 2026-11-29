@@ -104,14 +104,21 @@ impl<T: Tracker> DeltaStorage<T> {
             return Ok(vec![]);
         };
 
-        streamer
+        let mut seen = false;
+        let result = streamer
             .try_filter_map(|e| {
+                seen = true;
                 let result = filter(e);
                 async { Ok(result) }
             })
             .try_collect::<Vec<_>>()
-            .await
-            .context(OpenDalSnafu)
+            .await;
+        match result {
+            Err(e) if !seen && start_after.is_none() && e.kind() == ErrorKind::NotFound => {
+                Ok(vec![])
+            }
+            other => other.context(OpenDalSnafu),
+        }
     }
 
     /// Scans the manifest files in the range of [start, end) and return all manifest entries.

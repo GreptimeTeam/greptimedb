@@ -38,8 +38,8 @@ use store_api::{MIN_VERSION, ManifestVersion};
 
 use crate::cache::manifest_cache::ManifestCache;
 use crate::error::{
-    ChecksumMismatchSnafu, EmptyManifestDirSnafu, ManifestCheckpointAdvancedSnafu,
-    ManifestVersionConflictSnafu, OpenDalSnafu, Result, UnsupportedOperationSnafu,
+    ChecksumMismatchSnafu, EmptyManifestDirSnafu, ManifestVersionConflictSnafu, OpenDalSnafu,
+    Result, UnsupportedOperationSnafu,
 };
 use crate::manifest::storage::checkpoint::CheckpointStorage;
 use crate::manifest::storage::delta::DeltaStorage;
@@ -165,7 +165,7 @@ pub struct ManifestObjectStore {
     // The checkpoint file storage.
     checkpoint_storage: CheckpointStorage<CheckpointTracker>,
     // The delta file storage.
-    delta_storage: DeltaStorage<DeltaTracker>,
+    pub(super) delta_storage: DeltaStorage<DeltaTracker>,
     /// The staging file storage.
     staging_storage: StagingStorage,
     /// Whether deltas are created conditionally and the last checkpoint is found by LIST.
@@ -291,34 +291,6 @@ impl ManifestObjectStore {
             .context(OpenDalSnafu)
     }
 
-    pub(crate) fn delta_storage(&self) -> &DeltaStorage<DeltaTracker> {
-        &self.delta_storage
-    }
-
-    pub(crate) async fn check_replay_start(
-        &self,
-        replay_start_version: ManifestVersion,
-    ) -> Result<()> {
-        let start_after =
-            (replay_start_version > 0).then(|| list_start_after(&self.path, replay_start_version));
-        if let Some(mut entries) = self.manifest_lister(start_after.as_deref()).await? {
-            while let Some(entry) = entries.try_next().await.context(OpenDalSnafu)? {
-                if is_checkpoint_file(entry.name()) {
-                    let checkpoint_version = file_version(entry.name());
-                    ensure!(
-                        checkpoint_version < replay_start_version,
-                        ManifestCheckpointAdvancedSnafu {
-                            checkpoint_version,
-                            replay_start_version,
-                            manifest_dir: &self.path,
-                        }
-                    );
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Returns an iterator of manifests.
     ///
     /// `start_after` is forwarded to the lister to skip entries whose name is
@@ -347,7 +319,6 @@ impl ManifestObjectStore {
     ///
     /// **Notes**: This function is no guarantee to return manifests from the `start_version` strictly.
     /// Uses [fetch_manifests_strict_from](ManifestObjectStore::fetch_manifests_strict_from) to get manifests from the `start_version`.
-    #[cfg(test)]
     pub async fn fetch_manifests(
         &self,
         start_version: ManifestVersion,
@@ -479,7 +450,7 @@ impl ManifestObjectStore {
         &self,
         version: ManifestVersion,
     ) -> Result<()> {
-        let reason = match self.list_highest_checkpoint(version).await {
+        let reason = match self.find_checkpoint(version, false).await {
             Ok(None) => return Ok(()),
             Ok(Some((checkpoint, _))) => format!("covered by checkpoint {checkpoint}"),
             Err(e) => format!("cannot list the checkpoints: {}", e.output_msg()),
@@ -508,7 +479,7 @@ impl ManifestObjectStore {
     /// Also applies the checkpoint retention rule to the tracked size.
     pub async fn load_last_checkpoint(&mut self) -> Result<Option<(ManifestVersion, Vec<u8>)>> {
         let checkpoint = if self.conditional_publication {
-            match self.list_highest_checkpoint(MIN_VERSION).await {
+            match self.find_checkpoint(MIN_VERSION, false).await {
                 Ok(Some((version, compress_type))) => Some(
                     self.checkpoint_storage
                         .load_listed_checkpoint(version, compress_type)
@@ -575,18 +546,17 @@ impl ManifestObjectStore {
         &self.staging_storage
     }
 
-    /// Returns the version and compression of the highest checkpoint at or above `min_version`
-    /// found by LIST.
-    async fn list_highest_checkpoint(
+    /// Finds the highest checkpoint at or above `min_version`, or stops at the first match.
+    pub(crate) async fn find_checkpoint(
         &self,
         min_version: ManifestVersion,
+        first_only: bool,
     ) -> Result<Option<(ManifestVersion, CompressionType)>> {
-        let mut lister = self
-            .object_store
-            .lister_with(&self.path)
-            .start_after(&list_start_after(&self.path, min_version))
-            .await
-            .context(OpenDalSnafu)?;
+        let mut list = self.object_store.lister_with(&self.path);
+        if min_version > 0 {
+            list = list.start_after(&list_start_after(&self.path, min_version));
+        }
+        let mut lister = list.await.context(OpenDalSnafu)?;
         let mut highest = None;
         while let Some(entry) = lister.try_next().await.context(OpenDalSnafu)? {
             let file_name = entry.name();
@@ -594,6 +564,9 @@ impl ManifestObjectStore {
                 let version = file_version(file_name);
                 if version >= min_version && highest.is_none_or(|(v, _)| v < version) {
                     highest = Some((version, file_compress_type(file_name)));
+                    if first_only {
+                        break;
+                    }
                 }
             }
         }
@@ -613,6 +586,10 @@ impl ManifestObjectStore {
 
     pub(crate) fn checkpoint_storage(&self) -> &CheckpointStorage<CheckpointTracker> {
         &self.checkpoint_storage
+    }
+
+    pub(crate) fn delta_storage(&self) -> &DeltaStorage<DeltaTracker> {
+        &self.delta_storage
     }
 
     pub(crate) fn set_compress_type(&mut self, compress_type: CompressionType) {
