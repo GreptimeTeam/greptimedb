@@ -30,9 +30,10 @@ use crate::error::Result;
 pub struct ConstraintPruner;
 
 impl ConstraintPruner {
-    /// Prune regions using constraint satisfaction approach
+    /// Returns candidate Regions using only the supplied partition constraints.
     ///
-    /// Takes query expressions and partition info, returns matching region IDs
+    /// This public entry point does not require scan-local predicates. The distributed planner
+    /// supplies those separately when inferring constraints on hash dimensions.
     pub fn prune_regions(
         query_expressions: &[PartitionExpr],
         partitions: &[PartitionInfo],
