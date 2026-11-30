@@ -36,8 +36,8 @@ runs:
     - name: Rust Cache
       uses: Swatinem/rust-cache@v2
       with:
-        # Both macOS targets build in the same job on the same runner, so nothing
-        # in the default key tells them apart.
+        # The two macOS matrix jobs share github.job and the runner type, and the
+        # default key does not include the target triple.
         key: ${{ inputs.arch }}
         save-if: ${{ github.ref == 'refs/heads/main' }}
 
