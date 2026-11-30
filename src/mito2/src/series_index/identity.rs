@@ -40,8 +40,8 @@ use crate::series_index::MetricSeriesId;
 ///
 /// The serialized value names the layout as well as the identity, because two artifacts can
 /// store the same exact key in incompatible places: the samples format kept one copy per block
-/// inside its pages, then moved to one copy per series in a dedicated key area with a stored
-/// checksum. An artifact of the older layout is structurally valid and ordered too, so without
+/// inside its pages, then moved to one copy per series in a dedicated key area.
+/// An artifact of the older layout is structurally valid and ordered too, so without
 /// the layout in this value maintenance would mark it reusable and only a part read would fail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum IdentityEncoding {
@@ -50,8 +50,8 @@ pub(crate) enum IdentityEncoding {
     /// block descriptor.
     #[serde(rename = "exact-sparse-key")]
     ExactSparseKey,
-    /// Identity is [`ExactSeriesKey`], stored once per series in a part-level key area after
-    /// the column payloads, each copy followed by its checksum.
+    /// Identity is [`ExactSeriesKey`], stored once per series in each sample group's key area
+    /// after its column payloads.
     #[serde(rename = "exact-sparse-key-area")]
     ExactSparseKeyArea,
 }

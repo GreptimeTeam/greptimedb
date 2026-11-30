@@ -22,7 +22,16 @@ order. Each part record contains its encoded `file_size` in bytes. The
 The samples format stores ordered groups of single-series blocks in each sample part.
 Every group owns its column chunks, exact sparse primary keys, and descriptor
 pages. The part directory locates the groups and records their ID and time bounds.
-The manifest and part header both retain version 1. Rebuild artifacts written with the earlier embedded or unframed grouped layouts.
+As a pre-GA exception to the format versioning rule, the manifest and part header
+retain version 1 across this layout change. Rebuild artifacts written with the
+earlier embedded or unframed grouped layouts before using this reader.
+
+Like the Mito Parquet write path, grouped samples add no application-level content
+checksums. This applies to the group directory, descriptor pages, exact-key frames,
+and column chunks. Readers validate structure, lengths, and bounds, but rely on
+the storage layer for byte integrity. A corrupted directory bound that still
+passes validation can prune matching rows. A same-length change to raw key or
+value bytes can silently change a series label or a Float64 value.
 
 Samples store nullable Float64 and native histogram fields, timestamps, sequences,
 and operation types in single-series blocks bounded by rows and decoded bytes.
