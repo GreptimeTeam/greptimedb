@@ -539,6 +539,13 @@ async fn lossless_round_trip_all_units_and_input_batches(#[values(false, true)] 
             }
             let part = writer.finish_memory().unwrap();
             assert!(part.parts().len() > 1);
+            let mut keys = part.primary_keys().collect::<Vec<_>>();
+            keys.dedup();
+            let expected: Vec<Bytes> = [1, 2]
+                .into_iter()
+                .map(|table_id| new_sparse_primary_key(&["a", "b"], &m, table_id, 42).into())
+                .collect();
+            assert_eq!(expected, keys);
             let prefix = location::narthex_file_dir(REGION_DIR, part.file_id());
             part.upload(store.clone(), &prefix).await.unwrap();
             samples_handle(
