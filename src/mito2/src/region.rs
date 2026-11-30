@@ -690,6 +690,7 @@ impl MitoRegion {
             })
             .is_ok();
         if aborted {
+            self.manifest_ctx.clear_publish_window_opened_at();
             self.manifest_ctx.clear_staging_partition_info();
         }
     }
@@ -746,6 +747,11 @@ impl MitoRegion {
                     "Failed to release the publish window of region {}", self.region_id
                 );
             }
+        }
+        if window_open && result.is_ok() {
+            // The publish inside the opened window no longer clears the directory under its
+            // lock (see `clear_ended_staging`).
+            self.clear_ended_staging().await;
         }
         result
     }
@@ -1383,12 +1389,20 @@ impl MitoRegion {
 
     /// Clears the staging directory after staging ended, unless the region was closed (it may be
     /// open again by now) or a new staging has begun.
+    ///
+    /// The recursive delete runs without the manifest lock: it lists and removes the whole
+    /// staging directory, which would stall every writer of the region for its duration.
     async fn clear_ended_staging(&self) {
-        let mut manager = self.manifest_ctx.manifest_manager.write().await;
-        if manager.is_stopped() || self.is_enter_staging() || self.in_staging_session() {
-            return;
-        }
-        if let Err(e) = manager.clear_staging_manifest_and_dir().await {
+        let staging_storage = {
+            let mut manager = self.manifest_ctx.manifest_manager.write().await;
+            if manager.is_stopped() || self.is_enter_staging() || self.in_staging_session() {
+                return;
+            }
+            manager.unset_staging_manifest();
+            let store = manager.store();
+            store.staging_storage().clone()
+        };
+        if let Err(e) = staging_storage.clear().await {
             error!(e; "Failed to clear staging manifest dir for region {}", self.region_id);
         }
     }
@@ -1396,8 +1410,8 @@ impl MitoRegion {
     /// Commits the staged edits as one manifest version and ends staging.
     ///
     /// The caller must hold the manifest write lock and pass it via `manager`. The publish
-    /// runs in the publish window (see [`Self::begin_publish_window`]), the `Editing` state
-    /// that stalls writes and holds role changes back, and releases it: to `Writable` once
+    /// runs inside the `EndingStaging` window of [`Self::begin_ending_staging`], the state that
+    /// stalls writes and holds role changes back, and releases it: to `Writable` once
     /// the staged layout is visible, or back to `Staging` when nothing was published, so the
     /// staged edits are kept for a retry and the error is retryable. A failure that ends the
     /// region's leadership releases it to `Follower` or `Downgrading` instead (see
@@ -1523,7 +1537,7 @@ impl MitoRegion {
     ) -> Result<Option<PendingManifestHook>> {
         // A staging region stages its actions in memory and writes nothing, so the staged
         // actions are the ones recorded while the region was `Staging`. The window state is
-        // `Editing`, which is why they are asked for unconditionally.
+        // `EndingStaging`, which is why they are asked for unconditionally.
         let staged_actions = match manager.staged_actions() {
             Some(actions) => actions.clone(),
             None => {
@@ -1561,10 +1575,18 @@ impl MitoRegion {
             }
         );
 
+        // The metadata and partition actions stay in order and every original edit is dropped,
+        // so they are collected before the split consumes the staged list.
+        let mut persisted_actions = RegionMetaActionList::default();
+        for action in &staged_actions.actions {
+            if !action.is_edit() {
+                persisted_actions.actions.push(action.clone());
+            }
+        }
+
         // The partition-expr action is applied through the committed payload below; the staging
         // exit reads neither it nor the merged edit's origin to decide anything here.
-        let (_, merged_change, mut merged_edit) =
-            staged_actions.clone().split_region_change_and_edit();
+        let (_, merged_change, mut merged_edit) = staged_actions.split_region_change_and_edit();
         if let Some(change) = &merged_change {
             // In staging exit we only allow metadata-only updates. A `Change`
             // action is accepted only when column definitions are unchanged;
@@ -1601,7 +1623,15 @@ impl MitoRegion {
                 self.region_id
             );
         } else {
-            let boundary = self.version_control.current().last_sequence + 1;
+            let boundary = self
+                .version_control
+                .current()
+                .last_sequence
+                .checked_add(1)
+                .context(InvalidRequestSnafu {
+                    region_id: self.region_id,
+                    reason: "Region sequence exhausted",
+                })?;
             merged_edit.committed_sequence = Some(
                 merged_edit
                     .committed_sequence
@@ -1620,17 +1650,10 @@ impl MitoRegion {
             }
         }
 
-        // Persist the **final merged edit exactly once**: keep the metadata /
-        // partition actions in order and drop every original edit. The manifest
-        // builder inserts files by id, so leaving an original edit in the list would
-        // overwrite the barrier this publish establishes (and the reopened region
-        // would disagree with the in-memory version).
-        let mut persisted_actions = RegionMetaActionList::default();
-        for action in staged_actions.actions.iter() {
-            if !action.is_edit() {
-                persisted_actions.actions.push(action.clone());
-            }
-        }
+        // Persist the **final merged edit exactly once**: the non-edit actions were kept in
+        // order and every original edit was dropped. The manifest builder inserts files by id,
+        // so leaving an original edit in the list would overwrite the barrier this publish
+        // establishes (and the reopened region would disagree with the in-memory version).
         persisted_actions
             .actions
             .push(RegionMetaAction::Edit(merged_edit));
@@ -1673,13 +1696,10 @@ impl MitoRegion {
             self.file_purger.clone(),
         );
 
-        // Clear all staging manifests and transit state. The window release is done by
-        // `publish_staged_manifests`, which keeps the state machine in one place.
-        if let Err(e) = manager.clear_staging_manifest_and_dir().await {
-            error!(e; "Failed to clear staging manifest dir for region {}", self.region_id);
-        }
-
-        // Return the hook payload; the caller invokes the hook after dropping the lock.
+        // The window release is done by `publish_staged_manifests`, which keeps the state machine
+        // in one place, and the staging directory is cleared once by `clear_ended_staging`,
+        // without the manifest lock this publish holds. Return the hook payload; the caller
+        // invokes the hook after dropping the lock.
         Ok(Some(pending))
     }
 
@@ -1941,6 +1961,14 @@ impl ManifestContext {
         region_id: RegionId,
         next_state: RegionRoleState,
     ) -> Result<()> {
+        // A pending end commit already fixed the boundary it publishes, so a writable leader
+        // could attribute a write a sequence at or below it and report a commit watermark above
+        // files that are not visible yet.
+        ensure!(
+            !(next_state == RegionRoleState::Leader(RegionLeaderState::Writable)
+                && self.staging_end_pending()),
+            RegionBusySnafu { region_id }
+        );
         self.state
             .compare_exchange(
                 RegionRoleState::Leader(RegionLeaderState::Staging),
@@ -2023,6 +2051,15 @@ impl ManifestContext {
             .window_opened_at
             .take()
             .unwrap_or_else(Instant::now)
+    }
+
+    /// Forgets the window a release closed, under the fence lock (see
+    /// [Self::take_publish_window_opened_at]).
+    ///
+    /// A close that leaves the instant recorded makes the next release compare against this
+    /// window, so a downgrade that began after it looks like one that began during it.
+    fn clear_publish_window_opened_at(&self) {
+        self.promotion_fence.lock().unwrap().window_opened_at = None;
     }
 
     /// Leaves the window opened at `ending_started_at` — [RegionLeaderState::EndingStaging] for
@@ -2120,6 +2157,7 @@ impl ManifestContext {
                 }
                 .build()
             })?;
+        self.clear_publish_window_opened_at();
         if next == RegionLeaderState::Writable {
             self.clear_staging_partition_info();
         }
@@ -4563,7 +4601,6 @@ mod tests {
             RegionRoleState::Leader(RegionLeaderState::Writable)
         );
     }
-
 
     /// The staging exit re-marks the files it makes visible at the holder's admission, but the
     /// `preserve_row_sequence` marker is judged by **ownership**: a file that stayed in the

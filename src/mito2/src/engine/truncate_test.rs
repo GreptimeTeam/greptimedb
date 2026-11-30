@@ -614,6 +614,9 @@ async fn test_discard_unflushed_reopen_keeps_committed_watermark() {
     // boundary is published.
     let boundary = before.committed_sequence + 1;
     let discarded_sequence = before.committed_sequence;
+    // The commit watermark the discard publishes is the last sequence it observes, which the
+    // rows above the flushed frontier raised.
+    let observed_watermark = before.last_sequence;
 
     engine
         .handle_request(
@@ -650,11 +653,21 @@ async fn test_discard_unflushed_reopen_keeps_committed_watermark() {
 
     let region = engine.get_region(region_id).unwrap();
     let recovered = region.version_control.current();
+    // The discard publishes the commit watermark it observed, so the manifest names it. A
+    // version starts its watermark at the flushed frontier, so checking that one alone would
+    // pass even when the discard published nothing.
+    let manifest = region.manifest_ctx.manifest().await;
+    assert_eq!(
+        Some(observed_watermark),
+        manifest.committed_sequence,
+        "the discard must publish the commit watermark it observed"
+    );
     assert!(
-        recovered.committed_sequence >= discarded_sequence,
-        "the recovered commit watermark must stay at or above the discarded sequence: {} < {}",
+        recovered.committed_sequence >= observed_watermark,
+        "the recovered commit watermark must stay at or above the one the discard observed: \
+         {} < {}",
         recovered.committed_sequence,
-        discarded_sequence
+        observed_watermark
     );
     // The flushed frontier keeps the value the WAL and the manifest name: the boundary is
     // published above it, not by forging it.

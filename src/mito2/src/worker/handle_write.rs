@@ -387,9 +387,14 @@ impl<S> RegionWorkerLoop<S> {
                         self.stalling_count.add(1);
                         WRITE_STALL_TOTAL.inc();
                         self.stalled_requests.push(sender_req);
-                        // The exit publishes a layout that re-homes rows, so its stalled writes
+                        // Both windows publish a layout that re-homes rows, so their stalled writes
                         // are drained in order and later ones wait behind them.
-                        if state == RegionRoleState::Leader(RegionLeaderState::EndingStaging) {
+                        if matches!(
+                            state,
+                            RegionRoleState::Leader(
+                                RegionLeaderState::Editing | RegionLeaderState::EndingStaging
+                            )
+                        ) {
                             self.stalled_requests.add_staging_drain(region_id);
                             self.listener.on_write_stall();
                         }
@@ -586,7 +591,12 @@ impl<S> RegionWorkerLoop<S> {
                         self.stalling_count.add(1);
                         WRITE_STALL_TOTAL.inc();
                         self.stalled_requests.push_bulk(bulk_req);
-                        if state == RegionRoleState::Leader(RegionLeaderState::EndingStaging) {
+                        if matches!(
+                            state,
+                            RegionRoleState::Leader(
+                                RegionLeaderState::Editing | RegionLeaderState::EndingStaging
+                            )
+                        ) {
                             self.stalled_requests.add_staging_drain(region_id);
                             self.listener.on_write_stall();
                         }

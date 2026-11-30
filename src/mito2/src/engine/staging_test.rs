@@ -2962,6 +2962,26 @@ async fn test_staging_exit_rejects_writes_while_end_commit_pending() {
         "the refused write must not be attributed a sequence at or below the frozen boundary"
     );
 
+    // A bulk write is refused for the same reason, by the same gate.
+    let err = engine
+        .handle_request(
+            region_id,
+            RegionRequest::BulkInserts(build_bulk_insert_request(region_id, 1)),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(StatusCode::RegionBusy, err.status_code());
+    assert_eq!(RetryHint::Retryable, err.retry_hint());
+    assert!(
+        err.to_string().contains("waits for a retry"),
+        "the bulk write must be refused by the pending end commit, got: {err}"
+    );
+    assert_eq!(
+        last_sequence_before_exit,
+        region.version_control.current().last_sequence,
+        "the refused bulk write must not be attributed a sequence at or below the frozen boundary"
+    );
+
     // The retry re-sends the frozen payload, which publishes the imported file at `B`.
     engine
         .set_region_role_state_gracefully(region_id, SettableRegionRoleState::Leader)

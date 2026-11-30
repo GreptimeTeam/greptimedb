@@ -655,6 +655,11 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             });
 
         if edit_result.update_region_state {
+            // The edit held the `Editing` window, and writes it stalled registered a drain so
+            // they stay ahead of later ones. The window is released here, so the marker goes
+            // with it: nothing else sends the window-closed notification for a region edit.
+            self.stalled_requests
+                .remove_staging_drain(&edit_result.region_id);
             // Writes stalled specifically by this edit are handled before the next queued edit.
             // Otherwise the next edit could reserve a committed sequence before those writes.
             self.handle_region_stalled_requests(&edit_result.region_id, false)
@@ -902,8 +907,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         let request_sender = self.sender.clone();
         let manifest_ctx = region.manifest_ctx.clone();
         let durability_barrier = self.wal.durability_barrier(region_id, &region.provider);
-        // Discarding unflushed data drops rows the region owned; the rows that stay
-        // keep their own numbers, so the action records no sequence boundary.
+        // Discarding unflushed data drops rows the region owned; the rows that stay keep their
+        // own numbers, so the edit publishes the commit watermark this discard observed instead
+        // of allocating a new boundary.
         let commit_watermark = region.version_control.current().last_sequence;
 
         common_runtime::spawn_global(async move {

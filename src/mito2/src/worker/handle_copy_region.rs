@@ -253,11 +253,9 @@ impl<S> RegionWorkerLoop<S> {
             // admitted now; on success they obtain a sequence above the barrier (see
             // `handle_editing_window_closed`).
             let result = Self::publish_copied_files(&region, files_to_add, barrier).await;
-            let _ = sender.send(
-                result.map(|()| MitoCopyRegionFromResponse {
-                    copied_file_ids: source_file_ids,
-                }),
-            );
+            let _ = sender.send(result.map(|()| MitoCopyRegionFromResponse {
+                copied_file_ids: source_file_ids,
+            }));
             resume_queued_writes(&worker_sender, region_id).await;
         });
     }

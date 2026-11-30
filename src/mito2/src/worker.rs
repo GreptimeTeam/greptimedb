@@ -1904,6 +1904,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     /// is visible, staging when it failed), so the queued writes and the region edits
     /// queued behind the window can be handled now.
     async fn handle_editing_window_closed(&mut self, region_id: RegionId) {
+        // The window kept later writes behind the ones it stalled; it is released now, so they
+        // are admitted with the queue instead of waiting for a drain that will not come.
+        self.stalled_requests.remove_staging_drain(&region_id);
         if self.regions.get_region(region_id).is_none() {
             self.fail_region_stalled_requests_as_not_found(&region_id);
             self.reject_region_requests_as_not_found(region_id);
