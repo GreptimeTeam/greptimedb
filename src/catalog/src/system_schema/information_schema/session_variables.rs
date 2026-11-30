@@ -42,9 +42,11 @@ use store_api::storage::{ScanRequest, TableId};
 use table::TableRef;
 use table::requests::{SEMANTIC_TABLE_SCOPE, TableOptions};
 
-use super::information_memory_table::get_schema_columns;
-use super::{InformationSchemaTableScope, InformationTable, SESSION_VARIABLES};
 use crate::error::{self, InternalSnafu};
+use crate::system_schema::information_schema::information_memory_table::get_schema_columns;
+use crate::system_schema::information_schema::{
+    InformationSchemaTableScope, InformationTable, SESSION_VARIABLES,
+};
 use crate::system_schema::predicate::Predicates;
 use crate::system_schema::{SystemTable, build_system_table};
 
@@ -176,10 +178,17 @@ impl InformationSchemaSessionVariables {
         // the session never set shows its default rather than going missing.
         // The resolver is injected by the frontend because the effective values
         // live above this crate in the query engine.
+        //
+        // The bound context is the one the statement was *planned* with, and a
+        // prepared statement reuses that plan for every `EXECUTE`. Its options
+        // are therefore frozen at planning time, so a `SET` between `PREPARE`
+        // and `EXECUTE` would go unseen. Re-read the session's live options
+        // first: this table describes the session, not the plan.
         if let Some(query_options) = self.query_options.as_ref() {
+            let live_query_ctx = Arc::new(query_ctx.with_session_query_options());
             rows.extend(QUERY_OPTIONS.iter().filter_map(|name| {
                 query_options
-                    .effective_value(name, query_ctx.clone())
+                    .effective_value(name, live_query_ctx.clone())
                     .map(|value| (name.to_string(), value))
             }));
         }

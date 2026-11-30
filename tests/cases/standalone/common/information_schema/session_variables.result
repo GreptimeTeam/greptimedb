@@ -190,6 +190,50 @@ ORDER BY column_name;
 | variable_value | string    | NO          |
 +----------------+-----------+-------------+
 
+-- A prepared statement must not freeze the `query.*` values it reports. The
+-- plan is built once at PREPARE time, but the table describes the session, so a
+-- SET before EXECUTE has to be visible. MySQL keeps one session across these
+-- statements, so the value set here is the one the EXECUTE must report.
+-- SQLNESS PROTOCOL MYSQL
+SET query.parallelism = 3;
+
+affected_rows: 0
+
+-- SQLNESS PROTOCOL MYSQL
+PREPARE session_variables_stmt FROM 'SELECT VARIABLE_VALUE FROM INFORMATION_SCHEMA.SESSION_VARIABLES WHERE VARIABLE_NAME = ''query.parallelism''';
+
+affected_rows: 0
+
+-- SQLNESS PROTOCOL MYSQL
+SET query.parallelism = 8;
+
+affected_rows: 0
+
+-- SQLNESS PROTOCOL MYSQL
+EXECUTE session_variables_stmt;
+
++----------------+
+| variable_value |
++----------------+
+| 8              |
++----------------+
+
+-- The `SHOW` path re-evaluates the statement, so it already reported the live
+-- value; the table must agree with it.
+-- SQLNESS PROTOCOL MYSQL
+SHOW query.parallelism;
+
++-------------------+
+| query.parallelism |
++-------------------+
+| 8                 |
++-------------------+
+
+-- SQLNESS PROTOCOL MYSQL
+DEALLOCATE session_variables_stmt;
+
+affected_rows: 0
+
 use public;
 
 Affected Rows: 0
