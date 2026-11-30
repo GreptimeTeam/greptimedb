@@ -2323,15 +2323,16 @@ fn rejects_invalid_parameters() {
         anchor_ms: None,
         modifier: None,
     };
-    assert!(matches!(
+    assert!(
         RangeEvaluator::try_new(
             &raw_schema(1),
             grid(0, 10, 4),
             far_offset,
             RangeFunction::PredictLinear(0.0)
-        ),
-        Err(DataFusionError::Plan(_))
-    ));
+        )
+        .is_ok(),
+        "a predict_linear horizon past i64 is read widened, not refused"
+    );
 
     let unrepresentable_anchor = RangeWindow {
         range_ms: 10,

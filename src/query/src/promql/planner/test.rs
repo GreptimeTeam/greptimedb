@@ -4386,30 +4386,16 @@ async fn native_fused_partitioned_table_label_rewrite_plans_a_canonical_boundary
     );
 }
 
-/// A `predict_linear` horizon whose instants do not fit keeps the existing plan.
-///
-/// A window folds its `@` anchor into an offset from the grid's first point, and `predict_linear`
-/// is the one range function that adds that offset to a point of the grid as well. `@` is the epoch
-/// and the statement starts 5e18 ms later, so the fold offset is that same 5e18 ms and the sum the
-/// horizon reads is 1e19 ms - not an instant an `i64` holds. The runtime refuses the window while
-/// it builds it.
+/// A `predict_linear` horizon whose instant leaves `i64` keeps the native route: the regression
+/// reads only how far each sample is from it, so the kernel takes the shift widened.
 ///
 /// The window is wrapped in `topk`, a whole-vector consumer: it makes the route cut the window as a
-/// segment and decide the statement's plan from that segment while planning, which is the moment
-/// the refusal cannot be left to the executor - a native plan that fails while its physical plan is
-/// built has none to fall back to. Deciding this during planning is what the route did while it
-/// decided admission by building the runtime and dropping it, and it is what the admission
-/// predicate decides now: every site that commits to a tree asks `native_tree_supported` and builds
-/// no runtime, so `window_instants_fit` is the only thing that keeps this query off the native
-/// route, and dropping it from the predicate makes this test fail. (The `@` half of the same
-/// arithmetic is pinned one level down, in `native::plan::tests`, because a statement whose anchor
-/// and start are that far apart is refused by the planner's own at-modifier rewrite first.)
+/// segment and decide the statement's plan while planning.
 ///
-/// A platform whose `SystemTime` cannot represent the `5e18 ms` start skips the high-level
-/// shape; the platform-independent `native_tree_supported_declines_the_instants_that_overflow`
-/// still covers the admission predicate there.
+/// A platform whose `SystemTime` cannot represent the `5e18 ms` start skips the shape;
+/// `native_tree_supported_declines_the_fold_offsets_that_overflow` covers admission there.
 #[tokio::test]
-async fn native_fused_windows_whose_instants_overflow_fall_back() {
+async fn native_fused_predict_linear_horizon_past_i64_keeps_the_native_route() {
     // The far end of the `i64` millisecond range, one step apart. Windows' `SystemTime` and
     // 32-bit `time_t` targets cannot represent it, so they cannot build this statement.
     let Some(far_start) = UNIX_EPOCH.checked_add(Duration::from_millis(5_000_000_000_000_000_000))
@@ -4450,16 +4436,16 @@ async fn native_fused_windows_whose_instants_overflow_fall_back() {
     // `@ 0` folds to the grid's own start, which the horizon then adds to a point of the grid.
     let query = "topk(1, predict_linear(some_metric[1m] @ 0, 60))";
     let native = plan_for(query, true).await;
-    let fallback = plan_for(query, false).await;
     assert!(
-        find_fused_series(&native).is_none(),
-        "{query} reads an instant the runtime cannot compute and must keep the existing plan: {}",
+        find_fused_series(&native).is_some(),
+        "{query} reads an instant the runtime computes and must take the native route: {}",
         native.display_indent()
     );
-    assert_eq!(
-        native.display_indent().to_string(),
-        fallback.display_indent().to_string(),
-        "{query}: the native setting must plan exactly what the existing planner plans"
+    let fallback = plan_for(query, false).await;
+    assert!(
+        find_fused_series(&fallback).is_none(),
+        "{query}: the existing planner reads no native tree: {}",
+        fallback.display_indent()
     );
     // The same shape over a statement near the epoch fits, so the route is not narrowed.
     let near = plan_for("topk(1, rate(some_metric[5m]))", true).await;
@@ -5079,64 +5065,29 @@ async fn native_fused_unsupported_field_type_falls_back() {
     }
 }
 
-/// A numeric field the raw scan casts is admitted only under the shapes whose existing plan
-/// publishes a `Float64` for it too.
+/// A numeric field is answered as `Float64` whatever the shape of the statement.
 ///
-/// The scan hands the node a `Float64` (`series_scan/raw.rs` casts every numeric field), while the
-/// fused node declares one `Float64` value column per field. The existing planner publishes that same
-/// float for an arithmetic argument, for `min`/`max`/`avg`/`stddev`/`stdvar`/`quantile`/`group` and for
-/// a range function, but copies the field's own type through a bare selector, `sum` over an integer,
-/// `count`, `count_values`, `abs` and the other math functions. Admission therefore follows the shape,
-/// and a shape whose existing plan publishes the field's own type keeps that plan.
+/// The raw scan casts every numeric field to `Float64`, and a Prometheus sample is a `float64`, so the
+/// route publishes a float where the existing plan copies the field's own type: a bare selector, `sum`
+/// over an integer, `count`, `count_values`, a math function, a negation and a comparison.
 #[tokio::test]
-async fn native_fused_numeric_field_admission_follows_the_shape() {
+async fn native_fused_numeric_fields_answer_float64() {
     use ConcreteDataType as Dt;
 
-    for (field_type, query, admitted) in [
-        // A bare selector reports the field's own type, so it keeps the existing plan.
-        (Dt::int64_datatype(), "some_metric", false),
-        (Dt::float32_datatype(), "some_metric", false),
-        (Dt::uint64_datatype(), "some_metric", false),
-        // Arithmetic casts both operands, so the answer is a float under either route.
-        (Dt::int64_datatype(), "some_metric * 2", true),
-        (Dt::int64_datatype(), "some_metric + some_metric", true),
-        (Dt::float32_datatype(), "some_metric * 2", true),
-        (Dt::uint64_datatype(), "some_metric + some_metric", true),
-        // An aggregate whose UDAF answers a float for every numeric input.
-        (Dt::int64_datatype(), "min(some_metric)", true),
-        (Dt::int64_datatype(), "max(some_metric)", true),
-        (Dt::int64_datatype(), "avg(some_metric)", true),
-        (Dt::int64_datatype(), "stddev(some_metric)", true),
-        (Dt::uint64_datatype(), "quantile(0.5, some_metric)", true),
-        (Dt::int64_datatype(), "group(some_metric)", true),
-        // `sum` folds a float as a `Float64` and keeps an integer's own type.
-        (Dt::float32_datatype(), "sum(some_metric)", true),
-        (Dt::int64_datatype(), "sum(some_metric)", false),
-        (Dt::uint64_datatype(), "sum(some_metric)", false),
-        // `sum` publishes what it folds, so an integer answer one level down stays out as well.
-        (
-            Dt::float32_datatype(),
-            r#"sum(count_values("v", some_metric))"#,
-            false,
-        ),
-        // A range function answers a `Float64` for every numeric input.
-        (Dt::int64_datatype(), "rate(some_metric[5m])", true),
-        (Dt::int64_datatype(), "increase(some_metric[5m])", true),
-        (Dt::int64_datatype(), "sum_over_time(some_metric[5m])", true),
-        (Dt::uint64_datatype(), "changes(some_metric[5m])", true),
-        (Dt::float32_datatype(), "rate(some_metric[5m])", true),
-        // A count is an `Int64` whatever the field holds.
-        (Dt::int64_datatype(), "count(some_metric)", false),
-        (
-            Dt::float32_datatype(),
-            r#"count_values("v", some_metric)"#,
-            false,
-        ),
-        // A math function keeps the type it is given, and so does a negation.
-        (Dt::int64_datatype(), "abs(some_metric)", false),
-        (Dt::int64_datatype(), "-some_metric", false),
-        // A comparison without `bool` filters on the field's own column.
-        (Dt::int64_datatype(), "some_metric > 2", false),
+    for (field_type, query) in [
+        (Dt::int64_datatype(), "some_metric"),
+        (Dt::float32_datatype(), "some_metric"),
+        (Dt::uint64_datatype(), "some_metric"),
+        (Dt::int32_datatype(), r#"some_metric{tag_0=""}"#),
+        (Dt::int64_datatype(), "sum(some_metric)"),
+        (Dt::uint64_datatype(), "sum(some_metric)"),
+        (Dt::int64_datatype(), "count(some_metric)"),
+        (Dt::int64_datatype(), r#"count_values("v", some_metric)"#),
+        (Dt::int64_datatype(), "sum(some_metric) * 1"),
+        (Dt::int64_datatype(), "abs(some_metric)"),
+        (Dt::int64_datatype(), "-some_metric"),
+        (Dt::int64_datatype(), "some_metric > 2"),
+        (Dt::int64_datatype(), "topk(1, some_metric)"),
     ] {
         let native = build_native_fused_plan_with_provider(
             query,
@@ -5144,37 +5095,18 @@ async fn native_fused_numeric_field_admission_follows_the_shape() {
             build_test_table_provider_with_field_type(field_type.clone()).await,
         )
         .await;
-        if admitted {
-            let fused = find_fused_series(&native).unwrap_or_else(|| {
-                panic!(
-                    "{query} over {field_type} must reach the native route: {}",
-                    native.display_indent_schema()
-                )
-            });
-            // The value column is the one kind the node publishes, which is what the existing plan
-            // publishes for this shape too.
-            assert_eq!(
-                &ArrowDataType::Float64,
-                native_value_field(fused, query).data_type(),
-                "{query} over {field_type} publishes a float"
-            );
-        } else {
-            let without_flag = build_native_fused_plan_with_provider(
-                query,
-                false,
-                build_test_table_provider_with_field_type(field_type.clone()).await,
+        let fused = find_fused_series(&native).unwrap_or_else(|| {
+            panic!(
+                "{query} over {field_type} must reach the native route: {}",
+                native.display_indent_schema()
             )
-            .await;
-            assert!(
-                find_fused_series(&native).is_none(),
-                "{query} over {field_type} must not reach the native route"
-            );
-            assert_eq!(
-                native.display_indent().to_string(),
-                without_flag.display_indent().to_string(),
-                "{query} over {field_type} must keep the existing plan"
-            );
-        }
+        });
+        assert_eq!(
+            &ArrowDataType::Float64,
+            native_value_field(fused, query).data_type(),
+            "{query} over {field_type} publishes a float"
+        );
+        assert_eq!(None, take_reported_decline(), "{query} over {field_type}");
     }
 }
 

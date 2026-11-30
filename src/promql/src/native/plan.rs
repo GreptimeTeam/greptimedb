@@ -40,7 +40,7 @@ use crate::info::InfoSelector;
 use crate::map::MathOp;
 use crate::map_label::LabelRewrite;
 use crate::map_time::DateFunction;
-use crate::range_eval::{RangeFunction, RangeWindow, fold_offset, predict_linear_instants};
+use crate::range_eval::{RangeFunction, RangeWindow, fold_offset};
 use crate::select::SortOrder;
 use crate::vector_match::{
     BinaryMatching, BinaryOp, Cardinality, FillValues, MatchingLabels, SetOp,
@@ -1598,7 +1598,7 @@ impl<'de> serde::Deserialize<'de> for NativeTree {
 ///   a value field, and a `count_values` with an empty label;
 /// - an `anchored` or `smoothed` window over evaluated input, over a function its kernel does not
 ///   correct, or with a negative lookback;
-/// - a window whose `@` fold offset or `predict_linear` instants overflow `i64`.
+/// - a window whose `@` fold offset overflows `i64`.
 ///
 /// A memory reservation refusal is left to the runtime.
 pub fn native_tree_supported(tree: &NativeTree) -> bool {
@@ -1627,7 +1627,7 @@ fn native_node_supported_within_stack(node: &NativeNode) -> bool {
         NativeExpr::Window { input, op } => {
             native_node_supported(input)
                 && window_modifier_supported(input, op)
-                && window_instants_fit(op)
+                && window_fold_offset_fits(op)
         }
         NativeExpr::ParameterizedMap {
             input, parameters, ..
@@ -1788,17 +1788,11 @@ fn window_modifier_supported(input: &NativeNode, op: &BoundWindow) -> bool {
     })
 }
 
-/// Whether the `@` fold offset and `predict_linear` instants fit in `i64`, asked through the same
-/// functions the runtime calls.
-fn window_instants_fit(op: &BoundWindow) -> bool {
-    let grid = op.output_grid.spec();
-    let Ok(fold_offset) = fold_offset(grid, op.window) else {
-        return false;
-    };
-    match op.function {
-        RangeFunction::PredictLinear(_) => predict_linear_instants(grid, fold_offset).is_ok(),
-        _ => true,
-    }
+/// Whether the window's fold offset fits in `i64`: the shift every sample it reads takes, asked
+/// through [`fold_offset`] so a query refused here keeps the plan it had instead of failing while
+/// the runtime is built.
+fn window_fold_offset_fits(op: &BoundWindow) -> bool {
+    fold_offset(op.output_grid.spec(), op.window).is_ok()
 }
 
 /// Stack reserve before a tree walk grows its stack. Trees have no depth limit, and in a debug build
