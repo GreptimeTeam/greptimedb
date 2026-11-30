@@ -720,6 +720,12 @@ impl InstantRuntime {
         let metric = first.metric.clone().ok_or_else(no_labels)?;
         let time = buffered_time(&self.chunks)?;
         let fields = buffered_fields(&self.chunks, self.schema.fields.len())?;
+        // The existing planner's `InstantManipulate` reads a stale marker from the first field
+        // only, so a marker in another field does not suppress the row.
+        let staleness = fields
+            .get(0)
+            .cloned()
+            .map_or_else(|| fields.clone(), SeriesFields::one);
         let grid = Arc::clone(&self.selection.output_grid);
         let spec = grid.spec();
         if let Some(at_ms) = self.selection.at_ms {
@@ -747,7 +753,7 @@ impl InstantRuntime {
             };
             let Some(index) = select_instant_at(
                 &time,
-                &fields,
+                &staleness,
                 selection_at,
                 selection_lookback,
                 if self.selection.value == InstantValue::Timestamp {
@@ -788,7 +794,7 @@ impl InstantRuntime {
         }
         let (indices, timestamps) = select_instants(
             &time,
-            &fields,
+            &staleness,
             spec.start_ms..=grid_end_ms(spec),
             spec.step_ms,
             self.selection.lookback_ms,
