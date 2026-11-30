@@ -210,6 +210,16 @@ lazy_static! {
             "inflight compaction count",
         ).unwrap();
 
+    /// Number of input-disjoint jobs accepted in one remote compaction plan.
+    pub static ref REMOTE_COMPACTION_JOBS_PER_PLAN: Histogram = register_histogram!(
+        "greptime_mito_remote_compaction_jobs_per_plan", "accepted jobs per remote compaction plan",
+        exponential_buckets(1.0, 2.0, 10).unwrap()
+    ).unwrap();
+    /// Bytes removed by remote worker edits applied to the current region version.
+    pub static ref REMOTE_COMPACTION_APPLIED_INPUT_BYTES: IntCounter = register_int_counter!(
+        "greptime_mito_remote_compaction_applied_input_bytes_total", "input SST bytes removed by applied remote compaction edits"
+    ).unwrap();
+
     /// Bytes reserved by compaction memory manager.
     pub static ref COMPACTION_MEMORY_IN_USE: IntGauge =
         register_int_gauge!(

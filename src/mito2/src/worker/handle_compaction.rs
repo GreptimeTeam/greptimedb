@@ -230,6 +230,14 @@ impl<S> RegionWorkerLoop<S> {
         self.apply_published_edit(&region, request.edit.clone(), &[])
             .await;
 
+        crate::metrics::REMOTE_COMPACTION_APPLIED_INPUT_BYTES.inc_by(
+            request
+                .edit
+                .files_to_remove
+                .iter()
+                .fold(0u64, |total, file| total.saturating_add(file.file_size)),
+        );
+
         let index_build_file_metas = std::mem::take(&mut request.edit.files_to_add)
             .into_iter()
             .filter(needs_background_indexes)
