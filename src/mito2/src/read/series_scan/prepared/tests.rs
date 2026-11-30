@@ -2273,23 +2273,25 @@ async fn build_narthex_index(engine: &MitoEngine, region: &MitoRegionRef) {
         .cloned()
         .collect();
     assert!(!sources.is_empty(), "a Narthex index needs flushed samples");
-    let flat = crate::compaction::CompactionSstReaderBuilder {
-        narthex_format: true,
-        metadata: region.metadata(),
-        sst_layer: region.access_layer.clone(),
-        cache: engine.cache_manager(),
-        inputs: &sources,
-        append_mode: true,
-        filter_deleted: false,
-        time_range: None,
-        merge_mode: crate::region::options::MergeMode::LastRow,
-        read_parallelism: 1,
-    }
-    .build_flat_sst_reader()
-    .await
-    .unwrap();
+    let window = crate::sst::file::WindowSequence {
+        start: sources
+            .iter()
+            .map(|file| file.time_range().0.split().0)
+            .min()
+            .expect("a window over the sources"),
+        end: sources
+            .iter()
+            .map(|file| file.time_range().1.split().0 + 1)
+            .max()
+            .expect("a window over the sources"),
+        max_sequence: sources
+            .iter()
+            .filter_map(|file| file.meta_ref().sequence.map(|seq| seq.get()))
+            .max()
+            .unwrap_or(0),
+    };
     let index =
-        crate::sst::narthex::write_series(&region.access_layer, region.metadata(), &sources, flat)
+        crate::sst::narthex::write_series(&region.access_layer, region.metadata(), &sources, window)
             .await
             .unwrap();
     engine
