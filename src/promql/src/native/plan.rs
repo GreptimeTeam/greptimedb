@@ -63,8 +63,8 @@ const PROMQL_METADATA_LABELS: [&str; 3] = ["__name__", "__type__", "__unit__"];
 /// both operands drop their names. A node whose kernel drops the metric name drops it here too, so
 /// a name rewrite below it cannot make the name reappear above it.
 ///
-/// `None` for a node whose labels this walk does not derive - an input whose source has no entry -
-/// and it proves nothing: the canonical pass treats it as "may alias" rather than as "distinct".
+/// `None` when the labels are not derived (a `count_values` with an empty destination, or an input
+/// without a `source_tags` entry). Callers must treat `None` as "may alias", not as "distinct".
 pub fn fused_output_tags(node: &NativeNode, source_tags: &[Vec<String>]) -> Option<Vec<String>> {
     match &node.expr {
         NativeExpr::Input(input) => source_tags.get(input.source_index).cloned(),
@@ -137,8 +137,8 @@ pub fn fused_output_tags(node: &NativeNode, source_tags: &[Vec<String>]) -> Opti
                     .collect(),
             ),
             // `count_values` adds its destination label, then applies its grouping; `by` always
-            // keeps the destination. An empty destination is a label name too (Prometheus 3).
-            BoundVectorOp::CountValues { label, group } => {
+            // keeps the destination.
+            BoundVectorOp::CountValues { label, group } if !label.is_empty() => {
                 let mut tags = fused_output_tags(input, source_tags)?;
                 if !tags.contains(&label.to_string()) {
                     tags.push(label.to_string());
@@ -162,6 +162,7 @@ pub fn fused_output_tags(node: &NativeNode, source_tags: &[Vec<String>]) -> Opti
                         .collect(),
                 })
             }
+            BoundVectorOp::CountValues { .. } => None,
             BoundVectorOp::Histogram(_) => {
                 let mut tags = fused_output_tags(input, source_tags)?;
                 tags.retain(|tag| {

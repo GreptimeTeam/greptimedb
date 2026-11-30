@@ -2663,12 +2663,8 @@ fn count_values_reports_its_grouping_and_the_label_it_writes() {
         )
     );
     assert_eq!(
-        tags(&[""]),
+        None,
         fused_output_tags(&counted("", Grouping::By(Arc::new([]))), &source_tags)
-    );
-    assert_eq!(
-        tags(&["host", "zone", ""]),
-        fused_output_tags(&counted("", Grouping::Without(Arc::new([]))), &source_tags)
     );
 }
 
@@ -3261,6 +3257,16 @@ fn native_tree_supported_declines_the_shapes_the_runtime_refuses() {
         (
             "sort over a vector of two fields",
             vector(two_fields(), BoundVectorOp::Sort(SortOrder::Asc)),
+        ),
+        (
+            "count_values under an empty label",
+            vector(
+                one_field(),
+                BoundVectorOp::CountValues {
+                    label: Arc::from(""),
+                    group: Grouping::By(Arc::new([])),
+                },
+            ),
         ),
         (
             "a parameterized topk over a vector of two fields",
