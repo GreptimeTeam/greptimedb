@@ -51,8 +51,8 @@ use promql::extension_plan::{
     RawSeriesSource, input_locality, keys_survive_metadata_drop, matching_operands_drop_key,
 };
 use promql::native::plan::{
-    AggregateKind, BoundAggregate, BoundInput, BoundVectorOp, NativeExpr, NativeNode, NativeTree,
-    NativeType, aggregate_state_binding, binary_output_field_kind, fused_output_tags,
+    AggregateKind, BoundAggregate, BoundInput, BoundVectorOp, InstantValue, NativeExpr, NativeNode,
+    NativeTree, NativeType, aggregate_state_binding, binary_output_field_kind, fused_output_tags,
     native_tree_supported, uniform_field_kind,
 };
 use promql::native::segment::{
@@ -709,6 +709,14 @@ impl PromPlanner {
             range: selector.range,
             step: Some(Duration::from_millis(1)),
         });
+        // The existing planner reads a window under a millisecond as 0 ms, the samples exactly at
+        // the evaluation time; a subquery grid needs a positive range.
+        if sample_window
+            .as_ref()
+            .is_some_and(|window| window.range.as_millis() == 0)
+        {
+            return Ok(declined("range_selector_window_under_a_millisecond"));
+        }
         let subquery_root = root_subquery(prom_expr).or(sample_window.as_ref());
         if prom_expr.value_type() == ValueType::Matrix
             && (subquery_root.is_none() || self.ctx.start != self.ctx.end)
@@ -1179,7 +1187,7 @@ impl PromPlanner {
         if sample_window.is_some() {
             compile_stmt.lookback_delta = Duration::ZERO;
         }
-        let compiled = match compile_selectors_with_grid(
+        let mut compiled = match compile_selectors_with_grid(
             &compile_stmt,
             &|req| {
                 let i = bind_index.get();
@@ -1215,6 +1223,9 @@ impl PromPlanner {
             }
             Err(e) => return Err(e).context(DataFusionPlanningSnafu),
         };
+        if sample_window.is_some() {
+            compiled.tree = stored_rows(&compiled.tree).context(DataFusionPlanningSnafu)?;
+        }
         if compiled.inputs.len() != prepared.len() {
             return Err(DataFusionError::Internal(
                 "the compiled tree reads a different number of inputs than the planner prepared"
@@ -1856,6 +1867,19 @@ fn epoch_millis(millis: i64) -> Option<SystemTime> {
     } else {
         UNIX_EPOCH.checked_add(Duration::from_millis(millis as u64))
     }
+}
+
+/// `tree`, a range selector root's instant selection, reporting the window's rows as stored: the
+/// existing planner returns a row whose fields are all null, which a selection of samples drops.
+fn stored_rows(tree: &NativeTree) -> std::result::Result<NativeTree, DataFusionError> {
+    let mut root = tree.root().clone();
+    let NativeExpr::Instant { op, .. } = &mut root.expr else {
+        return Err(DataFusionError::Internal(
+            "a range selector root compiles to an instant selection".to_string(),
+        ));
+    };
+    op.value = InstantValue::Row;
+    NativeTree::try_new(root)
 }
 
 /// Finds a range selector at the statement root, treating parentheses as transparent.

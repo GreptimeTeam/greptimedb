@@ -3175,25 +3175,49 @@ async fn native_promql_range_selector_root_answers_like_legacy() {
         &instance,
         "CREATE TABLE range_root (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY); \
          INSERT INTO range_root VALUES (0, 1.0, 'a'), (10000, 2.0, 'a'), (20000, 3.0, 'a'), \
-         (30000, 4.0, 'a'), (0, 10.0, 'b'), (20000, 30.0, 'b')",
+         (30000, 4.0, 'a'), (0, 10.0, 'b'), (20000, 30.0, 'b'); \
+         CREATE TABLE range_root_null (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY); \
+         INSERT INTO range_root_null VALUES (20000, NULL, 'a'), (30000, 4.0, 'a'), (20000, NULL, 'b')",
         QueryContext::arc(),
     )
     .await;
-    for sql in [
-        "TQL EVAL (30, 30, '1s') range_root[20s]",
+    for (metric, sql) in [
+        // A row whose value is null is a row of the window, and a series of only such rows is
+        // reported too.
+        (
+            "range_root_null",
+            "TQL EVAL (30, 30, '1s') range_root_null[15s]",
+        ),
+        ("range_root", "TQL EVAL (30, 30, '1s') range_root[20s]"),
         // `b` holds no sample in (25s, 30s] and is omitted.
-        "TQL EVAL (30, 30, '1s') range_root[5s]",
-        "TQL EVAL (30, 30, '1s') range_root[20s] offset 10s",
-        "TQL EVAL (30, 30, '1s') range_root[15s] @ 20",
-        "TQL EVAL (30, 30, '1s') (range_root{host=\"a\"}[1h])",
+        ("range_root", "TQL EVAL (30, 30, '1s') range_root[5s]"),
+        (
+            "range_root",
+            "TQL EVAL (30, 30, '1s') range_root[20s] offset 10s",
+        ),
+        ("range_root", "TQL EVAL (30, 30, '1s') range_root[15s] @ 20"),
+        (
+            "range_root",
+            "TQL EVAL (30, 30, '1s') (range_root{host=\"a\"}[1h])",
+        ),
     ] {
         observer.clear();
         let output = native_tql_output(&instance, sql, true).await;
-        let native = eval_text_rows(collected(output).await, ReportedName::Metric("range_root"));
+        let native = eval_text_rows(collected(output).await, ReportedName::Metric(metric));
         assert_native_rows_plan(&observer);
         let legacy = eval_text(collected(native_tql_output(&instance, sql, false).await).await);
         assert_eq!(legacy, native, "{sql}");
     }
+    // A window under a millisecond is 0 ms on the existing route, the sample exactly at the
+    // evaluation time; it stays there.
+    let sql = "TQL EVAL (30, 30, '1s') range_root[0.0001]";
+    observer.clear();
+    let native = eval_text(collected(native_tql_output(&instance, sql, true).await).await);
+    assert!(observer.answering_node().is_none(), "{sql}");
+    let legacy = eval_text(collected(native_tql_output(&instance, sql, false).await).await);
+    assert_eq!(legacy, native, "{sql}");
+    assert!(native.contains("4.0"), "{native}");
+
     // A range query of a range vector is refused by both routes, as Prometheus refuses it.
     let sql = "TQL EVAL (0, 30, '10s') range_root[20s]";
     for native in [true, false] {
