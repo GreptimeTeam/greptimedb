@@ -1991,8 +1991,8 @@ impl Instance {
     /// - a bare top-level selector: the original path, see
     ///   [`Instance::windowed_expr_is_bare_selector`];
     /// - a source table that does not resolve to an id: the original path, since a
-    ///   chunk its key cannot name could not be invalidated for it either, see
-    ///   [`Instance::rollup_source_table_id`].
+    ///   chunk its key cannot name could not be told apart from another table's
+    ///   either, see [`Instance::rollup_source_table_id`].
     ///
     /// A statement that records PromQL warnings or infos does not bypass: the
     /// messages of a chunk travel with its rows
@@ -2126,12 +2126,12 @@ impl Instance {
     ///
     /// The identity keys chunks on it, so it is read from the catalog rather than
     /// taken from the name: a table dropped and created again under the same name has
-    /// another id, and that is what tells its chunks apart from the old ones and what
-    /// an invalidation of the table names (`CacheIdent::TableId`).
+    /// another id, and that is what tells its chunks apart from the old ones.
     ///
     /// [`None`] when the expression names no admitted table or the name resolves to
     /// nothing this context can read: a request whose table cannot be identified keeps
-    /// its original plan, since its chunks could not be invalidated either.
+    /// its original plan, since its chunks could not be told apart from another
+    /// table's either.
     async fn rollup_source_table_id(
         &self,
         eval_stmt: &EvalStmt,

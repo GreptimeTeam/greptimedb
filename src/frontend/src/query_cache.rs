@@ -1318,7 +1318,7 @@ mod tests {
         assert!(printed.contains(REDACTED_QUERY));
         assert!(
             printed.contains(&TABLE_ID.to_string()),
-            "the table id is what invalidation names, so it is printed: {printed}"
+            "the table id is part of the key, so it is printed: {printed}"
         );
     }
 
