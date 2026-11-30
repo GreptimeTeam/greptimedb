@@ -40,8 +40,8 @@ use crate::series_index::MetricSeriesId;
 ///
 /// The serialized value names the layout as well as the identity, because two artifacts can
 /// store the same exact key in incompatible places: the samples format kept one copy per block
-/// inside its pages, then moved to one copy per series in a dedicated key area with a stored
-/// checksum. An artifact of the older layout is structurally valid and ordered too, so without
+/// inside its pages, then moved to one copy per series in a dedicated key area.
+/// An artifact of the older layout is structurally valid and ordered too, so without
 /// the layout in this value maintenance would mark it reusable and only a part read would fail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum IdentityEncoding {
@@ -50,8 +50,8 @@ pub(crate) enum IdentityEncoding {
     /// block descriptor.
     #[serde(rename = "exact-sparse-key")]
     ExactSparseKey,
-    /// Identity is [`ExactSeriesKey`], stored once per series in a part-level key area after
-    /// the column payloads, each copy followed by its checksum.
+    /// Identity is [`ExactSeriesKey`], stored once per series in each sample group's key area
+    /// after its column payloads.
     #[serde(rename = "exact-sparse-key-area")]
     ExactSparseKeyArea,
 }
@@ -132,6 +132,16 @@ impl ExactSeriesKey {
         // trailing-garbage key cannot become an identity that happens to share a prefix.
         view.visit_label_ids(|_| Ok(())).context(DecodeSnafu)?;
         Ok(Self::from_view(&view, key))
+    }
+
+    /// Constructs an identity from bytes already encoded or validated at the source.
+    pub(super) fn from_prevalidated_sparse_key(key: &[u8]) -> Option<Self> {
+        let (table_id, tsid) =
+            mito_codec::row_converter::sparse::read_prevalidated_series_ids(key)?;
+        Some(Self {
+            id: MetricSeriesId { table_id, tsid },
+            key: key.into(),
+        })
     }
 
     /// The reserved `(table_id, tsid)` prefix. It is a coarse bucket, not identity.
@@ -244,21 +254,6 @@ pub(crate) fn decode_series_identity(
         );
     }
     Ok((key, tags))
-}
-
-/// Decodes only the reserved `(table_id, tsid)` prefix, without allocating the key.
-///
-/// Callers that already compared the raw bytes must not use this to decide identity;
-/// it only exists where the coarse bucket is the output.
-pub(crate) fn decode_series_id(
-    primary_key: &[u8],
-    offsets: &mut SparseOffsetsCache,
-) -> Result<MetricSeriesId> {
-    let view = SparsePrimaryKeyView::new(primary_key, offsets).context(DecodeSnafu)?;
-    Ok(MetricSeriesId {
-        table_id: view.table_id(),
-        tsid: view.tsid(),
-    })
 }
 
 #[cfg(test)]
@@ -374,7 +369,9 @@ mod tests {
         let good = key(&["a", "b"], 1, 1);
         assert!(ExactSeriesKey::from_sparse_key(&good[..good.len() - 1], &mut offsets).is_err());
         assert_eq!(
-            decode_series_id(&good, &mut offsets).unwrap(),
+            ExactSeriesKey::from_prevalidated_sparse_key(&good)
+                .unwrap()
+                .id(),
             MetricSeriesId {
                 table_id: 1,
                 tsid: 1

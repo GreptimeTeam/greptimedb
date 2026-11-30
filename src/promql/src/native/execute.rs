@@ -1394,15 +1394,8 @@ impl VectorRuntime {
             _ => None,
         };
         if let Some(group) = bound_grouping {
-            let names: Vec<&str> = match group {
-                Grouping::By(names) | Grouping::Without(names) => {
-                    names.iter().map(AsRef::as_ref).collect()
-                }
-            };
-            let grouping = match group {
-                Grouping::By(_) => aggregate::Grouping::By(&names),
-                Grouping::Without(_) => aggregate::Grouping::Without(&names),
-            };
+            let names = group.names();
+            let grouping = group.kernel(&names);
             match &op {
                 BoundVectorOp::CountValues { label, .. } => {
                     aggregate::validate_count_values(&schema, label, grouping)?
@@ -1619,17 +1612,8 @@ fn vector_series_with_k(
             collector,
         ),
         BoundVectorOp::CountValues { label, group } => {
-            let (by, labels) = match group {
-                Grouping::By(labels) => (true, labels),
-                Grouping::Without(labels) => (false, labels),
-            };
-            let labels: Vec<&str> = labels.iter().map(|label| &**label).collect();
-            let grouping = if by {
-                aggregate::Grouping::By(&labels)
-            } else {
-                aggregate::Grouping::Without(&labels)
-            };
-            aggregate::count_values(schema, series, label, grouping)
+            let names = group.names();
+            aggregate::count_values(schema, series, label, group.kernel(&names))
         }
         BoundVectorOp::Absent { labels } => Ok(select::absent(schema, series, labels.clone())?
             .into_iter()
