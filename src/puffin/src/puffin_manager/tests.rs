@@ -819,7 +819,9 @@ async fn benchmark_many_window_blob_reads() {
                             .await
                             .unwrap();
                         checksum += bytes
-                            .chunks_exact(SIZE)
+                            .as_chunks::<SIZE>()
+                            .0
+                            .iter()
                             .map(|b| u64::from(b[0]))
                             .sum::<u64>();
                     }
