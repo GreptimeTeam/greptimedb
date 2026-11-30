@@ -4942,9 +4942,6 @@ experimental_manifest_keep_removed_file_count = 256
 experimental_manifest_keep_removed_file_ttl = "1h"
 compress_manifest = false
 experimental_enable_series_index = false
-experimental_series_index_format = "legacy"
-experimental_series_index_max_size = "5GiB"
-experimental_enable_range_index = false
 experimental_series_index_maintenance_interval = "5m"
 experimental_series_index_bucket_width = "5days"
 experimental_series_index_min_files = 4
@@ -4969,7 +4966,6 @@ scan_memory_on_exhausted = "fail"
 min_compaction_interval = "0s"
 schedule_compaction_after_edit = true
 default_flat_format = true
-experimental_series_scan_v2 = false
 
 [region_engine.mito.index]
 aux_path = ""
@@ -8702,6 +8698,15 @@ impl servers::interceptor::PromStoreProtocolInterceptor for PromSchemaRedirectIn
     fn pre_write(
         &self,
         _write_req: &RowInsertRequests,
+        ctx: QueryContextRef,
+    ) -> servers::error::Result<()> {
+        ctx.set_current_schema("tenant_redirect");
+        Ok(())
+    }
+
+    fn pre_write_exemplars(
+        &self,
+        _exemplars: &operator::insert::ExemplarBatch,
         ctx: QueryContextRef,
     ) -> servers::error::Result<()> {
         ctx.set_current_schema("tenant_redirect");
@@ -13375,7 +13380,6 @@ pub async fn test_otlp_metrics_new(store_type: StorageType) {
 }
 
 #[tokio::test]
-#[ignore = "Exemplar writes require pre-encoded keys: https://github.com/GreptimeTeam/greptimedb/issues/10598"]
 async fn test_otlp_cumulative_histogram_with_exemplars() {
     let (app, mut guard) =
         setup_test_http_app_with_frontend(StorageType::File, "cumulative_histogram_exemplars")
