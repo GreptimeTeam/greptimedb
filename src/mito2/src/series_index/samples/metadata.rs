@@ -304,9 +304,6 @@ impl KeyRef {
     }
 }
 
-/// Bytes of the XXH64 stored after each key, seed zero.
-///
-
 /// A group's key area: exact series keys stored back to back, outside every metadata page.
 ///
 /// Keys are appended in block order and are never page-bounded, so their length is bounded by

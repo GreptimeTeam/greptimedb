@@ -290,8 +290,8 @@ fn logical_key_area(group: &Group, bytes: &[u8]) -> Vec<u8> {
     let start = group.payload_end as usize;
     let sizes = &bytes[start..start + 4 * count];
     let mut position = start + sizes.len();
-    for entry in sizes.chunks_exact(4) {
-        let stored = u32::from_le_bytes(entry.try_into().unwrap()) as usize;
+    for &entry in sizes.as_chunks::<4>().0 {
+        let stored = u32::from_le_bytes(entry) as usize;
         let raw = &bytes[position..position + stored];
         let decoded =
             (group.logical_key_end as usize - logical.len()).min(super::key_pages::PAGE_BYTES);

@@ -51,12 +51,10 @@ pub(super) fn offsets(
         .ok_or_else(|| invalid("key directory overflow"))?;
     let mut remaining = logical;
     offsets.push(position);
-    for entry in directory.chunks_exact(4) {
-        let size = u64::from(u32::from_le_bytes(
-            entry
-                .try_into()
-                .map_err(|_| invalid("invalid key page length"))?,
-        ));
+    let (entries, trailing) = directory.as_chunks::<4>();
+    require(trailing.is_empty(), "truncated key page directory entry")?;
+    for &entry in entries {
+        let size = u64::from(u32::from_le_bytes(entry));
         let decoded = remaining.min(PAGE_BYTES as u64);
         require(
             size > 0 && size <= decoded,
