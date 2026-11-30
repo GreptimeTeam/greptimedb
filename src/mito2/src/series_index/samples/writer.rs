@@ -774,7 +774,8 @@ impl SamplesWriter {
         for child in &children[1..] {
             bounds.extend(child.bounds);
         }
-        let bytes = compact::encode(&entries, compact::CHILD_LEAF)?;
+        // The root is the only compact page a part writes, and it names the leaf pages above it.
+        let bytes = compact::encode(&entries)?;
         require(
             bytes.len() <= self.options.page_bytes,
             "sample compact page exceeds limit",

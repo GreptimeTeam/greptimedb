@@ -60,9 +60,10 @@ use crate::series_index::samples::{MetricSeriesId, invalid, require, unsupported
 /// Metadata encoding id of a compact internal page.
 pub(super) const ENCODING: u16 = 2;
 /// Metadata encoding id of the leaf pages a compact internal page names at depth two.
+///
+/// This version has two levels, so every page the writer emits names leaf children; the decoder
+/// rejects any other child encoding instead of decoding a tree it cannot walk.
 pub(super) const CHILD_LEAF: u16 = 1;
-/// Metadata encoding id of compact internal children, for a tree deeper than version 1 allows.
-pub(super) const CHILD_COMPACT: u16 = 2;
 /// Entries between two restart forms. Fixed by this encoding; the header records it.
 pub(super) const RESTART_INTERVAL: u64 = 32;
 /// Header bytes, before the entry stream.
@@ -200,12 +201,11 @@ pub(super) struct LeafPlan {
 }
 
 /// Encodes the internal page that references `entries`, in the form a writer emits.
-pub(super) fn encode(entries: &[ChildEntry], child_encoding: u16) -> Result<Vec<u8>> {
+///
+/// The page names leaf children: it is the depth-two root, and a deeper tree is not a layout this
+/// version writes or reads.
+pub(super) fn encode(entries: &[ChildEntry]) -> Result<Vec<u8>> {
     require(!entries.is_empty(), "empty sample compact page")?;
-    require(
-        matches!(child_encoding, CHILD_LEAF | CHILD_COMPACT),
-        "unknown sample child encoding",
-    )?;
     let count =
         u64::try_from(entries.len()).map_err(|_| invalid("sample compact entry count overflow"))?;
     let groups = usize::try_from(count.div_ceil(RESTART_INTERVAL))
@@ -213,7 +213,7 @@ pub(super) fn encode(entries: &[ChildEntry], child_encoding: u16) -> Result<Vec<
     let mut out = Vec::with_capacity(HEADER_SIZE + 2 * groups + entries.len() * 24);
     put_u32(&mut out, KIND_INTERNAL);
     put_u64(&mut out, count);
-    out.extend_from_slice(&child_encoding.to_le_bytes());
+    out.extend_from_slice(&CHILD_LEAF.to_le_bytes());
     out.push(RESTART_INTERVAL as u8);
     out.push(0);
     let mut restarts = Vec::with_capacity(groups);
@@ -221,7 +221,7 @@ pub(super) fn encode(entries: &[ChildEntry], child_encoding: u16) -> Result<Vec<
     for (index, entry) in entries.iter().enumerate() {
         let index = index as u64;
         // The page's own limits, applied to every child before it is written.
-        entry.payload(child_encoding).validate(0, u64::MAX, true)?;
+        entry.payload(CHILD_LEAF).validate(0, u64::MAX, true)?;
         if index.is_multiple_of(RESTART_INTERVAL) {
             restarts.push(
                 u16::try_from(out.len() - HEADER_SIZE)
@@ -275,7 +275,7 @@ pub(super) fn planned_bytes(leaves: &[LeafPlan], slack: usize) -> Result<usize> 
     let encoded = if entries.is_empty() {
         0
     } else {
-        encode(&entries, CHILD_LEAF)?.len()
+        encode(&entries)?.len()
     };
     encoded
         .checked_add(slack)

@@ -118,7 +118,7 @@ fn parent_of(entries: &[ChildEntry], encoding: u16) -> PageReference {
 }
 
 fn compact_of(entries: &[ChildEntry]) -> Arc<CompactPage> {
-    let bytes = compact::encode(entries, compact::CHILD_LEAF).unwrap();
+    let bytes = compact::encode(entries).unwrap();
     Arc::new(
         CompactPage::decode(
             bytes,
@@ -303,7 +303,7 @@ fn golden_compact_page_bytes() {
     // One restart group, at the start of the entry stream.
     expected.extend_from_slice(&[0, 0]);
 
-    let encoded = compact::encode(&entries, compact::CHILD_LEAF).unwrap();
+    let encoded = compact::encode(&entries).unwrap();
     assert_eq!(
         expected, encoded,
         "the encoded page must match the contract"
@@ -329,11 +329,8 @@ fn golden_compact_page_bytes() {
         assert_eq!(expected.compression, decoded.payload.compression);
         assert_eq!(compact::CHILD_LEAF, decoded.payload.encoding);
     }
-    let reencoded = compact::encode(
-        &decoded.iter().map(ChildEntry::from).collect::<Vec<_>>(),
-        compact::CHILD_LEAF,
-    )
-    .unwrap();
+    let reencoded =
+        compact::encode(&decoded.iter().map(ChildEntry::from).collect::<Vec<_>>()).unwrap();
     assert_eq!(encoded, reencoded);
     assert_eq!(encoded, page.bytes());
 }
@@ -369,11 +366,8 @@ fn compact_page_round_trips_every_field_shape() {
         assert_eq!(expected.compression, decoded.payload.compression);
     }
     assert_eq!(aggregate(&entries, entry_bounds), page.bounds());
-    let reencoded = compact::encode(
-        &decoded.iter().map(ChildEntry::from).collect::<Vec<_>>(),
-        compact::CHILD_LEAF,
-    )
-    .unwrap();
+    let reencoded =
+        compact::encode(&decoded.iter().map(ChildEntry::from).collect::<Vec<_>>()).unwrap();
     assert_eq!(page.bytes(), reencoded);
 }
 
@@ -613,7 +607,7 @@ fn page_count_is_bounded_by_its_bytes() {
         child(((7, 1), (7, 1)), (0, 1), (1024, 10, 10, 0)),
         child(((7, 2), (7, 2)), (0, 1), (1034, 10, 10, 0)),
     ];
-    let bytes = compact::encode(&entries, compact::CHILD_LEAF).unwrap();
+    let bytes = compact::encode(&entries).unwrap();
     let (stream, restarts) = parts_of(&bytes, entries.len());
     for count in [3u64, 30, 1_000, u64::MAX] {
         let error = decode_raw(raw_page(count, compact::CHILD_LEAF, &stream, &restarts))
@@ -644,10 +638,10 @@ fn malformed_compact_pages_are_rejected() {
         child(((7, 12), (7, 14)), (200, 300), (1054, 30, 30, 0)),
         child(((7, 14), (7, 16)), (300, 400), (1084, 30, 30, 0)),
     ];
-    let bytes = compact::encode(&valid, compact::CHILD_LEAF).unwrap();
+    let bytes = compact::encode(&valid).unwrap();
     let (stream, restarts) = parts_of(&bytes, valid.len());
     // Where the second entry starts, from a page that holds only the first entry.
-    let single = compact::encode(&valid[..1], compact::CHILD_LEAF).unwrap();
+    let single = compact::encode(&valid[..1]).unwrap();
     let second = parts_of(&single, 1).0.len();
 
     // One restart entry, hand-written, so every case below can spell one field differently.
@@ -738,7 +732,7 @@ fn malformed_compact_pages_are_rejected() {
     assert!(!error.to_string().is_empty());
 
     // Bounds that disagree with the parent.
-    let bytes = compact::encode(&valid, compact::CHILD_LEAF).unwrap();
+    let bytes = compact::encode(&valid).unwrap();
     let mut reference = parent_of(&valid, compact::ENCODING);
     reference.bounds.max += 1;
     let error = decode_checked(bytes, &reference, areas_of(&valid))
@@ -746,7 +740,7 @@ fn malformed_compact_pages_are_rejected() {
     assert!(error.to_string().contains("disagree"), "{error}");
 
     // A child outside the area its parent allows.
-    let bytes = compact::encode(&valid, compact::CHILD_LEAF).unwrap();
+    let bytes = compact::encode(&valid).unwrap();
     let mut areas = areas_of(&valid);
     areas.metadata_start += 1;
     let error = decode_checked(bytes, &parent_of(&valid, compact::ENCODING), areas)
@@ -754,7 +748,7 @@ fn malformed_compact_pages_are_rejected() {
     assert!(error.to_string().contains("outside area"), "{error}");
 
     // A page deeper than version 1 allows.
-    let bytes = compact::encode(&valid, compact::CHILD_LEAF).unwrap();
+    let bytes = compact::encode(&valid).unwrap();
     let error = CompactPage::decode(
         bytes,
         &parent_of(&valid, compact::ENCODING),
@@ -779,7 +773,7 @@ fn capacity_is_exact_and_restart_growth_is_charged() {
             )
         })
         .collect();
-    let fits = |count: usize| compact::encode(&entries[..count], compact::CHILD_LEAF).is_ok();
+    let fits = |count: usize| compact::encode(&entries[..count]).is_ok();
     let (mut low, mut high) = (1usize, entries.len());
     while low < high {
         let middle = low + (high - low).div_ceil(2);
@@ -791,7 +785,7 @@ fn capacity_is_exact_and_restart_growth_is_charged() {
     }
     assert!(fits(low), "the largest fitting page must encode");
     assert!(!fits(low + 1), "one entry more must not encode");
-    let bytes = compact::encode(&entries[..low], compact::CHILD_LEAF).unwrap();
+    let bytes = compact::encode(&entries[..low]).unwrap();
     assert!(bytes.len() <= PAGE_LIMIT);
     assert!(
         bytes.len() + compact::MAX_ENTRY_BYTES > PAGE_LIMIT,
@@ -812,7 +806,7 @@ fn capacity_is_exact_and_restart_growth_is_charged() {
         (i64::MIN, i64::MAX),
         (u64::MAX - 8, 3, 3, 1),
     );
-    let single = compact::encode(&[worst], compact::CHILD_LEAF).unwrap();
+    let single = compact::encode(&[worst]).unwrap();
     assert!(
         single.len() - 16 - 2 <= compact::MAX_ENTRY_BYTES,
         "{} bytes for one entry",
@@ -847,7 +841,7 @@ fn reference_shapes_name_thousands_of_children() {
                 )
             })
             .collect();
-        let fits = |count: usize| compact::encode(&entries[..count], compact::CHILD_LEAF).is_ok();
+        let fits = |count: usize| compact::encode(&entries[..count]).is_ok();
         let (mut low, mut high) = (1usize, entries.len());
         while low < high {
             let middle = low + (high - low).div_ceil(2);
@@ -879,7 +873,6 @@ fn default_capacity_admits_more_than_the_fixed_layout() {
         "the default capacity clamps the page to {} children",
         format.root_capacity
     );
-    assert!(format.root_capacity < usize::MAX);
     // The rollover estimate allows a part whose root names several times the fixed capacity.
     let leaf = 12 + descriptor_bytes(4) * 200;
     let leaves: Vec<compact::LeafPlan> = (0..4_000u64)
@@ -1240,8 +1233,6 @@ async fn compact_artifact_is_refused_before_any_part_read() {
     let handle = build(&format, &store, m.clone(), &[batch(&m, &rows[..], false)]).await;
     let manifest = manifest(&store, &handle).await;
     assert_eq!(COMPACT_VERSION, manifest.version);
-    // The predicate a version-1-only reader applies to this manifest, which is what refuses it.
-    assert_ne!(VERSION, manifest.version);
     let part = manifest.part_path(0);
 
     // The same gate refuses any unknown version before a part is read.
@@ -1384,14 +1375,16 @@ async fn suffix_compact_fixture_v2_reads() {
     assert_eq!(2, page.count());
 }
 
-/// The frozen whole-key fixture is refused at open: that key-area layout is retired.
+/// An artifact of the whole-key layout still reads: the upgrade path for artifacts written before
+/// the suffix key area.
 ///
-/// Its bytes freeze the layout this format wrote before the suffix area, and they still describe a
-/// version-2 part with a compact root - which is exactly why the refusal has to come from the
-/// identity discriminator and not from the metadata layout. Do not rewrite these bytes to make a
-/// reader change pass; a layout change gets its own fixture, as the suffix variant above did.
+/// Its bytes freeze the layout this format wrote first, and they describe a version-2 part with a
+/// compact root, so this also pins that the two manifest fields are decoded separately: the
+/// metadata layout names the page encoding, and the identity encoding names how the key area is
+/// read. The whole key is stored verbatim in this layout, so the identity the reader hands back
+/// must be exactly those bytes - no prefix recombined, nothing dropped.
 #[tokio::test]
-async fn whole_key_fixture_v2_is_rebuilt() {
+async fn whole_key_fixture_v2_upgrades() {
     let store = store();
     let handle = frozen_handle(
         &store,
@@ -1404,14 +1397,47 @@ async fn whole_key_fixture_v2_is_rebuilt() {
     )
     .await;
     let format = ColumnarSamplesFormat::default();
-    let error = format
-        .reader(store.clone(), handle)
+    let reader = format.reader(store.clone(), handle.clone()).await.unwrap();
+    let batches = reader
+        .read(full_request())
+        .unwrap()
+        .try_collect::<Vec<_>>()
         .await
-        .err()
-        .expect("a whole-key artifact must be refused at open");
-    // The compatibility property, not the wording: refused, and the remedy is a rebuild.
-    let message = error.to_string();
-    assert!(message.contains("rebuild"), "{message}");
+        .unwrap();
+    assert_eq!(
+        vec![
+            (7, 42, 100, 9, 1, Some((-0.0f64).to_bits())),
+            (7, 42, 200, 10, 1, Some(2.5f64.to_bits())),
+        ],
+        collect_rows(&batches)
+    );
+
+    let manifest = manifest(&store, &handle).await;
+    assert_eq!(
+        IdentityEncoding::ExactSparseKeyArea,
+        manifest.identity_encoding
+    );
+    let bytes = store.read(&manifest.part_path(0)).await.unwrap().to_bytes();
+    let trailer = Trailer::decode(
+        &bytes[bytes.len() - TRAILER_SIZE as usize..],
+        bytes.len() as u64,
+    )
+    .unwrap();
+    // One 52-byte sparse key - the whole key, 22-byte prefix included - and its XXH64.
+    let key_area = &bytes[trailer.payload_end as usize..trailer.key_end as usize];
+    assert_eq!(52 + KEY_CHECKSUM_BYTES, key_area.len() as u64);
+    let stored = &key_area[..52];
+    let keys = batches
+        .iter()
+        .map(|batch| batch.key.clone())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(1, keys.len(), "the fixture holds one series");
+    let key = keys.into_iter().next().unwrap();
+    assert_eq!(stored, key.bytes(), "the stored whole key comes back as is");
+    assert_eq!(id(7, 42), key.id());
+    // The bytes are a third implementation's key for the labels it chose, which is why the
+    // assertion above compares them with what is stored rather than rebuilding them here: a
+    // whole-key reader has nothing to rebuild from.
 }
 
 /// The suffix key area and the compact internal page meet in one part: the keys are stored as

@@ -32,9 +32,7 @@ use object_store::ObjectStore;
 use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder, RegionMetadataRef};
 
 use crate::series_index::format::{SamplesBatch, SamplesReadRequest};
-use crate::series_index::identity::{
-    ExactSeriesKey, IdentityEncoding, SERIES_KEY_PREFIX_LEN, series_key_bytes, series_key_prefix,
-};
+use crate::series_index::identity::{ExactSeriesKey, SERIES_KEY_PREFIX_LEN, series_key_prefix};
 use crate::series_index::samples::ColumnarSamplesFormat;
 use crate::series_index::samples::codec;
 use crate::series_index::samples::metadata::{
@@ -645,89 +643,6 @@ async fn key_reads_are_merged_per_page() {
         bytes,
         "{bytes} bytes for two keys means the whole key area was read"
     );
-}
-
-/// An artifact whose key area stores whole keys is refused at open, never read.
-///
-/// That layout is retired, not translated: a manifest that names it names a layout this reader does
-/// not write, so the artifact is rebuilt from its SSTs exactly as the inline-key layout before it
-/// is. The rewrite below is how a test reaches the retired bytes - the same descriptors, pages, and
-/// rows, with each stored suffix turned back into the whole key it was cut from.
-#[tokio::test]
-async fn whole_key_area_artifact_is_rebuilt_not_reused() {
-    let store = store();
-    let meta = super::metadata();
-    let format = ColumnarSamplesFormat::default();
-    let keys = vec![
-        new_sparse_primary_key(&[], &meta, 1, 7),
-        new_sparse_primary_key(&["host-000001", "z"], &meta, 1, 7),
-    ];
-    let handle = build(
-        &format,
-        &store,
-        meta.clone(),
-        &[keyed_batch(&meta, &keys, &[100, 200], false)],
-    )
-    .await;
-    let (mut manifest, trailer, page, bytes) = root_page(&store, &handle).await;
-    let Page::Leaf(blocks) = page else {
-        panic!("one leaf page holds the fixture")
-    };
-    // One whole key per distinct series, in block order, which is also reference order.
-    let mut rewritten = bytes[..trailer.payload_end as usize].to_vec();
-    let mut moved: Vec<(KeyRef, KeyRef)> = Vec::new();
-    for block in &blocks {
-        if moved.iter().any(|(from, _)| *from == block.key) {
-            continue;
-        }
-        let suffix = &bytes[block.key.offset as usize..block.key.end().unwrap() as usize];
-        let whole = series_key_bytes(block.id, suffix).unwrap();
-        moved.push((
-            block.key,
-            KeyRef {
-                offset: rewritten.len() as u64,
-                length: whole.len() as u32,
-            },
-        ));
-        rewritten.extend_from_slice(&whole);
-        rewritten.extend_from_slice(&codec::checksum(&whole).to_le_bytes());
-    }
-    let key_end = rewritten.len() as u64;
-    let mut whole_blocks = blocks.clone();
-    for block in &mut whole_blocks {
-        block.key = moved
-            .iter()
-            .find(|(from, _)| *from == block.key)
-            .map(|(_, to)| *to)
-            .expect("every block references a rewritten entry");
-    }
-    let encoded = Page::Leaf(whole_blocks).encode();
-    let page_start = rewritten.len() as u64;
-    rewritten.extend_from_slice(&encoded);
-    let mut trailer = trailer;
-    trailer.root.payload = PayloadReference {
-        offset: page_start,
-        stored: encoded.len() as u32,
-        decoded: encoded.len() as u32,
-        checksum: codec::checksum(&encoded),
-        encoding: 1,
-        compression: 0,
-    };
-    trailer.key_end = key_end;
-    trailer.file_length = rewritten.len() as u64 + TRAILER_SIZE;
-    rewritten.extend_from_slice(&trailer.encode());
-    manifest.identity_encoding = IdentityEncoding::ExactSparseKeyArea;
-    let handle = rewrite_part(&store, handle, manifest, rewritten).await;
-
-    // The manifest is refused before any part byte is read, and the remedy is the rebuild the
-    // caller is told about - the same one the retired inline-key layout gets.
-    let error = format
-        .reader(store.clone(), handle)
-        .await
-        .err()
-        .expect("a whole-key artifact must be refused at open");
-    let message = error.to_string();
-    assert!(message.contains("rebuild"), "{message}");
 }
 
 /// The trailer and root page of one part, plus its bytes.

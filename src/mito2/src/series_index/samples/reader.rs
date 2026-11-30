@@ -135,12 +135,15 @@ impl SamplesReader {
             return Err(unsupported("samples manifest version"));
         }
         // Old artifacts can be structurally valid and perfectly ordered, so identity
-        // encoding is the only thing that keeps their lost labels out of reads. One layout is
-        // current: a key area that stores each series' suffix. Every earlier layout - the retired
-        // inline-key one and the whole-key key area that replaced it - is refused here, before a
-        // part is read, and the artifact is rebuilt from its SSTs: a reader that guessed at a
-        // layout it does not write would have to be trusted with identity it cannot check.
-        if manifest.identity_encoding != IdentityEncoding::CURRENT_SAMPLES {
+        // encoding is the only thing that keeps their lost labels out of reads. Two layouts store
+        // an exact key in a key area and both decode here - the whole keys this format wrote
+        // before the suffix areas, and the suffixes it writes now - so an artifact written by an
+        // earlier build stays readable. The retired inline-key layout is not one of them, and a
+        // future layout is refused at open rather than guessed at.
+        if !matches!(
+            manifest.identity_encoding,
+            IdentityEncoding::ExactSparseKeyAreaSuffix | IdentityEncoding::ExactSparseKeyArea
+        ) {
             return Err(unsupported(
                 "samples manifest identity encoding; rebuild the samples artifact",
             ));
@@ -357,6 +360,7 @@ impl SamplesFormatReader for SamplesReader {
                         blocks,
                         &request,
                         ids.as_ref(),
+                        manifest.identity_encoding,
                         &mut part_keys,
                         keys_reservation.as_ref(),
                         &mut key_offsets,
@@ -400,6 +404,7 @@ impl SamplesFormatReader for SamplesReader {
                                     reader,
                                     trailer.areas(),
                                     block,
+                                    manifest.identity_encoding,
                                     keys_reservation.as_ref(),
                                     &mut key_offsets,
                                     &mut metrics,
@@ -589,14 +594,20 @@ impl Drop for KeyPeak<'_> {
 
 /// Rebuilds one stored key entry into the block's exact key, verifying the stored checksum.
 ///
-/// The stored bytes are the key's bytes after the fixed `(table_id, tsid)` prefix, which the block
-/// descriptor carries as [`Block::id`]; the buffer is the whole key from the moment it is prefixed,
-/// so [`ExactSeriesKey::from_owned_bytes`] adopts it and a read holds one allocation per key. A zero
-/// length is a real series whose key is that prefix alone.
+/// What the stored bytes hold depends on the layout the manifest names, and either way the buffer
+/// is the whole key, so [`ExactSeriesKey::from_owned_bytes`] adopts it and a read holds one
+/// allocation per key:
 ///
-/// The checksum covers the whole reconstructed key, so a flipped label byte keeps the key's
-/// framing and identifier valid but still fails here.
-fn verified_key(entry: &[u8], block: &Block) -> Result<Vec<u8>> {
+/// * [`IdentityEncoding::ExactSparseKeyAreaSuffix`] stores only the bytes after the fixed
+///   `(table_id, tsid)` prefix, which the block descriptor carries as [`Block::id`]; the prefix is
+///   rebuilt exactly as the key codec encodes it. A zero length is a real series whose key is that
+///   prefix alone.
+/// * [`IdentityEncoding::ExactSparseKeyArea`] stores the whole key, which is what an artifact
+///   written before the suffix layout holds.
+///
+/// The checksum covers the whole key either way, so a flipped label byte keeps the key's framing
+/// and identifier valid but still fails here.
+fn verified_key(entry: &[u8], block: &Block, encoding: IdentityEncoding) -> Result<Vec<u8>> {
     let length = block.key.length as usize;
     require(
         entry.len() == length + KEY_CHECKSUM_BYTES,
@@ -606,7 +617,14 @@ fn verified_key(entry: &[u8], block: &Block) -> Result<Vec<u8>> {
     let checksum: [u8; KEY_CHECKSUM_BYTES] = checksum
         .try_into()
         .map_err(|_| invalid("sample key checksum framing"))?;
-    let key = series_key_bytes(block.id, stored)?;
+    let key = match encoding {
+        IdentityEncoding::ExactSparseKeyAreaSuffix => series_key_bytes(block.id, stored)?,
+        IdentityEncoding::ExactSparseKeyArea => stored.to_vec(),
+        // A manifest of any other layout is refused when it is opened, so no block reaches here.
+        IdentityEncoding::ExactSparseKey => {
+            return Err(unsupported("samples key area encoding"));
+        }
+    };
     require(
         codec::checksum(&key) == u64::from_le_bytes(checksum),
         "sample key checksum mismatch",
@@ -625,6 +643,7 @@ async fn load_block_key(
     reader: &Reader,
     areas: Areas,
     block: &Block,
+    encoding: IdentityEncoding,
     reservation: Option<&MemoryReservation>,
     offsets: &mut mito_codec::row_converter::SparseOffsetsCache,
     metrics: &mut ColumnarReadMetrics,
@@ -643,7 +662,7 @@ async fn load_block_key(
     let entry = fetched
         .pop()
         .ok_or_else(|| invalid("missing sample key response"))?;
-    ExactSeriesKey::from_owned_bytes(verified_key(&entry, block)?, offsets)
+    ExactSeriesKey::from_owned_bytes(verified_key(&entry, block, encoding)?, offsets)
 }
 
 /// Peak bytes [`fetch_ranges`] can hold at once while serving `ranges`.
@@ -679,6 +698,7 @@ async fn load_page_keys(
     blocks: &[Block],
     request: &SamplesReadRequest,
     ids: Option<&BTreeSet<MetricSeriesId>>,
+    encoding: IdentityEncoding,
     keys: &mut HashMap<(u64, u32), ExactSeriesKey>,
     reservation: Option<&MemoryReservation>,
     offsets: &mut mito_codec::row_converter::SparseOffsetsCache,
@@ -732,7 +752,8 @@ async fn load_page_keys(
     };
     let fetched = fetch_ranges(reader, &ranges, metrics).await?;
     for (block, entry) in wanted.iter().take(window).zip(fetched) {
-        let key = ExactSeriesKey::from_owned_bytes(verified_key(&entry, block)?, offsets)?;
+        let key =
+            ExactSeriesKey::from_owned_bytes(verified_key(&entry, block, encoding)?, offsets)?;
         keys.insert((block.key.offset, block.key.length), key);
     }
     Ok(())

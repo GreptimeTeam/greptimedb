@@ -60,8 +60,8 @@ cargo nextest run -p mito2 frozen_suffix_samples_fixture_is_readable
 The fixture name carries both fields because they are independent: the manifest's `version`
 names the metadata layout and its `identity_encoding` names the key-area layout. This one is the
 suffix key area at version 1, the version-2 fixture below is the same key area under a compact
-internal page, and `whole-key-v2-*` freezes the retired whole-key key area, which is now a
-rejection fixture.
+internal page, and `whole-key-v2-*` freezes the key area this format wrote before the suffix layout,
+which still reads.
 
 The part is 1,115 bytes: two leaves under one depth-two root, three one-row
 blocks, and a 54-byte key area. Its manifest names
@@ -97,10 +97,10 @@ explicit little-endian fields, the sparse key encoding, and XXH64 with seed zero
 not regenerate it to make a reader change pass: it exists to prove that a third
 implementation of this version can read what this build writes.
 
-The retired whole-key key area has its own frozen bytes below, and the reader refuses them:
-`series_index::samples::tests::keys::whole_key_area_artifact_is_rebuilt_not_reused` rewrites a
-written artifact into that layout and asserts the refusal. The version-1 fixture above stays a
-rejection test of its own.
+The whole-key key area this format wrote first has its own frozen bytes and a read test below:
+`series_index::samples::tests::compact_page::whole_key_fixture_v2_upgrades` opens it through the
+current reader and checks that the stored whole key comes back unchanged. The bytes that predate
+exact identity (`v1-*`, above) stay a rejection test of their own.
 
 # Mito columnar samples version 2 with a compact internal page
 
@@ -137,20 +137,22 @@ suffix instead of its whole key and follows the shifted offsets. The two fixture
 only in the layout under review. A reader that only knows manifest version 1 refuses this artifact
 while opening the manifest, with no part read, which is why the version is part of the fixture.
 
-## Mito columnar samples version 2 with a whole-key key area (retired)
+## Mito columnar samples version 2 with a whole-key key area
 
 `whole-key-v2-manifest.json` and `whole-key-v2-part.hex` freeze the key-area layout this format
-wrote before the suffix area, under the same compact internal page. That layout is retired, so the
-fixture is a rejection test, exactly like the inline-key bytes above:
+wrote before the suffix area, under the same compact internal page. Artifacts of that layout still
+read - it is the upgrade path for an artifact an earlier build wrote - and this is the fixture the
+upgrade test installs:
 
 ```shell
-cargo nextest run -p mito2 -E 'test(whole_key_fixture_v2_is_rebuilt)'
+cargo nextest run -p mito2 -E 'test(whole_key_fixture_v2_upgrades)'
 ```
 
 The part is 825 bytes: the same shape, with a 60-byte key area holding the series' whole 52-byte
 sparse key and its XXH64. Its manifest names `identity_encoding: exact-sparse-key-area` at
-`version: 2`, which is why the bytes are kept as they are: the refusal has to come from the identity
-discriminator, not from the metadata layout, so an artifact a version-1-only reader would accept is
-still refused for what its key area claims to be. Do not regenerate these bytes to make a reader
-change pass; the layout they freeze is no longer written, and the readable shape has its own
-fixture above.
+`version: 2`, so the two fields are pinned independently: the version names the compact internal
+page, and the identity encoding names how the key area is read. The test asserts the whole stored
+key comes back byte for byte, which is what distinguishes this layout from the suffix one - the
+reader may not recombine a prefix the stored bytes already contain. Do not regenerate these bytes
+to make a reader change pass; the layout they freeze is no longer written, and the suffix shape has
+its own fixture above.

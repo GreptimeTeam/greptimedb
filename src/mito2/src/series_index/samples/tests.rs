@@ -1223,7 +1223,8 @@ async fn frozen_suffix_handle(store: &ObjectStore) -> (FileHandle, FrozenSuffixM
 ///
 /// It was assembled from the wire specification, not by the writer, so it is what a third
 /// implementation of this version must read. Nothing here may be regenerated to make a change
-/// pass: the version-1 fixture stays a rejection test, and a future layout gets its own fixture.
+/// pass: the version-1 bytes that predate exact identity stay a rejection test, and a future
+/// layout gets its own fixture.
 #[tokio::test]
 async fn frozen_suffix_samples_fixture_is_readable() {
     let store = store();
