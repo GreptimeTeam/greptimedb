@@ -20,8 +20,7 @@ use datatypes::series::histogram::{
     CounterResetHint, HistogramBatch, HistogramBatchBuilder, HistogramView,
 };
 use datatypes::series::samples::{
-    DenseSamplesRef, FieldSpec, HistogramSamples, SampleRef, Samples, Series, SeriesFields,
-    SeriesSchema,
+    DenseSamplesRef, HistogramSamples, SampleRef, Samples, Series, SeriesFields, SeriesSchema,
 };
 use datatypes::series::time::{EvalGrid, GridSpan, GridSpec, TimeAxis};
 use datatypes::series::{Label, SeriesLabels};
@@ -29,24 +28,15 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
 use super::reference::{
-    Labels, OwnedHistogram, Points, assert_pieces_eq, assert_result_eq, metric_of, points_of,
-    random_dense, run_ranges, series_of, stitch,
+    Labels, OwnedHistogram, Points, assert_pieces_eq, assert_result_eq, field_schema, metric_of,
+    points_of, random_dense, run_ranges, series_of, stitch,
 };
 use super::{GridSample, GridSeriesBuilder, merge_same_labelset};
 use crate::histogram_eval::float_histogram::FloatHistogram;
 
 fn grid_schema(fields: usize, grid_len: u64) -> Arc<SeriesSchema> {
-    Arc::new(SeriesSchema {
-        fields: (0..fields)
-            .map(|index| FieldSpec {
-                name: Arc::from(format!("f{index}")),
-            })
-            .collect::<Vec<_>>()
-            .into(),
-        eval_grid: Some(Arc::new(
-            EvalGrid::try_new(GridSpec::try_new(-5_000, 1_000, grid_len).unwrap()).unwrap(),
-        )),
-    })
+    let grid = GridSpec::try_new(-5_000, 1_000, grid_len).unwrap();
+    field_schema(fields, &Arc::new(EvalGrid::try_new(grid).unwrap()))
 }
 
 fn metric(host: usize) -> SeriesLabels {
@@ -832,28 +822,20 @@ mod acceptance {
 
     use datafusion::arrow::array::Float64Array;
     use datatypes::series::samples::{
-        DenseSamplesRef, FieldSpec, SampleRef, Samples, Series, SeriesFields, SeriesSchema,
+        DenseSamplesRef, SampleRef, Samples, Series, SeriesFields, SeriesSchema,
     };
     use datatypes::series::time::{EvalGrid, GridSpan, GridSpec, TimeAxis};
 
     use super::super::reference::{
-        Labels, OwnedHistogram, Points, expand, metric_of, run_ranges, sparse_series, stitch,
+        Labels, OwnedHistogram, Points, expand, field_schema, metric_of, run_ranges, sparse_series,
+        stitch,
     };
     use super::super::{GridSample, GridSeriesBuilder};
     use super::metric;
 
     fn schema(fields: usize, len: u64) -> Arc<SeriesSchema> {
-        Arc::new(SeriesSchema {
-            fields: (0..fields)
-                .map(|index| FieldSpec {
-                    name: Arc::from(format!("f{index}")),
-                })
-                .collect::<Vec<_>>()
-                .into(),
-            eval_grid: Some(Arc::new(
-                EvalGrid::try_new(GridSpec::try_new(0, 10, len).unwrap()).unwrap(),
-            )),
-        })
+        let grid = GridSpec::try_new(0, 10, len).unwrap();
+        field_schema(fields, &Arc::new(EvalGrid::try_new(grid).unwrap()))
     }
 
     fn build(
