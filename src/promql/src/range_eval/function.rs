@@ -135,9 +135,7 @@ impl RangeFunction {
                     .then(|| linear_regression(&window, i128::from(window.timestamps[0])).0)
             }),
             // Prometheus regresses the unshifted samples around the evaluation time, which on the
-            // shifted timeline is `eval_ts + offset`. The sum is taken widened: the regression
-            // only reads how far each sample is from it, so an instant past `i64` costs nothing,
-            // while an `i64` sum would refuse an `@` anchor as far from the grid as this one.
+            // shifted timeline is `eval_ts + offset`, taken widened: only differences are read.
             Self::PredictLinear(duration) => Box::new(move |window| {
                 if window.values.len() < 2 {
                     return None;
@@ -528,10 +526,6 @@ fn last_two<const IS_RATE: bool>(window: FloatWindow<'_>) -> Option<f64> {
 
 /// Prometheus `linearRegression`: `(slope, intercept)` with `x` in seconds from
 /// `intercept_time`. Needs at least two samples.
-///
-/// `intercept_time` is an `i128` because it need not be an instant: shifted by a window's fold
-/// offset, the evaluation time of an `@`-anchored statement can leave `i64`, and only the
-/// difference below is read.
 fn linear_regression(window: &FloatWindow<'_>, intercept_time: i128) -> (f64, f64) {
     let init_y = window.values[0];
     let mut const_y = true;

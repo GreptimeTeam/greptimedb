@@ -1576,47 +1576,9 @@ impl<'de> serde::Deserialize<'de> for NativeTree {
 ///   a value field, and a `count_values` with an empty label;
 /// - an `anchored` or `smoothed` window over evaluated input, over a function its kernel does not
 ///   correct, or with a negative lookback;
-/// - a window whose `@` fold offset or `predict_linear` instants overflow `i64`.
+/// - a window whose `@` fold offset overflows `i64`.
 ///
-/// This lists what `RuntimeNode::build` (and the root check in
-/// `NativeExecutionState::try_new`) refuses, less what [`NativeNode::validate`] has already
-/// refused: a `NativeTree` exists only through [`NativeTree::try_new`] or `Deserialize`, and both
-/// validate, so a compiled tree's per-node type contracts hold by the time this runs. What is left
-/// is the shape of the nodes, and the arithmetic each of them leaves to the runtime:
-///
-/// - a root that answers raw samples, which has no positions to answer on;
-/// - an input leaf whose series chunks may interleave, which no consumer of a leaf can order;
-/// - `scalar()` over a vector carrying more than one field;
-/// - a binary node that is neither a vector–vector operation nor a broadcast the runtime performs:
-///   two constant operands (no series to carry the result), a scalar broadcast carrying
-///   vector-matching modifiers, or `bool` on an arithmetic operator, which has no `bool` form;
-/// - a `quantile` aggregate at any stage but `Complete`, which would need a partial state it does
-///   not keep (`validate` refuses one for the same reason; this arm keeps the predicate and the
-///   runtime agreeing on it);
-/// - an aggregate below `Final` whose `by` names a value field, which would fold series the
-///   existing plan keeps apart;
-/// - `topk`, `bottomk`, `limitk`, `sort` and `sort_desc` over a vector carrying more than one
-///   field, whose series have no one value to rank;
-/// - a `topk`, `bottomk`, `limitk` or `count_values` grouping that names a value field, and a
-///   `count_values` label that is empty;
-/// - a window whose `anchored` or `smoothed` modifier reads evaluated input, names a function its
-///   kernel does not correct, or carries a negative lookback;
-/// - a window whose offset does not fit: the fold offset an `@` anchor turns into, where the
-///   difference of two timestamps leaves `i64` and every sample it reads would be shifted out of
-///   range. Not a shape, but it is decided by the grid and the window alone, so this is where it is
-///   decided (see `window_fold_offset_fits`).
-///
-/// # What `NativeExecutionState::try_new` still decides
-///
-/// Not every refusal is decided by the tree, and the ones below stay where the runtime builds:
-///
-/// - a reservation the memory pool refuses, which no tree carries. Every site that admits a tree
-///   ran the trial build over an
-///   [`UnboundedMemoryPool`](datafusion::execution::memory_pool::UnboundedMemoryPool), which
-///   refuses nothing, and none of them builds a runtime any more, so this is not a refusal
-///   admission can meet at any site;
-/// - a tree a test assembled directly, whose nodes disagree about their types, which
-///   [`NativeNode::validate`] rejects for every compiled one.
+/// A memory reservation refusal is left to the runtime.
 pub fn native_tree_supported(tree: &NativeTree) -> bool {
     let root_supported = match &tree.root().output {
         NativeType::Scalar(_) | NativeType::AggregateState(_) => true,
@@ -1821,21 +1783,9 @@ fn window_modifier_supported(input: &NativeNode, op: &BoundWindow) -> bool {
     })
 }
 
-/// Whether the runtime can place the window `op` opens: whether the offset it shifts its samples
-/// by fits.
-///
-/// Unlike the window itself, which a point of the grid opens alone, the samples it reads are
-/// shifted by an offset the window and the grid decide together: with `@`, an anchor becomes an
-/// offset from the grid's first point. Every term of that difference is bound on the node, but a
-/// difference of two that fit can still leave `i64`, and the runtime refuses the window when it
-/// does. Asking [`fold_offset`] here rather than repeating its arithmetic keeps the two verdicts
-/// the same one: a query whose only refusal is this one keeps the plan it had instead of failing
-/// while the runtime is built.
-///
-/// `predict_linear` also reads the instant it reports, a point of the grid shifted by that same
-/// offset. That sum does not have to fit: the regression reads only how far each sample is from
-/// it, so its kernel takes it widened (`i128`) and answers the statement Prometheus answers
-/// instead of refusing it.
+/// Whether the window's fold offset fits in `i64`: the shift every sample it reads takes, asked
+/// through [`fold_offset`] so a query refused here keeps the plan it had instead of failing while
+/// the runtime is built.
 fn window_fold_offset_fits(op: &BoundWindow) -> bool {
     fold_offset(op.output_grid.spec(), op.window).is_ok()
 }

@@ -2317,8 +2317,6 @@ fn rejects_invalid_parameters() {
         Err(DataFusionError::Plan(_))
     ));
 
-    // An offset this far only pushes the instant `predict_linear` regresses around past `i64`, and
-    // the regression reads that instant widened: there is no invalid parameter here to refuse.
     let far_offset = RangeWindow {
         range_ms: 10,
         offset_ms: i64::MAX - 20,

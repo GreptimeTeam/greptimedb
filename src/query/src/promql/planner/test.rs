@@ -4386,31 +4386,14 @@ async fn native_fused_partitioned_table_label_rewrite_plans_a_canonical_boundary
     );
 }
 
-/// A `predict_linear` horizon whose instants leave `i64` keeps the native route, not a decline.
-///
-/// A window folds its `@` anchor into an offset from the grid's first point, and `predict_linear`
-/// is the one range function that shifts a point of the grid by it as well. `@` is the epoch and
-/// the statement starts 5e18 ms later, so the fold offset is that same 5e18 ms and the instant
-/// the horizon regresses around is 1e19 ms - not an instant an `i64` holds. That instant is no
-/// reason to refuse the window: the regression reads only how far each sample is from it, so the
-/// kernel takes the shift widened, and the route admits the tree the statement compiles to.
+/// A `predict_linear` horizon whose instant leaves `i64` keeps the native route: the regression
+/// reads only how far each sample is from it, so the kernel takes the shift widened.
 ///
 /// The window is wrapped in `topk`, a whole-vector consumer: it makes the route cut the window as a
-/// segment and decide the statement's plan from that segment while planning, which is where a
-/// refusal that only the runtime could raise used to be raised instead - a native plan that fails
-/// while its physical plan is built has none to fall back to, which is why the window's instants
-/// were once decided by admission. They no longer are.
-///
-/// What the statement *answers* is pinned one level down, where the window is executed:
-/// `promql`'s `native::execute::tests::an_anchored_predict_linear_past_i64_answers_an_empty_matrix`
-/// runs this window shape over an empty source and answers no row, as Prometheus answers the
-/// statement with an empty matrix. The refusals that remain - an `@` fold offset past `i64`, and
-/// the `@` modifier's own out-of-range check - are pinned in `native::plan::tests` and in this
-/// file.
+/// segment and decide the statement's plan while planning.
 ///
 /// A platform whose `SystemTime` cannot represent the `5e18 ms` start skips the shape;
-/// `native_tree_supported_declines_the_fold_offsets_that_overflow` covers the admission predicate
-/// there.
+/// `native_tree_supported_declines_the_fold_offsets_that_overflow` covers admission there.
 #[tokio::test]
 async fn native_fused_predict_linear_horizon_past_i64_keeps_the_native_route() {
     // The far end of the `i64` millisecond range, one step apart. Windows' `SystemTime` and
@@ -4458,15 +4441,13 @@ async fn native_fused_predict_linear_horizon_past_i64_keeps_the_native_route() {
         "{query} reads an instant the runtime computes and must take the native route: {}",
         native.display_indent()
     );
-    // The existing plan is a different one, which is what the native route replaces here.
     let fallback = plan_for(query, false).await;
     assert!(
         find_fused_series(&fallback).is_none(),
         "{query}: the existing planner reads no native tree: {}",
         fallback.display_indent()
     );
-    // The same shape over a statement near the epoch keeps the native route as well, so the route
-    // is not narrowed either way.
+    // The same shape over a statement near the epoch fits, so the route is not narrowed.
     let near = plan_for("topk(1, rate(some_metric[5m]))", true).await;
     assert!(
         find_fused_series(&near).is_some(),
