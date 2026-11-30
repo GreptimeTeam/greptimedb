@@ -29,6 +29,7 @@ use common_wal::config::DatanodeWalConfig;
 use datatypes::arrow::array::AsArray;
 use datatypes::value::Value;
 use frontend::instance::Instance;
+use frontend::service_config::BatcherOptions;
 use meta_srv::gc::{self, BatchGcProcedure, GcSchedulerOptions, GcTickerRef};
 use meta_srv::metasrv::Metasrv;
 use mito2::gc::GcConfig;
@@ -386,6 +387,13 @@ async fn test_repartition_append_count_memtable_file() {
 }
 
 async fn repartition_cluster(name: &str) -> (GreptimeDbCluster, Arc<TempDir>) {
+    repartition_cluster_with_batcher(name, BatcherOptions::default()).await
+}
+
+async fn repartition_cluster_with_batcher(
+    name: &str,
+    batcher: BatcherOptions,
+) -> (GreptimeDbCluster, Arc<TempDir>) {
     common_telemetry::init_default_ut_logging();
     let (store_config, _guard) = get_test_store_config(&StorageType::File);
     let home_dir = Arc::new(create_temp_dir(name));
@@ -403,6 +411,7 @@ async fn repartition_cluster(name: &str) -> (GreptimeDbCluster, Arc<TempDir>) {
             enable: true,
             ..Default::default()
         })
+        .with_table_batcher(batcher)
         .build(true)
         .await;
     (cluster, home_dir)
@@ -453,8 +462,7 @@ async fn wait_for_append_count_regions(instance: &Arc<Instance>, table: &str, ex
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let plan =
-                append_count_query(instance, &format!("EXPLAIN ANALYZE SELECT * FROM {table}"))
-                    .await;
+                query_output(instance, &format!("EXPLAIN ANALYZE SELECT * FROM {table}")).await;
             if plan.matches("UnorderedScan: region=").count() == expected {
                 return;
             }
@@ -465,7 +473,7 @@ async fn wait_for_append_count_regions(instance: &Arc<Instance>, table: &str, ex
     .expect("new partition routes must become visible");
 }
 
-async fn append_count_query(instance: &Arc<Instance>, sql: &str) -> String {
+async fn query_output(instance: &Arc<Instance>, sql: &str) -> String {
     let output = run_sql(instance, sql, QueryContext::arc()).await.unwrap();
     let batches = match output.data {
         common_query::OutputData::Stream(stream) => {
@@ -486,16 +494,16 @@ async fn assert_append_count(
     statistics_regions: usize,
 ) {
     let expected = format!("+-----+\n| n   |\n+-----+\n| {rows:<3} |\n+-----+");
-    let count = append_count_query(instance, &format!("SELECT count(*) AS n FROM {table}")).await;
+    let count = query_output(instance, &format!("SELECT count(*) AS n FROM {table}")).await;
     assert_eq!(count, expected, "unbounded COUNT for {table}");
-    let scanned_count = append_count_query(
+    let scanned_count = query_output(
         instance,
         &format!("SELECT count(*) AS n FROM (SELECT * FROM {table} LIMIT 1000)"),
     )
     .await;
     assert_eq!(scanned_count, expected, "scanned COUNT for {table}");
     // Only regions whose source row counts are exact may use statistics.
-    let plan = append_count_query(
+    let plan = query_output(
         instance,
         &format!("EXPLAIN ANALYZE SELECT count(*) FROM {table}"),
     )
@@ -508,7 +516,6 @@ async fn assert_append_count(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "Exemplar writes require pre-encoded keys: https://github.com/GreptimeTeam/greptimedb/issues/10598"]
 async fn test_exemplar_sparse_repartition_compaction() {
     let (cluster, _home_guard) = repartition_cluster("exemplar_sparse_repartition").await;
     let instance = cluster.fe_instance();
@@ -581,6 +588,356 @@ async fn test_exemplar_sparse_repartition_compaction() {
         "+----------+\n| count(*) |\n+----------+\n| 4        |\n+----------+",
     )
     .await;
+}
+
+async fn create_sparse_write_table(
+    cluster: &GreptimeDbCluster,
+) -> (table::metadata::TableInfoRef, [RegionId; 2]) {
+    create_partitioned_sparse_write_table(cluster, "host < 'm', host >= 'm'").await
+}
+
+async fn create_partitioned_sparse_write_table(
+    cluster: &GreptimeDbCluster,
+    partitions: &str,
+) -> (table::metadata::TableInfoRef, [RegionId; 2]) {
+    let instance = cluster.fe_instance();
+    for sql in [
+        &format!(
+            "CREATE TABLE sparse_writes (
+            __table_id INT UNSIGNED NOT NULL, __tsid BIGINT UNSIGNED NOT NULL,
+            host STRING DEFAULT 'a', site STRING, ts TIMESTAMP TIME INDEX, val INT,
+            PRIMARY KEY (__table_id, __tsid, site, host)
+         ) PARTITION ON COLUMNS(host) ({partitions})
+         WITH ('primary_key_encoding'='sparse', 'append_mode'='false')"
+        ),
+        "ALTER TABLE sparse_writes ADD COLUMN note INT",
+    ] {
+        run_sql(instance, sql, QueryContext::arc()).await.unwrap();
+    }
+    let table = instance
+        .catalog_manager()
+        .table("greptime", "public", "sparse_writes", None)
+        .await
+        .unwrap()
+        .unwrap()
+        .table_info();
+    let (rule, _) = instance
+        .partition_manager()
+        .find_table_partition_rule(&table)
+        .await
+        .unwrap();
+    let ids = ["a", "z"].map(|host| {
+        RegionId::new(
+            table.table_id(),
+            rule.find_region(&[Value::from(host)]).unwrap(),
+        )
+    });
+    assert_ne!(ids[0], ids[1]);
+    (table, ids)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_sparse_write_with_an_unavailable_partition() {
+    let (mut cluster, _home) = repartition_cluster("sparse_write_partition_outage").await;
+    let (_, [left, right]) = create_sparse_write_table(&cluster).await;
+    let instance = cluster.fe_instance().clone();
+    let routes = instance.partition_manager();
+    let healthy = routes.find_region_leader(left).await.unwrap().id;
+    let unavailable = routes.find_region_leader(right).await.unwrap().id;
+    assert_ne!(healthy, unavailable);
+    cluster
+        .datanode_instances
+        .get_mut(&unavailable)
+        .unwrap()
+        .shutdown()
+        .await
+        .unwrap();
+
+    // The omitted partition column defaults to 'a', routing only to the healthy partition.
+    for value in [1, 2] {
+        let sql = format!(
+            "INSERT INTO sparse_writes (__table_id,__tsid,site,ts,val) VALUES (1,7,'east',1000,{value})"
+        );
+        run_sql(&instance, &sql, QueryContext::arc()).await.unwrap();
+    }
+    let output = run_sql(
+        &instance,
+        "SELECT val FROM sparse_writes WHERE host='a'",
+        QueryContext::arc(),
+    )
+    .await
+    .unwrap();
+    check_output_stream(output.data, "+-----+\n| val |\n+-----+\n| 2   |\n+-----+").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_cold_sparse_write_after_region_migration() {
+    let (cluster, _home) = repartition_cluster("cold_sparse_write_after_migration").await;
+    let (_, [left, right]) = create_sparse_write_table(&cluster).await;
+    let instance = cluster.fe_instance();
+    let ctx = QueryContext::arc();
+    let insert = "INSERT INTO sparse_writes (__table_id,__tsid,host,site,ts,val) VALUES";
+    run_sql(
+        instance,
+        &format!("{insert} (1,7,'a','west',1000,1)"),
+        ctx.clone(),
+    )
+    .await
+    .unwrap();
+    run_sql(instance, "ADMIN FLUSH_TABLE('sparse_writes')", ctx.clone())
+        .await
+        .unwrap();
+
+    // Miss the migration announcement so the frontend retries sparse BulkInsert across the new leader.
+    cluster
+        .frontend
+        .heartbeat_task
+        .as_ref()
+        .unwrap()
+        .shutdown()
+        .await;
+    let routes = instance.partition_manager();
+    let from = routes.find_region_leader(left).await.unwrap().id;
+    let to = routes.find_region_leader(right).await.unwrap().id;
+    assert_ne!(from, to);
+    let migrate = format!("ADMIN MIGRATE_REGION({}, {from}, {to})", left.as_u64());
+    run_sql(instance, &migrate, ctx.clone()).await.unwrap();
+    let id = ctx.last_procedure_id().unwrap().parse().unwrap();
+    let mut watcher = cluster
+        .metasrv
+        .procedure_manager()
+        .procedure_watcher(id)
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(60), watcher::wait(&mut watcher))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let output = run_sql(
+        instance,
+        &format!("{insert} (1,7,'a','west',1000,9),(1,8,'z','east',1000,7)"),
+        ctx.clone(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(output.data, OutputData::AffectedRows(2)));
+    let output = run_sql(
+        instance,
+        "SELECT host, val FROM sparse_writes ORDER BY host",
+        ctx,
+    )
+    .await
+    .unwrap();
+    check_output_stream(output.data, "+------+-----+\n| host | val |\n+------+-----+\n| a    | 9   |\n| z    | 7   |\n+------+-----+").await;
+}
+
+#[rstest::rstest]
+#[case::direct_with_stale_routes(false)]
+#[case::batched_with_refreshed_routes(true)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_cold_sparse_write_after_partition_column_change(#[case] batch_with_new_routes: bool) {
+    use common_meta::instruction::CacheIdent;
+    use servers::batcher::BatchingProtocol;
+
+    let (cluster, _home) = repartition_cluster_with_batcher(
+        "cold_sparse_write_after_repartition",
+        BatcherOptions {
+            protocols: vec![BatchingProtocol::Mysql],
+            pending_rows_flush_interval: Duration::from_millis(1),
+            ..Default::default()
+        },
+    )
+    .await;
+    let partitions = "host < 'g', host >= 'g' AND host < 'm', host >= 'm'";
+    let (table, _) = create_partitioned_sparse_write_table(&cluster, partitions).await;
+    let instance = cluster.fe_instance();
+    let mut ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
+    ctx.set_batching_enabled(batch_with_new_routes);
+    let ctx = Arc::new(ctx);
+    cluster
+        .frontend
+        .heartbeat_task
+        .as_ref()
+        .unwrap()
+        .shutdown()
+        .await;
+    // wait=false also skips invalidation on the submitting frontend. Wait at metasrv instead.
+    let ddl = format!(
+        "ALTER TABLE sparse_writes REPARTITION ({partitions}) ON COLUMNS(site)
+                       INTO (site < 'm', site >= 'm') WITH (wait=false)"
+    );
+    run_sql(instance, &ddl, ctx.clone()).await.unwrap();
+    let id = ctx.last_procedure_id().unwrap().parse().unwrap();
+    let mut watcher = cluster
+        .metasrv
+        .procedure_manager()
+        .procedure_watcher(id)
+        .unwrap();
+    watcher::wait(&mut watcher).await.unwrap();
+    if batch_with_new_routes {
+        // A route refresh alone leaves the name-keyed TableInfo stale; TablePartitioner decodes `site` from `__primary_key`.
+        instance
+            .cache_invalidator()
+            .invalidate(
+                &Default::default(),
+                &[CacheIdent::TableId(table.table_id())],
+            )
+            .await
+            .unwrap();
+    }
+
+    // Hit every old partition, including the retired one, and reverse the ordering by site.
+    let insert = "INSERT INTO sparse_writes (__table_id,__tsid,host,site,ts,val)
+                  VALUES (1,7,'a','west',1000,1),(1,8,'h','east',1000,2),(1,9,'z','east',1000,3)";
+    let output = run_sql(instance, insert, ctx.clone()).await.unwrap();
+    assert!(matches!(output.data, OutputData::AffectedRows(3)));
+    for completion in output.meta.write_completions {
+        completion.wait().await.unwrap();
+    }
+    let output = run_sql(
+        instance,
+        "SELECT host, val FROM sparse_writes WHERE site='east' ORDER BY host",
+        ctx,
+    )
+    .await
+    .unwrap();
+    check_output_stream(output.data, "+------+-----+\n| host | val |\n+------+-----+\n| h    | 2   |\n| z    | 3   |\n+------+-----+").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_sparse_write_during_tag_addition() {
+    use api::v1::SemanticType;
+    use datatypes::prelude::ConcreteDataType;
+    use datatypes::schema::ColumnSchema;
+    use store_api::metadata::ColumnMetadata;
+    use store_api::region_engine::RegionEngine;
+    use store_api::region_request::{AddColumn, AlterKind, RegionAlterRequest, RegionRequest};
+
+    let (cluster, _home) = repartition_cluster("sparse_write_tag_addition").await;
+    let (table, [left, _]) = create_sparse_write_table(&cluster).await;
+    let instance = cluster.fe_instance();
+    let leader = instance
+        .partition_manager()
+        .find_region_leader(left)
+        .await
+        .unwrap();
+    let mito = cluster.datanode_instances[&leader.id]
+        .region_server()
+        .mito_engine()
+        .unwrap();
+    // Hold ALTER between the first region update and catalog publication without relying on timing.
+    let add_tag = |column_id, column_schema| {
+        let request = RegionRequest::Alter(RegionAlterRequest {
+            kind: AlterKind::AddColumns {
+                columns: vec![AddColumn {
+                    column_metadata: ColumnMetadata {
+                        column_id,
+                        column_schema,
+                        semantic_type: SemanticType::Tag,
+                    },
+                    location: None,
+                }],
+            },
+        });
+        mito.handle_request(left, request)
+    };
+    let rack = ColumnSchema::new("rack", ConcreteDataType::string_datatype(), true);
+    add_tag(table.meta.next_column_id, rack).await.unwrap();
+    let ctx = QueryContext::arc();
+    let left_write = "INSERT INTO sparse_writes (__table_id,__tsid,host,site,ts,val) VALUES (1,7,'a','east',1000,2)";
+    run_sql(
+        instance,
+        "INSERT INTO sparse_writes (__table_id,__tsid,host,site,ts,val)
+                       VALUES (1,7,'a','east',1000,1),(1,8,'z','west',1000,3)",
+        ctx.clone(),
+    )
+    .await
+    .unwrap();
+    run_sql(instance, left_write, ctx.clone()).await.unwrap();
+    run_sql(
+        instance,
+        "ALTER TABLE sparse_writes ADD COLUMN rack STRING PRIMARY KEY",
+        ctx.clone(),
+    )
+    .await
+    .unwrap();
+    let output = run_sql(
+        instance,
+        "SELECT val FROM sparse_writes WHERE rack IS NULL ORDER BY val",
+        ctx,
+    )
+    .await
+    .unwrap();
+    check_output_stream(
+        output.data,
+        "+-----+\n| val |\n+-----+\n| 2   |\n| 3   |\n+-----+",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_sparse_alter_first_after_split_and_compaction() {
+    let (cluster, _home_guard) = repartition_cluster("sparse_alter_repartition").await;
+    let instance = cluster.fe_instance();
+    let ctx = QueryContext::arc();
+    for sql in [
+        "CREATE TABLE sparse_alter_repartition (
+            __table_id INT UNSIGNED NOT NULL, __tsid BIGINT UNSIGNED NOT NULL,
+            host STRING, site STRING DEFAULT 'east', ts TIMESTAMP TIME INDEX, val DOUBLE,
+            PRIMARY KEY (__table_id, __tsid, host, site)
+         ) PARTITION ON COLUMNS(host) (host < 'm', host >= 'm')
+         WITH ('primary_key_encoding'='SpArSe', 'append_mode'='true')",
+        "INSERT INTO sparse_alter_repartition (__table_id, __tsid, host, ts, val) VALUES
+            (1, 10, 'b', 1, 1.0),
+            (2, 20, 'z', 2, 2.0)",
+        "ADMIN FLUSH_TABLE('sparse_alter_repartition')",
+        "ALTER TABLE sparse_alter_repartition ADD COLUMN env STRING PRIMARY KEY FIRST",
+        "ALTER TABLE sparse_alter_repartition ADD COLUMN az STRING PRIMARY KEY AFTER host",
+        "INSERT INTO sparse_alter_repartition (__table_id, __tsid, host, site, ts, val, env, az) VALUES
+            (1, 10, 'b', 'east', 3, 3.0, '', NULL),
+            (3, 30, 'h', 'west', 4, 4.0, 'staging', 'us-east')",
+        "ADMIN FLUSH_TABLE('sparse_alter_repartition')",
+        "ALTER TABLE sparse_alter_repartition SPLIT PARTITION (host < 'm')
+         INTO (host < 'g', host >= 'g' AND host < 'm')",
+    ] {
+        run_sql(instance, sql, ctx.clone()).await.unwrap();
+    }
+    instance.cache_invalidator().invalidate_all().unwrap();
+    for sql in [
+        "INSERT INTO sparse_alter_repartition (__table_id, __tsid, host, ts, val, env) VALUES
+            (4, 40, 'b', 5, 5.0, 'prod'),
+            (5, 50, 'j', 6, 6.0, 'prod'),
+            (6, 60, 'z', 7, 7.0, 'prod')",
+        "ADMIN FLUSH_TABLE('sparse_alter_repartition')",
+    ] {
+        run_sql(instance, sql, ctx.clone()).await.unwrap();
+    }
+    let expected = "\
++------+------+---------+---------+-----+
+| host | site | env_tag | az_tag  | val |
++------+------+---------+---------+-----+
+| b    | east | <null>  | <null>  | 1.0 |
+| b    | east |         | <null>  | 3.0 |
+| b    | east | prod    | <null>  | 5.0 |
+| h    | west | staging | us-east | 4.0 |
+| j    | east | prod    | <null>  | 6.0 |
+| z    | east | <null>  | <null>  | 2.0 |
+| z    | east | prod    | <null>  | 7.0 |
++------+------+---------+---------+-----+";
+    let query = "SELECT host, site, COALESCE(env, '<null>') AS env_tag, COALESCE(az, '<null>') AS az_tag, val
+         FROM sparse_alter_repartition ORDER BY host, val";
+    let output = run_sql(instance, query, ctx.clone()).await.unwrap();
+    check_output_stream(output.data, expected).await;
+
+    run_sql(
+        instance,
+        "ADMIN COMPACT_TABLE('sparse_alter_repartition', 'swcs', '3600')",
+        ctx.clone(),
+    )
+    .await
+    .unwrap();
+    let output = run_sql(instance, query, ctx).await.unwrap();
+    check_output_stream(output.data, expected).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -737,6 +1094,17 @@ async fn test_repartition_multi_hop_fulltext_index_gc() {
             .any(|(_, origin_region_id, region_id)| origin_region_id != region_id),
         "expected at least one cross-origin indexed SST before GC, got {manifest_entries:?}"
     );
+
+    // Both grandchildren inherit the ancestor SST, which carries the expression of the region
+    // that wrote it, not theirs; a merge requires every participant to hold only files it wrote,
+    // so materialise each region first. Strict-window compaction rewrites even a lone file.
+    run_sql(
+        instance,
+        "ADMIN COMPACT_TABLE('repartition_multi_hop_index_table', 'strict_window', 'window=3600')",
+        query_ctx.clone(),
+    )
+    .await
+    .unwrap();
 
     run_sql(
         instance,
@@ -1831,6 +2199,34 @@ pub async fn test_partition_unpartitioned_metric_by_table_id(
         )
         .await
         .unwrap();
+        let latest = "SELECT * FROM partition_table_id_metric_high ORDER BY ts DESC LIMIT 100";
+        let plan = query_output(instance, &format!("EXPLAIN ANALYZE {latest}")).await;
+        assert_eq!(
+            plan.matches("Scan: region=").count(),
+            expected_regions.len(),
+            "{plan}"
+        );
+
+        let filtered_latest = "SELECT val FROM partition_table_id_metric_high WHERE host = 'z_host' ORDER BY ts DESC LIMIT 100";
+        let plan = query_output(instance, &format!("EXPLAIN ANALYZE {filtered_latest}")).await;
+        assert_eq!(plan.matches("Scan: region=").count(), 1, "{plan}");
+        assert_eq!(
+            query_output(instance, filtered_latest).await,
+            "+------+\n| val  |\n+------+\n| 40.0 |\n+------+"
+        );
+
+        // Project the values from the latest-row query to keep the assertion
+        // independent of physical columns and timestamp rendering.
+        let values = query_output(
+            instance,
+            "SELECT val FROM partition_table_id_metric_high ORDER BY ts DESC, host LIMIT 100",
+        )
+        .await;
+        assert_eq!(
+            values,
+            "+------+\n| val  |\n+------+\n| 30.0 |\n| 40.0 |\n| 10.0 |\n+------+"
+        );
+
         let result = run_sql(
             instance,
             "SELECT host, val FROM partition_table_id_metric_high WHERE host IN ('c_host', 'z_host') ORDER BY host",

@@ -1085,6 +1085,7 @@ impl WorkerRequest {
             input_regions,
             region_mapping,
             new_partition_exprs,
+            validate_only,
         }: store_api::region_engine::RemapManifestsRequest,
     ) -> Result<(WorkerRequest, Receiver<Result<HashMap<RegionId, String>>>)> {
         let (sender, receiver) = oneshot::channel();
@@ -1105,6 +1106,7 @@ impl WorkerRequest {
             input_regions,
             region_mapping,
             new_partition_exprs,
+            validate_only,
             sender,
         };
 
@@ -1216,11 +1218,20 @@ pub(crate) enum BackgroundNotify {
     },
     /// The catchup again of a region that awaited its Leader lease has finished.
     CaughtUpAgain(CaughtUpAgain),
-    /// The region became writable and may have pending tails to replay.
+    /// A catchup committed the handover of a region, whose edit the worker applies.
+    HandedOver(HandedOver),
+    /// The region became writable and may have pending tails to replay, or work due once it is a
+    /// writable leader with its Leader lease.
     RegionBecameWritable,
     /// A lease ended the region's wait for its Leader lease, so the work the wait deferred may
     /// start.
     LeaderLeaseWaitEnded,
+    /// A save of the region's backfilled metadata found it not a writable leader with its
+    /// Leader lease, so it saved nothing.
+    BackfillDeferred {
+        /// The instance the save ran on.
+        region: MitoRegionRef,
+    },
     /// A role change left the region unable to replay its tails (see
     /// [MitoRegion::can_replay_tails](crate::region::MitoRegion::can_replay_tails)); a running
     /// replay is cancelled.
@@ -1286,8 +1297,10 @@ impl BackgroundNotify {
             | Self::RegionFenced
             | Self::RegionReloaded { .. }
             | Self::CaughtUpAgain(_)
+            | Self::HandedOver(_)
             | Self::RegionBecameWritable
             | Self::LeaderLeaseWaitEnded
+            | Self::BackfillDeferred { .. }
             | Self::RegionCannotReplay { .. }
             | Self::TailReplayCommitted { .. }
             | Self::TailReplayEnded
@@ -1575,7 +1588,15 @@ impl RegionEditRequest {
     }
 }
 
-/// Notifies the regin the result of editing region.
+/// Whether the worker needs to install the edit in the in-memory version.
+#[derive(Debug)]
+pub(crate) enum RegionEditOutcome {
+    Written,
+    #[cfg(feature = "enterprise")]
+    AlreadyApplied,
+}
+
+/// Notifies the region of the result of editing its manifest.
 #[derive(Debug)]
 pub(crate) struct RegionEditResult {
     /// Region id.
@@ -1587,7 +1608,7 @@ pub(crate) struct RegionEditResult {
     /// Region edit to apply.
     pub(crate) edit: RegionEdit,
     /// Result from the manifest manager.
-    pub(crate) result: std::result::Result<(), Arc<Error>>,
+    pub(crate) result: std::result::Result<RegionEditOutcome, Arc<Error>>,
     /// Whether region state need to be set to Writable after handling this request.
     pub(crate) update_region_state: bool,
     /// The region is in staging mode before handling this request.
@@ -1622,6 +1643,19 @@ pub(crate) struct CaughtUpAgain {
     pub(crate) sender: OptionOutputTx,
 }
 
+/// The handover a catchup committed for a region, see
+/// [hand_over](crate::region::catchup::hand_over).
+#[derive(Debug)]
+pub(crate) struct HandedOver {
+    /// The instance the catchup handed over.
+    pub(crate) region: MitoRegionRef,
+    /// The committed edit, None for a region that skips the WAL, whose catchup committed an
+    /// empty one.
+    pub(crate) edit: Option<RegionEdit>,
+    /// Receives the result of the catchup.
+    pub(crate) sender: OptionOutputTx,
+}
+
 #[derive(Debug)]
 pub(crate) struct RegionSyncRequest {
     pub(crate) region_id: RegionId,
@@ -1640,6 +1674,8 @@ pub(crate) struct RemapManifestsRequest {
     pub(crate) region_mapping: HashMap<RegionId, Vec<RegionId>>,
     /// New partition expressions for the new regions.
     pub(crate) new_partition_exprs: HashMap<RegionId, PartitionExpr>,
+    /// Only verify the ownership rule of [`Self::region_id`] instead of remapping.
+    pub(crate) validate_only: bool,
     /// Sender for the result of the remap operation.
     ///
     /// The result is a map from region IDs to their corresponding staging manifest paths.

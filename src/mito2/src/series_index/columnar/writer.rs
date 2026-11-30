@@ -26,7 +26,6 @@ use store_api::metadata::RegionMetadataRef;
 use crate::error::{Result, SerdeJsonSnafu};
 use crate::series_index::artifact::{ArtifactFormat, ArtifactMetadata, ArtifactObject};
 use crate::series_index::artifact_writer::Outputs;
-use crate::series_index::catalog::SeriesIndexEntry;
 use crate::series_index::columnar::codec::{self, encode_dictionary, encode_integers};
 use crate::series_index::columnar::metadata::{
     self, Block, Column, Page, PageReference, Trailer, pack,
@@ -35,9 +34,11 @@ use crate::series_index::columnar::{
     ColumnarSeriesFormat, MANIFEST_LIMIT, Manifest, Part, Tag, VERSION, invalid, require,
 };
 use crate::series_index::format::FormatWriter;
+use crate::series_index::identity::decode_series_identity;
 use crate::series_index::identity::{ExactSeriesKey, IdentityEncoding};
-use crate::series_index::writer::{decode_series_identity, tag_columns, validate_metadata};
+use crate::series_index::writer::{tag_columns, validate_metadata};
 use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN, TSID_COLUMN};
+use crate::sst::file::FileMeta;
 
 /// Maximum owned row bytes per block; a single larger row is flushed on its own.
 const BLOCK_BYTE_BUDGET: usize = 8 * 1024 * 1024;
@@ -69,23 +70,18 @@ pub(crate) struct ColumnarWriter {
     failed: bool,
 }
 impl ColumnarWriter {
-    #[cfg(test)]
-    pub(crate) fn with_prefix(mut self, prefix: String) -> Result<Self> {
-        require(
-            prefix.ends_with('/') && !prefix.split('/').any(|part| part == ".."),
-            "invalid narthex series prefix",
-        )?;
-        self.manifest.prefix = Some(prefix);
-        Ok(self)
-    }
-
     pub(crate) fn new(
         options: ColumnarSeriesFormat,
         metadata: RegionMetadataRef,
         store: ObjectStore,
-        entry: &SeriesIndexEntry,
+        file: &FileMeta,
+        prefix: String,
     ) -> Result<Self> {
         validate_metadata(&metadata)?;
+        require(
+            prefix.ends_with('/') && !prefix.split('/').any(|part| part == ".."),
+            "invalid narthex series prefix",
+        )?;
         require(
             options.block_rows > 0
                 && options.block_rows <= codec::COLUMN_LIMIT / 10
@@ -95,16 +91,13 @@ impl ColumnarWriter {
             "invalid columnar writer options",
         )?;
         let tags = tag_columns(&metadata);
-        let mut coverage = entry.clone();
-        coverage.file_size = 0;
-        coverage.artifact = None;
         let manifest = Manifest {
-            prefix: None,
+            prefix,
             format: ArtifactFormat::ColumnarSeries,
             version: VERSION,
             identity_encoding: IdentityEncoding::CURRENT_SERIES_INDEX,
             region_id: metadata.region_id.as_u64(),
-            generation: entry.index_uuid,
+            generation: file.file_id,
             tags: tags
                 .iter()
                 .map(|(id, name)| Tag {
@@ -112,7 +105,7 @@ impl ColumnarWriter {
                     name: name.clone(),
                 })
                 .collect(),
-            coverage,
+            coverage: super::SeriesCoverage::from_file(file),
             files: Vec::new(),
         };
         Ok(Self {
@@ -167,18 +160,18 @@ impl ColumnarWriter {
         Ok(())
     }
 
-    /// Aggregates one row of input.
+    /// Aggregates the input rows represented by one exact key.
     ///
     /// Identity is the exact sparse primary key, never `(table_id, tsid)`: distinct
     /// series may share a `tsid`, and both keep their own row and labels. Rows carry
     /// their tags and are ordered by exact key, so the format can represent the pair
     /// without inventing a second identity.
-    async fn append_key(&mut self, key: &[u8]) -> Result<()> {
+    pub(crate) async fn append_key(&mut self, key: &[u8], count: u64) -> Result<()> {
         if self.current.is_some() && key == self.last_key.as_slice() {
             if let Some(row) = self.current.as_mut() {
                 row.count = row
                     .count
-                    .checked_add(1)
+                    .checked_add(count)
                     .ok_or_else(|| invalid("series row count overflow"))?;
             }
             return Ok(());
@@ -198,7 +191,7 @@ impl ColumnarWriter {
         self.push_current().await?;
         self.current = Some(Row {
             key: exact,
-            count: 1,
+            count,
             tags,
         });
         self.last_key.clear();
@@ -214,7 +207,7 @@ impl ColumnarWriter {
         if let Some(keys) = pk.as_any().downcast_ref::<BinaryArray>() {
             require(keys.null_count() == 0, "null series primary key")?;
             for key in keys.iter().flatten() {
-                self.append_key(key).await?;
+                self.append_key(key, 1).await?;
             }
         } else if let Some(keys) = pk.as_any().downcast_ref::<DictionaryArray<UInt32Type>>() {
             require(keys.null_count() == 0, "null series primary key")?;
@@ -228,7 +221,7 @@ impl ColumnarWriter {
                     (*key as usize) < values.len() && !values.is_null(*key as usize),
                     "invalid series dictionary primary key",
                 )?;
-                self.append_key(values.value(*key as usize)).await?;
+                self.append_key(values.value(*key as usize), 1).await?;
             }
         } else {
             return Err(invalid(
