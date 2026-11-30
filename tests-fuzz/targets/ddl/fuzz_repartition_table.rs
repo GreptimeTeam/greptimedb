@@ -48,8 +48,8 @@ use tests_fuzz::translator::mysql::create_expr::CreateTableExprTranslator;
 use tests_fuzz::translator::mysql::insert_expr::InsertIntoExprTranslator;
 use tests_fuzz::translator::mysql::repartition_expr::RepartitionExprTranslator;
 use tests_fuzz::utils::{
-    Connections, get_fuzz_override, get_gt_fuzz_input_max_alter_actions,
-    init_greptime_connections_via_env,
+    Connections, compact_table_strict_window, get_fuzz_override,
+    get_gt_fuzz_input_max_alter_actions, init_greptime_connections_via_env,
 };
 use tests_fuzz::validator;
 use tests_fuzz::validator::row::count_values;
@@ -305,6 +305,10 @@ async fn execute_repartition_table(ctx: FuzzContext, input: FuzzInput) -> Result
         let expr = repartition_operation(&table_ctx, &mut rng)?;
         let translator = RepartitionExprTranslator;
         let sql = translator.translate(&expr)?;
+        // A split hands the parent's SSTs to its children unchanged, and a merge refuses those.
+        if matches!(expr, RepartitionExpr::Merge(_)) {
+            compact_table_strict_window(&ctx.greptime, &table_ctx.name).await?;
+        }
         info!("Repartition sql: {sql}");
         let result = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .execute(&ctx.greptime)

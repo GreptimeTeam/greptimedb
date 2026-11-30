@@ -23,7 +23,7 @@ use datatypes::series::histogram::{
     BucketSideView, CounterResetHint, HistogramBatchBuilder, HistogramView,
 };
 use datatypes::series::samples::{
-    HistogramSamples, SampleRef, Samples, Series, SeriesFields, SeriesSchema,
+    FieldSpec, HistogramSamples, SampleRef, Samples, Series, SeriesFields, SeriesSchema,
 };
 use datatypes::series::time::{EvalGrid, GridRange, GridSpan, GridSpec, TimeAxis};
 use datatypes::series::{Label, SeriesLabels};
@@ -33,6 +33,19 @@ use crate::histogram_eval::float_histogram::FloatHistogram;
 
 /// Values by absolute grid index, then by field; `None` is missing.
 pub(crate) type Dense = Vec<Vec<Option<f64>>>;
+
+/// A schema of `fields` float fields named `f0`, `f1`, ... over `grid`.
+pub(crate) fn field_schema(fields: usize, grid: &Arc<EvalGrid>) -> Arc<SeriesSchema> {
+    Arc::new(SeriesSchema {
+        fields: (0..fields)
+            .map(|index| FieldSpec {
+                name: Arc::from(format!("f{index}")),
+            })
+            .collect::<Vec<_>>()
+            .into(),
+        eval_grid: Some(grid.clone()),
+    })
+}
 
 /// Expands a grid series to a dense matrix over its whole grid.
 pub(crate) fn expand(series: &Series) -> Dense {
@@ -279,7 +292,7 @@ pub(crate) type Points = BTreeMap<usize, u64>;
 
 /// A case of a fixture written by a promql-compat `narthex-golden-*` command.
 pub(crate) struct GoldenCase {
-    /// The operation and its tab-separated arguments.
+    /// The operation and its arguments.
     pub(crate) spec: Vec<String>,
     pub(crate) grid: Arc<EvalGrid>,
     pub(crate) inputs: Vec<(Labels, Points)>,
@@ -291,10 +304,36 @@ pub(crate) struct GoldenCase {
     pub(crate) result_histograms: BTreeMap<Labels, BTreeMap<usize, String>>,
 }
 
-/// Parses a fixture whose label pairs are separated by `|`.
+/// Parses a fixture whose label pairs are separated by `|` and operation arguments by tabs.
 pub(crate) fn golden_cases(text: &str) -> Vec<GoldenCase> {
+    parse_cases(text, '|', |spec| {
+        spec.split('\t').map(str::to_string).collect()
+    })
+}
+
+/// Parses a `narthex-golden-vector` fixture, whose label pairs are separated by `,` and
+/// operation arguments by spaces.
+pub(crate) fn vector_golden_cases(text: &str) -> Vec<GoldenCase> {
+    let cases = parse_cases(text, ',', |spec| {
+        spec.split_whitespace().map(str::to_string).collect()
+    });
+    // The vector checks read float points only.
+    assert!(
+        cases.iter().all(|case| {
+            case.histograms.iter().all(BTreeMap::is_empty) && case.result_histograms.is_empty()
+        }),
+        "a vector fixture carries histogram points"
+    );
+    cases
+}
+
+fn parse_cases(
+    text: &str,
+    label_separator: char,
+    spec_of: fn(&str) -> Vec<String>,
+) -> Vec<GoldenCase> {
     let labels = |text: &str| -> Labels {
-        text.split('|')
+        text.split(label_separator)
             .filter(|pair| *pair != "-")
             .map(|pair| {
                 let (name, value) = pair.split_once('=').unwrap();
@@ -354,7 +393,7 @@ pub(crate) fn golden_cases(text: &str) -> Vec<GoldenCase> {
             }
         }
         cases.push(GoldenCase {
-            spec: spec.split('\t').map(str::to_string).collect(),
+            spec: spec_of(spec),
             grid: Arc::new(EvalGrid::try_new(grid).unwrap()),
             inputs,
             histograms,
