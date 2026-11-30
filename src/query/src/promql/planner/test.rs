@@ -6979,36 +6979,22 @@ async fn native_fused_cross_table_union_with_a_colliding_column_stays_native() {
     assert!(find_fused_series(&plan).is_some(), "{plan}");
 }
 
+/// A value is named after the expression, so a bare selector whose metric shares the time index's or
+/// a tag's name declines and the existing plan, which names the value after its field, answers it.
 #[tokio::test]
-async fn native_fused_rejects_expression_names_that_collide_with_time_or_tag() {
-    for (table, tags, time, field, query, column) in [
-        ("ts", Vec::<&str>::new(), "ts", "val", "ts", "ts"),
-        ("host", vec!["host"], "timestamp", "val", "host", "host"),
+async fn native_fused_declines_expression_names_that_collide_with_time_or_tag() {
+    for (table, tags, time, field, query) in [
+        ("ts", Vec::<&str>::new(), "ts", "val", "ts"),
+        ("host", vec!["host"], "timestamp", "val", "host"),
     ] {
         let provider = native_tables_provider(&[(table, &tags, time, field)]);
-        let error = PromPlanner::stmt_to_plan_with_annotations(
-            provider,
-            &build_eval_stmt(query),
-            &build_query_engine_state(),
-            None,
-            true,
-        )
-        .await
-        .expect_err("the expression-derived value name collides with an output column");
-        let message = error.to_string();
-        // The collision is reported by name, not through the wrapped `DFSchema` refusal, whose
-        // display says only that building the plan failed.
-        assert!(
-            !message.contains("Internal error"),
-            "`{query}`: the error names the collision: {message}"
-        );
-        assert!(
-            message.to_lowercase().contains("duplicate"),
-            "`{query}`: {message}"
-        );
-        assert!(
-            message.contains(column),
-            "`{query}`: the error names the colliding column `{column}`: {message}"
+        take_reported_decline();
+        let plan = build_native_fused_plan_with_provider(query, true, provider).await;
+        assert!(find_fused_series(&plan).is_none(), "`{query}`: {plan}");
+        assert_eq!(
+            Some("output_column_names_collide"),
+            take_reported_decline(),
+            "`{query}`"
         );
     }
 
