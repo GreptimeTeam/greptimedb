@@ -96,16 +96,12 @@ pub fn windowed_eval_stmt(
 /// Everything else fails closed: every other aggregate, binaries, subqueries,
 /// other functions, dynamic metric discovery, and any `@`/`offset` modifier.
 ///
-/// `sum` is the one aggregate admitted, and the reason is not popularity: it is
-/// the shape whose value at an output timestamp folds the complete candidate
-/// vector of that timestamp, so recomputing one timestamp's fold answers what
-/// the unsplit statement answers there. That is exactly the shape a Prometheus
-/// dashboard panel is written in (`sum(rate(x[5m]))`), so it is the one worth
-/// admitting first. Everything else stays out until someone makes the same
-/// argument for it: a ranking aggregate such as `topk` or `quantile` answers
-/// with a subset of the candidate vector rather than a fold of it, and "the
-/// fold of a window equals the fold of the whole vector" - the property a caller
-/// of this helper checks - is not the property it would need.
+/// `sum` is the only aggregate admitted in v1 because it is the shape the
+/// differential test covers. Splitting the output grid does not split a
+/// timestamp's candidate vector, so other aggregates are mechanically
+/// windowable too; they stay out until their output semantics are covered by
+/// the differential test rather than being admitted on an argument this helper
+/// has not checked.
 pub fn is_windowable(expr: &PromExpr) -> bool {
     admit(expr).is_some()
 }
@@ -130,7 +126,8 @@ pub fn windowed_source_table(expr: &PromExpr) -> Result<&str, WindowError> {
 /// Named selectors return zero; their caller must account for the evaluation
 /// lookback separately. A `rate` returns its matrix range, and parentheses and
 /// `sum` do not change it. Expressions outside the window allowlist, and ranges
-/// that narrow to zero or overflow, fail closed.
+/// that narrow to zero or overflow, fail closed. The frontend range cache uses
+/// this value to bound the input dependency of a chunk (the sequence-probe PR).
 pub fn max_input_range_ms(expr: &PromExpr) -> Result<i64, WindowError> {
     let admitted = admit(expr).ok_or(WindowError::NotEligible)?;
     match admitted.matrix {
@@ -302,14 +299,6 @@ impl WindowGrid {
     /// Last grid point, in milliseconds since the epoch.
     pub fn last_ms(&self) -> i64 {
         self.last_ms
-    }
-
-    /// The millisecond just past the last point, which is the exclusive upper
-    /// bound of the span the whole grid covers.
-    pub fn end_ms_exclusive(&self) -> Result<i64, WindowError> {
-        self.last_ms
-            .checked_add(self.spec.step_ms)
-            .ok_or(WindowError::Overflow)
     }
 
     /// The phase of the grid, in milliseconds: the distance from the last
@@ -627,7 +616,7 @@ mod tests {
         assert_eq!(grid.step_ms(), 37_000);
         assert_eq!(grid.points(), 5);
         assert_eq!(grid.last_ms(), 1_000 + 4 * 37_000);
-        assert_eq!(grid.end_ms_exclusive().unwrap(), 1_000 + 5 * 37_000);
+        assert_eq!(grid.point_ms(grid.points()).unwrap(), 1_000 + 5 * 37_000);
         assert_eq!(grid.phase_ms(), 1_000);
 
         for index in 0..grid.points() {
@@ -638,12 +627,6 @@ mod tests {
                 i64::try_from(millis(window.start)).unwrap()
             );
         }
-        // An index past the last point continues the grid instead of failing, so a
-        // caller can name the instant just past the last point.
-        assert_eq!(
-            grid.point_ms(grid.points()).unwrap(),
-            grid.end_ms_exclusive().unwrap()
-        );
     }
 
     #[test]
