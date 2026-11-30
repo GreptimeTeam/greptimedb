@@ -697,7 +697,7 @@ pub(crate) struct MemScanMetricsData {
 
 pub(crate) enum EncodedData {
     Parquet(Bytes),
-    Narthex(crate::series_index::samples::bulk::NarthexBulkPart, u64),
+    Narthex(crate::series_index::samples::bulk::NarthexBulkPart),
 }
 
 /// Encoded range in the memtable.
@@ -708,6 +708,16 @@ pub struct EncodedRange {
     pub sst_info: SstInfo,
     /// Keeps the write buffer charged for `data`.
     pub(crate) _charges: Vec<Arc<MemoryCharge>>,
+}
+
+impl EncodedRange {
+    /// Returns the serialized bytes of a Parquet range.
+    pub fn parquet_data(&self) -> Option<&Bytes> {
+        match &self.data {
+            EncodedData::Parquet(bytes) => Some(bytes),
+            EncodedData::Narthex(_) => None,
+        }
+    }
 }
 
 /// Conservative exact-key discovery without decoding sample columns.

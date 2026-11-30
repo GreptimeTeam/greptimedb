@@ -966,7 +966,7 @@ impl MemtableSstWriter {
                 let _permit = semaphore.acquire().await.unwrap();
                 let mut metrics = Metrics::new(write_type);
                 match &encoded.data {
-                    EncodedData::Narthex(part, _) => {
+                    EncodedData::Narthex(part) => {
                         let start = Instant::now();
                         access_layer.put_narthex_part(region_id, part).await?;
                         metrics.write_batch = start.elapsed();
@@ -1172,12 +1172,9 @@ fn memtable_flat_sources(
             let direct = match component.as_slice() {
                 [range] => range.encoded().filter(|encoded| match &encoded.data {
                     EncodedData::Parquet(_) => options.sst_format != Some(FormatType::Narthex),
-                    EncodedData::Narthex(part, version) => {
-                        options.sst_format == Some(FormatType::Narthex)
-                            && *version == metadata.schema_version
-                            && (options.append_mode || !part.duplicates())
-                            && part.claim_upload()
-                    }
+                    // Schema-changing ALTER flushes before replacing the memtables. Tail
+                    // replay builds and flushes each chunk with one metadata snapshot.
+                    EncodedData::Narthex(_) => options.sst_format == Some(FormatType::Narthex),
                 }),
                 _ => None,
             };

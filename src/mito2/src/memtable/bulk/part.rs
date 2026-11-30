@@ -1358,9 +1358,7 @@ impl EncodedBulkPart {
     pub(crate) fn encoded_data(&self) -> EncodedData {
         match &self.payload {
             EncodedBulkPayload::Parquet(part) => EncodedData::Parquet(part.data.clone()),
-            EncodedBulkPayload::Narthex(part) => {
-                EncodedData::Narthex(part.clone(), self.metadata.region_metadata.schema_version)
-            }
+            EncodedBulkPayload::Narthex(part) => EncodedData::Narthex(part.clone()),
         }
     }
 
@@ -1594,8 +1592,10 @@ impl BulkPartEncoder {
         metrics: &mut BulkPartEncodeMetrics,
     ) -> Result<Option<EncodedBulkPart>> {
         if self.narthex_format {
-            let mut part =
-                crate::series_index::samples::bulk::BulkWriter::new(self.metadata.clone())?;
+            let mut part = crate::series_index::samples::writer::SamplesWriter::memory(
+                self.metadata.clone(),
+                Default::default(),
+            )?;
             let mut total_rows = 0;
             let mut var_len_bytes = 0;
             for batch in iter {
@@ -1607,14 +1607,14 @@ impl BulkPartEncoder {
                 var_len_bytes += var_len_value_bytes(&batch);
                 total_rows += batch.num_rows();
                 let start = Instant::now();
-                part.push(&batch)?;
+                part.push_memory(&batch)?;
                 metrics.write_cost += start.elapsed();
             }
             if total_rows == 0 {
                 return Ok(None);
             }
             let start = Instant::now();
-            let part = part.finish()?;
+            let part = part.finish_memory()?;
             metrics.write_cost += start.elapsed();
             let num_series = part.series_count();
             metrics.encoded_size += part.size_bytes();

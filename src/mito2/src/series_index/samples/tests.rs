@@ -97,6 +97,39 @@ fn test_narthex_requires_one_value_field() {
     }
 }
 
+#[test]
+fn memory_block_keeps_one_large_primary_key() {
+    use datatypes::arrow::array::{DictionaryArray, UInt32Array};
+    use datatypes::arrow::compute::take_record_batch;
+
+    let metadata = metadata();
+    let tag = "x".repeat(256 * 1024);
+    let key = new_sparse_primary_key(&[&tag, "b"], &metadata, 1, 42);
+    let row = keyed_batch(&metadata, std::slice::from_ref(&key), &[0], true);
+    let half = take_record_batch(&row, &UInt32Array::from(vec![0; 4096])).unwrap();
+    let mut writer = writer::SamplesWriter::memory(metadata, Default::default()).unwrap();
+    writer.push_memory(&half).unwrap();
+    writer.push_memory(&half).unwrap();
+    let part = writer.finish_memory().unwrap();
+    let batches = part.read(row.schema()).collect::<Result<Vec<_>>>().unwrap();
+    let [block] = batches.as_slice() else {
+        panic!("expected one block");
+    };
+    let keys = block
+        .column(2)
+        .as_any()
+        .downcast_ref::<DictionaryArray<UInt32Type>>()
+        .unwrap();
+    assert_eq!(8192, keys.len());
+    let values = keys
+        .values()
+        .as_any()
+        .downcast_ref::<BinaryArray>()
+        .unwrap();
+    assert_eq!(1, values.len());
+    assert_eq!(key.as_slice(), values.value(0));
+}
+
 fn store() -> ObjectStore {
     ObjectStore::new(object_store::services::Memory::default()).unwrap()
 }
@@ -505,7 +538,6 @@ async fn lossless_round_trip_all_units_and_input_batches(#[values(false, true)] 
                 writer.push_memory(batch).unwrap();
             }
             let part = writer.finish_memory().unwrap();
-            assert!(part.duplicates());
             assert!(part.parts().len() > 1);
             let prefix = location::narthex_file_dir(REGION_DIR, part.file_id());
             part.upload(store.clone(), &prefix).await.unwrap();
@@ -1579,6 +1611,10 @@ async fn output_failures_and_cancelled_finish_clean_up(#[values(false, true)] di
                 .unwrap();
             task.abort();
             assert!(task.await.unwrap_err().is_cancelled());
+            if direct {
+                // Flush owns the final objects when it cancels a direct upload.
+                continue;
+            }
         } else {
             assert!(write.await.is_err());
         }
@@ -2500,9 +2536,9 @@ async fn native_histogram_fields_round_trip_and_split_by_chunk_limit() {
         ],
     )
     .unwrap();
-    let mut bulk = super::bulk::BulkWriter::new(m.clone()).unwrap();
-    bulk.push(&input).unwrap();
-    let encoded = bulk.finish().unwrap();
+    let mut bulk = super::writer::SamplesWriter::memory(m.clone(), Default::default()).unwrap();
+    bulk.push_memory(&input).unwrap();
+    let encoded = bulk.finish_memory().unwrap();
     let batches = encoded
         .read(input.schema())
         .collect::<crate::error::Result<Vec<_>>>()

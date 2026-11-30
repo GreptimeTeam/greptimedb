@@ -570,8 +570,7 @@ async fn check_sparse_upsert_after_adding_nullable_tag(format: &str) -> Whatever
             let ranges = memtable.ranges(None, crate::memtable::RangesOptions::default())?;
             assert_eq!(ranges.ranges.len(), 1);
             let range = ranges.ranges.values().next().unwrap();
-            let crate::memtable::EncodedData::Narthex(part, _) = range.encoded().unwrap().data
-            else {
+            let crate::memtable::EncodedData::Narthex(part) = range.encoded().unwrap().data else {
                 panic!("expected a native encoded range");
             };
             encoded = Some(part);

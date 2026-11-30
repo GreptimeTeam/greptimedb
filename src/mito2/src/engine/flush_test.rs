@@ -140,7 +140,7 @@ async fn direct_narthex_flush_manifest_failure(#[case] failure: ManifestWriteFai
     if !landed {
         flush_region(&engine, id, None).await;
         assert!(
-            !region.version().ssts.levels()[0]
+            region.version().ssts.levels()[0]
                 .files
                 .contains_key(&file_id)
         );

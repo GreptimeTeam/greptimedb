@@ -16,7 +16,6 @@
 
 use std::sync::Arc;
 
-use super::bulk::{MemoryArtifact, NarthexBulkPart};
 use async_trait::async_trait;
 use bytes::Bytes;
 use datatypes::arrow::array::{
@@ -39,12 +38,13 @@ use crate::series_index::artifact::{ArtifactFormat, ArtifactMetadata, ArtifactOb
 use crate::series_index::artifact_writer::Outputs;
 use crate::series_index::format::FormatWriter;
 use crate::series_index::identity::{ExactSeriesKey, IdentityEncoding};
+use crate::series_index::samples::bulk::NarthexBulkPart;
 use crate::series_index::samples::histogram::ChunkBound;
 use crate::series_index::samples::metadata::{self, Block, Column, KeyRef, Page, PageReference};
 use crate::series_index::samples::{
-    ColumnarSamplesFormat, FLOAT64_ENCODING, MANIFEST_LIMIT, Manifest, MetricSeriesId, Part,
-    TimestampColumn, TimestampUnit, VERSION, ValueColumn, codec, histogram, invalid, require,
-    valid_rows,
+    ColumnarSamplesFormat, FLOAT64_ENCODING, MANIFEST_LIMIT, MAX_ROWS, Manifest, MemoryArtifact,
+    MetricSeriesId, Part, TimestampColumn, TimestampUnit, VERSION, ValueColumn, codec, histogram,
+    invalid, require, valid_rows, validate_narthex_metadata,
 };
 
 use crate::sst::DEFAULT_WRITE_BUFFER_SIZE;
@@ -56,6 +56,7 @@ enum Destination {
         current: Option<Vec<u8>>,
         objects: Vec<Bytes>,
         blocks: Vec<(usize, Block)>,
+        keys: Vec<u8>,
     },
 }
 
@@ -207,7 +208,7 @@ enum FieldInput<'a> {
     Float(&'a Float64Array),
     Histogram(&'a ArrayRef, &'a StructArray),
 }
-pub(super) struct SamplesWriter {
+pub(crate) struct SamplesWriter {
     options: ColumnarSamplesFormat,
     manifest: Manifest,
     outputs: Destination,
@@ -220,7 +221,6 @@ pub(super) struct SamplesWriter {
     rows: Vec<Row>,
     /// Field values of `rows`, one entry per manifest field.
     fields: Vec<PendingField>,
-    duplicates: bool,
     last: Option<(MetricSeriesId, i64, u64)>,
     ordinal: u64,
     leaves: Vec<Vec<Block>>,
@@ -268,9 +268,9 @@ impl SamplesWriter {
         source_file_id: FileId,
         generation: FileId,
     ) -> Result<Self> {
-        super::validate_narthex_metadata(&metadata)?;
+        validate_narthex_metadata(&metadata)?;
         require(
-            (1..=super::MAX_ROWS).contains(&options.block_rows)
+            (1..=MAX_ROWS).contains(&options.block_rows)
                 && (1..=metadata::ROOT_CAPACITY).contains(&options.root_capacity)
                 && (188..=metadata::PAGE_LIMIT).contains(&options.page_bytes)
                 && options.part_bytes > 0
@@ -325,7 +325,6 @@ impl SamplesWriter {
             series_key: None,
             rows: Vec::new(),
             fields: pending_fields,
-            duplicates: false,
             last: None,
             ordinal: 0,
             leaves: Vec::new(),
@@ -340,7 +339,7 @@ impl SamplesWriter {
             failed: false,
         })
     }
-    pub(super) fn memory(
+    pub(crate) fn memory(
         metadata: RegionMetadataRef,
         options: ColumnarSamplesFormat,
     ) -> Result<Self> {
@@ -352,6 +351,7 @@ impl SamplesWriter {
                 current: None,
                 objects: Vec::new(),
                 blocks: Vec::new(),
+                keys: Vec::new(),
             },
             "memory/",
             id,
@@ -359,19 +359,20 @@ impl SamplesWriter {
         )
     }
 
-    pub(super) fn push_memory(&mut self, batch: &RecordBatch) -> Result<()> {
+    pub(crate) fn push_memory(&mut self, batch: &RecordBatch) -> Result<()> {
         // The memory destination has no asynchronous I/O or task dependencies.
         self.write_batch(batch)
             .now_or_never()
             .expect("memory writer is synchronous")
     }
 
-    pub(super) fn finish_memory(mut self) -> Result<NarthexBulkPart> {
+    pub(crate) fn finish_memory(mut self) -> Result<NarthexBulkPart> {
         self.complete()
             .now_or_never()
             .expect("memory writer is synchronous")?;
         let Destination::Memory {
             mut objects,
+            keys,
             blocks,
             ..
         } = self.outputs
@@ -383,10 +384,9 @@ impl SamplesWriter {
             file_id: self.manifest.source_file_id,
             manifest,
             parts: objects,
+            keys: Bytes::from(keys.into_boxed_slice()),
             blocks,
             fields: self.manifest.fields,
-            attempted: Default::default(),
-            duplicates: self.duplicates,
         }))
     }
 
@@ -488,7 +488,6 @@ impl SamplesWriter {
             }
             let id = match self.last {
                 Some((id, last_time, last_seq)) if !new_series => {
-                    self.duplicates |= time == last_time;
                     // The same exact series continues: the existing monotonic rules hold.
                     require(
                         time > last_time || (time == last_time && seq <= last_seq),
@@ -676,6 +675,21 @@ impl SamplesWriter {
             .checked_add(self.keys.len() as u64)
             .ok_or_else(|| invalid("sample key offset overflow"))?;
         let frames = super::key_pages::encode(&self.keys, &mut self.compressor)?;
+        if let Destination::Memory {
+            blocks,
+            objects,
+            keys,
+            ..
+        } = &mut self.outputs
+        {
+            // Resident descriptors index the concatenated decoded keys across all groups.
+            let base = keys.len() as u64;
+            keys.extend_from_slice(&self.keys);
+            blocks.extend(self.leaves.iter().flatten().cloned().map(|mut block| {
+                block.key.offset += base;
+                (objects.len(), block)
+            }));
+        }
         self.keys.clear();
         let key_end = payload_end
             .checked_add(frames.len() as u64)
@@ -687,9 +701,6 @@ impl SamplesWriter {
             for block in &mut leaf {
                 // All relative offsets lie within the key buffer whose end was checked above.
                 block.key.offset += payload_end;
-            }
-            if let Destination::Memory { blocks, objects, .. } = &mut self.outputs {
-                blocks.extend(leaf.iter().cloned().map(|block| (objects.len(), block)));
             }
             children.push(self.write_page(Page::Leaf(leaf)).await?);
         }

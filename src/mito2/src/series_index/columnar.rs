@@ -161,7 +161,7 @@ impl Manifest {
     }
 
     pub(crate) fn part_path(&self, id: u32) -> String {
-        format!("{}part-{id}.series", self.prefix)
+        crate::sst::location::narthex_part_path(&self.prefix, id as usize, "series")
     }
     pub(crate) fn path(&self) -> String {
         location::narthex_manifest_path(&self.prefix)

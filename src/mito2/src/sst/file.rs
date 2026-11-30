@@ -622,7 +622,7 @@ impl FileMeta {
         let mut objects = Vec::with_capacity(parts.len() + 1);
         for (id, part) in parts.iter().enumerate() {
             objects.push(ArtifactObject {
-                path: format!("{dir}part-{id}.{extension}"),
+                path: location::narthex_part_path(&dir, id, extension),
                 file_size: part.file_size,
             });
         }

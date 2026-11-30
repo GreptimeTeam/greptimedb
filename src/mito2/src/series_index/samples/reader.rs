@@ -20,15 +20,17 @@ use std::time::Instant;
 
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datatypes::arrow::array::{
-    ArrayRef, BinaryArray, Float64Array, TimestampMicrosecondArray, TimestampMillisecondArray,
-    TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt32Array, UInt64Array,
+    ArrayRef, BinaryArray, DictionaryArray, Float64Array, Int64Array, TimestampMicrosecondArray,
+    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt8Array,
+    UInt32Array, UInt64Array, new_null_array,
 };
-use datatypes::arrow::compute::take;
-use datatypes::arrow::datatypes::SchemaRef;
+use datatypes::arrow::compute::{cast, take};
+use datatypes::arrow::datatypes::{DataType, SchemaRef, UInt32Type};
 use datatypes::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use futures::stream::BoxStream;
 use object_store::{ObjectStore, Reader};
 use snafu::ResultExt;
+use store_api::storage::consts;
 use tokio::sync::OnceCell;
 
 use crate::cache::columnar::{self as metadata_cache, MetadataCache};
@@ -37,6 +39,7 @@ use crate::metrics::ColumnarReadMetrics;
 use crate::series_index::artifact::ArtifactFormat;
 use crate::series_index::format::{SamplesBatch, SamplesFormatReader, SamplesReadRequest};
 use crate::series_index::identity::{ExactSeriesKey, IdentityEncoding};
+use crate::series_index::samples::bulk::NarthexBulkPart;
 use crate::series_index::samples::metadata::{
     self, Areas, Block, BlockOrder, Bounds, Column, Page, PageReference,
 };
@@ -47,6 +50,96 @@ use crate::series_index::samples::{
 use crate::sst::file::{FileFormat, FileHandle};
 use crate::sst::location;
 use crate::sst::parquet::helper::fetch_byte_ranges;
+
+fn decode_float_column(
+    bytes: &[u8],
+    rows: usize,
+    nulls: u32,
+    selected: impl Iterator<Item = usize>,
+) -> Result<ArrayRef> {
+    let values = codec::decode_float(bytes, rows, nulls)?;
+    Ok(Arc::new(Float64Array::from_iter(
+        selected.map(|i| values[i].map(f64::from_bits)),
+    )))
+}
+
+impl NarthexBulkPart {
+    pub(crate) fn read(
+        &self,
+        schema: SchemaRef,
+    ) -> impl Iterator<Item = Result<RecordBatch>> + Send + use<> {
+        let part = self.clone();
+        (0..part.0.blocks.len()).map(move |index| {
+            let (i, block) = &part.0.blocks[index];
+            let key = part.key(block);
+            let rows = block.rows as usize;
+            let columns = schema
+                .fields()
+                .iter()
+                .map(|field| -> Result<ArrayRef> {
+                    let ty = field.data_type();
+                    let name = field.name().as_str();
+                    if name == consts::PRIMARY_KEY_COLUMN_NAME {
+                        let keys = DictionaryArray::<UInt32Type>::new(
+                            UInt32Array::from(vec![0; rows]),
+                            Arc::new(BinaryArray::from_iter_values([&key])),
+                        );
+                        return cast(&keys, ty).context(ComputeArrowSnafu);
+                    }
+                    let (role, id) = match name {
+                        consts::SEQUENCE_COLUMN_NAME => (2, 0),
+                        consts::OP_TYPE_COLUMN_NAME => (3, 0),
+                        _ if matches!(ty, DataType::Timestamp(_, _)) => (1, 0),
+                        _ => (
+                            4,
+                            part.0
+                                .fields
+                                .iter()
+                                .find(|f| f.name == name)
+                                .ok_or_else(|| invalid("unknown bulk samples field"))?
+                                .column_id,
+                        ),
+                    };
+                    let Some(col) = block
+                        .columns
+                        .iter()
+                        .find(|c| c.role == role && (role != 4 || c.id == id))
+                    else {
+                        return Ok(new_null_array(ty, rows));
+                    };
+                    let payload = col.payload;
+                    let bytes = payload.unpack(
+                        &part.0.parts[*i][payload.offset as usize..payload.end()? as usize],
+                    )?;
+                    match role {
+                        1 => {
+                            let times = codec::decode_numbers(&bytes, payload.encoding, rows)?
+                                .into_iter()
+                                .map(|v| v as i64)
+                                .collect::<Vec<_>>();
+                            cast(&Int64Array::from(times), ty).context(ComputeArrowSnafu)
+                        }
+                        2 => Ok(Arc::new(UInt64Array::from(codec::decode_numbers(
+                            &bytes,
+                            payload.encoding,
+                            rows,
+                        )?))),
+                        3 => Ok(Arc::new(UInt8Array::from(codec::decode_operations(
+                            &bytes,
+                            payload.encoding,
+                            rows,
+                        )?))),
+                        _ if *ty == DataType::Float64 => {
+                            decode_float_column(&bytes, rows, col.nulls, 0..rows)
+                        }
+                        _ => Ok(Arc::new(histogram::decode(&bytes, ty, rows, col.nulls)?)),
+                    }
+                })
+                .collect::<Result<Vec<_>>>()?;
+            RecordBatch::try_new(schema.clone(), columns).context(NewRecordBatchSnafu)
+        })
+    }
+}
 
 pub(crate) struct SamplesReader {
     store: ObjectStore,
@@ -1085,14 +1178,12 @@ async fn read_block(
                             }
                         }
                     } else if let Some(column) = column {
-                        let values = codec::decode_float(
+                        decode_float_column(
                             load_column_chunk(&scratch.buffers, column, decoder)?,
                             block.rows as usize,
                             column.nulls,
-                        )?;
-                        Arc::new(Float64Array::from_iter(
-                            selected.iter().map(|&i| values[i].map(f64::from_bits)),
-                        ))
+                            selected.iter().copied(),
+                        )?
                     } else {
                         Arc::new(Float64Array::from(vec![None::<f64>; selected.len()]))
                     }
