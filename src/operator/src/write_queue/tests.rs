@@ -36,6 +36,10 @@ const TEST_RECORD_OVERHEAD: u64 = 256;
 const TEST_COMPLETION_OVERHEAD: u64 = 128;
 const TEST_TABLE_ID: u32 = 1024;
 
+/// Real deadline for the completion wake tests. Settlement is published
+/// immediately after registration; the margin only absorbs scheduling delay.
+const TEST_WAKE_DEADLINE: Duration = Duration::from_secs(1);
+
 fn expected_record_bytes(exclusive_bytes: u64) -> u64 {
     exclusive_bytes + TEST_RECORD_OVERHEAD + TEST_COMPLETION_OVERHEAD
 }
@@ -109,6 +113,31 @@ fn completion_entry_handle(ledger: &MemoryLedger) -> (Arc<CompletionEntry>, Comp
     let entry = Arc::new(CompletionEntry::new(completion_charge));
     let handle = CompletionHandle::new(Arc::clone(&entry), record_slot);
     (entry, handle)
+}
+
+fn completion_entry_handles(
+    ledger: &MemoryLedger,
+) -> (Arc<CompletionEntry>, CompletionHandle, CompletionHandle) {
+    // Both handles observe one completion entry and share one record slot.
+    let record_slot = Arc::new(ledger.reserve(1).unwrap());
+    let completion_charge = ledger.reserve_completion().unwrap();
+    let entry = Arc::new(CompletionEntry::new(completion_charge));
+    let first = CompletionHandle::new(Arc::clone(&entry), Arc::clone(&record_slot));
+    let second = CompletionHandle::new(Arc::clone(&entry), record_slot);
+    (entry, first, second)
+}
+
+async fn wait_past_deadline(deadline: Instant) {
+    // The timeout makes a stalled runtime fail the test instead of hanging.
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::time::sleep_until(tokio::time::Instant::from_std(
+            deadline + Duration::from_millis(10),
+        )),
+    )
+    .await
+    .expect("deadline wait timed out");
+    assert!(Instant::now() >= deadline);
 }
 
 #[test]
@@ -912,24 +941,28 @@ async fn test_wait_wakes_from_pending_after_settlement() {
 async fn test_wait_wakes_for_settlement_recorded_before_deadline() {
     let ledger = MemoryLedger::new(u64::MAX, 10);
     let (entry, completion) = completion_entry_handle(&ledger);
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + TEST_WAKE_DEADLINE;
 
     let mut wait = Box::pin(completion.wait(deadline));
     let wake_flag = Arc::new(CountingWaker(AtomicBool::new(false)));
     let waker = Waker::from(Arc::clone(&wake_flag));
     let mut context = Context::from_waker(&waker);
 
-    // Register the waiter before publishing the settlement.
+    // The waiter is registered before `settle` publishes the settlement.
     assert!(wait.as_mut().poll(&mut context).is_pending());
     assert!(!wake_flag.0.load(Ordering::SeqCst));
-
-    // The recorded instant, not the polling instant, decides the outcome, so
-    // an explicit timestamp keeps this test independent of scheduling.
-    entry
-        .settle_at(FinalSettlement::Applied, deadline - Duration::from_secs(1))
-        .unwrap();
+    entry.settle(FinalSettlement::Applied).unwrap();
     assert!(wake_flag.0.load(Ordering::SeqCst));
+    // `settle` samples the instant internally, and this check runs after it
+    // returns, so the recorded instant was earlier than the deadline.
+    assert!(Instant::now() < deadline);
 
+    // The notified waiter stays unpolled until its deadline timer has fired.
+    wait_past_deadline(deadline).await;
+    assert_eq!(
+        entry.settle(FinalSettlement::IssueUnknown),
+        Err(CompletionError::AlreadySettled)
+    );
     assert_eq!(
         wait.as_mut().poll(&mut context),
         Poll::Ready(CompletionWait::Applied)
@@ -977,11 +1010,11 @@ async fn test_wait_times_out_for_non_applied_settlement_recorded_at_deadline() {
 #[tokio::test]
 async fn test_concurrent_waiters_agree_on_settlement_recorded_before_deadline() {
     let ledger = MemoryLedger::new(u64::MAX, 10);
-    let (entry, completion) = completion_entry_handle(&ledger);
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let (entry, first_handle, second_handle) = completion_entry_handles(&ledger);
+    let deadline = Instant::now() + TEST_WAKE_DEADLINE;
 
-    let mut first = Box::pin(completion.wait(deadline));
-    let mut second = Box::pin(completion.wait(deadline));
+    let mut first = Box::pin(first_handle.wait(deadline));
+    let mut second = Box::pin(second_handle.wait(deadline));
     let first_flag = Arc::new(CountingWaker(AtomicBool::new(false)));
     let second_flag = Arc::new(CountingWaker(AtomicBool::new(false)));
     let first_waker = Waker::from(Arc::clone(&first_flag));
@@ -989,20 +1022,24 @@ async fn test_concurrent_waiters_agree_on_settlement_recorded_before_deadline() 
     let mut first_context = Context::from_waker(&first_waker);
     let mut second_context = Context::from_waker(&second_waker);
 
-    // Register both waiters before publishing the settlement.
+    // Both waiters are registered before `settle` publishes the settlement.
     assert!(first.as_mut().poll(&mut first_context).is_pending());
     assert!(second.as_mut().poll(&mut second_context).is_pending());
     assert!(!first_flag.0.load(Ordering::SeqCst));
     assert!(!second_flag.0.load(Ordering::SeqCst));
-
-    // The recorded instant, not the polling instant, decides the outcome, so
-    // an explicit timestamp keeps this test independent of scheduling.
-    entry
-        .settle_at(FinalSettlement::Applied, deadline - Duration::from_secs(1))
-        .unwrap();
+    entry.settle(FinalSettlement::Applied).unwrap();
     assert!(first_flag.0.load(Ordering::SeqCst));
     assert!(second_flag.0.load(Ordering::SeqCst));
+    // `settle` samples the instant internally, and this check runs after it
+    // returns, so the recorded instant was earlier than the deadline.
+    assert!(Instant::now() < deadline);
 
+    // Both notified waiters stay unpolled until the deadline timer has fired.
+    wait_past_deadline(deadline).await;
+    assert_eq!(
+        entry.settle(FinalSettlement::IssueUnknown),
+        Err(CompletionError::AlreadySettled)
+    );
     assert_eq!(
         first.as_mut().poll(&mut first_context),
         Poll::Ready(CompletionWait::Applied)
