@@ -393,9 +393,9 @@ impl JsonMetrics {
         Self {
             name: name.to_string(),
             param: param.to_string(),
-            // A native node reports figures of its own kind (`groups`, `output_values`, ...) and
-            // neither of the two figures a DataFusion operator leads with, so they stay unset rather
-            // than being invented from a figure that means something else.
+            // A native node reports figures of its own kind (`output_values`, ...) and neither of
+            // the two figures a DataFusion operator leads with, so they stay unset rather than
+            // being invented from a figure that means something else.
             output_rows: 0,
             elapsed_compute: 0,
             metrics: metrics.into_iter().collect(),

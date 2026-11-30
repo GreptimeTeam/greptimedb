@@ -560,7 +560,7 @@ fn each_node_shows_only_the_figures_it_recorded() {
     let set = ExecutionPlanMetricsSet::new();
 
     let aggregate = NodeMetrics::default();
-    aggregate.record_state(120, 0);
+    aggregate.record_completed_series(120);
     aggregate.register("root", &set, 0);
     let window = NodeMetrics::default();
     window.record_output(4, 7200);
@@ -573,7 +573,7 @@ fn each_node_shows_only_the_figures_it_recorded() {
     assert_eq!(
         tree.display_with(&metrics).to_string(),
         shown(&[
-            "Aggregate: sum by [job] complete, metrics=[groups: 120]",
+            "Aggregate: sum by [job] complete, metrics=[completed_series: 120]",
             "  Window: rate [300000ms] offset 0 anchor - on grid 0/60000x4, \
              metrics=[output_batches: 4, output_values: 7200]",
             "    Input: raw samples source=0, metrics=[input_batches: 1, input_samples: 1486080]",

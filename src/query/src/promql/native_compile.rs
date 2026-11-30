@@ -249,7 +249,8 @@ fn data_free_value_field(stmt: &EvalStmt) -> Arc<str> {
 
 /// Compiles a statement that reads no data (a constant, `time()`, `vector(time())`, `hour()`) on
 /// the statement's grid. A statement with a selector is refused.
-pub fn compile_statement(stmt: &EvalStmt) -> Result<NativeTree> {
+#[cfg(test)]
+pub(crate) fn compile_statement(stmt: &EvalStmt) -> Result<NativeTree> {
     let output_field = data_free_value_field(stmt);
     let compiled = compile_selectors_with_value_field(
         stmt,
