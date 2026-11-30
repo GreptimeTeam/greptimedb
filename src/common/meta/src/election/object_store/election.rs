@@ -24,8 +24,10 @@ use tokio::sync::broadcast::{self, Receiver, Sender};
 use tokio::sync::watch;
 use tokio::time::{sleep, sleep_until};
 
-use super::authority::{CLOCK_GUARD, LEASE};
-use super::{Authority, AuthorityStatus, FencingToken, HeadStore, NodeIdentity, TakeoverOutcome};
+use crate::election::object_store::authority::{CLOCK_GUARD, LEASE};
+use crate::election::object_store::{
+    Authority, AuthorityStatus, FencingToken, HeadStore, NodeIdentity, TakeoverOutcome,
+};
 use crate::election::{
     Election, LeaderChangeMessage, LeaderKey, LeaderTerm, LeaderTermGate, LeaderValue,
     MetasrvNodeInfo,

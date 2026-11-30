@@ -27,7 +27,7 @@ use snafu::ResultExt;
 use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep, sleep_until, timeout_at};
 use uuid::Uuid;
 
-use super::HeadStore;
+use crate::election::object_store::HeadStore;
 use crate::election::{CANDIDATE_LEASE_SECS, KEEP_ALIVE_INTERVAL_SECS, MetasrvNodeInfo};
 use crate::error::{self, Result};
 
