@@ -44,7 +44,7 @@ use datafusion::functions_aggregate::stddev::stddev_pop_udaf;
 use datafusion::functions_aggregate::sum::sum_udaf;
 use datafusion::functions_aggregate::variance::var_pop_udaf;
 use datafusion::functions_window::row_number::RowNumber;
-use datafusion::logical_expr::expr::{Alias, Case, ScalarFunction, WindowFunction};
+use datafusion::logical_expr::expr::{Alias, ScalarFunction, WindowFunction};
 use datafusion::logical_expr::expr_rewriter::normalize_cols;
 use datafusion::logical_expr::{
     BinaryExpr, Cast, EmptyRelation, Extension, LogicalPlan, LogicalPlanBuilder, Operator,
@@ -59,7 +59,9 @@ use datafusion_expr::expr_fn::when;
 use datafusion_expr::utils::{conjunction, disjunction};
 use datafusion_expr::{ExprSchemable, Literal, SortExpr, TableSource, ident, lit};
 use datafusion_functions::core::coalesce;
-use datatypes::arrow::datatypes::{DataType as ArrowDataType, TimeUnit as ArrowTimeUnit};
+use datatypes::arrow::datatypes::{
+    DataType as ArrowDataType, IntervalDayTime, TimeUnit as ArrowTimeUnit,
+};
 use datatypes::data_type::{ConcreteDataType, DataType as GreptimeDataType};
 use itertools::Itertools;
 use once_cell::sync::Lazy;
@@ -3828,15 +3830,13 @@ impl PromPlanner {
                     "day_of_month" => Some("day"),
                     "day_of_week" => Some("dow"),
                     "day_of_year" => Some("doy"),
-                    // `days_in_month` is built by `days_in_month_expr` and selects
-                    // no `date_part` unit.
+                    // `days_in_month` is built from `date_trunc` and selects no
+                    // `date_part` unit.
                     "days_in_month" => None,
                     _ => unreachable!("not a date function: {}", func.name),
                 };
-                // The unit for the sample-value path, which uses the Go-date UDF
-                // instead of `date_part` (Chrono drops finite values past ~year
-                // 262143, e.g. 1e13, and its Unix epoch mapping for non-finite
-                // values disagrees with Prometheus).
+                // The sample-value path computes the fields with Go's date arithmetic:
+                // `date_part` returns NULL for finite values past Chrono's year 262143.
                 let go_date_unit = match func.name {
                     "minute" => DateUnit::Minute,
                     "hour" => DateUnit::Hour,
@@ -3854,7 +3854,7 @@ impl PromPlanner {
                     // index of the sample. Compute the calendar fields from the raw
                     // Float64 value with Go's absolute-date arithmetic so finite values
                     // beyond Chrono's range are kept and non-finite values match
-                    // Prometheus (saturating cast, NaN -> 0).
+                    // Prometheus (Go's int64 cast: NaN and out-of-range -> i64::MIN).
                     for value in &self.ctx.field_columns {
                         if Self::field_column_is_native_histogram(input_schema, value) {
                             // Prometheus skips native histogram samples. An alternative
@@ -3887,8 +3887,37 @@ impl PromPlanner {
                                     table: "<doesn't matter>",
                                 }
                             })?;
-                            Self::days_in_month_expr(self.create_time_index_column_expr()?)
-                                .alias(format!("{}({})", func.name, input))
+                            // date_part(
+                            //     'day',
+                            //     (date_trunc('month', <TIME_INDEX>) + interval '1 month - 1 day')
+                            // );
+                            let day_lit_expr = "day".lit();
+                            let month_lit_expr = "month".lit();
+                            let interval_1month_lit_expr =
+                                DfExpr::Literal(ScalarValue::IntervalYearMonth(Some(1)), None);
+                            let interval_1day_lit_expr = DfExpr::Literal(
+                                ScalarValue::IntervalDayTime(Some(IntervalDayTime::new(1, 0))),
+                                None,
+                            );
+                            let the_1month_minus_1day_expr = DfExpr::BinaryExpr(BinaryExpr {
+                                left: Box::new(interval_1month_lit_expr),
+                                op: Operator::Minus,
+                                right: Box::new(interval_1day_lit_expr),
+                            });
+                            let date_trunc_expr = DfExpr::ScalarFunction(ScalarFunction {
+                                func: datafusion_functions::datetime::date_trunc(),
+                                args: vec![month_lit_expr, self.create_time_index_column_expr()?],
+                            });
+                            let date_trunc_plus_interval_expr = DfExpr::BinaryExpr(BinaryExpr {
+                                left: Box::new(date_trunc_expr),
+                                op: Operator::Plus,
+                                right: Box::new(the_1month_minus_1day_expr),
+                            });
+                            let date_part_expr = DfExpr::ScalarFunction(ScalarFunction {
+                                func: datafusion_functions::datetime::date_part(),
+                                args: vec![day_lit_expr, date_trunc_plus_interval_expr],
+                            });
+                            date_part_expr.alias(format!("{}({})", func.name, input))
                         }
                     });
                 }
@@ -6549,63 +6578,6 @@ impl PromPlanner {
             args: vec![date_part.lit(), input_expr],
         });
         Ok(fn_expr)
-    }
-
-    /// Generate an expr that yields the number of days in the month the timestamp
-    /// falls in, like `32 - time.Date(t.Year(), t.Month(), 32, 0, 0, 0, 0, time.UTC).Day()`
-    /// in Prometheus.
-    ///
-    /// The calendar logic works on `date_part` components: `date_trunc("month", ts)`
-    /// scaled the timestamp to nanoseconds internally and failed with "Timestamp out of
-    /// range" for values beyond ~year 2262 (9.2e9 seconds). A NULL timestamp keeps
-    /// yielding NULL (no `ELSE` arm): the row is dropped like a missing sample.
-    fn days_in_month_expr(timestamp_expr: DfExpr) -> DfExpr {
-        let date_part = |unit: &str| {
-            DfExpr::ScalarFunction(ScalarFunction {
-                func: datafusion_functions::datetime::date_part(),
-                args: vec![unit.lit(), timestamp_expr.clone()],
-            })
-        };
-        let modulo = |expr: DfExpr, divisor: i32| {
-            DfExpr::BinaryExpr(BinaryExpr {
-                left: Box::new(expr),
-                op: Operator::Modulo,
-                right: Box::new(lit(divisor)),
-            })
-        };
-        let month = date_part("month");
-        let year = date_part("year");
-        // Proleptic Gregorian leap year, like Go's `time` package: every year divisible
-        // by 4, except centuries that are not divisible by 400.
-        let is_leap_year = modulo(year.clone(), 4).eq(lit(0i32)).and(
-            modulo(year.clone(), 100)
-                .not_eq(lit(0i32))
-                .or(modulo(year, 400).eq(lit(0i32))),
-        );
-        let months_with_31_days = [1i32, 3, 5, 7, 8, 10, 12]
-            .into_iter()
-            .map(lit)
-            .collect::<Vec<_>>();
-        let months_with_30_days = [4i32, 6, 9, 11].into_iter().map(lit).collect::<Vec<_>>();
-        DfExpr::Case(Case::new(
-            None,
-            vec![
-                (
-                    Box::new(month.clone().eq(lit(2i32)).and(is_leap_year)),
-                    Box::new(lit(29i32)),
-                ),
-                (Box::new(month.clone().eq(lit(2i32))), Box::new(lit(28i32))),
-                (
-                    Box::new(month.clone().in_list(months_with_31_days, false)),
-                    Box::new(lit(31i32)),
-                ),
-                (
-                    Box::new(month.in_list(months_with_30_days, false)),
-                    Box::new(lit(30i32)),
-                ),
-            ],
-            None,
-        ))
     }
 
     fn strip_tsid_column(&self, plan: LogicalPlan) -> Result<LogicalPlan> {

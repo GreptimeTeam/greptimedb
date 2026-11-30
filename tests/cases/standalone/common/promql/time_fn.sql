@@ -130,31 +130,31 @@ drop table metrics;
 -- evaluation instants (1970-01-01T00:00:00Z .. 1970-01-01T00:00:50Z). Calendar
 -- fields come from Go's time absolute-date arithmetic, so finite values past
 -- Chrono's range are kept (1e13 -> year 318857, minute 46, days_in_month 31) and
--- saturating casts match Prometheus (+Inf/-Inf/1e19 -> hour 15, minute 30,
--- day_of_week 0, day_of_year 339). NaN becomes 0, i.e. the Unix epoch. A
--- year-3000 value checks that the calendar logic does not go through a
--- nanosecond timestamp.
+-- Go's int64 casts match Prometheus (+Inf/-Inf/1e19/NaN -> hour 15, minute 30,
+-- day_of_week 0, day_of_year 339, since NaN becomes i64::MIN on amd64). A -1e13
+-- value checks dates before year zero (-314918), and a year-3000 value checks
+-- that the calendar logic does not go through a nanosecond timestamp.
 
 create table date_fns (ts timestamp time index, val double);
 
 insert into date_fns values (0, 120), (5000, 180), (10000, 1234567890), (15000, 59.9), (20000, -1.5),
     (25000, 'NaN'::double), (30000, 'inf'::double), (35000, '-inf'::double), (40000, 1e19), (45000, 32503680000),
-    (50000, 1e13);
+    (50000, 1e13), (55000, -1e13);
 
-tql eval (0, 50, '5s') minute(date_fns);
+tql eval (0, 55, '5s') minute(date_fns);
 
-tql eval (0, 50, '5s') hour(date_fns);
+tql eval (0, 55, '5s') hour(date_fns);
 
-tql eval (0, 50, '5s') month(date_fns);
+tql eval (0, 55, '5s') month(date_fns);
 
-tql eval (0, 50, '5s') year(date_fns);
+tql eval (0, 55, '5s') year(date_fns);
 
-tql eval (0, 50, '5s') day_of_month(date_fns);
+tql eval (0, 55, '5s') day_of_month(date_fns);
 
-tql eval (0, 50, '5s') day_of_week(date_fns);
+tql eval (0, 55, '5s') day_of_week(date_fns);
 
-tql eval (0, 50, '5s') day_of_year(date_fns);
+tql eval (0, 55, '5s') day_of_year(date_fns);
 
-tql eval (0, 50, '5s') days_in_month(date_fns);
+tql eval (0, 55, '5s') days_in_month(date_fns);
 
 drop table date_fns;

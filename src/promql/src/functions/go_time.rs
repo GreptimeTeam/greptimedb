@@ -24,9 +24,9 @@
 //!
 //! This UDF ports Go's absolute-date arithmetic (golang/go `src/time/time.go`)
 //! so the fields are computed from the `i64` seconds directly, with no Chrono
-//! date range limit. A float-to-int cast follows Rust/Prometheus saturating
-//! semantics (NaN -> 0, infinities clamp to the int64 bounds), which together
-//! with Go's wrapping arithmetic reproduces Prometheus on both arm64 and amd64.
+//! date range limit. A float-to-int cast follows Go's `int64(f)` on amd64
+//! (NaN and out-of-range values become `i64::MIN`), which together with Go's
+//! wrapping arithmetic reproduces Prometheus' official builds.
 
 use std::sync::Arc;
 
@@ -65,12 +65,12 @@ struct DateFields {
 
 /// Compute all calendar fields for a single sample value.
 ///
-/// `value as i64` is Rust's saturating float-to-int cast: NaN -> 0, +Inf ->
-/// i64::MAX, -Inf -> i64::MIN, and out-of-range values clamp. This matches the
-/// arm64 behavior Prometheus observes. The rest is a faithful port of Go's
-/// `absSeconds`/`absDays` arithmetic using wrapping `u64` math.
+/// `go_int64` follows Go's `int64(f)` on amd64: NaN and out-of-range values
+/// become `i64::MIN`, which is what Prometheus' official builds observe. The
+/// rest is a faithful port of Go's `absSeconds`/`absDays` arithmetic using
+/// wrapping `u64` math.
 fn date_fields(value: f64) -> DateFields {
-    let sec = value as i64;
+    let sec = go_int64(value);
     // Go: absSeconds(sec + (unixToInternal + internalToAbsolute)). The addition
     // wraps in uint64 for saturated inputs.
     let abs = (sec as u64).wrapping_add(UNIX_TO_ABSOLUTE);
@@ -125,6 +125,16 @@ fn date_fields(value: f64) -> DateFields {
         hour: hour as i64,
         minute: minute as i64,
         days_in_month,
+    }
+}
+
+/// Go's `int64(f)` on amd64: NaN and values out of the `i64` range become
+/// `i64::MIN`.
+fn go_int64(value: f64) -> i64 {
+    if (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&value) {
+        value as i64
+    } else {
+        i64::MIN
     }
 }
 
@@ -306,12 +316,24 @@ mod tests {
     }
 
     #[test]
-    fn nan_maps_to_epoch() {
+    fn nan_maps_to_minint() {
+        // Go's `int64(NaN)` is i64::MIN on amd64, so Prometheus' official builds
+        // report the MinInt64 instant, not the epoch.
         let f = fields(f64::NAN);
         assert_eq!(
             (f.year, f.month, f.day, f.hour, f.minute),
-            (1970, 1, 1, 0, 0)
+            (292277026596, 12, 4, 15, 30)
         );
+    }
+
+    #[test]
+    fn negative_one_e13_is_before_year_zero() {
+        let f = fields(-1e13);
+        assert_eq!(
+            (f.year, f.month, f.day, f.day_of_week, f.hour, f.minute),
+            (-314918, 8, 13, 0, 6, 13)
+        );
+        assert_eq!(f.days_in_month, 31);
     }
 
     #[test]
