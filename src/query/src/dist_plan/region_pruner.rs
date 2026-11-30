@@ -120,6 +120,7 @@ impl ConstraintPruner {
         query_expr_count: usize,
         partition_expr_offset: usize,
     ) -> Vec<RegionId> {
+        // Collider emits atomics in source_expr_index order, keeping branches of a source contiguous.
         let (filter_atomics, partition_atomics) = atomics.split_at(
             atomics.partition_point(|atomic| atomic.source_expr_index < partition_expr_offset),
         );
@@ -454,6 +455,54 @@ mod tests {
                 RegionId::new(1, 2)
             ]
         );
+    }
+
+    #[test]
+    fn test_hash_pruning_keeps_all_regions_for_ineligible_equalities() {
+        let tenant_eq = col("tenant_id").eq(Value::Int32(7));
+        let hash = Operand::IcebergHash(IcebergHash::new("user_id"));
+        let partition_expressions = [
+            tenant_eq.clone().and(hash.clone().lt(Value::Int32(0))),
+            tenant_eq.clone().and(hash.gt_eq(Value::Int32(0))),
+        ];
+        let partitions = partition_expressions
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(i, expr)| create_test_partition_info(i as u64 + 1, Some(expr)))
+            .collect::<Vec<_>>();
+        let column_datatypes = HashMap::from_iter([
+            ("user_id".to_string(), ConcreteDataType::int32_datatype()),
+            ("tenant_id".to_string(), ConcreteDataType::int32_datatype()),
+        ]);
+
+        // 17_486 hashes below zero, so hashing the mismatched literal would prune region 2.
+        for equality in [tenant_eq, col("user_id").eq(Value::Int64(17_486))] {
+            let equalities = std::slice::from_ref(&equality);
+            // Overlap ignores dimensions absent from the route, so also check the inference.
+            assert!(
+                ConstraintPruner::iceberg_hash_constraints(
+                    equalities,
+                    &partition_expressions,
+                    &column_datatypes,
+                )
+                .is_empty(),
+                "{equality:?} should not produce a hash constraint"
+            );
+            let mut regions = ConstraintPruner::prune_regions_with_scan_equalities(
+                equalities,
+                &partitions,
+                column_datatypes.clone(),
+                equalities,
+            )
+            .unwrap();
+            regions.sort_unstable();
+            assert_eq!(
+                regions,
+                vec![RegionId::new(1, 1), RegionId::new(1, 2)],
+                "{equality:?} should keep both regions"
+            );
+        }
     }
 
     #[test]
