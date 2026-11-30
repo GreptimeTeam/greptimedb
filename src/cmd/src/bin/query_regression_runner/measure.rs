@@ -179,6 +179,10 @@ async fn run_target(
             iterations: 1,
             thresholds: Map::new(),
             require_native: false,
+            base_session_sql: Vec::new(),
+            candidate_session_sql: Vec::new(),
+            candidate_remote_operator: None,
+            require_region_statistics: false,
         });
     }
 
@@ -694,6 +698,10 @@ mod tests {
                 ("other".to_string(), json!(1)),
             ]),
             require_native: false,
+            base_session_sql: Vec::new(),
+            candidate_session_sql: Vec::new(),
+            candidate_remote_operator: None,
+            require_region_statistics: false,
         };
         let measurement = |median| Measurement {
             name: Some("q".to_string()),
@@ -738,6 +746,10 @@ mod tests {
             iterations: 1,
             thresholds: Map::new(),
             require_native: true,
+            base_session_sql: Vec::new(),
+            candidate_session_sql: Vec::new(),
+            candidate_remote_operator: None,
+            require_region_statistics: false,
         }
     }
 
