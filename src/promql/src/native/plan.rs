@@ -792,6 +792,28 @@ pub enum Grouping {
     Without(Arc<[Arc<str>]>),
 }
 
+impl Grouping {
+    /// The labels listed in `by(...)` or `without(...)`.
+    pub(crate) fn labels(&self) -> &[Arc<str>] {
+        match self {
+            Grouping::By(labels) | Grouping::Without(labels) => labels,
+        }
+    }
+
+    /// [`Self::labels`] borrowed as the names [`Self::kernel`] takes.
+    pub(crate) fn names(&self) -> Vec<&str> {
+        self.labels().iter().map(AsRef::as_ref).collect()
+    }
+
+    /// This grouping in the kernel's form, over `names` from [`Self::names`].
+    pub(crate) fn kernel<'a>(&self, names: &'a [&'a str]) -> crate::aggregate::Grouping<'a> {
+        match self {
+            Grouping::By(_) => crate::aggregate::Grouping::By(names),
+            Grouping::Without(_) => crate::aggregate::Grouping::Without(names),
+        }
+    }
+}
+
 /// An aggregate bound to its kind, grouping and stage.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Hash, Eq)]
 pub struct BoundAggregate {
@@ -1738,13 +1760,9 @@ fn vector_op_supported(schema: &SeriesSchema, op: &BoundVectorOp) -> bool {
             grouping_supported(schema, group)
         }
         BoundVectorOp::CountValues { label, group } => {
-            let names = group_names(group);
-            crate::aggregate::validate_count_values(
-                schema,
-                label.as_ref(),
-                kernel_grouping(group, &names),
-            )
-            .is_ok()
+            let names = group.names();
+            crate::aggregate::validate_count_values(schema, label.as_ref(), group.kernel(&names))
+                .is_ok()
         }
         BoundVectorOp::LimitRatio { .. }
         | BoundVectorOp::Sort(_)
@@ -1755,21 +1773,8 @@ fn vector_op_supported(schema: &SeriesSchema, op: &BoundVectorOp) -> bool {
 
 /// The grouping check `FloatAggregator::try_new_budgeted` and `VectorRuntime::try_new` run.
 fn grouping_supported(schema: &SeriesSchema, group: &Grouping) -> bool {
-    let names = group_names(group);
-    crate::aggregate::validate_vector_grouping(schema, kernel_grouping(group, &names)).is_ok()
-}
-
-fn group_names(group: &Grouping) -> Vec<&str> {
-    match group {
-        Grouping::By(names) | Grouping::Without(names) => names.iter().map(AsRef::as_ref).collect(),
-    }
-}
-
-fn kernel_grouping<'a>(group: &Grouping, names: &'a [&'a str]) -> crate::aggregate::Grouping<'a> {
-    match group {
-        Grouping::By(_) => crate::aggregate::Grouping::By(names),
-        Grouping::Without(_) => crate::aggregate::Grouping::Without(names),
-    }
+    let names = group.names();
+    crate::aggregate::validate_vector_grouping(schema, group.kernel(&names)).is_ok()
 }
 
 /// The [`check_modifier`](crate::range_eval::check_modifier) rule

@@ -2119,7 +2119,7 @@ impl RangeSignature {
 }
 
 /// The signature of the range function `name`, or `None` when there is no range kernel for it.
-/// Functions with constants are listed here; the rest come from [`range_function`].
+/// Functions with constants are listed here; the rest come from [`RangeFunction::without_arguments`].
 fn range_signature(name: &str) -> Option<RangeSignature> {
     match name {
         "quantile_over_time" => Some(RangeSignature::ConstantBeforeSelector(
@@ -2131,7 +2131,7 @@ fn range_signature(name: &str) -> Option<RangeSignature> {
         "double_exponential_smoothing" => Some(RangeSignature::TwoConstantsAfterSelector(
             |smoothing, trend| RangeFunction::DoubleExponentialSmoothing { smoothing, trend },
         )),
-        _ => range_function(name).map(RangeSignature::Selector),
+        _ => RangeFunction::without_arguments(name).map(RangeSignature::Selector),
     }
 }
 
@@ -2392,36 +2392,6 @@ pub(crate) fn constant_value(expr: &PromExpr) -> Option<f64> {
         PromExpr::Call(call) if call.func.name == "pi" && call.args.args.is_empty() => {
             Some(std::f64::consts::PI)
         }
-        _ => None,
-    }
-}
-
-/// The range function a PromQL name denotes, or `None` when this compiler has no kernel for it.
-fn range_function(name: &str) -> Option<RangeFunction> {
-    match name {
-        "rate" => Some(RangeFunction::Rate),
-        "increase" => Some(RangeFunction::Increase),
-        "delta" => Some(RangeFunction::Delta),
-        "irate" => Some(RangeFunction::Irate),
-        "idelta" => Some(RangeFunction::Idelta),
-        "avg_over_time" => Some(RangeFunction::AvgOverTime),
-        "min_over_time" => Some(RangeFunction::MinOverTime),
-        "max_over_time" => Some(RangeFunction::MaxOverTime),
-        "sum_over_time" => Some(RangeFunction::SumOverTime),
-        "count_over_time" => Some(RangeFunction::CountOverTime),
-        "last_over_time" => Some(RangeFunction::LastOverTime),
-        "present_over_time" => Some(RangeFunction::PresentOverTime),
-        "stddev_over_time" => Some(RangeFunction::StddevOverTime),
-        "stdvar_over_time" => Some(RangeFunction::StdvarOverTime),
-        "resets" => Some(RangeFunction::Resets),
-        "changes" => Some(RangeFunction::Changes),
-        "deriv" => Some(RangeFunction::Deriv),
-        "first_over_time" => Some(RangeFunction::FirstOverTime),
-        "mad_over_time" => Some(RangeFunction::MadOverTime),
-        "ts_of_first_over_time" => Some(RangeFunction::TsOfFirstOverTime),
-        "ts_of_last_over_time" => Some(RangeFunction::TsOfLastOverTime),
-        "ts_of_min_over_time" => Some(RangeFunction::TsOfMinOverTime),
-        "ts_of_max_over_time" => Some(RangeFunction::TsOfMaxOverTime),
         _ => None,
     }
 }

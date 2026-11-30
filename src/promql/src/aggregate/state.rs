@@ -42,8 +42,9 @@ use crate::aggregate::{
     AggregateOp, BLOCK_POINTS, FloatAggregator, FloatState, Group, HistogramAccumulator,
     HistogramEvidence, LabelKey, accumulator_bytes, block_bytes, btree_backing_bytes,
     evidence_summary, finish_groups, finish_groups_budgeted, hash_map_backing_bytes,
-    histogram_backing_bytes, kahan_inc, label_key, metric_bytes, next_hash_capacity, state_seen,
+    histogram_backing_bytes, label_key, metric_bytes, next_hash_capacity, state_seen,
 };
+use crate::functions::kahan_inc;
 
 /// A component of [`AccumulatorState`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
