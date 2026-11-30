@@ -7801,6 +7801,16 @@ pub async fn test_remote_write_v2_histogram_fold_above_split_native_route(store_
         .build();
     let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
 
+    // The series scan deals out batches round robin, and a batch read from one file can carry
+    // several series. The default compaction merges the flushed files once the fourth lands, which
+    // left every series in partition 0, so the physical table keeps one file per flush.
+    tests_integration::test_util::execute_sql(
+        instance.fe_instance(),
+        "CREATE TABLE greptime_physical_table (greptime_timestamp TIMESTAMP(3) NOT NULL, \
+         greptime_value DOUBLE NULL, TIME INDEX (greptime_timestamp)) ENGINE = metric \
+         WITH ('physical_metric_table' = 'true', 'compaction.twcs.trigger_file_num' = '100')",
+    )
+    .await;
     let metric = "nh_seg";
     for (job, host, count, sum) in [
         ("a", "x", 2, 1.0),
@@ -7916,6 +7926,45 @@ pub async fn test_remote_write_v2_histogram_fold_above_split_native_route(store_
             assert_eq!(expected, values, "`{query}`: {native}");
         }
     }
+    // The frames the fold reads come from the segment below it, one producer per scan partition.
+    // Counting the samples each partition emitted is what shows the fold merged frames from more
+    // than one of them rather than a single partition's.
+    let query = "sum(sum by (job) (nh_seg))";
+    observer.clear();
+    sorted_prom_query(
+        &client,
+        "query",
+        query,
+        "time=2",
+        "query.experimental_native_promql=true,query_parallelism=4",
+    )
+    .await;
+    let fused = observer.take_all(query);
+    let producer = fused
+        .iter()
+        .find(|node| describe_node(node).contains("(output: series_frame)"))
+        .unwrap_or_else(|| {
+            panic!(
+                "`{query}` ran no frame producer: {:?}",
+                describe_nodes(&fused)
+            )
+        });
+    let mut partitions: BTreeMap<usize, usize> = BTreeMap::new();
+    for metric in node_metric_set(producer).iter() {
+        let (Some(partition), MetricValue::Count { count, .. }) =
+            (metric.partition(), metric.value())
+        else {
+            continue;
+        };
+        if metric.value().name() == "native.root.output_values" {
+            *partitions.entry(partition).or_insert(0) += count.value();
+        }
+    }
+    let non_empty = partitions.values().filter(|count| **count > 0).count();
+    assert!(
+        non_empty >= 2,
+        "`{query}`: frames came from fewer than two partitions: {partitions:?}"
+    );
     let scalar = sorted_prom_query(
         &client,
         "query",
