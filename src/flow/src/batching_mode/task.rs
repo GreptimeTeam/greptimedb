@@ -32,7 +32,7 @@ use datafusion::sql::unparser::expr_to_sql;
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::utils::quote_identifier;
 use datafusion_common::{DFSchemaRef, ScalarValue, TableReference};
-use datafusion_expr::{DmlStatement, LogicalPlan, Projection, WriteOp, col, lit};
+use datafusion_expr::{DmlStatement, LogicalPlan, Projection, WriteOp, ident, lit};
 use datatypes::schema::Schema;
 use datatypes::vectors::Helper;
 use futures::TryStreamExt;
@@ -799,7 +799,7 @@ impl BatchingTask {
             })?;
         let input = if let Some(retention_lower) = retention_lower {
             let mut add_filter = AddFilterRewriter::new(
-                col(&time_window_expr.column_name).gt_eq(lit(to_df_literal(retention_lower)?)),
+                ident(&time_window_expr.column_name).gt_eq(lit(to_df_literal(retention_lower)?)),
             );
             input
                 .rewrite(&mut add_filter)
@@ -811,7 +811,7 @@ impl BatchingTask {
             input
         };
         let timestamp_plan = LogicalPlan::Projection(
-            Projection::try_new(vec![col(&time_window_expr.column_name)], Arc::new(input))
+            Projection::try_new(vec![ident(&time_window_expr.column_name)], Arc::new(input))
                 .context(DatafusionSnafu {
                     context: "Failed to project recovery source timestamps".to_string(),
                 })?,
@@ -1596,7 +1596,7 @@ impl BatchingTask {
                 &dirty_windows_to_restore,
                 to_df_literal(lower_bound),
             )?;
-            let retention_filter = col(col_name).gt_eq(lit(lower));
+            let retention_filter = ident(col_name).gt_eq(lit(lower));
             let mut add_filter = AddFilterRewriter::new(retention_filter);
             plan = self.restore_unscoped_dirty_windows_on_err(
                 &dirty_windows_to_restore,
