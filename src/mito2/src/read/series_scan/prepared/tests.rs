@@ -406,11 +406,11 @@ async fn parquet_raw_scan_preserves_key_then_time_order() {
 
 /// A repartition narrows a reference's `owned_range` without rewriting the SST, so a
 /// local file keeps full columnar coverage while authorizing fewer rows than it holds.
-/// The sidecar exposes the whole file, whereas the Parquet reader filters per file, so
-/// a ranged reference must fall back to the ordinary reader instead of letting the
-/// prepared path return samples the reference does not own.
+/// The prepared path reads the samples of the whole object, so the reference's range has
+/// to filter them per file: reading the sidecar as it is would expose rows the reference
+/// does not own.
 #[tokio::test]
-async fn narrowed_owned_range_falls_back_to_the_ordinary_reader() {
+async fn narrowed_reference_returns_only_its_own_rows() {
     use common_time::Timestamp;
 
     use crate::manifest::action::RegionEdit;
@@ -425,12 +425,12 @@ async fn narrowed_owned_range_falls_back_to_the_ordinary_reader() {
     let metrics = ExecutionPlanMetricsSet::new();
     build(&engine, &region).await;
 
+    // An un-narrowed reference reads every row its object holds.
     let raw_scanner = engine
         .handle_query(region.region_id, request.clone())
         .await
         .unwrap();
     let binding = labels(raw_scanner.metadata());
-    // Everything the artifacts cover is readable while the reference is file-wide.
     let prepared = raw_scanner
         .prepare_series(&ctx, &metrics, &binding)
         .await
@@ -445,7 +445,7 @@ async fn narrowed_owned_range_falls_back_to_the_ordinary_reader() {
     assert_eq!(
         vec![(1000, 1.0), (2000, 1.0)],
         samples(&chunks),
-        "the sidecar covers both rows, which is what makes a ranged read unsafe here"
+        "a file-wide reference reads both rows"
     );
 
     // Narrow every local reference: the rows before 1500ms belong to a sibling
@@ -484,16 +484,23 @@ async fn narrowed_owned_range_falls_back_to_the_ordinary_reader() {
         .await
         .unwrap();
     let binding = labels(raw_scanner.metadata());
-    assert!(
-        raw_scanner
-            .prepare_series(&ctx, &metrics, &binding)
-            .await
-            .unwrap()
-            .is_none(),
-        "a ranged reference must fall back instead of reading the whole sidecar"
+    let prepared = raw_scanner
+        .prepare_series(&ctx, &metrics, &binding)
+        .await
+        .unwrap()
+        .expect("a narrowed reference still prepares");
+    let chunks = prepared
+        .read_series(0..prepared.num_series())
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(
+        vec![(2000, 1.0)],
+        samples(&chunks),
+        "the prepared path must drop the row the reference no longer owns"
     );
-    // The ordinary reader applies the range per file, so the samples match what the
-    // prepared path could only return by ignoring it.
+    // The ordinary reader applies the range per file too, so both paths agree.
     assert_eq!(
         vec![(2000, 1.0)],
         all_raw_samples(
@@ -503,7 +510,8 @@ async fn narrowed_owned_range_falls_back_to_the_ordinary_reader() {
             &binding,
             SeriesOrdering::KeyThenTime
         )
-        .await
+        .await,
+        "the ordinary scan and the prepared path must expose the same rows"
     );
     engine.stop().await.unwrap();
 }

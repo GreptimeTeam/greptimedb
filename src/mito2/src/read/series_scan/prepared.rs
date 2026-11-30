@@ -47,8 +47,8 @@ use store_api::metric_engine_consts::{
 use store_api::region_engine::{
     PartitionRange, PreparedSeriesSource, RawLabelSource, SendableRawSeriesStream, SeriesInfo,
 };
+use store_api::storage::SequenceRange;
 use store_api::storage::consts::{ReservedColumnId, SEQUENCE_COLUMN_NAME};
-use store_api::storage::{FileId, SequenceRange};
 use table::predicate::Predicate;
 use tokio::sync::OnceCell;
 
@@ -66,7 +66,7 @@ use crate::series_index::format::{
 };
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN};
-use crate::sst::file::{FileFormat, FileTimeRange, WindowSequence};
+use crate::sst::file::{FileTimeRange, WindowSequence};
 
 fn invalid(reason: impl Into<String>) -> Error {
     InvalidRecordBatchSnafu {
@@ -185,111 +185,6 @@ pub(super) fn same_labels(left: &RawLabelSource, right: &RawLabelSource) -> bool
     }
 }
 
-/// Validates the pinned assignments and coverage without opening artifacts.
-///
-/// Returns whether every assigned source can be read from columnar artifacts. `false` is not an
-/// error: the caller scans those sources with the ordinary reader instead.
-pub(crate) fn validate_inputs(context: &StreamContext, ranges: &[PartitionRange]) -> Result<bool> {
-    if context.input.requires_narthex_preparation() {
-        let indices = narthex::file_indices(context, ranges)?;
-        // The authoritative samples hold every row of the object, so a reference that
-        // authorizes less has to be answered by the ordinary reader.
-        return Ok(indices
-            .iter()
-            .all(|i| context.input.files[*i].meta_ref().owned_range.is_none()));
-    }
-    collect_inputs(context, ranges).map(|inputs| inputs.is_some())
-}
-
-/// Collects the assigned SSTs and the series windows that cover them.
-///
-/// `None` means the assignments are structurally valid but not ready for columnar reads: an
-/// assigned memtable, an SST outside every pinned series window, or a reference restricted by
-/// `owned_range` (the artifacts cover the whole file, so the ordinary reader has to apply the
-/// range per file). Structural corruption is still an error, and every assignment is validated
-/// before either answer is returned, so a later invalid assignment is never masked by missing
-/// coverage.
-fn collect_inputs(
-    context: &StreamContext,
-    ranges: &[PartitionRange],
-) -> Result<Option<(Vec<usize>, HashSet<FileId>)>> {
-    let input = &context.input;
-    let metadata = input.region_metadata();
-    // Grouped artifacts may also contain sources excluded solely by time pruning.
-    // Sequence-pruned, unassigned, and retired sources remain ineligible.
-    let mut windows = BTreeMap::new();
-    let mut pinned = Vec::new();
-    for handle in &input.narthex_series_indexes {
-        if handle.region_id() != metadata.region_id {
-            continue;
-        }
-        if let FileFormat::NarthexSeriesIndex(index) = &handle.meta_ref().format {
-            windows.insert(index.window.start, index.window);
-            pinned.push((index.window, handle.meta_ref().file_id));
-        }
-    }
-    let mut ready = true;
-    let mut files = BTreeMap::<usize, HashSet<i64>>::new();
-    for range in ranges {
-        let range = context
-            .ranges
-            .get(range.identifier)
-            .ok_or_else(|| invalid("invalid prepared scan range"))?;
-        for row_group in &range.row_group_indices {
-            if context.is_mem_range_index(*row_group) {
-                // Artifacts exist for flushed SSTs only.
-                ready = false;
-                continue;
-            }
-            if !context.is_file_range_index(*row_group) {
-                return Err(invalid(
-                    "columnar prepared reads do not support extension ranges",
-                ));
-            }
-            files
-                .entry(row_group.index - input.num_memtables())
-                .or_default()
-                .insert(row_group.row_group_index);
-        }
-    }
-    let mut indexes = HashSet::new();
-    let file_indices = files.keys().copied().collect();
-    for (file_idx, groups) in files {
-        let file = &input.files[file_idx];
-        if !groups.contains(&-1)
-            && (groups.len() as u64 != file.meta_ref().num_row_groups
-                || groups
-                    .iter()
-                    .any(|group| *group < 0 || *group as u64 >= file.meta_ref().num_row_groups))
-        {
-            return Err(invalid(
-                "columnar samples require complete SST range assignments",
-            ));
-        }
-        if file.meta_ref().region_id != metadata.region_id {
-            return Err(invalid(
-                "columnar prepared reads do not support foreign SSTs",
-            ));
-        }
-        // `owned_range` authorizes fewer rows than the physical SST holds: a
-        // repartition narrows it without rewriting the file, and the artifacts cover
-        // the whole file. The Parquet reader applies the range per file, but these
-        // samples are read per candidate, so the ordinary reader has to answer
-        // instead of the sidecar exposing rows the reference does not own.
-        if file.meta_ref().owned_range.is_some() {
-            ready = false;
-        }
-        if !crate::sst::file::series_windows_cover(&windows, file.meta_ref()) {
-            ready = false;
-        }
-        for (window, id) in &pinned {
-            if window.intersects(file.time_range()) {
-                indexes.insert(*id);
-            }
-        }
-    }
-    Ok(ready.then_some((file_indices, indexes)))
-}
 /// Pushes the supported conjuncts into the request.
 ///
 /// The second element reports, for every input conjunct, whether `ColumnarReader`
