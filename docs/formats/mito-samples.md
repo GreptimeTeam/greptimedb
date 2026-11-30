@@ -22,7 +22,7 @@ order. Each part record contains its encoded `file_size` in bytes. The
 The samples format stores ordered groups of single-series blocks in each sample part.
 Every group owns its column chunks, exact sparse primary keys, and descriptor
 pages. The part directory locates the groups and records their ID and time bounds.
-The manifest and part header both retain version 1. Existing embedded-layout artifacts must be rebuilt.
+The manifest and part header both retain version 1. Rebuild artifacts written with the earlier embedded or unframed grouped layouts.
 
 Samples store nullable Float64 and native histogram fields, timestamps, sequences,
 and operation types in single-series blocks bounded by rows and decoded bytes.
@@ -102,11 +102,11 @@ the manifest.
 16-byte header
 group 0:
   column chunks in block order
-  exact keys with checksums
+  framed exact keys
   descriptor leaves and optional internal root
 group 1 ... group N-1 (same layout)
 directory (108 bytes per group, in file order)
-24-byte footer
+16-byte footer
 ```
 
 All fixed-width numbers are little-endian, without alignment padding. Byte ranges
@@ -179,59 +179,40 @@ decision; it is not merely a writer option in this version.
 
 ### Payload reference
 
-Every stored column and metadata page uses the same 32-byte reference layout as
-the series format:
+Every stored column and metadata page uses a 24-byte reference:
 
 | Field | Bytes | Meaning |
 | --- | ---: | --- |
 | Offset | 8 | Absolute location of stored bytes |
 | Stored length | 4 | Bytes to fetch |
 | Decoded length | 4 | Bytes after decompression, before column/page decoding |
-| Checksum | 8 | XXH64 of stored bytes, seed zero |
 | Encoding ID | 2 | Sample column or metadata encoding, according to context |
 | Compression ID | 2 | Compression of the encoded bytes |
 | Reserved | 4 | Zero |
 
 Lengths are nonzero. Check `offset + stored_length` for u64 overflow before
 checking the enclosing area. u32 payload lengths do not limit the part or its
-offsets to 4 GiB. Verify the checksum before decompression; require exactly the
+offsets to 4 GiB. Require exactly the
 declared decoded length, with bounded output even if a codec frame claims more.
-Checksums detect accidental corruption, not malicious modification.
+
 
 ### Key area
 
-The exact series keys occupy their own region between the column payloads and the
-metadata pages: `[payload_end, key_end)`. Keys are written back to back with no
-padding and no alignment, in block order, and every block of one series shares one
-copy of that series' key. The area therefore holds exactly one key per distinct
-series of the group, ordered by exact key. A descriptor's key reference is unique per
-series, ordered, and disjoint from every other series' copy, which is why an equal
-reference means "the same exact series" without reading the bytes.
+Each group concatenates one copy of each distinct key in block order. A descriptor
+addresses this logical stream relative to `payload_end`: subtract `payload_end`
+from the descriptor offset to locate its first byte. Check its nonzero length
+against `logical_key_end`. One key can span multiple frames.
 
-A key's length is bounded by the part, not by a page or a chunk. Version 1 puts no
-page inside the key area, so one key may be far longer than the 65,536-byte page
-limit; the `u32` length in a descriptor is validated against `key_end`, so a
-corrupt length can never address bytes outside the part.
+Split the stream into 65,536-byte frames with a possibly shorter final frame.
+The physical key area starts at `payload_end` with one little-endian u32 stored
+length per frame, followed by their stored bytes. The directory length is `4 * ceil(logical_bytes / 65536)`. A frame whose stored
+length equals its decoded length is raw. A shorter frame uses Zstd level 1.
+The frame lengths must exactly cover the physical area ending at `key_end`.
 
-Each copy is `[key bytes][checksum]`, where the checksum is the u64 XXH64 of those
-key bytes with seed zero, stored little-endian. A reference's `length` counts the key
-bytes only, so the checksum is always the eight bytes after `offset + length` and is
-never part of what the reference names. There is no per-key compression and no other
-framing: the key bytes between them are stored exactly as the SST encodes them, and
-their own primary-key framing (a fixed reserved prefix plus dense or sparse label
-encoding) is what decodes them. The checksum is what protects them. A key previously
-sat inside a metadata page, whose stored bytes the page reference already checksummed;
-without a per-key checksum, flipping one label byte would keep the framing and the
-`(table_id, tsid)` prefix valid and silently attribute the block's rows to another
-series.
-
-Reading stays lazy. A reader reads only the byte ranges of the keys of the blocks a
-request selects, at most once per series in each group, and validates a fetched key's checksum, its
-framing, and its `(table_id, tsid)` prefix against the descriptor that referenced it. A
-reference is rejected as soon as its descriptor is decoded — before any row is emitted
-— when it starts before `payload_end`, when `offset + length + 8` exceeds `key_end`,
-when the length is zero, or when two consecutive descriptors of one group that do not
-name one series overlap.
+The samples writer and reader extract the fixed-width ID prefix and treat the
+remaining bytes as opaque. The reader checks that the ID matches the descriptor
+and compares full bytes for equality and ordering. It loads only frames needed
+for selected keys and reuses the current frame across consecutive keys.
 
 A key reference is an offset into one group's key area, so the references of two groups
 are unrelated numbers and are never compared. Whether one exact series continues in
@@ -256,23 +237,23 @@ in version 1; finish the current group before a third level would be needed.
 
 As in the series format, the entire page, including its kind and count, is encoded
 and independently compressed. The reference in the parent or group directory entry supplies
-its storage location, lengths, checksum, and codecs. There is no separate stored
+its storage location, lengths, and codecs. There is no separate stored
 page header. Decoded pages begin with `kind: u32` and `entry_count: u64`:
 
 ```text
 Leaf (kind 0):                     Internal root (kind 1):
   kind                 u32          kind                 u32
   entry_count          u64          entry_count          u64
-  block descriptor 0                page reference 0     72 bytes
+  block descriptor 0                page reference 0     64 bytes
   ...                               ...
-  block descriptor N-1              page reference N-1   72 bytes
+  block descriptor N-1              page reference N-1   64 bytes
 ```
 
 Pages are nonempty and limited to 65,536 decoded bytes, including the 12-byte
 prefix. Descriptors never straddle pages, and every descriptor is fixed-width because
 the key it names is not stored in it. The writer requires the 12-byte leaf prefix and
 one descriptor to fit in a configured page, which for the 1,024-field maximum is
-`12 + 56 + 44 * 1,027 = 45,256` decoded bytes. The page limit is a bound on
+`12 + 56 + 36 * 1,027 = 37,040` decoded bytes. The page limit is a bound on
 descriptors only: it no longer bounds the length of a series key.
 
 #### Block descriptor
@@ -288,7 +269,7 @@ descriptors only: it no longer bounds the length of a series key.
 | Block ordinal | 8 | Per-identifier ordinal across the artifact |
 | Row count | 4 | Nonzero, subject to decoded-block limits |
 | Column count | 4 | Number of following column descriptors |
-| Column descriptors | 44 each | Defined below |
+| Column descriptors | 36 each | Defined below |
 
 The fixed prefix is 56 bytes and does not depend on the key: `4 table ID + 8 TSID +
 8 key offset + 4 key length + 8 minimum timestamp + 8 maximum timestamp + 8 ordinal +
@@ -305,7 +286,7 @@ Each column descriptor is:
 | --- | ---: | --- |
 | Role | 4 | 1 timestamp, 2 sequence, 3 operation type, 4 value field |
 | Column ID | 4 | Timestamp/field physical ID; zero for sequence/operation |
-| Payload reference | 32 | Independently stored chunk |
+| Payload reference | 24 | Independently stored chunk |
 | Null count | 4 | Number of null rows |
 
 Role and column ID together identify a chunk. The role namespace avoids reserving
@@ -316,9 +297,9 @@ all rows null is omitted and synthesized as null by the reader; present value
 chunks have `null_count < row_count`. No value statistics are stored.
 
 A block with `P` present fields has `C = 3 + P` chunks and a descriptor of
-`56 + 44 * C` bytes, whatever its key's length. For one present field that is
-`56 + 44 * 4 = 232` bytes; at the 1,024-field maximum it is `56 + 44 * 1,027 = 45,244`
-bytes, and the 12-byte leaf prefix makes that `45,256`. Key length is therefore not
+`56 + 36 * C` bytes, whatever its key's length. For one present field that is
+`56 + 36 * 4 = 200` bytes; at the 1,024-field maximum it is `56 + 36 * 1,027 = 37,028`
+bytes, and the 12-byte leaf prefix makes that `37,040`. Key length is therefore not
 part of any page budget: a part whose exact key is far longer than a page produces the
 same descriptors, and the earlier `base + key_length` ceiling — 65,344 bytes with no
 value field, 65,300 with one, and 20,288 at the 1,024-field maximum — no longer
@@ -328,7 +309,7 @@ inline block header or block-wide compression.
 
 #### Page reference and time bounds
 
-Samples extend the series format's reference with two timestamp bounds:
+A page reference carries coarse series bounds, two timestamp bounds, and a payload reference:
 
 | Field | Bytes | Meaning |
 | --- | ---: | --- |
@@ -336,9 +317,9 @@ Samples extend the series format's reference with two timestamp bounds:
 | Last table ID; last TSID | 4 + 8 | Inclusive last identifier |
 | Minimum timestamp | 8 | Minimum over all descendant blocks |
 | Maximum timestamp | 8 | Maximum over all descendant blocks |
-| Payload reference | 32 | Location and codecs of the child page |
+| Payload reference | 24 | Location and codecs of the child page |
 
-The reference is 72 bytes. Compare identifiers as integer pairs, not as serialized
+The reference is 64 bytes. Compare identifiers as integer pairs, not as serialized
 little-endian bytes. Time bounds use the manifest unit. The time range is an
 envelope over all identifiers in the page; it need not describe the first or last
 identifier alone. This can admit extra reads, but cannot exclude matching rows.
@@ -353,10 +334,10 @@ and time bounds against its reference. At depth 2 all children must be leaves;
 reject an internal child. Child byte ranges are ordered, disjoint, within the
 metadata area, and precede the parent. The root ends at the boundary with the next group or the directory.
 
-An internal root has `12 + 72 * N` decoded bytes, so it holds at most
-`floor((65536 - 12) / 72) = 910` leaf references. The writer must account for the
+An internal root has `12 + 64 * N` decoded bytes, so it holds at most
+`floor((65536 - 12) / 64) = 1,023` leaf references. The writer must account for the
 next descriptor's leaf placement before writing its block. If the descriptor
-would require a 911th leaf, finish this group and start the block in a new group.
+would require a 1,024th leaf, finish this group and start the block in a new group.
 
 #### Navigation and equal-timestamp example
 
@@ -407,15 +388,16 @@ are those of its root. Exact keys stay within the group.
 
 | Field | Bytes | Meaning |
 | --- | ---: | --- |
-| Root page reference | 72 | Inclusive coarse ID and timestamp bounds, location, lengths, checksum and codecs |
+| Root page reference | 64 | Inclusive coarse ID and timestamp bounds, location, lengths and codecs |
 | Index depth | 4 | 1 for a leaf root, 2 for an internal root |
 | `payload_end` | 8 | End of column chunks and start of exact keys |
 | `key_end` | 8 | End of exact keys and start of pages |
+| `logical_key_end` | 8 | `payload_end` plus decoded key bytes |
 | Row count | 8 | Total rows in the group |
 | Block count | 8 | Total blocks in the group |
 
-The footer contains the eight ASCII bytes `NARTGRP1`, directory length (u64),
-and XXH64 of the directory bytes (u64, seed zero). The object size locates the
+The footer contains the eight ASCII bytes `NARTGRP1`, and the directory length (u64)
+in little-endian order. The object size locates the
 footer. The directory is nonempty, a multiple of 108 bytes and at most 8 MiB.
 The first group starts at offset 16. Each root ends at the start of the next
 group, or the directory for the final group. Each group's column, key and page
@@ -423,7 +405,7 @@ references must fall within its respective area. The reader checks the combined
 group counts and bounds against the part inventory before using the directory.
 
 The default writer uses a 4 MiB budget for pending descriptors and distinct
-key bytes (including key checksums). After 3 MiB it prefers to finish at the next
+key bytes. After 3 MiB it prefers to finish at the next
 series boundary. A continuing series can span groups at the hard threshold.
 A single key and descriptor larger than the budget occupy a group on their own.
 Only directory entries survive group finalization. Parts roll at a 512 MiB
@@ -451,7 +433,7 @@ namespaces as well. Never reuse an assigned ID with a different meaning.
 | Compression | 1 | Zstd frame |
 
 Encode first, then compress each chunk/page independently. The default writer
-tries Zstd level 3 and chooses it only if strictly smaller than the raw encoded
+stores sample chunks of 128 bytes or less raw. For larger chunks and descriptor pages it tries Zstd level 1 and chooses it only if strictly smaller than the raw encoded
 bytes. Compression 0 requires equal stored and
 decoded lengths. Compression level is a writer choice; decoding information is
 in the frame.

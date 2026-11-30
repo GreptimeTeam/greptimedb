@@ -318,7 +318,7 @@ impl SamplesFormatReader for SamplesReader {
                     // `KeyRef` is the cache key; its fields are readable, so the map needs no
                     // ordering or hashing of the reference type itself.
                     let mut group_keys = HashMap::<(u64, u32), ExactSeriesKey>::new();
-                    let mut key_offsets = mito_codec::row_converter::SparseOffsetsCache::new();
+                    let mut frames = GroupKeyReader::default();
                     loop {
                         let page = if let Some(page) = active.take() { page } else {
                             let Some(child) = children.next() else { break; };
@@ -329,21 +329,6 @@ impl SamplesFormatReader for SamplesReader {
                             page
                         };
                         let blocks = match page.as_ref() { Page::Leaf(blocks) => blocks, Page::Internal(_) => Err(unsupported("internal child in sample depth-two tree"))? };
-                        // One merged read for the keys of this page's selected blocks: a page can
-                        // hold hundreds of short series, and one read per series would multiply
-                        // this scan's I/O by the number of series it touches.
-                        load_page_keys(
-                            reader,
-                            group.areas(),
-                            blocks,
-                            &request,
-                            ids.as_ref(),
-                            &mut group_keys,
-                            keys_reservation.as_ref(),
-                            &mut key_offsets,
-                            &mut metrics,
-                        )
-                        .await?;
                         let mut prefetched = PrefetchedBlocks::default();
                         for (block_index, block) in blocks.iter().enumerate() {
                             row_count = row_count.checked_add(u64::from(block.rows)).ok_or_else(|| invalid("samples row count overflow"))?;
@@ -374,18 +359,7 @@ impl SamplesFormatReader for SamplesReader {
                                 if let std::collections::hash_map::Entry::Vacant(slot) =
                                     group_keys.entry(key_id)
                                 {
-                                    // The page-level prefetch was refused by the memory pool, or
-                                    // this series has no copy cached for the group yet. This path
-                                    // reserves its own read before issuing it.
-                                    let key = load_block_key(
-                                        reader,
-                                        group.areas(),
-                                        block,
-                                        keys_reservation.as_ref(),
-                                        &mut key_offsets,
-                                        &mut metrics,
-                                    )
-                                    .await?;
+                                    let key = frames.key(reader, group, block, keys_reservation.as_ref(), &mut metrics).await?;
                                     slot.insert(key);
                                 }
                                 let key = group_keys
@@ -515,9 +489,6 @@ fn owns(key: &[u8], request: &SamplesReadRequest) -> bool {
 /// per-block identity allowance, so a page of short keys still fits a small scan pool.
 const KEY_ENTRY_BYTES: usize = std::mem::size_of::<ExactSeriesKey>() + BUFFER_ALIGNMENT;
 
-/// Bytes of the checksum stored after each key in the key area.
-const KEY_CHECKSUM_BYTES: usize = metadata::KEY_CHECKSUM_BYTES as usize;
-
 /// Retained bytes of one cached key: its bytes, the boxed key, and the allocator's rounding.
 fn retained_key_bytes(length: u32) -> usize {
     length as usize + KEY_ENTRY_BYTES
@@ -548,10 +519,6 @@ fn retain_boundary_key(
     Ok(())
 }
 
-/// Reserves `bytes` for a key fetch, or reports scan-memory exhaustion.
-///
-/// The reservation is taken before the read, so a pool that cannot hold the fetched key entry and
-/// the owned key it becomes fails without issuing I/O.
 fn reserve_keys(reservation: Option<&MemoryReservation>, bytes: usize) -> Result<()> {
     if let Some(reservation) = reservation {
         reservation
@@ -561,190 +528,114 @@ fn reserve_keys(reservation: Option<&MemoryReservation>, bytes: usize) -> Result
     Ok(())
 }
 
-/// Reserves `bytes` for a key fetch if the pool can pay for it.
-///
-/// A prefetch is optional: refusing it leaves the keys to [`load_block_key`], which is where an
-/// unpayable key reports exhaustion.
-fn try_reserve_keys(reservation: Option<&MemoryReservation>, bytes: usize) -> bool {
-    reservation.is_none_or(|reservation| reservation.try_grow(bytes).is_ok())
+#[derive(Default)]
+struct GroupKeyReader {
+    offsets: Vec<u64>,
+    cached: Option<(usize, bytes::Bytes)>,
 }
 
-/// Releases the transient part of a key-fetch reservation.
-///
-/// The fetched bytes and the owned keys decoded from them coexist, so the pool is charged the
-/// peak up front. Once the buffers are dropped only the owned keys remain, and the difference
-/// goes back to the pool.
-struct KeyPeak<'a> {
-    reservation: Option<&'a MemoryReservation>,
-    transient: usize,
-}
-impl Drop for KeyPeak<'_> {
-    fn drop(&mut self) {
-        if let Some(reservation) = self.reservation
-            && self.transient > 0
-        {
-            let _ = reservation.try_shrink(self.transient);
+impl GroupKeyReader {
+    async fn load_directory(
+        &mut self,
+        reader: &Reader,
+        group: &metadata::Group,
+        pool: Option<&MemoryReservation>,
+    ) -> Result<()> {
+        let logical = group.logical_key_end - group.payload_end;
+        let count = logical.div_ceil(super::key_pages::PAGE_BYTES as u64);
+        let bytes = count
+            .checked_mul(4)
+            .filter(|n| *n <= 8 * 1024 * 1024 && *n < group.key_end - group.payload_end)
+            .ok_or_else(|| invalid("invalid key frame directory size"))?;
+        reserve_keys(pool, (count as usize + 1) * 8 + bytes as usize)?;
+        let directory =
+            read_part_range(reader, group.payload_end, group.payload_end + bytes).await?;
+        let offsets =
+            super::key_pages::offsets(&directory, logical, group.payload_end..group.key_end)?;
+        if let Some(pool) = pool {
+            pool.shrink(bytes as usize);
         }
+        self.offsets = offsets;
+        Ok(())
     }
-}
 
-/// Splits one stored key entry into its key bytes after verifying the stored checksum.
-///
-/// The reference's length covers the key only, so the entry is exactly one key followed by
-/// [`KEY_CHECKSUM_BYTES`]. A flipped label byte keeps the key's framing and identifier valid, so
-/// this is the only place that notices it before the bytes attribute rows to a series.
-fn verified_key(entry: &[u8], length: u32) -> Result<&[u8]> {
-    let length = length as usize;
-    require(
-        entry.len() == length + KEY_CHECKSUM_BYTES,
-        "sample key entry length mismatch",
-    )?;
-    let (key, stored) = entry.split_at(length);
-    let stored: [u8; KEY_CHECKSUM_BYTES] = stored
-        .try_into()
-        .map_err(|_| invalid("sample key checksum framing"))?;
-    require(
-        codec::checksum(key) == u64::from_le_bytes(stored),
-        "sample key checksum mismatch",
-    )?;
-    Ok(key)
-}
-
-/// Reads one block's exact key from the group's key area.
-///
-/// The page-level prefetch serves a whole page in one read, but it is charged up front. When the
-/// scan pool cannot take that, this path reads one key at a time, so a block that fits the pool
-/// stays readable. Either way the pool is charged the same coexisting peak before any I/O: the
-/// fetched entry, whatever alignment or assembly that fetch costs, and the owned key built from
-/// it. Reading first and refusing the key afterwards would leave the bytes already fetched.
-async fn load_block_key(
-    reader: &Reader,
-    areas: Areas,
-    block: &Block,
-    reservation: Option<&MemoryReservation>,
-    offsets: &mut mito_codec::row_converter::SparseOffsetsCache,
-    metrics: &mut ColumnarReadMetrics,
-) -> Result<ExactSeriesKey> {
-    block.key.validate(areas.keys)?;
-    let retained = retained_key_bytes(block.key.length);
-    let range = block.key.offset..block.key.checksum_end()?;
-    let ranges = std::slice::from_ref(&range);
-    let peak = fetch_peak(ranges) + retained;
-    reserve_keys(reservation, peak)?;
-    let _peak = KeyPeak {
-        reservation,
-        transient: peak - retained,
-    };
-    let mut fetched = fetch_ranges(reader, ranges, metrics).await?;
-    let entry = fetched
-        .pop()
-        .ok_or_else(|| invalid("missing sample key response"))?;
-    let key = ExactSeriesKey::from_sparse_key(verified_key(&entry, block.key.length)?, offsets)?;
-    // A key that parses but claims another identifier is a malformed reference: ownership would
-    // silently point at the wrong series.
-    require(
-        key.id() == block.id,
-        "sample block series key disagrees with its identifier",
-    )?;
-    Ok(key)
-}
-
-/// Peak bytes [`fetch_ranges`] can hold at once while serving `ranges`.
-///
-/// The merge rule bounds one read, not a whole fetch: every merged range comes back as its own
-/// buffer and all of them are live together. With the aligned cache, the aligned copies and any
-/// range assembled from several of them coexist as well.
-fn fetch_peak(ranges: &[std::ops::Range<u64>]) -> usize {
-    merge_read_ranges(ranges)
-        .iter()
-        .map(|r| (r.end - r.start) as usize)
-        .sum()
-}
-
-/// Fetches the exact keys of the blocks of one metadata page that survive coarse selection.
-///
-/// A descriptor only references its key, so identity never costs a copy per row or per block
-/// descriptor. Keys are read only for selected blocks and at most once per series, and the
-/// selected blocks of a page are merged into runs bounded by [`MAX_READ_BYTES`], so a page of
-/// many short series costs one read rather than one per series.
-///
-/// The pool is charged the coexisting peak before the read - the fetched or aligned and assembled
-/// bytes plus the owned keys decoded from them - and shrunk back to the retained keys afterwards.
-/// A pool that cannot pay the aligned peak is asked for the unbuffered one, then for a narrower
-/// window; the keys left out are read one at a time, which is where a key that does not fit at all
-/// reports exhaustion. Reading first and refusing the key afterwards would leave the bytes already
-/// fetched.
-#[allow(clippy::too_many_arguments)]
-async fn load_page_keys(
-    reader: &Reader,
-    areas: Areas,
-    blocks: &[Block],
-    request: &SamplesReadRequest,
-    ids: Option<&BTreeSet<MetricSeriesId>>,
-    keys: &mut HashMap<(u64, u32), ExactSeriesKey>,
-    reservation: Option<&MemoryReservation>,
-    offsets: &mut mito_codec::row_converter::SparseOffsetsCache,
-    metrics: &mut ColumnarReadMetrics,
-) -> Result<()> {
-    // Selected blocks whose key is not cached yet, one per reference: blocks of one series
-    // share a copy, and blocks are ordered by series, so the references increase.
-    let mut wanted: Vec<&Block> = Vec::new();
-    for block in blocks {
-        if !matches(block.bounds(), request, ids)
-            || keys.contains_key(&(block.key.offset, block.key.length))
-        {
-            continue;
+    async fn key(
+        &mut self,
+        reader: &Reader,
+        group: &metadata::Group,
+        block: &Block,
+        pool: Option<&MemoryReservation>,
+        metrics: &mut ColumnarReadMetrics,
+    ) -> Result<ExactSeriesKey> {
+        use super::key_pages::PAGE_BYTES;
+        block.key.validate(group.keys())?;
+        let mut position = block.key.offset - group.payload_end;
+        let length = block.key.length as usize;
+        let spans_frames = position % PAGE_BYTES as u64 + length as u64 > PAGE_BYTES as u64;
+        let assembly_bytes = if spans_frames { length } else { 0 };
+        reserve_keys(pool, retained_key_bytes(block.key.length) + assembly_bytes)?;
+        if self.offsets.is_empty() {
+            self.load_directory(reader, group, pool).await?;
         }
-        block.key.validate(areas.keys)?;
-        if wanted.last().is_some_and(|last| last.key == block.key) {
-            continue;
+        let mut assembled = Vec::with_capacity(assembly_bytes);
+        while assembled.len() < length {
+            let index = (position / PAGE_BYTES as u64) as usize;
+            let within = (position % PAGE_BYTES as u64) as usize;
+            if self.cached.as_ref().is_none_or(|(i, _)| *i != index) {
+                if let Some((_, old)) = self.cached.take()
+                    && let Some(pool) = pool
+                {
+                    pool.shrink(old.len());
+                }
+                let range = self.offsets[index]..self.offsets[index + 1];
+                let decoded =
+                    (group.logical_key_end - group.payload_end - index as u64 * PAGE_BYTES as u64)
+                        .min(PAGE_BYTES as u64) as usize;
+                let stored = (range.end - range.start) as usize;
+                reserve_keys(
+                    pool,
+                    if stored == decoded {
+                        stored
+                    } else {
+                        stored + decoded
+                    },
+                )?;
+                let bytes = read_part_range(reader, range.start, range.end).await?;
+                *metrics.counts.entry("payload_reads").or_default() += 1;
+                *metrics.bytes.entry("fetched").or_default() += stored as u64;
+                let page = if stored == decoded {
+                    bytes
+                } else {
+                    let raw = zstd::bulk::decompress(&bytes, decoded)
+                        .map_err(|e| invalid(format!("sample key decompression: {e}")))?;
+                    require(raw.len() == decoded, "invalid decoded key frame length")?;
+                    if let Some(pool) = pool {
+                        pool.shrink(stored);
+                    }
+                    raw.into()
+                };
+                self.cached = Some((index, page));
+            }
+            let (_, page) = self
+                .cached
+                .as_ref()
+                .ok_or_else(|| invalid("missing key frame"))?;
+            let take = (length - assembled.len()).min(page.len() - within);
+            let slice = &page[within..within + take];
+            if !spans_frames {
+                return ExactSeriesKey::from_prevalidated_sparse_key(slice)
+                    .ok_or_else(|| invalid("truncated sample key prefix"));
+            }
+            assembled.extend_from_slice(slice);
+            position += take as u64;
         }
-        wanted.push(block);
-    }
-    if wanted.is_empty() {
-        return Ok(());
-    }
-    let mut window = wanted.len();
-    let mut attempt = None;
-    while window > 0 {
-        let selected = &wanted[..window];
-        let ranges = selected
-            .iter()
-            .map(|block| Ok(block.key.offset..block.key.checksum_end()?))
-            .collect::<Result<Vec<_>>>()?;
-        let retained = selected
-            .iter()
-            .map(|block| retained_key_bytes(block.key.length))
-            .sum::<usize>();
-        let peak = fetch_peak(&ranges) + retained;
-        if try_reserve_keys(reservation, peak) {
-            attempt = Some((peak, retained, ranges));
-            break;
+        let key = ExactSeriesKey::from_prevalidated_sparse_key(&assembled)
+            .ok_or_else(|| invalid("truncated sample key prefix"))?;
+        if let Some(pool) = pool {
+            pool.shrink(length);
         }
-        // Halve the window rather than give up: the keys left out keep their own, smaller,
-        // on-demand reservation.
-        window /= 2;
+        Ok(key)
     }
-    let Some((peak, retained, ranges)) = attempt else {
-        return Ok(());
-    };
-    let _peak = KeyPeak {
-        reservation,
-        transient: peak - retained,
-    };
-    let fetched = fetch_ranges(reader, &ranges, metrics).await?;
-    for (block, entry) in wanted.iter().take(window).zip(fetched) {
-        let key =
-            ExactSeriesKey::from_sparse_key(verified_key(&entry, block.key.length)?, offsets)?;
-        // A key that parses but claims another identifier is a malformed reference: ownership
-        // would silently point at the wrong series.
-        require(
-            key.id() == block.id,
-            "sample block series key disagrees with its identifier",
-        )?;
-        keys.insert((block.key.offset, block.key.length), key);
-    }
-    Ok(())
 }
 
 /// Bounds-only pruning. Selection itself is exact and decided by [`owns`].

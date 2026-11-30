@@ -34,7 +34,6 @@ use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder, RegionMetadataR
 use crate::series_index::format::{SamplesBatch, SamplesReadRequest};
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::samples::ColumnarSamplesFormat;
-use crate::series_index::samples::codec;
 use crate::series_index::samples::metadata::{self, Group, KeyRef, Page, PayloadReference};
 use crate::series_index::{TABLE_ID_COLUMN, TSID_COLUMN};
 use crate::sst::file::FileHandle;
@@ -158,26 +157,18 @@ async fn key_longer_than_one_page_round_trips() {
     let reference = blocks[0].key;
     assert_eq!(reference.offset, trailer.payload_end);
     assert_eq!(reference.length as usize, key.len());
-    // One copy is the key plus its stored checksum, which the reference does not count.
+    let bytes = super::logical_key_area(&trailer, &bytes);
     assert_eq!(
-        trailer.key_end - trailer.payload_end,
-        key.len() as u64 + metadata::KEY_CHECKSUM_BYTES
+        trailer.logical_key_end - trailer.payload_end,
+        key.len() as u64
     );
     assert_eq!(
         key.as_slice(),
         &bytes[reference.offset as usize..reference.end().unwrap() as usize]
     );
-    assert_eq!(
-        codec::checksum(key.as_slice()),
-        u64::from_le_bytes(
-            bytes[reference.end().unwrap() as usize..reference.checksum_end().unwrap() as usize]
-                .try_into()
-                .unwrap()
-        )
-    );
     // A key longer than a page still leaves a descriptor far below the page limit.
     assert_eq!(
-        56 + 44 * 4,
+        56 + 36 * 4,
         metadata::descriptor_bytes(blocks[0].columns.len())
     );
     assert!(metadata::descriptor_bytes(blocks[0].columns.len()) + 12 < 65_536 / 2);
@@ -222,13 +213,13 @@ async fn many_fields_round_trip_a_key_past_the_old_ceiling() {
         panic!("one leaf page holds the fixture")
     };
     assert_eq!(
-        56 + 44 * 1027,
+        56 + 36 * 1027,
         metadata::descriptor_bytes(blocks[0].columns.len())
     );
     assert_eq!(3 + 1024, blocks[0].columns.len());
     assert_eq!(
-        trailer.key_end - trailer.payload_end,
-        key.len() as u64 + metadata::KEY_CHECKSUM_BYTES
+        trailer.logical_key_end - trailer.payload_end,
+        key.len() as u64
     );
 }
 
@@ -302,7 +293,6 @@ async fn corrupt_key_reference_is_rejected_before_rows() {
         offset: start as u64,
         stored: encoded.len() as u32,
         decoded: encoded.len() as u32,
-        checksum: codec::checksum(&encoded),
         encoding: 1,
         compression: 0,
     };
@@ -371,6 +361,7 @@ async fn colliding_series_keep_their_own_exact_keys() {
     let Page::Leaf(blocks) = page else {
         panic!("one leaf page holds the fixture")
     };
+    let bytes = super::logical_key_area(&trailer, &bytes);
     assert_eq!(2, blocks.len());
     assert_eq!(first_key.id(), blocks[0].id);
     assert_eq!(partner_key.id(), blocks[0].id);
@@ -378,8 +369,8 @@ async fn colliding_series_keep_their_own_exact_keys() {
     assert!(blocks[0].key.end().unwrap() <= blocks[1].key.offset);
     assert_eq!(trailer.payload_end, blocks[0].key.offset);
     assert_eq!(
-        first.len() + partner.len() + 2 * metadata::KEY_CHECKSUM_BYTES as usize,
-        (trailer.key_end - trailer.payload_end) as usize
+        first.len() + partner.len(),
+        (trailer.logical_key_end - trailer.payload_end) as usize
     );
     assert_eq!(
         first.as_slice(),
@@ -432,7 +423,7 @@ async fn key_area_traffic(
     for (_, range) in reads.iter() {
         let start = range.offset();
         let end = start + range.size().unwrap();
-        if start < end && start >= area.start && end <= area.end {
+        if start < end && start >= area.start && end <= trailer.key_end {
             count += 1;
             bytes += end - start;
         }
@@ -461,21 +452,13 @@ async fn key_reads_are_merged_per_page() {
         &[super::batch(&meta, &input, false)],
     )
     .await;
-    let key_len = new_sparse_primary_key(&["a", "b"], &meta, 1, 0).len() as u64
-        + metadata::KEY_CHECKSUM_BYTES;
+    let key_len = new_sparse_primary_key(&["a", "b"], &meta, 1, 0).len() as u64;
     let (reads, bytes, rows) =
         key_area_traffic(&store, &format, &handle, request(&[TABLE_ID_COLUMN])).await;
     assert_eq!(260, rows);
-    // Every selected key is fetched exactly once: no duplicate bytes, no whole-area read.
-    assert_eq!(260 * key_len, bytes, "key bytes fetched");
-    // One read for the whole page: before the keys of a page were merged, this scan issued one
-    // key-area read per series (260 of them, about 30 bytes each).
-    assert_eq!(
-        1, reads,
-        "{reads} key-area reads for 260 series is per-series amplification"
-    );
-
-    // Selection stays lazy: two series cost a bounded read, not the whole area.
+    assert!(bytes < 260 * key_len);
+    assert_eq!(reads, 2, "one directory and one compressed frame");
+    let all_bytes = bytes;
     let mut query = request(&[TABLE_ID_COLUMN]);
     query.keys = Some(BTreeSet::from([
         exact(&meta, &["a", "b"], 1, 0),
@@ -483,14 +466,8 @@ async fn key_reads_are_merged_per_page() {
     ]));
     let (reads, bytes, rows) = key_area_traffic(&store, &format, &handle, query).await;
     assert_eq!(2, rows);
-    // The two keys are ~8 KiB apart, past the 4 KiB gap the reader is allowed to over-read, so
-    // they stay two bounded reads rather than one whole-area read.
-    assert_eq!(2, reads, "{reads} key-area reads for two selected series");
-    assert_eq!(
-        2 * key_len,
-        bytes,
-        "{bytes} bytes for two keys means the whole key area was read"
-    );
+    assert_eq!(reads, 2);
+    assert_eq!(bytes, all_bytes, "both keys share the same frame");
 }
 
 /// A key area whose bytes disagree with the descriptor that references them is a corrupt part.
@@ -510,23 +487,10 @@ async fn key_bytes_that_disagree_with_the_descriptor_are_rejected() {
         &[keyed_batch(&meta, &[key], &[100], false)],
     )
     .await;
-    let (manifest, trailer, page, mut bytes) = root_page(&store, &handle).await;
-    let Page::Leaf(blocks) = page else {
-        panic!("one leaf page holds the fixture")
-    };
-    let reference = blocks[0].key;
-    assert_eq!(reference.offset, trailer.payload_end);
-    // The canonical sparse prefix is `[column id 0..4][table_id marker 4][table_id 5..9]`
-    // `[tsid column id 9..13][tsid marker 13][tsid 14..22]`, then the labels. Byte 16 is in the
-    // middle of the tsid value, so the framing still parses and only the identifier changes.
-    bytes[reference.offset as usize + 16] ^= 1;
-    // Repair the stored checksum: this test is about the key disagreeing with its descriptor, not
-    // about the bytes being corrupted, so the checksum must not be what rejects the part.
-    let sum = codec::checksum(&bytes[reference.offset as usize..reference.end().unwrap() as usize]);
-    let checksum_start = reference.end().unwrap() as usize;
-    bytes[checksum_start..reference.checksum_end().unwrap() as usize]
-        .copy_from_slice(&sum.to_le_bytes());
-    store.write(&manifest.part_path(0), bytes).await.unwrap();
+    let handle = edit_keys(&store, handle, 0, |bytes, blocks| {
+        bytes[blocks[0].key.offset as usize + 16] ^= 1;
+    })
+    .await;
     let reader = format.reader(store, handle).await.unwrap();
     let mut stream = reader.read(request(&[TABLE_ID_COLUMN])).unwrap();
     let error = stream
@@ -565,6 +529,33 @@ async fn part_root(store: &ObjectStore, handle: &FileHandle, part: u32) -> (Grou
     (trailer, page, bytes)
 }
 
+async fn edit_keys(
+    store: &ObjectStore,
+    handle: FileHandle,
+    part: u32,
+    edit: impl FnOnce(&mut [u8], &[metadata::Block]),
+) -> FileHandle {
+    let manifest = super::manifest(store, &handle).await;
+    let (mut group, page, bytes) = part_root(store, &handle, part).await;
+    let Page::Leaf(blocks) = page else {
+        panic!("expected leaf")
+    };
+    let mut logical = super::logical_key_area(&group, &bytes);
+    edit(&mut logical, &blocks);
+    let mut replacement = bytes[..group.payload_end as usize].to_vec();
+    let keys = &logical[group.payload_end as usize..];
+    for frame in keys.chunks(crate::series_index::samples::key_pages::PAGE_BYTES) {
+        replacement.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+    }
+    replacement.extend_from_slice(keys);
+    let old = group.key_end as usize;
+    group.key_end = replacement.len() as u64;
+    replacement.extend_from_slice(&bytes[old..group.root.payload.end().unwrap() as usize]);
+    group.root.payload.offset = group.key_end;
+    replacement.extend(metadata::encode_directory(&[group]));
+    super::rewrite_numbered_part(store, handle, manifest, part, replacement).await
+}
+
 /// Rewrites the two stored key entries of a two-series part in place.
 ///
 /// The descriptors stay untouched and the part keeps its length, so whatever rejects the part
@@ -573,16 +564,13 @@ async fn rewrite_entries(
     store: &ObjectStore,
     handle: FileHandle,
     edit: impl FnOnce(&mut [u8], [std::ops::Range<usize>; 2]),
-) {
-    let (manifest, _, page, mut bytes) = root_page(store, &handle).await;
-    let Page::Leaf(blocks) = page else {
-        panic!("one leaf page holds the fixture")
-    };
-    assert_eq!(2, blocks.len(), "the fixture holds two series");
-    let entries = [&blocks[0].key, &blocks[1].key]
-        .map(|reference| reference.offset as usize..reference.checksum_end().unwrap() as usize);
-    edit(&mut bytes, entries);
-    store.write(&manifest.part_path(0), bytes).await.unwrap();
+) -> FileHandle {
+    edit_keys(store, handle, 0, |bytes, blocks| {
+        let entries =
+            [&blocks[0].key, &blocks[1].key].map(|r| r.offset as usize..r.end().unwrap() as usize);
+        edit(bytes, entries);
+    })
+    .await
 }
 
 /// One query's key-area reads - `(reads, bytes)` - and row count, run through a recording layer.
@@ -627,7 +615,7 @@ async fn recorded_key_area_reads(
     for (_, range) in reads.iter() {
         let start = range.offset();
         let end = start + range.size().unwrap();
-        if start < end && start < area.end && end > area.start {
+        if start < end && start < trailer.key_end && end > area.start {
             count += 1;
             bytes += end - start;
         }
@@ -752,62 +740,6 @@ async fn equal_key_references_across_parts_are_different_series() {
     );
 }
 
-/// A label byte is not covered by the key's own framing, so only a stored checksum protects it.
-///
-/// Flipping one byte of a label value keeps the sparse framing and the reserved `(table_id, tsid)`
-/// prefix valid, so the key still parses and still claims the descriptor's identifier. Without a
-/// per-key checksum the block's rows would be attributed to another series and returned as a
-/// perfectly ordinary batch.
-#[tokio::test]
-async fn corrupted_label_byte_is_rejected() {
-    let store = store();
-    let meta = super::metadata();
-    let format = ColumnarSamplesFormat::default();
-    let key = new_sparse_primary_key(&["host-000001", "z"], &meta, 1, 7);
-    let handle = build(
-        &format,
-        &store,
-        meta.clone(),
-        &[keyed_batch(
-            &meta,
-            std::slice::from_ref(&key),
-            &[100],
-            false,
-        )],
-    )
-    .await;
-    let (manifest, trailer, page, mut bytes) = root_page(&store, &handle).await;
-    let Page::Leaf(blocks) = page else {
-        panic!("one leaf page holds the fixture")
-    };
-    let reference = blocks[0].key;
-    assert_eq!(reference.offset, trailer.payload_end);
-    // Find a label byte whose flip keeps the key well framed and under the same identifier.
-    let mut offsets = mito_codec::row_converter::SparseOffsetsCache::new();
-    let position = (22..key.len())
-        .rev()
-        .find(|position| {
-            let mut candidate = key.clone();
-            candidate[*position] ^= 1;
-            ExactSeriesKey::from_sparse_key(&candidate, &mut offsets)
-                .is_ok_and(|decoded| decoded.id() == blocks[0].id)
-        })
-        .expect("a label byte whose flip keeps the key valid");
-    bytes[reference.offset as usize + position] ^= 1;
-    store.write(&manifest.part_path(0), bytes).await.unwrap();
-    let reader = format.reader(store, handle).await.unwrap();
-    let error = reader
-        .read(request(&[TABLE_ID_COLUMN]))
-        .unwrap()
-        .try_next()
-        .await
-        .expect_err("a rewritten label must not silently name another series");
-    assert!(
-        error.to_string().contains("sample key checksum mismatch"),
-        "unexpected error: {error}"
-    );
-}
-
 /// References can be ordered and disjoint while the keys they point at are reversed.
 ///
 /// The structural check only sees descriptor fields, so an increasing reference holding a smaller
@@ -833,9 +765,9 @@ async fn reversed_exact_keys_under_ordered_references_are_rejected() {
         )],
     )
     .await;
-    // Swapping whole entries keeps both references, both checksums, and both lengths valid: the
+    // Swapping whole entries keeps both references and lengths valid: the
     // only thing wrong is that the first block is now the larger key.
-    rewrite_entries(&store, handle.clone(), |bytes, [left, right]| {
+    let handle = rewrite_entries(&store, handle, |bytes, [left, right]| {
         let left_entry = bytes[left.clone()].to_vec();
         bytes.copy_within(right.clone(), left.start);
         bytes[right].copy_from_slice(&left_entry);
@@ -882,13 +814,10 @@ async fn repeated_exact_key_under_new_reference_must_continue() {
         )],
     )
     .await;
-    // The second entry becomes a second copy of the first series' key, with a valid checksum.
-    rewrite_entries(&store, handle.clone(), |bytes, [left, right]| {
-        let key = bytes[left.start..left.end - metadata::KEY_CHECKSUM_BYTES as usize].to_vec();
-        let sum = codec::checksum(&key);
-        bytes[right.start..right.end - metadata::KEY_CHECKSUM_BYTES as usize].copy_from_slice(&key);
-        bytes[right.end - metadata::KEY_CHECKSUM_BYTES as usize..right.end]
-            .copy_from_slice(&sum.to_le_bytes());
+    // The second entry becomes a second copy of the first series' key.
+    let handle = rewrite_entries(&store, handle, |bytes, [left, right]| {
+        let key = bytes[left.start..left.end].to_vec();
+        bytes[right].copy_from_slice(&key);
     })
     .await;
     let reader = format.reader(store, handle).await.unwrap();
@@ -960,7 +889,7 @@ async fn cross_rollover_accounting(part_bytes: u64) -> ((u64, u64, u64, usize), 
     let meta = super::metadata();
     let label = "x".repeat(512);
     let key = new_sparse_primary_key(&[label.as_str(), "z"], &meta, 1, 7);
-    let copy_bytes = key.len() as u64 + metadata::KEY_CHECKSUM_BYTES;
+    let copy_bytes = key.len() as u64;
     let format = ColumnarSamplesFormat {
         block_rows: 1,
         part_bytes,
@@ -1184,7 +1113,7 @@ impl object_store::layers::mock::Read for PeekingRead {
 }
 
 #[tokio::test]
-async fn per_key_fallback_reserves_fetch_and_retained_key() {
+async fn key_frame_reads_reserve_fetch_and_retained_keys() {
     use crate::series_index::format::SamplesFormatReader;
     use crate::series_index::samples::reader;
     use datafusion::execution::memory_pool::MemoryPool;
@@ -1193,8 +1122,7 @@ async fn per_key_fallback_reserves_fetch_and_retained_key() {
     let store = store();
     let meta = super::metadata();
     let format = ColumnarSamplesFormat::default();
-    // Long keys keep the window's peak well above the pool while a single key still fits it, so
-    // the window is halved and the leftover keys take the per-key path.
+    // All keys share one compressed frame. The pool holds its decoded bytes and retained keys.
     let label = "x".repeat(1000);
     let rows = 20u64;
     let keys = (0..rows)
@@ -1213,7 +1141,7 @@ async fn per_key_fallback_reserves_fetch_and_retained_key() {
     let area = trailer.keys();
     // What the reader charges for one retained key, plus room for one block's payload buffers.
     let entry = std::mem::size_of::<ExactSeriesKey>() + 64;
-    let limit = rows as usize * (key_len + entry) + 8 * 1024;
+    let limit = rows as usize * (2 * key_len + entry) + 8 * 1024;
     let pool = Arc::new(WatchingPool::new(limit));
     let reads = Arc::new(Mutex::new(Vec::new()));
     let observed = reads.clone();
@@ -1253,13 +1181,13 @@ async fn per_key_fallback_reserves_fetch_and_retained_key() {
         .unwrap()
         .iter()
         .filter(|(path, start, length, _)| {
-            path.ends_with(".samples") && *start < area.end && *start + *length > area.start
+            path.ends_with(".samples") && *start < trailer.key_end && *start + *length > area.start
         })
         .cloned()
         .collect::<Vec<_>>();
     assert!(
         key_reads.len() > 1,
-        "{} key-area reads means the leftover keys never took the per-key path",
+        "expected directory and frame reads, observed {}",
         key_reads.len()
     );
     for (_, start, length, reserved) in &key_reads {
@@ -1298,7 +1226,7 @@ async fn per_key_fallback_reserves_fetch_and_retained_key() {
         .unwrap()
         .iter()
         .filter(|(path, start, length, _)| {
-            path.ends_with(".samples") && *start < area.end && *start + *length > area.start
+            path.ends_with(".samples") && *start < trailer.key_end && *start + *length > area.start
         })
         .count();
     assert_eq!(
@@ -1397,20 +1325,17 @@ async fn skipped_block_does_not_hide_reversed_keys() {
         )],
     )
     .await;
-    // Swapping the first and last series' stored entries keeps both checksums and identifiers
+    // Swapping the first and last series' stored entries keeps both identifiers
     // valid; only the order of the two keys the request loads is wrong. The middle block is
     // outside the requested time range, so its key is never read.
-    let (manifest, _, page, mut bytes) = root_page(&store, &handle).await;
-    let Page::Leaf(blocks) = page else {
-        panic!("one leaf page holds the fixture")
-    };
-    assert_eq!(3, blocks.len());
-    let entries = [&blocks[0].key, &blocks[2].key]
-        .map(|reference| reference.offset as usize..reference.checksum_end().unwrap() as usize);
-    let first_entry = bytes[entries[0].clone()].to_vec();
-    bytes.copy_within(entries[1].clone(), entries[0].start);
-    bytes[entries[1].clone()].copy_from_slice(&first_entry);
-    store.write(&manifest.part_path(0), bytes).await.unwrap();
+    let handle = edit_keys(&store, handle, 0, |bytes, blocks| {
+        let entries = [&blocks[0].key, &blocks[2].key]
+            .map(|reference| reference.offset as usize..reference.end().unwrap() as usize);
+        let first_entry = bytes[entries[0].clone()].to_vec();
+        bytes.copy_within(entries[1].clone(), entries[0].start);
+        bytes[entries[1].clone()].copy_from_slice(&first_entry);
+    })
+    .await;
     let reader = format.reader(store, handle).await.unwrap();
     let mut query = request(&[TABLE_ID_COLUMN, TSID_COLUMN, "ts"]);
     query.end = Some(1_000);
@@ -1467,18 +1392,11 @@ async fn pruned_block_does_not_hide_the_boundary_key() {
     // two loaded keys are reversed while everything else about the part stays valid.
     let smaller = new_sparse_primary_key(&["host-000000", "z"], &meta, 1, 7);
     assert_eq!(last.len(), smaller.len());
-    let (_, page, mut bytes) = part_root(&store, &handle, 1).await;
-    let manifest = super::manifest(&store, &handle).await;
-    let Page::Leaf(blocks) = page else {
-        panic!("one leaf page holds the second part")
-    };
-    let reference = blocks[0].key;
-    let start = reference.offset as usize;
-    bytes[start..start + smaller.len()].copy_from_slice(&smaller);
-    let sum = codec::checksum(&smaller);
-    bytes[start + smaller.len()..reference.checksum_end().unwrap() as usize]
-        .copy_from_slice(&sum.to_le_bytes());
-    store.write(&manifest.part_path(1), bytes).await.unwrap();
+    let handle = edit_keys(&store, handle, 1, |bytes, blocks| {
+        let start = blocks[0].key.offset as usize;
+        bytes[start..start + smaller.len()].copy_from_slice(&smaller);
+    })
+    .await;
     let reader = format.reader(store, handle).await.unwrap();
     let mut query = request(&[TABLE_ID_COLUMN, TSID_COLUMN, "ts"]);
     query.end = Some(1_000);

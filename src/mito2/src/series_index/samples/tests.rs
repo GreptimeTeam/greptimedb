@@ -31,9 +31,7 @@ use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::RegionMetadataRef;
 use store_api::storage::FileId;
 
-use super::metadata::{
-    Bounds, FOOTER_SIZE, Group, HEADER_SIZE, KEY_CHECKSUM_BYTES, Page, PayloadReference,
-};
+use super::metadata::{Bounds, FOOTER_SIZE, Group, HEADER_SIZE, Page, PayloadReference};
 use super::*;
 use crate::series_index::columnar::codec as columnar_codec;
 use crate::series_index::format::{SamplesBatch, SamplesFormatReader, SamplesReadRequest};
@@ -259,11 +257,21 @@ async fn build(
 async fn rewrite_part(
     store: &ObjectStore,
     handle: FileHandle,
-    mut manifest: Manifest,
+    manifest: Manifest,
     bytes: Vec<u8>,
 ) -> FileHandle {
-    manifest.files[0].file_size = bytes.len() as u64;
-    store.write(&manifest.part_path(0), bytes).await.unwrap();
+    rewrite_numbered_part(store, handle, manifest, 0, bytes).await
+}
+
+async fn rewrite_numbered_part(
+    store: &ObjectStore,
+    handle: FileHandle,
+    mut manifest: Manifest,
+    part: u32,
+    bytes: Vec<u8>,
+) -> FileHandle {
+    manifest.files[part as usize].file_size = bytes.len() as u64;
+    store.write(&manifest.part_path(part), bytes).await.unwrap();
     let json = serde_json::to_vec(&manifest).unwrap();
     let manifest_size = json.len() as u64;
     store.write(&manifest.path(), json).await.unwrap();
@@ -272,6 +280,30 @@ async fn rewrite_part(
         manifest_size,
         manifest.files.iter().map(|part| part.file_size),
     )
+}
+
+/// Return the logical bytes indexed by descriptor offsets in this fixture.
+fn logical_key_area(group: &Group, bytes: &[u8]) -> Vec<u8> {
+    let mut logical = bytes[..group.payload_end as usize].to_vec();
+    let remaining = group.logical_key_end - group.payload_end;
+    let count = remaining.div_ceil(super::key_pages::PAGE_BYTES as u64) as usize;
+    let start = group.payload_end as usize;
+    let sizes = &bytes[start..start + 4 * count];
+    let mut position = start + sizes.len();
+    for entry in sizes.chunks_exact(4) {
+        let stored = u32::from_le_bytes(entry.try_into().unwrap()) as usize;
+        let raw = &bytes[position..position + stored];
+        let decoded =
+            (group.logical_key_end as usize - logical.len()).min(super::key_pages::PAGE_BYTES);
+        if stored == decoded {
+            logical.extend_from_slice(raw);
+        } else {
+            logical.extend(zstd::bulk::decompress(raw, decoded).unwrap());
+        }
+        position += stored;
+    }
+    assert_eq!(group.key_end as usize, position);
+    logical
 }
 
 fn part_groups(bytes: &[u8]) -> Vec<Group> {
@@ -608,6 +640,7 @@ async fn long_keys_round_trip() {
     let reference = blocks[0].key;
     reference.validate(trailer.keys()).unwrap();
     let end = reference.offset + u64::from(reference.length);
+    let bytes = logical_key_area(&trailer, &bytes);
     assert_eq!(
         key.as_slice(),
         &bytes[reference.offset as usize..end as usize]
@@ -1015,7 +1048,7 @@ async fn group_pruning_preserves_colliding_keys_and_skips_unselected_ranges() {
         assert_eq!(touched, [false, true, true, false]);
     }
 
-    // Even with a valid checksum, a key area cannot start in the previous group.
+    // A key area cannot start in the previous group.
     let directory_start = groups.last().unwrap().root.payload.end().unwrap() as usize;
     let mut bad = groups;
     bad[1].payload_end = bad[0].payload_end;
@@ -1080,7 +1113,7 @@ async fn selective_reads_pin_the_artifact() {
     assert_eq!(result[0].column(0).null_count(), 1);
     // Header, footer, directory, one leaf/root, and the selected block's key from the key area. The
     // all-null projected field has no payload.
-    assert_eq!(reads.lock().unwrap().len(), 5);
+    assert_eq!(reads.lock().unwrap().len(), 6);
 }
 #[test]
 fn payload_limits_and_timestamp_envelopes() {
@@ -1113,28 +1146,21 @@ fn payload_limits_and_timestamp_envelopes() {
         max: 50,
     });
     assert_eq!((bounds.min, bounds.max), (0, 200));
-    let (mut reference, bytes) = metadata::pack(
-        &mut zstd::bulk::Compressor::new(3).unwrap(),
-        &[1, 2, 3],
-        (1u64 << 32) + 5,
-        1,
-        false,
-    )
-    .unwrap();
+    let mut compressor = zstd::bulk::Compressor::new(1).unwrap();
+    let mut scratch = Vec::new();
+    let mut bytes = vec![1, 2, 3];
+    let mut reference =
+        metadata::pack_chunk_tail(&mut compressor, &mut bytes, &mut scratch, 0, 1).unwrap();
+    reference.offset = (1u64 << 32) + 5;
     reference
         .validate(16, reference.end().unwrap(), false)
         .unwrap();
     assert_eq!(reference.unpack(&bytes).unwrap(), [1, 2, 3]);
     reference.offset = u64::MAX;
     assert!(reference.end().is_err());
-    let (mut reference, bytes) = metadata::pack(
-        &mut zstd::bulk::Compressor::new(3).unwrap(),
-        &vec![0; 1024],
-        16,
-        1,
-        false,
-    )
-    .unwrap();
+    let mut bytes = vec![0; 1024];
+    let mut reference =
+        metadata::pack_chunk_tail(&mut compressor, &mut bytes, &mut scratch, 0, 1).unwrap();
     reference.decoded = 1000;
     assert!(reference.unpack(&bytes).is_err());
 }
@@ -1198,7 +1224,7 @@ async fn malformed_framing_and_payload_corruption() {
             .await
             .is_err()
     );
-    for offset in [0, end + 72, original.len() - 8] {
+    for offset in [0, end + 64, original.len() - 8] {
         let mut bad = original.clone();
         bad[offset] ^= 3;
         store.write(&path, bad).await.unwrap();
@@ -1309,7 +1335,6 @@ async fn unknown_field_codec(store: &ObjectStore, handle: FileHandle) -> FileHan
         offset: start as u64,
         stored: encoded.len() as u32,
         decoded: encoded.len() as u32,
-        checksum: codec::checksum(&encoded),
         encoding: 1,
         compression: 0,
     };
@@ -1591,7 +1616,7 @@ async fn batches_column_io_reuses_readers_and_releases_reservations() {
         let reads = reads.lock().unwrap();
         // Each stream reads framing/root, one payload read across both blocks, and the part's
         // exact keys from the key area.
-        assert_eq!(12, reads.len());
+        assert_eq!(14, reads.len());
         assert_eq!(
             2 * part_size,
             reads
@@ -1703,7 +1728,7 @@ async fn boundary_blocks_fetch_remaining_columns_only_for_selected_rows() {
         let reads = reads.lock().unwrap();
         // Header, footer, directory, root, the selected block's key, then timestamps only. The other part
         // is pruned.
-        assert_eq!(6, reads.len());
+        assert_eq!(7, reads.len());
         reads
             .iter()
             .find(|(_, range)| range.offset() == HEADER_SIZE)
@@ -1726,7 +1751,7 @@ async fn boundary_blocks_fetch_remaining_columns_only_for_selected_rows() {
     let reads = reads.lock().unwrap();
     // Both boundary blocks read timestamps before fetching remaining columns, and each part
     // reads its own directory and keys.
-    assert_eq!(14, reads.len());
+    assert_eq!(16, reads.len());
     assert_eq!(
         Some(&timestamp_read),
         reads
@@ -1778,7 +1803,7 @@ async fn series_read_windows_are_bounded_and_gap_rows_are_not_returned() {
         // series key, so this fixture's 260 blocks fit one page where a key-carrying descriptor
         // needed two), three windows of at most 128 blocks, and one merged key read for the
         // page's selected keys.
-        assert_eq!(8, reads.len());
+        assert_eq!(9, reads.len());
         // The initial read-ahead window is the first read of block 0's first column: it starts
         // at the payload header, while the header, trailer, and page reads do not. Anchor on
         // that range rather than on an index so a reordered traversal cannot point the
@@ -1841,7 +1866,7 @@ async fn series_read_windows_are_bounded_and_gap_rows_are_not_returned() {
     assert_eq!(vec![input[0], input[2]], collect_rows(&selected));
     // The intervening series is read as a gap, but never decoded or returned: only the
     // leaf that owns both selected blocks and one payload window are fetched.
-    assert_eq!(6, reads.lock().unwrap().len());
+    assert_eq!(7, reads.lock().unwrap().len());
 
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
     // The first pool rejects read-ahead outright. The second admits the first 128-block,
@@ -1913,11 +1938,9 @@ async fn keys_are_kept_out_of_metadata_pages() {
         page.retained_size()
     );
     assert_eq!(
-        keys.iter()
-            .map(|key| key.len() as u64 + KEY_CHECKSUM_BYTES)
-            .sum::<u64>(),
-        trailer.key_end - trailer.payload_end,
-        "the key area holds one copy of each key and its checksum"
+        keys.iter().map(|key| key.len() as u64).sum::<u64>(),
+        trailer.logical_key_end - trailer.payload_end,
+        "the key area holds one copy of each key"
     );
 }
 
@@ -2606,4 +2629,46 @@ async fn histogram_reservation_releases_read_ahead() {
     assert_eq!(&values as &dyn Array, decoded.as_ref());
     drop(batches);
     assert_eq!(0, pool.reserved());
+}
+
+#[test]
+fn small_chunk_threshold_and_raw_fallback() {
+    let mut compressor = zstd::bulk::Compressor::new(1).unwrap();
+    let mut scratch = Vec::new();
+    for (input, compression) in [
+        (vec![0; 127], 0),
+        (vec![0; 128], 0),
+        (vec![0; 129], 1),
+        ((0..=128).collect(), 0),
+    ] {
+        let mut bytes = vec![42; 13];
+        bytes.extend_from_slice(&input);
+        let reference =
+            metadata::pack_chunk_tail(&mut compressor, &mut bytes, &mut scratch, 13, 1).unwrap();
+        assert_eq!(reference.compression, compression);
+        assert_eq!(&bytes[..13], &[42; 13]);
+        assert_eq!(reference.unpack(&bytes[13..]).unwrap(), input);
+    }
+}
+
+#[tokio::test]
+async fn samples_preserve_opaque_label_suffix() {
+    let meta = metadata();
+    let store = store();
+    let format = ColumnarSamplesFormat::default();
+    let mut key = new_sparse_primary_key(&["host", "z"], &meta, 1, 7);
+    key.truncate(23);
+    let input = keyed_batch(&meta, std::slice::from_ref(&key), &[100], false);
+    let handle = build(&format, &store, meta, &[input]).await;
+    let batches = format
+        .reader(store, handle)
+        .await
+        .unwrap()
+        .read(full_request())
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(batches[0].key.bytes(), key);
+    assert!(ExactSeriesKey::from_prevalidated_sparse_key(&key[..21]).is_none());
 }

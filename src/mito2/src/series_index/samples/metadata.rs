@@ -22,22 +22,22 @@ use crate::series_index::samples::{
 
 pub(super) const MAGIC: &[u8; 8] = b"GTSAMPLE";
 pub(super) const HEADER_SIZE: u64 = 16;
-pub(super) const FOOTER_SIZE: u64 = 24;
+pub(super) const FOOTER_SIZE: u64 = 16;
 const FOOTER_MAGIC: &[u8; 8] = b"NARTGRP1";
 /// Limit a single directory fetch even for a malformed footer.
 pub(super) const MAX_GROUPS: usize = (8 * 1024 * 1024) / GROUP_BYTES;
 pub(super) const PAGE_LIMIT: usize = 65536;
-pub(super) const ROOT_CAPACITY: usize = (PAGE_LIMIT - 12) / 72;
+pub(super) const ROOT_CAPACITY: usize = (PAGE_LIMIT - 12) / 64;
 /// Largest decoded block payload, and therefore the largest frame a decoder has to decompress.
 pub(super) const CHUNK_LIMIT: usize = 1024 * 1024;
-/// Fixed part of a block descriptor, before its 44-byte column descriptors.
+/// Fixed part of a block descriptor, before its 36-byte column descriptors.
 ///
 /// The exact series key is not part of it. A descriptor keeps a fixed-size [`KeyRef`] into
 /// the group's key area instead, so descriptor size is independent of key length and a key
 /// longer than a metadata page is representable.
 pub(super) const BLOCK_FIXED_BYTES: usize = 56;
 /// Smallest possible block descriptor: the fixed part plus its three mandatory columns.
-const MIN_BLOCK_BYTES: usize = BLOCK_FIXED_BYTES + 3 * 44;
+const MIN_BLOCK_BYTES: usize = BLOCK_FIXED_BYTES + 3 * 36;
 
 /// Descriptor bytes for a block with `columns` column descriptors.
 ///
@@ -45,7 +45,7 @@ const MIN_BLOCK_BYTES: usize = BLOCK_FIXED_BYTES + 3 * 44;
 /// This is the one place the descriptor size formula lives, for the writer's page planning
 /// and for readers that inspect decoded pages.
 pub(super) fn descriptor_bytes(columns: usize) -> usize {
-    BLOCK_FIXED_BYTES + 44 * columns
+    BLOCK_FIXED_BYTES + 36 * columns
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -53,7 +53,6 @@ pub(super) struct PayloadReference {
     pub offset: u64,
     pub stored: u32,
     pub decoded: u32,
-    pub checksum: u64,
     pub encoding: u16,
     pub compression: u16,
 }
@@ -85,7 +84,6 @@ impl PayloadReference {
         put_u64(out, self.offset);
         put_u32(out, self.stored);
         put_u32(out, self.decoded);
-        put_u64(out, self.checksum);
         out.extend(self.encoding.to_le_bytes());
         out.extend(self.compression.to_le_bytes());
         put_u32(out, 0);
@@ -95,7 +93,6 @@ impl PayloadReference {
             offset: c.u64()?,
             stored: c.u32()?,
             decoded: c.u32()?,
-            checksum: c.u64()?,
             encoding: c.u16()?,
             compression: c.u16()?,
         };
@@ -104,8 +101,8 @@ impl PayloadReference {
     }
     fn validate_payload(&self, bytes: &[u8]) -> Result<()> {
         require(
-            bytes.len() == self.stored as usize && codec::checksum(bytes) == self.checksum,
-            "sample checksum mismatch",
+            bytes.len() == self.stored as usize,
+            "sample stored length mismatch",
         )
     }
     pub fn unpack(&self, bytes: &[u8]) -> Result<Vec<u8>> {
@@ -121,34 +118,75 @@ impl PayloadReference {
         decoder.decompress(bytes, self.compression, self.decoded as usize)
     }
 }
-pub(super) fn pack(
+const SMALL_CHUNK_BYTES: usize = 128;
+
+/// Pack the last encoded column in place, keeping its offset within the block buffer.
+pub(super) fn pack_chunk_tail(
     compressor: &mut zstd::bulk::Compressor<'_>,
-    bytes: &[u8],
-    offset: u64,
+    buffer: &mut Vec<u8>,
+    compressed: &mut Vec<u8>,
+    start: usize,
     encoding: u16,
-    page: bool,
-) -> Result<(PayloadReference, Vec<u8>)> {
+) -> Result<PayloadReference> {
+    let raw = &buffer[start..];
+    let decoded = raw.len();
     require(
-        !bytes.is_empty() && bytes.len() <= if page { PAGE_LIMIT } else { CHUNK_LIMIT },
+        decoded > 0 && decoded <= CHUNK_LIMIT,
         "sample encoded payload exceeds limit",
     )?;
-    let compressed = compressor
-        .compress(bytes)
+    let mut compression = 0;
+    if decoded > SMALL_CHUNK_BYTES {
+        compressed.clear();
+        compressed.reserve(zstd::zstd_safe::compress_bound(decoded));
+        compressor
+            .compress_to_buffer(raw, compressed)
+            .map_err(|e| invalid(format!("sample compression: {e}")))?;
+        if compressed.len() < decoded {
+            compression = 1;
+            buffer.truncate(start);
+            buffer.extend_from_slice(compressed);
+        }
+    }
+    let stored = &buffer[start..];
+    let reference = PayloadReference {
+        offset: start as u64,
+        stored: stored.len() as u32,
+        decoded: decoded as u32,
+        encoding,
+        compression,
+    };
+    reference.validate(reference.offset, reference.end()?, false)?;
+    Ok(reference)
+}
+
+pub(super) fn pack_page_into<'a>(
+    compressor: &mut zstd::bulk::Compressor<'_>,
+    raw: &'a [u8],
+    compressed: &'a mut Vec<u8>,
+    offset: u64,
+) -> Result<(PayloadReference, &'a [u8])> {
+    require(
+        !raw.is_empty() && raw.len() <= PAGE_LIMIT,
+        "sample encoded payload exceeds limit",
+    )?;
+    compressed.clear();
+    compressed.reserve(zstd::zstd_safe::compress_bound(raw.len()));
+    compressor
+        .compress_to_buffer(raw, compressed)
         .map_err(|e| invalid(format!("sample compression: {e}")))?;
-    let (compression, stored) = if compressed.len() < bytes.len() {
-        (1, compressed)
+    let (compression, stored) = if compressed.len() < raw.len() {
+        (1, compressed.as_slice())
     } else {
-        (0, bytes.to_vec())
+        (0, raw)
     };
     let reference = PayloadReference {
         offset,
         stored: stored.len() as u32,
-        decoded: bytes.len() as u32,
-        checksum: codec::checksum(&stored),
-        encoding,
+        decoded: raw.len() as u32,
+        encoding: 1,
         compression,
     };
-    reference.validate(offset, reference.end()?, page)?;
+    reference.validate(offset, reference.end()?, true)?;
     Ok((reference, stored))
 }
 
@@ -244,16 +282,6 @@ impl KeyRef {
             .ok_or_else(|| invalid("sample key offset overflow"))
     }
 
-    /// End of this key's stored entry: its bytes followed by its checksum.
-    ///
-    /// `length` covers the key only, so the stored checksum is exactly [`KEY_CHECKSUM_BYTES`]
-    /// past [`Self::end`] and never part of what the reference itself names.
-    pub fn checksum_end(&self) -> Result<u64> {
-        self.end()?
-            .checked_add(KEY_CHECKSUM_BYTES)
-            .ok_or_else(|| invalid("sample key offset overflow"))
-    }
-
     fn encode(&self, out: &mut Vec<u8>) {
         put_u64(out, self.offset);
         put_u32(out, self.length);
@@ -268,11 +296,9 @@ impl KeyRef {
 
     /// Requires this reference to name a nonempty key entry inside `area`.
     ///
-    /// The entry includes the stored checksum, so a reference whose key ends inside the area but
-    /// whose checksum would not is rejected like any other out-of-area reference.
     pub fn validate(&self, area: KeyArea) -> Result<()> {
         require(
-            self.length > 0 && self.offset >= area.start && self.checksum_end()? <= area.end,
+            self.length > 0 && self.offset >= area.start && self.end()? <= area.end,
             "sample key reference outside key area",
         )
     }
@@ -280,16 +306,11 @@ impl KeyRef {
 
 /// Bytes of the XXH64 stored after each key, seed zero.
 ///
-/// A key copy is `[key bytes][checksum]`; the descriptor's reference names only the key, so a
-/// fetched key can be verified before it is used to attribute rows to a series. Without it a
-/// flipped label byte would silently move rows to another series, which the old inline-key layout
-/// could not suffer: its keys sat in a page whose stored bytes were already checksummed.
-pub(super) const KEY_CHECKSUM_BYTES: u64 = std::mem::size_of::<u64>() as u64;
 
 /// A group's key area: exact series keys stored back to back, outside every metadata page.
 ///
 /// Keys are appended in block order and are never page-bounded, so their length is bounded by
-/// the part, not by `PAGE_LIMIT`. Every copy is followed by its checksum. Because blocks are
+/// the part, not by `PAGE_LIMIT`. Because blocks are
 /// ordered by exact key, every block of one series is adjacent and shares a single copy of the
 /// key, which makes an equal [`KeyRef`] mean "the same exact series".
 #[derive(Debug, Clone, Copy)]
@@ -381,7 +402,7 @@ impl BlockOrder {
             // Overlap, or a second copy of a key that is still current, is a corrupt reference
             // rather than a silent second read of the same bytes.
             require(
-                self.key.checksum_end()? <= next.key.offset,
+                self.key.end()? <= next.key.offset,
                 "overlapping sample key references",
             )?;
             if adjacent {
@@ -488,7 +509,7 @@ impl Block {
             "invalid sample block bounds/count",
         )?;
         require(
-            count >= 3 && count <= manifest.fields.len() + 3 && count <= c.remaining() / 44,
+            count >= 3 && count <= manifest.fields.len() + 3 && count <= c.remaining() / 36,
             "invalid sample column count",
         )?;
         let mut columns = Vec::with_capacity(count);
@@ -595,25 +616,31 @@ impl Page {
         }
         Ok(result)
     }
+    #[cfg(test)]
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
+        self.encode_into(&mut out);
+        out
+    }
+
+    pub(super) fn encode_into(&self, out: &mut Vec<u8>) {
+        out.clear();
         match self {
             Self::Leaf(v) => {
-                put_u32(&mut out, 0);
-                put_u64(&mut out, v.len() as u64);
+                put_u32(out, 0);
+                put_u64(out, v.len() as u64);
                 for block in v {
-                    block.encode(&mut out);
+                    block.encode(out);
                 }
             }
             Self::Internal(v) => {
-                put_u32(&mut out, 1);
-                put_u64(&mut out, v.len() as u64);
+                put_u32(out, 1);
+                put_u64(out, v.len() as u64);
                 for child in v {
-                    child.encode(&mut out);
+                    child.encode(out);
                 }
             }
         }
-        out
     }
     /// Decodes one metadata page.
     ///
@@ -651,7 +678,7 @@ impl Page {
             }
             (1, 2) => {
                 require(
-                    count <= ROOT_CAPACITY && count <= c.remaining() / 72,
+                    count <= ROOT_CAPACITY && count <= c.remaining() / 64,
                     "sample root exceeds capacity",
                 )?;
                 let mut children: Vec<PageReference> = Vec::with_capacity(count);
@@ -699,7 +726,7 @@ pub(super) fn validate_header(bytes: &[u8]) -> Result<()> {
 }
 /// One part-directory entry. The first group starts after the header; subsequent
 /// groups start at the end of the preceding root page.
-pub(super) const GROUP_BYTES: usize = 72 + 4 + 4 * 8;
+pub(super) const GROUP_BYTES: usize = 64 + 4 + 5 * 8;
 #[derive(Debug, Clone)]
 pub(super) struct Group {
     pub start: u64,
@@ -709,12 +736,13 @@ pub(super) struct Group {
     pub depth: u32,
     pub payload_end: u64,
     pub key_end: u64,
+    pub logical_key_end: u64,
 }
 impl Group {
     pub fn keys(&self) -> KeyArea {
         KeyArea {
             start: self.payload_end,
-            end: self.key_end,
+            end: self.logical_key_end,
         }
     }
 
@@ -731,7 +759,13 @@ impl Group {
     fn encode(&self, out: &mut Vec<u8>) {
         self.root.encode(out);
         put_u32(out, self.depth);
-        for value in [self.payload_end, self.key_end, self.rows, self.blocks] {
+        for value in [
+            self.payload_end,
+            self.key_end,
+            self.logical_key_end,
+            self.rows,
+            self.blocks,
+        ] {
             put_u64(out, value);
         }
     }
@@ -743,16 +777,13 @@ pub(super) fn encode_directory(groups: &[Group]) -> Vec<u8> {
         group.encode(&mut bytes);
     }
     let length = bytes.len() as u64;
-    let checksum = codec::checksum(&bytes);
     bytes.extend(FOOTER_MAGIC);
     put_u64(&mut bytes, length);
-    put_u64(&mut bytes, checksum);
     bytes
 }
 
 pub(super) struct DirectoryFooter {
     pub length: u64,
-    checksum: u64,
 }
 impl DirectoryFooter {
     pub fn decode(bytes: &[u8]) -> Result<Self> {
@@ -765,15 +796,14 @@ impl DirectoryFooter {
                 && length.is_multiple_of(GROUP_BYTES as u64),
             "invalid sample directory length",
         )?;
-        let checksum = c.u64()?;
         c.end()?;
-        Ok(Self { length, checksum })
+        Ok(Self { length })
     }
 
     pub fn groups(&self, bytes: &[u8], end: u64) -> Result<Vec<Group>> {
         require(
-            bytes.len() as u64 == self.length && self.checksum == codec::checksum(bytes),
-            "invalid sample directory checksum or length",
+            bytes.len() as u64 == self.length,
+            "invalid sample directory length",
         )?;
         let mut start = HEADER_SIZE;
         let mut c = Cursor::new(bytes);
@@ -783,6 +813,7 @@ impl DirectoryFooter {
             let depth = c.u32()?;
             let payload_end = c.u64()?;
             let key_end = c.u64()?;
+            let logical_key_end = c.u64()?;
             let rows = c.u64()?;
             let blocks = c.u64()?;
             let next = root.payload.end()?;
@@ -791,6 +822,7 @@ impl DirectoryFooter {
                     && rows >= blocks
                     && blocks > 0
                     && start < payload_end
+                    && payload_end < logical_key_end
                     && payload_end < key_end
                     && next <= end,
                 "invalid sample group boundaries",
@@ -810,6 +842,7 @@ impl DirectoryFooter {
                 depth,
                 payload_end,
                 key_end,
+                logical_key_end,
             });
             start = next;
         }

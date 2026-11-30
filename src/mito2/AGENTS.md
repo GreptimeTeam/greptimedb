@@ -109,6 +109,9 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
 - **Request types** (`request.rs`): usually tied to proto definitions consumed by `datanode`.
 - **WAL/memtable encoding** (`wal/`, `memtable/`): breaks replay if changed incompatibly.
 
+The grouped Narthex samples layout, including logical key references and physical
+key frames, is specified in [mito-samples.md](../../docs/formats/mito-samples.md).
+
 ## Testing
 
 ```bash

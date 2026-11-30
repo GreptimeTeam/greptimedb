@@ -144,6 +144,14 @@ const TSID_VALUE_OFFSET: usize = COLUMN_ID_ENCODE_SIZE + 5 + COLUMN_ID_ENCODE_SI
 /// Byte offset where tag columns start (after 9-byte table_id + 13-byte tsid entries).
 const TAGS_START_OFFSET: usize = COLUMN_ID_ENCODE_SIZE + 5 + COLUMN_ID_ENCODE_SIZE + 9;
 
+/// Reads IDs from a sparse key whose encoding has already been established.
+pub fn read_prevalidated_series_ids(key: &[u8]) -> Option<(u32, u64)> {
+    let prefix = key.first_chunk::<TAGS_START_OFFSET>()?;
+    let table_id = u32::from_be_bytes(prefix[TABLE_ID_VALUE_OFFSET + 1..].first_chunk().copied()?);
+    let tsid = u64::from_be_bytes(prefix[TSID_VALUE_OFFSET + 1..].first_chunk().copied()?);
+    Some((table_id, tsid))
+}
+
 /// Validates complete sparse keys without materializing their values.
 ///
 /// Scratch buffers retain capacity between keys; validation does not depend on region metadata.

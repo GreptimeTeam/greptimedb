@@ -17,6 +17,7 @@
 pub(crate) mod bulk;
 mod codec;
 mod histogram;
+mod key_pages;
 mod metadata;
 #[cfg(test)]
 pub(crate) use histogram::tests::{TestHistogram, histogram_array};
