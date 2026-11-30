@@ -80,9 +80,7 @@ mod tests {
 
     #[test]
     fn raw_key_frame_has_only_length_and_payload() {
-        let expected = include_bytes!(
-            "../../../../../tests/compatibility/wire/mito_columnar_samples/raw-key-frame.bin"
-        );
+        let expected = b"\x03\x00\x00\x00abc";
         let encoded = encode(b"abc", &mut zstd::bulk::Compressor::new(1).unwrap()).unwrap();
         assert_eq!(encoded, expected);
         assert_eq!(offsets(&expected[..4], 3, 0..7).unwrap(), [4, 7]);
