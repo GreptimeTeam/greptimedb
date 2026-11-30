@@ -2242,6 +2242,7 @@ dependencies = [
  "similar-asserts",
  "smallvec",
  "snafu 0.8.6",
+ "sql",
  "sqlparser",
  "standalone",
  "store-api",
@@ -6187,7 +6188,7 @@ dependencies = [
 [[package]]
 name = "greptime-proto"
 version = "0.1.0"
-source = "git+https://github.com/GreptimeTeam/greptime-proto.git?rev=d6059627a1a460831311b757b8498c8eb51d07e8#d6059627a1a460831311b757b8498c8eb51d07e8"
+source = "git+https://github.com/GreptimeTeam/greptime-proto.git?rev=2c1351a1a1c3e32eb1003feed8125d3630250c9d#2c1351a1a1c3e32eb1003feed8125d3630250c9d"
 dependencies = [
  "prost 0.14.1",
  "prost-types 0.14.1",
@@ -8820,6 +8821,7 @@ dependencies = [
  "datafusion-common",
  "datafusion-expr",
  "datatypes",
+ "fxhash",
  "memcomparable",
  "paste",
  "serde",

@@ -11,6 +11,11 @@
 
 //! `ADMIN flow_backfill(...)` and `ADMIN flow_backfill_status(...)`.
 //!
+//! Like every `ADMIN` function they run only from a session whose current
+//! catalog is `greptime`; a flow in another catalog is addressed with an
+//! explicit `<catalog>.<flow>` from such a session. A session in another
+//! catalog is refused before the flow name is parsed.
+//!
 //! Both are routed operator tools shaped exactly like `ADMIN flush_flow`:
 //! they resolve `[<catalog>.]<flow>` and ask the flow service handler, which
 //! forwards one flow-admin call to the flownode that owns the flow. Nothing is
@@ -59,7 +64,8 @@ const FLOW_BACKFILL_STATUS: &str = "flow_backfill_status";
     name = FlowBackfillFunction,
     display_name = flow_backfill,
     sig_fn = flow_backfill_signature,
-    ret = string
+    ret = string,
+    preserve_error
 )]
 pub(crate) async fn flow_backfill(
     flow_service_handler: &FlowServiceHandlerRef,
@@ -104,7 +110,8 @@ pub(crate) async fn flow_backfill(
     name = FlowBackfillStatusFunction,
     display_name = flow_backfill_status,
     sig_fn = flow_backfill_status_signature,
-    ret = string
+    ret = string,
+    preserve_error
 )]
 pub(crate) async fn flow_backfill_status(
     flow_service_handler: &FlowServiceHandlerRef,
@@ -269,6 +276,7 @@ mod tests {
 
     use async_trait::async_trait;
     use datatypes::value::OrderedFloat;
+    use session::context::Channel;
     use session::context::QueryContext;
     use session::context::QueryContextRef;
 
@@ -664,6 +672,92 @@ mod tests {
         assert_eq!(
             "Execution error: Missing FlowServiceHandler, not expected",
             result.to_string()
+        );
+    }
+
+    /// Invokes `factory` the way the ADMIN executor does and returns its error.
+    async fn invoke_error(
+        factory: ScalarFunctionFactory,
+        func_ctx: FunctionContext,
+        args: Vec<datafusion_expr::ColumnarValue>,
+    ) -> datafusion_common::DataFusionError {
+        let function = factory.provide(func_ctx);
+        let function = function.as_async().unwrap();
+        let arg_fields = args
+            .iter()
+            .map(|arg| Arc::new(arrow::datatypes::Field::new("arg", arg.data_type(), true)))
+            .collect::<Vec<_>>();
+
+        function
+            .invoke_async_with_args(datafusion::logical_expr::ScalarFunctionArgs {
+                args,
+                arg_fields,
+                return_field: Arc::new(arrow::datatypes::Field::new(
+                    "result",
+                    ArrowDataType::Utf8,
+                    true,
+                )),
+                number_rows: 1,
+                config_options: Arc::new(datafusion_common::config::ConfigOptions::default()),
+            })
+            .await
+            .unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn test_malformed_timestamp_keeps_its_invalid_arguments_status() {
+        let error = invoke_error(
+            FlowBackfillFunction::factory().into(),
+            FunctionContext::mock(),
+            vec![
+                datafusion_expr::ColumnarValue::Scalar(datafusion_common::ScalarValue::Utf8(Some(
+                    "flow".to_string(),
+                ))),
+                datafusion_expr::ColumnarValue::Scalar(datafusion_common::ScalarValue::Utf8(Some(
+                    "bad-date".to_string(),
+                ))),
+                datafusion_expr::ColumnarValue::Scalar(datafusion_common::ScalarValue::Int64(
+                    Some(1000),
+                )),
+            ],
+        )
+        .await;
+
+        assert!(
+            matches!(error, datafusion_common::DataFusionError::External(_)),
+            "{error}"
+        );
+        assert_eq!(
+            StatusCode::InvalidArguments,
+            common_query::error::datafusion_status_code::<common_query::error::Error>(&error, None)
+        );
+        assert!(error.to_string().contains("RFC 3339"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn test_session_in_another_catalog_is_denied_by_status() {
+        // `ensure_greptime!` runs before the flow name is parsed; its status survives.
+        let func_ctx = FunctionContext {
+            query_ctx: Arc::new(QueryContext::with_channel(
+                "other_catalog",
+                "public",
+                Channel::Postgres,
+            )),
+            state: Arc::new(crate::state::FunctionState::mock()),
+        };
+
+        let error = invoke_error(
+            FlowBackfillStatusFunction::factory().into(),
+            func_ctx,
+            vec![datafusion_expr::ColumnarValue::Scalar(
+                datafusion_common::ScalarValue::Utf8(Some("flow".to_string())),
+            )],
+        )
+        .await;
+
+        assert_eq!(
+            StatusCode::PermissionDenied,
+            common_query::error::datafusion_status_code::<common_query::error::Error>(&error, None)
         );
     }
 }
