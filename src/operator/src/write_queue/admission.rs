@@ -39,9 +39,13 @@ pub struct Admission {
 /// completion entry. If the completion handle was taken, it keeps the
 /// completion entry and the record slot alive, so both charges stay accounted
 /// until this value and that handle are released; otherwise dropping this value
-/// releases both charges. Waiters observe `Timeout` once their deadline passes
-/// without a settlement. The queue owner must call [`Self::settle`]; without a
-/// replay outcome, the settlement is [`FinalSettlement::IssueUnknown`].
+/// releases both charges.
+///
+/// Settlement is the queue owner's responsibility through this value and is
+/// not transferred with the handle. If the handle was taken, dropping this
+/// value without calling [`Self::settle`] leaves the entry unsettled, and every
+/// waiter observes `Timeout` once its deadline passes. Without a replay
+/// outcome, the owner settles with [`FinalSettlement::IssueUnknown`].
 pub struct AdmittedRecord {
     record: Record,
     entry: Arc<CompletionEntry>,
@@ -153,6 +157,9 @@ impl AdmittedRecord {
     ///
     /// The returned handle shares the completion entry and the record slot, so
     /// both charges stay accounted until this value and the handle are released.
+    /// It does not take over settlement: only [`Self::settle`] records the
+    /// outcome, and dropping this value without calling it leaves the entry
+    /// unsettled for every waiter.
     pub fn take_completion(&mut self) -> Option<CompletionHandle> {
         self.completion.take()
     }

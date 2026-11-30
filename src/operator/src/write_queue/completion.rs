@@ -72,8 +72,8 @@ pub(crate) struct CompletionEntry {
 
 /// Keeps one observer attached to a record's completion state.
 ///
-/// Settlement is published once by the queue owner; a handle only observes it
-/// and never cancels the record.
+/// Settlement is published once by the queue owner; a handle only observes it.
+/// It never cancels or settles the record.
 pub struct CompletionHandle {
     entry: Arc<CompletionEntry>,
     /// Keeps the record slot charged until the handle is dropped.
