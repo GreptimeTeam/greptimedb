@@ -14721,3 +14721,55 @@ fn a_node_waiting_for_a_dynamic_scalar_bills_its_input_allocation_once() {
         assert_eq!(pool.reserved(), 0);
     }
 }
+
+/// `sort(x * scalar(y))` over series in allocations of their own: a held chunk's allocation stops
+/// being billed once the broadcast hands it on, so the input and the sort's copy of the output are
+/// not both billed in full. Billing every held allocation until the last one is out needs about 76
+/// allocations here; the source queue releasing per chunk needed about 43.
+#[test]
+fn a_held_chunk_is_released_as_the_broadcast_hands_it_on() {
+    const SERIES: usize = 32;
+    const POINTS: usize = 1024;
+    let grid = grid(0, 1_000, POINTS as u64);
+    let schema = evaluated_schema(Arc::clone(&grid));
+    let root = vector_op(
+        scalar_binary(
+            evaluated_input(Arc::clone(&grid)),
+            scalar_of(evaluated_input_with_source_index(Arc::clone(&grid), 1)),
+            binary_matching(BinaryOp::Mul),
+        ),
+        BoundVectorOp::Sort(SortOrder::Desc),
+    );
+    let tree = NativeTree::try_new(root).unwrap();
+    let pool = bounded_pool(56 * POINTS * std::mem::size_of::<f64>());
+    let mut execution = executor(&tree, Arc::clone(&pool));
+    let x = execution.state().input_ids(0).next().unwrap();
+    let y = execution.state().input_ids(1).next().unwrap();
+    for series in 0..SERIES {
+        let chunk = evaluated_chunk_of(
+            &schema,
+            named_metric("x", &format!("j{series}")),
+            0,
+            vec![Some(series as f64); POINTS],
+            true,
+        );
+        execution.push_evaluated(x, chunk).unwrap();
+        assert!(execution.next_chunk().unwrap().is_none());
+    }
+    execution
+        .push_evaluated(
+            y,
+            evaluated_chunk_of(
+                &schema,
+                named_metric("y", "b"),
+                0,
+                vec![Some(2.0); POINTS],
+                true,
+            ),
+        )
+        .unwrap();
+    let chunks = execution.finish().unwrap();
+    assert_eq!(chunks.len(), SERIES);
+    drop(execution);
+    assert_eq!(pool.reserved(), 0);
+}
