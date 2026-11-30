@@ -30,7 +30,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common_catalog::consts::{METRIC_ENGINE, MITO_ENGINE, MITO2_ENGINE};
 use common_query::native_histogram::native_histogram_value_type;
-use common_query::prelude::OTLP_AGGREGATION_TEMPORALITY_LABEL;
 use common_query::series_frame::raw_series_frame_schema_with_ordering;
 use common_telemetry::debug;
 use datafusion::arrow::datatypes::DataType as ArrowDataType;
@@ -64,7 +63,6 @@ use promql::native::segment::{
 pub(crate) use promql::native::segment::{
     independent_scan_pair, is_empty_discovered_input, pointwise_operand,
 };
-use promql::range_eval::RangeFunction;
 use promql_parser::label::{METRIC_NAME, MatchOp, Matcher, Matchers};
 use promql_parser::parser::value::ValueType;
 use promql_parser::parser::{
@@ -273,11 +271,9 @@ pub(crate) fn take_reported_unproved_labelset_check() -> Option<&'static str> {
 impl PromPlanner {
     /// Builds the scan of the one logical table the current context is bound to. The caller has
     /// already preprocessed this selector's matchers and set the context to its table.
-    #[allow(clippy::too_many_arguments)]
     async fn prepare_one_scan(
         &mut self,
         matchers: Matchers,
-        under_rate_or_increase: bool,
         logical_scan_id: &mut Option<u32>,
         logical_ids_differ: &mut bool,
         statement_kind: &mut Option<FieldKind>,
@@ -293,16 +289,6 @@ impl PromPlanner {
         // The raw series scan has no equivalent of the `__field__` projection.
         if self.ctx.field_column_matcher.is_some() || fields.is_empty() {
             return Ok(declined("field_selector_without_raw_series_equivalent"));
-        }
-        // Delta samples are increments: the existing planner sums them for `increase` and
-        // divides by the range for `rate`. A window over the raw samples does the same per series;
-        // decline when one of those calls reads this selector through another expression.
-        if tags
-            .iter()
-            .any(|tag| tag == OTLP_AGGREGATION_TEMPORALITY_LABEL)
-            && under_rate_or_increase
-        {
-            return Ok(declined("delta_temporality_under_rate_or_increase"));
         }
         // Built by the existing path's method so both paths read the same columns.
         let table_ref = self.table_ref()?;
@@ -732,7 +718,6 @@ impl PromPlanner {
         if !collect_selectors_with_set_operations(
             &stmt,
             effective_expr,
-            false,
             &mut selectors,
             &mut set_operations,
         ) {
@@ -826,7 +811,7 @@ impl PromPlanner {
             let mut logical_ids_differ = false;
             // Selectors must agree on one field kind.
             let mut statement_kind: Option<FieldKind> = None;
-            for (selector, under_rate_or_increase) in &selectors {
+            for selector in &selectors {
                 self.ctx = original_context.clone();
                 if !selector.matchers.or_matchers.is_empty() {
                     return Ok(declined("or_matchers_have_no_single_raw_scan"));
@@ -950,7 +935,6 @@ impl PromPlanner {
                         )) = self
                             .prepare_one_scan(
                                 matchers.clone(),
-                                *under_rate_or_increase,
                                 &mut logical_scan_id,
                                 &mut logical_ids_differ,
                                 &mut statement_kind,
@@ -1065,7 +1049,6 @@ impl PromPlanner {
                 let Some(one) = self
                     .prepare_one_scan(
                         matchers,
-                        *under_rate_or_increase,
                         &mut logical_scan_id,
                         &mut logical_ids_differ,
                         &mut statement_kind,
@@ -1139,7 +1122,7 @@ impl PromPlanner {
         // `collect_selectors_with_set_operations`; a mismatch is an internal error.
         let identities: Vec<(Option<String>, Matchers, i64, Option<i64>)> = selectors
             .iter()
-            .map(|(selector, _)| {
+            .map(|selector| {
                 let offset_ms = selector
                     .offset
                     .as_ref()
@@ -1202,23 +1185,6 @@ impl PromPlanner {
                     .into(),
             ))
             .context(DataFusionPlanningSnafu);
-        }
-        // The per-series delta math is the float windows' own; a histogram window or a range
-        // modifier over a series that may carry the temporality marker keeps the existing plan.
-        let marked = |source: usize| {
-            prepared.get(source).is_some_and(|(_, _, _, _, tags, ..)| {
-                tags.iter()
-                    .any(|tag| tag == OTLP_AGGREGATION_TEMPORALITY_LABEL)
-            })
-        };
-        if compiled.tree.root().any(&|node| {
-            matches!(&node.expr, NativeExpr::Window { input, op }
-                if matches!(op.function, RangeFunction::Rate | RangeFunction::Increase)
-                    && (statement_kind == Some(FieldKind::Histogram)
-                        || op.window.modifier.is_some())
-                    && matches!(&input.expr, NativeExpr::Input(input) if marked(input.source_index)))
-        }) {
-            return Ok(declined("delta_temporality_under_rate_or_increase"));
         }
         for (index, (compiled_input, (scan, _, _, time, _, _, _, _))) in
             compiled.inputs.iter().zip(prepared.iter_mut()).enumerate()
@@ -1846,15 +1812,6 @@ fn epoch_millis(millis: i64) -> Option<SystemTime> {
     }
 }
 
-/// Finds a range selector at the statement root, treating parentheses as transparent.
-fn root_matrix_selector(expr: &PromExpr) -> Option<&MatrixSelector> {
-    match expr {
-        PromExpr::MatrixSelector(selector) => Some(selector),
-        PromExpr::Paren(paren) => root_matrix_selector(&paren.expr),
-        _ => None,
-    }
-}
-
 /// Finds a subquery at the statement root, treating parentheses as transparent.
 fn root_subquery(expr: &PromExpr) -> Option<&SubqueryExpr> {
     match expr {
@@ -2191,60 +2148,32 @@ struct SetOperation {
 fn collect_selectors_with_set_operations<'a>(
     stmt: &EvalStmt,
     expr: &'a PromExpr,
-    under_rate_or_increase: bool,
-    out: &mut Vec<(Cow<'a, VectorSelector>, bool)>,
+    out: &mut Vec<Cow<'a, VectorSelector>>,
     set_operations: &mut Vec<SetOperation>,
 ) -> bool {
     match expr {
-        PromExpr::VectorSelector(selector) => {
-            out.push((Cow::Borrowed(selector), under_rate_or_increase))
-        }
-        PromExpr::MatrixSelector(MatrixSelector { vs, .. }) => {
-            out.push((Cow::Borrowed(vs), under_rate_or_increase))
-        }
+        PromExpr::VectorSelector(selector) => out.push(Cow::Borrowed(selector)),
+        PromExpr::MatrixSelector(MatrixSelector { vs, .. }) => out.push(Cow::Borrowed(vs)),
         PromExpr::Paren(ParenExpr { expr }) => {
-            return collect_selectors_with_set_operations(
-                stmt,
-                expr,
-                under_rate_or_increase,
-                out,
-                set_operations,
-            );
+            return collect_selectors_with_set_operations(stmt, expr, out, set_operations);
         }
         PromExpr::Call(call) if call.func.name == "info" => {
             let Ok(InfoInput { selector, .. }) = info_input(stmt, &call.args.args) else {
                 return false;
             };
-            if !collect_selectors_with_set_operations(
-                stmt,
-                &call.args.args[0],
-                under_rate_or_increase,
-                out,
-                set_operations,
-            ) {
+            if !collect_selectors_with_set_operations(stmt, &call.args.args[0], out, set_operations)
+            {
                 return false;
             }
-            out.push((Cow::Owned(selector), under_rate_or_increase));
+            out.push(Cow::Owned(selector));
         }
         PromExpr::Binary(binary) => {
             let lhs_start = out.len();
-            if !collect_selectors_with_set_operations(
-                stmt,
-                &binary.lhs,
-                under_rate_or_increase,
-                out,
-                set_operations,
-            ) {
+            if !collect_selectors_with_set_operations(stmt, &binary.lhs, out, set_operations) {
                 return false;
             }
             let lhs_end = out.len();
-            if !collect_selectors_with_set_operations(
-                stmt,
-                &binary.rhs,
-                under_rate_or_increase,
-                out,
-                set_operations,
-            ) {
+            if !collect_selectors_with_set_operations(stmt, &binary.rhs, out, set_operations) {
                 return false;
             }
             if binary.op.is_set_operator() {
@@ -2263,13 +2192,7 @@ fn collect_selectors_with_set_operations<'a>(
         }
         PromExpr::NumberLiteral(_) => return true,
         PromExpr::Unary(unary) => {
-            return collect_selectors_with_set_operations(
-                stmt,
-                &unary.expr,
-                under_rate_or_increase,
-                out,
-                set_operations,
-            );
+            return collect_selectors_with_set_operations(stmt, &unary.expr, out, set_operations);
         }
         // The compiler binds the vector (last argument) before the parameters.
         PromExpr::Call(call)
@@ -2278,21 +2201,10 @@ fn collect_selectors_with_set_operations<'a>(
             let Some((vector, parameters)) = call.args.args.split_last() else {
                 return false;
             };
-            return collect_selectors_with_set_operations(
-                stmt,
-                vector,
-                under_rate_or_increase,
-                out,
-                set_operations,
-            ) && parameters.iter().all(|parameter| {
-                collect_selectors_with_set_operations(
-                    stmt,
-                    parameter,
-                    under_rate_or_increase,
-                    out,
-                    set_operations,
-                )
-            });
+            return collect_selectors_with_set_operations(stmt, vector, out, set_operations)
+                && parameters.iter().all(|parameter| {
+                    collect_selectors_with_set_operations(stmt, parameter, out, set_operations)
+                });
         }
         PromExpr::Call(call) => {
             if matches!(call.func.name, "label_replace" | "label_join") {
@@ -2306,23 +2218,12 @@ fn collect_selectors_with_set_operations<'a>(
                     && collect_selectors_with_set_operations(
                         stmt,
                         &call.args.args[0],
-                        under_rate_or_increase,
                         out,
                         set_operations,
                     );
             }
             for arg in &call.args.args {
-                // A window `rate` or `increase` reads straight off the raw samples picks the delta
-                // math per series itself; one read through another expression does not.
-                let reads_raw_window = root_matrix_selector(arg).is_some();
-                if !collect_selectors_with_set_operations(
-                    stmt,
-                    arg,
-                    under_rate_or_increase
-                        || (matches!(call.func.name, "rate" | "increase") && !reads_raw_window),
-                    out,
-                    set_operations,
-                ) {
+                if !collect_selectors_with_set_operations(stmt, arg, out, set_operations) {
                     return false;
                 }
             }
@@ -2332,17 +2233,12 @@ fn collect_selectors_with_set_operations<'a>(
             return collect_selectors_with_set_operations(
                 stmt,
                 &aggregate.expr,
-                under_rate_or_increase,
                 out,
                 set_operations,
             ) && match &aggregate.param {
-                Some(param) => collect_selectors_with_set_operations(
-                    stmt,
-                    param,
-                    under_rate_or_increase,
-                    out,
-                    set_operations,
-                ),
+                Some(param) => {
+                    collect_selectors_with_set_operations(stmt, param, out, set_operations)
+                }
                 None => true,
             };
         }
@@ -2350,7 +2246,6 @@ fn collect_selectors_with_set_operations<'a>(
             return collect_selectors_with_set_operations(
                 stmt,
                 &subquery.expr,
-                under_rate_or_increase,
                 out,
                 set_operations,
             );
@@ -2616,13 +2511,12 @@ mod tests {
         assert!(collect_selectors_with_set_operations(
             &statement,
             &expr,
-            false,
             &mut selectors,
             &mut Vec::new()
         ));
         selectors
             .iter()
-            .map(|(selector, _)| selector.name.clone().unwrap_or_default())
+            .map(|selector| selector.name.clone().unwrap_or_default())
             .collect()
     }
 
