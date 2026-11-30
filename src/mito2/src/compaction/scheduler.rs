@@ -38,7 +38,9 @@ pub use planning::CompactionRequest;
 pub(crate) use planning::pick_automatic_for_test;
 pub use state::CompactionGuard;
 pub(crate) use state::{CompactionExecution, CompactionState, CompactionStateRef};
-use state::{CompactionStatus, CompactionTrigger, DdlExecution, PendingCompaction};
+use state::{
+    CompactionPhase, CompactionStatus, CompactionTrigger, DdlExecution, PendingCompaction,
+};
 #[cfg(test)]
 use store_api::compaction_task::{self, CompactionTaskEntry};
 use store_api::storage::RegionId;
@@ -85,6 +87,16 @@ impl From<RequestCancelResult> for CancelCompactionResult {
     }
 }
 
+const REMOTE_JOBS_ENV: &str = "GREPTIMEDB_EXPERIMENTAL_REMOTE_COMPACTION_MAX_JOBS_PER_REGION";
+
+static REMOTE_JOBS_PER_REGION: LazyLock<usize> = LazyLock::new(|| {
+    std::env::var(REMOTE_JOBS_ENV)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|limit| *limit > 0)
+        .unwrap_or(1)
+});
+
 /// Internal testing switch to prevent SST compaction from changing file layouts
 /// during query regression tests. This is not a public configuration option.
 const DISABLE_COMPACTION_ENV: &str = "GREPTIME_DISABLE_COMPACTION";
@@ -121,6 +133,7 @@ pub(crate) struct CompactionScheduler {
     /// Initialized from [`DISABLE_COMPACTION`] and fixed for the scheduler's lifetime
     /// in production; unit tests can override it without changing the process environment.
     disable_compaction: bool,
+    remote_jobs_per_region: usize,
     coordinator: Arc<CompactionCoordinator>,
     /// All loaded regions, including idle regions and regions executing DDLs.
     region_status: HashMap<RegionId, CompactionStatus>,
@@ -198,6 +211,7 @@ impl CompactionScheduler {
     ) -> Self {
         Self {
             disable_compaction: *DISABLE_COMPACTION,
+            remote_jobs_per_region: *REMOTE_JOBS_PER_REGION,
             coordinator,
             region_status: HashMap::new(),
             request_sender,
@@ -412,6 +426,17 @@ impl CompactionScheduler {
         if !self.is_current_execution(region_id, execution) {
             return CompactionTransition::NoAction;
         }
+        let Some(outcome) = self.finish_remote_child(region_id, execution, Ok(made_progress))
+        else {
+            return CompactionTransition::NoAction;
+        };
+        let made_progress = match outcome {
+            Ok(progress) => progress,
+            Err(error) => {
+                self.on_compaction_failed(region_id, error);
+                return CompactionTransition::NoAction;
+            }
+        };
         self.on_compaction_finished(
             region_id,
             manifest_ctx,
@@ -441,7 +466,41 @@ impl CompactionScheduler {
         if !self.is_current_execution(region_id, execution) {
             return;
         }
-        self.on_compaction_failed(region_id, err);
+        if let Some(Err(err)) = self.finish_remote_child(region_id, execution, Err(err)) {
+            self.on_compaction_failed(region_id, err);
+        }
+    }
+
+    /// Keeps sibling reservations and the DDL fence until the final callback.
+    fn finish_remote_child(
+        &mut self,
+        region_id: RegionId,
+        execution: &CompactionExecution,
+        outcome: std::result::Result<bool, Arc<Error>>,
+    ) -> Option<std::result::Result<bool, Arc<Error>>> {
+        let status = self.region_status.get_mut(&region_id)?;
+        let CompactionPhase::RemoteBatch {
+            remaining,
+            error,
+            made_progress,
+            ..
+        } = &mut status.active.phase
+        else {
+            return Some(outcome);
+        };
+        remaining.remove(&execution.plan_id())?;
+        debug!(%region_id, child_id = execution.plan_id(), remaining = remaining.len(), applied = outcome.is_ok(), "Remote compaction unit finished");
+        match outcome {
+            Ok(progress) => *made_progress |= progress,
+            Err(err) => {
+                error.get_or_insert(err);
+            }
+        }
+        let result = remaining
+            .is_empty()
+            .then(|| error.take().map_or(Ok(*made_progress), Err));
+        status.publish_state();
+        result
     }
 
     /// Removes compaction state because the region was dropped.

@@ -96,6 +96,12 @@ pub(crate) enum CompactionPhase {
     Remote {
         execution: CompactionExecution,
     },
+    RemoteBatch {
+        remaining: HashMap<u64, CompactionExecution>,
+        total: usize,
+        error: Option<Arc<Error>>,
+        made_progress: bool,
+    },
     Units(LocalCompaction),
 }
 
@@ -207,6 +213,9 @@ impl ActiveCompaction {
             CompactionPhase::Idle | CompactionPhase::Picking { .. } => None,
             #[cfg(test)]
             CompactionPhase::Local { execution, .. } => Some(execution),
+            CompactionPhase::RemoteBatch { remaining, .. } => {
+                return remaining.contains_key(&execution.plan_id());
+            }
             CompactionPhase::Units(_) => None,
             CompactionPhase::Remote { execution } => Some(execution),
         }
@@ -227,7 +236,9 @@ impl ActiveCompaction {
             #[cfg(test)]
             CompactionPhase::Local { state, .. } => state.request_cancel(),
             CompactionPhase::Units(units) => units.request_cancel(),
-            CompactionPhase::Remote { .. } => RequestCancelResult::TooLateToCancel,
+            CompactionPhase::Remote { .. } | CompactionPhase::RemoteBatch { .. } => {
+                RequestCancelResult::TooLateToCancel
+            }
         }
     }
 
@@ -251,7 +262,14 @@ impl ActiveCompaction {
                 .into();
                 entry.phase = compaction_task::PHASE_PLANNING.into();
             }
-            CompactionPhase::Remote { .. } => {
+            CompactionPhase::Remote { .. } | CompactionPhase::RemoteBatch { .. } => {
+                if let CompactionPhase::RemoteBatch {
+                    total, remaining, ..
+                } = &self.phase
+                {
+                    entry.total_units = Some(*total as u64);
+                    entry.completed_units = Some((total - remaining.len()) as u64);
+                }
                 entry.state = compaction_task::STATE_RUNNING.into();
                 entry.phase = compaction_task::PHASE_REMOTE.into();
             }
@@ -279,6 +297,16 @@ struct CompactingFile {
 }
 
 impl CompactingFiles {
+    pub(super) fn len(&self) -> usize {
+        self.files.len()
+    }
+
+    pub(super) fn input_bytes(&self) -> u64 {
+        self.files
+            .values()
+            .fold(0u64, |bytes, lease| bytes.saturating_add(lease.file.size()))
+    }
+
     /// Reserves both merge inputs and expired files from an accepted picker result.
     pub(super) fn try_new(output: &PickerOutput) -> Option<Self> {
         Self::try_reserve(
@@ -469,7 +497,10 @@ impl CompactionStatus {
         {
             return CancelCompactionResult::NotFound;
         }
-        if matches!(self.active.phase, CompactionPhase::Remote { .. }) {
+        if matches!(
+            self.active.phase,
+            CompactionPhase::Remote { .. } | CompactionPhase::RemoteBatch { .. }
+        ) {
             return CancelCompactionResult::Unsupported;
         }
         if self.active.task_cancel_requested {

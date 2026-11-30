@@ -4263,3 +4263,172 @@ async fn test_automatic_units_share_engine_capacity_and_wait_for_batch_exit(
     }
     engine.stop().await.unwrap();
 }
+
+/// Local transport for exercising the remote scheduler API with real Parquet
+/// inputs, manifest writes and worker callbacks. Tests control callback order.
+struct RemoteMergeQueue(tokio::sync::mpsc::UnboundedSender<QueuedRemoteMerge>);
+
+struct QueuedRemoteMerge {
+    id: crate::schedule::remote_job_scheduler::JobId,
+    job: crate::schedule::remote_job_scheduler::CompactionJob,
+    notifier: Box<dyn crate::schedule::remote_job_scheduler::Notifier>,
+}
+
+#[async_trait]
+impl crate::schedule::remote_job_scheduler::RemoteJobScheduler for RemoteMergeQueue {
+    async fn schedule(
+        &self,
+        job: crate::schedule::remote_job_scheduler::RemoteJob,
+        notifier: Box<dyn crate::schedule::remote_job_scheduler::Notifier>,
+    ) -> Result<
+        crate::schedule::remote_job_scheduler::JobId,
+        crate::schedule::remote_job_scheduler::RemoteJobSchedulerError,
+    > {
+        use crate::schedule::remote_job_scheduler::{JobId, RemoteJob};
+        let RemoteJob::CompactionJob(job) = job;
+        let id = JobId::parse_str(&uuid::Uuid::new_v4().to_string()).unwrap();
+        assert!(self.0.send(QueuedRemoteMerge { id, job, notifier }).is_ok());
+        Ok(id)
+    }
+}
+
+impl QueuedRemoteMerge {
+    async fn finish(self, fail: bool) {
+        use crate::compaction::compactor::{Compactor, DefaultCompactor};
+        use crate::schedule::remote_job_scheduler::{CompactionJobResult, RemoteJobResult};
+        let job = self.job;
+        let compactor = DefaultCompactor::new_with_cancel_token(Default::default());
+        let region = &job.compaction_region;
+        let edit = if fail {
+            Err(crate::error::InvalidSchedulerStateSnafu.build())
+        } else {
+            let merged = compactor
+                .merge_ssts(region, job.picker_output)
+                .await
+                .unwrap();
+            compactor
+                .update_manifest(region, merged)
+                .await
+                .map(|(edit, _)| edit)
+        };
+        self.notifier
+            .notify(
+                RemoteJobResult::CompactionJobResult(CompactionJobResult {
+                    job_id: self.id,
+                    start_time: job.start_time,
+                    region_id: region.region_id,
+                    region_edit: edit,
+                }),
+                job.waiters,
+            )
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn remote_compaction_one_hot_window() {
+    let limit = std::env::var("GREPTIMEDB_EXPERIMENTAL_REMOTE_COMPACTION_MAX_JOBS_PER_REGION")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(1)
+        .clamp(1, 4);
+    let plugins = common_base::Plugins::new();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    plugins.insert::<crate::schedule::remote_job_scheduler::RemoteJobSchedulerRef>(Arc::new(
+        RemoteMergeQueue(tx),
+    ));
+    let mut env = TestEnv::new().await;
+    let config = MitoConfig {
+        max_background_compactions: 4,
+        ..Default::default()
+    };
+    let engine = env
+        .create_engine_with_plugins(config.clone(), plugins)
+        .await;
+    let region_id = RegionId::new(710, 1);
+    let create = CreateRequestBuilder::new()
+        .insert_option("compaction.type", "twcs")
+        .insert_option("compaction.twcs.remote_compaction", "true")
+        .insert_option("compaction.twcs.time_window", "1h")
+        .insert_option("compaction.twcs.active_window.trigger_file_num", "4")
+        .insert_option("compaction.twcs.active_window.l1_merge_trigger", "1000")
+        .build();
+    let columns = crate::test_util::rows_schema(&create);
+    let fixture = CompactionTestRegion {
+        region_id,
+        table_dir: create.table_dir.clone(),
+        path_type: create.path_type,
+    };
+    engine
+        .handle_request(region_id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    for i in 0..4 {
+        put_and_flush(&engine, region_id, &columns, 0..i + 4).await;
+    }
+    let deadline = Duration::from_secs(15);
+    let first = tokio::time::timeout(deadline, rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    for i in 0..64 {
+        put_and_flush(&engine, region_id, &columns, 0..i + 8).await;
+    }
+    assert!(
+        rx.try_recv().is_err(),
+        "a second pick ran while the first was reserved"
+    );
+    first.finish(false).await;
+    let start = std::time::Instant::now();
+    let mut consumed = HashSet::new();
+    let mut peak = 0;
+    while consumed.len() < 64 {
+        let expected = limit.min((64 - consumed.len()).div_ceil(16usize));
+        let mut jobs = Vec::new();
+        for _ in 0..expected {
+            let job = tokio::time::timeout(deadline, rx.recv())
+                .await
+                .expect("insufficient remote dispatch for the single active window")
+                .unwrap();
+            for output in &job.job.picker_output.outputs {
+                assert!(
+                    !output.filter_deleted,
+                    "overlapping sibling inputs require tombstone retention"
+                );
+                for f in &output.inputs {
+                    assert!(consumed.insert(f.file_id()), "an SST was dispatched twice");
+                }
+            }
+            jobs.push(job);
+        }
+        peak = peak.max(jobs.len());
+        jobs.reverse();
+        futures::future::join_all(jobs.into_iter().map(|job| job.finish(false))).await;
+    }
+    assert_eq!(peak, limit);
+    tokio::time::timeout(deadline, async {
+        while !engine
+            .get_region(region_id)
+            .unwrap()
+            .version()
+            .ssts
+            .levels()[0]
+            .files
+            .is_empty()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("worker did not apply all successful remote edits");
+    eprintln!(
+        "remote hot-window limit={limit} peak={peak} inputs={} elapsed_ms={}",
+        consumed.len(),
+        start.elapsed().as_millis()
+    );
+    let expected = (0..71).map(|i| i * 1000).collect::<Vec<i64>>();
+    assert_eq!(sorted_scan_timestamps(&engine, region_id).await, expected);
+    let engine = env.reopen_engine(engine, config).await;
+    fixture.reopen(&engine).await;
+    assert_eq!(sorted_scan_timestamps(&engine, region_id).await, expected);
+}

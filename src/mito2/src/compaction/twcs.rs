@@ -105,7 +105,19 @@ impl TwcsCandidates {
     /// Materializes the selected candidates off the async runtime. The snapshot
     /// supplies unselected peers for tombstone safety, even after truncation.
     pub(crate) async fn finish(self) -> Result<PickerOutput> {
+        self.finish_with_active_l0_capacity(1, usize::MAX).await
+    }
+
+    /// Fills unused remote slots only after the fair picker has selected its windows.
+    /// Each extra active-L0 group must pass the same pick policy on remaining files.
+    /// Tombstone checks below still see the complete original window.
+    pub(crate) async fn finish_with_active_l0_capacity(
+        mut self,
+        limit: usize,
+        trigger: usize,
+    ) -> Result<PickerOutput> {
         common_runtime::spawn_blocking_compact(move || {
+            self.fill_active_l0_slots(limit, trigger);
             let outputs = self
                 .candidates
                 .into_iter()
@@ -152,6 +164,63 @@ impl TwcsCandidates {
         })
         .await
         .context(JoinSnafu)
+    }
+    fn fill_active_l0_slots(&mut self, limit: usize, trigger: usize) {
+        if limit <= 1 || self.candidates.len() >= limit || !self.expired_ssts.is_empty() {
+            return;
+        }
+        let Some(active) = self.active_window else {
+            return;
+        };
+        let Some(seed) = self
+            .candidates
+            .iter()
+            .find(|item| item.window == active && item.pick.class == PickClass::L0Merge)
+        else {
+            return;
+        };
+        let selected = seed
+            .pick
+            .inputs
+            .iter()
+            .map(FileHandle::file_id)
+            .collect::<HashSet<_>>();
+        let mut remaining = self.windows[&active]
+            .files()
+            .filter(|file| file.level() == 0 && !selected.contains(&file.file_id()))
+            .filter(|file| {
+                !self.append_mode
+                    || self
+                        .max_output_file_size
+                        .is_none_or(|size| file.size() <= size)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        while self.candidates.len() < limit && remaining.len() >= trigger.max(2) {
+            let (inputs, found_runs) = pick_candidate_files(
+                remaining.clone(),
+                self.max_output_file_size,
+                pick_count_first,
+                &self.primary_key_mapper,
+            );
+            if inputs.is_empty() {
+                break;
+            }
+            let used = inputs
+                .iter()
+                .map(FileHandle::file_id)
+                .collect::<HashSet<_>>();
+            remaining.retain(|file| !used.contains(&file.file_id()));
+            self.candidates.push(WindowCandidate {
+                window: active,
+                pick: WindowPick {
+                    class: PickClass::L0Merge,
+                    branch: "active:pick_count_first",
+                    inputs,
+                    found_runs,
+                },
+            });
+        }
     }
 }
 

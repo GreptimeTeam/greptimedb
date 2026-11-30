@@ -55,6 +55,33 @@ use crate::sst::file::FileHandle;
 use crate::sst::version::SstVersion;
 use crate::worker::WorkerListener;
 
+/// Groups disjoint merge units into at most `limit` RPCs. Expiration retains its
+/// original single-job ordering, as do plans with only one dependency group.
+pub(super) fn remote_groups(output: &PickerOutput, limit: usize) -> Vec<PickerOutput> {
+    if limit <= 1 || output.outputs.len() < 2 || !output.expired_ssts.is_empty() {
+        return Vec::new();
+    }
+    let Some(units) = CompactionUnit::from_picker(output.clone()) else {
+        return Vec::new();
+    };
+    if units.len() < 2 {
+        return Vec::new();
+    }
+    let count = limit.min(units.len());
+    let mut groups = vec![
+        PickerOutput {
+            time_window_size: output.time_window_size,
+            max_file_size: output.max_file_size,
+            ..Default::default()
+        };
+        count
+    ];
+    for (index, unit) in units.into_iter().rev().enumerate() {
+        groups[index % count].outputs.extend(unit.outputs);
+    }
+    groups
+}
+
 /// Region compaction request.
 pub struct CompactionRequest {
     /// Private snapshot for automatic regular planning; manual requests carry none.
@@ -126,6 +153,7 @@ async fn pick_automatic(
     history: &mut PickHistory,
     max_outputs: Option<usize>,
     time_range: Option<TimestampRange>,
+    remote_jobs: usize,
 ) -> Result<Option<PickerOutput>> {
     let picker = new_twcs_picker(&region.region_options, max_outputs, time_range, false);
     let mut candidates = picker.discover(region).await?;
@@ -145,7 +173,16 @@ async fn pick_automatic(
         .rev()
         .map(PickKey::from)
         .collect();
-    let output = candidates.finish().await?;
+    let output = if !last_non_null && remote_jobs > 1 {
+        candidates
+            .finish_with_active_l0_capacity(
+                remote_jobs.min(max_outputs.unwrap_or(1)),
+                picker.trigger_file_num,
+            )
+            .await?
+    } else {
+        candidates.finish().await?
+    };
     if last_non_null {
         let (output, attempted_seeds) =
             last_non_null::close_outputs(region, output, max_outputs).await?;
@@ -164,7 +201,7 @@ pub(crate) async fn pick_automatic_for_test(
     history: &mut PickHistory,
     max_outputs: Option<usize>,
 ) -> Result<Option<PickerOutput>> {
-    pick_automatic(region, history, max_outputs, None).await
+    pick_automatic(region, history, max_outputs, None, 1).await
 }
 
 impl CompactionScheduler {
@@ -190,6 +227,7 @@ impl CompactionScheduler {
         }
         let plugins = self.plugins.clone();
         let max_background_compactions = self.engine_config.max_background_compactions;
+        let remote_jobs = self.remote_jobs_per_region;
         common_runtime::spawn_compact(async move {
             let region_id = request.region_id();
             let request_sender = request.request_sender.clone();
@@ -198,6 +236,7 @@ impl CompactionScheduler {
                 options,
                 plugins,
                 max_background_compactions,
+                remote_jobs,
                 time_range,
                 trigger,
             );
@@ -252,6 +291,7 @@ impl CompactionScheduler {
         options: compact_request::Options,
         plugins: Plugins,
         max_background_compactions: usize,
+        remote_jobs: usize,
         time_range: Option<TimestampRange>,
         trigger: CompactionTrigger,
     ) -> CompactionPlanningResult {
@@ -318,6 +358,19 @@ impl CompactionScheduler {
                 history,
                 Some(max_picker_outputs),
                 time_range,
+                if compaction_region
+                    .region_options
+                    .compaction
+                    .remote_compaction()
+                    && compaction_region
+                        .plugins
+                        .get::<RemoteJobSchedulerRef>()
+                        .is_some()
+                {
+                    remote_jobs
+                } else {
+                    1
+                },
             )
             .await
         } else {
@@ -518,6 +571,90 @@ impl CompactionScheduler {
         CompactionTransition::NoAction
     }
 
+    /// Submits one job per input-disjoint group. Once a child is accepted the
+    /// remaining callbacks own the round, including after partial submission.
+    async fn submit_remote_groups(
+        &mut self,
+        scheduler: &RemoteJobSchedulerRef,
+        prepared: &PreparedCompaction,
+        groups: Vec<PickerOutput>,
+        files: &CompactingFiles,
+        plan_id: u64,
+    ) -> Result<CompactionPhase> {
+        let compaction_region = &prepared.compaction_region;
+        let region_id = compaction_region.region_id;
+        let start_time = prepared.start_time;
+        let ttl = prepared.ttl;
+        let mut requests = Vec::with_capacity(groups.len());
+        let total = groups.len();
+        for group in groups {
+            let id = Self::next_plan_id(&mut self.next_plan_id);
+            let inputs = group
+                .outputs
+                .iter()
+                .flat_map(|o| &o.inputs)
+                .cloned()
+                .collect::<Vec<_>>();
+            let leases = files.for_inputs(&inputs);
+            let input_count = leases.len();
+            let input_bytes = leases.input_bytes();
+            let execution = CompactionExecution::new(id, leases);
+            let notifier = DefaultNotifier::new(self.request_sender.clone(), execution.clone());
+            let job = CompactionJob {
+                compaction_region: compaction_region.clone(),
+                picker_output: group,
+                start_time,
+                waiters: Vec::new(),
+                ttl,
+            };
+            let scheduler = scheduler.clone();
+            requests.push(async move {
+                let result = scheduler
+                    .schedule(RemoteJob::CompactionJob(job), Box::new(notifier))
+                    .await;
+                (execution, input_count, input_bytes, result)
+            });
+        }
+        let mut remaining = std::collections::HashMap::new();
+        let mut error = None;
+        for (execution, input_count, input_bytes, result) in
+            futures::future::join_all(requests).await
+        {
+            let child_id = execution.plan_id();
+            match result {
+                Ok(job_id) => {
+                    info!(%region_id, plan_id, child_id, %job_id, total, input_count, input_bytes, "Scheduled remote compaction unit");
+                    INFLIGHT_COMPACTION_COUNT.inc();
+                    remaining.insert(child_id, execution);
+                }
+                Err(e) => {
+                    warn!(%region_id, plan_id, child_id, reason = %e.reason, "Remote compaction unit submission failed");
+                    error = Some(
+                        RemoteCompactionSnafu {
+                            region_id,
+                            job_id: None,
+                            reason: e.reason,
+                        }
+                        .build(),
+                    );
+                }
+            }
+        }
+
+        crate::metrics::REMOTE_COMPACTION_JOBS_PER_PLAN.observe(remaining.len() as f64);
+        if remaining.is_empty()
+            && let Some(error) = error
+        {
+            return Err(error);
+        }
+        Ok(CompactionPhase::RemoteBatch {
+            remaining,
+            total,
+            error: error.map(Arc::new),
+            made_progress: false,
+        })
+    }
+
     /// Submits a remote job, or prepares local unit tasks without submitting them.
     /// The caller dispatches local units after installing the returned phase.
     async fn prepare_or_submit_compaction(
@@ -527,6 +664,38 @@ impl CompactionScheduler {
         waiters: Vec<OutputTx>,
         plan_id: u64,
     ) -> Result<Option<CompactionPhase>> {
+        let region_id = prepared.compaction_region.region_id;
+        let options = &prepared.compaction_region.region_options.compaction;
+        if self.remote_jobs_per_region > 1
+            && options.remote_compaction()
+            && waiters.is_empty()
+            && self
+                .region_status
+                .get(&region_id)
+                .is_some_and(|s| !s.is_manual_compaction())
+            && let Some(scheduler) = self.plugins.get::<RemoteJobSchedulerRef>()
+        {
+            let groups = remote_groups(&prepared.picker_output, self.remote_jobs_per_region);
+            if !groups.is_empty() {
+                match self
+                    .submit_remote_groups(&scheduler, &prepared, groups, &files, plan_id)
+                    .await
+                {
+                    Ok(phase) => return Ok(Some(phase)),
+                    Err(err) if options.fallback_to_local() => {
+                        warn!(err; "All remote submissions failed for region {region_id}, using local compaction");
+                        // Only the local branch below may handle these files now.
+                        return self.prepare_local_plan(
+                            prepared.compaction_region,
+                            prepared.picker_output,
+                            files,
+                            waiters,
+                        );
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
         let PreparedCompaction {
             pick_history: _,
             compaction_region,
@@ -567,6 +736,7 @@ impl CompactionScheduler {
                             job_id, region_id
                         );
                         INFLIGHT_COMPACTION_COUNT.inc();
+                        crate::metrics::REMOTE_COMPACTION_JOBS_PER_PLAN.observe(1.0);
                         return Ok(Some(CompactionPhase::Remote { execution }));
                     }
                     Err(e) => {
@@ -600,6 +770,17 @@ impl CompactionScheduler {
             waiters
         };
 
+        self.prepare_local_plan(compaction_region, picker_output, files, waiters)
+    }
+
+    fn prepare_local_plan(
+        &mut self,
+        compaction_region: CompactionRegion,
+        picker_output: PickerOutput,
+        files: CompactingFiles,
+        waiters: Vec<OutputTx>,
+    ) -> Result<Option<CompactionPhase>> {
+        let region_id = compaction_region.region_id;
         let units = CompactionUnit::from_picker(picker_output);
         if let Some(status) = self.region_status.get_mut(&region_id) {
             status.extend_waiters(waiters);

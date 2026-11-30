@@ -4287,3 +4287,134 @@ async fn test_cancel_compaction_task_keeps_ddl_priority(#[case] task_first: bool
     );
     assert!(scheduler.region_status[&region_id].executing_ddl.is_some());
 }
+
+/// Rejects one CreateJob; the other three accept and return their receipts later.
+struct PartialRemoteSubmission {
+    send: mpsc::UnboundedSender<(
+        crate::schedule::remote_job_scheduler::JobId,
+        Box<dyn crate::schedule::remote_job_scheduler::Notifier>,
+    )>,
+    attempts: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl crate::schedule::remote_job_scheduler::RemoteJobScheduler for PartialRemoteSubmission {
+    async fn schedule(
+        &self,
+        job: RemoteJob,
+        notifier: Box<dyn crate::schedule::remote_job_scheduler::Notifier>,
+    ) -> std::result::Result<
+        crate::schedule::remote_job_scheduler::JobId,
+        crate::schedule::remote_job_scheduler::RemoteJobSchedulerError,
+    > {
+        use crate::schedule::remote_job_scheduler::{JobId, RemoteJobSchedulerError};
+        let RemoteJob::CompactionJob(job) = job;
+        if self
+            .attempts
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            == 1
+        {
+            return Err(RemoteJobSchedulerError {
+                location: snafu::location!(),
+                reason: "injected submission failure".into(),
+                waiters: job.waiters,
+            });
+        }
+        let id = JobId::parse_str(&uuid::Uuid::new_v4().to_string()).unwrap();
+        assert!(self.send.send((id, notifier)).is_ok());
+        Ok(id)
+    }
+}
+
+#[tokio::test]
+async fn remote_compaction_partial_submission_waits_for_late_sibling() {
+    use crate::schedule::remote_job_scheduler::{CompactionJobResult, RemoteJobResult};
+    let local = Arc::new(VecScheduler::default());
+    let env = SchedulerEnv::new().await.scheduler(local.clone());
+    let (tx, mut rx) = mpsc::channel(16);
+    let mut scheduler = env.mock_compaction_scheduler(tx);
+    scheduler.remote_jobs_per_region = 4;
+    let (send, mut jobs) = mpsc::unbounded_channel();
+    scheduler
+        .plugins
+        .insert::<RemoteJobSchedulerRef>(Arc::new(PartialRemoteSubmission {
+            send,
+            attempts: Default::default(),
+        }));
+    let version = compactable_version();
+    let region_id = version.region_id();
+    let (mut finished, manifest, schemas) =
+        begin_pick_result(&env, &mut scheduler, &mut rx, &version).await;
+    use_remote_compaction(&mut finished, true);
+    let files = selected_files(&finished);
+    let CompactionPlanningResult::Prepared(prepared) = &mut finished.result else {
+        unreachable!()
+    };
+    prepared.picker_output.outputs = files
+        .iter()
+        .map(|file| CompactionOutput {
+            output_level: 1,
+            inputs: vec![file.clone()],
+            filter_deleted: false,
+            output_time_range: None,
+        })
+        .collect();
+    scheduler
+        .handle_compaction_pick_finished(finished, &manifest, schemas.clone())
+        .await;
+    assert_eq!(local.num_jobs(), 0);
+    // Three receipts arrive in reverse order; the middle execution also fails.
+    let mut accepted = Vec::new();
+    while let Ok(item) = jobs.try_recv() {
+        accepted.push(item);
+    }
+    assert_eq!(accepted.len(), 3);
+    for (index, (job_id, notifier)) in accepted.into_iter().rev().enumerate() {
+        assert!(scheduler.is_compacting(region_id));
+        let edit = if index == 1 {
+            Err(InvalidSchedulerStateSnafu.build())
+        } else {
+            Ok(Default::default())
+        };
+        notifier
+            .notify(
+                RemoteJobResult::CompactionJobResult(CompactionJobResult {
+                    job_id,
+                    region_id,
+                    region_edit: edit,
+                    start_time: Instant::now(),
+                }),
+                Vec::new(),
+            )
+            .await;
+        let WorkerRequest::Background { notify, .. } = rx.recv().await.unwrap().request else {
+            unreachable!()
+        };
+        let execution = match notify {
+            BackgroundNotify::CompactionFinished(f) => {
+                scheduler
+                    .on_execution_finished(
+                        region_id,
+                        &f.execution,
+                        &manifest,
+                        schemas.clone(),
+                        true,
+                    )
+                    .await;
+                f.execution.clone()
+            }
+            BackgroundNotify::CompactionFailed(f) => {
+                scheduler.on_execution_failed(region_id, &f.execution, f.err);
+                f.execution.clone()
+            }
+            other => panic!("unexpected {other:?}"),
+        };
+        assert!(
+            !scheduler.is_current_execution(region_id, &execution),
+            "late duplicate still accepted"
+        );
+    }
+    assert!(!scheduler.is_compacting(region_id));
+    assert!(files.iter().all(|f| !f.compacting()));
+    assert_eq!(local.num_jobs(), 0);
+}
