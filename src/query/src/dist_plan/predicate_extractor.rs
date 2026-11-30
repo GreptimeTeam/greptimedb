@@ -124,6 +124,8 @@ impl PredicateExtractor {
             .collect()
     }
 
+    /// Unlike [`Self::collect_filter_expressions`], this drops outer filters across projections
+    /// and limits: a projection can redefine a column, and a limit selects rows before the filter.
     fn scan_filters(mut plan: &LogicalPlan) -> Vec<&Expr> {
         let mut predicates = Vec::new();
         loop {
@@ -140,7 +142,6 @@ impl PredicateExtractor {
                     plan = &filter.input;
                 }
                 _ => {
-                    // Filters across e.g. a projection or limit need not constrain the scan.
                     predicates.clear();
                     let [input] = plan.inputs()[..] else {
                         return Vec::new();
