@@ -293,6 +293,14 @@ impl PartitionRuleManager {
         table_info: &TableInfo,
         exprs: &[PartitionExpr],
     ) -> Result<(Vec<String>, PartitionEvalContext)> {
+        let mut referenced = HashSet::new();
+        for expr in exprs {
+            expr.collect_column_names(&mut referenced);
+        }
+        let mut referenced: Vec<_> = referenced.into_iter().collect();
+        // Keep rule snapshots deterministic despite collecting names in a HashSet.
+        referenced.sort_unstable();
+
         if table_info.meta.engine != METRIC_ENGINE_NAME
             || !table_info
                 .meta
@@ -300,20 +308,28 @@ impl PartitionRuleManager {
                 .extra_options
                 .contains_key(LOGICAL_TABLE_METADATA_KEY)
         {
-            let columns = table_info.meta.partition_column_names().cloned().collect();
+            let mut columns: Vec<_> = table_info.meta.partition_column_names().cloned().collect();
+            for column in referenced {
+                if !(table_info.meta.engine == METRIC_ENGINE_NAME
+                    && column == DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
+                    && table_info
+                        .meta
+                        .schema
+                        .column_schema_by_name(&column)
+                        .is_none()
+                {
+                    return error::UndefinedColumnSnafu { column }.fail();
+                }
+                if !columns.contains(&column) {
+                    columns.push(column);
+                }
+            }
             return Ok((columns, PartitionEvalContext::FromPayload));
         }
 
         // Catalog maps only physical partition columns present in the logical schema.
         // The routing context can additionally supply __table_id.
-        let mut columns = HashSet::new();
-        for expr in exprs {
-            expr.collect_column_names(&mut columns);
-        }
-        let mut columns: Vec<_> = columns.into_iter().collect();
-        // Keep rule snapshots deterministic despite collecting names in a HashSet.
-        columns.sort_unstable();
-        for column in &columns {
+        for column in &referenced {
             if column != DATA_SCHEMA_TABLE_ID_COLUMN_NAME
                 && table_info
                     .meta
@@ -325,7 +341,7 @@ impl PartitionRuleManager {
             }
         }
         Ok((
-            columns,
+            referenced,
             PartitionEvalContext::WithTableId {
                 table_id: table_info.table_id(),
             },
