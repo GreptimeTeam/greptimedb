@@ -2261,8 +2261,7 @@ async fn narthex_region(
 /// Publishes one Narthex series index over every flushed samples file, so preparation discovers
 /// series from the artifact instead of from sample payloads.
 ///
-/// The index records keys only; row semantics stay with the sample readers, which is why the flat
-/// source is built with append semantics and no time range.
+/// The index records keys only; row semantics stay with the sample readers.
 async fn build_narthex_index(engine: &MitoEngine, region: &MitoRegionRef) {
     let sources: Vec<_> = region
         .version()
