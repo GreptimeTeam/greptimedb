@@ -1625,6 +1625,11 @@ fn state_routing(root: &NativeNode) -> Option<(StateGroup, SeriesRouting)> {
             // A fold that is not this one reads the values of the rows below it and folds whole
             // groups together, so what it reads has to be in one place.
             NativeExpr::Aggregate { input, .. } => find(input, histogram, true),
+            // Which series a ranking keeps depends on the whole vector, so it reads across groups.
+            NativeExpr::Vector {
+                input,
+                op: crate::native::plan::BoundVectorOp::TopK { .. },
+            } => find(input, histogram, true),
             NativeExpr::Vector { input, op } => find(
                 input,
                 histogram || matches!(op, crate::native::plan::BoundVectorOp::Histogram(_)),

@@ -19,6 +19,7 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use common_query::prelude::{GREPTIME_TEMPORALITY_DELTA, OTLP_AGGREGATION_TEMPORALITY_LABEL};
 use common_query::prometheus::is_prometheus_stale_nan;
 use common_query::promql_annotations::PromqlAnnotationCollector;
 use datafusion::arrow::array::{Array, Float64Array};
@@ -169,6 +170,10 @@ pub struct RangeEvaluator {
     window: RangeWindow,
     replay: Replay,
     kernel: WindowKernel,
+    /// The kernel of `rate` or `increase` over a series marked as OTLP delta temporality, which
+    /// the existing plan picks per series: the sum of the window's increments, over the range for
+    /// `rate`. `None` for every other function.
+    delta_kernel: Option<WindowKernel>,
     function: Option<RangeFunction>,
     annotations: Option<PromqlAnnotationCollector>,
     output_schema: Arc<SeriesSchema>,
@@ -379,6 +384,9 @@ struct SeriesState {
     closing: bool,
     /// Grid index after the last position handed out to the consumer.
     emitted_end: usize,
+    /// Whether the series' samples are OTLP delta increments, which `rate` and `increase` sum
+    /// instead of reading as a counter.
+    delta: bool,
 }
 
 impl SeriesState {
@@ -594,9 +602,6 @@ impl RangeEvaluator {
         }
         let fold_offset = fold_offset(grid.spec(), window)?;
         let step_invariant = !matches!(function, RangeFunction::PredictLinear(_));
-        if !step_invariant {
-            predict_linear_instants(grid.spec(), fold_offset)?;
-        }
         // A modified window corrects counters over the samples it holds rather than through the
         // reset index, and has no batch form.
         let (kernel, index_resets) = match window.modifier {
@@ -609,6 +614,9 @@ impl RangeEvaluator {
         let mut evaluator =
             Self::with_kernel(input, grid, window, kernel, step_invariant, index_resets)?;
         evaluator.drops_metric_name = function.drops_metric_name();
+        if window.modifier.is_none() {
+            evaluator.delta_kernel = function.delta_temporality_kernel(window.range_ms);
+        }
         evaluator.window_error = window_error;
         evaluator.function = Some(function);
         // An anchored selector replays one window at every point, so its windows do not advance
@@ -651,6 +659,7 @@ impl RangeEvaluator {
             window,
             replay,
             kernel,
+            delta_kernel: None,
             function: None,
             annotations: None,
             output: GridSeriesBuilder::try_new(output_schema.clone())?,
@@ -829,6 +838,10 @@ impl RangeEvaluator {
         match &mut self.series {
             None => {
                 self.output.begin_series();
+                // The existing plan reads the marker off whatever series reaches the window, so
+                // an evaluated series that kept it - a float derived from a delta histogram,
+                // say - is summed too.
+                let delta = self.delta_kernel.is_some() && is_delta_temporality(&series.metric);
                 self.series = Some(SeriesState {
                     primary_key: None,
                     metric: series.metric.clone(),
@@ -836,6 +849,7 @@ impl RangeEvaluator {
                     cursor: 0,
                     closing: false,
                     emitted_end: 0,
+                    delta,
                 });
             }
             Some(state) => {
@@ -979,6 +993,7 @@ impl RangeEvaluator {
                     )
                 })?;
                 self.output.begin_series();
+                let delta = self.delta_kernel.is_some() && is_delta_temporality(&metric);
                 self.series = Some(SeriesState {
                     primary_key: Some(chunk.primary_key.clone()),
                     metric,
@@ -986,6 +1001,7 @@ impl RangeEvaluator {
                     cursor: 0,
                     closing: false,
                     emitted_end: 0,
+                    delta,
                 });
             }
             Some(state) => {
@@ -1295,9 +1311,13 @@ impl RangeEvaluator {
                 return Err(DataFusionError::Execution(error.clone()));
             }
 
+            let delta = state.delta;
             let mut evaluator = RowEvaluator {
                 fields: &self.fields,
-                kernel: &mut self.kernel,
+                kernel: match self.delta_kernel.as_mut() {
+                    Some(kernel) if delta => kernel,
+                    _ => &mut self.kernel,
+                },
                 function: self.function,
                 annotations: self.annotations.as_ref(),
                 range_ms: self.window.range_ms,
@@ -1306,18 +1326,18 @@ impl RangeEvaluator {
             };
             match self.replay {
                 Replay::PerPoint => {
-                    // The batch kernel reads floats only, so a window holding a native histogram
-                    // flushes the batch and goes through the per-window path. Histograms are in
-                    // time order, so checking the first one past the head is enough.
-                    let histogram_window = self.batch.is_some()
-                        && self.fields.iter().any(|field| {
+                    // A delta series reads `delta_kernel` and the batch kernel reads floats only,
+                    // so a delta series and a window holding a native histogram both flush the
+                    // batch and go through the per-window path. Histograms are in time order, so
+                    // checking the first one past the head is enough.
+                    let batched = !delta
+                        && self.batch.is_some()
+                        && !self.fields.iter().any(|field| {
                             field.histograms.get(field.histogram_head).is_some_and(
                                 |(timestamp, _)| i128::from(*timestamp) <= i128::from(eval_ts),
                             )
                         });
-                    if let Some(kernel) = self.batch.as_mut()
-                        && !histogram_window
-                    {
+                    if batched && let Some(kernel) = self.batch.as_mut() {
                         accumulate(&mut self.pending, state.cursor, eval_ts, &self.fields);
                         if self.pending.len() >= EVALUATION_BATCH {
                             flush_batch(
@@ -1477,6 +1497,14 @@ impl RowEvaluator<'_> {
     }
 }
 
+/// Whether `metric` is marked as OTLP delta temporality.
+fn is_delta_temporality(metric: &SeriesLabels) -> bool {
+    metric.tags().iter().any(|label| {
+        &*label.name == OTLP_AGGREGATION_TEMPORALITY_LABEL
+            && &*label.value == GREPTIME_TEMPORALITY_DELTA
+    })
+}
+
 /// Rejects a modifier on a function Prometheus does not allow it with
 /// (`AnchoredSafeFunctions`, `SmoothedSafeFunctions`), and on evaluated input. Shared with the
 /// native admission predicate.
@@ -1539,21 +1567,6 @@ pub(crate) fn fold_offset(grid: GridSpec, window: RangeWindow) -> Result<i64> {
                 window.offset_ms
             ))
         })
-}
-
-/// Checks that every evaluation instant of `grid`, shifted by `fold_offset`, fits in i64;
-/// `predict_linear` reads it. Checking both ends suffices. Shared with the native admission
-/// predicate, so a query refused here keeps its legacy plan instead of failing at runtime.
-pub(crate) fn predict_linear_instants(grid: GridSpec, fold_offset: i64) -> Result<()> {
-    let last = i128::from(grid.start_ms) + i128::from(grid.step_ms) * (i128::from(grid.len) - 1);
-    for eval_ts in [i128::from(grid.start_ms), last] {
-        if i64::try_from(eval_ts + i128::from(fold_offset)).is_err() {
-            return Err(DataFusionError::Plan(format!(
-                "predict_linear evaluation time {eval_ts} overflows with offset {fold_offset} ms"
-            )));
-        }
-    }
-    Ok(())
 }
 
 /// The inner grid of a subquery read by `window` from the outer grid `outer`: the multiples of

@@ -159,15 +159,15 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Permission denied: {reason}"))]
-    PermissionDenied {
+    #[snafu(display("Unsupported: {reason}"))]
+    Unsupported {
         reason: String,
         #[snafu(implicit)]
         location: Location,
     },
 
-    #[snafu(display("Unsupported: {reason}"))]
-    Unsupported {
+    #[snafu(display("Permission denied: {reason}"))]
+    PermissionDenied {
         reason: String,
         #[snafu(implicit)]
         location: Location,
@@ -325,10 +325,17 @@ impl ErrorExt for Error {
             | Self::ListFlows { .. } => StatusCode::TableNotFound,
             Self::FlowNotFound { .. } => StatusCode::FlowNotFound,
             Self::Plan { .. } | Self::Datatypes { .. } => StatusCode::PlanQuery,
-            Self::CreateFlow { .. }
-            | Self::CreateSinkTable { .. }
-            | Self::Arrow { .. }
-            | Self::Time { .. } => StatusCode::EngineExecuteQuery,
+            Self::PermissionDenied { .. } => StatusCode::PermissionDenied,
+            Self::CreateFlow { source, .. } => {
+                if source.status_code() == StatusCode::PermissionDenied {
+                    StatusCode::PermissionDenied
+                } else {
+                    StatusCode::EngineExecuteQuery
+                }
+            }
+            Self::CreateSinkTable { .. } | Self::Arrow { .. } | Self::Time { .. } => {
+                StatusCode::EngineExecuteQuery
+            }
             Self::Unexpected { .. }
             | Self::SyncCheckTask { .. }
             | Self::IllegalCheckTaskState { .. } => StatusCode::Unexpected,
@@ -339,8 +346,6 @@ impl ErrorExt for Error {
                 source.status_code()
             }
             Self::MetaClientInit { source, .. } => source.status_code(),
-
-            Self::PermissionDenied { .. } => StatusCode::PermissionDenied,
 
             Self::InvalidQuery { .. }
             | Self::InvalidRequest { .. }

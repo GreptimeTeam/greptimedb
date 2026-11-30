@@ -322,6 +322,7 @@ mod tests {
                     created_time: Default::default(),
                     updated_time: Default::default(),
                     eval_schedule: None,
+                    allow_sink_create: true,
                 },
                 routes
                     .into_iter()

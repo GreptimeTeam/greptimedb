@@ -43,8 +43,9 @@ use crate::aggregate::{
     AggregateOp, BLOCK_POINTS, Counts, FloatAggregator, FloatState, Group, HistogramAccumulator,
     HistogramEvidence, LabelKey, accumulator_bytes, block_bytes, btree_backing_bytes, count_series,
     evidence_summary, finish_groups, finish_groups_budgeted, hash_map_backing_bytes,
-    histogram_backing_bytes, kahan_inc, label_key, metric_bytes, next_hash_capacity, state_seen,
+    histogram_backing_bytes, label_key, metric_bytes, next_hash_capacity, state_seen,
 };
+use crate::functions::kahan_inc;
 use crate::map::validate_float_series;
 
 /// A component of [`AccumulatorState`].
