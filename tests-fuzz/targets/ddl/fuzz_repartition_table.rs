@@ -48,8 +48,8 @@ use tests_fuzz::translator::mysql::create_expr::CreateTableExprTranslator;
 use tests_fuzz::translator::mysql::insert_expr::InsertIntoExprTranslator;
 use tests_fuzz::translator::mysql::repartition_expr::RepartitionExprTranslator;
 use tests_fuzz::utils::{
-    Connections, get_fuzz_override, get_gt_fuzz_input_max_alter_actions,
-    init_greptime_connections_via_env,
+    Connections, compact_table_strict_window, get_fuzz_override,
+    get_gt_fuzz_input_max_alter_actions, init_greptime_connections_via_env,
 };
 use tests_fuzz::validator;
 use tests_fuzz::validator::row::count_values;
@@ -305,20 +305,9 @@ async fn execute_repartition_table(ctx: FuzzContext, input: FuzzInput) -> Result
         let expr = repartition_operation(&table_ctx, &mut rng)?;
         let translator = RepartitionExprTranslator;
         let sql = translator.translate(&expr)?;
-        // A merge needs every participant to hold only the files it wrote; a split hands the
-        // parent's SSTs to its children unchanged, so they materialise first. Strict-window
-        // rewrites even a lone inherited file; a split needs no preparation.
+        // A split hands the parent's SSTs to its children unchanged, and a merge refuses those.
         if matches!(expr, RepartitionExpr::Merge(_)) {
-            let compact_sql = format!(
-                "ADMIN COMPACT_TABLE('{}', 'strict_window', 'window=3600')",
-                table_ctx.name
-            );
-            info!("Compaction sql before merge: {compact_sql}");
-            let result = sqlx::query(sqlx::AssertSqlSafe(compact_sql.as_str()))
-                .execute(&ctx.greptime)
-                .await
-                .context(error::ExecuteQuerySnafu { sql: &compact_sql })?;
-            info!("Compaction result: {result:?}");
+            compact_table_strict_window(&ctx.greptime, &table_ctx.name).await?;
         }
         info!("Repartition sql: {sql}");
         let result = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
