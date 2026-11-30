@@ -692,6 +692,26 @@ mod tests {
     }
 
     #[test]
+    fn test_modify_column_type_invalid_decimal_expr() {
+        let (_, decimal_extension) = ColumnDataTypeWrapper::decimal128_datatype(65, 30).to_parts();
+        let expr = AlterTableExpr {
+            catalog_name: "test_catalog".to_string(),
+            schema_name: "test_schema".to_string(),
+            table_name: "monitor".to_string(),
+
+            kind: Some(Kind::ModifyColumnTypes(ModifyColumnTypes {
+                modify_column_types: vec![ModifyColumnType {
+                    column_name: "mem_usage".to_string(),
+                    target_type: ColumnDataType::Decimal128 as i32,
+                    target_type_extension: decimal_extension,
+                }],
+            })),
+        };
+
+        assert!(alter_expr_to_request(1, expr, None).is_err());
+    }
+
+    #[test]
     fn test_drop_column_expr() {
         let expr = AlterTableExpr {
             catalog_name: "test_catalog".to_string(),

@@ -1373,6 +1373,47 @@ mod tests {
     }
 
     #[test]
+    fn test_invalid_decimal_wrapper_to_concrete_datatype() {
+        assert_eq!(
+            ConcreteDataType::decimal128_datatype(10, 2),
+            ConcreteDataType::try_from(ColumnDataTypeWrapper::decimal128_datatype(10, 2)).unwrap()
+        );
+        for (precision, scale) in [(0, 0), (39, 0), (65, 30), (266, 2), (5, -1), (5, 6)] {
+            let wrapper = ColumnDataTypeWrapper::decimal128_datatype(precision, scale);
+            assert!(
+                ConcreteDataType::try_from(wrapper).is_err(),
+                "Decimal({precision}, {scale}) should be rejected"
+            );
+        }
+
+        let invalid_decimal = || ColumnDataTypeWrapper::decimal128_datatype(65, 30);
+        let json_native = ColumnDataTypeWrapper::new(
+            ColumnDataType::Json,
+            Some(ColumnDataTypeExtension {
+                type_ext: Some(TypeExt::JsonNativeType(Box::new(JsonNativeTypeExtension {
+                    datatype: ColumnDataType::Decimal128 as i32,
+                    datatype_extension: invalid_decimal().datatype_ext.map(Box::new),
+                }))),
+            }),
+        );
+        for nested in [
+            ColumnDataTypeWrapper::list_datatype(invalid_decimal()),
+            ColumnDataTypeWrapper::struct_datatype(vec![("a".to_string(), invalid_decimal())]),
+            ColumnDataTypeWrapper::dictionary_datatype(
+                ColumnDataTypeWrapper::int32_datatype(),
+                invalid_decimal(),
+            ),
+            json_native,
+        ] {
+            let description = format!("{nested:?}");
+            assert!(
+                ConcreteDataType::try_from(nested).is_err(),
+                "{description} should be rejected"
+            );
+        }
+    }
+
+    #[test]
     fn test_concrete_datatype_from_column_datatype() {
         assert_eq!(
             ConcreteDataType::boolean_datatype(),
