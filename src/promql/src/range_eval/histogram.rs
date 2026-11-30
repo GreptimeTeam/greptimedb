@@ -166,7 +166,7 @@ pub(super) fn evaluate(
             }
             // `None` is the mixed-bucket drop; the flag reports a custom-bucket reconciliation.
             let (result, custom_reconciled) =
-                sum_or_avg(op, histograms.iter().map(|(_, h)| Ok(h.clone())))?;
+                sum_or_avg(op, histograms.iter().map(|(_, h)| Ok(h.clone())), None)?;
             if result.is_none() {
                 record_warning(
                     collector,
