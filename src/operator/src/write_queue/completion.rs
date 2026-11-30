@@ -21,13 +21,11 @@ use tokio::sync::Notify;
 use crate::write_queue::ledger::ChargeGuard;
 use crate::write_queue::lock;
 use crate::write_queue::settlement::FinalSettlement;
-use crate::write_queue::state::{RecordState, RecordStateError};
 
 /// A failure while settling a record or observing its completion state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompletionError {
     AlreadySettled,
-    InvalidRecordState { from: RecordState, to: RecordState },
 }
 
 /// The result of waiting for a record settlement.
@@ -198,25 +196,11 @@ impl CompletionHandle {
 
 impl fmt::Display for CompletionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::AlreadySettled => f.write_str("record was already settled"),
-            Self::InvalidRecordState { from, to } => {
-                write!(f, "cannot settle record in state {from:?} for {to:?}")
-            }
-        }
+        f.write_str("record was already settled")
     }
 }
 
 impl std::error::Error for CompletionError {}
-
-impl From<RecordStateError> for CompletionError {
-    fn from(error: RecordStateError) -> Self {
-        Self::InvalidRecordState {
-            from: error.from,
-            to: error.to,
-        }
-    }
-}
 
 #[cfg(test)]
 mod tests {

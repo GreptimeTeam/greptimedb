@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -56,11 +55,15 @@ pub struct AdmittedRecord {
 }
 
 struct AdmissionInner {
-    state: Mutex<QueueState>,
+    state: Mutex<AdmissionState>,
     ledger: MemoryLedger,
+}
+
+struct AdmissionState {
+    queue: QueueState,
     /// Unique only within this admission and its clones; see
     /// [`EntryId`](crate::write_queue::record::EntryId).
-    next_entry_id: AtomicU64,
+    next_entry_id: EntryId,
 }
 
 impl Admission {
@@ -72,9 +75,11 @@ impl Admission {
     fn with_id_counter(ledger: MemoryLedger, next_entry_id: EntryId) -> Self {
         Self {
             inner: Arc::new(AdmissionInner {
-                state: Mutex::new(QueueState::Open),
+                state: Mutex::new(AdmissionState {
+                    queue: QueueState::Open,
+                    next_entry_id,
+                }),
                 ledger,
-                next_entry_id: AtomicU64::new(next_entry_id),
             }),
         }
     }
@@ -88,8 +93,8 @@ impl Admission {
     /// Applies one queue lifecycle transition to the state shared by all clones.
     pub fn transition(&self, next: QueueState) -> Result<(), QueueStateError> {
         let mut state = lock(&self.inner.state);
-        let next = state.transition(next)?;
-        *state = next;
+        let next = state.queue.transition(next)?;
+        state.queue = next;
         Ok(())
     }
 
@@ -103,8 +108,8 @@ impl Admission {
     pub fn publish(&self, mut record: Record) -> Result<AdmittedRecord, RejectReason> {
         // Held across the ledger charge: publication must not race a concurrent
         // close, and the ledger lock is the only nested lock.
-        let state = lock(&self.inner.state);
-        match *state {
+        let mut state = lock(&self.inner.state);
+        match state.queue {
             QueueState::Open => {}
             QueueState::Draining => return Err(RejectReason::Unavailable),
             QueueState::Closed => return Err(RejectReason::Closed),
@@ -135,11 +140,8 @@ impl Admission {
         // Entry ids are finite and never wrap; an exhausted counter rejects the
         // admission, and the early return drops `charges` to restore the
         // reservation.
-        let entry_id = self
-            .inner
-            .next_entry_id
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .map_err(|_| RejectReason::Unavailable)?;
+        let entry_id = state.next_entry_id;
+        state.next_entry_id = entry_id.checked_add(1).ok_or(RejectReason::Unavailable)?;
 
         record.assign_entry_id(entry_id);
         // The state was checked as `Admitted` above and this method owns the
@@ -197,9 +199,13 @@ impl AdmittedRecord {
     /// completion outcome.
     pub fn settle(self, settlement: FinalSettlement) -> Result<(), CompletionError> {
         let mut this = self;
-        this.record.transition(RecordState::Settled)?;
+        // The record was checked as `Runnable` at publication and this
+        // consuming method is its only later state change.
+        this.record
+            .transition(RecordState::Settled)
+            .expect("published record must be runnable before settlement");
         this.entry.settle(settlement)?;
-        let _ = this.record.take_charge();
+        let charge = this.record.take_charge();
 
         let AdmittedRecord {
             record,
@@ -208,7 +214,11 @@ impl AdmittedRecord {
             payload,
             completion,
         } = this;
+        // Shared charges may cover memory still referenced by the record's
+        // request or sidecar, so they are released after the record is
+        // dropped.
         drop(record);
+        drop(charge);
         drop(payload);
         drop(record_slot);
         drop(completion);

@@ -72,11 +72,10 @@ struct LedgerState {
 #[derive(Debug)]
 pub struct ChargeGuard {
     ledger: Arc<Mutex<LedgerState>>,
-    /// Taken by the drop path, so the reservation is returned exactly once.
-    charge: Option<Charge>,
+    charge: Charge,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 enum Charge {
     Bytes(u64),
     Record,
@@ -195,21 +194,18 @@ impl MemoryLedger {
     fn charge(&self, charge: Charge) -> ChargeGuard {
         ChargeGuard {
             ledger: Arc::clone(&self.state),
-            charge: Some(charge),
+            charge,
         }
     }
 }
 
 impl Drop for ChargeGuard {
     fn drop(&mut self) {
-        let Some(charge) = self.charge.take() else {
-            return;
-        };
         let mut state = lock(&self.ledger);
         // The counters never go negative under the ledger's invariants.
         // `saturating_sub` keeps the drop path safe in release builds; the
         // debug assertion catches a violated invariant in debug builds.
-        match charge {
+        match self.charge {
             Charge::Bytes(bytes) => {
                 debug_assert!(
                     state.retained_bytes >= bytes,
