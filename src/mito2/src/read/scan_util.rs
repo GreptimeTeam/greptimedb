@@ -1502,7 +1502,7 @@ fn prune_file_ranges_by_pk_sample(
     for range in ranges {
         checked += 1;
         match range.primary_key_range() {
-            Some((min, max)) if !sample.overlaps(min, max) => pruned += 1,
+            Some((min, max)) if !sample.overlaps(&min, &max) => pruned += 1,
             _ => kept.push(range),
         }
     }

@@ -46,8 +46,8 @@ use crate::sst::internal_fields;
 use crate::sst::parquet::flat_format::{FlatReadFormat, primary_key_column_index};
 use crate::sst::parquet::format::{INTERNAL_COLUMN_NUM, PrimaryKeyArray};
 
-/// Returns true if the columns in the `projection_mapper` and `read_format` have same data types
-/// and primary key encodings.
+/// Returns true if the columns in the `projection_mapper` and `read_format` have the same data
+/// types, primary key order, and primary key encoding.
 pub(crate) fn has_same_columns_and_pk_encoding(
     projection_mapper: &FlatProjectionMapper,
     read_format: &FlatReadFormat,
@@ -55,7 +55,11 @@ pub(crate) fn has_same_columns_and_pk_encoding(
 ) -> bool {
     let left = projection_mapper.metadata();
     let right = read_format.metadata();
-    if left.primary_key_encoding != right.primary_key_encoding {
+    // A projection can hide a key order change. Raw Mito writes use the declared order
+    // for both dense and sparse keys, and the compat reader cannot reorder them.
+    if left.primary_key_encoding != right.primary_key_encoding
+        || left.primary_key != right.primary_key
+    {
         return false;
     }
 
@@ -235,6 +239,8 @@ impl FlatCompatBatch {
                 err_msg: "Flat format doesn't support converting sparse encoding back to dense encoding"
             }
         );
+        // Compaction copies the encoded keys into an SST that advertises the region's key order.
+        is_primary_key_same(mapper.metadata(), actual)?;
 
         // Encoded sparse tags are not materialized during compaction. Preserve
         // the projected JSON2 types: metadata only describes their logical shape.
@@ -750,6 +756,33 @@ mod tests {
         builder.build().unwrap()
     }
 
+    #[test]
+    fn test_sparse_key_reorder_with_identical_columns() -> Result<()> {
+        let stored = Arc::new(sst_region_metadata_with_encoding(
+            PrimaryKeyEncoding::Sparse,
+        ));
+        let mut current = stored.as_ref().clone();
+        current.primary_key.swap(2, 3);
+        let mapper = FlatProjectionMapper::all(&Arc::new(current))?;
+        let columns = ReadColumns::new(
+            stored
+                .column_metadatas
+                .iter()
+                .map(|column| column.column_id),
+        );
+        let format = FlatReadFormat::new(stored, columns, None, "test", false)?;
+        for compaction in [false, true] {
+            assert!(!has_same_columns_and_pk_encoding(
+                &mapper, &format, compaction
+            ));
+            assert!(matches!(
+                FlatCompatBatch::try_new(&mapper, &format, compaction),
+                Err(crate::error::Error::CompatReader { .. })
+            ));
+        }
+        Ok(())
+    }
+
     /// Encode primary key.
     fn encode_key(keys: &[Option<&str>]) -> Vec<u8> {
         let fields = (0..keys.len())
@@ -787,6 +820,64 @@ mod tests {
             builder.append(pk).unwrap();
         }
         Arc::new(builder.finish())
+    }
+
+    #[test]
+    fn test_has_same_columns_and_pk_encoding_compares_pk_order() {
+        let semantic_types = [
+            (
+                0,
+                SemanticType::Timestamp,
+                ConcreteDataType::timestamp_millisecond_datatype(),
+            ),
+            (1, SemanticType::Tag, ConcreteDataType::string_datatype()),
+            (2, SemanticType::Tag, ConcreteDataType::string_datatype()),
+            (3, SemanticType::Field, ConcreteDataType::int64_datatype()),
+        ];
+        // Same columns, column ids and encoding. Only the primary key order differs:
+        // the SST encodes `(tag_1, tag_2)` while the region expects `(tag_2, tag_1)`.
+        let actual_metadata = Arc::new(new_metadata(&semantic_types, &[1, 2]));
+        let expected_metadata = Arc::new(new_metadata(&semantic_types, &[2, 1]));
+        assert_ne!(
+            actual_metadata.primary_key, expected_metadata.primary_key,
+            "the two metadata must differ in primary key order"
+        );
+
+        // The projection reads only the ordinary field, so neither Arrow schema contains
+        // an individual tag column whose position could reveal the order. This is the
+        // case the primary key comparison has to cover: without it the schemas match and
+        // the reader merges keys encoded in another order.
+        let read_columns = ReadColumns::new([3]);
+        let mapper = FlatProjectionMapper::new_with_read_columns(
+            &expected_metadata,
+            vec![3],
+            read_columns.clone(),
+        )
+        .unwrap();
+        let legacy_schema = crate::sst::to_sst_arrow_schema(&actual_metadata);
+        let read_format = FlatReadFormat::new(
+            actual_metadata.clone(),
+            read_columns,
+            Some(legacy_schema),
+            "test",
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            &mapper.input_arrow_schema(false),
+            read_format.arrow_schema(),
+            "the schemas must match so only the primary key order differs"
+        );
+
+        // Any order mismatch must take the compat path instead of merging the batch.
+        assert!(!has_same_columns_and_pk_encoding(
+            &mapper,
+            &read_format,
+            false
+        ));
+        // The compat path cannot reorder the key, so it rejects the pair loudly instead of
+        // merging keys encoded in another order.
+        assert!(FlatCompatBatch::try_new(&mapper, &read_format, false).is_err());
     }
 
     #[test]

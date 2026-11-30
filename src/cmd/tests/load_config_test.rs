@@ -199,7 +199,6 @@ fn test_load_datanode_example_config() {
             },
             region_engine: vec![
                 RegionEngineConfig::Mito(MitoConfig {
-                    experimental_series_index_max_size: ReadableSize::gb(5),
                     auto_flush_interval: Duration::from_secs(10 * 60),
                     default_region_write_buffer_size: ReadableSize::mb(0),
                     write_cache_ttl: Some(Duration::from_secs(60 * 60 * 8)),
@@ -441,7 +440,6 @@ fn test_load_standalone_example_config() {
             }),
             region_engine: vec![
                 RegionEngineConfig::Mito(MitoConfig {
-                    experimental_series_index_max_size: ReadableSize::gb(5),
                     auto_flush_interval: Duration::from_secs(10 * 60),
                     default_region_write_buffer_size: ReadableSize::mb(0),
                     write_cache_ttl: Some(Duration::from_secs(60 * 60 * 8)),
@@ -897,6 +895,46 @@ fn test_load_heartbeat_env_vars_from_env() {
         let standalone =
             GreptimeOptions::<StandaloneOptions>::load_layered_options(None, env_prefix).unwrap();
         similar_asserts::assert_eq!(standalone.component.heartbeat_env_vars, expected);
+    });
+}
+
+#[test]
+fn test_load_remote_allowed_hosts_from_env() {
+    let env_prefix = "REMOTE_ALLOWED_HOSTS_UT";
+    let env_key = [env_prefix, "QUERY", "REMOTE_ALLOWED_HOSTS"].join(ENV_VAR_SEP);
+
+    temp_env::with_var(env_key, Some("minio.internal:9000,*.example.com"), || {
+        let expected = vec![
+            "minio.internal:9000".to_string(),
+            "*.example.com".to_string(),
+        ];
+
+        let datanode =
+            GreptimeOptions::<DatanodeOptions>::load_layered_options(None, env_prefix).unwrap();
+        similar_asserts::assert_eq!(datanode.component.query.remote_allowed_hosts, expected);
+
+        let frontend =
+            GreptimeOptions::<FrontendOptions>::load_layered_options(None, env_prefix).unwrap();
+        similar_asserts::assert_eq!(frontend.component.query.remote_allowed_hosts, expected);
+
+        let standalone =
+            GreptimeOptions::<StandaloneOptions>::load_layered_options(None, env_prefix).unwrap();
+        similar_asserts::assert_eq!(
+            standalone
+                .component
+                .frontend_options()
+                .query
+                .remote_allowed_hosts,
+            expected
+        );
+        similar_asserts::assert_eq!(
+            standalone
+                .component
+                .datanode_options()
+                .query
+                .remote_allowed_hosts,
+            expected
+        );
     });
 }
 

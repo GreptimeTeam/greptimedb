@@ -29,7 +29,7 @@ use object_store::layers::mock::{
 };
 use object_store::{Entry, ObjectStore, services};
 use store_api::metadata::RegionMetadataRef;
-use store_api::region_engine::{RegionEngine as _, RegionRole};
+use store_api::region_engine::{RegionEngine as _, RegionManifestInfo, RegionRole};
 use store_api::region_request::{RegionCompactRequest, RegionRequest};
 use store_api::storage::{FileId, FileRef, FileRefsManifest, IndexVersion, RegionId};
 
@@ -526,6 +526,14 @@ async fn test_gc_worker_basic_truncate() {
         "Manifest after truncate: {:?}",
         manifest
     );
+    // Truncate committed the files it removed, so the reported count is not zero yet.
+    let RegionManifestInfo::Mito {
+        file_removed_cnt, ..
+    } = region.region_statistic().manifest
+    else {
+        unreachable!("mito region reports a mito manifest");
+    };
+    assert!(file_removed_cnt > 0, "manifest: {manifest:?}");
     let version = manifest.manifest_version;
 
     let regions = BTreeMap::from([(region_id, Some(region.clone()))]);
@@ -544,6 +552,16 @@ async fn test_gc_worker_basic_truncate() {
 
     let manifest = region.manifest_ctx.manifest().await;
     assert!(manifest.removed_files.removed_files.is_empty() && manifest.files.is_empty());
+
+    // GC cleared the records without any new write, flush or manifest commit for this region, so
+    // the reported count must follow the manifest.
+    let RegionManifestInfo::Mito {
+        file_removed_cnt, ..
+    } = region.region_statistic().manifest
+    else {
+        unreachable!("mito region reports a mito manifest");
+    };
+    assert_eq!(0, file_removed_cnt, "manifest: {manifest:?}");
 }
 
 /// Truncate with file refs should not delete files
@@ -2082,11 +2100,8 @@ async fn test_narthex_shared_samples_and_pinned_index_gc_after_owner_drop() {
     let mut sample_reader = Some(
         crate::series_index::samples::reader::SamplesReader::open(
             layer.object_store().clone(),
-            crate::series_index::artifact::SamplesFileHandle::from_narthex(
-                sources[0].clone(),
-                &layer.build_region_dir(owner),
-            )
-            .unwrap(),
+            sources[0].clone(),
+            &layer.build_region_dir(owner),
         )
         .await
         .unwrap(),
@@ -2094,11 +2109,8 @@ async fn test_narthex_shared_samples_and_pinned_index_gc_after_owner_drop() {
     let mut index_reader = Some(
         crate::series_index::columnar::reader::ColumnarReader::open(
             layer.object_store().clone(),
-            crate::series_index::SeriesIndexFileHandle::from_narthex(
-                region.version().ssts.series_indexes()[&index.file_id].clone(),
-                &layer.build_region_dir(owner),
-            )
-            .unwrap(),
+            region.version().ssts.series_indexes()[&index.file_id].clone(),
+            &layer.build_region_dir(owner),
         )
         .await
         .unwrap(),
