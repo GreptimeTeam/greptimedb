@@ -40,7 +40,7 @@ use parquet::arrow::AsyncArrowWriter;
 use parquet::arrow::async_writer::AsyncFileWriter;
 use parquet::basic::{Compression, Encoding, ZstdLevel};
 use parquet::errors::ParquetError;
-use parquet::file::metadata::{FileMetaData, KeyValue, ParquetMetaData};
+use parquet::file::metadata::{FileMetaData, KeyValue, ParquetMetaData, RowGroupMetaData};
 use parquet::file::properties::WriterProperties;
 use smallvec::smallvec;
 use snafu::{IntoError, OptionExt, ResultExt, ensure};
@@ -55,12 +55,14 @@ use crate::error::{
     WriteParquetSnafu,
 };
 use crate::read::FlatSource;
+use crate::region::options::MergeMode;
 use crate::sst::file::RegionFileId;
 use crate::sst::index::{Indexer, IndexerBuilder};
 use crate::sst::parquet::flat_format::{
     FlatWriteFormat, primary_key_column_index, time_index_column_index,
 };
 use crate::sst::parquet::format::{PrimaryKeyArray, PrimaryKeyWriteFormat};
+use crate::sst::parquet::metadata::deduped_sst_marker;
 use crate::sst::parquet::parallel_writer::ParallelArrowWriter;
 use crate::sst::parquet::{
     COLUMN_INDEX_TRUNCATE_LENGTH, PARQUET_METADATA_KEY, RowGroupValueBytes, SstInfo, WriteOptions,
@@ -190,6 +192,13 @@ impl<W: AsyncFileWriter> SstArrowWriter<W> {
         }
     }
 
+    fn flushed_row_groups(&self) -> &[RowGroupMetaData] {
+        match self {
+            SstArrowWriter::Serial(writer) => writer.flushed_row_groups(),
+            SstArrowWriter::Parallel(writer) => writer.flushed_row_groups(),
+        }
+    }
+
     async fn finish(&mut self) -> parquet::errors::Result<ParquetMetaData> {
         match self {
             SstArrowWriter::Serial(writer) => writer.finish().await,
@@ -308,12 +317,9 @@ pub trait WriterFactory {
     fn abort(writer: Self::Writer) -> impl Future<Output = Result<()>>;
 }
 
-/// Bridges an OpenDAL [`Writer`] with Parquet's [`AsyncFileWriter`] and tracks
-/// the number of bytes accepted for upload. Bounded uploads stage bytes in a
-/// local part buffer before submitting them to the object store.
+/// Bridges an OpenDAL [`Writer`] with Parquet's [`AsyncFileWriter`].
 pub struct ObjectStoreWriter {
     inner: Writer,
-    output_bytes: u64,
     write_buffer_size: usize,
     cancellation: Option<CancellationToken>,
     #[cfg(feature = "enterprise")]
@@ -328,16 +334,11 @@ impl ObjectStoreWriter {
     ) -> Self {
         Self {
             inner,
-            output_bytes: 0,
             write_buffer_size,
             cancellation,
             #[cfg(feature = "enterprise")]
             buffered_upload: None,
         }
-    }
-
-    pub(crate) fn output_bytes(&self) -> u64 {
-        self.output_bytes
     }
 
     pub(crate) fn into_inner(self) -> Writer {
@@ -366,8 +367,7 @@ impl ObjectStoreWriter {
 impl AsyncFileWriter for ObjectStoreWriter {
     fn write(&mut self, bytes: Bytes) -> BoxFuture<'_, parquet::errors::Result<()>> {
         Box::pin(async move {
-            let written = self.write_bytes(bytes).await?;
-            self.output_bytes += written;
+            self.write_bytes(bytes).await?;
             Ok(())
         })
     }
@@ -598,6 +598,7 @@ where
         &mut self,
         ssts: &mut SstInfoArray,
         stats: &mut SourceStats,
+        dedup_mode: Option<MergeMode>,
     ) -> Result<()> {
         self.check_cancelled()?;
         // maybe_init_writer will re-create a new file.
@@ -638,6 +639,9 @@ where
                 .unwrap_or_default()
             {
                 writer.append_key_value_metadata(kv);
+            }
+            if let Some(marker) = deduped_sst_marker(dedup_mode, writer.flushed_row_groups()) {
+                writer.append_key_value_metadata(marker);
             }
             let parquet_metadata = writer.finish().await.map_err(map_write_error)?;
             self.writer.take();
@@ -753,6 +757,7 @@ where
     ) -> Result<SstInfoArray> {
         let mut results = smallvec![];
         let mut stats = SourceStats::default();
+        let dedup_mode = source.dedup_mode();
 
         loop {
             let start = Instant::now();
@@ -780,7 +785,8 @@ where
                 self.append_flat_batch(&batch, converter, opts, &mut stats)
                     .await?;
                 if self.exceeds_max_file_size(opts) {
-                    self.finish_current_file(&mut results, &mut stats).await?;
+                    self.finish_current_file(&mut results, &mut stats, dedup_mode)
+                        .await?;
                 }
             } else if self.exceeds_max_file_size(opts)
                 && let Some(current_primary_key) = stats.last_primary_key.as_deref()
@@ -805,7 +811,8 @@ where
                             self.append_flat_batch(&tail, converter, opts, &mut stats)
                                 .await?;
                         }
-                        self.finish_current_file(&mut results, &mut stats).await?;
+                        self.finish_current_file(&mut results, &mut stats, dedup_mode)
+                            .await?;
                         self.append_flat_batch(&next_file_head, converter, opts, &mut stats)
                             .await?;
                     }
@@ -816,7 +823,8 @@ where
             }
         }
 
-        self.finish_current_file(&mut results, &mut stats).await?;
+        self.finish_current_file(&mut results, &mut stats, dedup_mode)
+            .await?;
 
         // object_store.write will make sure all bytes are written or an error is raised.
         Ok(results)

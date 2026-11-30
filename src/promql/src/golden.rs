@@ -94,7 +94,7 @@ pub(crate) fn cases(text: &str) -> Vec<Case> {
     cases
 }
 
-fn parse_metric(labels: &str) -> SeriesLabels {
+pub(crate) fn parse_metric(labels: &str) -> SeriesLabels {
     let mut name = None;
     let mut tags = Vec::new();
     for label in labels
