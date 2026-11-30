@@ -284,6 +284,13 @@
 | `event_recorder` | -- | -- | Configuration options for the event recorder. |
 | `event_recorder.ttl` | String | `90d` | TTL for the events table that will be used to store the events. Default is `90d`. |
 | `event_recorder.event_types` | Array | All | Event types to record. Current available event types: `create_database`,<br/>`alter_database`, `drop_database`, `create_flow`, `drop_flow`,<br/>`create_table`, `create_logical_tables`, `alter_table`, `alter_logical_tables`,<br/>`drop_table`, `undrop_table`, `purge_dropped_table`, `truncate_table`,<br/>`create_view`, `drop_view`, `admin_function`, `reconcile_catalog`,<br/>`reconcile_database`, `reconcile_table`, `reconcile_logical_tables`.<br/>When omitted, all current and future event types are recorded.<br/>Set to an empty array to disable event recording. |
+| `rollup_cache` | -- | -- | The frontend-local cache of PromQL range-query chunks. It is disabled by default; enabling it<br/>makes range queries reuse chunks proved by the background sequence probe. |
+| `rollup_cache.enable` | Bool | `false` | Whether range queries may be served from the cache. |
+| `rollup_cache.max_bytes` | String | `256MiB` | The total memory budget for cached chunks and their annotations. |
+| `rollup_cache.chunk` | String | `5m` | The target chunk duration. Planning aligns it down to a whole number of the query's steps. |
+| `rollup_cache.tail` | String | `10m` | Output points this close to wall-clock now may still be receiving data, so they are executed<br/>directly and never cached. |
+| `rollup_cache.refresh_interval` | String | `1s` | How often the background refresher probes an active source table. This bounds how stale a<br/>served chunk can be; no request waits for a probe. |
+| `rollup_cache.max_age` | String | `1h` | The last-resort age backstop for changes the sequence probe cannot describe, such as a<br/>truncate or a compaction removal. It is not the freshness bound. |
 | `memory` | -- | -- | The memory options. |
 | `memory.enable_heap_profiling` | Bool | `true` | Whether to enable heap profiling activation during startup.<br/>When enabled, heap profiling will be activated if the `MALLOC_CONF` environment variable<br/>is set to "prof:true,prof_active:false". The official image adds this env variable.<br/>Default is true. |
 
@@ -445,6 +452,13 @@
 | `tracing.tokio_console_addr` | String | Unset | The tokio console address. |
 | `memory` | -- | -- | The memory options. |
 | `memory.enable_heap_profiling` | Bool | `true` | Whether to enable heap profiling activation during startup.<br/>When enabled, heap profiling will be activated if the `MALLOC_CONF` environment variable<br/>is set to "prof:true,prof_active:false". The official image adds this env variable.<br/>Default is true. |
+| `rollup_cache` | -- | -- | The frontend-local cache of PromQL range-query chunks. It is disabled by default; enabling it<br/>makes range queries reuse chunks proved by the background sequence probe. |
+| `rollup_cache.enable` | Bool | `false` | Whether range queries may be served from the cache. |
+| `rollup_cache.max_bytes` | String | `256MiB` | The total memory budget for cached chunks and their annotations. |
+| `rollup_cache.chunk` | String | `5m` | The target chunk duration. Planning aligns it down to a whole number of the query's steps. |
+| `rollup_cache.tail` | String | `10m` | Output points this close to wall-clock now may still be receiving data, so they are executed<br/>directly and never cached. |
+| `rollup_cache.refresh_interval` | String | `1s` | How often the background refresher probes an active source table. This bounds how stale a<br/>served chunk can be; no request waits for a probe. |
+| `rollup_cache.max_age` | String | `1h` | The last-resort age backstop for changes the sequence probe cannot describe, such as a<br/>truncate or a compaction removal. It is not the freshness bound. |
 | `pipeline` | -- | -- | The pipeline options. |
 | `pipeline.cache_ttl` | String | `10s` | Time to live of the frontend-local pipeline cache. A pipeline created or deleted on<br/>another frontend takes effect on this one after at most this duration. |
 | `pipeline.allow_vrl_host_access` | Bool | `false` | Allow VRL to access the server environment, filesystem, hostname, local timezone,<br/>network, and logs. Default is false. Enable only for trusted pipeline authors.<br/>Applies to pipeline creation, execution, and dry-runs. Requires a restart. |
