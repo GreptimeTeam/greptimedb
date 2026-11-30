@@ -107,4 +107,13 @@ SHOW query.parallelism;
 -- SQLNESS PROTOCOL MYSQL
 DEALLOCATE session_variables_stmt;
 
+-- Restore the SQLness default on the shared session. Each case runs on a
+-- connection that outlives it, so a leftover `query.parallelism` changes the
+-- partition count in every later `EXPLAIN` on that connection.
+-- SQLNESS PROTOCOL MYSQL
+SET query.parallelism = 4;
+
+-- SQLNESS PROTOCOL MYSQL
+SHOW query.parallelism;
+
 use public;
