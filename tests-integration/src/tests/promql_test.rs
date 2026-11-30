@@ -3370,6 +3370,44 @@ fn assert_native_rows_plan(observer: &NativePlanObserver) {
     assert!(display.contains("FusedSeriesExec"), "{display}");
 }
 
+/// A selected row whose fields are all null is answered as a row of nulls, as the existing route
+/// answers it, and a series of only such rows is reported too.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_instant_selector_keeps_null_rows() {
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_instant_selector_null_rows",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    execute_all(
+        &instance,
+        "CREATE TABLE null_rows (ts TIMESTAMP(3) TIME INDEX, val DOUBLE, host STRING PRIMARY KEY); \
+         INSERT INTO null_rows VALUES (0, 1.0, 'a'), (10000, 2.0, 'a'), (20000, NULL, 'a'), \
+         (30000, 4.0, 'a'), (20000, NULL, 'b'); \
+         CREATE TABLE null_rows_wide (ts TIMESTAMP(3) TIME INDEX, v1 DOUBLE, v2 DOUBLE, \
+         host STRING PRIMARY KEY); \
+         INSERT INTO null_rows_wide VALUES (0, 1.0, NULL, 'a'), (10000, NULL, NULL, 'a'), \
+         (20000, NULL, 2.0, 'a')",
+        QueryContext::arc(),
+    )
+    .await;
+    for (metric, sql) in [
+        ("null_rows", "TQL EVAL (20, 20, '1s') null_rows"),
+        ("null_rows", "TQL EVAL (0, 40, '5s') null_rows"),
+        ("null_rows", "TQL EVAL (0, 40, '10s') null_rows @ 20"),
+        ("null_rows", "TQL EVAL (0, 40, '10s') (null_rows offset 5s)"),
+        ("null_rows", "TQL EVAL (30, 30, '1s') null_rows[20s:10s]"),
+        ("null_rows_wide", "TQL EVAL (0, 30, '10s') null_rows_wide"),
+    ] {
+        observer.clear();
+        let output = native_tql_output(&instance, sql, true).await;
+        let native = eval_text_rows(collected(output).await, ReportedName::Metric(metric));
+        assert_native_rows_plan(&observer);
+        let legacy = eval_text(collected(native_tql_output(&instance, sql, false).await).await);
+        assert_eq!(legacy, native, "{sql}");
+    }
+}
+
 /// [`native_result_rows`] for a statement whose output carries no series labels, such as the
 /// data-free `vector(time())`: the evaluation timestamp and the one value, sorted by time.
 ///
@@ -8395,14 +8433,6 @@ async fn native_promql_instant_at_uses_sample_time_and_anchor() {
         ("native_at{host=\"b\"}", 500, 500, 2_000, "b", vec![]),
         ("native_at{host=\"b\"} @ -1.5", 0, 0, 0, "b", vec![9.]),
         (
-            "native_at{host=\"missing\"}",
-            2_000,
-            2_000,
-            5_000,
-            "missing",
-            vec![],
-        ),
-        (
             "timestamp(native_at{host=\"missing\"})",
             2_000,
             2_000,
@@ -8586,49 +8616,7 @@ async fn native_promql_instant_at_uses_sample_time_and_anchor() {
         )
         .await
         .unwrap();
-        if expr == "native_at{host=\"missing\"}" {
-            // Legacy preserves the selected NULL sample row; native selectors drop all-missing rows.
-            let batches = match legacy.data {
-                OutputData::Stream(stream) => collect_batches(stream).await.unwrap(),
-                OutputData::RecordBatches(batches) => batches,
-                _ => unreachable!("TQL EVAL returns record batches"),
-            };
-            assert_eq!(
-                batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
-                1,
-                "legacy missing selector must retain exactly the selected NULL row"
-            );
-            for batch in batches.iter().filter(|batch| batch.num_rows() > 0) {
-                assert_eq!(batch.num_rows(), 1);
-                let timestamps = batch
-                    .column_by_name("ts")
-                    .unwrap()
-                    .as_any()
-                    .downcast_ref::<TimestampMillisecondArray>()
-                    .unwrap();
-                let hosts = cast(
-                    batch.column_by_name("host").unwrap().as_ref(),
-                    &DataType::Utf8,
-                )
-                .unwrap();
-                let hosts = hosts.as_any().downcast_ref::<StringArray>().unwrap();
-                let value_columns = batch
-                    .columns()
-                    .iter()
-                    .filter(|column| column.data_type() == &DataType::Float64)
-                    .collect::<Vec<_>>();
-                assert_eq!(value_columns.len(), 1, "expected one Float64 value column");
-                let values = value_columns[0]
-                    .as_any()
-                    .downcast_ref::<Float64Array>()
-                    .unwrap();
-                assert_eq!(timestamps.null_count(), 0);
-                assert_eq!(hosts.null_count(), 0);
-                assert_eq!(values.null_count(), 1);
-                assert_eq!(timestamps.value(0), 2_000);
-                assert_eq!(hosts.value(0), "missing");
-            }
-        } else if expr == "timestamp(native_at{host=\"neg\"} @ 11 offset -2s)" {
+        if expr == "timestamp(native_at{host=\"neg\"} @ 11 offset -2s)" {
             // Legacy uses the shifted instant for its lookback window and selects 11.5s; the
             // anchored native selection intersects that window with the unshifted anchor.
             assert_eq!(

@@ -160,6 +160,7 @@ fn describe(node: &NativeNode) -> String {
             }
             match op.value {
                 InstantValue::Sample => {}
+                InstantValue::Row => text.push_str(" stored rows"),
                 InstantValue::Timestamp => text.push_str(" timestamp"),
                 InstantValue::InfoTimestamp => text.push_str(" info timestamp"),
             }

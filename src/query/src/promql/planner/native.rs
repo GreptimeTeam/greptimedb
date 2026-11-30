@@ -50,8 +50,8 @@ use promql::extension_plan::{
     RawSeriesSource, input_locality, keys_survive_metadata_drop, matching_operands_drop_key,
 };
 use promql::native::plan::{
-    AggregateKind, BoundAggregate, BoundInput, BoundVectorOp, NativeExpr, NativeNode, NativeTree,
-    NativeType, aggregate_state_binding, binary_output_field_kind, fused_output_tags,
+    AggregateKind, BoundAggregate, BoundInput, BoundVectorOp, InstantValue, NativeExpr, NativeNode,
+    NativeTree, NativeType, aggregate_state_binding, binary_output_field_kind, fused_output_tags,
     native_tree_supported, uniform_field_kind,
 };
 use promql::native::segment::{
@@ -1143,7 +1143,7 @@ impl PromPlanner {
         let bind_index = std::cell::Cell::new(0usize);
         let mut compile_stmt = stmt.clone();
         compile_stmt.expr = effective_expr.clone();
-        let compiled = match compile_selectors_with_grid(
+        let mut compiled = match compile_selectors_with_grid(
             &compile_stmt,
             &|req| {
                 let i = bind_index.get();
@@ -1179,6 +1179,12 @@ impl PromPlanner {
             }
             Err(e) => return Err(e).context(DataFusionPlanningSnafu),
         };
+        // Rows answer the statement; a frame is a binary operand and keeps reading samples.
+        if format == FusedOutputFormat::PlainRows
+            && let Some(tree) = stored_rows(&compiled.tree).context(DataFusionPlanningSnafu)?
+        {
+            compiled.tree = tree;
+        }
         if compiled.inputs.len() != prepared.len() {
             return Err(DataFusionError::Internal(
                 "the compiled tree reads a different number of inputs than the planner prepared"
@@ -1810,6 +1816,23 @@ fn epoch_millis(millis: i64) -> Option<SystemTime> {
     } else {
         UNIX_EPOCH.checked_add(Duration::from_millis(millis as u64))
     }
+}
+
+/// `tree` with its root instant selection reporting the selected rows as stored, `None` when the
+/// root is not a selection of samples. The existing planner answers a selected row whose fields
+/// are all null with that row; a selection of samples drops it.
+fn stored_rows(tree: &NativeTree) -> std::result::Result<Option<NativeTree>, DataFusionError> {
+    if !matches!(
+        &tree.root().expr,
+        NativeExpr::Instant { op, .. } if op.value == InstantValue::Sample
+    ) {
+        return Ok(None);
+    }
+    let mut root = tree.root().clone();
+    if let NativeExpr::Instant { op, .. } = &mut root.expr {
+        op.value = InstantValue::Row;
+    }
+    NativeTree::try_new(root).map(Some)
 }
 
 /// Finds a subquery at the statement root, treating parentheses as transparent.

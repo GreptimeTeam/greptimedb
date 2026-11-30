@@ -753,7 +753,7 @@ impl InstantRuntime {
                 return no_row_chunk(&self.schema, self.output_metric(&metric)?);
             };
             let grid_len = usize::try_from(spec.len).unwrap_or(usize::MAX);
-            if self.selection.value != InstantValue::Sample {
+            if !self.selection.value.reports_samples() {
                 let indices = vec![index; grid_len];
                 let timestamps = grid
                     .timestamps()
@@ -772,7 +772,7 @@ impl InstantRuntime {
                 )?);
             }
             for position in 0..grid_len {
-                self.output.push_samples(position, &row)?;
+                self.push_row(position, &row)?;
             }
             return match self.output.finish(metric.clone())? {
                 Some(series) => EvaluatedChunk::try_new(series, true),
@@ -787,7 +787,7 @@ impl InstantRuntime {
             self.selection.lookback_ms,
             self.selection.offset_ms,
         )?;
-        if self.selection.value != InstantValue::Sample {
+        if !self.selection.value.reports_samples() {
             return self.project(&metric, &time, &fields, &indices, &timestamps);
         }
         self.output.begin_series();
@@ -807,8 +807,7 @@ impl InstantRuntime {
                 }
                 read = Some(index);
             }
-            // The builder drops a position where every field is empty.
-            self.output.push_samples(position, &row)?;
+            self.push_row(position, &row)?;
         }
         match self.output.finish(metric.clone())? {
             Some(series) => EvaluatedChunk::try_new(series, true),
@@ -816,11 +815,23 @@ impl InstantRuntime {
         }
     }
 
+    /// Pushes the selected `row` at grid `position`. A selection of samples drops a row whose
+    /// fields are all empty; a selection of stored rows keeps it as a row of nulls.
+    fn push_row(&mut self, position: usize, row: &[Option<GridSample>]) -> Result<()> {
+        if self.selection.value == InstantValue::Row {
+            self.output.push_stored_row(position, row)
+        } else {
+            self.output.push_samples(position, row)
+        }
+    }
+
     /// The labels this selection reports a series under: `timestamp(x)` drops the metric name.
     fn output_metric(&self, metric: &SeriesLabels) -> Result<SeriesLabels> {
         match self.selection.value {
             InstantValue::Timestamp => drop_metric_name(metric),
-            InstantValue::Sample | InstantValue::InfoTimestamp => Ok(metric.clone()),
+            InstantValue::Sample | InstantValue::Row | InstantValue::InfoTimestamp => {
+                Ok(metric.clone())
+            }
         }
     }
 
@@ -840,7 +851,7 @@ impl InstantRuntime {
             InstantValue::InfoTimestamp => {
                 info_sample_times(&self.schema, metric, time, fields, indices, timestamps)?
             }
-            InstantValue::Sample => {
+            InstantValue::Sample | InstantValue::Row => {
                 return Err(DataFusionError::Internal(
                     "an instant selection of samples has no sample times to project".to_string(),
                 ));
@@ -5010,7 +5021,7 @@ impl NodeState {
         };
         let (positions, closing) = (chunk.time.len(), chunk.is_last);
         // A timestamp selection materializes the grid's timestamps.
-        if instant.selection.value != InstantValue::Sample {
+        if !instant.selection.value.reports_samples() {
             self.buffer.reserve_grid(&instant.selection.output_grid)?;
         }
         self.buffer.grow(raw_bytes(&chunk))?;
