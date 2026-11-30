@@ -141,8 +141,8 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   (`sst/parquet/row_selection.rs`). Memory-pressure flushing must not create
   arbitrary partial groups: readers and index row IDs rely on this layout.
 - Encoded Narthex bulk parts already contain the final samples manifest and part
-  objects. Their file ID is embedded in the manifest. A failed direct flush must
-  retry with a fresh ID while cleanup can still target the original directory.
+  objects. Their file ID is embedded in the manifest. A direct flush retry reuses that ID,
+  so cleanup for a rejected upload must finish before the retry.
 - Append-mode Narthex raw-series reads apply LastRow dedup after merging;
   non-append reads use the configured merge mode, and batch reads retain append
   semantics. Physical COPY follows Parquet's

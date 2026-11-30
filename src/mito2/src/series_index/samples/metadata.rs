@@ -269,7 +269,7 @@ pub(super) struct Column {
 /// be longer than a page and the descriptor stays 12 bytes whatever its length is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct KeyRef {
-    /// Absolute offset of the first key byte from the start of the part.
+    /// On disk, the group's `payload_end` plus the first key byte's offset in the decompressed key stream.
     pub offset: u64,
     /// Key length in bytes; nonzero.
     pub length: u32,
