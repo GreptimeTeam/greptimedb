@@ -16,6 +16,7 @@ use api::v1::flow::FlowRequestHeader;
 use async_trait::async_trait;
 use common_error::ext::{BoxedError, PlainError};
 use common_error::status_code::StatusCode;
+use common_function::flow_admin_args::{AdminArg, AdminArgs};
 use common_function::handlers::FlowServiceHandler;
 use common_meta::key::flow::FlowMetadataManagerRef;
 use common_meta::node_manager::{FlownodeRef, NodeManagerRef};
@@ -66,21 +67,47 @@ impl FlowServiceHandler for FlowServiceOperator {
         catalog: &str,
         flow: &str,
         function: &str,
-        args: Vec<String>,
+        args: AdminArgs,
         ctx: QueryContextRef,
     ) -> Result<api::v1::flow::FlowResponse> {
         use api::v1::flow::{AdminFlow, flow_request};
 
         let id = self.resolve_flow_id(catalog, flow).await?;
+        let (args, args_v2) = into_wire_args(args);
         let body = flow_request::Body::Admin(AdminFlow {
             catalog: catalog.to_string(),
             flow: flow.to_string(),
             function: function.to_string(),
             args,
             flow_id: Some(api::v1::FlowId { id }),
+            args_v2,
         });
 
         self.handle_single_owner(id, ctx, body).await
+    }
+}
+
+/// Splits `args` into the two wire fields of a flow-admin call: the form the
+/// function asked for is set and the other one is left empty.
+fn into_wire_args(args: AdminArgs) -> (Vec<String>, Option<api::v1::flow::AdminArgsV2>) {
+    use api::v1::flow::{AdminArgV2, AdminArgsV2, NullArg, admin_arg_v2};
+
+    match args {
+        AdminArgs::Legacy(args) => (args, None),
+        AdminArgs::Typed(args) => (
+            Vec::new(),
+            Some(AdminArgsV2 {
+                args: args
+                    .into_iter()
+                    .map(|arg| AdminArgV2 {
+                        value: Some(match arg {
+                            AdminArg::Value(text) => admin_arg_v2::Value::Text(text),
+                            AdminArg::Null => admin_arg_v2::Value::Null(NullArg {}),
+                        }),
+                    })
+                    .collect(),
+            }),
+        ),
     }
 }
 
@@ -213,7 +240,9 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
-    use api::v1::flow::{AdminFlow, FlowRequest, FlowResponse, flow_request};
+    use api::v1::flow::{
+        AdminArgV2, AdminFlow, FlowRequest, FlowResponse, NullArg, admin_arg_v2, flow_request,
+    };
     use async_trait::async_trait;
     use common_meta::key::flow::FlowMetadataManager;
     use common_meta::key::flow::flow_info::FlowInfoValue;
@@ -324,7 +353,7 @@ mod tests {
                 "greptime",
                 "demo",
                 "flow_backfill",
-                vec!["-1000".to_string(), "1000".to_string()],
+                AdminArgs::Legacy(vec!["-1000".to_string(), "1000".to_string()]),
                 QueryContext::arc(),
             )
             .await
@@ -352,12 +381,17 @@ mod tests {
                 function,
                 args,
                 flow_id,
+                args_v2,
             }) => {
                 assert_eq!("greptime", catalog);
                 assert_eq!("demo", flow);
                 assert_eq!("flow_backfill", function);
                 assert_eq!(&vec!["-1000".to_string(), "1000".to_string()], args);
                 assert_eq!(Some(&api::v1::FlowId { id: FLOW_ID }), flow_id.as_ref());
+                assert!(
+                    args_v2.is_none(),
+                    "the string form must stay the whole message: {args_v2:?}"
+                );
             }
             other => panic!("unexpected request body: {other:?}"),
         }
@@ -377,7 +411,7 @@ mod tests {
                 "greptime",
                 "demo",
                 "flow_backfill",
-                vec!["0".to_string(), "1000".to_string()],
+                AdminArgs::Legacy(vec!["0".to_string(), "1000".to_string()]),
                 QueryContext::arc(),
             )
             .await
@@ -403,7 +437,7 @@ mod tests {
                 "greptime",
                 "demo",
                 "flow_backfill_status",
-                vec![],
+                AdminArgs::Legacy(vec![]),
                 QueryContext::arc(),
             )
             .await
@@ -423,12 +457,73 @@ mod tests {
                 function,
                 args,
                 flow_id,
+                args_v2,
             }) => {
                 assert_eq!("greptime", catalog);
                 assert_eq!("demo", flow);
                 assert_eq!("flow_backfill_status", function);
                 assert!(args.is_empty(), "a status call carries no args: {args:?}");
                 assert_eq!(Some(&api::v1::FlowId { id: FLOW_ID }), flow_id.as_ref());
+                assert!(args_v2.is_none(), "{args_v2:?}");
+            }
+            other => panic!("unexpected request body: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_admin_sends_the_typed_form_as_args_v2() {
+        let handler = RecordingFlownode::default();
+        handler.answer_with("flow_admin_result", "{\"status\":\"ok\"}");
+        let operator = new_operator(handler.clone()).await;
+
+        operator
+            .admin(
+                "greptime",
+                "demo",
+                "flow_audit",
+                AdminArgs::Typed(vec![
+                    AdminArg::value("0"),
+                    AdminArg::value("1000"),
+                    AdminArg::Null,
+                ]),
+                QueryContext::arc(),
+            )
+            .await
+            .unwrap();
+
+        let requests = handler.take_requests();
+        assert_eq!(1, requests.len());
+        match requests[0].body.as_ref().unwrap() {
+            flow_request::Body::Admin(AdminFlow {
+                function,
+                args,
+                flow_id,
+                args_v2,
+                ..
+            }) => {
+                assert_eq!("flow_audit", function);
+                assert!(
+                    args.is_empty(),
+                    "the typed form must not be repeated as strings: {args:?}"
+                );
+                assert_eq!(Some(&api::v1::FlowId { id: FLOW_ID }), flow_id.as_ref());
+                let args_v2 = args_v2
+                    .as_ref()
+                    .expect("an explicitly typed call travels in args_v2");
+                assert_eq!(
+                    vec![
+                        AdminArgV2 {
+                            value: Some(admin_arg_v2::Value::Text("0".to_string())),
+                        },
+                        AdminArgV2 {
+                            value: Some(admin_arg_v2::Value::Text("1000".to_string())),
+                        },
+                        AdminArgV2 {
+                            value: Some(admin_arg_v2::Value::Null(NullArg {})),
+                        },
+                    ],
+                    args_v2.args
+                );
             }
             other => panic!("unexpected request body: {other:?}"),
         }
@@ -445,7 +540,7 @@ mod tests {
                     "greptime",
                     "missing",
                     "flow_backfill",
-                    vec!["0".to_string(), "1".to_string()],
+                    AdminArgs::Legacy(vec!["0".to_string(), "1".to_string()]),
                     QueryContext::arc(),
                 )
                 .await
@@ -455,7 +550,7 @@ mod tests {
                     "greptime",
                     "missing",
                     "flow_backfill_status",
-                    vec![],
+                    AdminArgs::Legacy(vec![]),
                     QueryContext::arc(),
                 )
                 .await

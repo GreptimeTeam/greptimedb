@@ -18,8 +18,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use api::v1::flow::{
-    AdminFlow, CreateRequest, DirtyWindowRequests, DropRequest, FlowRequest, FlowResponse,
-    FlushFlow, flow_request,
+    AdminArgsV2, AdminFlow, CreateRequest, DirtyWindowRequests, DropRequest, FlowRequest,
+    FlowResponse, FlushFlow, admin_arg_v2, flow_request,
 };
 use api::v1::region::InsertRequests;
 use catalog::CatalogManager;
@@ -50,7 +50,7 @@ use crate::error::{
     IllegalCheckTaskStateSnafu, InternalSnafu, InvalidQuerySnafu, JoinTaskSnafu, ListFlowsSnafu,
     NoAvailableFrontendSnafu, SyncCheckTaskSnafu, UnsupportedSnafu,
 };
-use crate::flow_admin::{FlowAdminRegistryRef, FlowAdminRequest};
+use crate::flow_admin::{AdminArg, FlowAdminRegistryRef, FlowAdminRequest};
 use crate::metrics::{METRIC_FLOW_ROWS, METRIC_FLOW_TASK_COUNT};
 use crate::utils::StateReportHandler;
 use crate::{Error, FlowId};
@@ -923,6 +923,7 @@ impl common_meta::node_manager::Flownode for FlowDualEngine {
                 function,
                 args,
                 flow_id,
+                args_v2,
             })) => {
                 let Some(flow_id) = flow_id else {
                     return InvalidQuerySnafu {
@@ -932,9 +933,14 @@ impl common_meta::node_manager::Flownode for FlowDualEngine {
                     .map_err(to_meta_err(snafu::location!()));
                 };
                 // The one flow-admin route: this arm resolves no function name and
-                // parses no argument. The registry this deployment installed decides
-                // which functions exist and who answers them, so a new admin function
-                // needs no change here.
+                // reads no argument beyond its wire form. The registry this deployment
+                // installed decides which functions exist and who answers them, so a
+                // new admin function needs no change here. The frontend that routed the
+                // request already authorized the caller; the context travels along only
+                // for a handler that needs to know the request came through a frontend.
+                let args =
+                    decode_admin_args(args, args_v2).map_err(to_meta_err(snafu::location!()))?;
+                let caller_ctx = query_ctx.map(Arc::new);
                 let result = dispatch_flow_admin(
                     &self.plugins,
                     &function,
@@ -943,6 +949,7 @@ impl common_meta::node_manager::Flownode for FlowDualEngine {
                         catalog: &catalog,
                         flow: &flow,
                         args: &args,
+                        ctx: caller_ctx.as_ref(),
                     },
                 )
                 .await
@@ -1019,6 +1026,43 @@ async fn dispatch_flow_admin(
     registry.dispatch(function, request).await
 }
 
+/// Decodes the arguments of one flow-admin call.
+///
+/// A call carries exactly one of the two forms: the string form is each argument's
+/// own text, verbatim, and the typed form states every position as a value or an
+/// explicit `NULL`. A call that carries both forms, or a typed position that states
+/// neither, is refused instead of guessed at.
+fn decode_admin_args(
+    args: Vec<String>,
+    args_v2: Option<AdminArgsV2>,
+) -> Result<Vec<AdminArg>, Error> {
+    let Some(args_v2) = args_v2 else {
+        return Ok(args.into_iter().map(AdminArg::Value).collect());
+    };
+    if !args.is_empty() {
+        return InvalidQuerySnafu {
+            reason: "flow admin request carries both the string arguments and the typed ones",
+        }
+        .fail();
+    }
+    args_v2
+        .args
+        .into_iter()
+        .map(|arg| {
+            let Some(value) = arg.value else {
+                return InvalidQuerySnafu {
+                    reason: "flow admin request carries a typed argument that states no value",
+                }
+                .fail();
+            };
+            Ok(match value {
+                admin_arg_v2::Value::Text(text) => AdminArg::Value(text),
+                admin_arg_v2::Value::Null(_) => AdminArg::Null,
+            })
+        })
+        .collect()
+}
+
 /// return a function to convert `crate::error::Error` to `common_meta::error::Error`
 fn to_meta_err(
     location: snafu::Location,
@@ -1084,13 +1128,14 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use api::v1::flow::{AdminArgV2, AdminArgsV2, NullArg, admin_arg_v2};
     use common_base::Plugins;
     use common_meta::ddl::create_flow::INTERNAL_EVAL_SCHEDULE_KEY;
 
-    use super::{decode_internal_eval_schedule, dispatch_flow_admin};
+    use super::{decode_admin_args, decode_internal_eval_schedule, dispatch_flow_admin};
     use crate::error::Error;
     use crate::flow_admin::{
-        FlowAdminHandler, FlowAdminRegistry, FlowAdminRegistryRef, FlowAdminRequest,
+        AdminArg, FlowAdminHandler, FlowAdminRegistry, FlowAdminRegistryRef, FlowAdminRequest,
     };
 
     #[test]
@@ -1146,6 +1191,7 @@ mod tests {
                 catalog: "greptime",
                 flow: "demo",
                 args: &[],
+                ctx: None,
             },
         )
         .await
@@ -1167,7 +1213,7 @@ mod tests {
             })])
             .unwrap(),
         ));
-        let args = vec!["a".to_string()];
+        let args = vec![AdminArg::value("a")];
 
         let answer = dispatch_flow_admin(
             &plugin,
@@ -1177,6 +1223,7 @@ mod tests {
                 catalog: "greptime",
                 flow: "demo",
                 args: &args,
+                ctx: None,
             },
         )
         .await
@@ -1192,6 +1239,7 @@ mod tests {
                 catalog: "greptime",
                 flow: "demo",
                 args: &args,
+                ctx: None,
             },
         )
         .await
@@ -1199,5 +1247,75 @@ mod tests {
         assert!(matches!(err, Error::Unsupported { .. }), "{err}");
         assert!(err.to_string().contains("`flow_other`"), "{err}");
         assert_eq!(1, calls.load(Ordering::SeqCst));
+    }
+
+    fn text(value: &str) -> AdminArgV2 {
+        AdminArgV2 {
+            value: Some(admin_arg_v2::Value::Text(value.to_string())),
+        }
+    }
+
+    fn null() -> AdminArgV2 {
+        AdminArgV2 {
+            value: Some(admin_arg_v2::Value::Null(NullArg {})),
+        }
+    }
+
+    #[test]
+    fn test_admin_args_of_the_string_form_are_their_own_text() {
+        // A string that reads like anything else is still that string.
+        let args = decode_admin_args(
+            vec!["n:".to_string(), "v:x".to_string(), "-1000".to_string()],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            vec![
+                AdminArg::value("n:"),
+                AdminArg::value("v:x"),
+                AdminArg::value("-1000"),
+            ],
+            args
+        );
+    }
+
+    #[test]
+    fn test_admin_args_of_the_typed_form_state_every_position() {
+        // An empty string is a value, `NULL` is a variant of its own, and an argument
+        // the caller omitted is absent instead of occupying a position.
+        let args = decode_admin_args(
+            vec![],
+            Some(AdminArgsV2 {
+                args: vec![text(""), null()],
+            }),
+        )
+        .unwrap();
+        assert_eq!(vec![AdminArg::value(""), AdminArg::Null], args);
+        assert!(
+            decode_admin_args(vec![], Some(AdminArgsV2 { args: vec![] }))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn test_admin_args_of_both_forms_or_no_value_are_refused() {
+        let err = decode_admin_args(
+            vec!["0".to_string()],
+            Some(AdminArgsV2 {
+                args: vec![text("0")],
+            }),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::InvalidQuery { .. }), "{err}");
+
+        let err = decode_admin_args(
+            vec![],
+            Some(AdminArgsV2 {
+                args: vec![AdminArgV2 { value: None }],
+            }),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::InvalidQuery { .. }), "{err}");
     }
 }

@@ -63,6 +63,7 @@ impl FunctionState {
         };
         use table::table_name::TableName;
 
+        use crate::flow_admin_args::AdminArgs;
         use crate::handlers::{FlowServiceHandler, ProcedureServiceHandler, TableMutationHandler};
         struct MockProcedureServiceHandler {
             calls: Arc<AtomicUsize>,
@@ -262,7 +263,7 @@ impl FunctionState {
                 _catalog: &str,
                 _flow: &str,
                 _function: &str,
-                _args: Vec<String>,
+                _args: AdminArgs,
                 _ctx: QueryContextRef,
             ) -> Result<api::v1::flow::FlowResponse> {
                 Ok(api::v1::flow::FlowResponse::default())

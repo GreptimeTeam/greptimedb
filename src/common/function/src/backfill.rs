@@ -9,18 +9,22 @@
 // distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND,
 // either express or implied.
 
-//! `ADMIN flow_backfill(...)` and `ADMIN flow_backfill_status(...)`.
+//! `ADMIN flow_audit(...)`, `ADMIN flow_backfill(...)` and
+//! `ADMIN flow_backfill_status(...)`.
 //!
 //! Like every `ADMIN` function they run only from a session whose current
 //! catalog is `greptime`; a flow in another catalog is addressed with an
 //! explicit `<catalog>.<flow>` from such a session. A session in another
 //! catalog is refused before the flow name is parsed.
 //!
-//! Both are routed operator tools shaped exactly like `ADMIN flush_flow`:
+//! All three are routed operator tools shaped exactly like `ADMIN flush_flow`:
 //! they resolve `[<catalog>.]<flow>` and ask the flow service handler, which
 //! forwards one flow-admin call to the flownode that owns the flow. Nothing is
 //! decided here beyond parsing the arguments: the function is named in the call
-//! and its answer comes back through the response extension.
+//! and its answer comes back through the response extension. The audit's arguments
+//! travel as [`AdminArg`]s, so a SQL `NULL` stays a `NULL` at its own position
+//! instead of becoming a string; the backfill entry points carry no `NULL` and keep
+//! the plain string form.
 
 use arrow::datatypes::DataType as ArrowDataType;
 use chrono::DateTime;
@@ -38,11 +42,14 @@ use snafu::{ResultExt, ensure};
 use sql::ast::ObjectNamePartExt;
 use sql::parser::ParserContext;
 
+use crate::flow_admin_args::{AdminArg, AdminArgs};
 use crate::handlers::FlowServiceHandlerRef;
 
 /// Extension key every flow-admin call answers with, whichever function ran.
 pub(crate) const FLOW_ADMIN_RESULT_KEY: &str = "flow_admin_result";
 
+/// The flow-admin function `ADMIN flow_audit` runs on the owning flownode.
+const FLOW_AUDIT: &str = "flow_audit";
 /// The flow-admin function `ADMIN flow_backfill` runs on the owning flownode.
 const FLOW_BACKFILL: &str = "flow_backfill";
 /// The flow-admin function `ADMIN flow_backfill_status` runs.
@@ -85,14 +92,15 @@ pub(crate) async fn flow_backfill(
     let start_ms = parse_millis(&params[1], "startMillis")?;
     let end_ms = parse_millis(&params[2], "endMillis")?;
 
-    // The range travels as its own normalized strings; the flow the call is
-    // about is already carried by the route.
+    // The range travels as its own normalized arguments; the flow the call is
+    // about is already carried by the route. Both endpoints are decimal
+    // milliseconds, so the plain string form says everything there is to say.
     let res = flow_service_handler
         .admin(
             &catalog_name,
             &flow_name,
             FLOW_BACKFILL,
-            vec![start_ms.to_string(), end_ms.to_string()],
+            AdminArgs::Legacy(vec![start_ms.to_string(), end_ms.to_string()]),
             query_ctx.clone(),
         )
         .await?;
@@ -100,6 +108,85 @@ pub(crate) async fn flow_backfill(
     Ok(Value::from(
         response_extension(&res, FLOW_ADMIN_RESULT_KEY)?.as_str(),
     ))
+}
+
+/// `ADMIN flow_audit(<flow>, <startMillis>, <endMillis>[, <sampleSeries>[, <maxAttempts>]])`.
+///
+/// Returns the auditor's report as one JSON string. The fourth argument is the
+/// number of source series to compare, and `NULL` is the explicit whole-range
+/// request; an omitted fourth argument asks for the flownode's own default sample,
+/// which is not the same thing and is therefore never filled in here. The fifth
+/// argument bounds how many observations a pending flow may take.
+#[admin_fn(
+    name = FlowAuditFunction,
+    display_name = flow_audit,
+    sig_fn = flow_audit_signature,
+    ret = string
+)]
+pub(crate) async fn flow_audit(
+    flow_service_handler: &FlowServiceHandlerRef,
+    query_ctx: &QueryContextRef,
+    params: &[ValueRef<'_>],
+) -> Result<Value> {
+    ensure!(
+        (3..=5).contains(&params.len()),
+        InvalidFuncArgsSnafu {
+            err_msg: format!(
+                "flow_audit expects 3 to 5 arguments (<flow>, <startMillis>, <endMillis>[, \
+                 <sampleSeries>[, <maxAttempts>]]), received {}",
+                params.len()
+            ),
+        }
+    );
+    let (catalog_name, flow_name) = parse_flow_name(&params[0], query_ctx, "flow_audit")?;
+    let start_ms = parse_millis(&params[1], "startMillis")?;
+    let end_ms = parse_millis(&params[2], "endMillis")?;
+    // Every further argument keeps its own position: an omitted one stays omitted so
+    // the flownode applies its own default, and `NULL` travels as `NULL`.
+    let mut args = vec![
+        AdminArg::value(start_ms.to_string()),
+        AdminArg::value(end_ms.to_string()),
+    ];
+    if let Some(sample) = params.get(3) {
+        args.push(parse_count_arg(sample, "sampleSeries")?);
+    }
+    if let Some(attempts) = params.get(4) {
+        args.push(parse_count_arg(attempts, "maxAttempts")?);
+    }
+
+    let res = flow_service_handler
+        .admin(
+            &catalog_name,
+            &flow_name,
+            FLOW_AUDIT,
+            AdminArgs::Typed(args),
+            query_ctx.clone(),
+        )
+        .await?;
+
+    Ok(Value::from(
+        response_extension(&res, FLOW_ADMIN_RESULT_KEY)?.as_str(),
+    ))
+}
+
+/// One optional count argument of `flow_audit`: a positive integer or `NULL`.
+///
+/// The bound and the meaning of each count belong to the flownode that runs the audit,
+/// so this only refuses what is not a count at all; a `NULL` is a request, not a
+/// missing value.
+fn parse_count_arg(param: &ValueRef<'_>, name: &str) -> Result<AdminArg> {
+    match param {
+        ValueRef::Null => Ok(AdminArg::Null),
+        ValueRef::Int64(count) if *count > 0 => Ok(AdminArg::value(count.to_string())),
+        ValueRef::UInt64(count) if *count > 0 => Ok(AdminArg::value(count.to_string())),
+        other => InvalidFuncArgsSnafu {
+            err_msg: format!(
+                "{name} must be a positive integer literal or NULL, actual type: {:?}",
+                other.data_type()
+            ),
+        }
+        .fail(),
+    }
 }
 
 /// `ADMIN flow_backfill_status(<flow>)`.
@@ -134,7 +221,7 @@ pub(crate) async fn flow_backfill_status(
             &catalog_name,
             &flow_name,
             FLOW_BACKFILL_STATUS,
-            vec![],
+            AdminArgs::Legacy(vec![]),
             query_ctx.clone(),
         )
         .await?;
@@ -246,6 +333,44 @@ fn response_extension(response: &api::v1::flow::FlowResponse, key: &str) -> Resu
         .context(ExecuteSnafu)
 }
 
+fn flow_audit_signature() -> Signature {
+    // The flow name, then the two endpoints as Int64 epoch milliseconds or a quoted RFC
+    // 3339 timestamp, then at most the two optional counts. Each count is an integer or
+    // `NULL`, and the exact signatures keep a count an `Int64` (never a `Float64`) while
+    // letting an explicit `NULL` reach the function as `NULL`.
+    let endpoints = [ArrowDataType::Int64, ArrowDataType::Utf8];
+    let counts = [ArrowDataType::Int64, ArrowDataType::Null];
+    let mut sigs = Vec::new();
+    for start in &endpoints {
+        for end in &endpoints {
+            sigs.push(TypeSignature::Exact(vec![
+                ArrowDataType::Utf8,
+                start.clone(),
+                end.clone(),
+            ]));
+            for sample in &counts {
+                sigs.push(TypeSignature::Exact(vec![
+                    ArrowDataType::Utf8,
+                    start.clone(),
+                    end.clone(),
+                    sample.clone(),
+                ]));
+                for attempts in &counts {
+                    sigs.push(TypeSignature::Exact(vec![
+                        ArrowDataType::Utf8,
+                        start.clone(),
+                        end.clone(),
+                        sample.clone(),
+                        attempts.clone(),
+                    ]));
+                }
+            }
+        }
+    }
+
+    Signature::one_of(sigs, Volatility::Immutable)
+}
+
 fn flow_backfill_signature() -> Signature {
     // Int64 epoch milliseconds or a quoted RFC 3339 timestamp for each endpoint;
     // either form may be used for either endpoint. Keep exact types so DataFusion
@@ -288,7 +413,7 @@ mod tests {
     const ZERO_UTC_MILLIS: i64 = 1_735_689_600_000; // 2025-01-01T00:00:00Z
 
     /// One flow-admin call a UDF routed: catalog, flow, function, arguments.
-    type AdminCall = (String, String, String, Vec<String>);
+    type AdminCall = (String, String, String, AdminArgs);
 
     /// Records the flow-admin calls a UDF routes and answers with `result`.
     #[derive(Clone, Default)]
@@ -326,7 +451,7 @@ mod tests {
             catalog: &str,
             flow: &str,
             function: &str,
-            args: Vec<String>,
+            args: AdminArgs,
             _ctx: QueryContextRef,
         ) -> Result<api::v1::flow::FlowResponse> {
             self.calls.lock().unwrap().push((
@@ -569,7 +694,7 @@ mod tests {
                 "catalog".to_string(),
                 "flow".to_string(),
                 FLOW_BACKFILL.to_string(),
-                vec!["-1000".to_string(), "1000".to_string()],
+                AdminArgs::Legacy(vec!["-1000".to_string(), "1000".to_string()]),
             )],
             recorder.take_calls()
         );
@@ -585,7 +710,7 @@ mod tests {
                 "greptime".to_string(),
                 "flow".to_string(),
                 FLOW_BACKFILL_STATUS.to_string(),
-                vec![],
+                AdminArgs::Legacy(vec![]),
             )],
             recorder.take_calls()
         );
@@ -759,5 +884,86 @@ mod tests {
             StatusCode::PermissionDenied,
             common_query::error::datafusion_status_code::<common_query::error::Error>(&error, None)
         );
+    }
+
+    #[tokio::test]
+    async fn test_flow_audit_keeps_an_omitted_sample_and_a_null_apart() {
+        let recorder = RecordingFlowService::default();
+        recorder.answer_with(FLOW_ADMIN_RESULT_KEY, "{\"status\":\"ok\"}");
+        let handler: FlowServiceHandlerRef = Arc::new(recorder.clone());
+        let ctx = QueryContext::arc();
+        let endpoints = [ValueRef::Int64(0), ValueRef::Int64(1000)];
+
+        // An omitted fourth argument is simply absent: the answering node applies its own
+        // default sample instead of this entry inventing one.
+        let value = flow_audit(
+            &handler,
+            &ctx,
+            &[
+                ValueRef::String("flow"),
+                endpoints[0].clone(),
+                endpoints[1].clone(),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(Value::from("{\"status\":\"ok\"}"), value);
+        assert_eq!(
+            vec![(
+                "greptime".to_string(),
+                "flow".to_string(),
+                FLOW_AUDIT.to_string(),
+                AdminArgs::Typed(vec![AdminArg::value("0"), AdminArg::value("1000")]),
+            )],
+            recorder.take_calls()
+        );
+
+        // An explicit NULL is the whole range, and it travels as NULL.
+        flow_audit(
+            &handler,
+            &ctx,
+            &[
+                ValueRef::String("flow"),
+                endpoints[0].clone(),
+                endpoints[1].clone(),
+                ValueRef::Null,
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            vec![(
+                "greptime".to_string(),
+                "flow".to_string(),
+                FLOW_AUDIT.to_string(),
+                AdminArgs::Typed(vec![
+                    AdminArg::value("0"),
+                    AdminArg::value("1000"),
+                    AdminArg::Null,
+                ]),
+            )],
+            recorder.take_calls()
+        );
+
+        // A count that is not a positive integer is refused here, before any node is asked.
+        for bad in [ValueRef::String("all"), ValueRef::Int64(0)] {
+            let err = flow_audit(
+                &handler,
+                &ctx,
+                &[
+                    ValueRef::String("flow"),
+                    endpoints[0].clone(),
+                    endpoints[1].clone(),
+                    bad,
+                ],
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err, common_query::error::Error::InvalidFuncArgs { .. }),
+                "{err}"
+            );
+        }
+        assert!(recorder.take_calls().is_empty());
     }
 }

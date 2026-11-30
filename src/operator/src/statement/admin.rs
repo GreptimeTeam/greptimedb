@@ -575,7 +575,7 @@ mod tests {
             _catalog: &str,
             _flow: &str,
             _function: &str,
-            _args: Vec<String>,
+            _args: common_function::flow_admin_args::AdminArgs,
             _ctx: session::context::QueryContextRef,
         ) -> common_query::error::Result<api::v1::flow::FlowResponse> {
             Ok(api::v1::flow::FlowResponse {

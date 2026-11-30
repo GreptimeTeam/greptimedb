@@ -159,6 +159,13 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Permission denied: {reason}"))]
+    PermissionDenied {
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Unsupported: {reason}"))]
     Unsupported {
         reason: String,
@@ -332,6 +339,8 @@ impl ErrorExt for Error {
                 source.status_code()
             }
             Self::MetaClientInit { source, .. } => source.status_code(),
+
+            Self::PermissionDenied { .. } => StatusCode::PermissionDenied,
 
             Self::InvalidQuery { .. }
             | Self::InvalidRequest { .. }

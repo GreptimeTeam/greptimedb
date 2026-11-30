@@ -15,19 +15,29 @@
 //! Dispatch of the generic flow-admin route.
 //!
 //! `ADMIN <function>(...)` reaches a flownode as one request naming the
-//! function and carrying that function's own string arguments, so the wire
-//! format knows no function and no argument layout. Which functions a
-//! deployment serves, and who answers them, is decided here: a deployment
-//! installs a [`FlowAdminRegistry`] of [`FlowAdminHandler`]s, and the flownode
-//! looks the requested name up. Adding a function is one handler plus its
-//! registration; neither the route nor the request body changes.
+//! function and carrying that function's own arguments, so the wire format knows
+//! no function and no argument layout. Which functions a deployment serves, and
+//! who answers them, is decided here: a deployment installs a
+//! [`FlowAdminRegistry`] of [`FlowAdminHandler`]s, and the flownode looks the
+//! requested name up. Adding a function is one handler plus its registration;
+//! neither the route nor the request body changes.
+//!
+//! The request is a *delegated* call: the frontend that routed it authenticated
+//! the caller and applied the ADMIN-statement permission rule before sending it,
+//! exactly as it does for every other flow-admin call. A routed request is
+//! therefore not re-authorized here from its forwarded query context, which
+//! carries no user identity to decide that again.
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
+use session::context::QueryContextRef;
+
 use crate::Result;
 use crate::error::{UnexpectedSnafu, UnsupportedSnafu};
+
+pub use common_function::flow_admin_args::AdminArg;
 
 /// The arguments of one flow-admin call.
 ///
@@ -42,8 +52,17 @@ pub struct FlowAdminRequest<'a> {
     pub catalog: &'a str,
     /// The flow name the request names.
     pub flow: &'a str,
-    /// The arguments of the function, unchanged and unparsed by the route.
-    pub args: &'a [String],
+    /// The arguments of the function, decoded by the route and not interpreted by it.
+    pub args: &'a [AdminArg],
+    /// The query context the caller of the ADMIN statement ran under, forwarded by
+    /// the frontend that routed the request.
+    ///
+    /// It carries no user identity: the frontend that authenticated the caller has
+    /// already applied the ADMIN-statement rule before routing the call. A function
+    /// that needs to know whether the request came through a frontend reads whether
+    /// this is present; `None` means the request carried no context, and such a
+    /// request is refused rather than answered as a default.
+    pub ctx: Option<&'a QueryContextRef>,
 }
 
 /// One flow-admin function a deployment serves.
@@ -85,7 +104,20 @@ impl FlowAdminRegistry {
     /// time: two answers for one name would make the route depend on
     /// registration order.
     pub fn try_new(handlers: Vec<Arc<dyn FlowAdminHandler>>) -> Result<Self> {
-        let mut by_name: BTreeMap<&'static str, Arc<dyn FlowAdminHandler>> = BTreeMap::new();
+        Self {
+            handlers: BTreeMap::new(),
+        }
+        .try_with_handlers(handlers)
+    }
+
+    /// Returns a registry that serves what this one serves and `handlers` besides.
+    ///
+    /// The merge is immutable: this registry keeps its own functions, and the result
+    /// is a new one. A name both sides serve, or a name repeated in `handlers`, is
+    /// refused instead of one answer silently replacing the other, so an assembled
+    /// deployment never depends on which side registered a function first.
+    pub fn try_with_handlers(&self, handlers: Vec<Arc<dyn FlowAdminHandler>>) -> Result<Self> {
+        let mut by_name = self.handlers.clone();
         for handler in handlers {
             let name = handler.name();
             if by_name.insert(name, handler).is_some() {
@@ -130,7 +162,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use super::{FlowAdminHandler, FlowAdminRegistry, FlowAdminRequest};
+    use super::{AdminArg, FlowAdminHandler, FlowAdminRegistry, FlowAdminRequest};
     use crate::error::Error;
 
     /// A handler of one function that echoes what it was asked and counts how
@@ -148,13 +180,15 @@ mod tests {
 
         async fn handle(&self, request: FlowAdminRequest<'_>) -> crate::Result<String> {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            let args = request
+                .args
+                .iter()
+                .map(|arg| arg.as_value().unwrap_or("NULL"))
+                .collect::<Vec<_>>()
+                .join(",");
             Ok(format!(
                 "{}:{}.{}#{}[{}]",
-                self.name,
-                request.catalog,
-                request.flow,
-                request.flow_id,
-                request.args.join(",")
+                self.name, request.catalog, request.flow, request.flow_id, args
             ))
         }
     }
@@ -191,6 +225,7 @@ mod tests {
                     catalog: "greptime",
                     flow: "demo",
                     args: &[],
+                    ctx: None,
                 },
             )
             .await
@@ -211,7 +246,7 @@ mod tests {
         let registry =
             FlowAdminRegistry::try_new(vec![echo("first", &calls), echo("second", &calls)])
                 .unwrap();
-        let args = vec!["0".to_string(), "5000".to_string()];
+        let args = vec![AdminArg::value("0"), AdminArg::value("5000")];
 
         let answer = registry
             .dispatch(
@@ -221,6 +256,7 @@ mod tests {
                     catalog: "greptime",
                     flow: "demo",
                     args: &args,
+                    ctx: None,
                 },
             )
             .await
@@ -231,6 +267,34 @@ mod tests {
         // name, and only that one.
         assert_eq!("second:greptime.demo#9[0,5000]", answer);
         assert_eq!(1, calls.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn merging_keeps_both_sides_and_refuses_a_name_both_serve() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let installed = FlowAdminRegistry::try_new(vec![echo("external", &calls)]).unwrap();
+
+        // The merge is immutable and returns a new registry: what was installed keeps
+        // serving its own function, and the merged one serves both.
+        let merged = installed
+            .try_with_handlers(vec![echo("builtin", &calls)])
+            .unwrap();
+        assert_eq!(vec!["external"], installed.names().collect::<Vec<_>>());
+        assert_eq!(
+            vec!["builtin", "external"],
+            merged.names().collect::<Vec<_>>()
+        );
+
+        // Two answers for one name would make the route depend on registration order,
+        // so the merge refuses the name instead of picking a side.
+        for handlers in [
+            vec![echo("external", &calls)],
+            vec![echo("builtin", &calls), echo("builtin", &calls)],
+        ] {
+            let err = merged.try_with_handlers(handlers).unwrap_err();
+            assert!(matches!(err, Error::Unexpected { .. }), "{err}");
+            assert!(err.to_string().contains("more than once"), "{err}");
+        }
     }
 
     #[test]

@@ -32,6 +32,8 @@ use table::requests::{
 };
 use table::table_name::TableName;
 
+use crate::flow_admin_args::AdminArgs;
+
 /// A trait for handling table mutations in `QueryEngine`.
 #[async_trait]
 pub trait TableMutationHandler: Send + Sync {
@@ -165,8 +167,8 @@ pub trait FlowServiceHandler: Send + Sync {
     ) -> Result<api::v1::flow::FlowResponse>;
 
     /// Runs the flow-admin function `function` on the flownode that owns
-    /// `catalog.flow`, with the function's own `args` (already normalized to
-    /// strings, in the order the function documents).
+    /// `catalog.flow`, with the function's own `args` (in the order the function
+    /// documents, in the wire form the function chose).
     ///
     /// The route carries no per-function request: the flownode resolves
     /// `function` itself and answers with its result in the
@@ -176,7 +178,7 @@ pub trait FlowServiceHandler: Send + Sync {
         catalog: &str,
         flow: &str,
         function: &str,
-        args: Vec<String>,
+        args: AdminArgs,
         ctx: QueryContextRef,
     ) -> Result<api::v1::flow::FlowResponse>;
 }
