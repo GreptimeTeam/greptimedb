@@ -47,9 +47,11 @@
 //! collector, which deduplicates, so a request reports a message once whether the
 //! chunk that recorded it was read now or earlier.
 //!
-//! A statement the cache refuses, one with nothing cacheable in its coverage, and
-//! one whose spans disagree on their schema is returned as
-//! [`RangeOutcome::Bypassed`], so the caller can run its original plan unchanged.
+//! A statement the cache refuses, and one with nothing cacheable in its coverage, is
+//! returned as [`RangeOutcome::Bypassed`], so the caller can run its original plan
+//! unchanged. Spans of one statement that disagree on their schema are neither: that
+//! is a source change under a plan that was cut from one schema, so the request fails
+//! instead of answering with a merge no plan produced.
 //!
 //! Nothing here knows about permissions, interceptors, cancellation, or the
 //! process list: the caller keeps all of them around this call, so they behave as
@@ -113,17 +115,19 @@ pub(crate) enum RangeOutcome {
     },
     /// The cache cannot serve this request; the caller must run its original plan.
     ///
-    /// Nothing was executed: a bypass is decided by planning alone, before the
-    /// first span reaches the executor.
+    /// Nothing was executed: every bypass is decided by planning alone, before the
+    /// first span reaches the executor. A span that cannot join the merge is not a
+    /// bypass — its schema says the source changed under the plan — and fails the
+    /// request instead.
     Bypassed,
 }
 
 /// Executes `stmt` as of wall-clock `now`, serving its chunks from `cache` and
 /// executing only the spans the plan says must be read.
 ///
-/// Wall-clock `now` is what places the tail — points at or after `now - tail` may
-/// still be receiving data, so they are executed directly and never cached — and it
-/// is also the instant every lookup measures an entry's age against.
+/// Wall-clock `now` is what places the tail: points at or after `now - tail` may still
+/// be receiving data, so they are executed directly and never cached. A lookup needs no
+/// instant of its own — the age of an entry is moka's to enforce.
 pub(crate) async fn execute_range<E>(
     executor: &E,
     cache: &RollupCache,
@@ -154,15 +158,20 @@ where
     let mut infos = Vec::new();
     for span in ascending_spans(planned.chunks(), planned.direct()) {
         let window = match span {
-            Span::Chunk(key) => chunk_rows(executor, cache, key, stmt, &grid, now).await?,
+            Span::Chunk(key) => chunk_rows(executor, cache, key, stmt, &grid).await?,
             Span::Direct(direct) => execute_span(executor, stmt, &grid, direct.span()).await?,
         };
         warnings.extend(window.annotations.warnings().iter().cloned());
         infos.extend(window.annotations.infos().iter().cloned());
         if !merged.push(window.rows) {
-            // The spans disagree on their schema, so they are not one result. Do not
-            // report a merge no plan produced: let the caller run its original plan.
-            return Ok(RangeOutcome::Bypassed);
+            // The spans disagree on their schema, so they are not one result. The plan
+            // was cut from one schema, so the source changed under it: fail rather than
+            // answer with a merge no plan produced, and rather than run the original
+            // plan over chunks the change already made stale.
+            return Err(UnexpectedResultSnafu {
+                reason: "the spans of one statement disagree on their schema".to_string(),
+            }
+            .build());
         }
     }
     merged.finish(CachedAnnotations::new(warnings, infos))
@@ -176,7 +185,6 @@ async fn chunk_rows<E>(
     key: &TimeChunkKey,
     stmt: &EvalStmt,
     grid: &WindowGrid,
-    now: SystemTime,
 ) -> server_error::Result<WindowOutput>
 where
     E: WindowExecutor + ?Sized,
@@ -184,7 +192,7 @@ where
     if let Lookup::Hit {
         payload,
         annotations,
-    } = cache.lookup(key, now)
+    } = cache.lookup(key)
     {
         // The rows and the messages of one read are served together, so a hit reports
         // what the read it replaces reported.
@@ -331,6 +339,7 @@ impl MergedRows {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, UNIX_EPOCH};
 
     use common_recordbatch::RecordBatch;
@@ -425,6 +434,27 @@ mod tests {
         .unwrap()
     }
 
+    /// One row per grid point of `stmt`, under a schema another table version produces.
+    fn rows_with_another_schema(stmt: &EvalStmt) -> RecordBatches {
+        let grid = WindowGrid::of(stmt).expect("a window is on a grid");
+        let points = (0..grid.points())
+            .map(|index| grid.point_ms(index).expect("the point fits"))
+            .collect::<Vec<_>>();
+        let schema = Arc::new(Schema::new(vec![
+            ColumnSchema::new("point", ConcreteDataType::int64_datatype(), false),
+            ColumnSchema::new("extra", ConcreteDataType::int64_datatype(), false),
+        ]));
+        let columns: Vec<VectorRef> = vec![
+            Arc::new(Int64Vector::from_vec(points.clone())),
+            Arc::new(Int64Vector::from_vec(points)),
+        ];
+        RecordBatches::try_new(
+            schema.clone(),
+            vec![RecordBatch::new(schema, columns).unwrap()],
+        )
+        .unwrap()
+    }
+
     /// Every point a result holds, in row order.
     fn points(result: &RecordBatches) -> Vec<i64> {
         let mut points = Vec::new();
@@ -510,6 +540,28 @@ mod tests {
                 millis(stmt.start),
                 millis(stmt.end)
             );
+        }
+    }
+
+    /// An executor that answers its later windows under another schema, as a table
+    /// altered under a running statement does.
+    #[derive(Default)]
+    struct SchemaChangingExecutor {
+        windows: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl WindowExecutor for SchemaChangingExecutor {
+        async fn execute_window(&self, stmt: EvalStmt) -> server_error::Result<WindowOutput> {
+            let rows = if self.windows.fetch_add(1, Ordering::AcqRel) == 0 {
+                rows_of(&stmt)
+            } else {
+                rows_with_another_schema(&stmt)
+            };
+            Ok(WindowOutput {
+                rows,
+                annotations: CachedAnnotations::default(),
+            })
         }
     }
 
@@ -766,6 +818,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_schema_change_between_two_spans_fails_the_request() {
+        let cache = test_cache();
+        let stmt = range_stmt("cpu", HEAD_MS, 10, STEP_MS);
+        // The second span is read after the table's schema changed, so its rows cannot
+        // be concatenated with the first's: the request fails instead of answering with
+        // a merge no plan produced.
+        let executor = SchemaChangingExecutor::default();
+        assert!(
+            run(&executor, &cache, &stmt, "cpu").await.is_err(),
+            "a span of another schema fails the request instead of merging"
+        );
+    }
+
+    #[tokio::test]
     async fn a_statement_outside_the_allowlist_bypasses_the_cache() {
         let cache = test_cache();
         // `avg` is not the one aggregate the window allowlist admits.
@@ -963,10 +1029,7 @@ mod tests {
         // A zero-length chunk stands for nothing that was ever materialized, so both
         // directions refuse it rather than keying an entry under an empty span.
         let key = TimeChunkKey::new(identity("cpu"), TimeChunk::new(HEAD_MS, HEAD_MS));
-        assert_eq!(
-            cache.lookup(&key, SystemTime::now()),
-            Lookup::Bypass(BypassReason::EmptyChunk)
-        );
+        assert_eq!(cache.lookup(&key), Lookup::Bypass(BypassReason::EmptyChunk));
         assert_eq!(
             cache.insert(
                 &key,
@@ -978,10 +1041,10 @@ mod tests {
         assert_eq!(cache.entry_count(), 0);
         // The miss of a chunk nobody filled says exactly that.
         assert_eq!(
-            cache.lookup(
-                &TimeChunkKey::new(identity("cpu"), TimeChunk::new(HEAD_MS, HEAD_MS + CHUNK_MS)),
-                SystemTime::now()
-            ),
+            cache.lookup(&TimeChunkKey::new(
+                identity("cpu"),
+                TimeChunk::new(HEAD_MS, HEAD_MS + CHUNK_MS)
+            )),
             Lookup::Miss(MissReason::NotFound)
         );
     }

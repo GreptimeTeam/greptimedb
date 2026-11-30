@@ -27,8 +27,8 @@
 //! executes the chunks that miss, and stores what it read
 //! ([`RollupCache::insert`]). Nothing else runs for the cache: there is no
 //! background round, no source probe, no per-table state, and no watermark. The
-//! cache is a bounded map from canonical chunk keys to payloads, and each entry
-//! carries the instant it was filled.
+//! cache is a bounded map from canonical chunk keys to payloads, and moka ages an
+//! entry out on its own clock.
 //!
 //! # Freshness
 //!
@@ -73,10 +73,10 @@
 //! # Memory
 //!
 //! The cache is bounded by bytes, not entries: each entry is charged its payload's
-//! buffer memory, the bytes of its annotations, and a fixed per-entry overhead, and
-//! moka evicts by that weight once the budget is spent. Eviction is therefore
-//! bounded but not a strict recency ordering, and a payload that is still being
-//! read is not charged until it is inserted.
+//! buffer memory, the bytes of its annotations, the heap bytes of its key, and a
+//! fixed per-entry overhead, and moka evicts by that weight once the budget is
+//! spent. Eviction is therefore bounded but not a strict recency ordering, and a
+//! payload that is still being read is not charged until it is inserted.
 //!
 //! # Concurrency
 //!
@@ -102,10 +102,11 @@ use table::metadata::TableId;
 /// The placeholder a [`QueryIdentity`] prints instead of its query text.
 const REDACTED_QUERY: &str = "<redacted>";
 
-/// What every entry is charged beyond the bytes of its payload.
+/// What every entry is charged beyond the bytes of its key and its payload.
 ///
-/// The key and the entry itself are heap-allocated too; without a fixed charge an
-/// empty result would weigh nothing and the cache could hold unbounded keys.
+/// The entry itself and the map's own bookkeeping are heap-allocated too; without a
+/// fixed charge an empty result would weigh almost nothing and the cache could hold
+/// unbounded entries.
 const ENTRY_OVERHEAD_BYTES: u64 = 256;
 
 /// The planner that evaluated a PromQL query.
@@ -148,17 +149,14 @@ pub struct QueryIdentity {
     ///
     /// A name alone does not identify the data: a table dropped and created again
     /// under the same name is a different table with different rows, so a chunk
-    /// keyed on the name would answer one table's points from another's rows. The
-    /// id is also what an invalidation names ([`CacheIdent::TableId`]), so it is
-    /// what [`RollupCache::clear_table`] selects entries by.
-    ///
-    /// [`CacheIdent::TableId`]: common_meta::instruction::CacheIdent::TableId
+    /// keyed on the name would answer one table's points from another's rows.
     pub table_id: TableId,
     /// The evaluation step, in milliseconds.
     ///
-    /// It has to be the step the statement is evaluated with: a chunk keyed on one
-    /// grid must never be served to another, so planning bypasses the cache when
-    /// the two disagree ([`BypassReason::StepMismatch`]).
+    /// A chunk keyed on one grid must never be served to another, so the step is a
+    /// key dimension: two requests that evaluate on different grids are two
+    /// identities. The caller reads it from the statement it evaluates, which is what
+    /// makes a mismatch impossible rather than something planning has to reject.
     pub step_ms: i64,
     /// The lookback delta planning applies, in milliseconds.
     pub lookback_ms: i64,
@@ -318,6 +316,28 @@ impl TimeChunkKey {
     pub fn chunk(&self) -> TimeChunk {
         self.chunk
     }
+
+    /// The heap bytes the key holds, which is what an entry is charged for it.
+    ///
+    /// Every dimension that is text is a heap allocation, and the query text is the
+    /// caller's own string: a long selector costs as much to key as to hold. The two
+    /// integers are covered by the per-entry overhead.
+    fn bytes(&self) -> u64 {
+        let identity = &self.identity;
+        [
+            Some(&identity.tenant),
+            Some(&identity.catalog),
+            Some(&identity.schema),
+            Some(&identity.query),
+            Some(&identity.source_table),
+            identity.alias.as_ref(),
+            identity.read_preference.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|text| u64::try_from(text.len()).unwrap_or(u64::MAX))
+        .sum()
+    }
 }
 
 /// Why a statement or a chunk must not be cached.
@@ -330,9 +350,6 @@ pub enum BypassReason {
     InvalidSpan,
     /// The grid arithmetic, or a chunk bound, cannot be represented.
     Overflow,
-    /// The identity's step is not the step the statement is evaluated with, so its
-    /// chunks would be keyed as spans of another grid.
-    StepMismatch,
     /// The chunk is empty, so nothing was ever materialized for it.
     EmptyChunk,
 }
@@ -343,7 +360,6 @@ impl fmt::Display for BypassReason {
             Self::NotWindowable => f.write_str("the expression is not windowable"),
             Self::InvalidSpan => f.write_str("the statement cannot be split into chunks"),
             Self::Overflow => f.write_str("a chunk bound overflows the time grid"),
-            Self::StepMismatch => f.write_str("the identity's step is not the statement's step"),
             Self::EmptyChunk => f.write_str("the chunk is empty"),
         }
     }
@@ -561,12 +577,11 @@ fn push_direct_span(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MissReason {
     /// No entry holds this chunk.
-    NotFound,
-    /// The entry is older than [`RollupCacheConfig::ttl`], so it may be stale.
     ///
-    /// It is a miss on age, not a sign that anything was observed to change: an
-    /// entry reaches it simply by having been filled `ttl` ago.
-    Expired,
+    /// An entry that reached [`RollupCacheConfig::ttl`] is such an absence: moka
+    /// drops it on its own clock, and the cache keeps no second one to report the
+    /// expiry separately.
+    NotFound,
 }
 
 /// The outcome of one [`RollupCache::lookup`].
@@ -797,32 +812,26 @@ struct Entry {
     payload: Arc<RecordBatches>,
     /// What the read that produced `payload` recorded, served with it.
     annotations: Arc<CachedAnnotations>,
-    /// The bytes this entry is charged: its payload, its annotations, and a fixed
-    /// overhead.
+    /// The bytes this entry is charged: its key, its payload, its annotations, and a
+    /// fixed overhead.
     weight: u32,
-    /// When the read behind the payload was inserted, which its age is counted
-    /// from.
-    ///
-    /// moka drops an entry at [`RollupCacheConfig::ttl`] on its own clock; this
-    /// field is what lets [`RollupCache::lookup`] make that same decision against
-    /// the wall clock the caller passes, so an age miss is reported as
-    /// [`MissReason::Expired`] rather than as an absence.
-    filled_at: SystemTime,
 }
 
 impl Entry {
     /// The bytes one entry is charged, clamped to what a cache weight can hold.
     ///
-    /// The annotations count: a chunk whose read recorded a long message costs more
-    /// to keep than the same rows without it, so eviction stays within the budget
-    /// the configuration names.
-    fn weigh(payload: &RecordBatches, annotations: &CachedAnnotations) -> u32 {
+    /// The key and the annotations count: a chunk whose read recorded a long message,
+    /// or one reached by a long selector, costs more to keep than the same rows under
+    /// a short key and no message, so eviction stays within the budget the
+    /// configuration names.
+    fn weigh(key: &TimeChunkKey, payload: &RecordBatches, annotations: &CachedAnnotations) -> u32 {
         let data: usize = payload
             .iter()
             .map(|batch| batch.buffer_memory_size())
             .sum::<usize>();
         let bytes = u64::try_from(data)
             .unwrap_or(u64::MAX)
+            .saturating_add(key.bytes())
             .saturating_add(annotations.bytes())
             .saturating_add(ENTRY_OVERHEAD_BYTES);
         u32::try_from(bytes).unwrap_or(u32::MAX)
@@ -834,11 +843,10 @@ impl Entry {
 /// The cache is read-through: [`RollupCache::lookup`] answers from memory or says
 /// why it cannot, and the caller executes storage and calls [`RollupCache::insert`].
 /// Entries leave for three reasons only — they reach
-/// [`RollupCacheConfig::ttl`], moka evicts them once the byte budget is spent, or a
-/// table invalidation drops the entries of one table ([`RollupCache::clear_table`]) —
-/// so nothing on the request path has to observe the source at all. The last one
-/// narrows what a served entry may be stale about: an entry older than `ttl` is
-/// never served, and one that a received invalidation named is not served either.
+/// [`RollupCacheConfig::ttl`], moka evicts them once the byte budget is spent, or the
+/// reset endpoint empties the cache ([`RollupCache::clear`]) — so nothing on the
+/// request path has to observe the source at all. The cache is a bounded-staleness
+/// one: `ttl` is the whole freshness rule, and the reset is its escape hatch.
 pub struct RollupCache {
     config: RollupCacheConfig,
     entries: Cache<TimeChunkKey, Entry>,
@@ -896,36 +904,10 @@ impl RollupCache {
 
     /// Empties the cache, dropping every entry of every request.
     ///
-    /// This is the local reset used by the internal reset endpoint; it does not
+    /// This is the local reset behind `POST /debug/reset_rollup_cache`; it does not
     /// touch source data or other frontends.
     pub fn clear(&self) {
         self.entries.invalidate_all();
-        self.entries.run_pending_tasks();
-    }
-
-    /// Drops every entry keyed on `table_id`, and nothing else.
-    ///
-    /// This is the local half of an invalidation: the frontend that receives a
-    /// [`CacheIdent::TableId`] clears its own chunks of that table and no others,
-    /// so a write to one table never costs the entries of its neighbours. The
-    /// entries of the other tables are neither aged nor evicted, and an entry that
-    /// is already gone is not an error — invalidation is only ever a hint to stop
-    /// serving, never a fact a request may fail on.
-    ///
-    /// [`CacheIdent::TableId`]: common_meta::instruction::CacheIdent::TableId
-    pub fn clear_table(&self, table_id: TableId) {
-        // The cache has no per-table index, so the entries are walked once. An
-        // invalidation is rare and bounded by the byte budget, while a lookup on the
-        // request path never pays for this.
-        let keys = self
-            .entries
-            .iter()
-            .filter(|(key, _)| key.identity.table_id == table_id)
-            .map(|(key, _)| TimeChunkKey::clone(key.as_ref()))
-            .collect::<Vec<_>>();
-        for key in keys {
-            self.entries.invalidate(&key);
-        }
         self.entries.run_pending_tasks();
     }
 
@@ -934,15 +916,9 @@ impl RollupCache {
     /// The returned direct spans are the caller's to send to storage; their points
     /// are never cached.
     ///
-    /// The step is the only thing the identity and the statement must agree on: the
-    /// configured chunk is a target aligned down to the statement's steps, so a
+    /// The configured chunk is a target aligned down to the statement's steps, so a
     /// target that is not a multiple of this statement's step never bypasses here.
     pub fn plan(&self, identity: QueryIdentity, stmt: &EvalStmt, now: SystemTime) -> ChunkPlan {
-        // The identity claims the grid its chunks were cut from; a statement on a
-        // different step would key the same span under the wrong grid.
-        if WindowGrid::of(stmt).is_ok_and(|grid| grid.step_ms() != identity.step_ms) {
-            return ChunkPlan::Bypass(BypassReason::StepMismatch);
-        }
         match plan_chunks(stmt, self.config.tail(), self.config.chunk(), now) {
             Err(reason) => ChunkPlan::Bypass(reason),
             Ok(spans) => {
@@ -961,25 +937,20 @@ impl RollupCache {
         }
     }
 
-    /// Tries to serve `key` from memory as of `now`.
+    /// Tries to serve `key` from memory.
     ///
     /// This is local and infallible: it reads at most one entry, never storage, and
     /// never waits. An entry younger than [`RollupCacheConfig::ttl`] is served as it
     /// is, without asking the source whether it is still current — that question is
-    /// what the age answers, and it is the only thing that answers it.
-    pub fn lookup(&self, key: &TimeChunkKey, now: SystemTime) -> Lookup {
+    /// what the age answers, and it is the only thing that answers it. moka owns that
+    /// clock, so an entry that reached the ttl is simply not there any more.
+    pub fn lookup(&self, key: &TimeChunkKey) -> Lookup {
         if key.chunk().is_empty() {
             return Lookup::Bypass(BypassReason::EmptyChunk);
         }
         let Some(entry) = self.entries.get(key) else {
             return Lookup::Miss(MissReason::NotFound);
         };
-        // A clock that stepped backwards leaves a non-negative age of zero: the entry
-        // is younger than the clock thinks, not older.
-        let age = now.duration_since(entry.filled_at).unwrap_or_default();
-        if age > self.config.ttl() {
-            return Lookup::Miss(MissReason::Expired);
-        }
         // The entry is served: nothing else in this cache counts as a hit.
         #[cfg(any(test, feature = "testing"))]
         self.hits.fetch_add(1, Ordering::SeqCst);
@@ -1006,10 +977,9 @@ impl RollupCache {
             return Insert::Bypassed;
         }
         let entry = Entry {
-            weight: Entry::weigh(&payload, &annotations),
+            weight: Entry::weigh(key, &payload, &annotations),
             payload,
             annotations,
-            filled_at: SystemTime::now(),
         };
         self.entries.insert(key.clone(), entry);
         Insert::Stored
@@ -1229,12 +1199,17 @@ mod tests {
     }
 
     #[test]
-    fn a_different_step_changes_the_identity() {
+    fn a_step_without_whole_milliseconds_is_not_plannable() {
+        // The step is a key dimension rather than something planning cross-checks,
+        // because the identity is built from the statement it keys. A step that has no
+        // whole millisecond is the one case the two could disagree on, and the grid
+        // refuses it before a key is made.
         let cache = cache();
-        let stmt = stmt_from("rate(http_requests_total[5m])", HEAD_MS, 10, 2 * STEP_MS);
+        let mut stmt = stmt_from("rate(http_requests_total[5m])", HEAD_MS, 10, STEP_MS);
+        stmt.interval = Duration::from_micros(500);
         assert_eq!(
             cache.plan(identity(), &stmt, at(LATER_MS)),
-            ChunkPlan::Bypass(BypassReason::StepMismatch)
+            ChunkPlan::Bypass(BypassReason::InvalidSpan)
         );
     }
 
@@ -1365,10 +1340,7 @@ mod tests {
             },
             key.chunk(),
         );
-        assert_eq!(
-            cache.lookup(&recreated, SystemTime::now()),
-            Lookup::Miss(MissReason::NotFound)
-        );
+        assert_eq!(cache.lookup(&recreated), Lookup::Miss(MissReason::NotFound));
         assert_eq!(
             cache.entry_count(),
             1,
@@ -1377,57 +1349,15 @@ mod tests {
     }
 
     #[test]
-    fn clearing_a_table_removes_only_its_chunks() {
-        let cache = cache();
-        let first = chunk_key_at(0);
-        let second = chunk_key_at(1);
-        let other_table = TimeChunkKey::new(
-            QueryIdentity {
-                table_id: RECREATED_TABLE_ID,
-                ..identity()
-            },
-            first.chunk(),
-        );
-        for key in [&first, &second, &other_table] {
-            assert_eq!(cache.insert(key, payload(), Arc::default()), Insert::Stored);
-        }
-        assert_eq!(cache.entry_count(), 3);
-
-        cache.clear_table(TABLE_ID);
-
-        assert_eq!(cache.entry_count(), 1);
-        for key in [&first, &second] {
-            assert_eq!(
-                cache.lookup(key, SystemTime::now()),
-                Lookup::Miss(MissReason::NotFound)
-            );
-        }
-        assert!(
-            matches!(
-                cache.lookup(&other_table, SystemTime::now()),
-                Lookup::Hit { .. }
-            ),
-            "another table's chunk is served"
-        );
-        assert_eq!(cache.hit_count(), 1);
-    }
-
-    #[test]
     fn a_missed_chunk_is_filled_and_then_hit() {
         let cache = cache();
         let key = chunk_key_at(0);
-        assert_eq!(
-            cache.lookup(&key, SystemTime::now()),
-            Lookup::Miss(MissReason::NotFound)
-        );
+        assert_eq!(cache.lookup(&key), Lookup::Miss(MissReason::NotFound));
         assert_eq!(
             cache.insert(&key, payload(), Arc::default()),
             Insert::Stored
         );
-        assert!(matches!(
-            cache.lookup(&key, SystemTime::now()),
-            Lookup::Hit { .. }
-        ));
+        assert!(matches!(cache.lookup(&key), Lookup::Hit { .. }));
         assert_eq!(cache.hit_count(), 1);
         assert_eq!(cache.entry_count(), 1);
     }
@@ -1447,45 +1377,33 @@ mod tests {
         let Lookup::Hit {
             annotations: served,
             ..
-        } = cache.lookup(&key, SystemTime::now())
+        } = cache.lookup(&key)
         else {
             panic!("the chunk should be resident");
         };
         assert_eq!(served, annotations);
     }
 
-    #[test]
-    fn an_entry_older_than_the_ttl_never_serves() {
-        let cache = cache();
+    #[tokio::test]
+    async fn an_entry_older_than_the_ttl_never_serves() {
+        // A ttl short enough to wait out: the age moka counts is the cache's whole
+        // freshness rule, so an entry leaves by reaching it and for no other reason.
+        let config =
+            RollupCacheConfig::new(1 << 20, Duration::ZERO, CHUNK, Duration::from_millis(50))
+                .expect("the test configuration is valid");
+        let cache = RollupCache::new(config);
         let key = chunk_key_at(0);
-        // The entry is filled somewhere between these two readings of the clock, so a
-        // lookup at the first one plus the ttl is never more than a ttl old and one at
-        // the second one plus the ttl is always older.
-        let before = SystemTime::now();
         assert_eq!(
             cache.insert(&key, payload(), Arc::default()),
             Insert::Stored
         );
-        let after = SystemTime::now();
-        let ttl = cache.config().ttl();
+        assert!(matches!(cache.lookup(&key), Lookup::Hit { .. }));
 
-        // Exactly the ttl later the entry is still served: the bound is "older than",
-        // not "at least".
-        assert!(matches!(
-            cache.lookup(&key, before + ttl),
-            Lookup::Hit { .. }
-        ));
-        // One millisecond past it, the entry is stale even though nothing else
-        // happened: the age alone decides.
-        assert_eq!(
-            cache.lookup(&key, after + ttl + Duration::from_millis(1)),
-            Lookup::Miss(MissReason::Expired)
-        );
-        assert_eq!(
-            cache.entry_count(),
-            1,
-            "an age miss is not an eviction: moka takes the entry out later"
-        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // Past the ttl nothing is served, even though nothing else happened: the age
+        // alone decides.
+        assert_eq!(cache.lookup(&key), Lookup::Miss(MissReason::NotFound));
     }
 
     #[test]
@@ -1499,16 +1417,19 @@ mod tests {
         assert_eq!(cache.entry_count(), 1);
         cache.clear();
         assert_eq!(cache.entry_count(), 0);
-        assert_eq!(
-            cache.lookup(&key, SystemTime::now()),
-            Lookup::Miss(MissReason::NotFound)
-        );
+        assert_eq!(cache.lookup(&key), Lookup::Miss(MissReason::NotFound));
     }
 
     #[test]
     fn the_byte_budget_bounds_the_entries() {
-        // One entry costs the fixed overhead, so a budget of two of them holds two.
-        let tiny = RollupCacheConfig::new(ENTRY_OVERHEAD_BYTES * 2, Duration::ZERO, CHUNK, TTL)
+        // An empty result costs its key and the fixed overhead, so a budget of two of
+        // them holds two.
+        let per_entry = u64::from(Entry::weigh(
+            &chunk_key_at(0),
+            &payload(),
+            &CachedAnnotations::default(),
+        ));
+        let tiny = RollupCacheConfig::new(per_entry * 2, Duration::ZERO, CHUNK, TTL)
             .expect("the test configuration is valid");
         let cache = RollupCache::new(tiny);
         for index in 0..6 {
@@ -1519,13 +1440,39 @@ mod tests {
     }
 
     #[test]
+    fn a_long_key_is_charged_to_the_entry_that_holds_it() {
+        // An empty result holds no payload bytes, so its key is what it costs: a long
+        // selector returning nothing must not be charged like a short one.
+        let short = chunk_key_at(0);
+        let selector = format!(
+            "rate(http_requests_total{{code=\"{}\"}}[5m])",
+            "5".repeat(200)
+        );
+        let long = TimeChunkKey::new(
+            QueryIdentity {
+                query: selector.clone(),
+                ..identity()
+            },
+            short.chunk(),
+        );
+        let empty = payload();
+        let annotations = CachedAnnotations::default();
+
+        let short_weight = u64::from(Entry::weigh(&short, &empty, &annotations));
+        let long_weight = u64::from(Entry::weigh(&long, &empty, &annotations));
+        assert_eq!(short_weight, ENTRY_OVERHEAD_BYTES + short.bytes());
+        assert_eq!(
+            long_weight - short_weight,
+            u64::try_from(selector.len() - identity().query.len()).unwrap(),
+            "the entry is charged every byte the key's text holds"
+        );
+    }
+
+    #[test]
     fn an_empty_chunk_is_bypassed() {
         let cache = cache();
         let key = TimeChunkKey::new(identity(), TimeChunk::new(HEAD_MS, HEAD_MS));
-        assert_eq!(
-            cache.lookup(&key, SystemTime::now()),
-            Lookup::Bypass(BypassReason::EmptyChunk)
-        );
+        assert_eq!(cache.lookup(&key), Lookup::Bypass(BypassReason::EmptyChunk));
         assert_eq!(
             cache.insert(&key, payload(), Arc::default()),
             Insert::Bypassed
@@ -1583,16 +1530,13 @@ mod tests {
         ] {
             let other = TimeChunkKey::new(other, key.chunk());
             assert_eq!(
-                cache.lookup(&other, SystemTime::now()),
+                cache.lookup(&other),
                 Lookup::Miss(MissReason::NotFound),
                 "a chunk keyed by another identity must not be served"
             );
         }
         // ... while the identity that filled it is served.
-        assert!(matches!(
-            cache.lookup(&key, SystemTime::now()),
-            Lookup::Hit { .. }
-        ));
+        assert!(matches!(cache.lookup(&key), Lookup::Hit { .. }));
         assert_eq!(cache.entry_count(), 1);
     }
 
@@ -1606,11 +1550,11 @@ mod tests {
         // The neighbouring chunk is a key of its own, so a hit cannot answer points
         // it never held.
         assert_eq!(
-            cache.lookup(&chunk_key_at(1), SystemTime::now()),
+            cache.lookup(&chunk_key_at(1)),
             Lookup::Miss(MissReason::NotFound)
         );
         assert_eq!(
-            cache.lookup(&chunk_key_at(-1), SystemTime::now()),
+            cache.lookup(&chunk_key_at(-1)),
             Lookup::Miss(MissReason::NotFound)
         );
     }

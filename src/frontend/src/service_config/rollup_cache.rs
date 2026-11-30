@@ -36,8 +36,9 @@ use crate::query_cache::{ConfigError, RollupCacheConfig};
 /// for never reading the source on the request path. It does not detect late or
 /// backfill writes: no automatic late/backfill invalidation, no per-write or
 /// cross-frontend broadcast, and no epoch are added, so an entry leaves by aging out
-/// or through the existing manual reset endpoint
-/// (`POST /internal/resetRollupResultCache`), which remains the escape hatch.
+/// or through the manual reset endpoint (`POST /debug/reset_rollup_cache`),
+/// which is served whenever the cache is enabled, behind the same HTTP auth as the
+/// other `/debug` operational routes.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct RollupCacheOptions {
@@ -63,11 +64,6 @@ pub struct RollupCacheOptions {
     /// reaching it is dropped, and the next request for that chunk reads storage.
     #[serde(with = "humantime_serde")]
     pub ttl: Duration,
-    /// Optional admin token for `POST /internal/resetRollupResultCache`.
-    ///
-    /// `None` disables the endpoint. Resetting only clears this frontend's
-    /// process-local cache; it does not touch source data or other frontends.
-    pub reset_token: Option<String>,
 }
 
 impl Default for RollupCacheOptions {
@@ -78,7 +74,6 @@ impl Default for RollupCacheOptions {
             chunk: Duration::from_secs(300),
             tail: Duration::from_secs(300),
             ttl: Duration::from_secs(1_800),
-            reset_token: None,
         }
     }
 }
