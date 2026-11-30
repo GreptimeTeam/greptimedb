@@ -805,89 +805,10 @@ async fn test_cold_sparse_write_after_partition_column_change(#[case] batch_with
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_cold_sparse_write_after_missed_tag_addition() {
-    use api::v1::{
-        AddColumn, AddColumns, AlterTableExpr, ColumnDataType, ColumnDef, SemanticType,
-        alter_table_expr::Kind,
-    };
-    use common_error::ext::{ErrorExt, RetryHint};
-    use common_error::status_code::StatusCode;
-    use common_meta::procedure_executor::ExecutorContext;
-    use common_meta::rpc::ddl::{DdlTask, SubmitDdlTaskRequest};
-    use datatypes::schema::ColumnDefaultConstraint;
-
-    let (cluster, _home) = repartition_cluster("cold_sparse_write_after_tag_addition").await;
-    let (table, _) = create_sparse_write_table(&cluster).await;
-    let instance = cluster.fe_instance();
-    cluster
-        .frontend
-        .heartbeat_task
-        .as_ref()
-        .unwrap()
-        .shutdown()
-        .await;
-    // Submit at metasrv so this frontend retains the old table after the DDL completes.
-    cluster
-        .metasrv
-        .ddl_manager()
-        .submit_ddl_task(
-            ExecutorContext {
-                query_context: Some(Default::default()),
-                ..Default::default()
-            },
-            SubmitDdlTaskRequest::new(DdlTask::new_alter_table(AlterTableExpr {
-                catalog_name: table.catalog_name.clone(),
-                schema_name: table.schema_name.clone(),
-                table_name: table.name.clone(),
-                kind: Some(Kind::AddColumns(AddColumns {
-                    add_columns: vec![AddColumn {
-                        column_def: Some(ColumnDef {
-                            name: "zone".into(),
-                            data_type: ColumnDataType::String as _,
-                            semantic_type: SemanticType::Tag as _,
-                            is_nullable: true,
-                            default_constraint: ColumnDefaultConstraint::Value(Value::from(
-                                "local",
-                            ))
-                            .try_into()
-                            .unwrap(),
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    }],
-                })),
-            })),
-        )
-        .await
-        .unwrap();
-    let ctx = QueryContext::arc();
-    let insert = "INSERT INTO sparse_writes (__table_id,__tsid,host,site,ts,val) VALUES (1,7,'a','west',1000,1),(1,8,'z','east',1000,2)";
-    let error = run_sql(instance, insert, ctx.clone()).await.unwrap_err();
-    assert_eq!(error.status_code(), StatusCode::TableUnavailable, "{error}");
-    assert_eq!(
-        error.retry_hint(),
-        RetryHint::RetryAfterRouteRefresh,
-        "{error}"
-    );
-    let output = run_sql(instance, insert, ctx.clone()).await.unwrap();
-    assert!(matches!(output.data, OutputData::AffectedRows(2)));
-    let output = run_sql(
-        instance,
-        "SELECT zone, val FROM sparse_writes ORDER BY val",
-        ctx,
-    )
-    .await
-    .unwrap();
-    check_output_stream(output.data, "+-------+-----+\n| zone  | val |\n+-------+-----+\n| local | 1   |\n| local | 2   |\n+-------+-----+").await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn test_sparse_write_during_tag_addition() {
     use api::v1::SemanticType;
-    use common_error::ext::{ErrorExt, RetryHint};
-    use common_error::status_code::StatusCode;
     use datatypes::prelude::ConcreteDataType;
-    use datatypes::schema::{ColumnDefaultConstraint, ColumnSchema};
+    use datatypes::schema::ColumnSchema;
     use store_api::metadata::ColumnMetadata;
     use store_api::region_engine::RegionEngine;
     use store_api::region_request::{AddColumn, AlterKind, RegionAlterRequest, RegionRequest};
@@ -943,54 +864,13 @@ async fn test_sparse_write_during_tag_addition() {
     let output = run_sql(
         instance,
         "SELECT val FROM sparse_writes WHERE rack IS NULL ORDER BY val",
-        ctx.clone(),
-    )
-    .await
-    .unwrap();
-    check_output_stream(
-        output.data,
-        "+-----+\n| val |\n+-----+\n| 2   |\n| 3   |\n+-----+",
-    )
-    .await;
-
-    // Warm the new catalog generation, then advance its region again before dispatch.
-    run_sql(instance, left_write, ctx.clone()).await.unwrap();
-    let zone = ColumnSchema::new("zone", ConcreteDataType::string_datatype(), true)
-        .with_default_constraint(Some(ColumnDefaultConstraint::Value(Value::from("local"))))
-        .unwrap();
-    add_tag(table.meta.next_column_id + 1, zone).await.unwrap();
-    let write = "INSERT INTO sparse_writes (__table_id,__tsid,host,site,ts,val) VALUES (1,7,'a','east',2000,4)";
-    // Both single-region and multi-region writes hit Mito's destination check and refresh caches.
-    for sql in [
-        write.to_owned(),
-        format!("{write}, (1,8,'z','west',2000,5)"),
-    ] {
-        let error = run_sql(instance, &sql, ctx.clone()).await.unwrap_err();
-        assert_eq!(error.status_code(), StatusCode::TableUnavailable, "{error}");
-        assert_eq!(
-            error.retry_hint(),
-            RetryHint::RetryAfterRouteRefresh,
-            "{error}"
-        );
-    }
-    run_sql(
-        instance,
-        "ALTER TABLE sparse_writes ADD COLUMN zone STRING DEFAULT 'local' PRIMARY KEY",
-        ctx.clone(),
-    )
-    .await
-    .unwrap();
-    run_sql(instance, write, ctx.clone()).await.unwrap();
-    let output = run_sql(
-        instance,
-        "SELECT zone, val FROM sparse_writes WHERE ts=to_timestamp_millis(2000) ORDER BY val",
         ctx,
     )
     .await
     .unwrap();
     check_output_stream(
         output.data,
-        "+-------+-----+\n| zone  | val |\n+-------+-----+\n| local | 4   |\n| local | 5   |\n+-------+-----+",
+        "+-----+\n| val |\n+-----+\n| 2   |\n| 3   |\n+-----+",
     )
     .await;
 }

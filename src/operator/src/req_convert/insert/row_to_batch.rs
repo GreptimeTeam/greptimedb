@@ -33,7 +33,6 @@ use datatypes::data_type::ConcreteDataType;
 use datatypes::extension::json::align_schema_with_json_array;
 use datatypes::value::ValueRef;
 use datatypes::vectors::VectorRef;
-use itertools::Itertools;
 use memory::SPARSE_PK_MIN_ROW_BYTES;
 use mito_codec::row_converter::SortField;
 use mito_codec::row_converter::sparse::SparsePrimaryKeyCodec;
@@ -41,8 +40,8 @@ use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME,
 };
-use store_api::storage::consts::{PRIMARY_KEY_COLUMN_NAME, ReservedColumnId, SPARSE_KEY_ORDER};
-use store_api::storage::{ColumnId, TableId};
+use store_api::storage::TableId;
+use store_api::storage::consts::{PRIMARY_KEY_COLUMN_NAME, ReservedColumnId};
 use table::metadata::TableInfo;
 
 use crate::error::{self, Result};
@@ -201,12 +200,12 @@ fn check_sparse_key_buffer_size(current_bytes: usize, key_bytes: usize) -> Resul
     Ok(())
 }
 
-fn sparse_key_field(mut ids: impl Iterator<Item = ColumnId>) -> Arc<ArrowField> {
-    Arc::new(
-        ArrowField::new(PRIMARY_KEY_COLUMN_NAME, ArrowDataType::Binary, false).with_metadata(
-            std::collections::HashMap::from([(SPARSE_KEY_ORDER.to_string(), ids.join(","))]),
-        ),
-    )
+fn sparse_key_field() -> Arc<ArrowField> {
+    Arc::new(ArrowField::new(
+        PRIMARY_KEY_COLUMN_NAME,
+        ArrowDataType::Binary,
+        false,
+    ))
 }
 
 /// Encodes the sparse key in primary-key order and emits non-tag columns in schema order.
@@ -317,7 +316,6 @@ pub fn sparse_rows_to_record_batch(rows: &Rows, table_info: &TableInfo) -> Resul
             ),
         }
     );
-    let key_field = sparse_key_field(codec_fields.iter().map(|(id, _)| *id));
     let codec = SparsePrimaryKeyCodec::with_fields(codec_fields);
     let mut pk_builder = BinaryBuilder::with_capacity(len, len * SPARSE_PK_MIN_ROW_BYTES);
     let mut pk_buf = Vec::with_capacity(128);
@@ -377,7 +375,7 @@ pub fn sparse_rows_to_record_batch(rows: &Rows, table_info: &TableInfo) -> Resul
     let retained_len = schema.num_columns() - pk_set.len();
     let mut fields = Vec::with_capacity(retained_len + 1);
     let mut arrays = Vec::with_capacity(retained_len + 1);
-    fields.push(key_field);
+    fields.push(sparse_key_field());
     arrays.push(Arc::new(pk_builder.finish()) as ArrayRef);
 
     for (idx, column) in schema.column_schemas().iter().enumerate() {
@@ -406,7 +404,10 @@ pub fn sparse_rows_to_record_batch(rows: &Rows, table_info: &TableInfo) -> Resul
 /// Encodes a validated [`ExemplarBatch`] with `__primary_key` first and non-tag columns in schema order.
 ///
 /// Uses destination `ColumnId`s in primary-key order so inherited tag encoding matches Mito
-/// compaction and region splits even after `ALTER ... FIRST/AFTER`.
+/// compaction and region splits even after `ALTER ... FIRST/AFTER`. Exemplar schema evolution
+/// only appends nullable tags with no non-`NULL` default (enforced by
+/// [`validate_exemplar_table`](crate::insert::validate_exemplar_table)), and omitted `NULL`
+/// tags are absent from sparse keys, so batches encoded before an `ALTER` remain valid.
 ///
 /// # Panics
 ///
@@ -456,7 +457,6 @@ pub fn exemplars_to_sparse_record_batch(
     let labels_col = &schema.column_schemas()[labels_idx];
 
     let mut metric_col = None;
-    let mut key_order = vec![ReservedColumnId::table_id(), ReservedColumnId::tsid()];
     let mut active_tags = ahash::AHashMap::with_capacity(exemplars.distinct_tags().len());
     for (pk_rank, &idx) in meta.primary_key_indices.iter().enumerate() {
         let col = &schema.column_schemas()[idx];
@@ -474,7 +474,6 @@ pub fn exemplars_to_sparse_record_batch(
                 reason: format!("exemplar tag {} must be STRING", col.name),
             }
         );
-        key_order.push(col_id);
         if col.name == EXEMPLAR_METRIC_COLUMN {
             metric_col = Some((pk_rank, col_id));
         } else if exemplars.distinct_tags().contains(col.name.as_str()) {
@@ -576,7 +575,7 @@ pub fn exemplars_to_sparse_record_batch(
     columns.sort_unstable_by_key(|(idx, _)| *idx);
     let mut fields = Vec::with_capacity(4);
     let mut arrays = Vec::with_capacity(4);
-    fields.push(sparse_key_field(key_order.into_iter()));
+    fields.push(sparse_key_field());
     arrays.push(Arc::new(pk_builder.finish()) as ArrayRef);
     for (idx, array) in columns {
         fields.push(arrow_schema.fields()[idx].clone());

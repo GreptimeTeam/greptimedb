@@ -3061,7 +3061,8 @@ pub fn validate_exemplar_table(table: &TableInfo) -> Result<()> {
                 reason: "inherited exemplar labels must be nullable string tags"
             }
         );
-        // An absent inherited label must remain absent from the source series identity.
+        // An absent inherited label must remain absent from the source series identity,
+        // and lets sparse keys prepared before an append-only tag ALTER stay valid.
         ensure!(
             matches!(
                 column.default_constraint(),
