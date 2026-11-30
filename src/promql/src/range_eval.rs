@@ -170,7 +170,7 @@ pub struct RangeEvaluator {
     window: RangeWindow,
     replay: Replay,
     kernel: WindowKernel,
-    /// The kernel of `rate` or `increase` over a raw series marked as OTLP delta temporality, which
+    /// The kernel of `rate` or `increase` over a series marked as OTLP delta temporality, which
     /// the existing plan picks per series: the sum of the window's increments, over the range for
     /// `rate`. `None` for every other function.
     delta_kernel: Option<WindowKernel>,
@@ -602,9 +602,6 @@ impl RangeEvaluator {
         }
         let fold_offset = fold_offset(grid.spec(), window)?;
         let step_invariant = !matches!(function, RangeFunction::PredictLinear(_));
-        if !step_invariant {
-            predict_linear_instants(grid.spec(), fold_offset)?;
-        }
         // A modified window corrects counters over the samples it holds rather than through the
         // reset index, and has no batch form.
         let (kernel, index_resets) = match window.modifier {
@@ -841,6 +838,10 @@ impl RangeEvaluator {
         match &mut self.series {
             None => {
                 self.output.begin_series();
+                // The existing plan reads the marker off whatever series reaches the window, so
+                // an evaluated series that kept it - a float derived from a delta histogram,
+                // say - is summed too.
+                let delta = self.delta_kernel.is_some() && is_delta_temporality(&series.metric);
                 self.series = Some(SeriesState {
                     primary_key: None,
                     metric: series.metric.clone(),
@@ -848,7 +849,7 @@ impl RangeEvaluator {
                     cursor: 0,
                     closing: false,
                     emitted_end: 0,
-                    delta: false,
+                    delta,
                 });
             }
             Some(state) => {
@@ -1566,21 +1567,6 @@ pub(crate) fn fold_offset(grid: GridSpec, window: RangeWindow) -> Result<i64> {
                 window.offset_ms
             ))
         })
-}
-
-/// Checks that every evaluation instant of `grid`, shifted by `fold_offset`, fits in i64;
-/// `predict_linear` reads it. Checking both ends suffices. Shared with the native admission
-/// predicate, so a query refused here keeps its legacy plan instead of failing at runtime.
-pub(crate) fn predict_linear_instants(grid: GridSpec, fold_offset: i64) -> Result<()> {
-    let last = i128::from(grid.start_ms) + i128::from(grid.step_ms) * (i128::from(grid.len) - 1);
-    for eval_ts in [i128::from(grid.start_ms), last] {
-        if i64::try_from(eval_ts + i128::from(fold_offset)).is_err() {
-            return Err(DataFusionError::Plan(format!(
-                "predict_linear evaluation time {eval_ts} overflows with offset {fold_offset} ms"
-            )));
-        }
-    }
-    Ok(())
 }
 
 /// The inner grid of a subquery read by `window` from the outer grid `outer`: the multiples of

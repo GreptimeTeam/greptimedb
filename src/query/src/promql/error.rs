@@ -254,6 +254,13 @@ pub enum Error {
         #[snafu(implicit)]
         location: Location,
     },
+
+    #[snafu(display("invalid label name {:?}", label_name))]
+    InvalidLabelName {
+        label_name: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
 }
 
 impl ErrorExt for Error {
@@ -281,7 +288,8 @@ impl ErrorExt for Error {
             | SystemTimeOutOfRange { .. }
             | AtModifierTimestampOutOfRange { .. }
             | InvalidRegularExpression { .. }
-            | InvalidDestinationLabelName { .. } => StatusCode::InvalidArguments,
+            | InvalidDestinationLabelName { .. }
+            | InvalidLabelName { .. } => StatusCode::InvalidArguments,
 
             UnknownTable { .. } => StatusCode::Internal,
 
