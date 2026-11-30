@@ -15339,16 +15339,20 @@ async fn native_promql_cuts_segments_only_where_a_gather_would_swallow_them() {
     assert_eq!(native, legacy, "{query}: answers differ");
 }
 
-/// A whole-vector operator standing on an evaluated fold is the shape it is over a bare scan.
+/// A whole-vector operator standing on an evaluated fold is laid out by whether it composes over the
+/// merged groups.
 ///
-/// `topk`, `bottomk` and `sort` read the whole vector at a point, so the fold below one is not a
-/// boundary the aggregate state can cross: the split declines it and the per-series prefix under the
-/// fold is cut out as a segment instead, leaving the fold and the operator in the one node above the
-/// merged groups. Both routes are run and their rows compared as the row sets they are - a partition
-/// publishes its rows in its own order, so a row's position is not what the two routes can be held
-/// to - which is the one difference `eval_text` normalizes besides the name column and the value
-/// column's name. `limitk` and `limit_ratio` are left out of the comparison: they exist in this
-/// route's own kernels and the existing planner answers neither.
+/// `topk` and `bottomk` do - the `k` largest of a union are the `k` largest of each part's `k`
+/// largest - so the fold below one splits: a `Partial` producer folds each partition's raw series and
+/// the ranking reads the `Final` fold above the state router. The other whole-vector operators read
+/// the whole vector at a point, so the fold below one is not a boundary the aggregate state can
+/// cross: the split declines it and the per-series prefix under the fold is cut out as a segment
+/// instead, leaving the fold and the operator in the one node above the merged groups - which is the
+/// shape a ranking over a bare scan already has. Both routes are run and their rows compared as the
+/// row sets they are - a partition publishes its rows in its own order, so a row's position is not
+/// what the two routes can be held to - which is the one difference `eval_text` normalizes besides
+/// the name column and the value column's name. `limitk` and `limit_ratio` are left out of the
+/// comparison: they exist in this route's own kernels and the existing planner answers neither.
 #[tokio::test(flavor = "multi_thread")]
 async fn native_promql_whole_vector_operators_over_an_aggregate_keep_their_route() {
     common_telemetry::init_default_ut_logging();
@@ -15378,11 +15382,73 @@ async fn native_promql_whole_vector_operators_over_an_aggregate_keep_their_route
         found
     }
 
+    // The node's own tree: the pieces it reads are rendered as lines of their own and left out.
+    fn own_tree(node: &Arc<dyn ExecutionPlan>) -> String {
+        let rendered = datafusion::physical_plan::displayable(node.as_ref())
+            .one_line()
+            .to_string();
+        rendered
+            .split_once('\n')
+            .expect("a fused node renders its own tree")
+            .1
+            .to_string()
+    }
+
+    // The fold computes a value of its own and drops the name it read, so the ranking above it
+    // reports the null name the fold left.
+    for (query, ranking) in [
+        ("topk(1, sum(rank_agg))", "Vector: topk 1 by []"),
+        ("bottomk(2, avg(rank_agg))", "Vector: bottomk 2 by []"),
+    ] {
+        let sql = format!("TQL EVAL (0, 1000, '1000s') {query}");
+        observer.clear();
+        let native = eval_text_rows(
+            native_tql_output(&instance, &sql, true).await,
+            ReportedName::Nothing,
+        );
+        let root = observer.root_plan();
+        let fused = fused_nodes(&root);
+        assert_eq!(
+            2,
+            fused.len(),
+            "`{query}` splits the fold under the ranking into a producer and a final half: {}",
+            datafusion::physical_plan::displayable(root.as_ref()).indent(true)
+        );
+        let trees = fused.iter().map(own_tree).collect::<Vec<_>>();
+        let producers = trees
+            .iter()
+            .filter(|tree| tree.contains("Input: raw samples"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            1,
+            producers.len(),
+            "`{query}` folds the series it reads in one piece: {trees:#?}"
+        );
+        let producer = producers[0];
+        assert!(
+            !producer.contains("topk") && !producer.contains("bottomk"),
+            "`{query}`: the ranking is not part of the piece that reads the scan: {producer}"
+        );
+        let finalize = trees
+            .iter()
+            .find(|tree| tree.contains("Input: aggregate state"))
+            .unwrap_or_else(|| {
+                panic!("`{query}`: the ranking reads the state a final fold reports: {trees:#?}")
+            });
+        assert!(
+            finalize.contains(ranking) && finalize.contains(" final"),
+            "`{query}`: the ranking runs once above the fold of the merged state: {finalize}"
+        );
+        let legacy = eval_text(native_tql_output(&instance, &sql, false).await);
+        assert_eq!(
+            native, legacy,
+            "`{query}`: the routes answer different rows"
+        );
+    }
+
     for (query, reported) in [
-        // The fold computes a value of its own and drops the name it read, so the ranking above it
+        // The fold computes a value of its own and drops the name it read, so the sort above it
         // reports the null name the fold left.
-        ("topk(1, sum(rank_agg))", ReportedName::Nothing),
-        ("bottomk(2, avg(rank_agg))", ReportedName::Nothing),
         ("sort(sum by (host) (rank_agg))", ReportedName::Nothing),
         // The same ranking over a bare scan: the shape that was never cut below.
         ("topk(1, rank_agg)", ReportedName::Metric("rank_agg")),
@@ -15398,13 +15464,7 @@ async fn native_promql_whole_vector_operators_over_an_aggregate_keep_their_route
             "`{query}` answers above one cut prefix: {}",
             datafusion::physical_plan::displayable(root.as_ref()).indent(true)
         );
-        let parent = datafusion::physical_plan::displayable(fused[0].as_ref())
-            .one_line()
-            .to_string();
-        let parent_tree = parent
-            .split_once('\n')
-            .expect("the parent renders its tree")
-            .1;
+        let parent_tree = own_tree(&fused[0]);
         assert!(
             parent_tree.contains("Input: evaluated samples source=0"),
             "`{query}` ranks the fold's own answer: {parent_tree}"

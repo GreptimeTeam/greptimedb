@@ -842,11 +842,7 @@ pub(crate) fn validate_count_values(
         without => without,
     };
     validate_grouping(schema, checked)?;
-    if label.is_empty() {
-        return Err(DataFusionError::Execution(format!(
-            "invalid label name {label:?}"
-        )));
-    }
+    // An empty destination is a label name in Prometheus 3, and the rows layout can name it.
     Ok(())
 }
 

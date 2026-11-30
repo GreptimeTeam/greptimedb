@@ -57,10 +57,13 @@ pub(crate) fn histogram_group_is_single(group: &Grouping) -> bool {
 
 /// Splits the innermost aggregate out of `node`; `Ok(None)` when `node` holds no aggregate.
 ///
-/// The suffix may hold maps, constant-sided binaries, subquery windows and one histogram function.
-/// A label rewrite that changes a label of the cut's routing key is refused alongside a partitioned
-/// histogram, because the state router co-locates buckets by that key. A histogram parameter must
-/// read no series (see [`suffix_carries`]).
+/// The suffix may hold maps, constant-sided binaries, subquery windows, one histogram function and a
+/// ranking (`topk`/`bottomk`). A label rewrite below a histogram function can split one histogram
+/// into two, so it is refused alongside a partitioned histogram when it touches the routing key; a
+/// rewrite above the function renames the answer it already folded and is admitted. A ranking reads
+/// the cut's answer as a whole - `topk(k, A ∪ B)` is `topk(k, topk(k, A) ∪ topk(k, B))` - so ranking
+/// the merged groups once is the query's ranking. Anything answered above the cut (a histogram
+/// parameter, a ranking's `k`) must read no series.
 pub(crate) fn split(
     node: &NativeNode,
     fields: &[FieldSpec],
@@ -87,11 +90,7 @@ pub(crate) fn split(
                         }
                     }
             });
-            if changes_key && inner.histogram && !histogram_group_is_single(&inner.op.group) {
-                return Err(declined(
-                    "a routing-label rewrite around a partitioned histogram",
-                ));
-            }
+            // Recorded so a histogram function *above* this map still sees the rewrite below it.
             inner.label_rewrite |= changes_key;
             inner.suffix = NativeNode {
                 expr: NativeExpr::Map {
@@ -195,11 +194,49 @@ pub(crate) fn split(
             };
             Ok(Some(inner))
         }
+        // `state_routing` records a ranking as reading across groups, so the merged groups reach one
+        // owner and no group is ranked apart.
         NativeExpr::Vector {
-            op: BoundVectorOp::TopK { .. },
-            ..
-        } => Err(declined("a whole-vector operation above a split aggregate")),
-        // Always a `quantile`, which `check_cut` declines.
+            input,
+            op: ranking @ BoundVectorOp::TopK { .. },
+        } => {
+            let Some(mut inner) = split(input, fields, time_index)? else {
+                return Ok(None);
+            };
+            inner.suffix = NativeNode {
+                expr: NativeExpr::Vector {
+                    input: Box::new(inner.suffix),
+                    op: ranking.clone(),
+                },
+                output: node.output.clone(),
+            };
+            Ok(Some(inner))
+        }
+        // `k` is answered above the cut, so it has to read no series, as a histogram parameter does.
+        NativeExpr::ParameterizedTopK {
+            input,
+            op,
+            parameter,
+        } => {
+            let Some(mut inner) = split(input, fields, time_index)? else {
+                return Ok(None);
+            };
+            if !suffix_carries(parameter) {
+                return Err(declined(
+                    "a ranking parameter that reads the series the split reads",
+                ));
+            }
+            inner.suffix = NativeNode {
+                expr: NativeExpr::ParameterizedTopK {
+                    input: Box::new(inner.suffix),
+                    op: op.clone(),
+                    parameter: parameter.clone(),
+                },
+                output: node.output.clone(),
+            };
+            Ok(Some(inner))
+        }
+        // Always a `quantile`, whose state is its group's samples however its argument is read.
         NativeExpr::ParameterizedAggregate { .. } => Err(declined("a `quantile` aggregate")),
         // A merge in the prefix would see one partition's pieces only, so colliding series in
         // different partitions would be folded instead of reported as
@@ -227,16 +264,13 @@ pub(crate) fn split(
             };
             Ok(Some(inner))
         }
-        // None of these is rebuilt above the cut by `enter_suffix`: an instant selection reads raw
-        // samples, `scalar()` and a ranking read the whole vector, and the rest are not supported
-        // there.
+        // These read values the merged state does not answer.
         NativeExpr::Instant { input, .. }
         | NativeExpr::Timestamp { input }
         | NativeExpr::Vector { input, .. }
         | NativeExpr::VectorOf { input }
         | NativeExpr::ScalarOf { input }
-        | NativeExpr::ParameterizedMap { input, .. }
-        | NativeExpr::ParameterizedTopK { input, .. } => match split(input, fields, time_index)? {
+        | NativeExpr::ParameterizedMap { input, .. } => match split(input, fields, time_index)? {
             Some(_) => Err(declined(
                 "an aggregate under an operation that reads evaluated values",
             )),
@@ -472,7 +506,7 @@ impl Split {
     }
 }
 
-/// Replaces the suffix's input node with `merged`.
+/// Puts `merged` at the cut and returns the suffix above it.
 fn enter_suffix(node: NativeNode, merged: &NativeNode) -> DfResult<NativeNode> {
     let NativeNode { expr, output } = node;
     let rejected = || {
@@ -497,6 +531,22 @@ fn enter_suffix(node: NativeNode, merged: &NativeNode) -> DfResult<NativeNode> {
         } => NativeExpr::Vector {
             input: Box::new(enter_suffix(*input, merged)?),
             op,
+        },
+        NativeExpr::Vector {
+            input,
+            op: op @ BoundVectorOp::TopK { .. },
+        } => NativeExpr::Vector {
+            input: Box::new(enter_suffix(*input, merged)?),
+            op,
+        },
+        NativeExpr::ParameterizedTopK {
+            input,
+            op,
+            parameter,
+        } => NativeExpr::ParameterizedTopK {
+            input: Box::new(enter_suffix(*input, merged)?),
+            op,
+            parameter,
         },
         // `split` checked the parameters read no series, so they are kept as they are.
         NativeExpr::ParameterizedHistogram {

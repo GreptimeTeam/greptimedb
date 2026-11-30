@@ -1779,22 +1779,29 @@ fn empty_discovered_series_schema(fields: Vec<String>) -> Arc<SeriesSchema> {
 
 /// The value fields an input that reads no table declares.
 ///
-/// The fields named by `=` `__field__` matchers, or the default field without a matcher. `None` for
-/// `!=`, `=~` or `!~`, which need a table's columns to resolve.
+/// The fields named by `=` `__field__` matchers, or the default field when no matcher states a name and
+/// the remaining operators keep it. `None` when nothing is left to declare.
 fn empty_discovered_fields(matchers: Option<&[Matcher]>) -> Option<Vec<String>> {
     let Some(matchers) = matchers else {
         return Some(vec![DEFAULT_FIELD_COLUMN.to_string()]);
     };
     let mut fields = Vec::with_capacity(matchers.len());
-    for matcher in matchers {
-        if matcher.op != MatchOp::Equal {
-            return None;
-        }
+    for matcher in matchers
+        .iter()
+        .filter(|matcher| matcher.op == MatchOp::Equal)
+    {
         if !fields.iter().any(|field| field == &matcher.value) {
             fields.push(matcher.value.clone());
         }
     }
-    Some(fields)
+    if !fields.is_empty() {
+        return Some(fields);
+    }
+    // No matcher states a name, so the default field is the one these operators keep or drop.
+    let keeps_default = matchers
+        .iter()
+        .all(|matcher| matcher.is_match(DEFAULT_FIELD_COLUMN));
+    keeps_default.then(|| vec![DEFAULT_FIELD_COLUMN.to_string()])
 }
 
 /// Whether `expr` asks for `absent_over_time`, whose window is read through a fold that keeps the
