@@ -124,6 +124,7 @@ use crate::native::plan::{
 };
 use crate::native::state::{StateChunk, state_bytes};
 use crate::range_eval::{RangeFunction, RangeWindow};
+use crate::raw_time::RawTimeUnit;
 use crate::vector_match::{BinaryMatching, BinaryOp, Cardinality, FillValues, MatchingLabels};
 use common_query::series_frame::series_frame_ordering;
 use common_query::series_frame::unpack_aggregate_state;
@@ -2660,14 +2661,55 @@ fn fused_series_envelope_refuses_an_unsupported_payload_version() {
     assert!(FusedSeries::deserialize(&bytes).is_ok());
 
     let mut unsupported = bytes.clone();
-    unsupported[..4].copy_from_slice(&2u32.to_le_bytes());
+    unsupported[..4].copy_from_slice(&3u32.to_le_bytes());
     let message = FusedSeries::deserialize(&unsupported)
         .unwrap_err()
         .to_string();
     assert!(
-        message.contains("version") && message.contains('2'),
+        message.contains("version") && message.contains('3'),
         "the version must be what is reported, not a field read at the wrong offset: {message}"
     );
+}
+
+/// `fused(rate_tree())` as encoded before input leaves carried a time unit (envelope version 1),
+/// captured from a build of that revision.
+const RATE_TREE_V1_ENVELOPE: &[&str] = &[
+    "01000000a400000006000000010576616c7565000100010576616c75650000c0cf2400000000c0cf",
+    "24c0a9070500010576616c756501c0cf24c0a90705c0cf24c0a907050113687474705f7265717565",
+    "7374735f746f74616c0474696d650204686f7374085f5f6e616d655f5f000b7261746528785b356d",
+    "5d29040576616c75650c0100000004686f73741801000000085f5f6e616d655f5f18010000000474",
+    "696d650d0100000000000000",
+];
+
+/// A frontend and a datanode on different builds exchange this encoding during a rolling upgrade:
+/// a version 1 payload decodes with millisecond inputs, and the current encoding keeps a finer unit.
+#[test]
+fn fused_series_decodes_a_version_1_payload_and_keeps_input_time_units() {
+    let hex = RATE_TREE_V1_ENVELOPE.concat();
+    let v1 = (0..hex.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(1u32.to_le_bytes(), v1[..4]);
+    let expected = fused(rate_tree());
+    let decoded = FusedSeries::deserialize(&v1).unwrap();
+    assert_eq!(decoded.tree(), expected.tree());
+    assert_eq!(decoded.binding(), expected.binding());
+    assert_eq!(decoded.schema(), expected.schema());
+
+    let nanos = NativeTree::try_new(
+        rate_tree()
+            .root()
+            .with_input_time_units(&[RawTimeUnit::Nanosecond]),
+    )
+    .unwrap();
+    let node = fused(nanos);
+    let decoded = FusedSeries::deserialize(&node.serialize().unwrap()).unwrap();
+    assert_eq!(
+        decoded.tree().root().inputs()[0].time_unit,
+        RawTimeUnit::Nanosecond
+    );
+    assert_eq!(decoded.tree(), node.tree());
 }
 
 /// The `SeriesFrame` node of [`rate_tree`] declaring `tags` as its labels.
@@ -2693,11 +2735,12 @@ fn mutate_envelope_payload(
     bytes: &[u8],
     mutate: impl FnOnce(&mut super::FusedSeriesPayload),
 ) -> Vec<u8> {
-    let (mut payload, remainder) =
-        postcard::take_from_bytes::<super::FusedSeriesPayload>(&bytes[8..]).unwrap();
+    let ((mut payload, time_units), remainder) =
+        postcard::take_from_bytes::<(super::FusedSeriesPayload, Vec<RawTimeUnit>)>(&bytes[8..])
+            .unwrap();
     assert!(remainder.is_empty());
     mutate(&mut payload);
-    let changed = postcard::to_stdvec(&payload).unwrap();
+    let changed = postcard::to_stdvec(&(payload, time_units)).unwrap();
     let mut result = Vec::with_capacity(8 + changed.len());
     result.extend(super::FUSED_SERIES_ENVELOPE_VERSION.to_le_bytes());
     result.extend((changed.len() as u32).to_le_bytes());

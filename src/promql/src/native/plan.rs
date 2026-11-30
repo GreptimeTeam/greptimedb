@@ -655,6 +655,10 @@ pub struct BoundInput {
     pub ordering: SeriesOrdering,
     /// The unit of the timestamps a raw input hands over. Evaluated and state inputs are on a
     /// millisecond grid.
+    ///
+    /// Not part of the tree's encoding: `FusedSeries` carries the units beside the tree, so a tree
+    /// encoded before the unit existed still decodes.
+    #[serde(skip)]
     pub time_unit: RawTimeUnit,
 }
 
@@ -1091,6 +1095,27 @@ impl NativeNode {
                 expr.children()
                     .into_iter()
                     .map(|child| child.with_input_time_units(units))
+                    .collect(),
+            ),
+        };
+        NativeNode {
+            expr,
+            output: self.output.clone(),
+        }
+    }
+
+    /// This node with the time units of its input leaves taken from `units` in [`Self::inputs`]
+    /// order; a leaf `units` does not reach keeps its unit.
+    pub fn with_leaf_time_units(&self, units: &mut dyn Iterator<Item = RawTimeUnit>) -> NativeNode {
+        let expr = match &self.expr {
+            NativeExpr::Input(input) => NativeExpr::Input(BoundInput {
+                time_unit: units.next().unwrap_or(input.time_unit),
+                ..input.clone()
+            }),
+            expr => expr.with_children(
+                expr.children()
+                    .into_iter()
+                    .map(|child| child.with_leaf_time_units(units))
                     .collect(),
             ),
         };
