@@ -131,6 +131,27 @@ pub async fn compact_table(e: &Pool<MySql>, table_name: &Ident) -> Result<()> {
     Ok(())
 }
 
+/// Compacts `table_name` with the strict-window mode, which rewrites even a lone file.
+///
+/// A merge is refused while a participant still holds an SST another region created, and a split
+/// hands the parent's files to its children unchanged; this is what materialises them again.
+pub async fn compact_table_strict_window(e: &Pool<MySql>, table_name: &Ident) -> Result<()> {
+    let sql = format!(
+        "admin compact_table(\"{}\", \"strict_window\", \"window=3600\")",
+        table_name
+    );
+    let result = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+        .execute(e)
+        .await
+        .context(error::ExecuteQuerySnafu { sql })?;
+    info!(
+        "Strict-window compact table: {}\n\nResult: {result:?}\n\n",
+        table_name
+    );
+
+    Ok(())
+}
+
 pub const GT_FUZZ_INPUT_MAX_ROWS: &str = "GT_FUZZ_INPUT_MAX_ROWS";
 pub const GT_FUZZ_INPUT_MAX_TABLES: &str = "GT_FUZZ_INPUT_MAX_TABLES";
 pub const GT_FUZZ_INPUT_MAX_COLUMNS: &str = "GT_FUZZ_INPUT_MAX_COLUMNS";

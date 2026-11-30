@@ -55,8 +55,9 @@ use tests_fuzz::utils::csv_dump_writer::{CsvDumpMetadata, CsvDumpSession};
 use tests_fuzz::utils::retry::retry_with_backoff;
 use tests_fuzz::utils::sql_dump_writer::SqlDumpSession;
 use tests_fuzz::utils::{
-    Connections, get_fuzz_override, get_gt_fuzz_input_max_alter_actions,
-    get_gt_fuzz_input_max_tables, init_greptime_connections_via_env,
+    Connections, compact_table_strict_window, get_fuzz_override,
+    get_gt_fuzz_input_max_alter_actions, get_gt_fuzz_input_max_tables,
+    init_greptime_connections_via_env,
 };
 use tests_fuzz::validator::row::count_values;
 use tokio::sync::{mpsc, oneshot};
@@ -569,6 +570,10 @@ async fn execute_repartition_metric_table(ctx: FuzzContext, input: FuzzInput) ->
         let repartition_expr = repartition_operation(&physical_table_ctx, &mut rng)?;
         let translator = RepartitionExprTranslator;
         let sql = translator.translate(&repartition_expr)?;
+        // Logical tables share the physical table's regions, so compacting it covers the merge.
+        if matches!(repartition_expr, RepartitionExpr::Merge(_)) {
+            compact_table_strict_window(&ctx.greptime, &physical_table_ctx.name).await?;
+        }
         info!("Repartition sql: {sql}");
         let started_at_ms = current_time_millis();
         let now = Instant::now();
