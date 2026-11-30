@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 use super::tests::{Backend, store};
 use super::{HeadStore, NodeIdentity, ObjectStoreElection};
+use crate::election::LeaderChangeMessage;
 
 /// Shares the simulated namespace and clock between metasrv processes.
 pub struct ElectionFixture {
@@ -46,6 +47,26 @@ impl ElectionFixture {
             NodeIdentity::new(addr.into()),
             move || i128::from(wall_ns.load(Ordering::Relaxed)),
         ))
+    }
+
+    /// Makes a process with a small event buffer for testing lagged consumers.
+    pub fn election_with_event_capacity(
+        &self,
+        addr: impl Into<String>,
+        event_capacity: usize,
+    ) -> Arc<ObjectStoreElection> {
+        let wall_ns = self.wall_ns.clone();
+        Arc::new(ObjectStoreElection::new_for_test_with_capacity(
+            self.store.clone(),
+            NodeIdentity::new(addr.into()),
+            move || i128::from(wall_ns.load(Ordering::Relaxed)),
+            event_capacity,
+        ))
+    }
+
+    /// Replays a captured event without changing the local lease.
+    pub fn replay_event(&self, election: &ObjectStoreElection, event: LeaderChangeMessage) {
+        election.send_event_for_test(event);
     }
 
     /// Advances the wall clock to an offset from the current Head's storage timestamp.

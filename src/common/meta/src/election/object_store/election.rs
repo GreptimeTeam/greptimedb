@@ -26,7 +26,10 @@ use tokio::time::{sleep, sleep_until};
 
 use super::authority::{CLOCK_GUARD, LEASE};
 use super::{Authority, AuthorityStatus, FencingToken, HeadStore, NodeIdentity, TakeoverOutcome};
-use crate::election::{Election, LeaderChangeMessage, LeaderKey, LeaderValue, MetasrvNodeInfo};
+use crate::election::{
+    Election, LeaderChangeMessage, LeaderKey, LeaderTerm, LeaderTermGate, LeaderValue,
+    MetasrvNodeInfo,
+};
 use crate::error::{self, Result};
 
 /// Election and discovery for one metasrv process sharing one Authority writer.
@@ -41,11 +44,22 @@ pub struct ObjectStoreElection {
 
 struct Terms {
     active: Option<Term>,
+    require_readiness: bool,
     events: Option<Sender<LeaderChangeMessage>>,
+}
+
+impl Terms {
+    fn subscribe(&self) -> Receiver<LeaderChangeMessage> {
+        self.events
+            .as_ref()
+            .map_or_else(|| broadcast::channel(1).1, Sender::subscribe)
+    }
 }
 
 struct Term {
     token: FencingToken,
+    id: LeaderTerm,
+    ready: bool,
     key: Arc<dyn LeaderKey>,
     infancy: bool,
 }
@@ -54,7 +68,7 @@ struct Term {
 struct ObjectStoreLeaderKey {
     name: String,
     key: String,
-    epoch: u64,
+    term: LeaderTerm,
 }
 
 impl LeaderKey for ObjectStoreLeaderKey {
@@ -66,8 +80,12 @@ impl LeaderKey for ObjectStoreLeaderKey {
         self.key.as_bytes()
     }
 
+    fn term(&self) -> Option<LeaderTerm> {
+        Some(self.term)
+    }
+
     fn revision(&self) -> i64 {
-        self.epoch as i64
+        self.term.epoch as i64
     }
 
     fn lease_id(&self) -> i64 {
@@ -79,17 +97,23 @@ impl ObjectStoreElection {
     /// Creates an election for the identity generated once at process startup.
     pub fn new(store: Arc<HeadStore>, identity: NodeIdentity) -> Self {
         let authority = Authority::new(store.clone(), identity.clone());
-        Self::with_authority(store, identity, authority)
+        Self::with_authority(store, identity, authority, 100)
     }
 
-    fn with_authority(store: Arc<HeadStore>, identity: NodeIdentity, authority: Authority) -> Self {
-        let (events, _) = broadcast::channel(100);
+    fn with_authority(
+        store: Arc<HeadStore>,
+        identity: NodeIdentity,
+        authority: Authority,
+        event_capacity: usize,
+    ) -> Self {
+        let (events, _) = broadcast::channel(event_capacity);
         Self {
             authority,
             identity,
             store,
             terms: Mutex::new(Terms {
                 active: None,
+                require_readiness: false,
                 events: Some(events),
             }),
             campaign: tokio::sync::Mutex::new(()),
@@ -103,9 +127,24 @@ impl ObjectStoreElection {
         identity: NodeIdentity,
         wall_now_ns: impl Fn() -> i128 + Send + Sync + 'static,
     ) -> Self {
+        Self::new_for_test_with_capacity(store, identity, wall_now_ns, 100)
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub(super) fn new_for_test_with_capacity(
+        store: Arc<HeadStore>,
+        identity: NodeIdentity,
+        wall_now_ns: impl Fn() -> i128 + Send + Sync + 'static,
+        event_capacity: usize,
+    ) -> Self {
         let authority =
             Authority::new_for_election_test(store.clone(), identity.clone(), wall_now_ns);
-        Self::with_authority(store, identity, authority)
+        Self::with_authority(store, identity, authority, event_capacity)
+    }
+
+    #[cfg(feature = "testing")]
+    pub(super) fn send_event_for_test(&self, message: LeaderChangeMessage) {
+        self.terms().events.as_ref().unwrap().send(message).unwrap();
     }
 
     /// Stops local leadership and discovery, waits for active drivers and closes
@@ -122,7 +161,10 @@ impl ObjectStoreElection {
     }
 
     fn with_live_term<T>(&self, f: impl FnOnce(&mut Term) -> T) -> Option<T> {
-        let mut terms = self.terms();
+        self.with_active_lease(&mut self.terms(), f)
+    }
+
+    fn with_active_lease<T>(&self, terms: &mut Terms, f: impl FnOnce(&mut Term) -> T) -> Option<T> {
         let term = terms.active.as_mut()?;
         self.authority.with_status(|status| match status {
             AuthorityStatus::Leader { epoch, .. } if epoch == term.token.epoch() => Some(f(term)),
@@ -140,10 +182,14 @@ impl ObjectStoreElection {
             if current != epoch || terms.active.is_some() {
                 return None;
             }
+            let id = LeaderTerm {
+                incarnation_id: self.identity.incarnation_id,
+                epoch,
+            };
             let key: Arc<dyn LeaderKey> = Arc::new(ObjectStoreLeaderKey {
                 name: self.store.head_path.clone(),
-                key: format!("{}:{epoch}", self.identity.incarnation_id),
-                epoch,
+                key: format!("{}:{epoch}", id.incarnation_id),
+                term: id,
             });
             let _ = terms
                 .events
@@ -151,8 +197,11 @@ impl ObjectStoreElection {
                 .send(LeaderChangeMessage::Elected(key.clone()));
             terms.active = Some(Term {
                 token,
+                id,
+                ready: !terms.require_readiness,
                 key,
-                infancy: true,
+                // Metasrv already resets its caches in the readiness flow.
+                infancy: !terms.require_readiness,
             });
             Some(PublishedTerm {
                 election: self,
@@ -249,12 +298,61 @@ impl Drop for PublishedTerm<'_> {
     }
 }
 
+impl LeaderTermGate for ObjectStoreElection {
+    fn require_readiness(&self) {
+        let mut terms = self.terms();
+        if !terms.require_readiness {
+            terms.require_readiness = true;
+            if let Some(term) = &mut terms.active {
+                term.ready = false;
+                term.infancy = false;
+            }
+        }
+    }
+
+    fn current_term(&self) -> Option<LeaderTerm> {
+        self.with_live_term(|term| term.id)
+    }
+
+    fn subscribe_with_current_term(&self) -> (Receiver<LeaderChangeMessage>, Option<LeaderTerm>) {
+        let mut terms = self.terms();
+        let events = terms.subscribe();
+        let current = self.with_active_lease(&mut terms, |term| term.id);
+        (events, current)
+    }
+
+    fn mark_ready(&self, id: LeaderTerm) -> bool {
+        self.with_live_term(|term| {
+            if term.id == id {
+                term.ready = true;
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false)
+    }
+
+    fn clear_readiness(&self) {
+        let mut terms = self.terms();
+        if terms.require_readiness
+            && let Some(term) = &mut terms.active
+        {
+            term.ready = false;
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl Election for ObjectStoreElection {
     type Leader = LeaderValue;
 
     fn is_leader(&self) -> bool {
-        self.with_live_term(|_| ()).is_some()
+        self.with_live_term(|term| term.ready).unwrap_or(false)
+    }
+
+    fn leader_term_gate(&self) -> Option<&dyn LeaderTermGate> {
+        Some(self)
     }
 
     fn in_leader_infancy(&self) -> bool {
@@ -331,9 +429,6 @@ impl Election for ObjectStoreElection {
     }
 
     fn subscribe_leader_change(&self) -> Receiver<LeaderChangeMessage> {
-        self.terms()
-            .events
-            .as_ref()
-            .map_or_else(|| broadcast::channel(1).1, Sender::subscribe)
+        self.terms().subscribe()
     }
 }

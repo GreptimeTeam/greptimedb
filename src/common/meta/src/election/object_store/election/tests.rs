@@ -502,3 +502,35 @@ async fn test_dropping_an_unread_takeover_reply_retires_the_epoch() {
     no_event(&mut events);
     election.shutdown().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn test_readiness_matches_the_full_live_term() {
+    let fixture = Fixture::new().await;
+    let election = fixture.node("a");
+    let gate = election.leader_term_gate().unwrap();
+    gate.require_readiness();
+    let mut events = election.subscribe_leader_change();
+    let driver = campaign(&election);
+    let key = elected(&mut events).await;
+    let term = key.term().unwrap();
+    assert_eq!(gate.current_term(), Some(term));
+    assert!(!election.is_leader());
+    assert!(!gate.mark_ready(crate::election::LeaderTerm {
+        incarnation_id: uuid::Uuid::new_v4(),
+        ..term
+    }));
+    assert!(!gate.mark_ready(crate::election::LeaderTerm {
+        epoch: term.epoch + (1 << 63),
+        ..term
+    }));
+    assert!(!election.is_leader());
+    assert!(gate.mark_ready(term));
+    assert!(election.is_leader());
+    assert!(!election.in_leader_infancy());
+
+    advance(Duration::from_secs(10)).await;
+    assert!(!election.is_leader());
+    assert!(!gate.mark_ready(term));
+    step_down(&mut events, &key).await;
+    stop(&election, driver).await;
+}

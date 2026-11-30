@@ -47,6 +47,9 @@ pub(crate) struct Data {
     pub(crate) candidate_deletes: usize,
     pub(crate) candidate_delete_conflicts: usize,
     pub(crate) candidate_lists: usize,
+    pub(crate) candidate_reads: Vec<String>,
+    pause_candidate_list: Option<DeferredRead>,
+    pause_candidate_reads: HashMap<String, DeferredRead>,
     pub(crate) candidate_write_error: Option<Error>,
     pub(crate) fail_candidate_list: bool,
     pub(crate) pause_candidate_write: Option<DeferredRead>,
@@ -163,6 +166,22 @@ impl Backend {
     pub(crate) fn with_conditional_delete(mut self) -> Self {
         self.capability.delete_with_if_match = true;
         self
+    }
+
+    pub(crate) fn pause_candidate_list(&self) -> DeferredRead {
+        let gate = DeferredRead::new();
+        self.data.lock().unwrap().pause_candidate_list = Some(gate.clone());
+        gate
+    }
+
+    pub(crate) fn pause_candidate_read(&self, path: &str) -> DeferredRead {
+        let gate = DeferredRead::new();
+        self.data
+            .lock()
+            .unwrap()
+            .pause_candidate_reads
+            .insert(path.into(), gate.clone());
+        gate
     }
 
     pub(crate) fn pause_candidate_write(&self) -> DeferredRead {
@@ -306,27 +325,41 @@ impl Service for Backend {
             if data.fail == Some("list") {
                 return Err(denied());
             }
-            return Ok(TestLister(Vec::new().into_iter()));
+            return Ok(TestLister {
+                entries: Vec::new().into_iter(),
+                pause: None,
+            });
         }
         data.candidate_lists += 1;
         if data.fail_candidate_list {
             return Err(denied());
         }
-        let entries = data
+        let mut entries = data
             .objects
             .iter()
             .filter(|(key, _)| key.starts_with(path))
             .map(|(key, (_, metadata))| oio::Entry::new(key, metadata.clone()))
             .collect::<Vec<_>>();
-        Ok(TestLister(entries.into_iter()))
+        entries.sort_by(|left, right| left.path().cmp(right.path()));
+        Ok(TestLister {
+            entries: entries.into_iter(),
+            pause: data.pause_candidate_list.take(),
+        })
     }
 }
 
-pub(crate) struct TestLister(std::vec::IntoIter<oio::Entry>);
+pub(crate) struct TestLister {
+    entries: std::vec::IntoIter<oio::Entry>,
+    pause: Option<DeferredRead>,
+}
 
 impl oio::List for TestLister {
     async fn next(&mut self) -> Result<Option<oio::Entry>> {
-        Ok(self.0.next())
+        if let Some(gate) = self.pause.take() {
+            gate.arrived.notify_one();
+            gate.release.notified().await;
+        }
+        Ok(self.entries.next())
     }
 }
 
@@ -343,10 +376,17 @@ impl oio::Read for TestReader {
     async fn open(&self, _: BytesRange) -> Result<(RpRead, Box<dyn oio::ReadStreamDyn>)> {
         let action = {
             let mut data = self.data.lock().unwrap();
-            if !is_candidate(&self.path) {
+            if is_candidate(&self.path) {
+                data.candidate_reads.push(self.path.clone());
+                if let Some(gate) = data.pause_candidate_reads.remove(&self.path) {
+                    Some(ReadAction::Pause(gate))
+                } else {
+                    data.read_actions.pop_front()
+                }
+            } else {
                 data.calls.push(Call::Get(Instant::now()));
+                data.read_actions.pop_front()
             }
-            data.read_actions.pop_front()
         };
         let pause_response = match action {
             Some(ReadAction::Pause(gate)) => {

@@ -20,10 +20,11 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use common_telemetry::warn;
+use futures::{StreamExt, stream};
 use object_store::{Entry, Error, ErrorKind, Metadata};
 use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
-use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep, timeout};
+use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep, sleep_until, timeout_at};
 use uuid::Uuid;
 
 use super::HeadStore;
@@ -32,6 +33,8 @@ use crate::error::{self, Result};
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(KEEP_ALIVE_INTERVAL_SECS);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
+const DISCOVERY_CONCURRENCY: usize = 8;
 const INITIAL_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
 
@@ -91,15 +94,36 @@ impl HeadStore {
         &self,
         now: impl Fn() -> i128,
     ) -> Result<Vec<MetasrvNodeInfo>> {
-        let mut candidates = Vec::new();
-        for entry in self.list().await? {
-            if let Some((record, metadata)) = self.read(&entry).await
-                && !expired(&metadata, now())
-            {
-                candidates.push(record.node_info);
+        let deadline = Instant::now() + DISCOVERY_TIMEOUT;
+        let entries = self.list(deadline).await?;
+        let reads = stream::iter(entries.into_iter().enumerate())
+            .map(|(index, entry)| async move { (index, self.read(&entry, deadline).await) })
+            .buffer_unordered(DISCOVERY_CONCURRENCY);
+        tokio::pin!(reads);
+        let timer = sleep_until(deadline);
+        tokio::pin!(timer);
+
+        let mut completed = Vec::new();
+        while Instant::now() < deadline {
+            tokio::select! {
+                biased;
+                _ = &mut timer => break,
+                result = reads.next() => match result {
+                    Some((index, Some((record, metadata)))) if Instant::now() < deadline => {
+                        completed.push((index, record, metadata));
+                    }
+                    Some(_) => {}
+                    None => break,
+                },
             }
         }
-        Ok(candidates)
+        let now = now();
+        completed.sort_unstable_by_key(|(index, _, _)| *index);
+        Ok(completed
+            .into_iter()
+            .filter(|(_, _, metadata)| !expired(metadata, now))
+            .map(|(_, record, _)| record.node_info)
+            .collect())
     }
 
     async fn clean_periodically(&self, now: impl Fn() -> i128) {
@@ -115,7 +139,7 @@ impl HeadStore {
         interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
-            let entries = match self.list().await {
+            let entries = match self.list(Instant::now() + IO_TIMEOUT).await {
                 Ok(entries) => entries,
                 Err(error) => {
                     warn!(error; "Could not list object store election candidates for cleanup");
@@ -124,7 +148,8 @@ impl HeadStore {
             };
 
             for entry in entries {
-                let Some((_, metadata)) = self.read(&entry).await else {
+                let Some((_, metadata)) = self.read(&entry, Instant::now() + IO_TIMEOUT).await
+                else {
                     continue;
                 };
                 // Match the version-first selection of OpenDAL's if_not_changed.
@@ -154,15 +179,15 @@ impl HeadStore {
         }
     }
 
-    async fn list(&self) -> Result<Vec<Entry>> {
-        bounded(self.operator.list(&self.candidate_prefix))
+    async fn list(&self, deadline: Instant) -> Result<Vec<Entry>> {
+        bounded_until(deadline, self.operator.list(&self.candidate_prefix))
             .await
             .context(error::ElectionCandidateStorageSnafu {
                 path: &self.candidate_prefix,
             })
     }
 
-    async fn read(&self, entry: &Entry) -> Option<(CandidateRecord, Metadata)> {
+    async fn read(&self, entry: &Entry, deadline: Instant) -> Option<(CandidateRecord, Metadata)> {
         let path = entry.path();
         if !path.starts_with(&self.candidate_prefix)
             || !entry.metadata().is_file()
@@ -171,7 +196,7 @@ impl HeadStore {
             return None;
         }
 
-        let result = bounded(async {
+        let result = bounded_until(deadline, async {
             let reader = self.operator.reader(path).await?;
             let body = reader.read(..).await?;
             Ok((body, reader.metadata().cloned()))
@@ -223,13 +248,22 @@ fn expired(metadata: &Metadata, now: i128) -> bool {
 async fn bounded<T>(
     operation: impl IntoFuture<Output = object_store::Result<T>>,
 ) -> object_store::Result<T> {
-    timeout(IO_TIMEOUT, operation.into_future())
-        .await
-        .unwrap_or_else(|_| {
-            Err(Error::new(
-                ErrorKind::Unexpected,
-                "candidate storage operation timed out",
-            )
-            .set_temporary())
-        })
+    bounded_until(Instant::now() + IO_TIMEOUT, operation).await
+}
+
+async fn bounded_until<T>(
+    deadline: Instant,
+    operation: impl IntoFuture<Output = object_store::Result<T>>,
+) -> object_store::Result<T> {
+    if Instant::now() < deadline
+        && let Ok(result) = timeout_at(deadline, operation.into_future()).await
+        && Instant::now() < deadline
+    {
+        return result;
+    }
+    Err(Error::new(
+        ErrorKind::Unexpected,
+        "candidate storage operation timed out",
+    )
+    .set_temporary())
 }

@@ -350,3 +350,118 @@ async fn test_candidate_cleanup_requires_a_usable_current_object_condition() {
     assert_eq!(cleaner.all_candidates().await.unwrap().len(), 1);
     stop(&cleaner, registration).await;
 }
+
+async fn publish_candidates(fixture: &Fixture, addresses: &[&str]) {
+    for addr in addresses {
+        let node = fixture.node(addr);
+        let registration = register(&node, node_info(addr, 1));
+        sleep(Duration::from_millis(1)).await;
+        stop(&node, registration).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_candidate_discovery_list_and_get_share_deadline() {
+    let fixture = Fixture::new(Backend::default()).await;
+    publish_candidates(&fixture, &["a", "b", "c"]).await;
+    let reader = fixture.node("reader");
+    let list_gate = fixture.backend.pause_candidate_list();
+    let slow_get = fixture
+        .backend
+        .pause_candidate_read("cluster/candidates/YQ.json");
+    let start = tokio::time::Instant::now();
+    let discovery = tokio::spawn({
+        let reader = reader.clone();
+        async move { reader.all_candidates().await.unwrap() }
+    });
+
+    list_gate.arrived.notified().await;
+    advance(Duration::from_millis(1500)).await;
+    list_gate.release.notify_one();
+    slow_get.arrived.notified().await;
+    let candidates = discovery.await.unwrap();
+    assert_eq!(start.elapsed(), Duration::from_secs(2));
+    assert_eq!(
+        candidates
+            .iter()
+            .map(|info| info.addr.as_str())
+            .collect::<Vec<_>>(),
+        ["b", "c"]
+    );
+    reader.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_candidate_discovery_list_timeout_issues_no_get() {
+    let fixture = Fixture::new(Backend::default()).await;
+    publish_candidates(&fixture, &["a"]).await;
+    let reader = fixture.node("reader");
+    let list_gate = fixture.backend.pause_candidate_list();
+    let start = tokio::time::Instant::now();
+    let discovery = tokio::spawn({
+        let reader = reader.clone();
+        async move { reader.all_candidates().await }
+    });
+
+    list_gate.arrived.notified().await;
+    assert!(matches!(
+        discovery.await.unwrap(),
+        Err(Error::ElectionCandidateStorage { .. })
+    ));
+    assert_eq!(start.elapsed(), Duration::from_secs(2));
+    assert!(
+        fixture
+            .backend
+            .data
+            .lock()
+            .unwrap()
+            .candidate_reads
+            .is_empty()
+    );
+    reader.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_candidate_discovery_limits_gets_and_returns_list_order() {
+    use base64::Engine;
+
+    let fixture = Fixture::new(Backend::default()).await;
+    let addresses = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
+    publish_candidates(&fixture, &addresses).await;
+    let gates = addresses.map(|addr| {
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(addr);
+        fixture
+            .backend
+            .pause_candidate_read(&format!("cluster/candidates/{encoded}.json"))
+    });
+    let reader = fixture.node("reader");
+    let discovery = tokio::spawn({
+        let reader = reader.clone();
+        async move { reader.all_candidates().await.unwrap() }
+    });
+
+    for gate in &gates[..8] {
+        tokio::time::timeout(Duration::from_millis(100), gate.arrived.notified())
+            .await
+            .expect("eight GETs can run concurrently");
+    }
+    assert_eq!(
+        fixture.backend.data.lock().unwrap().candidate_reads.len(),
+        8
+    );
+    gates[7].release.notify_one();
+    gates[8].arrived.notified().await;
+    for gate in gates[..7].iter().rev().chain([&gates[8]]) {
+        gate.release.notify_one();
+        sleep(Duration::from_millis(1)).await;
+    }
+    let result = discovery.await.unwrap();
+    assert_eq!(
+        result
+            .iter()
+            .map(|info| info.addr.as_str())
+            .collect::<Vec<_>>(),
+        addresses
+    );
+    reader.shutdown().await;
+}

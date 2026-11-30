@@ -33,8 +33,8 @@ use common_meta::ddl_manager::DdlManagerRef;
 use common_meta::distributed_time_constants::{
     self, BASE_HEARTBEAT_INTERVAL, default_distributed_time_constants, frontend_heartbeat_interval,
 };
-use common_meta::election::LeaderChangeMessage;
 pub use common_meta::election::{ElectionRef, MetasrvNodeInfo};
+use common_meta::election::{LeaderChangeMessage, LeaderTerm, LeaderTermGate};
 use common_meta::key::TableMetadataManagerRef;
 use common_meta::key::runtime_switch::RuntimeSwitchManagerRef;
 use common_meta::kv_backend::{KvBackendRef, ResettableKvBackend, ResettableKvBackendRef};
@@ -63,7 +63,7 @@ use servers::http::HttpOptions;
 use servers::tls::TlsOption;
 use snafu::{OptionExt, ResultExt};
 use store_api::storage::RegionId;
-use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::broadcast::{Receiver, error::RecvError};
 
 use crate::cluster::MetaPeerClientRef;
 use crate::discovery;
@@ -549,6 +549,87 @@ pub struct MetaStateHandler {
 }
 
 impl MetaStateHandler {
+    async fn follow_leader_terms(
+        &self,
+        gate: &dyn LeaderTermGate,
+        in_memory: &ResettableKvBackendRef,
+        mut events: Receiver<LeaderChangeMessage>,
+        initial_term: Option<LeaderTerm>,
+    ) {
+        let mut started = None;
+        if let Some(term) = initial_term {
+            self.start_term(gate, in_memory, &mut started, term).await;
+        }
+
+        loop {
+            match events.recv().await {
+                Ok(LeaderChangeMessage::Elected(key)) => {
+                    if let Some(term) = key.term() {
+                        self.start_term(gate, in_memory, &mut started, term).await;
+                    }
+                }
+                Ok(LeaderChangeMessage::StepDown(key)) => {
+                    if key.term().is_some_and(|term| started == Some(term)) {
+                        self.stop_term(gate, in_memory, &mut started).await;
+                    }
+                }
+                Err(RecvError::Lagged(skipped)) => {
+                    warn!(skipped, "Resynchronizing after missed leader changes");
+                    self.stop_term(gate, in_memory, &mut started).await;
+                    // Subscribe first so transitions racing the snapshot will
+                    // still be delivered. Term identity makes duplicates safe.
+                    let (subscription, current) = gate.subscribe_with_current_term();
+                    events = subscription;
+                    if let Some(term) = current {
+                        self.start_term(gate, in_memory, &mut started, term).await;
+                    }
+                }
+                Err(RecvError::Closed) => {
+                    self.stop_term(gate, in_memory, &mut started).await;
+                    return;
+                }
+            }
+        }
+    }
+
+    async fn start_term(
+        &self,
+        gate: &dyn LeaderTermGate,
+        in_memory: &ResettableKvBackendRef,
+        started: &mut Option<LeaderTerm>,
+        term: LeaderTerm,
+    ) {
+        if *started == Some(term) || gate.current_term() != Some(term) {
+            return;
+        }
+        if started.is_some() {
+            self.stop_term(gate, in_memory, started).await;
+        }
+        if gate.current_term() != Some(term) {
+            return;
+        }
+
+        in_memory.reset();
+        self.leader_cached_kv_backend.reset();
+        *started = Some(term);
+        self.on_leader_start().await;
+        gate.mark_ready(term);
+    }
+
+    async fn stop_term(
+        &self,
+        gate: &dyn LeaderTermGate,
+        in_memory: &ResettableKvBackendRef,
+        started: &mut Option<LeaderTerm>,
+    ) {
+        gate.clear_readiness();
+        if started.take().is_some() {
+            in_memory.reset();
+            self.leader_cached_kv_backend.reset();
+            self.on_leader_stop().await;
+        }
+    }
+
     pub async fn on_leader_start(&self) {
         self.state.write().unwrap().next_state(become_leader(false));
 
@@ -674,7 +755,10 @@ impl Metasrv {
             let in_memory = self.in_memory.clone();
             let leader_cached_kv_backend = self.leader_cached_kv_backend.clone();
             let subscribe_manager = self.subscription_manager();
-            let mut rx = election.subscribe_leader_change();
+            let (mut rx, initial_term) = match election.leader_term_gate() {
+                Some(gate) => gate.subscribe_with_current_term(),
+                None => (election.subscribe_leader_change(), None),
+            };
             let greptimedb_telemetry_task = self.greptimedb_telemetry_task.clone();
             greptimedb_telemetry_task
                 .start()
@@ -709,7 +793,17 @@ impl Metasrv {
                 leader_cached_kv_backend: leader_cached_kv_backend.clone(),
                 leadership_change_notifier,
             };
+            let state_election = election.clone();
             let _handle = common_runtime::spawn_global(async move {
+                if let Some(gate) = state_election.leader_term_gate() {
+                    state_handler
+                        .follow_leader_terms(gate, &in_memory, rx, initial_term)
+                        .await;
+                    return;
+                }
+                // The legacy receiver must not keep its own sender alive.
+                drop(state_election);
+
                 loop {
                     match rx.recv().await {
                         Ok(msg) => {
