@@ -164,6 +164,7 @@ fs2 = "0.4"
 fst = "0.4.7"
 futures = "0.3"
 futures-util = "0.3"
+fxhash = "0.2"
 greptime-proto = { git = "https://github.com/GreptimeTeam/greptime-proto.git", rev = "8aa45418597636516410c0c892dbd0269754a02c" }
 hdfs-native = "0.14.6"
 hex = "0.4"
@@ -199,6 +200,8 @@ num_cpus = "1.16"
 # https://github.com/GreptimeTeam/greptimedb/issues/9240
 object_store_opendal = { git = "https://github.com/GreptimeTeam/opendal.git", rev = "c03e56802b47de3ccfc8fe028e59a459b278a0d2" }
 once_cell = "1.18"
+# Same version as `opendal` in src/object-store/Cargo.toml.
+opendal-service-azure-common = "0.59.4"
 opentelemetry-proto = { version = "0.32", features = [
     "gen-tonic",
     "metrics",

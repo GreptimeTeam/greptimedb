@@ -35,7 +35,6 @@ use common_time::timestamp::TimeUnit;
 use crossbeam_utils::atomic::AtomicCell;
 use datafusion_common::ScalarValue;
 use futures::stream::{BoxStream, StreamExt};
-use object_store::ObjectStore;
 use partition::expr::PartitionExpr;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::ManifestVersion;
@@ -71,7 +70,6 @@ use crate::memtable::MemtableId;
 use crate::metrics::manifest_size::RegionManifestSizeMetric;
 use crate::region::version::{VersionControlRef, VersionRef};
 use crate::request::{OnFailure, OptionOutputTx};
-use crate::series_index::{SeriesIndexVersion, SeriesIndexVersionControl};
 use crate::sst::file::{self, FileMeta};
 use crate::sst::file_purger::FilePurgerRef;
 use crate::sst::location::index_file_path;
@@ -150,6 +148,16 @@ impl RegionRoleState {
         }
     }
 
+    /// Returns whether a region in this state is admitted to flush.
+    pub(crate) fn is_flushable(self) -> bool {
+        matches!(
+            self,
+            Self::Leader(RegionLeaderState::Writable)
+                | Self::Leader(RegionLeaderState::Staging)
+                | Self::Leader(RegionLeaderState::Downgrading)
+        )
+    }
+
     /// Returns whether the region is staging or ending staging. A staged edit belongs to the
     /// session too, which only [MitoRegion::in_staging_session] can tell.
     pub(crate) fn in_staging_session(self) -> bool {
@@ -194,10 +202,6 @@ pub struct MitoRegion {
     ///
     /// We MUST update the version control inside the write lock of the region manifest manager.
     pub(crate) version_control: VersionControlRef,
-    /// Snapshot controller for range and series indexes.
-    pub(crate) series_index_version_control: SeriesIndexVersionControl,
-    /// Store containing the region's series indexes.
-    pub(crate) series_index_store: Option<ObjectStore>,
     /// SSTs accessor for this region.
     pub(crate) access_layer: AccessLayerRef,
     /// Context to maintain manifest for this region.
@@ -309,11 +313,6 @@ impl MitoRegion {
         if let Some(metric) = self.stats.metric() {
             metric.deactivate();
         }
-    }
-
-    /// Returns the current immutable series-index snapshot.
-    pub(crate) fn series_index_version(&self) -> Arc<SeriesIndexVersion> {
-        self.series_index_version_control.current()
     }
 
     fn remove_region_metrics(&self) {
@@ -450,12 +449,7 @@ impl MitoRegion {
 
     /// Returns whether the region is flushable.
     pub(crate) fn is_flushable(&self) -> bool {
-        matches!(
-            self.manifest_ctx.state.load(),
-            RegionRoleState::Leader(RegionLeaderState::Writable)
-                | RegionRoleState::Leader(RegionLeaderState::Staging)
-                | RegionRoleState::Leader(RegionLeaderState::Downgrading)
-        )
+        self.manifest_ctx.state.load().is_flushable()
     }
 
     /// Returns whether the region should abort index building.
@@ -846,15 +840,29 @@ impl MitoRegion {
 
     /// Persists the metadata backfilled when the region was opened if the manifest lacks it.
     /// A catchup cannot do it for a region that [awaits its Leader
-    /// lease](ManifestContext::awaits_leader_lease), so the lease that ends the wait does.
-    pub(crate) async fn persist_backfilled_metadata(&self) {
+    /// lease](ManifestContext::awaits_leader_lease), so the worker does once the region is a
+    /// writable leader with its lease. Returns false if it found the region not a writable
+    /// leader with its Leader lease, so it could not tell whether the metadata needs persisting.
+    pub(crate) async fn persist_backfilled_metadata(&self) -> bool {
         let mut manager = self.manifest_ctx.manifest_manager.write().await;
-        let pending = self.persist_backfilled_metadata_locked(&mut manager).await;
+        if !self.may_finish_deferred_lease_work() {
+            return false;
+        }
+        // Checked once: a change the worker starts now cannot commit before the lock is dropped.
+        let pending = self.commit_backfilled_metadata_locked(&mut manager).await;
         // The hook may read the manifest.
         drop(manager);
         if let Some(pending) = pending {
             pending.fire().await;
         }
+        true
+    }
+
+    /// Returns whether the region is a writable leader with its Leader lease, which may run the
+    /// work due once it is one.
+    pub(crate) fn may_finish_deferred_lease_work(&self) -> bool {
+        self.state() == RegionRoleState::Leader(RegionLeaderState::Writable)
+            && !self.manifest_ctx.awaits_leader_lease()
     }
 
     /// Persists the backfilled metadata of a writable leader that may commit, under the
@@ -863,11 +871,18 @@ impl MitoRegion {
         &self,
         manager: &mut RwLockWriteGuard<'_, RegionManifestManager>,
     ) -> Option<PendingManifestHook> {
-        if self.state() != RegionRoleState::Leader(RegionLeaderState::Writable)
-            || self.manifest_ctx.awaits_leader_lease()
-        {
+        if !self.may_finish_deferred_lease_work() {
             return None;
         }
+        self.commit_backfilled_metadata_locked(manager).await
+    }
+
+    /// Commits the backfilled metadata if the manifest lacks it, under the caller's manifest lock,
+    /// without checking the state. Returns the hook to fire after the lock is dropped.
+    async fn commit_backfilled_metadata_locked(
+        &self,
+        manager: &mut RwLockWriteGuard<'_, RegionManifestManager>,
+    ) -> Option<PendingManifestHook> {
         // Persist backfilled metadata if manifest is missing fields (e.g., partition_expr).
         // Only the metadata and the format are kept, so the memtables of the version are not
         // pinned across the write below.
@@ -1502,6 +1517,16 @@ pub(crate) struct LeaderLeasePromotion {
     /// How long the region awaited its Leader lease, if this lease ended the wait, as
     /// [ManifestContext::record_leader_lease] returns it.
     pub(crate) ended_wait: Option<Duration>,
+    /// The state the promotion replaced, None if it left the state unchanged.
+    pub(crate) replaced: Option<RegionRoleState>,
+}
+
+/// What [ManifestContext::promote_unless_reload_pending] did.
+struct Promotion {
+    /// Whether it promoted the region; see the function.
+    promoted: bool,
+    /// The state the promotion replaced, as [ManifestContext::set_role] returns it.
+    replaced: Option<RegionRoleState>,
 }
 
 /// Context to update the region manifest.
@@ -1513,6 +1538,9 @@ pub(crate) struct ManifestContext {
     /// commits through [`commit_staged_locked`](Self::commit_staged_locked)) so they produce a
     /// [`PendingManifestHook`].
     pub(crate) manifest_manager: tokio::sync::RwLock<RegionManifestManager>,
+    /// Whether [`Self::manifest_manager`] publishes the manifest by conditional create, which is
+    /// fixed when the manager is opened.
+    conditional_publication: bool,
     /// The state of the region. The region checks the state before updating
     /// manifest.
     state: AtomicCell<RegionRoleState>,
@@ -1543,6 +1571,9 @@ pub(crate) struct ManifestContext {
     staging_partition_info: Mutex<Option<StagingPartitionInfo>>,
     /// Optional region hook for observing manifest mutations.
     hook: Option<RegionHookRef>,
+    /// Notifications that the region became writable sent to its worker.
+    #[cfg(test)]
+    pub(crate) writable_notifications: std::sync::atomic::AtomicUsize,
 }
 
 impl ManifestContext {
@@ -1553,6 +1584,7 @@ impl ManifestContext {
         node_lease: Arc<NodeLease>,
     ) -> Self {
         ManifestContext {
+            conditional_publication: manager.is_conditional_publication(),
             manifest_manager: tokio::sync::RwLock::new(manager),
             state: AtomicCell::new(state),
             promotion_fence: Mutex::new(PromotionFence {
@@ -1567,6 +1599,8 @@ impl ManifestContext {
             node_lease,
             staging_partition_info: Mutex::new(None),
             hook,
+            #[cfg(test)]
+            writable_notifications: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -1857,6 +1891,16 @@ impl ManifestContext {
                 && manifest.pending_tails.is_empty(),
             RegionBusySnafu { region_id }
         );
+        // A competing merge may replace inputs without advancing the watermark.
+        for id in &edit.series_indexes_to_remove {
+            ensure!(
+                manifest
+                    .series_indexes
+                    .get(&id.file_id())
+                    .is_some_and(|file| file.file_id() == *id),
+                RegionBusySnafu { region_id }
+            );
+        }
         let mut current = HashMap::<i64, u64>::new();
         for w in manifest
             .series_indexes
@@ -2046,6 +2090,19 @@ impl ManifestContext {
         if !manager.is_conditional_publication() {
             return Ok(None);
         }
+        self.commit_catchup_locked(&mut manager, RegionEdit::default())
+            .await
+            .map(Some)
+    }
+
+    /// Commits the catchup of a region whose manifest is published conditionally as
+    /// [Self::commit_catchup] does, with `edit` and under the caller's manifest write lock. The
+    /// caller decides whether the region's worker applies `edit` to the region's version.
+    pub(crate) async fn commit_catchup_locked(
+        &self,
+        manager: &mut RegionManifestManager,
+        edit: RegionEdit,
+    ) -> Result<PendingManifestHook> {
         let region_id = manager.manifest().metadata.region_id;
         let state = self.state.load();
         ensure!(
@@ -2059,8 +2116,7 @@ impl ManifestContext {
         ensure!(!self.is_reload_pending(), RegionBusySnafu { region_id });
         // A stop marks the region before it waits for this lock to stop the manager.
         ensure!(!self.is_stopped(), RegionStoppedSnafu { region_id });
-        let action_list =
-            RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit::default()));
+        let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit));
         let action_list_for_hook = self.hook.as_ref().map(|_| action_list.clone());
         let version = manager
             .update_with_verification(action_list, false, false, || true)
@@ -2072,7 +2128,7 @@ impl ManifestContext {
             self.hook.clone(),
             false,
         );
-        Ok(Some(pending))
+        Ok(pending)
     }
 
     /// Performs a manifest write under a caller-held write lock and returns a
@@ -2171,10 +2227,9 @@ impl ManifestContext {
         commit: impl AsyncFnOnce(&mut RegionManifestManager) -> Result<T>,
     ) -> Result<T> {
         let region_id = manager.manifest().metadata.region_id;
-        let result = if manager.is_conditional_publication() && self.is_leader_lease_expired() {
-            RegionLeaseExpiredSnafu { region_id }.fail()
-        } else {
-            commit(manager).await
+        let result = match self.ensure_commit_deadline(manager) {
+            Ok(()) => commit(manager).await,
+            Err(error) => Err(error),
         };
         if let Err(e) = &result {
             error!(e; "Failed to update manifest, region_id: {}", region_id);
@@ -2183,6 +2238,17 @@ impl ManifestContext {
             }
         }
         result
+    }
+
+    /// Checks the leader deadline for a conditionally published manifest.
+    pub(crate) fn ensure_commit_deadline(&self, manager: &RegionManifestManager) -> Result<()> {
+        ensure!(
+            !manager.is_conditional_publication() || !self.is_leader_lease_expired(),
+            RegionLeaseExpiredSnafu {
+                region_id: manager.manifest().metadata.region_id
+            }
+        );
+        Ok(())
     }
 
     /// Returns whether a commit, once written, checks that no checkpoint covers its version: a
@@ -2216,6 +2282,12 @@ impl ManifestContext {
     /// Returns whether the region waits for a reload, see [Self::fence_for_reload].
     pub(crate) fn is_reload_pending(&self) -> bool {
         self.promotion_fence.lock().unwrap().reload_pending
+    }
+
+    /// Returns whether a catchup runs on this instance, see [Self::begin_catchup]. An instance a
+    /// catchup replaced keeps the flag set, so it is read on the registered instance.
+    pub(crate) fn is_catching_up(&self) -> bool {
+        self.promotion_fence.lock().unwrap().catching_up
     }
 
     /// Ignores the promotions issued before now. The worker calls it on a reloaded instance, and
@@ -2382,6 +2454,7 @@ impl ManifestContext {
             return LeaderLeasePromotion {
                 promoted: true,
                 ended_wait: None,
+                replaced: None,
             };
         }
         let fence = self.promotion_fence.lock().unwrap();
@@ -2389,12 +2462,15 @@ impl ManifestContext {
             return LeaderLeasePromotion {
                 promoted: false,
                 ended_wait: None,
+                replaced: None,
             };
         }
         let ended_wait = self.record_leader_lease(issued_at);
+        let promotion = self.promote_unless_reload_pending(&fence, region_id, false);
         LeaderLeasePromotion {
-            promoted: self.promote_unless_reload_pending(&fence, region_id, false),
+            promoted: promotion.promoted,
             ended_wait,
+            replaced: promotion.replaced,
         }
     }
 
@@ -2404,6 +2480,7 @@ impl ManifestContext {
         let mut fence = self.promotion_fence.lock().unwrap();
         fence.catching_up = false;
         self.promote_unless_reload_pending(&fence, region_id, true)
+            .promoted
     }
 
     /// Returns whether the region was stopped, so no catchup promotes it.
@@ -2491,17 +2568,22 @@ impl ManifestContext {
         fence: &PromotionFence,
         region_id: RegionId,
         by_catchup: bool,
-    ) -> bool {
+    ) -> Promotion {
         if fence.reload_pending || fence.stopped {
-            return false;
+            return Promotion {
+                promoted: false,
+                replaced: None,
+            };
         }
         if by_catchup {
             // Before the role, so a lease that finds the region writable compares with it.
             self.catchup_promoted_at
                 .store(lease_nanos(Instant::now()).max(1), Ordering::Relaxed);
         }
-        self.set_role(RegionRole::Leader, region_id);
-        true
+        Promotion {
+            promoted: true,
+            replaced: self.set_role(RegionRole::Leader, region_id),
+        }
     }
 
     /// Counts an applied Leader lease (or StagingLeader lease, on a node whose writes need a lease)
@@ -2763,6 +2845,11 @@ impl ManifestContext {
                 }
             }
         }
+    }
+
+    /// Returns whether the region publishes its manifest by conditional create.
+    pub(crate) fn is_conditional_publication(&self) -> bool {
+        self.conditional_publication
     }
 
     /// Returns the normal manifest of the region.
@@ -3330,8 +3417,6 @@ mod tests {
             region_id: metadata.region_id,
             compaction_state: Default::default(),
             version_control,
-            series_index_version_control: Default::default(),
-            series_index_store: None,
             access_layer: env.access_layer.clone(),
             manifest_ctx,
             file_purger: crate::test_util::new_noop_file_purger(),
@@ -3612,11 +3697,12 @@ mod tests {
             |r| r.manifest_ctx.demote_candidate(r.region_id),
             // What a catchup's promotion does under the lock.
             |fence| {
-                assert!(region.manifest_ctx.promote_unless_reload_pending(
-                    fence,
-                    region.region_id,
-                    true
-                ))
+                assert!(
+                    region
+                        .manifest_ctx
+                        .promote_unless_reload_pending(fence, region.region_id, true)
+                        .promoted
+                )
             },
         );
         assert_eq!(demoted, None);
@@ -4497,8 +4583,6 @@ mod tests {
             region_id: metadata.region_id,
             compaction_state: Default::default(),
             version_control,
-            series_index_version_control: Default::default(),
-            series_index_store: None,
             access_layer,
             manifest_ctx: manifest_ctx.clone(),
             file_purger: crate::test_util::new_noop_file_purger(),

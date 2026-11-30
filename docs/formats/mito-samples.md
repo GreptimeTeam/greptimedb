@@ -31,52 +31,21 @@ An artifact written before exact identity has the same version number and record
 only `(table_id, tsid)`, a hash; it can be structurally valid and perfectly ordered
 while two distinct series were merged. Nothing in such an artifact proves
 otherwise, so a manifest without the `identity_encoding` discriminator is
-rejected, and its artifact rebuilt from SSTs; there is no dual reader. The same
+rejected when opened. The same
 applies to an artifact of the earlier layout of this format, whose keys sat inside
 the block descriptors: its `identity_encoding` value is the older
 `exact-sparse-key`, so it is refused when the manifest is opened rather than when a
 part is first read. It shares artifact conventions with
 [Narthex series-index format](mito-series.md).
 
-Samples store nullable Float64 fields, timestamps, sequences, and operation types
-in single-series blocks bounded by rows and decoded bytes.
+Samples store nullable Float64 and native histogram fields, timestamps, sequences,
+and operation types in single-series blocks bounded by rows and decoded bytes.
 
 ## Artifact manifest
 
-The catalog identifier is `columnar-samples`. Its file and manifest version is 1,
-independent of the series format's version and both formats' codec identifiers.
-Existing `parquet` and `columnar-series` identifiers keep their meaning.
-
-An artifact is derived either from one immutable source SST (legacy) or from
-a bounded group of snapshot SSTs contributing to one UTC day. It owns
-these objects:
-
-```text
-<region_id>/samples/<generation>/manifest.json
-<region_id>/samples/<generation>/part-0.samples
-<region_id>/samples/<generation>/part-1.samples
-...
-```
-
-Daily catalog entries add `source_file_ids` (the complete, sorted source SST
-set) and `window` (signed UTC day number since the Unix epoch). Missing fields
-retain legacy whole-SST semantics. The catalog key and manifest owner ID for a
-daily artifact are its unique generation ID, not an individual source SST.
-Each source group is merged once and rows are routed to nonempty days; sequence numbers, deletion markers,
-and duplicate versions are preserved. Blocks and parts retain their existing
-size bounds. An SST crossing midnight contributes to multiple artifacts.
-
-Publication uses the existing atomic samples catalog, which also commits series
-and range indexes. Readers pin each generation once. A grouped artifact is
-ineligible if any source SST is absent from the query's data snapshot; exact
-sequence-range or SST-sequence-pruned scans fall back to the existing path.
-Maintenance retains complete visible groups and groups only uncovered sources,
-with at most 64 sources per merge. One anchor entry per group records `source_windows`, the
-actual populated days for every source in its group. Other daily entries share
-the same ordered source set without repeating the coverage map. Coverage checks use this
-record rather than enumerating the timestamp span. Earlier daily entries without
-this record require rebuilding. Publication commits all days together; retired
-objects remain pinned until readers release them. Source Parquet SSTs are unchanged.
+The region manifest publishes each samples file and its object sizes. The file's
+manifest and parts share its generation directory. Readers pin the SST while
+using those objects.
 
 The source file ID and generation use existing `FileId` serialization. The
 generation is unique for each build. A manifest contains:
@@ -87,8 +56,8 @@ generation is unique for each build. A manifest contains:
 | `version` | Integer 1 |
 | `identity_encoding` | String `exact-sparse-key-area`; required, never defaulted. It names the identity *and* the layout that stores it, so `exact-sparse-key` (keys inline in the block descriptors) is different and not readable |
 | `region_id` | Physical region ID, u64 |
-| `source_file_id` | Artifact owner ID matching `SamplesEntry.file_id`; the SST ID for legacy artifacts, or the generation ID for daily artifacts |
-| `generation` | `FileId` matching the catalog artifact generation |
+| `source_file_id` | Physical samples SST file ID |
+| `generation` | Physical samples SST file ID, using `FileId` serialization |
 | `timestamp` | Object with `column_id`, `name`, and `unit` |
 | `fields` | Ordered objects with `column_id`, `name`, `type`, and `nullable` |
 | `files` | Ordered part descriptors, defined below |
@@ -99,7 +68,9 @@ signed i64 counts since the Unix epoch in that unit. There is no dataset-relativ
 origin, unit conversion, or timezone in the file. The timestamp is non-null.
 
 The field list records the build-time region field schema in metadata order.
-Require 1..=1,024 fields, each with `type = "float64"` and `nullable = true`.
+Require 1..=1,024 fields, each with `type` `"float64"` or `"native_histogram"` and
+`nullable = true`. `native_histogram` is the canonical nullable
+`greptime_native_histogram` Arrow struct, the same type the Parquet path stores.
 A non-nullable source Float64 field is represented by this same nullable logical
 type with no null values. Sparse logical-table fields may be entirely null.
 Timestamp and field IDs must be distinct. All output names must be unique,
@@ -107,7 +78,7 @@ including the internal names below. Tags are not sample fields and are not store
 
 The stored logical Arrow schema is `__table_id: UInt32`, `__tsid: UInt64`, the
 timestamp column with its recorded unit, `__sequence: UInt64`, `__op_type: UInt8`,
-then nullable Float64 fields in manifest order, and finally
+then the nullable value fields in manifest order, and finally
 `__primary_key: Binary` naming the exact key of the block that produced each row.
 The five internal columns and `__primary_key` are non-null; value fields stay
 nullable, as the manifest declares them. `__table_id`/`__tsid` are the coarse,
@@ -134,7 +105,7 @@ Readers consider every matching part rather than choosing a unique owner.
 the artifact's `file_size` is their checked sum. An empty artifact has an empty
 file list and no part files. The manifest is at most 64 MiB.
 
-Region, source SST, and generation must match the catalog entry. The artifact
+Region, source SST, and generation must match the owning SST metadata. The artifact
 object list must contain exactly the derived manifest and part paths, without
 duplicates, extra objects, or inconsistent size totals. Part order comes from
 the manifest.
@@ -210,9 +181,18 @@ N * (8 timestamp + 8 sequence + 1 operation + 8 * F values)
     + F * ceil(N / 8) validity bytes
 ```
 
-Require this to be at most 262,144 bytes. Count all manifest fields, including
-omitted/all-null fields, and reserve validity bytes even for all-valid fields.
-This is a bound on decoded column buffers, not total allocator usage or RSS.
+Require this to be at most 262,144 bytes. A native histogram field counts as one
+8-byte value per row here, so the formula does not bound its decoded buffers: its
+18 struct children and bucket lists are bounded only by its chunk, and the reader
+reserves memory for them from the chunk header (see encoding 8). A
+writer also ends a block before a histogram chunk's encoded size bound would exceed
+the 1 MiB chunk limit: 1 byte plus 11 bytes per struct child and per list item for
+each row, and 16 bytes plus 64 bytes per child and the validity bytes for the
+chunk. A sample that exceeds the limit on its own is rejected when it is written
+to a Narthex region. Count all manifest fields, including omitted/all-null
+fields, and reserve validity bytes even for all-valid fields.
+Without histogram fields, this is a bound on decoded column buffers, not total
+allocator usage or RSS.
 The effective row cap is the largest integer satisfying both limits: 8,192 for
 one field and 31 for 1,024 fields. Encoded buffers and metadata have separate
 bounds below. Increasing the reader maximum requires an explicit compatibility
@@ -476,6 +456,7 @@ namespaces as well. Never reuse an assigned ID with a different meaning.
 | Column encoding | 5 | Nullable Float64 XOR |
 | Column encoding | 6 | Constant operation type |
 | Column encoding | 7 | Raw operation types |
+| Column encoding | 8 | Native histogram struct, column by child |
 | Metadata encoding | 1 | Leaf/internal page layout above |
 | Compression | 0 | Raw encoded bytes |
 | Compression | 1 | Zstd frame |
@@ -539,6 +520,61 @@ scatter according to validity. Preserve all bits, including signed zero, NaN
 payloads, infinities, and subnormals. Null and NaN are distinct. The unspecified
 value-buffer bits behind nulls are not part of the logical preservation contract.
 
+### Native histogram encoding 8
+
+```text
+child_count <u8>
+child_kinds <u8 x child_count>      # 1 Float64, 2 Int32, 3 Int64, 4 Timestamp(ms);
+                                    # 0x10 | kind for a list
+list_items <uvarint>                # items of all valid lists in the chunk
+validity <ceil(row_count/8) bytes>  # only when the descriptor null count is nonzero
+per child, in struct order:
+  scalar: section(row_count values)
+  list:   section(row_count lengths, null for a null list), then
+          section(list item values) unless the child has no items
+section(n):
+  null_count <uvarint>
+  unless null_count == n:
+    byte_length <uvarint>
+    body <byte_length bytes>        # encoding 5 over the n values
+```
+
+The struct order is fixed. The header records only child kinds, so children of the
+same kind, such as `zero_threshold` and `sum`, are told apart by position alone:
+
+| # | Child | Kind |
+| --- | --- | --- |
+| 0 | `schema` | Int32 |
+| 1 | `zero_threshold` | Float64 |
+| 2 | `sum` | Float64 |
+| 3 | `reset_hint` | Int32 |
+| 4 | `start_timestamp` | Timestamp(ms) |
+| 5 | `custom_values` | List of Float64 |
+| 6 | `positive_span_offsets` | List of Int32 |
+| 7 | `positive_span_lengths` | List of Int32 |
+| 8 | `negative_span_offsets` | List of Int32 |
+| 9 | `negative_span_lengths` | List of Int32 |
+| 10 | `count_i64` | Int64 |
+| 11 | `zero_count_i64` | Int64 |
+| 12 | `positive_buckets_i64` | List of Int64 |
+| 13 | `negative_buckets_i64` | List of Int64 |
+| 14 | `count_f64` | Float64 |
+| 15 | `zero_count_f64` | Float64 |
+| 16 | `positive_buckets_f64` | List of Float64 |
+| 17 | `negative_buckets_f64` | List of Float64 |
+
+A chunk holds every row of the block, null rows included, one child after another.
+Values map to u64 before encoding 5: Float64 keeps its bit pattern; integers and
+timestamps are ZigZag-mapped. A null list has no items; the item section holds the
+items of the valid lists in row order. The descriptor's null count is the struct's
+own null count, and the validity bitmap follows the rules of encoding 5.
+
+Child count and kinds must match the manifest field's struct type exactly, so a
+chunk is never decoded as another type. `list_items` must equal the lengths read and
+must not exceed 1,048,576. The reader reserves memory from `row_count`, the child
+count and `list_items` before it decodes a chunk. All-null fields have no descriptor
+or payload, as for Float64.
+
 ### Operation encodings 6 and 7
 
 Operation values are u8: 0 delete, 1 put, matching Mito's current `OpType` values.
@@ -560,8 +596,10 @@ subject to the same block bound even when chunks are omitted.
 
 Unknown file versions, depths, reserved fields, roles, or metadata codecs fail
 open/read explicitly. Column role must agree with its encoding: time 1/2,
-sequence 3/4, Float64 5, operation 6/7. An unknown column encoding or compression
-can be skipped if its chunk is not needed, but attempting to decode it returns
+sequence 3/4, Float64 5, native histogram 8, operation 6/7. A value chunk's known
+encoding must also be the one its manifest field type is stored with. An unknown
+column encoding or compression can be skipped if its chunk is not needed, but
+attempting to decode it returns
 an unsupported-codec error. Known encodings assigned to a different role are
 invalid metadata, even for an unprojected column. Unknown fields or malformed
 references must not be interpreted as omitted all-null columns.
@@ -570,36 +608,3 @@ New column encodings or compression methods receive new IDs. Structural changes,
 changed field meanings, or incompatible limits require a new version. Deeper
 metadata trees require an explicit reader-support and rollout decision; an
 unchanged layout alone does not make them readable by version-1 implementations.
-
-The local cache root contains a layout-version marker. Startup clears the entire
-series-index cache when this marker is absent or incompatible, then rebuilds
-artifacts through existing maintenance. Source SST identity remains in metadata.
-
-### Local cache rollout
-
-Daily consolidation is the only layout the opt-in columnar samples backend
-writes, including manual reconciliation. Legacy-format defaults are unchanged. A day may
-contain several generations with disjoint source sets (at most 64 SSTs per merge),
-and each generation may contain multiple bounded part files. Source Parquet files
-are never rewritten.
-
-This branch has no deployments, so the local series-index cache token is pinned to
-`1`: a cache written by any other build is discarded on startup and rebuilt from
-the SSTs before regions open, and ordinary SST reads remain available meanwhile.
-That is the only cache migration this layout has. An artifact written by an earlier
-build of this branch — keys inside the block descriptors, a key area without stored
-checksums, a 112-byte trailer without `key_end` — carries a different
-`identity_encoding` value, `exact-sparse-key` instead of `exact-sparse-key-area`, so
-it is refused when its manifest is opened. Maintenance treats that refusal as "not
-reusable" and rebuilds the artifact, so an old artifact is never marked reusable and
-then fails on the first part read. A part reached without that check would also be
-rejected: the reader locates a trailer from the recorded object size, reads the last
-120 bytes of such a part, and refuses the shifted frame instead of decoding it.
-Allow for rebuild time and I/O in either direction; do not reuse daily catalogs with
-an older reader outside this startup check. Existing per-SST catalog entries remain
-readable by the new reader.
-
-A prepared scan uses a grouped artifact only when all of its sources belong to
-that scan's assignment or were excluded solely by its time filter. Partial coverage
-or a stale source set selects the
-ordinary SST path until reconciliation supplies complete valid coverage.

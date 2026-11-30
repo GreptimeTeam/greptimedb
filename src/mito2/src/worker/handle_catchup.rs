@@ -27,30 +27,35 @@ use tokio::sync::mpsc::Sender;
 
 use crate::config::IndexBuildMode;
 use crate::error::{self, Result};
-use crate::region::catchup::RegionCatchupTask;
+use crate::region::catchup::{RegionCatchupTask, hand_over};
 use crate::region::opener::RegionOpener;
 use crate::region::{
     CatchupRegionsRef, MitoRegion, MitoRegionRef, RegionLeaderState, RegionRoleState,
 };
 use crate::request::{
-    BackgroundNotify, BuildIndexRequest, CaughtUpAgain, OptionOutputTx, WorkerRequestWithTime,
+    BackgroundNotify, BuildIndexRequest, CaughtUpAgain, HandedOver, OptionOutputTx,
+    WorkerRequestWithTime,
 };
 use crate::sst::index::IndexBuildType;
-use crate::tail_replay::notify_worker;
+use crate::tail_replay::{notify_worker, release_wal_to_replay_start};
 #[cfg(feature = "hdfs-object-store")]
 use crate::temp_file_sweeper;
 use crate::wal::entry_distributor::WalEntryReceiver;
 use crate::worker::{
-    RegionWorkerLoop, WorkerListener, drain_ended_staging, handle_reload, handle_tail_replay,
+    DeferredLeaseWork, RegionWorkerLoop, WorkerListener, drain_ended_staging, handle_reload,
+    handle_tail_replay,
 };
 
 impl<S: LogStore> RegionWorkerLoop<S> {
-    /// Catches the region up from its WAL. A region that awaits its Leader lease is caught up
-    /// again into a replacement instance, which replaces it only if the replay succeeds, see
-    /// [Self::catch_up_again]. The replacement holds only the rows its WAL replays: unflushed rows
-    /// written with `skip_wal`, and unflushed rows under a local WAL, are dropped, while flushed
-    /// rows stay in its SSTs. Only a catchup with `set_writable` promotes the region again. The
-    /// replay of a remote WAL first waits until the entries the region acknowledged are durable.
+    /// Catches the region up from its WAL, or, for a region whose manifest is published
+    /// conditionally and a catchup that makes it writable and carries the entry its source
+    /// reported, hands it over from that source without replaying (see [hand_over]). A region
+    /// that awaits its Leader lease is caught up again into a replacement instance, which
+    /// replaces it only if the replay succeeds, see [Self::catch_up_again]. The replacement holds
+    /// only the rows its WAL replays: unflushed rows written with `skip_wal`, and unflushed rows
+    /// under a local WAL, are dropped, while flushed rows stay in its SSTs. Only a catchup with
+    /// `set_writable` promotes the region again. The replay of a remote WAL first waits until the
+    /// entries the region acknowledged are durable.
     pub(crate) async fn handle_catchup_request(
         &mut self,
         region_id: RegionId,
@@ -92,6 +97,38 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return;
         }
 
+        // A catchup that makes a region whose manifest is published conditionally writable, and
+        // carries the last entry its source reported, hands the region over from that source,
+        // replaying nothing. Its memtable must be empty: the hand-off floor would skip the entries
+        // of the rows it holds, and a reopen would drop them, which for rows written without the
+        // WAL is their only copy. The refused region keeps its rows as a Follower; a retry succeeds
+        // once a Leader lease has made it writable again (the catchup is then skipped) or it was
+        // reopened without those rows.
+        let handover = if request.set_writable && region.manifest_ctx.is_conditional_publication() {
+            request.entry_id
+        } else {
+            None
+        };
+        // A tail replay of this instance that has not reported its end may still have a
+        // committed edit for the worker to apply. A handover's edit applied first changes the
+        // version's pending tails, so the worker would skip the replay's edit and leave its SSTs
+        // out of the version. The edit of a replay of an earlier instance never applies to this
+        // one (`apply_tails_edit` checks the instance), so only a replay of this instance refuses
+        // the handover.
+        if handover.is_some()
+            && (!region.version().memtables.is_empty()
+                || self
+                    .tail_replays
+                    .get(&region_id)
+                    .is_some_and(|(owner, _)| Arc::ptr_eq(owner, &region)))
+        {
+            warn!(
+                "Region {region_id} has rows in its memtable or its own running tail replay, refusing to hand it over"
+            );
+            region.manifest_ctx.end_catchup();
+            sender.send(Err(error::RegionBusySnafu { region_id }.build()));
+            return;
+        }
         // The worker writes a region inline, so every write acknowledged so far has an entry id
         // at or below this one.
         let last_entry_id = region.version_control.current().last_entry_id;
@@ -110,19 +147,41 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         let wal = self.wal.clone();
         let allow_stale_entries = self.config.allow_stale_entries;
         let node_lease = self.node_lease.clone();
+        let node_id = self.file_ref_manager.node_id();
         common_runtime::spawn_global(async move {
-            let mut task = RegionCatchupTask::new(region.clone(), wal, allow_stale_entries)
-                .with_entry_receiver(entry_receiver)
-                .with_expected_last_entry_id(request.entry_id)
-                .with_set_writable(request.set_writable)
-                .with_replay_checkpoint_entry_id(request.checkpoint.map(|c| c.entry_id))
-                .with_acknowledged_entry_id(last_entry_id);
-
             // Under conditional manifest publication, the region becomes writable only once its
             // catchup committed the next manifest version.
-            let result = match task.run().await {
-                Ok(_) if request.set_writable => region.manifest_ctx.commit_catchup().await,
-                result => result.map(|()| None),
+            let result = match handover {
+                Some(entry_id) => {
+                    match hand_over(&region, &wal, node_id, request.source_node_id, entry_id).await
+                    {
+                        Ok((hook, edit)) => {
+                            hook.fire().await;
+                            // The worker applies the edit and promotes the region.
+                            let notify = BackgroundNotify::HandedOver(HandedOver {
+                                region,
+                                edit,
+                                sender: finish.sender,
+                            });
+                            notify_worker(&finish.worker_sender, region_id, notify).await;
+                            return;
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                None => {
+                    let mut task = RegionCatchupTask::new(region.clone(), wal, allow_stale_entries)
+                        .with_entry_receiver(entry_receiver)
+                        .with_expected_last_entry_id(request.entry_id)
+                        .with_set_writable(request.set_writable)
+                        .with_node_id(node_id)
+                        .with_replay_checkpoint_entry_id(request.checkpoint.map(|c| c.entry_id))
+                        .with_acknowledged_entry_id(last_entry_id);
+                    match task.run().await {
+                        Ok(_) if request.set_writable => region.manifest_ctx.commit_catchup().await,
+                        result => result.map(|()| None),
+                    }
+                }
             };
             match result {
                 Ok(hook) => {
@@ -190,6 +249,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         let manifest_version = region.manifest_ctx.manifest_version().await;
         self.catchup_regions.insert_region(region_id);
         let wal = self.wal.clone();
+        let node_id = self.file_ref_manager.node_id();
         let config = self.config.clone();
         let worker_sender = self.sender.clone();
         common_runtime::spawn_global(async move {
@@ -197,6 +257,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 let replacement = opener.open(&config, &wal).await?;
                 RegionCatchupTask::new(replacement.clone(), wal, config.allow_stale_entries)
                     .with_entry_receiver(entry_receiver)
+                    .with_node_id(node_id)
                     .with_expected_last_entry_id(request.entry_id)
                     .with_set_writable(request.set_writable)
                     .with_replay_checkpoint_entry_id(request.checkpoint.map(|c| c.entry_id))
@@ -318,6 +379,69 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         });
     }
 
+    /// Applies the edit a catchup committed for the handover of a region and promotes the
+    /// region, on the worker, in order with the edits of flushes and compactions. Ends the catchup
+    /// with an error if the region was replaced or stopped since; the committed edit stays in the
+    /// manifest, which the next open recovers, and this node's WAL is still released up to the
+    /// committed manifest's replay start, capped by this node's pending tails, before the reply.
+    pub(crate) fn handle_handed_over(&mut self, region_id: RegionId, handed_over: HandedOver) {
+        let HandedOver {
+            region,
+            edit,
+            sender,
+        } = handed_over;
+        let registered = self
+            .regions
+            .get_region(region_id)
+            .is_some_and(|registered| Arc::ptr_eq(&registered, &region));
+        if !registered || region.manifest_ctx.is_stopped() {
+            warn!("Region {region_id} was replaced or stopped before its handover applied");
+            region.manifest_ctx.end_catchup();
+            self.catchup_regions.remove_region(region_id);
+            let error = error::RegionNotFoundSnafu { region_id }.build();
+            // The committed handover still releases this node's entries up to where the committed
+            // manifest replays its WAL, keeping this node's pending tails.
+            let wal = self.wal.clone();
+            let node_id = self.file_ref_manager.node_id();
+            common_runtime::spawn_global(async move {
+                release_wal_to_replay_start(&region, &wal, node_id).await;
+                sender.send(Err(error));
+            });
+            return;
+        }
+        if let Some(edit) = edit {
+            region
+                .version_control
+                .apply_edit(Some(edit), &[], region.file_purger.clone());
+        }
+        // The region takes writes under the node lease until its next Leader grant.
+        self.node_lease.seed(&region.manifest_ctx.leader_deadline);
+        let promoted = region.manifest_ctx.promote_after_catchup(region_id);
+        let finish = self.catchup_finish(region.clone(), sender);
+        let wal = self.wal.clone();
+        let node_id = self.file_ref_manager.node_id();
+        // The finish drains through this worker, so it must not be awaited here.
+        common_runtime::spawn_global(async move {
+            // A handover replayed nothing, so this node's entries up to its handoff floor are
+            // released here, keeping its pending tails. The committed manifest alone decides the
+            // release, so it does not depend on the promotion.
+            release_wal_to_replay_start(&region, &wal, node_id).await;
+            finish.run(promoted).await;
+        });
+    }
+
+    /// Returns whether a manifest sync or a follower's option change of `region` is refused
+    /// with RegionBusy: the instance is in a catchup, which replays the WAL into its memtable and
+    /// reads its options and manifest outside the worker, or it is fenced while the worker holds
+    /// a catchup or reload registration for the region. A reload reopens the region with the
+    /// options it read when it began, which would drop an option change; a sync shares the
+    /// predicate.
+    pub(crate) fn is_catching_up_or_reloading(&self, region: &MitoRegion) -> bool {
+        region.manifest_ctx.is_catching_up()
+            || (self.catchup_regions.is_region_exists(region.region_id)
+                && region.manifest_ctx.is_reload_pending())
+    }
+
     fn catchup_finish(&self, region: MitoRegionRef, sender: OptionOutputTx) -> CatchupFinish {
         CatchupFinish {
             region,
@@ -386,8 +510,6 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             self.partition_expr_fetcher.clone(),
         )
         .cache(Some(self.cache_manager.clone()))
-        .series_index_store(self.series_index_store.clone())
-        .series_index_purger(self.series_index_purger.clone())
         .hook(self.plugins.get())
         .options(region.version().options.clone())
     }
@@ -424,38 +546,94 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
     /// Starts the work that a region deferred while it awaited its Leader lease.
     pub(crate) async fn handle_leader_lease_wait_ended(&mut self, region_id: RegionId) {
-        let retries = self
-            .lease_deferred_index_retries
-            .remove(&region_id)
-            .unwrap_or_default();
         let Some(region) = self.regions.get_region(region_id) else {
             return;
         };
         // As for any flush, the completion of these handles the stalled writes.
         self.maybe_flush_worker();
         self.maybe_flush_write_regions(HashSet::from([region_id]));
-        let state = region.state();
-        if state == RegionRoleState::Leader(RegionLeaderState::Writable) {
+        if region.state() == RegionRoleState::Leader(RegionLeaderState::Writable) {
             self.schedule_compaction(&region).await;
-            self.build_missing_indexes(&region).await;
-            for request in retries {
-                self.handle_rebuild_index_inner(request, OptionOutputTx::new(None), true)
-                    .await;
-            }
-            spawn_persist_backfilled_metadata(&self.listener, &self.sender, region);
         } else {
             info!(
-                "Region {region_id} is {state:?} when its Leader lease wait ends, starting no compaction, building no missing index, re-issuing no index build retry and persisting no backfilled metadata"
+                "Region {region_id} is {:?} when its Leader lease wait ends, starting no compaction",
+                region.state()
             );
         }
+        // The sweep after the batch runs it, after the requests the batch started, or once the
+        // region is a writable leader.
+        let work = self.defer_lease_work(&region);
+        work.missing_index_pass = true;
+        work.backfill = true;
         self.listener.on_leader_lease_wait_ended(region_id);
     }
 
-    /// Builds the indexes of the region's files that lack them, which a region that waits does
-    /// not build.
-    async fn build_missing_indexes(&mut self, region: &MitoRegionRef) {
-        if self.config.index.build_mode != IndexBuildMode::Async {
+    /// Finishes the deferred work of every region that is a writable leader with its Leader
+    /// lease. The worker loop calls it after each batch, so the work runs after the requests the
+    /// batch started; a DDL that the batch queued behind a flush or a compaction has not started.
+    /// It costs one `is_empty()` per batch and, per entry, which regions rarely have, one region
+    /// lookup (a read lock of the region map) and a few atomic loads, with no I/O or await until
+    /// a region qualifies; the `Vec` of the regions that qualify allocates only once one does.
+    pub(crate) async fn sweep_deferred_lease_work(&mut self) {
+        if self.deferred_lease_work.is_empty() {
             return;
+        }
+        let regions: Vec<_> = self
+            .deferred_lease_work
+            .keys()
+            .filter_map(|region_id| self.regions.get_region(*region_id))
+            .filter(|region| region.may_finish_deferred_lease_work())
+            .collect();
+        for region in regions {
+            self.finish_deferred_lease_work(region).await;
+        }
+    }
+
+    /// Runs the deferred work of a region that was a writable leader with its Leader lease:
+    /// builds the missing indexes, re-issues the kept index build retries and saves the
+    /// backfilled metadata. A role change since then makes each step keep its work due.
+    async fn finish_deferred_lease_work(&mut self, region: MitoRegionRef) {
+        let region_id = region.region_id;
+        let Some(work) = self.deferred_lease_work.remove(&region_id) else {
+            return;
+        };
+        self.listener.on_deferred_lease_work_begin(region_id).await;
+        if work.missing_index_pass && self.build_missing_indexes(&region).await {
+            // A role change outside the worker stopped the pass, so the region does the work
+            // once it is a writable leader again. Nothing deferred work for the region while the
+            // pass ran: it is not a retry, and the worker handles no request until it returns.
+            self.deferred_lease_work.insert(region_id, work);
+            return;
+        }
+        // A retry that the region refuses again keeps itself.
+        for request in work.retries {
+            self.handle_rebuild_index_inner(request, OptionOutputTx::new(None), true)
+                .await;
+        }
+        if work.backfill {
+            spawn_persist_backfilled_metadata(&self.listener, &self.sender, region);
+        }
+    }
+
+    /// Defers the save of the backfilled metadata that found `source` not a writable leader with
+    /// its Leader lease. A close or a drop stopped a source whose work it removed, so a later
+    /// instance does not take it over.
+    pub(crate) fn handle_backfill_deferred(&mut self, source: MitoRegionRef) {
+        let region_id = source.region_id;
+        self.listener.on_backfill_deferred(region_id);
+        if source.manifest_ctx.is_stopped() {
+            return;
+        }
+        if let Some(region) = self.regions.get_region(region_id) {
+            self.defer_lease_work(&region).backfill = true;
+        }
+    }
+
+    /// Builds the indexes of the region's files that lack them, which a region that waits does
+    /// not build. Returns true if the state of the region stopped it.
+    async fn build_missing_indexes(&mut self, region: &MitoRegionRef) -> bool {
+        if self.config.index.build_mode != IndexBuildMode::Async {
+            return false;
         }
         let request = BuildIndexRequest {
             region_id: region.region_id,
@@ -464,7 +642,24 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             result_senders: Vec::new(),
         };
         self.handle_rebuild_index(request, OptionOutputTx::new(None))
-            .await;
+            .await
+    }
+}
+
+impl<S> RegionWorkerLoop<S> {
+    /// Returns the work `region` has due once it is a writable leader with its Leader lease,
+    /// recording that some is due.
+    pub(crate) fn defer_lease_work(&mut self, region: &MitoRegionRef) -> &mut DeferredLeaseWork {
+        let region_id = region.region_id;
+        self.deferred_lease_work.entry(region_id).or_insert_with(|| {
+            if !region.may_finish_deferred_lease_work() {
+                info!(
+                    "Region {region_id} is {:?}, deferring work until it is a writable leader with its Leader lease",
+                    region.state()
+                );
+            }
+            DeferredLeaseWork::default()
+        })
     }
 }
 
@@ -531,19 +726,30 @@ fn spawn_persist_backfilled_metadata(
     region: MitoRegionRef,
 ) {
     listener.on_persist_backfilled_metadata_begin(region.region_id);
+    let listener = listener.clone();
     let sender = sender.clone();
     common_runtime::spawn_global(async move {
+        listener
+            .on_persist_backfilled_metadata_lock_begin(region.region_id)
+            .await;
         persist_backfilled_metadata_and_notify_if_fenced(&sender, &region).await;
     });
 }
 
 /// Persists the metadata the opener filled in for `region` and, if the commit fenced the region,
-/// asks its worker through `sender` for the reload.
+/// asks its worker through `sender` for the reload. A save that finds the region not a writable
+/// leader with its Leader lease, such as in a change the worker started after it spawned the
+/// save, has the worker defer it.
 pub(crate) async fn persist_backfilled_metadata_and_notify_if_fenced(
     sender: &Sender<WorkerRequestWithTime>,
     region: &MitoRegionRef,
 ) {
-    region.persist_backfilled_metadata().await;
+    if !region.persist_backfilled_metadata().await {
+        let notify = BackgroundNotify::BackfillDeferred {
+            region: region.clone(),
+        };
+        notify_worker(sender, region.region_id, notify).await;
+    }
     handle_reload::notify_if_fenced(sender, region).await;
 }
 
