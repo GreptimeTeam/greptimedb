@@ -747,9 +747,10 @@ impl Metasrv {
                 let node_info = self.node_info();
                 let _handle = common_runtime::spawn_global(async move {
                     while started.load(Ordering::Acquire) {
-                        let res = election.register_candidate(&node_info).await;
-                        if let Err(e) = res {
-                            warn!(e; "Metasrv register candidate error");
+                        match election.register_candidate(&node_info).await {
+                            Err(common_meta::error::Error::AuthorityClosed { .. }) => break,
+                            Err(e) => warn!(e; "Metasrv register candidate error"),
+                            Ok(()) => {}
                         }
                     }
                 });
@@ -762,10 +763,12 @@ impl Metasrv {
                 let _handle = common_runtime::spawn_global(async move {
                     while started.load(Ordering::Acquire) {
                         let res = election.campaign().await;
-                        if let Err(e) = res {
-                            warn!(e; "Metasrv election error");
-                        }
                         election.reset_campaign().await;
+                        match res {
+                            Err(common_meta::error::Error::AuthorityClosed { .. }) => break,
+                            Err(e) => warn!(e; "Metasrv election error"),
+                            Ok(()) => {}
+                        }
                         info!("Metasrv re-initiate election");
                     }
                     info!("Metasrv stopped");
@@ -1003,6 +1006,9 @@ impl Metasrv {
         }
     }
 }
+
+#[cfg(test)]
+mod object_store_election_tests;
 
 #[cfg(test)]
 mod tests {

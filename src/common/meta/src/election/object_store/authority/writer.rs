@@ -22,8 +22,8 @@ use tokio::time::{Instant, sleep_until};
 
 use crate::election::object_store::authority::{
     Admission, AuthorityMutation, AuthorityPrecondition, AuthorityStatus, CLOCK_GUARD,
-    FencingToken, Inner, LEASE, RENEW_INTERVAL, SnapshotFloor, TakeoverOutcome, closed, rejected,
-    timeout,
+    FencingToken, Inner, LEASE, RENEW_INTERVAL, SnapshotFloor, TakeoverOutcome, TakeoverReply,
+    closed, rejected, timeout,
 };
 use crate::election::object_store::{AuthorityHead, AuthorityState};
 use crate::error::{self, Error, Result};
@@ -33,8 +33,8 @@ const READBACK_RESERVE: Duration = Duration::from_secs(1);
 const INITIAL_BACKOFF: Duration = Duration::from_millis(50);
 const MAX_BACKOFF: Duration = Duration::from_millis(400);
 
-pub(crate) enum Request {
-    Takeover(oneshot::Sender<Result<TakeoverOutcome>>),
+pub(super) enum Request {
+    Takeover(oneshot::Sender<Result<TakeoverReply>>),
     Mutate {
         epoch: u64,
         mutation: AuthorityMutation,
@@ -68,7 +68,7 @@ pub(crate) struct Writer {
 }
 
 impl Writer {
-    pub(crate) fn new(inner: Arc<Inner>, request_rx: mpsc::Receiver<Request>) -> Self {
+    pub(super) fn new(inner: Arc<Inner>, request_rx: mpsc::Receiver<Request>) -> Self {
         Self {
             inner,
             request_rx,
@@ -137,7 +137,13 @@ impl Writer {
     async fn process(&mut self, request: Request) {
         match request {
             Request::Takeover(response) => {
-                let _ = response.send(self.takeover().await);
+                if !response.is_closed() {
+                    let result = self
+                        .takeover()
+                        .await
+                        .map(|outcome| TakeoverReply::new(outcome, &self.inner));
+                    let _ = response.send(result);
+                }
             }
             Request::Mutate {
                 epoch,

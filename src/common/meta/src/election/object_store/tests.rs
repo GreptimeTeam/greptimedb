@@ -15,8 +15,11 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
+#[cfg(test)]
 use common_error::ext::{ErrorExt, RetryHint};
+#[cfg(test)]
 use common_error::status_code::StatusCode;
+#[cfg(test)]
 use object_store::layers::RetryLayer;
 use object_store::layers::mock::{
     Buffer, BytesRange, Capability, Error, ErrorKind, Metadata, MetadataBuilder, OpCopy,
@@ -39,6 +42,15 @@ pub(crate) struct Data {
     next_write_error: Option<Error>,
     pub(crate) objects: HashMap<String, (Vec<u8>, Metadata)>,
     seq: u64,
+    pub(crate) modified: Option<Timestamp>,
+    pub(crate) candidate_writes: usize,
+    pub(crate) candidate_deletes: usize,
+    pub(crate) candidate_delete_conflicts: usize,
+    pub(crate) candidate_lists: usize,
+    pub(crate) candidate_write_error: Option<Error>,
+    pub(crate) fail_candidate_list: bool,
+    pub(crate) pause_candidate_write: Option<DeferredRead>,
+    pub(crate) pause_candidate_delete: Option<DeferredRead>,
     writes: usize,
     ignore_conditions: bool,
     ignore_replace: bool,
@@ -107,6 +119,15 @@ pub(crate) struct DeferredRead {
     pub(crate) release: Arc<Notify>,
 }
 
+impl DeferredRead {
+    fn new() -> Self {
+        Self {
+            arrived: Arc::new(Notify::new()),
+            release: Arc::new(Notify::new()),
+        }
+    }
+}
+
 type WriteReceipt = (Result<Metadata>, oneshot::Sender<Result<Metadata>>);
 
 #[derive(Debug)]
@@ -139,6 +160,23 @@ impl DeferredWrite {
 }
 
 impl Backend {
+    pub(crate) fn with_conditional_delete(mut self) -> Self {
+        self.capability.delete_with_if_match = true;
+        self
+    }
+
+    pub(crate) fn pause_candidate_write(&self) -> DeferredRead {
+        let gate = DeferredRead::new();
+        self.data.lock().unwrap().pause_candidate_write = Some(gate.clone());
+        gate
+    }
+
+    pub(crate) fn pause_candidate_delete(&self) -> DeferredRead {
+        let gate = DeferredRead::new();
+        self.data.lock().unwrap().pause_candidate_delete = Some(gate.clone());
+        gate
+    }
+
     pub(crate) fn pause_next_read(&self) -> DeferredRead {
         self.pause_read(ReadAction::Pause)
     }
@@ -148,10 +186,7 @@ impl Backend {
     }
 
     fn pause_read(&self, action: impl FnOnce(DeferredRead) -> ReadAction) -> DeferredRead {
-        let gate = DeferredRead {
-            arrived: Arc::new(Notify::new()),
-            release: Arc::new(Notify::new()),
-        };
+        let gate = DeferredRead::new();
         self.data
             .lock()
             .unwrap()
@@ -265,19 +300,33 @@ impl Service for Backend {
         Ok(TestDeleter(self.data.clone()))
     }
 
-    fn list(&self, _: &OperationContext, _: &str, _: OpList) -> Result<TestLister> {
-        if self.data.lock().unwrap().fail == Some("list") {
+    fn list(&self, _: &OperationContext, path: &str, _: OpList) -> Result<TestLister> {
+        let mut data = self.data.lock().unwrap();
+        if !path.ends_with("/candidates/") {
+            if data.fail == Some("list") {
+                return Err(denied());
+            }
+            return Ok(TestLister(Vec::new().into_iter()));
+        }
+        data.candidate_lists += 1;
+        if data.fail_candidate_list {
             return Err(denied());
         }
-        Ok(TestLister)
+        let entries = data
+            .objects
+            .iter()
+            .filter(|(key, _)| key.starts_with(path))
+            .map(|(key, (_, metadata))| oio::Entry::new(key, metadata.clone()))
+            .collect::<Vec<_>>();
+        Ok(TestLister(entries.into_iter()))
     }
 }
 
-pub(crate) struct TestLister;
+pub(crate) struct TestLister(std::vec::IntoIter<oio::Entry>);
 
 impl oio::List for TestLister {
     async fn next(&mut self) -> Result<Option<oio::Entry>> {
-        Ok(None)
+        Ok(self.0.next())
     }
 }
 
@@ -294,7 +343,9 @@ impl oio::Read for TestReader {
     async fn open(&self, _: BytesRange) -> Result<(RpRead, Box<dyn oio::ReadStreamDyn>)> {
         let action = {
             let mut data = self.data.lock().unwrap();
-            data.calls.push(Call::Get(Instant::now()));
+            if !is_candidate(&self.path) {
+                data.calls.push(Call::Get(Instant::now()));
+            }
             data.read_actions.pop_front()
         };
         let pause_response = match action {
@@ -361,6 +412,22 @@ impl oio::Write for TestWriter {
     }
 
     async fn close(&mut self) -> Result<Metadata> {
+        if is_candidate(&self.path) {
+            let gate = {
+                let mut data = self.data.lock().unwrap();
+                data.candidate_writes += 1;
+                if let Some(error) = data.candidate_write_error.take() {
+                    return Err(error);
+                }
+                data.pause_candidate_write.take()
+            };
+            if let Some(gate) = gate {
+                gate.arrived.notify_one();
+                gate.release.notified().await;
+            }
+            return self.commit();
+        }
+
         let barrier = {
             let mut data = self.data.lock().unwrap();
             let barrier = data.write_barrier.clone();
@@ -462,7 +529,7 @@ impl TestWriter {
         builder
             .etag(format!("\"{}\"", data.seq))
             .version(data.seq.to_string())
-            .last_modified(Timestamp::now());
+            .last_modified(data.modified.unwrap_or_else(Timestamp::now));
         let meta = builder.build();
         data.objects
             .insert(self.path.clone(), (self.body.clone(), meta.clone()));
@@ -490,11 +557,40 @@ fn corrupt_conflict(data: &mut Data, path: &str, mutation: Option<ConflictMutati
     data.corruptions += 1;
 }
 
+fn is_candidate(path: &str) -> bool {
+    path.contains("/candidates/")
+}
+
 pub(crate) struct TestDeleter(Arc<Mutex<Data>>);
 
 impl oio::Delete for TestDeleter {
-    async fn delete(&mut self, path: &str, _: OpDelete) -> Result<()> {
+    async fn delete(&mut self, path: &str, args: OpDelete) -> Result<()> {
+        if is_candidate(path) {
+            assert!(
+                args.version().is_none(),
+                "cleanup must check the current object"
+            );
+            let gate = {
+                let mut data = self.0.lock().unwrap();
+                data.candidate_deletes += 1;
+                data.pause_candidate_delete.take()
+            };
+            if let Some(gate) = gate {
+                gate.arrived.notify_one();
+                gate.release.notified().await;
+            }
+        }
         let mut data = self.0.lock().unwrap();
+        if let Some(etag) = args.if_match()
+            && data
+                .objects
+                .get(path)
+                .and_then(|(_, metadata)| metadata.etag())
+                != Some(etag)
+        {
+            data.candidate_delete_conflicts += 1;
+            return Err(Error::new(ErrorKind::ConditionNotMatch, "stale delete"));
+        }
         data.deleted.push(path.into());
         if data.delete_fail {
             return Err(denied());
@@ -648,6 +744,7 @@ async fn test_head_write_retry_detection_control() {
     }
 }
 
+#[cfg(test)]
 async fn failed_write(store: &HeadStore, backend: &Backend, replace: bool) -> crate::error::Error {
     let expected = if replace {
         store.create_initial_head().await.unwrap();
@@ -835,6 +932,7 @@ async fn test_head_state_namespace_binding() {
     assert_eq!(backend.data.lock().unwrap().writes, 1);
 }
 
+#[cfg(test)]
 fn metadata_value(etag: Option<&str>, version: Option<&str>, time: bool) -> Metadata {
     let mut builder = MetadataBuilder::file(0);
     if let Some(etag) = etag {
@@ -942,8 +1040,10 @@ async fn test_probe_rejects_mutation_despite_conflict() {
     }
 }
 
+#[cfg(test)]
 const INITIAL: &str =
     r#"{"format_version":1,"owner":null,"epoch":0,"lease_deadline_ms":0,"write_seq":0}"#;
+#[cfg(test)]
 const OWNED: &str = r#"{"format_version":1,"owner":{"addr":"127.0.0.1:3002","incarnation_id":"550e8400-e29b-41d4-a716-446655440000"},"epoch":1,"lease_deadline_ms":1794528010000,"write_seq":1}"#;
 
 #[test]

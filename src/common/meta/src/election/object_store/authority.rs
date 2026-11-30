@@ -32,9 +32,9 @@ use crate::election::object_store::authority::writer::{Request, Resignation, Wri
 use crate::election::object_store::{AuthorityHead, AuthorityState, HeadStore, NodeIdentity};
 use crate::error::{self, Error, Result};
 
-const LEASE: Duration = Duration::from_secs(10);
+pub(super) const LEASE: Duration = Duration::from_secs(10);
 const RENEW_INTERVAL: Duration = Duration::from_secs(5);
-const CLOCK_GUARD: Duration = Duration::from_secs(2);
+pub(super) const CLOCK_GUARD: Duration = Duration::from_secs(2);
 const GET_TIMEOUT: Duration = Duration::from_millis(500);
 const QUEUE_CAPACITY: usize = 32;
 
@@ -60,6 +60,34 @@ pub enum TakeoverOutcome {
     AppliedButInactive,
     /// The observed Head still has a live owner.
     NotEligible,
+}
+
+/// Carries ownership across the oneshot until the caller receives the result.
+struct TakeoverReply {
+    outcome: TakeoverOutcome,
+    inner: Option<Arc<Inner>>,
+}
+
+impl TakeoverReply {
+    fn new(outcome: TakeoverOutcome, inner: &Arc<Inner>) -> Self {
+        Self {
+            outcome,
+            inner: matches!(outcome, TakeoverOutcome::Acquired(_)).then(|| inner.clone()),
+        }
+    }
+
+    fn receive(mut self) -> TakeoverOutcome {
+        self.inner.take();
+        self.outcome
+    }
+}
+
+impl Drop for TakeoverReply {
+    fn drop(&mut self) {
+        if let (Some(inner), TakeoverOutcome::Acquired(token)) = (&self.inner, self.outcome) {
+            inner.retire_leader(token.epoch());
+        }
+    }
 }
 
 /// The local lifecycle of the Authority writer.
@@ -143,6 +171,15 @@ impl Authority {
         )
     }
 
+    #[cfg(any(test, feature = "testing"))]
+    pub(super) fn new_for_election_test(
+        store: Arc<HeadStore>,
+        identity: NodeIdentity,
+        wall_now_ns: impl Fn() -> i128 + Send + Sync + 'static,
+    ) -> Self {
+        Self::start(store, identity, wall_now_ns, QUEUE_CAPACITY, tokio::spawn)
+    }
+
     fn start(
         store: Arc<HeadStore>,
         identity: NodeIdentity,
@@ -174,7 +211,44 @@ impl Authority {
 
     /// Returns the local state, accounting for any elapsed monotonic deadline.
     pub fn status(&self) -> AuthorityStatus {
-        self.inner.update(|control, _| control.status)
+        self.with_status(|status| status)
+    }
+
+    /// Runs a short local admission check under the writer's control lock.
+    pub(super) fn with_status<T>(&self, f: impl FnOnce(AuthorityStatus) -> T) -> T {
+        self.inner.update(|control, _| f(control.status))
+    }
+
+    pub(super) fn subscribe_status(&self) -> watch::Receiver<AuthorityStatus> {
+        self.inner.status_tx.subscribe()
+    }
+
+    /// Checks whether a coherent read is still usable for routing. Historical
+    /// reads can help resolve writes, even after seeing a newer owner.
+    pub(super) fn is_current_owner(&self, state: &AuthorityState) -> Result<bool> {
+        self.inner.update(|control, _| {
+            Admission::Read.check(control.status)?;
+            Ok(control.snapshot.as_ref().is_some_and(|floor| {
+                floor.head().epoch() == state.head().epoch()
+                    && floor.head().owner == state.head().owner
+            }))
+        })
+    }
+
+    pub(super) fn wall_now_ns(&self) -> i128 {
+        (self.inner.wall_now_ns)()
+    }
+
+    pub(super) async fn wait_closed(&self) {
+        self.inner
+            .wait_until(|status| status == AuthorityStatus::Closed)
+            .await;
+    }
+
+    /// Stops a published epoch locally. A resignation already in flight keeps
+    /// its frozen deadline and completes through the writer.
+    pub(super) fn retire_leader(&self, epoch: u64) {
+        self.inner.retire_leader(epoch);
     }
 
     /// Attempts a single conditional takeover.
@@ -182,7 +256,10 @@ impl Authority {
         let (response, result) = oneshot::channel();
         self.submit(Admission::Takeover, Request::Takeover(response))
             .await?;
-        result.await.unwrap_or_else(|_| Err(closed()))
+        result
+            .await
+            .unwrap_or_else(|_| Err(closed()))
+            .map(TakeoverReply::receive)
     }
 
     /// Requests a fenced Head update. Success confirms its PUT.
@@ -399,6 +476,14 @@ impl Inner {
         let _ = status.wait_for(|status| predicate(*status)).await;
     }
 
+    fn retire_leader(&self, epoch: u64) {
+        self.update(|control, _| {
+            if matches!(control.status, AuthorityStatus::Leader { epoch: current, .. } if current == epoch) {
+                control.retire(epoch);
+            }
+        });
+    }
+
     fn close(&self) {
         self.update(|control, _| control.status = AuthorityStatus::Closed);
     }
@@ -425,12 +510,20 @@ impl Inner {
             result = self.store.read_head() => result,
             _ = sleep_until(stop) => return Err(timeout("read")),
         };
-        if matches!(result, Err(Error::AuthorityMissing { .. })) {
-            self.update(|control, _| {
-                if control.status != AuthorityStatus::Closed {
-                    control.status = AuthorityStatus::RecoveryRequired;
+        if let Err(error @ Error::AuthorityMissing { .. }) = &result {
+            let entered_recovery = self.update(|control, _| {
+                if matches!(
+                    control.status,
+                    AuthorityStatus::Closed | AuthorityStatus::RecoveryRequired
+                ) {
+                    return false;
                 }
+                control.status = AuthorityStatus::RecoveryRequired;
+                true
             });
+            if entered_recovery {
+                common_telemetry::warn!(error; "Authority entered operator recovery");
+            }
         }
         let state = result?;
         if Instant::now() >= stop {

@@ -411,6 +411,15 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Candidate discovery failed to list object store prefix {path}"))]
+    ElectionCandidateStorage {
+        path: String,
+        #[snafu(source)]
+        error: object_store::Error,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Metasrv election leader lease expired"))]
     ElectionLeaderLeaseExpired {
         #[snafu(implicit)]
@@ -1376,7 +1385,8 @@ impl ErrorExt for Error {
             }
             AuthorityReadHead { source, .. } => source.status_code(),
             AuthorityCapability { .. } | AuthorityProbe { .. } => StatusCode::Unsupported,
-            AuthorityMissing { .. }
+            ElectionCandidateStorage { .. }
+            | AuthorityMissing { .. }
             | AuthorityMetadata { .. }
             | AuthorityStorage { .. }
             | AuthorityOpen { .. }

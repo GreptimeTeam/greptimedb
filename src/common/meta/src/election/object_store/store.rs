@@ -50,6 +50,7 @@ pub struct HeadStore {
     pub(crate) operator: ObjectStore,
     pub(crate) head_path: String,
     pub(crate) probe_prefix: String,
+    pub(super) candidate_prefix: String,
     scope: Arc<StoreScope>,
 }
 
@@ -92,11 +93,15 @@ impl HeadStore {
             operator,
             head_path: util::join_path(prefix, "authority/head.json"),
             probe_prefix: util::join_dir(prefix, "probes"),
+            // OpenDAL list entries use paths relative to the configured root.
+            candidate_prefix: util::join_dir(prefix, "candidates")
+                .trim_start_matches('/')
+                .to_string(),
             scope: Arc::new(StoreScope),
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn new_for_test(operator: ObjectStore, prefix: &str) -> Self {
         Self::new(operator, prefix)
     }

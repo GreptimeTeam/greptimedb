@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-testing = []
+testing = ["object-store/testing"]
 pg_kvbackend = [
     "dep:tokio-postgres",
     "dep:deadpool-postgres",
