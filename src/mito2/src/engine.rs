@@ -55,6 +55,8 @@ pub mod listener;
 #[cfg(test)]
 mod merge_mode_test;
 #[cfg(test)]
+mod metadata_aggr_test;
+#[cfg(test)]
 mod object_store_wal_recovery_test;
 #[cfg(test)]
 pub(crate) mod object_store_wal_test;
@@ -1340,6 +1342,7 @@ impl EngineInner {
         .with_query_stat_counters(region.region_stats.query_stat_counters())
         .with_max_concurrent_scan_files(self.config.max_concurrent_scan_files)
         .with_scan_memory_tracker(self.scan_memory_tracker.clone())
+        .with_experimental_metadata_aggr(self.config.experimental_metadata_aggr)
         .with_ignore_inverted_index(self.config.inverted_index.apply_on_query.disabled())
         .with_ignore_fulltext_index(self.config.fulltext_index.apply_on_query.disabled())
         .with_ignore_bloom_filter(self.config.bloom_filter_index.apply_on_query.disabled())

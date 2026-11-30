@@ -95,6 +95,13 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
   `tests/compatibility/manifest/table_compaction/` and
   `tests/compatibility/manifest/pending_tails/`.
 - **SST/Parquet layout** (`sst/`): readers must stay compatible with existing files.
+  Metadata COUNT (`read/scan_region/aggr.rs`) uses the footer for both file-local
+  uniqueness and all-Put evidence. Only writers that fold versions may add
+  `greptimedb.deduped`. LastNonNull can retain delete barriers, so it requires
+  all-Put output before adding the marker. In non-append regions, a multi-row
+  SST also needs `FileMeta::dedup_marker_trusted`. Old manifests default this
+  field to false. External imports cannot establish trust, and internal file
+  transfers preserve it.
 - **Index extensions**: shared contracts and provider validation live in `sst/index/registry.rs`;
   typed sketch options are enterprise-gated. Lifecycle and failure tests live in
   `engine/index_build_test.rs` and `compaction/`. A background rebuild must not replace a file
@@ -108,6 +115,9 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
   Partition rules on non-tag columns apply to sample rows. Tag-only rules apply during series discovery.
 - **Request types** (`request.rs`): usually tied to proto definitions consumed by `datanode`.
 - **WAL/memtable encoding** (`wal/`, `memtable/`): breaks replay if changed incompatibly.
+
+The grouped Narthex samples layout, including logical key references and physical
+key frames, is specified in [mito-samples.md](../../docs/formats/mito-samples.md).
 
 ## Testing
 
@@ -171,7 +181,8 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
 - A catchup with `set_writable` and the source's last entry, of a region whose manifest is
   published conditionally and that does not await its Leader lease, hands the region over
   without replaying: see `hand_over` and `HANDOVER_SEQUENCE_GAP` in `region/catchup.rs`. It
-  refuses a region with rows in its memtable or a tail replay that has not reported its end;
+  refuses a region with rows in its memtable or a tail replay of the same instance that has not
+  reported its end;
   the worker applies the committed edit (`handle_handed_over`). A manifest sync and a
   follower's skip-WAL change are refused while the instance is in a catchup, or is fenced while
   the worker holds a catchup or reload registration for the region (`is_catching_up_or_reloading`);
