@@ -18,9 +18,9 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::sync::Arc;
 
-use datatypes::arrow::array::{Array, BinaryArray};
+use datatypes::arrow::array::{Array, BinaryArray, DictionaryArray};
 use datatypes::arrow::compute::{cast, max, min};
-use datatypes::arrow::datatypes::DataType;
+use datatypes::arrow::datatypes::{DataType, UInt32Type};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use snafu::ResultExt;
@@ -43,6 +43,53 @@ use crate::sst::file::{
 use crate::sst::location;
 use crate::sst::parquet::SstInfo;
 use crate::sst::parquet::writer::SstWriteGuard;
+
+/// Counts changes in a sorted key stream, including across independent Arrow dictionaries.
+fn count_series(keys: &dyn Array, previous_key: &mut Vec<u8>) -> Result<u64> {
+    let mut count = 0;
+    let mut count_key = |key: &[u8]| {
+        if key != previous_key.as_slice() {
+            count += 1;
+            previous_key.clear();
+            previous_key.extend_from_slice(key);
+        }
+    };
+    if let Some(dictionary) = keys.as_any().downcast_ref::<DictionaryArray<UInt32Type>>()
+        && let Some(values) = dictionary.values().as_any().downcast_ref::<BinaryArray>()
+    {
+        // Indices only carry meaning within this batch. Distinct indices may also hold
+        // equal bytes, so check the bytes at each transition.
+        let mut previous_index = None;
+        for index in dictionary.keys().iter().flatten() {
+            if previous_index == Some(index) {
+                continue;
+            }
+            previous_index = Some(index);
+            let index = index as usize;
+            if index >= values.len() {
+                return Err(invalid("invalid narthex dictionary key index"));
+            }
+            if values.is_valid(index) {
+                count_key(values.value(index));
+            }
+        }
+    } else if let Some(keys) = keys.as_any().downcast_ref::<BinaryArray>() {
+        keys.iter().flatten().for_each(count_key);
+    } else {
+        let binary = cast(keys, &DataType::Binary).context(ComputeArrowSnafu)?;
+        let keys = binary
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .ok_or_else(|| {
+                InvalidRecordBatchSnafu {
+                    reason: "invalid narthex primary key".to_string(),
+                }
+                .build()
+            })?;
+        keys.iter().flatten().for_each(count_key);
+    }
+    Ok(count)
+}
 
 /// Reuses the narthex codec and the caller's merged, sequence-normalized source.
 pub(crate) async fn write_samples(
@@ -98,20 +145,7 @@ pub(crate) async fn write_samples(
                 }
                 .build()
             })?;
-            let keys = cast(keys, &DataType::Binary).context(ComputeArrowSnafu)?;
-            let keys = keys.as_any().downcast_ref::<BinaryArray>().ok_or_else(|| {
-                InvalidRecordBatchSnafu {
-                    reason: "invalid narthex primary key".to_string(),
-                }
-                .build()
-            })?;
-            for key in keys.iter().flatten() {
-                if key != previous_key {
-                    series += 1;
-                    previous_key.clear();
-                    previous_key.extend_from_slice(key);
-                }
-            }
+            series += count_series(keys.as_ref(), &mut previous_key)?;
             rows += batch.num_rows();
             // Narthex files always retain row sequences; import barriers are applied by readers.
             writer.write(&batch).await?;
@@ -282,4 +316,27 @@ pub(crate) async fn abort_narthex_write(
         common_telemetry::warn!(cleanup_error; "Failed to abort unpublished narthex artifact");
     }
     error
+}
+
+#[cfg(test)]
+mod key_count_tests {
+    use datatypes::arrow::array::UInt32Array;
+
+    use super::*;
+
+    #[test]
+    fn counts_runs_across_dictionary_changes() {
+        let first = DictionaryArray::<UInt32Type>::new(
+            UInt32Array::from(vec![0, 0, 1, 2, 2]),
+            Arc::new(BinaryArray::from_vec(vec![b"a", b"a", b"b"])),
+        );
+        let second = DictionaryArray::<UInt32Type>::new(
+            UInt32Array::from(vec![0, 0, 1]),
+            Arc::new(BinaryArray::from_vec(vec![b"b", b"c"])),
+        );
+        let mut previous = Vec::new();
+        assert_eq!(count_series(&first, &mut previous).unwrap(), 2);
+        assert_eq!(count_series(&second, &mut previous).unwrap(), 1);
+        assert_eq!(previous, b"c");
+    }
 }
