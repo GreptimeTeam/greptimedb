@@ -941,10 +941,9 @@ mod tests {
         ] {
             let mut old_manifest = create_manifest(old_region_id, 1, Some(expr), 100, 200);
             let file_id = *old_manifest.files.keys().next().unwrap();
-            old_manifest.files.insert(
-                file_id,
-                create_file_meta(old_region_id, file_id, None),
-            );
+            old_manifest
+                .files
+                .insert(file_id, create_file_meta(old_region_id, file_id, None));
             file_ids.push((old_region_id, file_id));
             old_manifests.insert(old_region_id, old_manifest);
         }
