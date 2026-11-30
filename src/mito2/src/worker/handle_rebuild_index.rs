@@ -196,6 +196,16 @@ impl<S> RegionWorkerLoop<S> {
         let Some(region) = self.regions.writable_region_or(region_id, &mut sender) else {
             return;
         };
+        if region.version().options.sst_format != Some(crate::sst::FormatType::Narthex) {
+            sender.send(
+                InvalidRequestSnafu {
+                    region_id,
+                    reason: "series indexes require Narthex storage",
+                }
+                .fail(),
+            );
+            return;
+        }
         let Some(state) = &self.series_index_task_state else {
             sender.send(
                 InvalidRequestSnafu {
@@ -926,7 +936,7 @@ mod tests {
             let (key, value) = match kind {
                 IndexType::HllIndex => (datatypes::schema::HLL_KEY, r#"{"precision":10}"#),
                 IndexType::KllIndex => (datatypes::schema::KLL_KEY, r#"{"capacity":64}"#),
-                IndexType::MgIndex => (datatypes::schema::MG_KEY, r#"{"max-counters":64}"#),
+                IndexType::MgIndex => (datatypes::schema::MG_KEY, r#"{"capacity":64}"#),
                 _ => unreachable!(),
             };
             schema.mut_metadata().insert(key.into(), value.into());
