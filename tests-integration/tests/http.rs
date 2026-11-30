@@ -4965,6 +4965,7 @@ scan_memory_on_exhausted = "fail"
 min_compaction_interval = "0s"
 schedule_compaction_after_edit = true
 default_flat_format = true
+experimental_metadata_aggr = false
 
 [region_engine.mito.index]
 aux_path = ""
