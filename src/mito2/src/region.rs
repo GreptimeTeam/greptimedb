@@ -35,7 +35,6 @@ use common_time::timestamp::TimeUnit;
 use crossbeam_utils::atomic::AtomicCell;
 use datafusion_common::ScalarValue;
 use futures::stream::{BoxStream, StreamExt};
-use object_store::ObjectStore;
 use partition::expr::PartitionExpr;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::ManifestVersion;
@@ -70,7 +69,6 @@ use crate::manifest::manager::RegionManifestManager;
 use crate::metrics::manifest_size::RegionManifestSizeMetric;
 use crate::region::version::{VersionControlRef, VersionRef};
 use crate::request::{OnFailure, OptionOutputTx};
-use crate::series_index::{SeriesIndexVersion, SeriesIndexVersionControl};
 use crate::sst::file::{self, FileMeta};
 use crate::sst::file_purger::FilePurgerRef;
 use crate::sst::location::index_file_path;
@@ -149,6 +147,16 @@ impl RegionRoleState {
         }
     }
 
+    /// Returns whether a region in this state is admitted to flush.
+    pub(crate) fn is_flushable(self) -> bool {
+        matches!(
+            self,
+            Self::Leader(RegionLeaderState::Writable)
+                | Self::Leader(RegionLeaderState::Staging)
+                | Self::Leader(RegionLeaderState::Downgrading)
+        )
+    }
+
     /// Returns whether the region is staging or ending staging. A staged edit belongs to the
     /// session too, which only [MitoRegion::in_staging_session] can tell.
     pub(crate) fn in_staging_session(self) -> bool {
@@ -193,10 +201,6 @@ pub struct MitoRegion {
     ///
     /// We MUST update the version control inside the write lock of the region manifest manager.
     pub(crate) version_control: VersionControlRef,
-    /// Snapshot controller for range and series indexes.
-    pub(crate) series_index_version_control: SeriesIndexVersionControl,
-    /// Store containing the region's series indexes.
-    pub(crate) series_index_store: Option<ObjectStore>,
     /// SSTs accessor for this region.
     pub(crate) access_layer: AccessLayerRef,
     /// Context to maintain manifest for this region.
@@ -310,11 +314,6 @@ impl MitoRegion {
         }
     }
 
-    /// Returns the current immutable series-index snapshot.
-    pub(crate) fn series_index_version(&self) -> Arc<SeriesIndexVersion> {
-        self.series_index_version_control.current()
-    }
-
     fn remove_region_metrics(&self) {
         let region_id = self.region_id.as_u64().to_string();
         let labels = &[region_id.as_str()];
@@ -405,12 +404,7 @@ impl MitoRegion {
 
     /// Returns whether the region is flushable.
     pub(crate) fn is_flushable(&self) -> bool {
-        matches!(
-            self.manifest_ctx.state.load(),
-            RegionRoleState::Leader(RegionLeaderState::Writable)
-                | RegionRoleState::Leader(RegionLeaderState::Staging)
-                | RegionRoleState::Leader(RegionLeaderState::Downgrading)
-        )
+        self.manifest_ctx.state.load().is_flushable()
     }
 
     /// Returns whether the region should abort index building.
@@ -3378,8 +3372,6 @@ mod tests {
             region_id: metadata.region_id,
             compaction_state: Default::default(),
             version_control,
-            series_index_version_control: Default::default(),
-            series_index_store: None,
             access_layer: env.access_layer.clone(),
             manifest_ctx,
             file_purger: crate::test_util::new_noop_file_purger(),
@@ -4546,8 +4538,6 @@ mod tests {
             region_id: metadata.region_id,
             compaction_state: Default::default(),
             version_control,
-            series_index_version_control: Default::default(),
-            series_index_store: None,
             access_layer,
             manifest_ctx: manifest_ctx.clone(),
             file_purger: crate::test_util::new_noop_file_purger(),
