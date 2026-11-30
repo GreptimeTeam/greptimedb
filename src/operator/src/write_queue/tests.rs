@@ -641,7 +641,7 @@ async fn test_unsettled_drop_keeps_completion_charges_until_handle_drop() {
 }
 
 #[test]
-fn test_detach_keeps_completion_charge_until_record_is_released() {
+fn test_detach_keeps_entry_charge_until_record_drop() {
     let ledger = MemoryLedger::new(u64::MAX, 2);
     let admission = Admission::new(ledger.clone());
 
@@ -649,8 +649,8 @@ fn test_detach_keeps_completion_charge_until_record_is_released() {
     let completion = admitted.take_completion().unwrap();
     completion.detach();
 
-    // The admitted record still holds the completion entry, so detaching the
-    // observer does not release the entry's completion charge.
+    // The record still holds the completion entry, so detaching the observer
+    // does not release the entry's completion charge.
     assert_eq!(ledger.retained_bytes(), expected_record_bytes(10));
     assert_eq!(ledger.retained_records(), 1);
 
@@ -660,7 +660,7 @@ fn test_detach_keeps_completion_charge_until_record_is_released() {
 }
 
 #[test]
-fn test_settle_with_attached_handle_releases_all_charges() {
+fn test_settle_releases_charges_with_attached_handle() {
     let ledger = MemoryLedger::new(u64::MAX, 1);
     let admission = Admission::new(ledger.clone());
 
@@ -674,7 +674,7 @@ fn test_settle_with_attached_handle_releases_all_charges() {
 }
 
 #[test]
-fn test_drop_with_attached_handle_releases_all_charges() {
+fn test_drop_admitted_releases_attached_charges() {
     let ledger = MemoryLedger::new(u64::MAX, 1);
     let admission = Admission::new(ledger.clone());
 
@@ -685,7 +685,7 @@ fn test_drop_with_attached_handle_releases_all_charges() {
 }
 
 #[test]
-fn test_detach_as_last_reference_releases_completion_charge() {
+fn test_detach_releases_entry_charge_after_record_drop() {
     let ledger = MemoryLedger::new(u64::MAX, 1);
     let admission = Admission::new(ledger.clone());
 
@@ -948,12 +948,8 @@ async fn test_wait_wakes_from_pending_and_rechecks_settlement_time() {
     let mut context = Context::from_waker(&waker);
     assert!(wait.as_mut().poll(&mut context).is_pending());
 
-    entry
-        .settle_at(
-            FinalSettlement::Applied,
-            deadline - Duration::from_millis(1),
-        )
-        .unwrap();
+    // Record the settlement through the clock while the waiter is pending.
+    entry.settle(FinalSettlement::Applied).unwrap();
     assert!(wake_flag.0.load(Ordering::SeqCst));
     assert_eq!(
         wait.as_mut().poll(&mut context),

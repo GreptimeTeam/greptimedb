@@ -60,14 +60,13 @@ struct CompletionState {
 /// The completion state shared by the queue owner and every observer of one
 /// record.
 ///
-/// Settlement is published once; waiters only observe it. The entry owns its
-/// completion charge, so the charge is released exactly when the last owner or
-/// observer drops the entry; the record-slot charge is shared with
-/// [`CompletionHandle`].
+/// Settlement is published once; waiters only observe it. The entry holds the
+/// completion charge, released with the last reference to the entry; the
+/// record-slot charge is shared with [`CompletionHandle`].
 pub(crate) struct CompletionEntry {
     state: Mutex<Option<CompletionState>>,
     notify: Notify,
-    /// Charged for this entry; released when the entry is dropped.
+    /// Keeps the completion charge held until the entry is dropped.
     _completion_charge: ChargeGuard,
 }
 

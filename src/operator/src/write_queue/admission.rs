@@ -36,10 +36,10 @@ pub struct Admission {
 /// A published record plus the charges and observer owned by its caller.
 ///
 /// Dropping this value releases its payload charge, but it does not settle the
-/// completion entry. The completion and record-slot charges stay accounted
-/// until the completion entry and the record slot have no remaining owner or
-/// observer; a handle moved out with [`Self::take_completion`] holds one
-/// reference to each. Waiters observe `Timeout` once their deadline passes
+/// completion entry. If the completion handle was taken, it keeps the
+/// completion entry and the record slot alive, so both charges stay accounted
+/// until this value and that handle are released; otherwise dropping this value
+/// releases both charges. Waiters observe `Timeout` once their deadline passes
 /// without a settlement. The queue owner must call [`Self::settle`]; without a
 /// replay outcome, the settlement is [`FinalSettlement::IssueUnknown`].
 pub struct AdmittedRecord {
@@ -147,21 +147,17 @@ impl AdmittedRecord {
 
     /// Moves the completion handle out of this value; later calls return `None`.
     ///
-    /// The returned handle holds one reference to the completion entry and to
-    /// the record slot, so both stay charged until this value and the handle
-    /// have been released.
+    /// The returned handle shares the completion entry and the record slot, so
+    /// both charges stay accounted until this value and the handle are released.
     pub fn take_completion(&mut self) -> Option<CompletionHandle> {
         self.completion.take()
     }
 
-    /// Settles once, notifies waiters, releases the charges still held by this
-    /// value, and drops the record (including its retained request and sidecar).
-    /// This releases the payload charge and this value's references to the
-    /// completion entry and record slot. If [`Self::take_completion`] moved the
-    /// handle out, the handle keeps its references, so the completion charge
-    /// stays with the entry and the record slot stays charged until that handle
-    /// is dropped or detached. If the handle is still attached, this value holds
-    /// the only remaining references and both charges are released here.
+    /// Settles once, notifies waiters, releases the payload charge, and drops the
+    /// record (including its retained request and sidecar). If
+    /// [`Self::take_completion`] moved the handle out, the handle keeps the
+    /// remaining references, so both charges stay accounted until it is dropped
+    /// or detached; otherwise both charges are released here.
     ///
     /// Extract bounded metadata with [`Self::record`] before calling this method.
     /// The `Result` is defensive under the current publication contract: the

@@ -20,11 +20,9 @@ use crate::write_queue::lock;
 /// Estimated fixed overhead charged for the record and its queue bookkeeping.
 const PER_RECORD_OVERHEAD: u64 = 256;
 
-/// Estimated fixed overhead charged for the completion entry.
-///
-/// The completion entry holds this charge, which covers its terminal settlement
-/// and the instant at which that settlement was recorded, so the charge lives
-/// exactly as long as the entry.
+/// Estimated fixed overhead charged for the completion entry, covering its
+/// terminal settlement and the instant at which that settlement was recorded.
+/// The entry holds this charge for as long as it is alive.
 const PER_COMPLETION_OVERHEAD: u64 = 128;
 
 /// Why a candidate record was not admitted.
@@ -55,8 +53,8 @@ pub enum RejectReason {
 /// The record budget counts an admitted record until its record-slot charge is
 /// released, including a record whose payload is already gone while a caller
 /// still holds its completion handle. The completion charge is held by the
-/// completion entry and is released when the queue owner and every observer
-/// have released that entry. Clones share one accounting state.
+/// completion entry, released with the last reference to the entry. Clones
+/// share one accounting state.
 #[derive(Clone)]
 pub struct MemoryLedger {
     max_bytes: u64,
