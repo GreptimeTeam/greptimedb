@@ -569,11 +569,9 @@ async fn execute_repartition_metric_table(ctx: FuzzContext, input: FuzzInput) ->
         let repartition_expr = repartition_operation(&physical_table_ctx, &mut rng)?;
         let translator = RepartitionExprTranslator;
         let sql = translator.translate(&repartition_expr)?;
-        // A merge requires every participating region to hold only the files it wrote itself, but
-        // a split hands the parent's SSTs to its children unchanged, so merging them is refused
-        // until each child has rewritten them. Strict-window compaction rewrites even a lone file;
-        // a split needs no such preparation, so only merges compact first. Logical tables share
-        // the physical table's regions, so compacting the physical table covers every participant.
+        // A merge needs every participant to hold only the files it wrote; a split hands the
+        // parent's SSTs to its children unchanged, so they materialise first. Logical tables share
+        // the physical table's regions, so compacting the physical table covers the participants.
         if matches!(repartition_expr, RepartitionExpr::Merge(_)) {
             let compact_sql = format!(
                 "ADMIN COMPACT_TABLE('{}', 'strict_window', 'window=3600')",

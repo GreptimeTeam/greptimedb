@@ -305,10 +305,9 @@ async fn execute_repartition_table(ctx: FuzzContext, input: FuzzInput) -> Result
         let expr = repartition_operation(&table_ctx, &mut rng)?;
         let translator = RepartitionExprTranslator;
         let sql = translator.translate(&expr)?;
-        // A merge requires every participating region to hold only the files it wrote itself, but
-        // a split hands the parent's SSTs to its children unchanged, so a later merge of those
-        // children is refused until each one has rewritten them. Strict-window compaction rewrites
-        // even a lone file; a split needs no such preparation, so only merges compact first.
+        // A merge needs every participant to hold only the files it wrote; a split hands the
+        // parent's SSTs to its children unchanged, so they materialise first. Strict-window
+        // rewrites even a lone inherited file; a split needs no preparation.
         if matches!(expr, RepartitionExpr::Merge(_)) {
             let compact_sql = format!(
                 "ADMIN COMPACT_TABLE('{}', 'strict_window', 'window=3600')",
