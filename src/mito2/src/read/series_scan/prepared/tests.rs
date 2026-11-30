@@ -2290,20 +2290,27 @@ async fn build_narthex_index(engine: &MitoEngine, region: &MitoRegionRef) {
             .max()
             .unwrap_or(0),
     };
-    let index =
-        crate::sst::narthex::write_series(&region.access_layer, region.metadata(), &sources, window)
-            .await
-            .unwrap();
-    engine
-        .edit_region(
-            region.region_id,
-            crate::manifest::action::RegionEdit {
-                series_indexes_to_add: vec![index],
-                ..Default::default()
-            },
-        )
+    let index = crate::sst::narthex::write_series(
+        &region.access_layer,
+        region.metadata(),
+        &sources,
+        window,
+    )
+    .await
+    .unwrap();
+    let edit = crate::manifest::action::RegionEdit {
+        series_indexes_to_add: vec![index],
+        ..Default::default()
+    };
+    let truncated = region.version().truncated_entry_id;
+    region
+        .manifest_ctx
+        .publish_series_indexes(&edit, truncated, &std::collections::HashMap::new())
         .await
         .unwrap();
+    region
+        .version_control
+        .apply_edit(Some(edit), &[], region.file_purger.clone());
     // The scan input carries the region version's indexes, so that is what must hold the artifact.
     assert!(
         !engine
