@@ -33,9 +33,11 @@ use crate::write_queue::state::{RecordState, RecordStateError};
 /// Identifies one queued record for the lifetime of the admission that
 /// assigned it and that admission's clones.
 ///
-/// Independently constructed admissions do not share the id counter, so ids
-/// assigned by separate admissions are not guaranteed to be unique, even when
-/// those admissions share one ledger.
+/// Ids are unique within that admission and are never reused there; once its
+/// counter is exhausted, publication is rejected instead of wrapping. Ids are
+/// not global or process-wide identifiers: independently constructed
+/// admissions allocate from separate counters, so ids assigned by different
+/// admissions may collide, even when those admissions share one ledger.
 pub type EntryId = u64;
 
 /// The first-round outcome that makes a region request eligible for the queue.
@@ -105,17 +107,25 @@ pub struct CompatibilitySidecar {
 pub type SharedCharge = Arc<ChargeGuard>;
 
 /// The retained-charge estimate supplied when a record is constructed.
+///
+/// The estimate is caller-provided. The ledger accounts for it but does not
+/// measure allocations or verify its accuracy, so a caller that under-reports
+/// can exceed the byte budget.
 #[derive(Debug)]
 pub enum RecordCharge {
-    /// The queue can account for all allocations owned by this record.
+    /// The caller can account for every retained allocation of this record.
     Estimated {
-        /// Retained bytes owned exclusively by this record.
+        /// Conservative estimate of the retained bytes this record owns
+        /// exclusively; allocations shared with other records belong in
+        /// `shared` and must not be counted here. The fixed per-record overhead
+        /// separately covers the `Record` and its queue bookkeeping.
         exclusive_bytes: u64,
         /// Guards for allocations shared with other queue records. Every guard
         /// must belong to the ledger used by the admitting `Admission`.
         shared: Vec<SharedCharge>,
     },
-    /// The payload cannot be measured safely; admission must fail closed.
+    /// The caller cannot provide a safe estimate for the retained charge;
+    /// admission must fail closed.
     Unmeasurable,
 }
 
@@ -214,6 +224,9 @@ pub struct RecordInit {
     /// Planning decisions that replay must not recompute.
     pub planned_policy: ReplayPolicy,
     /// The retry lifetime measured from publication, not record construction.
+    /// A zero budget closes the window at publication: the record is admitted
+    /// but can never authorize a replay, so the queue owner settles it from the
+    /// first-round history without sending an RPC.
     pub retry_budget: Duration,
     /// The retained-charge estimate for this record.
     pub charge: RecordCharge,

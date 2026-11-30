@@ -229,6 +229,76 @@ fn test_publication_starts_retry_window() {
 }
 
 #[test]
+fn test_zero_retry_budget_closes_window_at_publication() {
+    let ledger = MemoryLedger::new(10_000, 10);
+    let admission = Admission::new(ledger);
+    let init = record_init(
+        RecordCharge::Estimated {
+            exclusive_bytes: 10,
+            shared: Vec::new(),
+        },
+        Duration::ZERO,
+    );
+    let admitted = admission.publish(Record::new(init).unwrap()).unwrap();
+
+    let record = admitted.record();
+    assert_eq!(record.state(), RecordState::Runnable);
+    assert_eq!(record.deadline, record.admitted_at);
+}
+
+#[test]
+fn test_positive_retry_budget_opens_window_at_publication() {
+    let ledger = MemoryLedger::new(10_000, 10);
+    let admission = Admission::new(ledger);
+    let admitted = admission.publish(record(10)).unwrap();
+
+    let record = admitted.record();
+    assert_eq!(
+        record.deadline.duration_since(record.admitted_at),
+        Duration::from_secs(60)
+    );
+    assert!(record.admitted_at < record.deadline);
+}
+
+#[test]
+fn test_entry_id_exhaustion_rejects_without_leaking_charge() {
+    let ledger = MemoryLedger::new(10_000, 10);
+    let admission = Admission::with_next_entry_id(ledger.clone(), EntryId::MAX - 1);
+
+    let admitted = admission.publish(record(10)).unwrap();
+    assert_eq!(admitted.record().entry_id(), Some(EntryId::MAX - 1));
+    drop(admitted);
+    assert_eq!(ledger.retained_bytes(), 0);
+    assert_eq!(ledger.retained_records(), 0);
+
+    // The counter stops instead of wrapping to zero.
+    match admission.publish(record(10)) {
+        Err(reason) => assert_eq!(reason, RejectReason::Unavailable),
+        Ok(_) => panic!("expected entry id exhaustion to reject admission"),
+    }
+    assert_eq!(ledger.retained_bytes(), 0);
+    assert_eq!(ledger.retained_records(), 0);
+}
+
+#[test]
+fn test_entry_id_scope_is_one_admission_and_its_clones() {
+    let ledger = MemoryLedger::new(10_000, 10);
+    let admission = Admission::new(ledger.clone());
+    let clone = admission.clone();
+    let other = Admission::new(ledger);
+
+    let first = admission.publish(record(10)).unwrap();
+    let cloned = clone.publish(record(10)).unwrap();
+    let independent = other.publish(record(10)).unwrap();
+
+    let first_id = first.record().entry_id().unwrap();
+    assert!(cloned.record().entry_id().unwrap() > first_id);
+    // A separately constructed admission has its own counter, even though it
+    // shares the ledger: the same id is observable from both.
+    assert_eq!(independent.record().entry_id(), Some(first_id));
+}
+
+#[test]
 fn test_admission_rejects_closed_and_draining() {
     let ledger = MemoryLedger::new(10_000, 10);
     let admission = Admission::new(ledger.clone());
@@ -796,6 +866,25 @@ async fn test_wait_timeout_does_not_cancel_record() {
 }
 
 #[tokio::test]
+async fn test_dropping_wait_future_does_not_cancel_record() {
+    let ledger = MemoryLedger::new(u64::MAX, 10);
+    let admission = Admission::new(ledger.clone());
+    let mut admitted = admission.publish(record(10)).unwrap();
+    let completion = admitted.take_completion().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+
+    drop(completion.wait(deadline));
+
+    admitted.settle(FinalSettlement::Applied).unwrap();
+    assert_eq!(completion.wait(deadline).await, CompletionWait::Applied);
+    assert_eq!(ledger.retained_records(), 1);
+
+    drop(completion);
+    assert_eq!(ledger.retained_bytes(), 0);
+    assert_eq!(ledger.retained_records(), 0);
+}
+
+#[tokio::test]
 async fn test_wait_wakes_from_pending_after_settlement() {
     let ledger = MemoryLedger::new(u64::MAX, 10);
     let admission = Admission::new(ledger);
@@ -820,10 +909,10 @@ async fn test_wait_wakes_from_pending_after_settlement() {
 }
 
 #[tokio::test]
-async fn test_wait_race_prefers_settlement_recorded_before_deadline() {
+async fn test_wait_wakes_for_settlement_recorded_before_deadline() {
     let ledger = MemoryLedger::new(u64::MAX, 10);
     let (entry, completion) = completion_entry_handle(&ledger);
-    let deadline = Instant::now() + Duration::from_millis(500);
+    let deadline = Instant::now() + Duration::from_secs(60);
 
     let mut wait = Box::pin(completion.wait(deadline));
     let wake_flag = Arc::new(CountingWaker(AtomicBool::new(false)));
@@ -834,17 +923,12 @@ async fn test_wait_race_prefers_settlement_recorded_before_deadline() {
     assert!(wait.as_mut().poll(&mut context).is_pending());
     assert!(!wake_flag.0.load(Ordering::SeqCst));
 
-    // Record the settlement through the clock while the waiter is pending.
-    // The margin keeps a CI pause between deadline creation and this point
-    // from turning the expected Applied into a Timeout.
-    assert!(Instant::now() < deadline);
-    entry.settle(FinalSettlement::Applied).unwrap();
+    // The recorded instant, not the polling instant, decides the outcome, so
+    // an explicit timestamp keeps this test independent of scheduling.
+    entry
+        .settle_at(FinalSettlement::Applied, deadline - Duration::from_secs(1))
+        .unwrap();
     assert!(wake_flag.0.load(Ordering::SeqCst));
-
-    // Do not poll again yet: let the timer pass the deadline so that both the
-    // notification and the timer are ready at the next poll.
-    tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
-    tokio::time::sleep(Duration::from_millis(10)).await;
 
     assert_eq!(
         wait.as_mut().poll(&mut context),
@@ -891,10 +975,10 @@ async fn test_wait_times_out_for_non_applied_settlement_recorded_at_deadline() {
 }
 
 #[tokio::test]
-async fn test_concurrent_waiters_agree_on_settlement_before_deadline() {
+async fn test_concurrent_waiters_agree_on_settlement_recorded_before_deadline() {
     let ledger = MemoryLedger::new(u64::MAX, 10);
     let (entry, completion) = completion_entry_handle(&ledger);
-    let deadline = Instant::now() + Duration::from_millis(500);
+    let deadline = Instant::now() + Duration::from_secs(60);
 
     let mut first = Box::pin(completion.wait(deadline));
     let mut second = Box::pin(completion.wait(deadline));
@@ -911,18 +995,13 @@ async fn test_concurrent_waiters_agree_on_settlement_before_deadline() {
     assert!(!first_flag.0.load(Ordering::SeqCst));
     assert!(!second_flag.0.load(Ordering::SeqCst));
 
-    // Record the settlement through the clock while both waiters are pending.
-    // The margin keeps a CI pause between deadline creation and this point
-    // from turning the expected Applied into a Timeout.
-    assert!(Instant::now() < deadline);
-    entry.settle(FinalSettlement::Applied).unwrap();
+    // The recorded instant, not the polling instant, decides the outcome, so
+    // an explicit timestamp keeps this test independent of scheduling.
+    entry
+        .settle_at(FinalSettlement::Applied, deadline - Duration::from_secs(1))
+        .unwrap();
     assert!(first_flag.0.load(Ordering::SeqCst));
     assert!(second_flag.0.load(Ordering::SeqCst));
-
-    // Do not poll again yet: let the timer pass the deadline so that the
-    // notification and the timer are both ready at the next poll.
-    tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
-    tokio::time::sleep(Duration::from_millis(10)).await;
 
     assert_eq!(
         first.as_mut().poll(&mut first_context),
@@ -932,6 +1011,21 @@ async fn test_concurrent_waiters_agree_on_settlement_before_deadline() {
         second.as_mut().poll(&mut second_context),
         Poll::Ready(CompletionWait::Applied)
     );
+}
+
+#[tokio::test]
+async fn test_wait_returns_applied_settled_before_deadline() {
+    let ledger = MemoryLedger::new(u64::MAX, 10);
+    let (entry, completion) = completion_entry_handle(&ledger);
+    let deadline = Instant::now();
+    entry
+        .settle_at(
+            FinalSettlement::Applied,
+            deadline - Duration::from_millis(1),
+        )
+        .unwrap();
+
+    assert_eq!(completion.wait(deadline).await, CompletionWait::Applied);
 }
 
 #[tokio::test]
@@ -1035,6 +1129,18 @@ fn test_concurrent_admission_never_overcommits() {
     }
 
     assert_eq!(admitted.len(), 2);
+    let mut ids = admitted
+        .iter()
+        .map(|admitted| {
+            admitted
+                .record()
+                .entry_id()
+                .expect("published record has an entry id")
+        })
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), admitted.len());
     assert_eq!(ledger.retained_bytes(), capacity);
     assert_eq!(ledger.retained_records(), 2);
 

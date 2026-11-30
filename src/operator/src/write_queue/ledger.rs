@@ -39,7 +39,7 @@ pub enum RejectReason {
     /// The whole record charge cannot fit the byte budget even in an empty
     /// ledger.
     RecordTooLarge,
-    /// The record's retained footprint cannot be measured.
+    /// The caller reported the record's retained charge as unmeasurable.
     Unmeasurable,
 }
 
