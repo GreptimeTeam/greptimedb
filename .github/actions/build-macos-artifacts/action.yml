@@ -22,18 +22,6 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Cache cargo assets
-      id: cache
-      uses: actions/cache@v3
-      with:
-        path: |
-          ~/.cargo/bin/
-          ~/.cargo/registry/index/
-          ~/.cargo/registry/cache/
-          ~/.cargo/git/db/
-          target/
-        key: ${{ inputs.arch }}-build-cargo-${{ hashFiles('**/Cargo.lock') }}
-
     - name: Install protoc
       shell: bash
       run: |
@@ -43,6 +31,15 @@ runs:
       uses: actions-rust-lang/setup-rust-toolchain@v1
       with:
         target: ${{ inputs.arch }}
+        cache: false
+
+    - name: Rust Cache
+      uses: Swatinem/rust-cache@v2
+      with:
+        # Both macOS targets build in the same job on the same runner, so nothing
+        # in the default key tells them apart.
+        key: ${{ inputs.arch }}
+        save-if: ${{ github.ref == 'refs/heads/main' }}
 
     - name: Start etcd # For integration tests.
       if: ${{ inputs.disable-run-tests == 'false' }}
