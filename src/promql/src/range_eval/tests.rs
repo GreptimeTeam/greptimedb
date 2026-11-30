@@ -2364,15 +2364,16 @@ fn rejects_invalid_parameters() {
         anchor_ms: None,
         modifier: None,
     };
-    assert!(matches!(
+    assert!(
         RangeEvaluator::try_new(
             &raw_schema(1),
             grid(0, 10, 4),
             far_offset,
             RangeFunction::PredictLinear(0.0)
-        ),
-        Err(DataFusionError::Plan(_))
-    ));
+        )
+        .is_ok(),
+        "a predict_linear horizon past i64 is read widened, not refused"
+    );
 
     let unrepresentable_anchor = RangeWindow {
         range_ms: 10,
@@ -2940,36 +2941,14 @@ fn rejects_input_of_the_other_kind() {
 /// The range function a golden fixture names, with its constant arguments.
 fn range_function(name: &str, params: &[f64]) -> RangeFunction {
     match name {
-        "rate" => RangeFunction::Rate,
-        "increase" => RangeFunction::Increase,
-        "delta" => RangeFunction::Delta,
-        "irate" => RangeFunction::Irate,
-        "idelta" => RangeFunction::Idelta,
-        "avg_over_time" => RangeFunction::AvgOverTime,
-        "min_over_time" => RangeFunction::MinOverTime,
-        "max_over_time" => RangeFunction::MaxOverTime,
-        "sum_over_time" => RangeFunction::SumOverTime,
-        "count_over_time" => RangeFunction::CountOverTime,
-        "last_over_time" => RangeFunction::LastOverTime,
-        "present_over_time" => RangeFunction::PresentOverTime,
-        "stddev_over_time" => RangeFunction::StddevOverTime,
-        "stdvar_over_time" => RangeFunction::StdvarOverTime,
         "quantile_over_time" => RangeFunction::QuantileOverTime(params[0]),
-        "resets" => RangeFunction::Resets,
-        "changes" => RangeFunction::Changes,
-        "deriv" => RangeFunction::Deriv,
         "predict_linear" => RangeFunction::PredictLinear(params[0]),
         "double_exponential_smoothing" => RangeFunction::DoubleExponentialSmoothing {
             smoothing: params[0],
             trend: params[1],
         },
-        "first_over_time" => RangeFunction::FirstOverTime,
-        "mad_over_time" => RangeFunction::MadOverTime,
-        "ts_of_first_over_time" => RangeFunction::TsOfFirstOverTime,
-        "ts_of_last_over_time" => RangeFunction::TsOfLastOverTime,
-        "ts_of_min_over_time" => RangeFunction::TsOfMinOverTime,
-        "ts_of_max_over_time" => RangeFunction::TsOfMaxOverTime,
-        other => panic!("unknown function {other}"),
+        other => RangeFunction::without_arguments(other)
+            .unwrap_or_else(|| panic!("unknown function {other}")),
     }
 }
 

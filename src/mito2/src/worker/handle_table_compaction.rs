@@ -118,9 +118,20 @@ fn is_replay(
             && !edit.files_to_remove.is_empty(),
         StaleCompactionExecutionSnafu { region_id }
     );
-    let matches =
-        |file: &FileMeta| manifest.files.get(&file.file_id).map(AsRef::as_ref) == Some(file);
-    if edit.files_to_remove.iter().all(matches) {
+    let matches_input = |input: &FileMeta| {
+        let Some(current) = manifest.files.get(&input.file_id) else {
+            return false;
+        };
+        if current.dedup_marker_trusted && !input.dedup_marker_trusted {
+            // An older compactor drops this field when it decodes the input snapshot.
+            let mut aligned = input.clone();
+            aligned.dedup_marker_trusted = true;
+            &aligned == current.as_ref()
+        } else {
+            input == current.as_ref()
+        }
+    };
+    if edit.files_to_remove.iter().all(matches_input) {
         ensure!(
             edit.files_to_add
                 .iter()
@@ -134,12 +145,14 @@ fn is_replay(
     }
 
     // With no durable receipt, only a still-visible, nonempty replacement proves success.
+    let matches_output =
+        |output: &FileMeta| manifest.files.get(&output.file_id).map(AsRef::as_ref) == Some(output);
     ensure!(
         edit.files_to_remove
             .iter()
             .all(|file| !manifest.files.contains_key(&file.file_id))
             && !edit.files_to_add.is_empty()
-            && edit.files_to_add.iter().all(matches),
+            && edit.files_to_add.iter().all(matches_output),
         StaleCompactionExecutionSnafu { region_id }
     );
     Ok(true)
@@ -185,6 +198,7 @@ fn validate_files(
                 && outputs.insert(file.file_id)
                 && file.partition_expr.as_deref() == partition.as_ref()
                 && file.preserve_row_sequence == trusted
+                && !file.dedup_marker_trusted
                 && file.sequence == sequence),
         InvalidRequestSnafu {
             region_id,

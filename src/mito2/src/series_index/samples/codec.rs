@@ -16,7 +16,7 @@
 
 use crate::error::Result;
 pub(super) use crate::series_index::columnar::codec::{
-    Cursor, PayloadDecoder, checksum, decompress, put_u32, put_u64, put_varint,
+    Cursor, PayloadDecoder, decompress, put_u32, put_u64, put_varint,
 };
 use crate::series_index::samples::{MAX_ROWS, require, unsupported};
 
@@ -28,7 +28,13 @@ pub(super) fn unzig(x: u64) -> u64 {
 }
 
 pub(super) fn encode_time(values: &[i64]) -> (u16, Vec<u8>) {
-    let mut out = values[0].to_le_bytes().to_vec();
+    let mut out = Vec::new();
+    let encoding = append_time(values, &mut out);
+    (encoding, out)
+}
+
+pub(super) fn append_time(values: &[i64], out: &mut Vec<u8>) -> u16 {
+    out.extend_from_slice(&values[0].to_le_bytes());
     let step = if values.len() == 1 {
         Some(0)
     } else {
@@ -40,14 +46,14 @@ pub(super) fn encode_time(values: &[i64]) -> (u16, Vec<u8>) {
                 .windows(2)
                 .all(|v| v[1].checked_sub(v[0]) == Some(step))
     }) {
-        put_u64(&mut out, step as u64);
-        (1, out)
+        put_u64(out, step as u64);
+        1
     } else {
         let mut prior = 0u64;
         for (i, pair) in values.windows(2).enumerate() {
             let delta = (pair[1] as u64).wrapping_sub(pair[0] as u64);
             put_varint(
-                &mut out,
+                out,
                 zig(if i == 0 {
                     delta
                 } else {
@@ -56,18 +62,24 @@ pub(super) fn encode_time(values: &[i64]) -> (u16, Vec<u8>) {
             );
             prior = delta;
         }
-        (2, out)
+        2
     }
 }
 pub(super) fn encode_sequence(values: &[u64]) -> (u16, Vec<u8>) {
-    let mut out = values[0].to_le_bytes().to_vec();
+    let mut out = Vec::new();
+    let encoding = append_sequence(values, &mut out);
+    (encoding, out)
+}
+
+pub(super) fn append_sequence(values: &[u64], out: &mut Vec<u8>) -> u16 {
+    out.extend_from_slice(&values[0].to_le_bytes());
     if values.iter().all(|v| *v == values[0]) {
-        return (3, out);
+        return 3;
     }
     for pair in values.windows(2) {
-        put_varint(&mut out, zig(pair[1].wrapping_sub(pair[0]) as i64));
+        put_varint(out, zig(pair[1].wrapping_sub(pair[0]) as i64));
     }
-    (4, out)
+    4
 }
 pub(super) fn decode_numbers(bytes: &[u8], encoding: u16, rows: usize) -> Result<Vec<u64>> {
     require(
@@ -125,26 +137,32 @@ pub(super) fn decode_numbers(bytes: &[u8], encoding: u16, rows: usize) -> Result
 }
 
 pub(super) fn encode_float(values: &[Option<u64>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    append_float(values, &mut out);
+    out
+}
+
+pub(super) fn append_float(values: &[Option<u64>], out: &mut Vec<u8>) {
     let nullable = values.iter().any(Option::is_none);
-    let mut out = vec![u8::from(nullable)];
+    let bitmap_start = out.len() + 1;
+    out.push(u8::from(nullable));
     if nullable {
-        out.resize(1 + values.len().div_ceil(8), 0);
+        out.resize(bitmap_start + values.len().div_ceil(8), 0);
         for (i, value) in values.iter().enumerate() {
             if value.is_some() {
-                out[1 + i / 8] |= 1 << (i % 8);
+                out[bitmap_start + i / 8] |= 1 << (i % 8);
             }
         }
     }
     let mut previous = None;
     for &value in values.iter().flatten() {
         if let Some(last) = previous {
-            put_varint(&mut out, value ^ last);
+            put_varint(out, value ^ last);
         } else {
-            put_u64(&mut out, value);
+            put_u64(out, value);
         }
         previous = Some(value);
     }
-    out
 }
 pub(super) fn decode_float(bytes: &[u8], rows: usize, nulls: u32) -> Result<Vec<Option<u64>>> {
     require(
@@ -206,10 +224,18 @@ pub(super) fn decode_xor(bytes: &[u8], rows: usize, nulls: usize) -> Result<Vec<
     Ok(out)
 }
 pub(super) fn encode_operations(values: &[u8]) -> (u16, Vec<u8>) {
+    let mut out = Vec::new();
+    let encoding = append_operations(values, &mut out);
+    (encoding, out)
+}
+
+pub(super) fn append_operations(values: &[u8], out: &mut Vec<u8>) -> u16 {
     if values.iter().all(|v| *v == values[0]) {
-        (6, vec![values[0]])
+        out.push(values[0]);
+        6
     } else {
-        (7, values.to_vec())
+        out.extend_from_slice(values);
+        7
     }
 }
 pub(super) fn decode_operations(bytes: &[u8], encoding: u16, rows: usize) -> Result<Vec<u8>> {

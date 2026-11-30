@@ -3450,9 +3450,10 @@ fn native_tree_supported_declines_a_refused_shape_nested_under_another() {
     }
 }
 
-/// Not shapes: the `@` fold offset or the `predict_linear` instants overflow `i64`.
+/// A window whose fold offset does not fit in `i64` is refused by admission as well as the runtime;
+/// a horizon merely wider than `i64` is admitted, since only differences from it are read.
 #[test]
-fn native_tree_supported_declines_the_instants_that_overflow() {
+fn native_tree_supported_declines_the_fold_offsets_that_overflow() {
     // `predict_linear(some_metric[1m] @ 0, 60)` over a grid starting at 5e18 ms.
     let far = grid(5_000_000_000_000_000_000, 5_000, 3);
     let window = |function: RangeFunction, anchor_ms: Option<i64>, out: Arc<EvalGrid>| NativeNode {
@@ -3472,7 +3473,6 @@ fn native_tree_supported_declines_the_instants_that_overflow() {
         },
         output: evaluated(Arc::new([]), out),
     };
-    // Fold offset 5e18 ms plus a grid point of 5e18 ms overflows `i64`.
     let horizon = window(
         RangeFunction::PredictLinear(60.0),
         Some(0),
@@ -3480,16 +3480,26 @@ fn native_tree_supported_declines_the_instants_that_overflow() {
     );
     assert_admission(
         horizon,
-        false,
-        "a predict_linear horizon over the grid that overflows",
+        true,
+        "a predict_linear horizon past i64 over a fitting fold offset",
     );
-    // `@ -5e18` over that grid is a 1e19 ms fold offset on its own.
+    // `@ -5e18` over that grid is a 1e19 ms fold offset on its own, so even `rate` refuses it.
     let anchored = window(
         RangeFunction::Rate,
         Some(-5_000_000_000_000_000_000),
         Arc::clone(&far),
     );
     assert_admission(anchored, false, "an `@` anchor whose fold offset overflows");
+    let anchored_horizon = window(
+        RangeFunction::PredictLinear(60.0),
+        Some(-5_000_000_000_000_000_000),
+        Arc::clone(&far),
+    );
+    assert_admission(
+        anchored_horizon,
+        false,
+        "a predict_linear horizon whose fold offset overflows",
+    );
     let fitting = window(
         RangeFunction::PredictLinear(60.0),
         Some(0),

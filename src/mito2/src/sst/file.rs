@@ -436,6 +436,11 @@ pub struct FileMeta {
     /// restore this capability for untrusted inputs.
     #[serde(default, skip_serializing_if = "is_false")]
     pub preserve_row_sequence: bool,
+    /// Whether `greptimedb.deduped` in this file's Parquet footer was emitted
+    /// by an engine writer that folded row versions. Defaults to `false` so
+    /// legacy manifests and checkpoints rewritten across a downgrade fail closed.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dedup_marker_trusted: bool,
     /// Physical encoding, omitted for legacy Parquet files.
     #[serde(default, skip_serializing_if = "FileFormat::is_parquet")]
     pub format: FileFormat,
@@ -517,6 +522,9 @@ impl Debug for FileMeta {
             )
             .field("partition_expr", &self.partition_expr)
             .field("num_series", &self.num_series);
+        if self.dedup_marker_trusted {
+            debug_struct.field("dedup_marker_trusted", &self.dedup_marker_trusted);
+        }
         if self.primary_key_min.is_some() || self.primary_key_max.is_some() {
             debug_struct
                 .field(
@@ -593,10 +601,8 @@ impl FileMeta {
             _ => {
                 let region_dir =
                     location::region_dir_from_table_dir(table_dir, self.region_id, path_type);
-                format!(
-                    "{}manifest.json",
-                    location::narthex_file_dir(&region_dir, self.file_id)
-                )
+                let file_dir = location::narthex_file_dir(&region_dir, self.file_id);
+                location::narthex_manifest_path(&file_dir)
             }
         }
     }
@@ -621,7 +627,7 @@ impl FileMeta {
             });
         }
         objects.push(ArtifactObject {
-            path: format!("{dir}manifest.json"),
+            path: location::narthex_manifest_path(&dir),
             file_size: manifest,
         });
         Some(objects)
@@ -944,6 +950,10 @@ impl FileHandle {
 
     pub fn num_rows(&self) -> usize {
         self.inner.meta.num_rows as usize
+    }
+
+    pub fn dedup_marker_trusted(&self) -> bool {
+        self.inner.meta.dedup_marker_trusted
     }
 
     pub fn level(&self) -> Level {
