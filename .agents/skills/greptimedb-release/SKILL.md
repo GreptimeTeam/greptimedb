@@ -30,48 +30,34 @@ outward-facing step (creating the release, which creates the tag and triggers CI
 - **Branch is inferred from version**: `MAJOR.MINOR` → `release/v<MAJOR>.<MINOR>`.
   - `v1.0.0 / v1.0.1 / v1.0.2` live on `release/v1.0`; `v1.1.0` lives on `release/v1.1`.
   - Infer it, then double-check with the user.
-- **When `release/vX.Y` is cut.** For `v1.0` the branch was cut at the `.0` bump commit, but
-  since `v1.2` it is cut **at the start of the beta phase**: `vX.Y.0-alpha.*` tags live on
-  `main`, every later tag (`beta.*`, the `.0`, patches) lives on the branch. Do not assume —
-  read the real cut point:
+- **Where `release/vX.Y` diverged from `main`.** There is no single rule — read it before
+  reasoning about release scope:
   `gh api repos/GreptimeTeam/greptimedb/compare/main...release/vX.Y -q .merge_base_commit.sha`
-  (`v1.2` → `ad2c1bfc59`; `v1.3` → `133296f298` = `chore: bump version to 1.3.0-beta.1 (#9392)`).
-  If the branch does not exist yet, confirm with the user which `main` commit to cut from,
-  then `git push <remote> <commit>:refs/heads/release/vX.Y`.
-- **A release branch is protected and stays linear.** `release/v1.3` is `protected: true`, and
-  its 61 branch-specific commits are all single-parent (no merge commits, no `main` sync).
-  Land everything as squash-merged PRs from `backport/release-X.Y-*`; never merge `main` back
-  into it, never rebase a pushed release branch.
+  gives the common ancestor *now*, not the moment the branch was created; look the commit up to
+  see what it is. Observed: `release/v1.0` → `f3dbf34c74` (`chore: bump version to 1.0.0`),
+  `release/v1.2` → `ad2c1bfc59` (an ordinary fix, #8707), `release/v1.3` → `133296f298`
+  (`chore: bump version to 1.3.0-beta.1`, #9392). If the branch does not exist yet, confirm with
+  the user which `main` commit to cut from, then
+  `git push <remote> <commit>:refs/heads/release/vX.Y`.
 - **Patch (`X.Y.Z`, Z>0)** must use the existing `release/vX.Y` branch (it carries
   cherry-picked commits).
 - Check what exists on the remote: `git ls-remote --heads <remote> 'release/*'`.
 
 ## 1. Verify the Cargo version
 
-The workspace version on the release branch **must** equal the version being released, or
-stop. **Fetch the branch first**, then read `FETCH_HEAD` directly — `git fetch <remote>
-release/vX.Y` only *opportunistically* updates the remote-tracking ref
-`<remote>/release/vX.Y` (and only when the remote has a matching configured refspec), so it
-may be missing or stale (e.g. a custom `<remote>`, or a branch just created in §0). Reading
-`FETCH_HEAD` always reflects the tip just fetched:
+The workspace version on the branch **must** equal the version being released, or stop. Agree
+with the user on the exact commit to publish — **the release SHA** — before going further: the
+branch tip keeps moving as backports land, and everything below (the changelog range in §2, the
+`--target` in §3) must end at that same SHA. Fetch the branch, then read the agreed commit:
 ```
 git fetch <remote> release/vX.Y
-git show FETCH_HEAD:Cargo.toml | grep -A30 '\[workspace.package\]' | grep -m1 version
+git show <release-sha>:Cargo.toml | grep -A30 '\[workspace.package\]' | grep -m1 version
 ```
-(For a fresh minor cut from main, `<remote>/main` and `release/vX.Y` are usually the same
-commit.)
-
-### How the version gets onto the branch: the release-candidate PR
-
-The workspace version is not edited ad hoc — it arrives in a standalone PR
-`chore: prepare vX.Y.Z release candidate` (head `backport/vX.Y.Z-candidate`, base
-`release/vX.Y`) that bumps `[workspace.package] version` plus `Cargo.lock` (rebuild once; do
-not hand-edit the lockfile) and nothing else. The tag is then created on **that PR's merge
-commit**: `v1.3.1` → `602fdd3a27 chore: prepare v1.3.1 release candidate (#10264)`, `v1.3.2` →
-#10627. The one cycle it was skipped, the bump rode along inside a backport bundle (`v1.3.0` →
-`badceec12a fix: backport selected fixes to v1.3 (#10006)`, `Cargo.toml` +22/−18) and the §1
-precondition only held by luck. Never invent your own version commit; if the branch tip is not
-the RC PR merge commit, stop and report.
+If the version differs, the bump has not landed yet: a version bump has to be merged on the
+branch first — either a standalone `chore: prepare vX.Y.Z` PR or the last commit of a release PR
+(the shape does not matter; #10264 carried hundreds of files and still ended with the `v1.3.1`
+bump). Do not assume the release SHA is a particular PR's merge commit, and do not edit the
+version into the tag yourself.
 
 ## 2. Generate and curate the changelog
 
@@ -81,14 +67,9 @@ publishing.
 
 ## 3. Create the GitHub release (creates the tag + triggers CI)
 
-**Do NOT pre-create the tag.** Creating the release creates the tag and fires the tag-push CI
-(`.github/workflows/release.yml`), which is the only thing that builds the artifacts. Use the
-release-candidate PR merge commit (§1) as `<verified-release-sha>`. A stray tag push has cost a
-manual cancel before (`v1.3.0` pushed 2026-09-03T07:42Z, run 33729464358, cancelled), so never
-`git push --tags`.
-
-Budget **~3.5 h of active CI**, not wall-clock: `linux-amd64` alone is ~2h15m, and the run can
-sit queued before the first job starts (`v1.3.0`: tagged 11:22Z, first job 15:55Z).
+**Do NOT pre-create the tag.** Creating the release creates the tag and fires the
+tag-push CI (`.github/workflows/release.yml`) that builds all binaries (**~hours**).
+Use the exact commit SHA verified for the changelog as `<verified-release-sha>`.
 Confirm with the user, then:
 ```
 gh release create vX.Y.Z \
@@ -105,80 +86,59 @@ gh release create vX.Y.Z \
 
 ## 4. Open the docs release-note PR (do not wait for CI)
 
-Verify that the remote tag resolves to the verified release SHA and to the release-candidate
-PR merge commit: `git ls-remote --tags <remote> refs/tags/vX.Y.Z`. Every tag in this repo is
-lightweight (all `v1.*` tags — 75 locally, 76 on the remote — are `commit` objects), so there is
-nothing to peel — if the SHA differs, stop. Then open the docs draft PR (see the docs section of the
+Verify that the remote tag points at the release SHA agreed in §1:
+`git ls-remote --tags <remote> refs/tags/vX.Y.Z` prints the commit the ref points at directly —
+current upstream `v1.*` tags are lightweight, so there is nothing to peel. Stop if the tag is
+missing or points elsewhere. Then open the docs draft PR (see the docs section of the
 `greptimedb-release-note` skill). It only needs the finalized changelog.
 
 Then **delete the local `CHANGELOG-vX.Y.Z.md`** (its content now lives in the release body
 and the docs blog post).
 
-## 5. After the CI build finishes (~3.5 h active)
+## 5. After the CI build finishes (~hours)
 
-`publish-github-release` behaves differently by tag shape
-(`.github/actions/publish-github-release/action.yml`):
-- tag matches `^vX.Y.Z$` → `prerelease=false`, `makeLatest=true`, `generateReleaseNotes=false`,
-  `omitBody=true` (your body is kept, only the flags are finalized), `allowUpdates=true`;
-- anything else (pre-release, nightly, build-suffixed) → `prerelease=true`,
-  `makeLatest=false`, `generateReleaseNotes=true`, `omitBody=false`.
+Two independent things decide what you end up with:
 
-`makeLatest` comes from `.github/scripts/check-version.sh` comparing against GitHub
-`/releases/latest`, so a newer patch on the newest minor becomes latest with no manual step —
-`v1.3.1` did. Only a patch released on a **non-newest** minor line needs
-`gh release edit vX.Y.Z --latest=false` afterwards.
+- **The release action's flags**, derived from the tag shape in
+  `.github/actions/publish-github-release/action.yml` (it runs `ncipollo/release-action` with
+  `allowUpdates: true`). A tag matching `^vX.Y.Z$` gets `prerelease=false`, `makeLatest=true`,
+  `generateReleaseNotes=false`, `omitBody=true` — your body is kept, the flags are finalized.
+  Anything else (pre-release, nightly, build-suffixed) gets `prerelease=true`,
+  `makeLatest=false`, `generateReleaseNotes=true`.
+- **Whether a job runs at all**, from `.github/scripts/check-version.sh`, which compares the tag
+  with GitHub `/releases/latest` and reports `is-current-version-stable` and
+  `is-current-version-latest`. The Docker `latest` tag, `bump-downstream-repo-versions`,
+  `bump-helm-charts-version` and `bump-homebrew-greptime-version` additionally require
+  `is-current-version-latest == 'true'`, and a manual `workflow_dispatch` on an old stable tag is
+  blocked by the same gate.
 
-The same run also does the downstream chores — follow up on them, do not redo them by hand:
-`release-cn-artifacts` (ACR + AWS-CN S3, `continue-on-error: true`), `update-compat-versions`
-(`tests/compatibility/ci.toml` `from_versions`), `bump-helm-charts-version`,
-`bump-homebrew-greptime-version`, `bump-downstream-repo-versions` (`website,docs,demo`).
-Verify success:
+So publishing an older line (a patch whose line is no longer the newest) still publishes and
+still marks that release GitHub Latest — correct that afterwards with
+`gh release edit vX.Y.Z --repo GreptimeTeam/greptimedb --latest=false`. The image `latest` tag
+and the three downstream bumps are skipped **on purpose**; do not re-run them by hand.
+`update-compat-versions` is invoked whenever the publish succeeds; the update itself then checks
+the tag is stable. Verify what was actually published:
 ```
 gh release view vX.Y.Z --repo GreptimeTeam/greptimedb --json isPrerelease,assets
 ```
 
 ## 6. Failure handling and rollback
 
-- **A failed pre-release run needs no rollback.** `v1.3.0-beta.1` (run 36519984058) and
-  `v1.3.0-beta.2` (run 38751156514) both failed; the tags stayed and the cycle moved on to the
-  next pre-release. Fix forward; do not delete already-published tags casually.
-- **A failed Linux artifact build means restarting the whole run.** the amd64/arm64 jobs build
-  on self-terminating EC2 runners, so a job-level re-run finds no runner — re-run the workflow
-  from the start.
-- **dev-builder image problems** are fixed in `docker/dev-builder/*`, rebuilt with the manual
-  `release-dev-builder-images.yaml` workflow (it publishes `latest`, which the release CI
-  consumes), then the release is re-run.
-- **Full rollback** — only with explicit human authorization (the release SOP requires a named
-  approver), and show exactly what will be removed first:
+- **Runner-backed jobs need the whole run re-run.** The amd64/arm64 builds run on EC2 runners
+  that `stop-linux-amd64-runner` / `stop-linux-arm64-runner` shut down when they finish.
+  Re-running only the failed job does not re-run the already-successful `allocate-runners`, so no
+  runner comes back; re-run all jobs.
+- **Fixing the build image needs a new release SHA.** Release builds use the dev-builder image
+  pinned by `DEV_BUILDER_IMAGE_TAG` in the `Makefile` and checked by
+  `scripts/check-builder-rust-version.sh`; rebuilding `latest` changes nothing. Bump the pin on
+  the release branch, agree the new release SHA, and publish from it — re-running the old run
+  keeps building the old commit.
+- **Full rollback** — only on failure, with double confirmation. Show the user exactly what will
+  be removed first; never delete blindly:
   ```
   gh release delete vX.Y.Z --repo GreptimeTeam/greptimedb   # remove the release
   git push <remote> :refs/tags/vX.Y.Z                        # remove the tag
   ```
-  Afterwards the whole gate sequence starts over: re-inventory the tracking issue, redo the
-  checks, re-tag.
-
-## 7. Backports into a release branch
-
-Everything that reaches a release branch after the cut goes through
-`.github/workflows/backport.yml` (`pull_request_target: closed`, only when the PR was merged):
-it cherry-picks with `-x` onto `backport/release-X.Y-<PR>` and opens a PR titled
-`<original title> [Backport release/vX.Y]`.
-- The `backport-vX.Y` label must be **on the PR before it is merged** — the workflow reads
-  labels from the merge event, so a label added afterwards does nothing.
-- Conflicts abort the cherry-pick and open a `Backport failure: PR #N to release/vX.Y` issue.
-  Those are real work, and they pile up fast: six were still open on 2026-11-30, all opened in
-  the 8 days after `v1.3.1` went out.
-- A backport PR is still a normal PR: CI, review, and the author's own EN/ZH docs apply.
-- Batch ports are legitimate when one PR carries several picks (e.g. the `v1.3.0`
-  release-candidate bundle #10006) — say so in the title and keep the branch linear.
-
-## 8. Nightly builds
-
-`release.yml` also runs on a weekday cron (`0 0 * * 1-5`) and publishes
-`vX.Y.0-nightly-<yyyymmdd>` from the default branch. A nightly can be dispatched from a release
-branch too, but then the tag must carry that branch's version prefix — `v1.3.0-nightly-20261102`
-was cut from `release/v1.3` while `main` was already on `1.4.0-alpha.0`, so the tag name reads
-like a main-branch nightly that it is not.
 
 ## Conventions / gotchas
 
@@ -188,5 +148,3 @@ like a main-branch nightly that it is not.
 - Release title is always `Release vX.Y.Z`.
 - When reasoning about "previous version", skip nightly / build-suffixed tags
   (`*-nightly-*`, `vX.Y.Z-rc.N-<sha>-<date>-*`).
-- All `v1.*` tags are lightweight `commit` objects; `gh release view --json` is enough to
-  inspect them, no `^{}` peeling is needed anywhere in this runbook.
