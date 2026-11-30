@@ -334,12 +334,12 @@ impl Record {
         self.entry_id
     }
 
-    /// Returns whether a replay may start at `now`.
+    /// Returns whether `now` is strictly before the record's absolute deadline.
     ///
-    /// A replay may start only strictly before the record's absolute deadline.
-    /// This is a read-only check: it neither extends the deadline nor changes
-    /// the record state.
-    pub fn can_authorize_replay_at(&self, now: Instant) -> bool {
+    /// This is a read-only deadline check: it does not inspect the record
+    /// state, and `true` does not mean the record is eligible to execute a
+    /// replay.
+    pub fn is_before_deadline_at(&self, now: Instant) -> bool {
         now < self.deadline
     }
 

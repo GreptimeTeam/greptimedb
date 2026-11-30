@@ -292,14 +292,14 @@ fn test_zero_retry_budget_closes_window_at_publication() {
 }
 
 #[test]
-fn test_replay_authorization_stops_at_deadline() {
+fn test_is_before_deadline_at_is_strict() {
     let mut record = record(10);
     let deadline = Instant::now() + Duration::from_secs(60);
     record.set_retry_window(deadline - Duration::from_secs(1), deadline);
 
-    assert!(record.can_authorize_replay_at(deadline - Duration::from_nanos(1)));
-    assert!(!record.can_authorize_replay_at(deadline));
-    assert!(!record.can_authorize_replay_at(deadline + Duration::from_nanos(1)));
+    assert!(record.is_before_deadline_at(deadline - Duration::from_nanos(1)));
+    assert!(!record.is_before_deadline_at(deadline));
+    assert!(!record.is_before_deadline_at(deadline + Duration::from_nanos(1)));
 }
 
 #[test]
