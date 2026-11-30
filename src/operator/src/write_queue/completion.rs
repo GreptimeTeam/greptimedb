@@ -194,13 +194,6 @@ impl CompletionHandle {
             }
         }
     }
-
-    /// Detaches only this observer, leaving the record eligible for replay.
-    ///
-    /// Dropping the handle releases its record-slot reference and its reference
-    /// to the completion entry; the record is not cancelled. The completion
-    /// charge remains accounted while another reference to the entry exists.
-    pub fn detach(self) {}
 }
 
 impl fmt::Display for CompletionError {

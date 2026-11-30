@@ -26,18 +26,12 @@ pub enum QueueState {
 }
 
 /// Lifecycle of one queued region request.
-///
-/// Admission and settlement use `Admitted`, `Runnable`, `Settled` and
-/// `CancelledBeforePublication`; `InFlight` marks a replay invocation in
-/// flight and is not reached by those paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordState {
     /// The record exists but has not passed admission.
     Admitted,
     /// The record passed admission and is eligible for selection by replay.
     Runnable,
-    /// A replay invocation is in flight.
-    InFlight,
     /// The record reached a terminal settlement.
     Settled,
     /// The record was cancelled before it passed admission.
@@ -60,7 +54,7 @@ pub struct RecordStateError {
 
 impl QueueState {
     /// Applies the one-way `Open -> Draining -> Closed` transition.
-    pub fn transition(self, next: Self) -> Result<Self, QueueStateError> {
+    pub(crate) fn transition(self, next: Self) -> Result<Self, QueueStateError> {
         let allowed = matches!(
             (self, next),
             (Self::Open, Self::Draining) | (Self::Draining, Self::Closed)
@@ -79,22 +73,19 @@ impl QueueState {
 
 impl RecordState {
     /// Returns whether no transition can leave this state.
-    pub fn is_terminal(self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_terminal(self) -> bool {
         matches!(self, Self::Settled | Self::CancelledBeforePublication)
     }
 
-    /// Applies one record lifecycle transition. Replay may cycle between
-    /// [`RecordState::Runnable`] and [`RecordState::InFlight`]; an
-    /// [`RecordState::Admitted`] record may be cancelled instead of published.
-    pub fn transition(self, next: Self) -> Result<Self, RecordStateError> {
+    /// Applies one record lifecycle transition. An [`RecordState::Admitted`]
+    /// record may be cancelled instead of published.
+    pub(crate) fn transition(self, next: Self) -> Result<Self, RecordStateError> {
         let allowed = matches!(
             (self, next),
             (Self::Admitted, Self::Runnable)
                 | (Self::Admitted, Self::CancelledBeforePublication)
-                | (Self::Runnable, Self::InFlight)
-                | (Self::InFlight, Self::Runnable)
                 | (Self::Runnable, Self::Settled)
-                | (Self::InFlight, Self::Settled)
         );
 
         if allowed {

@@ -25,20 +25,6 @@ pub enum FinalSettlement {
     ReplayNotSent,
 }
 
-/// Why the queue stopped replaying a record.
-///
-/// This records the stopping condition only. The [`FinalSettlement`] reported
-/// to waiters is derived separately from [`SettlementEvidence`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GiveUpReason {
-    Deadline,
-    AttemptBudgetExhausted,
-    TerminalError,
-    StaleTarget,
-    Shutdown,
-    CoordinatorFailure,
-}
-
 /// Typed facts used to derive a settlement.
 ///
 /// The default leaves every fact unset, which derives

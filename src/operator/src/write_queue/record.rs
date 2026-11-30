@@ -164,11 +164,11 @@ pub struct Record {
     pub planned_policy: ReplayPolicy,
     /// The monotonic time at which the retry window starts. `Record::new` writes
     /// a provisional value; `Admission::publish` resets it at admission.
-    pub admitted_at: Instant,
+    admitted_at: Instant,
     /// The absolute deadline after which no replay may be authorized. Derived
     /// from [`Record::admitted_at`] and the retry budget, so publication
     /// restarts it together with the window.
-    pub deadline: Instant,
+    deadline: Instant,
     /// The retained-charge estimate; taken by [`Record::take_charge`] at
     /// settlement.
     charge: Option<RecordCharge>,
@@ -310,6 +310,20 @@ impl Record {
         Ok(())
     }
 
+    /// Returns the retry window as `(admitted_at, deadline)`.
+    #[cfg(test)]
+    pub(crate) fn retry_window(&self) -> (Instant, Instant) {
+        (self.admitted_at, self.deadline)
+    }
+
+    /// Overwrites the retry window, modelling a record whose planning-time
+    /// window has already expired.
+    #[cfg(test)]
+    pub(crate) fn set_retry_window(&mut self, admitted_at: Instant, deadline: Instant) {
+        self.admitted_at = admitted_at;
+        self.deadline = deadline;
+    }
+
     /// Returns the current record lifecycle state.
     pub fn state(&self) -> RecordState {
         self.state
@@ -321,7 +335,7 @@ impl Record {
     }
 
     /// Returns the exclusive retained bytes, or `None` if unmeasurable.
-    pub fn exclusive_bytes(&self) -> Option<u64> {
+    pub(crate) fn exclusive_bytes(&self) -> Option<u64> {
         self.charge.as_ref().and_then(RecordCharge::exclusive_bytes)
     }
 
@@ -346,7 +360,7 @@ impl Record {
     }
 
     /// Applies one lifecycle transition.
-    pub fn transition(&mut self, next: RecordState) -> Result<(), RecordStateError> {
+    pub(crate) fn transition(&mut self, next: RecordState) -> Result<(), RecordStateError> {
         self.state = self.state.transition(next)?;
         Ok(())
     }

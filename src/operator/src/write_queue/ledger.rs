@@ -120,8 +120,10 @@ impl MemoryLedger {
         Ok(self.charge(Charge::Bytes(bytes)))
     }
 
-    /// Reserves the completion observer's fixed state.
-    pub fn reserve_completion(&self) -> Result<ChargeGuard, RejectReason> {
+    /// Reserves only the completion observer's fixed state. Tests use this to
+    /// build completion entries without publishing a record.
+    #[cfg(test)]
+    pub(crate) fn reserve_completion(&self) -> Result<ChargeGuard, RejectReason> {
         self.reserve(PER_COMPLETION_OVERHEAD)
     }
 
@@ -194,32 +196,29 @@ impl MemoryLedger {
     }
 }
 
-impl ChargeGuard {
-    /// Returns the byte charge held by this guard, or zero for a record slot.
-    pub fn bytes(&self) -> u64 {
-        match self.charge.as_ref() {
-            Some(Charge::Bytes(bytes)) => *bytes,
-            Some(Charge::Record) | None => 0,
-        }
-    }
-
-    /// Releases this charge explicitly; equivalent to dropping the guard.
-    pub fn release(self) {
-        drop(self);
-    }
-}
-
 impl Drop for ChargeGuard {
     fn drop(&mut self) {
         let Some(charge) = self.charge.take() else {
             return;
         };
         let mut state = lock(&self.ledger);
+        // The counters never go negative under the ledger's invariants.
+        // `saturating_sub` keeps the drop path safe in release builds; the
+        // debug assertion catches a violated invariant in debug builds.
         match charge {
             Charge::Bytes(bytes) => {
+                debug_assert!(
+                    state.retained_bytes >= bytes,
+                    "released {bytes} bytes with only {} retained",
+                    state.retained_bytes
+                );
                 state.retained_bytes = state.retained_bytes.saturating_sub(bytes);
             }
             Charge::Record => {
+                debug_assert!(
+                    state.retained_records >= 1,
+                    "released a record slot with none retained"
+                );
                 state.retained_records = state.retained_records.saturating_sub(1);
             }
         }

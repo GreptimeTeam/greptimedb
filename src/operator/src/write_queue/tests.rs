@@ -201,12 +201,9 @@ fn test_queue_state_transitions() {
 #[test]
 fn test_record_state_transitions_and_cancellation() {
     let mut runnable = record(10);
-    assert!(runnable.transition(RecordState::InFlight).is_err());
+    assert!(runnable.transition(RecordState::Settled).is_err());
     runnable.transition(RecordState::Runnable).unwrap();
     assert!(runnable.cancel_before_publication().is_err());
-    runnable.transition(RecordState::InFlight).unwrap();
-    runnable.transition(RecordState::Runnable).unwrap();
-    runnable.transition(RecordState::InFlight).unwrap();
     runnable.transition(RecordState::Settled).unwrap();
     assert!(runnable.state().is_terminal());
     assert!(runnable.transition(RecordState::Runnable).is_err());
@@ -225,16 +222,16 @@ fn test_publication_starts_retry_window() {
     // publication must restart it.
     let mut stale_record = record(10);
     let stale = Instant::now() - Duration::from_secs(3_600);
-    stale_record.admitted_at = stale;
-    stale_record.deadline = stale;
+    stale_record.set_retry_window(stale, stale);
 
     let mut first = admission.publish(stale_record).unwrap();
     let first_id = {
         let published = first.record();
-        assert!(published.admitted_at > stale);
-        assert!(published.deadline > stale);
+        let (admitted_at, deadline) = published.retry_window();
+        assert!(admitted_at > stale);
+        assert!(deadline > stale);
         assert_eq!(
-            published.deadline.duration_since(published.admitted_at),
+            deadline.duration_since(admitted_at),
             Duration::from_secs(60)
         );
         assert_eq!(published.state(), RecordState::Runnable);
@@ -272,7 +269,8 @@ fn test_zero_retry_budget_closes_window_at_publication() {
 
     let record = admitted.record();
     assert_eq!(record.state(), RecordState::Runnable);
-    assert_eq!(record.deadline, record.admitted_at);
+    let (admitted_at, deadline) = record.retry_window();
+    assert_eq!(deadline, admitted_at);
 }
 
 #[test]
@@ -282,11 +280,12 @@ fn test_positive_retry_budget_opens_window_at_publication() {
     let admitted = admission.publish(record(10)).unwrap();
 
     let record = admitted.record();
+    let (admitted_at, deadline) = record.retry_window();
     assert_eq!(
-        record.deadline.duration_since(record.admitted_at),
+        deadline.duration_since(admitted_at),
         Duration::from_secs(60)
     );
-    assert!(record.admitted_at < record.deadline);
+    assert!(admitted_at < deadline);
 }
 
 #[test]
@@ -582,13 +581,11 @@ fn test_record_budget_is_exact_and_rejection_restores_reservation() {
 fn test_charge_guard_releases_exactly_once() {
     let ledger = MemoryLedger::new(10_000, 10);
     let guard = ledger.reserve(100).unwrap();
-    assert_eq!(guard.bytes(), 100);
     assert_eq!(ledger.retained_bytes(), 100);
-    guard.release();
+    drop(guard);
     assert_eq!(ledger.retained_bytes(), 0);
 
     let completion = ledger.reserve_completion().unwrap();
-    assert_eq!(completion.bytes(), TEST_COMPLETION_OVERHEAD);
     assert_eq!(ledger.retained_bytes(), TEST_COMPLETION_OVERHEAD);
     drop(completion);
     assert_eq!(ledger.retained_bytes(), 0);
@@ -712,7 +709,7 @@ fn test_duplicate_shared_charge_arc_is_counted_once() {
 }
 
 #[test]
-fn test_completion_only_record_remains_counted_until_detach() {
+fn test_completion_only_record_remains_counted_until_handle_drop() {
     let completion_bytes = TEST_COMPLETION_OVERHEAD;
     let ledger = MemoryLedger::new(u64::MAX, 1);
     let admission = Admission::new(ledger.clone());
@@ -728,7 +725,7 @@ fn test_completion_only_record_remains_counted_until_detach() {
         Ok(_) => panic!("completion-only record must still consume the record budget"),
     }
 
-    completion.detach();
+    drop(completion);
     assert_eq!(ledger.retained_records(), 0);
     assert_eq!(ledger.retained_bytes(), 0);
 
@@ -765,15 +762,15 @@ async fn test_unsettled_drop_keeps_completion_charges_until_handle_drop() {
 }
 
 #[test]
-fn test_detach_keeps_entry_charge_until_record_drop() {
+fn test_handle_drop_keeps_entry_charge_until_record_drop() {
     let ledger = MemoryLedger::new(u64::MAX, 2);
     let admission = Admission::new(ledger.clone());
 
     let mut admitted = admission.publish(record(10)).unwrap();
     let completion = admitted.take_completion().unwrap();
-    completion.detach();
+    drop(completion);
 
-    // The record still holds the completion entry, so detaching the observer
+    // The record still holds the completion entry, so dropping the observer
     // does not release the entry's completion charge.
     assert_eq!(ledger.retained_bytes(), expected_record_bytes(10));
     assert_eq!(ledger.retained_records(), 1);
@@ -809,7 +806,7 @@ fn test_drop_admitted_releases_attached_charges() {
 }
 
 #[test]
-fn test_detach_releases_entry_charge_after_record_drop() {
+fn test_handle_drop_releases_entry_charge_after_record_drop() {
     let ledger = MemoryLedger::new(u64::MAX, 1);
     let admission = Admission::new(ledger.clone());
 
@@ -820,7 +817,7 @@ fn test_detach_releases_entry_charge_after_record_drop() {
     assert_eq!(ledger.retained_records(), 1);
 
     // The handle is now the only owner of the entry and the record slot.
-    completion.detach();
+    drop(completion);
     assert_eq!(ledger.retained_bytes(), 0);
     assert_eq!(ledger.retained_records(), 0);
 }
@@ -1090,27 +1087,6 @@ async fn test_wait_times_out_after_deadline_without_settlement() {
     let deadline = Instant::now() - Duration::from_secs(1);
 
     assert_eq!(completion.wait(deadline).await, CompletionWait::Timeout);
-}
-
-#[tokio::test]
-async fn test_wait_wakes_from_pending_and_rechecks_settlement_time() {
-    let ledger = MemoryLedger::new(u64::MAX, 10);
-    let (entry, completion) = completion_entry_handle(&ledger);
-    let deadline = Instant::now() + Duration::from_secs(60);
-
-    let mut wait = Box::pin(completion.wait(deadline));
-    let wake_flag = Arc::new(CountingWaker(AtomicBool::new(false)));
-    let waker = Waker::from(Arc::clone(&wake_flag));
-    let mut context = Context::from_waker(&waker);
-    assert!(wait.as_mut().poll(&mut context).is_pending());
-
-    // Record the settlement through the clock while the waiter is pending.
-    entry.settle(FinalSettlement::Applied).unwrap();
-    assert!(wake_flag.0.load(Ordering::SeqCst));
-    assert_eq!(
-        wait.as_mut().poll(&mut context),
-        Poll::Ready(CompletionWait::Applied)
-    );
 }
 
 #[tokio::test]

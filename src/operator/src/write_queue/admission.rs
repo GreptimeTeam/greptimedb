@@ -142,9 +142,11 @@ impl Admission {
             .map_err(|_| RejectReason::Unavailable)?;
 
         record.assign_entry_id(entry_id);
-        if record.transition(RecordState::Runnable).is_err() {
-            return Err(RejectReason::Unavailable);
-        }
+        // The state was checked as `Admitted` above and this method owns the
+        // record, so the transition cannot fail.
+        record
+            .transition(RecordState::Runnable)
+            .expect("admitted record must become runnable");
 
         let AdmissionCharges {
             payload,
@@ -185,8 +187,8 @@ impl AdmittedRecord {
     /// Settles once, notifies waiters, releases the payload charge, and drops the
     /// record (including its retained request and sidecar). If
     /// [`Self::take_completion`] moved the handle out, the handle keeps the
-    /// remaining references, so both charges stay accounted until it is dropped
-    /// or detached; otherwise both charges are released here.
+    /// remaining references, so both charges stay accounted until it is
+    /// dropped; otherwise both charges are released here.
     ///
     /// Extract bounded metadata with [`Self::record`] before calling this method.
     /// The `Result` is defensive under the current publication contract: the

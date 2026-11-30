@@ -37,7 +37,7 @@ pub use record::{
     ColumnCompatibility, CompatibilitySidecar, EntryId, FirstRoundDisposition, FlowDecision,
     Record, RecordCharge, RecordInit, RecordInitError, ReplayPolicy, SharedCharge,
 };
-pub use settlement::{FinalSettlement, GiveUpReason, SettlementEvidence, final_settlement};
+pub use settlement::{FinalSettlement, SettlementEvidence, final_settlement};
 pub use state::{QueueState, QueueStateError, RecordState, RecordStateError};
 
 /// Locks a queue mutex, recovering from poison.
