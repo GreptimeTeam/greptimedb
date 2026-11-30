@@ -135,7 +135,8 @@ impl ConstraintPruner {
                     return None;
                 }
                 let region = all_regions[route[0].source_expr_index - partition_expr_offset];
-                // Writes without a matching explicit rule can be sent to region zero.
+                // Persisted rules are loaded without checking coverage. Writes in a gap go to
+                // region 0, so even a fully covered layout may scan one extra region here.
                 let hash_matches = region.region_number() == 0
                     || hash_atomics
                         .chunk_by(Self::same_source_expr)
@@ -317,7 +318,9 @@ impl ConstraintPruner {
 #[cfg(test)]
 mod tests {
     use datatypes::value::Value;
+    use partition::PartitionRule;
     use partition::expr::{Operand, PartitionExpr, RestrictedOp, col};
+    use partition::multi_dim::MultiDimPartitionRule;
     use store_api::storage::RegionId;
 
     use super::*;
@@ -423,21 +426,36 @@ mod tests {
     #[test]
     fn test_hash_equality_keeps_null_and_unmatched_write_destinations() {
         let hash = Operand::IcebergHash(IcebergHash::new("host"));
-        let partitions = [
+        let exprs = vec![
             hash.clone().gt_eq(Value::Int32(1_073_741_824)),
-            hash.clone().lt(Value::Int32(-1_073_741_824)),
-            hash.clone()
-                .gt_eq(Value::Int32(0))
-                .and(hash.clone().lt(Value::Int32(1_073_741_824))),
-            hash.clone()
-                .gt_eq(Value::Int32(-1_073_741_824))
-                .and(hash.lt(Value::Int32(0))),
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(i, expr)| create_test_partition_info(i as u64, Some(expr)))
-        .collect::<Vec<_>>();
-        let host_eq = [col("host").eq(Value::String("a".into()))];
+            hash.clone().lt(Value::Int32(0)),
+            hash.eq(Value::Int32(0)),
+        ];
+        let build_rule = |check_exprs| {
+            MultiDimPartitionRule::try_new(
+                vec!["host".into()],
+                vec![0, 1, 2],
+                exprs.clone(),
+                check_exprs,
+            )
+        };
+        assert!(matches!(
+            build_rule(true),
+            Err(partition::error::Error::CheckpointNotCovered { .. })
+        ));
+
+        // The metadata loader skips the DDL coverage check. 'a' hashes into the gap.
+        let rule = build_rule(false).unwrap();
+        let host = Value::from("a");
+        assert_eq!(rule.find_region(std::slice::from_ref(&host)).unwrap(), 0);
+        assert_eq!(rule.find_region(&[Value::Null]).unwrap(), 1);
+
+        let partitions = exprs
+            .into_iter()
+            .enumerate()
+            .map(|(i, expr)| create_test_partition_info(i as u64, Some(expr)))
+            .collect::<Vec<_>>();
+        let host_eq = [col("host").eq(host)];
         let mut regions = ConstraintPruner::prune_regions_with_scan_equalities(
             &host_eq,
             &partitions,
@@ -445,16 +463,8 @@ mod tests {
             &host_eq,
         )
         .unwrap();
-        regions.sort();
-        // Unmatched writes go to region 0, omitted keys can route to 1, and 'a' hashes into 2.
-        assert_eq!(
-            regions,
-            vec![
-                RegionId::new(1, 0),
-                RegionId::new(1, 1),
-                RegionId::new(1, 2)
-            ]
-        );
+        regions.sort_unstable();
+        assert_eq!(regions, [RegionId::new(1, 0), RegionId::new(1, 1)]);
     }
 
     #[test]

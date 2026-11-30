@@ -78,8 +78,8 @@ SELECT "host-name", v FROM hash_function_rules WHERE 'b' = "host-name";
 
 DROP TABLE hash_function_rules;
 
--- An omitted key can route as NULL to region 1 before the region fills the default.
--- The old row must still be found after the default is dropped.
+-- Check visibility after DROP DEFAULT for a write that omitted host. The NULL route is
+-- region 1 and 'a' routes to region 2; no input needs the region 0 fallback here.
 CREATE TABLE hash_equality_default (
   host STRING DEFAULT 'a',
   ts TIMESTAMP TIME INDEX,
