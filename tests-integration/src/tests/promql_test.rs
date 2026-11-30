@@ -3214,6 +3214,15 @@ async fn native_promql_non_millisecond_time_index_answers_like_legacy() {
             "TQL EVAL (3, 3, '1s') rate(native_sec[3s])",
             ReportedName::Nothing,
         ),
+        // Two selectors over tables in different units, each read in its own.
+        (
+            "TQL EVAL (1, 2, '1s') sum(count_over_time(native_us[2s])) + sum(count_over_time(native_ns[2s]))",
+            ReportedName::Nothing,
+        ),
+        (
+            "TQL EVAL (2, 3, '1s') sum(rate(native_sec[3s])) - sum(rate(native_us[2s]))",
+            ReportedName::Nothing,
+        ),
     ];
     // Once from the memtables and once from the flushed files.
     for flushed in [false, true] {
@@ -3283,6 +3292,12 @@ async fn native_promql_discovery_over_mixed_time_units_is_declined() {
             )
         },
     )));
+    let declined = || {
+        query::metrics::NATIVE_PROMQL_DECLINED_TOTAL
+            .with_label_values(&["discovered_metrics_disagree_on_time_unit"])
+            .get()
+    };
+    let declined_before = declined();
     let result = instance
         .do_query(
             r#"TQL EVAL (2, 2, '1s') count_over_time({host=~"a|b"}[2s])"#,
@@ -3290,6 +3305,11 @@ async fn native_promql_discovery_over_mixed_time_units_is_declined() {
         )
         .await
         .remove(0);
+    assert_eq!(
+        declined() - declined_before,
+        1,
+        "the native route must decline for the mixed units, not for another cause"
+    );
     // The existing plan, which the statement keeps, refuses a nameless selector.
     if let Ok(output) = result {
         panic!("answered natively: {:?}", native_rows(output, None).await);
