@@ -123,7 +123,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     .is_some_and(|(owner, _)| Arc::ptr_eq(owner, &region)))
         {
             warn!(
-                "Region {region_id} has rows in its memtable or a running tail replay, refusing to hand it over"
+                "Region {region_id} has rows in its memtable or its own running tail replay, refusing to hand it over"
             );
             region.manifest_ctx.end_catchup();
             sender.send(Err(error::RegionBusySnafu { region_id }.build()));

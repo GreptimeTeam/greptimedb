@@ -3145,8 +3145,8 @@ async fn test_handover_records_source_tail_and_replays_it() {
 /// A handover whose request names no source fails, before the log store hands anything over,
 /// when the source has entries to recover, and leaves the region a Follower.
 #[tokio::test]
-async fn test_handover_from_unknown_source_fails() {
-    let region = TestRegion::new("handover-unknown-source", true, None).await;
+async fn test_handover_without_source_fails() {
+    let region = TestRegion::new("handover-without-source", true, None).await;
     region.flush_and_demote().await;
     let last = region.write_handed_over_remote_rows().await;
     let mito_region = region.engine.get_region(region.region_id).unwrap();
@@ -3600,7 +3600,7 @@ async fn test_unapplied_handover_releases_wal_up_to_floor() {
     assert!(stored.is_empty(), "{stored:?}");
 }
 
-/// A handover of a region whose tail replay has not reported its end is refused retryably: the
+/// A handover of a region whose own tail replay has not reported its end is refused retryably: the
 /// replay may still have a committed edit for the worker to apply. A replay in its manifest
 /// commit holds the manifest lock across the storage write, and the refusal does not wait for
 /// it. Once the replay ends, a retry hands the region over and the version holds the replayed
