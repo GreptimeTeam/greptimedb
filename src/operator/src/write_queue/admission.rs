@@ -46,6 +46,7 @@ pub struct Admission {
 /// value without calling [`Self::settle`] leaves the entry unsettled, and every
 /// waiter observes `Timeout` once its deadline passes. Without a replay
 /// outcome, the owner settles with [`FinalSettlement::IssueUnknown`].
+#[must_use = "an admitted record must be settled or explicitly transferred to its owner"]
 pub struct AdmittedRecord {
     record: Record,
     entry: Arc<CompletionEntry>,

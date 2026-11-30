@@ -18,6 +18,10 @@
 //! state needed to replay it. [`Admission::publish`] charges the retained
 //! footprint against a [`MemoryLedger`] before the record becomes eligible for
 //! replay, and each charge is released when its last holder drops it.
+//!
+//! Mutex poison recovery is an availability policy, not a state-repair
+//! mechanism: it keeps a lock usable after a panic but does not reconcile state
+//! left inconsistent by that panic.
 
 mod admission;
 mod completion;
@@ -41,6 +45,10 @@ pub use settlement::{FinalSettlement, SettlementEvidence, final_settlement};
 pub use state::{QueueState, QueueStateError, RecordState, RecordStateError};
 
 /// Locks a queue mutex, recovering from poison.
+///
+/// Recovery is an availability policy, not a state-repair mechanism: a
+/// recovered guard may expose state left inconsistent by the panic. In
+/// particular, recovering a ledger lock does not reconcile its counters.
 ///
 /// The guarded values are lifecycle states and counters; a panic in one lock
 /// holder must not make the queue permanently unusable for every later caller.

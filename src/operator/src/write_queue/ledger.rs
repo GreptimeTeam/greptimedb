@@ -202,9 +202,12 @@ impl MemoryLedger {
 impl Drop for ChargeGuard {
     fn drop(&mut self) {
         let mut state = lock(&self.ledger);
-        // The counters never go negative under the ledger's invariants.
-        // `saturating_sub` keeps the drop path safe in release builds; the
-        // debug assertion catches a violated invariant in debug builds.
+        // Under the ledger's invariants the counter covers this release, so
+        // the subtraction below is exact. `saturating_sub` only prevents an
+        // unsigned wrap after an invariant violation; it does not restore
+        // accounting, and a broken ledger may remain over- or under-counted.
+        // The debug assertion catches a release larger than the counter, not
+        // every accounting mismatch.
         match self.charge {
             Charge::Bytes(bytes) => {
                 debug_assert!(
