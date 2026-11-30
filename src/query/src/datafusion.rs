@@ -282,6 +282,7 @@ impl DatafusionQueryEngine {
         let rowkey_columns = table_info
             .meta
             .row_key_column_names()
+            .chain(table_info.meta.partition_column_names())
             .collect::<Vec<&String>>();
         let column_vectors = column_vectors
             .into_iter()
