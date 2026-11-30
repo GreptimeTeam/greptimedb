@@ -17,7 +17,7 @@ mod tests;
 
 use serde::{Deserialize, Serialize};
 use snafu::{OptionExt, ResultExt, ensure};
-use store_api::metadata::RegionMetadataRef;
+use store_api::metadata::{RegionMetadata, RegionMetadataRef};
 use store_api::storage::RegionId;
 use tokio::sync::oneshot;
 
@@ -57,7 +57,20 @@ pub enum PublicationOutcome {
     StaleInputs,
 }
 
+/// Returns whether both snapshots describe the same table-compaction target range.
+/// ALTER may change the schema while compaction runs. Publication verifies the
+/// output footer against the captured schema and checks the input files separately.
+pub fn is_table_compaction_metadata_compatible(
+    captured: &RegionMetadata,
+    current: &RegionMetadata,
+) -> bool {
+    captured.region_id == current.region_id
+        && captured.partition_expr_version == current.partition_expr_version
+        && captured.partition_expr == current.partition_expr
+}
+
 impl MitoEngine {
+    /// Reads committed inputs while an ordinary edit or ALTER is in progress.
     pub fn table_compaction_snapshot(
         &self,
         region_id: RegionId,
@@ -66,7 +79,14 @@ impl MitoEngine {
             .find_region(region_id)
             .context(RegionNotFoundSnafu { region_id })?;
         ensure!(
-            region.state() == RegionRoleState::Leader(RegionLeaderState::Writable),
+            match region.state() {
+                RegionRoleState::Leader(
+                    RegionLeaderState::Writable | RegionLeaderState::Altering,
+                ) => true,
+                RegionRoleState::Leader(RegionLeaderState::Editing) =>
+                    region.manifest_ctx.staging_partition_info().is_none(),
+                _ => false,
+            },
             RegionBusySnafu { region_id }
         );
         let current = region.version_control.current();
