@@ -462,6 +462,24 @@ async fn execute_repartition_chaos(ctx: FuzzContext, input: FuzzInput) -> Result
     } else {
         alter_table_partitions_expr_from_table_ctx(&before_table_ctx, &mut rng, false)
     };
+    // A merge requires every participating region to hold only the files it wrote itself, but a
+    // split hands the parent's SSTs to its children unchanged, so merging them is refused until
+    // each child has rewritten them. Strict-window compaction rewrites even a lone file; a split
+    // needs no such preparation, so only merges compact first. This runs before the network chaos
+    // is injected, so the compaction itself is not part of the fault window.
+    if matches!(repartition_expr, RepartitionExpr::Merge(_)) {
+        let compact_sql = format!(
+            "ADMIN COMPACT_TABLE('{}', 'strict_window', 'window=3600')",
+            before_table_ctx.name
+        );
+        info!("Compaction sql before merge: {compact_sql}");
+        let result = sqlx::query(sqlx::AssertSqlSafe(compact_sql.as_str()))
+            .execute(&ctx.greptime)
+            .await
+            .context(error::ExecuteQuerySnafu { sql: &compact_sql })?;
+        info!("Compaction result: {result:?}");
+    }
+
     let after_table_ctx = Arc::new(
         Arc::unwrap_or_clone(before_table_ctx.clone())
             .repartition(repartition_expr.clone())
