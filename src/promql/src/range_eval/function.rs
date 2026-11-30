@@ -69,6 +69,69 @@ impl RangeFunction {
         !matches!(self, Self::LastOverTime | Self::FirstOverTime)
     }
 
+    /// The PromQL name of this function.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Rate => "rate",
+            Self::Increase => "increase",
+            Self::Delta => "delta",
+            Self::Irate => "irate",
+            Self::Idelta => "idelta",
+            Self::AvgOverTime => "avg_over_time",
+            Self::MinOverTime => "min_over_time",
+            Self::MaxOverTime => "max_over_time",
+            Self::SumOverTime => "sum_over_time",
+            Self::CountOverTime => "count_over_time",
+            Self::LastOverTime => "last_over_time",
+            Self::PresentOverTime => "present_over_time",
+            Self::StddevOverTime => "stddev_over_time",
+            Self::StdvarOverTime => "stdvar_over_time",
+            Self::QuantileOverTime(_) => "quantile_over_time",
+            Self::Resets => "resets",
+            Self::Changes => "changes",
+            Self::Deriv => "deriv",
+            Self::PredictLinear(_) => "predict_linear",
+            Self::DoubleExponentialSmoothing { .. } => "double_exponential_smoothing",
+            Self::FirstOverTime => "first_over_time",
+            Self::MadOverTime => "mad_over_time",
+            Self::TsOfFirstOverTime => "ts_of_first_over_time",
+            Self::TsOfLastOverTime => "ts_of_last_over_time",
+            Self::TsOfMinOverTime => "ts_of_min_over_time",
+            Self::TsOfMaxOverTime => "ts_of_max_over_time",
+        }
+    }
+
+    /// The function `name` denotes when it takes no argument besides the range vector.
+    pub fn without_arguments(name: &str) -> Option<Self> {
+        [
+            Self::Rate,
+            Self::Increase,
+            Self::Delta,
+            Self::Irate,
+            Self::Idelta,
+            Self::AvgOverTime,
+            Self::MinOverTime,
+            Self::MaxOverTime,
+            Self::SumOverTime,
+            Self::CountOverTime,
+            Self::LastOverTime,
+            Self::PresentOverTime,
+            Self::StddevOverTime,
+            Self::StdvarOverTime,
+            Self::Resets,
+            Self::Changes,
+            Self::Deriv,
+            Self::FirstOverTime,
+            Self::MadOverTime,
+            Self::TsOfFirstOverTime,
+            Self::TsOfLastOverTime,
+            Self::TsOfMinOverTime,
+            Self::TsOfMaxOverTime,
+        ]
+        .into_iter()
+        .find(|function| function.name() == name)
+    }
+
     /// Whether a window holding native histograms can answer with one; every other function
     /// reduces it to a float.
     pub(crate) fn yields_histograms(self) -> bool {
