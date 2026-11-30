@@ -38,6 +38,7 @@ use datatypes::series::histogram::{
 use datatypes::series::samples::{SampleRef, Samples, Series, SeriesFields, SeriesSchema};
 use datatypes::series::time::{GridSpan, TimeAxis};
 
+use crate::functions::kahan_inc;
 use crate::go_format::format_float_f;
 use crate::grid_series::{GridSeriesBuilder, external};
 use crate::histogram_eval::float_histogram::FloatHistogram;
@@ -1806,17 +1807,4 @@ fn update_avg(words: &mut [f64], sample: f64) {
     }
     let q = (count - 1.0) / count;
     (words[2], words[1]) = kahan_inc(sample / count, q * words[2], q * words[1]);
-}
-
-/// Prometheus `kahansum.Inc`, with the Neumaier swap.
-fn kahan_inc(inc: f64, sum: f64, compensation: f64) -> (f64, f64) {
-    let t = sum + inc;
-    let compensation = if t.is_infinite() {
-        0.0
-    } else if sum.abs() >= inc.abs() {
-        compensation + ((sum - t) + inc)
-    } else {
-        compensation + ((inc - t) + sum)
-    };
-    (t, compensation)
 }
