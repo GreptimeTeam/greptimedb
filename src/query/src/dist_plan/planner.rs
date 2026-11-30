@@ -360,7 +360,9 @@ impl DistExtensionPlanner {
                 (Vec::new(), partitions)
             };
 
-            // Repartition publishes new bounds before the staging regions serve them.
+            // Repartition publishes new bounds before staging regions serve them. If any route is
+            // staging, skip hash inference for the whole table. This checks only the planning-time
+            // layout: MergeScanExec sends the selected IDs without a partition version.
             let scan_equalities = if partition_expressions.is_empty()
                 || physical_table_route
                     .region_routes
