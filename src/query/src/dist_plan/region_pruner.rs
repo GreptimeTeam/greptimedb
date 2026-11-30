@@ -121,7 +121,9 @@ impl ConstraintPruner {
         query_expr_count: usize,
         partition_expr_offset: usize,
     ) -> Vec<RegionId> {
-        // Collider emits atomics in source_expr_index order, keeping branches of a source contiguous.
+        // In partition::collider, Collider::new visits sources in index order and
+        // Collider::collide_expr appends each source's OR branches together. Both partition_point
+        // and chunk_by below rely on that order.
         let (filter_atomics, partition_atomics) = atomics.split_at(
             atomics.partition_point(|atomic| atomic.source_expr_index < partition_expr_offset),
         );
