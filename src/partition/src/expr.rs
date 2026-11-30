@@ -443,6 +443,63 @@ impl PartitionExpr {
         }
     }
 
+    /// Upper bound on the nodes either side may hold for a structural containment
+    /// proof: the proof walks two trees instead of expanding them, so this only keeps a
+    /// pathological request from doing unbounded work. A shape past the bound is not
+    /// proven, and the caller decides what an unproven shape means.
+    const STRUCTURAL_IMPLICATION_MAX_NODES: usize = 4096;
+
+    /// Whether `self` provably admits no row that `broader` excludes, without
+    /// expanding either side.
+    ///
+    /// Both sides are read as disjuncts of conjuncts: every `OR` arm of `self` has to
+    /// conjoin all of `broader`'s own conjuncts. A remap builds each range by
+    /// conjoining the target expression, so this proves exactly the shapes it
+    /// publishes, at the cost of walking the two trees rather than of expanding a
+    /// union whose disjunct count would exceed any install budget.
+    ///
+    /// A conjunction is exact here: `self` might also be implied by a `broader` it does
+    /// not mention structurally, so `false` means "not proven this way", never "wider".
+    pub fn structurally_implies(&self, broader: &Self) -> bool {
+        let mut budget = Self::STRUCTURAL_IMPLICATION_MAX_NODES;
+        let Some(wider) = broader.conjunct_keys(&mut budget) else {
+            return false;
+        };
+        let Some(arms) = self.disjuncts(&mut budget) else {
+            return false;
+        };
+        arms.iter().all(|arm| {
+            arm.conjunct_keys(&mut budget)
+                .is_some_and(|narrower| wider.iter().all(|key| narrower.contains(key)))
+        })
+    }
+
+    /// Splits `self` into the conjuncts of one disjunct, by [Self::exact_key].
+    fn conjunct_keys(&self, budget: &mut usize) -> Option<Vec<String>> {
+        *budget = budget.checked_sub(1)?;
+        match (self.op(), self.lhs(), self.rhs()) {
+            (RestrictedOp::And, Operand::Expr(lhs), Operand::Expr(rhs)) => {
+                let mut keys = lhs.conjunct_keys(budget)?;
+                keys.extend(rhs.conjunct_keys(budget)?);
+                Some(keys)
+            }
+            _ => Some(vec![self.exact_key()]),
+        }
+    }
+
+    /// Splits `self` into its `OR` arms, each a conjunction of conjuncts.
+    fn disjuncts<'a>(&'a self, budget: &mut usize) -> Option<Vec<&'a Self>> {
+        *budget = budget.checked_sub(1)?;
+        match (self.op(), self.lhs(), self.rhs()) {
+            (RestrictedOp::Or, Operand::Expr(lhs), Operand::Expr(rhs)) => {
+                let mut arms = lhs.disjuncts(budget)?;
+                arms.extend(rhs.disjuncts(budget)?);
+                Some(arms)
+            }
+            _ => Some(vec![self]),
+        }
+    }
+
     /// Converts [Self] to [Partition].
     pub fn as_pb_partition(&self) -> error::Result<Partition> {
         Ok(Partition {

@@ -292,6 +292,16 @@ impl RemapManifest {
                     FileMetaRef::from(meta)
                 };
 
+            // A range this remap publishes must be one a target can install; failing
+            // here stops the remap before it writes a staging manifest no target could
+            // apply, instead of stranding the repartition at the install step.
+            Self::ensure_installable_owned_range(
+                target_region_id,
+                *file_id,
+                file_meta_clone.owned_range.as_deref(),
+                target_domain.as_ref(),
+            )?;
+
             // Insert or merge into target manifest
             // Same file might be added from multiple overlapping old regions
             use std::collections::hash_map::Entry;
@@ -372,6 +382,45 @@ impl RemapManifest {
         push(&mut operands, target_domain);
 
         Self::combine(region_id, RestrictedOp::And, operands)
+    }
+
+    /// Ensures the target can install the range this remap publishes for `file_id`.
+    ///
+    /// The install accepts an exactly equal range or one that structurally implies the
+    /// target expression; a range that is neither would be refused after the staging
+    /// manifest was written, so the remap refuses it first.
+    fn ensure_installable_owned_range(
+        region_id: RegionId,
+        file_id: FileId,
+        owned_range: Option<&PartitionExpr>,
+        target_domain: Option<&PartitionExpr>,
+    ) -> Result<()> {
+        let Some(target_domain) = target_domain else {
+            return Ok(());
+        };
+        let Some(owned_range) = owned_range else {
+            return error::InvalidRequestSnafu {
+                region_id,
+                reason: format!(
+                    "a repartition target named a partition expression but file {file_id:?} \
+                     was published without an ownership range"
+                ),
+            }
+            .fail();
+        };
+        if owned_range.exact_key() == target_domain.exact_key()
+            || owned_range.structurally_implies(target_domain)
+        {
+            return Ok(());
+        }
+        error::InvalidRequestSnafu {
+            region_id,
+            reason: format!(
+                "the ownership range of file {file_id:?} does not imply the target partition \
+                 expression, so no target could install it"
+            ),
+        }
+        .fail()
     }
 
     fn union_owned_range(

@@ -2010,6 +2010,7 @@ async fn test_apply_staging_manifest_installs_a_respelled_owned_range() {
             new_partition_exprs: [(target_region_id, seconds_json.clone())]
                 .into_iter()
                 .collect(),
+            validate_only: false,
         })
         .await
         .unwrap();

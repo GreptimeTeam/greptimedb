@@ -299,6 +299,19 @@ fn check_remap_owned_range(
 /// `TIME 1000 milliseconds` stay distinct. A shape that cannot be expanded within
 /// [MAX_INSTALL_RANGE_DISJUNCTS] is not proven, so the caller fails closed.
 fn implies(narrower: &PartitionExpr, broader: &PartitionExpr) -> bool {
+    // Two identical ranges need no proof at all: a remap can publish a union wide
+    // enough that expanding it would exceed the budget below.
+    if narrower.exact_key() == broader.exact_key() {
+        return true;
+    }
+    // A remap builds each range by conjoining the target expression, so containment is
+    // structural: this proves those shapes at the cost of walking two trees, and a
+    // deeply nested union the remapper accepted still installs.
+    if narrower.structurally_implies(broader) {
+        return true;
+    }
+    // Fall back to the expansion-based proof, which also covers shapes the structural
+    // rule cannot see, within the width budget.
     if disjunct_count(narrower) > MAX_INSTALL_RANGE_DISJUNCTS
         || disjunct_count(broader) > MAX_INSTALL_RANGE_DISJUNCTS
     {
@@ -487,7 +500,8 @@ mod tests {
             .expect("a distributed union keeps implying the target");
     }
 
-    /// An expansion that cannot be bounded is refused instead of attempted.
+    /// An expansion that cannot be bounded is refused instead of attempted - except for
+    /// the two shapes that need no expansion.
     #[test]
     fn test_remap_install_refuses_an_unbounded_expansion() {
         // Four disjoint ranges intersected twelve times: 4^12 disjuncts, a count
@@ -505,6 +519,40 @@ mod tests {
             expr = expr.and(quarter(step * 10));
         }
         assert!(disjunct_count(&expr) > MAX_INSTALL_RANGE_DISJUNCTS);
-        assert!(!implies(&expr, &expr));
+        // Identical ranges are accepted without expanding anything.
+        assert!(implies(&expr, &expr));
+        // A wider shape is neither identical nor structurally contained, so the
+        // expansion stays the only proof and it is out of budget.
+        let wider = or(expr.clone(), range(0, 1));
+        assert!(!implies(&wider, &expr));
+    }
+
+    /// A remap conjoins the target expression, so its published range is structurally
+    /// contained even when expanding it to count disjuncts would be astronomical.
+    #[test]
+    fn test_remap_install_accepts_a_structurally_contained_range() {
+        let target = range(0, 1000);
+        let quarter = |step: i64| {
+            let mut disjunction = range(step, step + 1);
+            for offset in 1..4 {
+                let bound = step + offset;
+                disjunction = or(disjunction, range(bound, bound + 1));
+            }
+            disjunction
+        };
+        let mut expr = quarter(0).and(target.clone());
+        for step in 1..12 {
+            expr = expr.and(quarter(step * 10));
+        }
+        assert!(
+            disjunct_count(&expr) > MAX_INSTALL_RANGE_DISJUNCTS,
+            "the shape must be past the expansion budget for this to prove anything"
+        );
+        assert!(
+            implies(&expr, &target),
+            "every arm conjoins the target, which is a structural proof"
+        );
+        check_remap_owned_range(RegionId::new(1, 1), FileId::random(), Some(&expr), &target)
+            .expect("a structurally contained range installs without expanding");
     }
 }

@@ -55,6 +55,15 @@ struct ScopedMetadata<T: Eq + Hash> {
     /// re-authorized one never hands back the older range. It is `None` for values
     /// without a range, including every registered `PartitionExpr`.
     owned_range_key: Option<String>,
+    /// Exact identity of the value's creator expression, by
+    /// [PartitionExpr::exact_key].
+    ///
+    /// [PartitionExpr] equality compares literals as Rust `Value`s, which cannot tell
+    /// `TIME 1 second` from `TIME 1000 milliseconds` apart, so a registered expression
+    /// and a registered `FileMeta` carrying one would otherwise share an entry and be
+    /// served as a single spelling. The reader compares the creator expression exactly,
+    /// so collapsing two spellings lets it treat a filter as redundant and skip it.
+    creator_exact_key: Option<String>,
 }
 
 impl<T: Eq + Hash> MetadataRef<T> {
@@ -213,6 +222,7 @@ impl FileMetadataInterner {
                     value: expr.as_arc().clone(),
                     // A `PartitionExpr` has no row authorization of its own.
                     owned_range_key: None,
+                    creator_exact_key: Some(expr.exact_key()),
                 }),
             ));
             if let Some(owned) = meta.get_mut() {
@@ -225,6 +235,10 @@ impl FileMetadataInterner {
             self.inner.files[shard].intern_sized(ScopedMetadata {
                 table_id: meta.region_id.table_id(),
                 owned_range_key: meta.owned_range_key(),
+                creator_exact_key: meta
+                    .partition_expr
+                    .as_deref()
+                    .map(partition::expr::PartitionExpr::exact_key),
                 value: meta.as_arc().clone(),
             }),
         ));
@@ -243,6 +257,48 @@ mod tests {
 
     use super::*;
     use crate::sst::file::FileMeta;
+
+    /// Two creator expressions that compare equal as `Value`s are two spellings, and the
+    /// reader compares them exactly, so the interner must not fold them into one.
+    #[test]
+    fn test_interner_keeps_differently_spelled_creator_expressions() {
+        let interner = FileMetadataInterner::new();
+        let seconds = partition::expr::col("ts").gt(datatypes::value::Value::Timestamp(
+            common_time::Timestamp::new_second(1),
+        ));
+        let millis = partition::expr::col("ts").gt(datatypes::value::Value::Timestamp(
+            common_time::Timestamp::new_millisecond(1000),
+        ));
+        assert_eq!(seconds, millis, "`==` cannot tell the two apart");
+        assert_ne!(seconds.exact_key(), millis.exact_key());
+
+        // One physical file, described twice: only the creator spelling differs.
+        let region_id = RegionId::new(1, 1);
+        let file_id = FileId::random();
+        let described = |partition_expr: &partition::expr::PartitionExpr| FileMeta {
+            region_id,
+            file_id,
+            partition_expr: Some(partition_expr.clone().into()),
+            ..Default::default()
+        };
+        let seconds_meta = interner.intern(described(&seconds).into());
+        let millis_meta = interner.intern(described(&millis).into());
+        assert!(
+            !MetadataRef::ptr_eq(&seconds_meta, &millis_meta),
+            "two spellings are two registered values"
+        );
+        assert_eq!(
+            seconds.exact_key(),
+            seconds_meta.partition_expr.as_deref().unwrap().exact_key()
+        );
+        assert_eq!(
+            millis.exact_key(),
+            millis_meta.partition_expr.as_deref().unwrap().exact_key()
+        );
+        // Interning the same spelling twice still shares one value.
+        let again = interner.intern(described(&millis).into());
+        assert!(MetadataRef::ptr_eq(&millis_meta, &again));
+    }
 
     #[test]
     fn test_retirement_after_delayed_reader_release() {

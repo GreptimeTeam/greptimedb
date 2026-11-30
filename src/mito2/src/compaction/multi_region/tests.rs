@@ -1441,6 +1441,65 @@ async fn test_shared_source_scans_the_complete_file_and_authorizes_each_target()
     );
 }
 
+/// Sparse primary-key encoding keeps the individual tag columns out of the reader's
+/// schema, so an ownership predicate on one has to materialize the column it needs from
+/// the key instead of failing to resolve it.
+#[tokio::test]
+async fn test_shared_source_authorizes_a_sparse_encoded_region() {
+    let fixture = Fixture::new(PrimaryKeyEncoding::Sparse, FormatType::Flat, 0).await;
+    let left = RegionId::new(1, 0);
+    let right = RegionId::new(1, 1);
+    let file_id = fixture.source.file_id();
+    let mut plan = fixture.plan(2);
+    for target in plan.targets.values_mut() {
+        let domain = crate::region::parse_partition_expr(target.metadata.partition_expr.as_deref())
+            .unwrap()
+            .unwrap();
+        target.inputs.get_mut(&file_id).unwrap().owned_range = Some(domain.into());
+    }
+    // The captured source is one holder's reference, as in the dense fixture.
+    let left_domain =
+        crate::region::parse_partition_expr(plan.targets[&left].metadata.partition_expr.as_deref())
+            .unwrap()
+            .unwrap();
+    plan.sources[0].owned_range = Some(left_domain.into());
+    // A tag predicate: `tag_0` is not a column of the sparse reader batch.
+    plan.targets
+        .get_mut(&left)
+        .unwrap()
+        .inputs
+        .get_mut(&file_id)
+        .unwrap()
+        .owned_range = Some(col("tag_0").lt(Value::String("008".into())).into());
+
+    let (context, _) = fixture.context(None);
+    let counters = Arc::new(SourceCounters::default());
+    let source = source::SharedSource::build(
+        &plan,
+        &context,
+        validate_plan(&plan).unwrap(),
+        counters.clone(),
+    )
+    .await
+    .expect("a sparse region must authorize a tag predicate");
+    let mut rows = HashMap::new();
+    let mut stream = source.batches();
+    while let Some(source::SourceEvent { region_id, batch }) = stream.try_next().await.unwrap() {
+        *rows.entry(region_id).or_insert(0usize) += batch.num_rows();
+    }
+    // The same counts the dense fixture produces for this narrowing: the left half keeps
+    // only the rows below the "008" cut of its own domain, the right half all of its own.
+    assert_eq!(Some(&32), rows.get(&left));
+    assert_eq!(Some(&60), rows.get(&right));
+    assert_eq!(
+        124,
+        counters
+            .physical_rows
+            .load(std::sync::atomic::Ordering::Relaxed),
+        "the scan still reads the complete physical file"
+    );
+}
+
 /// The counterexample the routing validation exists for: the physical file holds
 /// rows above the creator's `k < 016` bound. The left holder is unrestricted and
 /// can read them, the right holder routes them but only authorizes the tail, so

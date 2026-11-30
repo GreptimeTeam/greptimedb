@@ -2349,6 +2349,26 @@ impl ManifestContext {
                 }
             );
 
+            // Every level, not only the shared slot: the row authorization belongs to
+            // one reference, so no edit may move it outside the staging apply that
+            // computed it. A replay of an import captured before a remap carries the
+            // wider range (`Some(range) -> None`) and would restore rows the region
+            // already gave up; a respelled predicate is equal as a value while
+            // admitting different rows, so the comparison is the exact identity rather
+            // than predicate equality. An index-only update keeps the range and passes.
+            ensure!(
+                edit.files_to_add.iter().all(|file| {
+                    manifest.files.get(&file.file_id).is_none_or(|current| {
+                        current.same_owned_range(file)
+                            || (is_staging && current.reauthorizes_owned_range(file))
+                    })
+                }),
+                InvalidRequestSnafu {
+                    region_id: manifest.metadata.region_id,
+                    reason: "An edit cannot re-authorize a visible reference outside a staging apply",
+                }
+            );
+
             // Checks whether the region is truncated.
             let Some(truncated_entry_id) = manifest.truncated_entry_id else {
                 continue;
@@ -3957,6 +3977,95 @@ mod tests {
         );
         assert_eq!(
             range("008").as_ref(),
+            region.manifest_ctx.manifest().await.files[&file_id]
+                .owned_range
+                .as_ref()
+        );
+    }
+
+    /// A replay of an edit captured before a remap carries the wider range. The
+    /// reference may sit at any level, so the identity check lives on the ordinary
+    /// commit rather than only in the shared slot.
+    #[tokio::test]
+    async fn test_replay_cannot_widen_an_ordinary_level_reference() {
+        use common_time::Timestamp;
+
+        use crate::sst::file::{FileMeta, PartitionExprRef};
+
+        let env = SchedulerEnv::new().await;
+        let region = build_test_region(&env).await;
+        let region_id = region.region_id;
+        let file_id = FileId::random();
+        let seconds = || {
+            Some(PartitionExprRef::from(partition::expr::col("ts").gt(
+                datatypes::value::Value::Timestamp(Timestamp::new_second(1)),
+            )))
+        };
+        let millis = || {
+            Some(PartitionExprRef::from(partition::expr::col("ts").gt(
+                datatypes::value::Value::Timestamp(Timestamp::new_millisecond(1000)),
+            )))
+        };
+        // The two spellings are one predicate to `Value` equality, so only the exact
+        // identity can tell them apart.
+        assert_eq!(seconds(), millis());
+        let import = |range: Option<PartitionExprRef>, index_version: u64| {
+            RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
+                files_to_add: vec![FileMeta {
+                    region_id,
+                    file_id,
+                    level: 0,
+                    index_version,
+                    owned_range: range,
+                    ..Default::default()
+                }],
+                ..empty_edit()
+            }))
+        };
+
+        // The remap narrowed this reference while it sat at L0.
+        region
+            .manifest_ctx
+            .update_manifest(RegionLeaderState::Writable, import(seconds(), 0), false)
+            .await
+            .unwrap();
+        assert_eq!(
+            seconds().as_ref(),
+            region.manifest_ctx.manifest().await.files[&file_id]
+                .owned_range
+                .as_ref()
+        );
+
+        // A replay of the import captured before the remap carries no range.
+        let error = region
+            .manifest_ctx
+            .update_manifest(RegionLeaderState::Writable, import(None, 0), false)
+            .await
+            .expect_err("a replay must not widen an ordinary-level reference");
+        assert!(
+            error.to_string().contains("cannot re-authorize"),
+            "unexpected error: {error}"
+        );
+
+        // A same-expression replay: equal as a value, different physical predicate.
+        let error = region
+            .manifest_ctx
+            .update_manifest(RegionLeaderState::Writable, import(millis(), 0), false)
+            .await
+            .expect_err("a respelled range is a re-authorization, not a repeat");
+        assert!(
+            error.to_string().contains("cannot re-authorize"),
+            "unexpected error: {error}"
+        );
+
+        // The same range again, and an index-only update, stay publishable.
+        region
+            .manifest_ctx
+            .update_manifest(RegionLeaderState::Writable, import(seconds(), 4), false)
+            .await
+            .unwrap();
+        assert_eq!(
+            seconds().as_ref(),
             region.manifest_ctx.manifest().await.files[&file_id]
                 .owned_range
                 .as_ref()

@@ -468,16 +468,35 @@ async fn narrowed_reference_returns_only_its_own_rows() {
         })
         .collect::<Vec<_>>();
     assert_eq!(3, files.len(), "the fixture flushed three SSTs");
-    engine
-        .edit_region(
-            region.region_id,
-            RegionEdit {
-                files_to_add: files,
-                ..Default::default()
-            },
+    // Only the staging apply of a remap may re-authorize a visible reference, and that
+    // is the path a repartition takes.
+    let live = engine.get_region(region.region_id).unwrap();
+    let edit = || RegionEdit {
+        files_to_add: files.clone(),
+        ..Default::default()
+    };
+    live.manifest_ctx
+        .update_manifest(
+            crate::region::RegionLeaderState::Writable,
+            crate::manifest::action::RegionMetaActionList::with_action(
+                crate::manifest::action::RegionMetaAction::Edit(edit()),
+            ),
+            true,
         )
         .await
         .unwrap();
+    {
+        let mut manager = live.manifest_ctx.manifest_manager.write().await;
+        let (pending, _) = live
+            .manifest_ctx
+            .commit_staged_locked(&mut manager)
+            .await
+            .unwrap();
+        drop(manager);
+        pending.fire().await;
+    }
+    live.version_control
+        .apply_edit(Some(edit()), &[], live.file_purger.clone());
 
     let raw_scanner = engine
         .handle_query(region.region_id, request)
