@@ -63,8 +63,12 @@ fn record_with_shared(exclusive_bytes: u64, shared: Vec<SharedCharge>) -> Record
 }
 
 fn record_with_charge(charge: RecordCharge) -> Record {
+    Record::new(record_init(charge, Duration::from_secs(60))).unwrap()
+}
+
+fn record_init(charge: RecordCharge, retry_budget: Duration) -> RecordInit {
     let region_id = RegionId::new(TEST_TABLE_ID, 1);
-    Record::new(RecordInit {
+    RecordInit {
         region_id,
         first_peer: Peer {
             id: 1,
@@ -92,9 +96,9 @@ fn record_with_charge(charge: RecordCharge) -> Record {
             primary_key_encoding: PrimaryKeyEncoding::Dense,
             flow_decision: FlowDecision::NonFlow,
         },
-        retry_budget: Duration::from_secs(60),
+        retry_budget,
         charge,
-    })
+    }
 }
 
 fn completion_entry_handle(ledger: &MemoryLedger) -> (Arc<CompletionEntry>, CompletionHandle) {
@@ -127,6 +131,27 @@ fn test_record_keeps_first_round_shape() {
     assert!(!record.attribution.is_tracked());
     assert_eq!(record.state(), RecordState::Admitted);
     assert!(record.entry_id().is_none());
+}
+
+#[test]
+fn test_record_new_rejects_unrepresentable_retry_deadline() {
+    // `Duration::MAX` overflows any current `Instant` on this platform, so
+    // construction reaches the deadline check.
+    assert!(Instant::now().checked_add(Duration::MAX).is_none());
+    let init = record_init(
+        RecordCharge::Estimated {
+            exclusive_bytes: 10,
+            shared: Vec::new(),
+        },
+        Duration::MAX,
+    );
+
+    // An unrepresentable deadline fails construction instead of producing a
+    // record whose deadline is already expired.
+    assert_eq!(
+        Record::new(init).unwrap_err(),
+        RecordInitError::DeadlineOverflow
+    );
 }
 
 #[test]

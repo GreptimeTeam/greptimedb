@@ -100,7 +100,11 @@ impl Admission {
         if record.region_id.table_id() != record.sidecar.table.table_id {
             return Err(RejectReason::Unavailable);
         }
-        record.start_admission_window(Instant::now());
+        // A retry budget whose deadline is not representable cannot be
+        // admitted; reject before this path takes any charge.
+        record
+            .start_admission_window(Instant::now())
+            .map_err(|_| RejectReason::Unavailable)?;
 
         let exclusive_bytes = record.exclusive_bytes().ok_or(RejectReason::Unmeasurable)?;
         // Shared guards are charged on their original ledger. Admitting one

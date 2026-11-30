@@ -219,10 +219,36 @@ pub struct RecordInit {
     pub charge: RecordCharge,
 }
 
+/// A record cannot be created from its initial inputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordInitError {
+    /// `admitted_at + retry_budget` is not representable as an [`Instant`].
+    DeadlineOverflow,
+}
+
+impl fmt::Display for RecordInitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DeadlineOverflow => f.write_str("retry deadline is not representable"),
+        }
+    }
+}
+
+impl std::error::Error for RecordInitError {}
+
+/// Computes `now + budget`, or an error when the instant is not representable.
+fn try_deadline_after(now: Instant, budget: Duration) -> Result<Instant, RecordInitError> {
+    now.checked_add(budget)
+        .ok_or(RecordInitError::DeadlineOverflow)
+}
+
 impl Record {
     /// Creates a record in the admitted, not-yet-published state. The retry
     /// window written here is provisional until publication restarts it.
-    pub fn new(init: RecordInit) -> Self {
+    ///
+    /// Returns [`RecordInitError::DeadlineOverflow`] without creating a record
+    /// when `admitted_at + retry_budget` is not representable.
+    pub fn new(init: RecordInit) -> Result<Self, RecordInitError> {
         let RecordInit {
             region_id,
             first_peer,
@@ -238,9 +264,9 @@ impl Record {
             charge,
         } = init;
         let admitted_at = Instant::now();
-        let deadline = admitted_at.checked_add(retry_budget).unwrap_or(admitted_at);
+        let deadline = try_deadline_after(admitted_at, retry_budget)?;
 
-        Self {
+        Ok(Self {
             region_id,
             first_peer,
             first_round_ordinal,
@@ -257,13 +283,18 @@ impl Record {
             entry_id: None,
             retry_budget,
             state: RecordState::Admitted,
-        }
+        })
     }
 
     /// Starts the retry window at publication, the queue's admission point.
-    pub(crate) fn start_admission_window(&mut self, now: Instant) {
+    ///
+    /// Returns [`RecordInitError::DeadlineOverflow`] without changing either
+    /// window field when `now + retry_budget` is not representable.
+    pub(crate) fn start_admission_window(&mut self, now: Instant) -> Result<(), RecordInitError> {
+        let deadline = try_deadline_after(now, self.retry_budget)?;
         self.admitted_at = now;
-        self.deadline = now.checked_add(self.retry_budget).unwrap_or(now);
+        self.deadline = deadline;
+        Ok(())
     }
 
     /// Returns the current record lifecycle state.
@@ -291,13 +322,13 @@ impl Record {
 
     /// Assigns the queue entry id before the record becomes runnable. Admission
     /// publication is its only intended caller.
-    pub fn assign_entry_id(&mut self, entry_id: EntryId) {
+    pub(crate) fn assign_entry_id(&mut self, entry_id: EntryId) {
         self.entry_id = Some(entry_id);
     }
 
     /// Removes the retained-charge estimate from the record. Dropping the
     /// returned value releases the shared charges this record held.
-    pub fn take_charge(&mut self) -> Option<RecordCharge> {
+    pub(crate) fn take_charge(&mut self) -> Option<RecordCharge> {
         self.charge.take()
     }
 
@@ -310,5 +341,21 @@ impl Record {
     /// Marks an unpublished record as cancelled.
     pub fn cancel_before_publication(&mut self) -> Result<(), RecordStateError> {
         self.transition(RecordState::CancelledBeforePublication)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_try_deadline_after_rejects_unrepresentable_budget() {
+        // `Duration::MAX` overflows any current `Instant` on this platform; a
+        // platform that could represent it fails this precondition first.
+        assert!(Instant::now().checked_add(Duration::MAX).is_none());
+        assert_eq!(
+            try_deadline_after(Instant::now(), Duration::MAX),
+            Err(RecordInitError::DeadlineOverflow)
+        );
     }
 }

@@ -35,7 +35,7 @@ pub use completion::{CompletionError, CompletionHandle, CompletionWait};
 pub use ledger::{ChargeGuard, MemoryLedger, RejectReason};
 pub use record::{
     ColumnCompatibility, CompatibilitySidecar, EntryId, FirstRoundDisposition, FlowDecision,
-    Record, RecordCharge, RecordInit, ReplayPolicy, SharedCharge,
+    Record, RecordCharge, RecordInit, RecordInitError, ReplayPolicy, SharedCharge,
 };
 pub use settlement::{FinalSettlement, GiveUpReason, SettlementEvidence, final_settlement};
 pub use state::{QueueState, QueueStateError, RecordState, RecordStateError};
