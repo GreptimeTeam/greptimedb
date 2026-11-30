@@ -348,24 +348,20 @@ async fn test_recovery_fails_when_listed_checkpoint_is_gone() {
     assert!(error.retry_hint().is_retryable());
 }
 
-/// A reader lists the checkpoints and then the deltas, so another writer can save a checkpoint
-/// and delete the deltas it covers in between, possibly stopping halfway.
 #[rstest]
-#[case::without_checkpoint(false, [0, 1], 0, 2, false)]
-#[case::middle(false, [1, 2], 1, 3, true)]
-#[case::after_checkpoint(true, [2, 3], 2, 4, true)]
+#[case::missing_metadata(false, [0, 1], None)]
+#[case::middle(false, [1, 2], Some(4))]
+#[case::after_checkpoint(true, [2, 3], Some(4))]
 #[tokio::test]
-async fn test_recovery_fails_on_a_gap_in_deltas(
+async fn test_recovery_with_a_legacy_gap(
     #[case] checkpoint: bool,
     #[case] removed: [ManifestVersion; 2],
-    #[case] expected_version: ManifestVersion,
-    #[case] found_version: ManifestVersion,
-    #[case] legacy_has_metadata: bool,
+    #[case] expected_version: Option<ManifestVersion>,
 ) {
     let (_dir, store) = temp_store();
     let compress_type = CompressionType::Gzip;
-    let mut conditional = options(&store, compress_type, 1, true);
-    let mut manager = create_manager(conditional.clone()).await;
+    let legacy = options(&store, compress_type, 1, false);
+    let mut manager = create_manager(legacy.clone()).await;
     for allow_checkpoint in [checkpoint, false, false, false] {
         manager
             .update_with_verification(nop_action(), false, allow_checkpoint, || false)
@@ -379,32 +375,31 @@ async fn test_recovery_fails_on_a_gap_in_deltas(
         store.delete(&delta_key(version)).await.unwrap();
     }
 
-    conditional.object_store = store
-        .clone()
-        .layer(fail_manifest_reads_layer(is_delta_file));
-    let error = try_open(conditional).await.unwrap_err();
+    for conditional_publication in [false, true] {
+        let mut opts = legacy.clone();
+        opts.conditional_publication = conditional_publication;
+        let recovered = try_open(opts).await.unwrap();
+        assert_eq!(
+            expected_version,
+            recovered.map(|manager| manager.last_version())
+        );
+    }
+}
 
-    assert!(
-        matches!(
-            error,
-            Error::ManifestVersionGap { expected, found, .. }
-                if expected == expected_version && found == found_version
-        ),
-        "{error:?}"
-    );
-    assert_eq!(StatusCode::StorageUnavailable, error.status_code());
-    assert!(error.retry_hint().is_retryable());
-    let legacy = options(&store, compress_type, 1, false);
-    let recovered = try_open(legacy).await.unwrap();
-    assert_eq!(legacy_has_metadata, recovered.is_some());
+#[derive(Clone, Copy)]
+enum Cleanup {
+    Recreate,
+    DeleteAll,
+    KeepLatest,
 }
 
 #[rstest]
-#[case::recreated(11, true)]
-#[case::empty_after_checkpoint(11, false)]
-#[case::empty_from_zero(0, false)]
+#[case::recreated(11, Cleanup::Recreate)]
+#[case::empty_after_checkpoint(11, Cleanup::DeleteAll)]
+#[case::empty_from_zero(0, Cleanup::DeleteAll)]
+#[case::gap_before_delta_read(11, Cleanup::KeepLatest)]
 #[tokio::test]
-async fn test_checkpoint_advances_during_open(#[case] start: u64, #[case] recreate: bool) {
+async fn test_checkpoint_advances_during_open(#[case] start: u64, #[case] cleanup: Cleanup) {
     let (dir, store) = temp_store();
     let mut opts = options(&store, CompressionType::Gzip, 10, true);
     let mut writer = create_manager(opts.clone()).await;
@@ -425,16 +420,16 @@ async fn test_checkpoint_advances_during_open(#[case] start: u64, #[case] recrea
         std::fs::write(root.join(checkpoint_file(latest)), &bytes).unwrap();
         let path = root.join(delta_key(start).trim_start_matches('/'));
         std::fs::remove_file(&path).unwrap();
-        if recreate {
+        if matches!(cleanup, Cleanup::Recreate) {
             std::fs::write(path, &stale).unwrap();
-        } else {
+        } else if matches!(cleanup, Cleanup::DeleteAll) {
             // Current cleanup retains the newest delta. External deletion or a future
             // cleanup policy can leave the reader with an empty replay range.
             std::fs::remove_file(root.join(delta_key(latest).trim_start_matches('/'))).unwrap();
         }
     };
     let mut layer = MockLayerBuilder::default();
-    if recreate {
+    if matches!(cleanup, Cleanup::Recreate) {
         layer.reader_factory(Arc::new(move |path, _, inner| {
             if path == delta_key(start).trim_start_matches('/') {
                 publish();
@@ -454,6 +449,11 @@ async fn test_checkpoint_advances_during_open(#[case] start: u64, #[case] recrea
     let cache = ManifestCache::new(local, ReadableSize::mb(1), None, true).await;
     opts.manifest_cache = Some(cache.clone());
     opts.object_store = store.layer(layer.build().unwrap());
+    if matches!(cleanup, Cleanup::KeepLatest) {
+        opts.object_store = opts
+            .object_store
+            .layer(fail_manifest_reads_layer(is_delta_file));
+    }
     let error = try_open(opts.clone()).await.unwrap_err();
     assert!(
         matches!(error, Error::ManifestCheckpointAdvanced {

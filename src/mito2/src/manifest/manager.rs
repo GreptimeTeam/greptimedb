@@ -28,7 +28,7 @@ use crate::cache::manifest_cache::ManifestCache;
 use crate::config::MitoConfig;
 use crate::error::{
     EndStagingPendingSnafu, InstallManifestToSnafu, ManifestCheckpointAdvancedSnafu,
-    ManifestVersionGapSnafu, NoCheckpointSnafu, NoManifestsSnafu, RegionStoppedSnafu, Result,
+    NoCheckpointSnafu, NoManifestsSnafu, RegionStoppedSnafu, Result,
 };
 use crate::manifest::action::{
     RegionChange, RegionCheckpoint, RegionEdit, RegionManifest, RegionManifestBuilder,
@@ -366,15 +366,19 @@ impl RegionManifestManager {
         let deltas = store.delta_storage();
         let entries = if store.is_conditional_publication() {
             let entries = store.scan_conditional(version, !has_checkpoint).await?;
-            for (expected, (found, _)) in (replay_start_version..).zip(&entries) {
-                ensure!(
-                    *found == expected,
-                    ManifestVersionGapSnafu {
-                        expected,
-                        found: *found,
-                        manifest_dir: &options.manifest_dir,
-                    }
-                );
+            let has_gap = (replay_start_version..)
+                .zip(&entries)
+                .any(|(expected, (found, _))| *found != expected);
+            if has_gap
+                && let Some((checkpoint_version, _)) =
+                    store.find_checkpoint(version, true, false).await?
+            {
+                return ManifestCheckpointAdvancedSnafu {
+                    checkpoint_version,
+                    replay_start_version,
+                    manifest_dir: &options.manifest_dir,
+                }
+                .fail();
             }
             entries
         } else {

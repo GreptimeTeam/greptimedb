@@ -186,17 +186,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display(
-        "Manifest deltas in {manifest_dir} are not consecutive: expected version {expected}, found {found}"
-    ))]
-    ManifestVersionGap {
-        expected: ManifestVersion,
-        found: ManifestVersion,
-        manifest_dir: String,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[snafu(display("Failed to serialize manifest, region_id: {}", region_id))]
     SerializeManifest {
         region_id: RegionId,
@@ -1736,7 +1725,6 @@ impl ErrorExt for Error {
             | ManifestVersionConflict { .. }
             | ManifestCheckpointAdvanced { .. }
             | ManifestCheckpointVanished { .. }
-            | ManifestVersionGap { .. }
             | ReadParquet { .. } => StatusCode::StorageUnavailable,
             WriteWal { source, .. }
             | ReadWal { source, .. }
@@ -1979,8 +1967,7 @@ impl ErrorExt for Error {
             | ManifestDeltaNotFound { .. }
             | ManifestVersionConflict { .. }
             | ManifestCheckpointAdvanced { .. }
-            | ManifestCheckpointVanished { .. }
-            | ManifestVersionGap { .. } => RetryHint::Retryable,
+            | ManifestCheckpointVanished { .. } => RetryHint::Retryable,
 
             OpenDal { error, .. }
             | DeleteSsts { error, .. }

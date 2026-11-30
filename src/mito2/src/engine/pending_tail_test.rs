@@ -576,18 +576,40 @@ async fn test_wal_release_bound_rejects_request(
     assert!(matches!(err, Error::InvalidRequest { .. }), "{err:?}");
 }
 
-#[cfg(debug_assertions)]
 #[tokio::test]
-#[should_panic(expected = "is writable here")]
-async fn test_wal_release_bound_of_writable_region_panics() {
+async fn test_wal_release_bound_after_close() {
     let mut env = TestEnv::new().await.with_node_id(NODE_ID);
-    let (engine, _) = new_engine(&mut env).await;
-    let region_id = RegionId::new(1, 1);
-    let (table_dir, _) = create_region(&engine, region_id).await;
+    let (engine, region_id, table_dir) =
+        create_follower_region(&mut env, vec![tail(NODE_ID, 5, 6)]).await;
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Close(RegionCloseRequest::default()),
+        )
+        .await
+        .unwrap();
+    assert!(engine.get_region(region_id).is_none());
 
-    let _ = engine
+    let bound = engine
         .wal_release_bound(region_id, mito_open_request(table_dir), 20)
-        .await;
+        .await
+        .unwrap();
+    assert_eq!(Some(5), bound);
+}
+
+#[tokio::test]
+async fn test_wal_release_bound_requires_node_id() {
+    let mut env = TestEnv::new().await;
+    let (engine, _) = new_engine(&mut env).await;
+    let err = engine
+        .wal_release_bound(
+            RegionId::new(1, 1),
+            mito_open_request("absent/".to_string()),
+            20,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Unexpected { .. }), "{err:?}");
 }
 
 #[tokio::test]

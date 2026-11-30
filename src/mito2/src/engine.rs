@@ -417,9 +417,9 @@ impl MitoEngine {
     ///
     /// The bound keeps only the pending tails of this node, not the entries above the flushed
     /// entry id that no tail covers. The caller must ensure that this node no longer writes the
-    /// WAL of the region, so the region is not writable here, and that a takeover by another
-    /// node has recorded, as pending tails of this node, the entries the region still needs;
-    /// entries this node would replay on its own reopen are not kept. Each call reads the
+    /// region WAL (for example, the region is closed, is a follower, or its lease expired)
+    /// and that the new writer has recorded all entries it still needs from this node as pending
+    /// tails. Entries this node would replay on its own reopen are not kept. Each call reads the
     /// manifest as a region open does, so the caller bounds how many run concurrently.
     pub(crate) async fn wal_release_bound(
         &self,
@@ -427,11 +427,6 @@ impl MitoEngine {
         mut request: RegionOpenRequest,
         entry_id: EntryId,
     ) -> Result<Option<EntryId>> {
-        debug_assert!(
-            self.find_region(region_id)
-                .is_none_or(|region| !region.is_writable()),
-            "region {region_id} is writable here, so this node still writes its WAL"
-        );
         ensure!(
             request.engine == MITO_ENGINE_NAME,
             InvalidRequestSnafu {
@@ -451,6 +446,11 @@ impl MitoEngine {
 
         let workers = &self.inner.workers;
         let file_ref_manager = workers.file_ref_manager();
+        let node_id = file_ref_manager
+            .node_id()
+            .context(crate::error::UnexpectedSnafu {
+                reason: "a node ID is required to read the WAL release bound",
+            })?;
         let region_dir =
             region_dir_from_table_dir(&request.table_dir, region_id, request.path_type);
         let manifest = RegionMetadataLoader::new(
@@ -461,13 +461,8 @@ impl MitoEngine {
         )
         .load_manifest(&region_dir, &options)
         .await?;
-        Ok(manifest.map(|manifest| {
-            cap_wal_release(
-                &manifest.pending_tails,
-                file_ref_manager.node_id(),
-                entry_id,
-            )
-        }))
+        Ok(manifest
+            .map(|manifest| cap_wal_release(&manifest.pending_tails, Some(node_id), entry_id)))
     }
 
     pub fn puffin_manager_factory(&self) -> &PuffinManagerFactory {

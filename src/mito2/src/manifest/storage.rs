@@ -586,7 +586,8 @@ impl ManifestObjectStore {
         Ok(entries)
     }
 
-    /// Finds the highest checkpoint at or above `min_version`, or stops at the first match.
+    /// Finds a checkpoint at or above `min_version`. Stops at the first match if `first_only`
+    /// is true and returns the highest match otherwise.
     pub(crate) async fn find_checkpoint(
         &self,
         min_version: ManifestVersion,
