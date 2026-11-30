@@ -76,7 +76,7 @@ pub(super) fn evaluate(
             collector,
             format!(
                 "{}: encountered a mix of float and native histogram samples",
-                function_name(function)
+                function.name()
             ),
         );
     }
@@ -99,10 +99,7 @@ pub(super) fn evaluate(
     {
         record_info(
             collector,
-            format!(
-                "{}: ignored native histogram samples",
-                function_name(function)
-            ),
+            format!("{}: ignored native histogram samples", function.name()),
         );
     }
     let float = |value: f64| Some(GridSample::Float(value));
@@ -163,19 +160,19 @@ pub(super) fn evaluate(
                     collector,
                     format!(
                         "{}: native histogram counter reset hints contradict",
-                        function_name(function)
+                        function.name()
                     ),
                 );
             }
             // `None` is the mixed-bucket drop; the flag reports a custom-bucket reconciliation.
             let (result, custom_reconciled) =
-                sum_or_avg(op, histograms.iter().map(|(_, h)| Ok(h.clone())))?;
+                sum_or_avg(op, histograms.iter().map(|(_, h)| Ok(h.clone())), None)?;
             if result.is_none() {
                 record_warning(
                     collector,
                     format!(
                         "{}: dropped native histogram range with incompatible schemas",
-                        function_name(function)
+                        function.name()
                     ),
                 );
             }
@@ -184,7 +181,7 @@ pub(super) fn evaluate(
                     collector,
                     format!(
                         "{}: reconciled native histograms with different custom buckets",
-                        function_name(function)
+                        function.name()
                     ),
                 );
             }
@@ -231,7 +228,7 @@ pub(super) fn evaluate(
                     collector,
                     format!(
                         "{}: dropped native histogram range with incompatible schemas",
-                        function_name(function)
+                        function.name()
                     ),
                 );
                 return Ok(None);
@@ -267,7 +264,7 @@ pub(super) fn evaluate(
                     collector,
                     format!(
                         "{}: dropped native histogram range with incompatible schemas",
-                        function_name(function)
+                        function.name()
                     ),
                 );
                 return Ok(None);
@@ -295,7 +292,7 @@ pub(super) fn evaluate(
                     collector,
                     format!(
                         "{}: dropped native histogram range with incompatible schemas",
-                        function_name(function)
+                        function.name()
                     ),
                 );
             }
@@ -304,38 +301,6 @@ pub(super) fn evaluate(
         // Mixed windows (already warned about above), and rates over too few histograms.
         SumOverTime | AvgOverTime | Rate | Increase | Delta => None,
     })
-}
-
-fn function_name(function: RangeFunction) -> &'static str {
-    use RangeFunction::*;
-    match function {
-        Rate => "rate",
-        Increase => "increase",
-        Delta => "delta",
-        Irate => "irate",
-        Idelta => "idelta",
-        AvgOverTime => "avg_over_time",
-        MinOverTime => "min_over_time",
-        MaxOverTime => "max_over_time",
-        SumOverTime => "sum_over_time",
-        CountOverTime => "count_over_time",
-        LastOverTime => "last_over_time",
-        PresentOverTime => "present_over_time",
-        StddevOverTime => "stddev_over_time",
-        StdvarOverTime => "stdvar_over_time",
-        QuantileOverTime(_) => "quantile_over_time",
-        Resets => "resets",
-        Changes => "changes",
-        Deriv => "deriv",
-        PredictLinear(_) => "predict_linear",
-        DoubleExponentialSmoothing { .. } => "double_exponential_smoothing",
-        FirstOverTime => "first_over_time",
-        MadOverTime => "mad_over_time",
-        TsOfFirstOverTime => "ts_of_first_over_time",
-        TsOfLastOverTime => "ts_of_last_over_time",
-        TsOfMinOverTime => "ts_of_min_over_time",
-        TsOfMaxOverTime => "ts_of_max_over_time",
-    }
 }
 
 fn record_warning(collector: Option<&PromqlAnnotationCollector>, message: String) {
@@ -389,7 +354,7 @@ fn record_histogram_flavor_warning(
             collector,
             format!(
                 "{}: native histogram input should be a {expected} histogram",
-                function_name(function)
+                function.name()
             ),
         );
     }
@@ -410,7 +375,7 @@ fn record_histogram_pair_annotations(
             collector,
             format!(
                 "{}: reconciled native histograms with different custom buckets",
-                function_name(function)
+                function.name()
             ),
         );
     }
@@ -465,7 +430,7 @@ fn record_mixed_last_two(
             collector,
             format!(
                 "{}: encountered a mix of float and native histogram samples in the last two points",
-                function_name(function)
+                function.name()
             ),
         );
     }
