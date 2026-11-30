@@ -14,8 +14,8 @@
 
 //! Independent 64 KiB frames for the logical key stream within one group.
 
-use super::{invalid, require};
 use crate::error::Result;
+use crate::series_index::samples::{invalid, require};
 
 pub(super) const PAGE_BYTES: usize = 64 * 1024;
 
