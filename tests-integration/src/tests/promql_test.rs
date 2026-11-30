@@ -13874,7 +13874,9 @@ async fn native_promql_answers_an_aliased_statement_in_the_existing_layout() {
          CREATE TABLE sensor_readings (`value` DOUBLE, ts TIMESTAMP(3) TIME INDEX, sensor STRING, loc STRING, PRIMARY KEY (sensor, loc)); \
          INSERT INTO sensor_readings VALUES (20, 0, 'test', 'A'), (30, 0, 'test', 'B'), (10, 0, 'other', 'A'); \
          CREATE TABLE alias_two (k STRING PRIMARY KEY, ts TIMESTAMP(3) TIME INDEX, a DOUBLE, b DOUBLE); \
-         INSERT INTO alias_two VALUES ('a', 0, 1, 2);",
+         INSERT INTO alias_two VALUES ('a', 0, 1, 2); \
+         CREATE TABLE ts (ts TIMESTAMP(3) TIME INDEX, val DOUBLE); \
+         INSERT INTO ts VALUES (0, 1);",
         QueryContext::arc(),
     )
     .await;
@@ -13892,6 +13894,16 @@ async fn native_promql_answers_an_aliased_statement_in_the_existing_layout() {
     let [native, legacy] = <[String; 2]>::try_from(errors).unwrap();
     assert_eq!(native, legacy);
     assert!(native.contains("alias on multi-value result"), "{native}");
+
+    // Native names a value after the expression, here the time index's name, so it leaves these to
+    // the existing plan, which names the value after its field.
+    for sql in ["TQL EVAL (0, 0, '1s') ts AS v", "TQL EVAL (0, 0, '1s') ts"] {
+        assert_eq!(
+            native_output_text(native_tql_output(&instance, sql, true).await).await,
+            native_output_text(native_tql_output(&instance, sql, false).await).await,
+            "{sql}"
+        );
+    }
 
     for query in [
         r#"{__name__="alias_metric"} AS test_series"#,

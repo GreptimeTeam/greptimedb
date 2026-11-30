@@ -80,8 +80,7 @@ use store_api::region_engine::RawLabelSource;
 
 use crate::parser::AliasExpr;
 use crate::promql::error::{
-    DataFusionPlanningSnafu, DuplicateOutputColumnsSnafu, Result, TimeIndexNotFoundSnafu,
-    UnsupportedExprSnafu,
+    DataFusionPlanningSnafu, Result, TimeIndexNotFoundSnafu, UnsupportedExprSnafu,
 };
 use crate::promql::native_compile::{
     InfoInput, bind_evaluated_binary, compile_selectors_with_grid, compile_statement_with_grid,
@@ -871,13 +870,19 @@ impl PromPlanner {
             };
             // A data-free tree reads no input, so every field it answers is a float.
             let output_schema = match format {
-                FusedOutputFormat::PlainRows => fused_output_schema(
-                    &expression,
-                    &values,
-                    &with_row_name_column(tree.root(), output_tags.clone()),
-                    &time_index,
-                    FieldKind::Float,
-                )?,
+                FusedOutputFormat::PlainRows => {
+                    let Some(schema) = fused_output_schema(
+                        &expression,
+                        &values,
+                        &with_row_name_column(tree.root(), output_tags.clone()),
+                        &time_index,
+                        FieldKind::Float,
+                    )?
+                    else {
+                        return Ok(declined("output_column_names_collide"));
+                    };
+                    schema
+                }
                 FusedOutputFormat::SeriesFrame => {
                     let frame =
                         FusedSeries::series_frame_schema(&tree).context(DataFusionPlanningSnafu)?;
@@ -1724,7 +1729,12 @@ impl PromPlanner {
         }
         let output_schema = match format {
             FusedOutputFormat::PlainRows => {
-                fused_output_schema(&expression, &root_fields, &output_tags, &time, root_kind)?
+                let Some(schema) =
+                    fused_output_schema(&expression, &root_fields, &output_tags, &time, root_kind)?
+                else {
+                    return Ok(declined("output_column_names_collide"));
+                };
+                schema
             }
             FusedOutputFormat::SeriesFrame => {
                 let frame =
@@ -1769,8 +1779,8 @@ impl PromPlanner {
 
     /// The columns a [`FusedSeries`] node over `tree` produces.
     ///
-    /// `Ok(None)` when the root is not a value the node can publish or its tags cannot be derived.
-    /// Duplicate column names are an error, not a decline.
+    /// `Ok(None)` when the root is not a value the node can publish, its tags cannot be derived, or
+    /// two of its columns share a name.
     fn fused_root_schema(
         expression: &str,
         tree: &NativeTree,
@@ -1793,7 +1803,7 @@ impl PromPlanner {
         };
         // `root_kind` comes from the uncut tree: after segmentation an input leaf no longer shows
         // that `count_over_time(h[5m])` turned histograms into floats.
-        fused_output_schema(expression, &root_fields, &output_tags, time, root_kind).map(Some)
+        fused_output_schema(expression, &root_fields, &output_tags, time, root_kind)
     }
 
     /// The rows layout a segmented statement root publishes, under the segment builders' callback.
@@ -2054,38 +2064,27 @@ fn free_time_index(time_index: &str, value_names: &[String], tags: &[String]) ->
 /// tags.
 ///
 /// Values are named by [`expression_field_names`]; the layout is
-/// [`segment::fused_output_schema`]'s. Errors with the colliding names when a column name repeats.
+/// [`segment::fused_output_schema`]'s. `None` when a column name repeats: a value is named after
+/// the expression, which can be the time index's or a tag's name, while the existing plan names
+/// its value after the field and answers such a statement.
 fn fused_output_schema(
     expression: &str,
     fields: &[String],
     tags: &[String],
     time_index: &str,
     field_kind: FieldKind,
-) -> Result<DFSchemaRef> {
+) -> Result<Option<DFSchemaRef>> {
     let value_names = expression_field_names(expression, fields);
-    // Detected here because `DFSchema`'s own error does not name the columns.
-    let mut names = Vec::with_capacity(value_names.len() + tags.len() + 1);
-    names.push(time_index.to_string());
-    names.extend(value_names.iter().cloned());
-    names.extend(tags.iter().cloned());
-    let mut occurrences: std::collections::HashMap<&str, usize> =
-        std::collections::HashMap::with_capacity(names.len());
-    for name in &names {
-        *occurrences.entry(name.as_str()).or_default() += 1;
+    let mut names = std::collections::HashSet::with_capacity(value_names.len() + tags.len() + 1);
+    let distinct = std::iter::once(time_index)
+        .chain(value_names.iter().map(String::as_str))
+        .chain(tags.iter().map(String::as_str))
+        .all(|name| names.insert(name));
+    if !distinct {
+        return Ok(None);
     }
-    let mut reported = std::collections::HashSet::new();
-    let duplicates = names
-        .iter()
-        .filter(|name| occurrences[name.as_str()] > 1 && reported.insert(name.as_str()))
-        .map(String::as_str)
-        .collect::<Vec<_>>();
-    ensure!(
-        duplicates.is_empty(),
-        DuplicateOutputColumnsSnafu {
-            names: duplicates.join(", ")
-        }
-    );
     segment::fused_output_schema(&value_names, tags, time_index, field_kind)
+        .map(Some)
         .context(DataFusionPlanningSnafu)
 }
 
@@ -3446,10 +3445,9 @@ mod tests {
 
     /// The value columns are named after the expression, so a tree whose own field is named
     /// `__name__` still publishes that value under the expression's name - the name column is the
-    /// layout's own. A time index of that name collides with it, and the collision is reported
-    /// rather than published as a layout the reader cannot address.
+    /// layout's own. A time index of that name collides with it, which is no layout to publish.
     #[test]
-    fn a_time_index_named_after_the_metric_name_is_reported() {
+    fn a_time_index_named_after_the_metric_name_collides() {
         let sources = [vec!["host".to_string()]];
         // The field is renamed by the expression, so it no longer stands where the name column is.
         let tree = compiled_test_tree_with_fields("x", &[METRIC_NAME]);
@@ -3464,14 +3462,13 @@ mod tests {
                 .map(|field| field.name().as_str())
                 .collect::<Vec<_>>()
         );
-        // A time index of that name collides with the row-name column, and the error names it.
         let tree = compiled_test_tree("x");
-        let error =
+        assert!(
             PromPlanner::fused_root_schema("x", &tree, &sources, METRIC_NAME, FieldKind::Float)
-                .expect_err("a time index named after the metric collides with the name column");
-        let message = error.to_string().to_lowercase();
-        assert!(message.contains("duplicate"), "{message}");
-        assert!(message.contains(METRIC_NAME), "{message}");
+                .unwrap()
+                .is_none(),
+            "a time index named after the metric collides with the name column"
+        );
     }
 
     /// A `__name__` rewrite publishes a name column, canonicalizes the complete runtime label set,
@@ -3654,6 +3651,7 @@ mod tests {
             "ts",
             FieldKind::Float,
         )
+        .unwrap()
         .unwrap();
         assert_eq!(
             vec![
