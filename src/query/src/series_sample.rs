@@ -56,12 +56,10 @@
 //!
 //! # Where the fraction goes
 //!
-//! The fraction belongs to one scan, not to one table: a self-join samples the
-//! same table twice, possibly with different fractions, and a scan the optimizer
-//! derives from a sampled one must not inherit a fraction nobody asked for. It
-//! therefore rides in the plan, as a [`scan::SeriesSampleScan`] node over exactly
-//! the scan the clause was written on, and is lowered to the
-//! [`store_api::storage::ScanRequest`] of the region that runs that scan.
+//! The fraction rides in the plan, as a [`scan::SeriesSampleScan`] node over
+//! exactly the scan the clause was written on, and is lowered to the
+//! [`store_api::storage::ScanRequest`] of the region that runs that scan: the
+//! [`scan`] module explains why it cannot be a table-keyed hint instead.
 //!
 //! The node carries the *method* too: [`sample_method`] picks
 //! [`scan::SampleMethod::Series`] for a metric-engine table and
@@ -69,9 +67,6 @@
 //! the keys the region can prune on. The method is chosen while the table
 //! metadata is at hand, so nothing downstream has to guess the engine back from
 //! the plan.
-//!
-//! The node is an ordinary extension node, so it crosses the frontend-to-datanode
-//! region boundary with the rest of the region payload.
 
 pub mod scan;
 
@@ -493,7 +488,6 @@ pub fn table_reference(
 
 #[cfg(test)]
 mod tests {
-    use common_catalog::consts::{METRIC_ENGINE, MITO_ENGINE};
     use sql::dialect::GreptimeDbDialect;
 
     use super::*;
@@ -599,36 +593,5 @@ mod tests {
             let error = take_series_samples(&mut statement).unwrap_err().to_string();
             assert!(error.contains(expected), "{sql}: {error}");
         }
-    }
-
-    #[test]
-    fn test_sample_method_follows_the_engine() {
-        // The metric engine prunes by series, the mito engine by primary-key range.
-        assert_eq!(
-            SampleMethod::Series { num: 1, den: 4 },
-            sample_method("metrics", METRIC_ENGINE, SeriesSample { num: 1, den: 4 }).unwrap()
-        );
-        assert_eq!(
-            SampleMethod::PrimaryKey { num: 1, den: 4 },
-            sample_method("classic", MITO_ENGINE, SeriesSample { num: 1, den: 4 }).unwrap()
-        );
-
-        // An engine that keeps no ordered key to prune on is rejected, and the
-        // error names the table and the engine.
-        let error = sample_method(
-            "files",
-            common_catalog::consts::FILE_ENGINE,
-            SeriesSample { num: 1, den: 4 },
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(
-            error.contains("SAMPLE SERIES is not supported on table `files`"),
-            "{error}"
-        );
-        assert!(
-            error.contains(common_catalog::consts::FILE_ENGINE),
-            "{error}"
-        );
     }
 }

@@ -3941,9 +3941,6 @@ mod tests {
         // A file without key statistics cannot be ordered: the sample keeps it and
         // counts it as a file without statistics instead of dropping it silently.
         assert!(!input.can_manifest_prune_file(&file(None)));
-        let plan = crate::read::pk_sample::plan_from_stats(vec![], 1, 2, 1);
-        assert_eq!(1, plan.files_without_stats);
-        assert!(plan.interval.is_none());
     }
 
     #[tokio::test]

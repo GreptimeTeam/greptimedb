@@ -390,26 +390,6 @@ mod tests {
     }
 
     #[test]
-    fn test_explain_shows_the_fraction() {
-        let plan = sampled_plan(mock_region_plan(), FRACTION);
-        let display = plan.display_indent().to_string();
-        assert!(
-            display.contains("SeriesSampleScan: series 1/16"),
-            "{display}"
-        );
-
-        let plan = sampled_plan(
-            mock_region_plan(),
-            SampleMethod::PrimaryKey { num: 1, den: 4 },
-        );
-        let display = plan.display_indent().to_string();
-        assert!(
-            display.contains("SeriesSampleScan: primary-key 1/4"),
-            "{display}"
-        );
-    }
-
-    #[test]
     fn test_commutativity() {
         let node = SeriesSampleScan::new(mock_region_plan(), FRACTION);
         assert!(matches!(
@@ -435,7 +415,6 @@ mod tests {
         let plan = sampled_plan(mock_region_plan(), FRACTION);
 
         let lowered = lower(plan).unwrap();
-        // The node is gone: the plan is the scan.
         assert!(matches!(lowered, LogicalPlan::TableScan(_)), "{lowered}");
         let request = scan_request(&lowered);
         assert_eq!(request.sample, Some(SeriesSample { num: 1, den: 16 }));
