@@ -14618,3 +14618,106 @@ fn grid_position_reports_a_timestamp_whose_offset_overflows_and_misses_the_latti
     let error = grid_position(&grid, i64::MAX).unwrap_err().to_string();
     assert!(error.contains("is not a point of"), "{error}");
 }
+
+/// While a dynamic scalar is pending, a broadcast, a parameterized map, a parameterized `topk` and
+/// a parameterized histogram function pull their vector input instead of leaving it queued at the
+/// source, where every slice of one allocation is billed that whole allocation.
+#[test]
+fn a_node_waiting_for_a_dynamic_scalar_bills_its_input_allocation_once() {
+    const POINTS: usize = 4096;
+    const SLICES: usize = 32;
+    const LEN: usize = POINTS / SLICES;
+    let grid = grid(0, 1_000, POINTS as u64);
+    let schema = evaluated_schema(Arc::clone(&grid));
+    let vector = || evaluated_input(Arc::clone(&grid));
+    let parameter = || scalar_of(evaluated_input_with_source_index(Arc::clone(&grid), 1));
+    let topk = {
+        let input = vector();
+        NativeNode {
+            output: input.output.clone(),
+            expr: NativeExpr::ParameterizedTopK {
+                input: Box::new(input),
+                op: BoundVectorOp::TopK {
+                    k: 0.0,
+                    top: true,
+                    group: Grouping::By(Arc::from([])),
+                },
+                parameter: Box::new(parameter()),
+            },
+        }
+    };
+    let histogram = {
+        let input = vector();
+        NativeNode {
+            output: input.output.clone(),
+            expr: NativeExpr::ParameterizedHistogram {
+                input: Box::new(input),
+                op: BoundVectorOp::Histogram(HistogramFunction::Quantile(0.0)),
+                parameters: vec![parameter()],
+            },
+        }
+    };
+    let answers = |answer: fn(f64) -> f64| {
+        Some(
+            (0..POINTS)
+                .map(|at| Some(answer(at as f64)))
+                .collect::<Vec<_>>(),
+        )
+    };
+    // `x * scalar(y)`, `clamp_min(x, scalar(y))`, `topk(scalar(y), x)` with `y` = 2, and
+    // `histogram_quantile(scalar(y), x)`, which has no histogram to answer from.
+    let cases = [
+        (
+            scalar_binary(vector(), parameter(), binary_matching(BinaryOp::Mul)),
+            answers(|x| x * 2.0),
+        ),
+        (
+            parameterized(vector(), ParameterizedOp::ClampMin, vec![parameter()]),
+            answers(|x| x.max(2.0)),
+        ),
+        (topk, answers(|x| x)),
+        (histogram, None),
+    ];
+    let values = Float64Array::from_iter_values((0..POINTS).map(|at| at as f64));
+    let allocation = POINTS * std::mem::size_of::<f64>();
+    for (root, expected) in cases {
+        let tree = NativeTree::try_new(root).unwrap();
+        let pool = bounded_pool(64 << 20);
+        let mut execution = executor(&tree, Arc::clone(&pool));
+        let x = execution.state().input_ids(0).next().unwrap();
+        let y = execution.state().input_ids(1).next().unwrap();
+        for slice in 0..SLICES {
+            let chunk = evaluated_array_chunk_of(
+                &schema,
+                named_metric("x", "a"),
+                slice * LEN,
+                values.slice(slice * LEN, LEN),
+                slice + 1 == SLICES,
+            );
+            execution.push_evaluated(x, chunk).unwrap();
+            assert!(execution.next_chunk().unwrap().is_none());
+        }
+        // One slice per queued chunk would hold `SLICES` allocations.
+        assert!(pool.reserved() < 4 * allocation, "{}", pool.reserved());
+        execution
+            .push_evaluated(
+                y,
+                evaluated_chunk_of(
+                    &schema,
+                    named_metric("y", "b"),
+                    0,
+                    vec![Some(2.0); POINTS],
+                    true,
+                ),
+            )
+            .unwrap();
+        let chunks = execution.finish().unwrap();
+        let answered: Vec<Option<f64>> = chunks.iter().flat_map(sample_values).collect();
+        match expected {
+            Some(expected) => assert_eq!(answered, expected),
+            None => assert!(answered.iter().all(Option::is_none), "{answered:?}"),
+        }
+        drop(execution);
+        assert_eq!(pool.reserved(), 0);
+    }
+}

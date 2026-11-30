@@ -853,6 +853,69 @@ impl InstantRuntime {
     }
 }
 
+/// The chunks a streaming node pulls while a dynamic scalar it needs is still pending. Queued at
+/// the source, every slice would be billed its whole allocation; here each allocation is billed
+/// once. Nothing is released until the last held chunk is handed on.
+#[derive(Default)]
+struct HeldInput {
+    /// In arrival order.
+    chunks: VecDeque<EvaluatedChunk>,
+    /// Addresses of the Arrow sample buffers already billed.
+    buffers: HashSet<usize>,
+    /// Addresses of the histogram tables already billed.
+    tables: HashSet<usize>,
+    /// The deque's slots plus, per chunk, [`chunk_bytes_beside_samples`] and the buffers and tables
+    /// it was the first to reference.
+    bytes: usize,
+}
+
+impl HeldInput {
+    /// Holds `chunk`, growing `buffer` first so a refused chunk leaves nothing behind.
+    fn hold(&mut self, chunk: EvaluatedChunk, buffer: &mut NodeBuffer) -> Result<()> {
+        let (buffers, buffer_bytes) = unbilled_sample_buffers(&chunk.series, &self.buffers);
+        let (tables, table_bytes) = unbilled_tables(&chunk.series, &self.tables);
+        let mut bytes = chunk_bytes_beside_samples(&chunk.series)
+            .saturating_add(buffer_bytes)
+            .saturating_add(table_bytes);
+        let capacity = self.chunks.capacity();
+        let target = if self.chunks.len() == capacity {
+            capacity.saturating_mul(2).max(4)
+        } else {
+            capacity
+        };
+        bytes = bytes.saturating_add(
+            target
+                .saturating_sub(capacity)
+                .saturating_mul(std::mem::size_of::<EvaluatedChunk>()),
+        );
+        buffer.grow(bytes)?;
+        self.chunks
+            .try_reserve_exact(target.saturating_sub(self.chunks.len()))
+            .map_err(|error| {
+                DataFusionError::Execution(format!("cannot hold a pending input chunk: {error}"))
+            })?;
+        self.chunks.push_back(chunk);
+        self.buffers.extend(buffers);
+        self.tables.extend(tables);
+        self.bytes = self.bytes.saturating_add(bytes);
+        Ok(())
+    }
+
+    /// Hands out the oldest held chunk. Once the last one is out, everything held is dropped and
+    /// [`Self::bytes`] is zero.
+    fn pop(&mut self) -> Option<EvaluatedChunk> {
+        let chunk = self.chunks.pop_front()?;
+        if self.chunks.is_empty() {
+            *self = Self::default();
+        }
+        Some(chunk)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
+}
+
 /// An input a node reads whole before it computes (a binary operand, or the input of a vector
 /// operation). Chunks are assembled into one series per logical series once the input ends.
 #[derive(Default)]
@@ -1696,6 +1759,8 @@ struct BroadcastRuntime {
     sample_schema: Arc<SeriesSchema>,
     /// The bytes charged for a [`BroadcastScalar::Dynamic`] value.
     scalar_bytes: usize,
+    /// Vector chunks pulled before the dynamic value arrived.
+    held: HeldInput,
     annotations: Option<PromqlAnnotationCollector>,
 }
 
@@ -1714,6 +1779,8 @@ struct ParameterizedMapRuntime {
     values: Vec<Option<Series>>,
     /// The bytes charged for `values` and for the constant input's chunk.
     parameter_bytes: usize,
+    /// Input chunks pulled before every parameter arrived.
+    held: HeldInput,
 }
 
 impl ParameterizedMapRuntime {
@@ -2791,6 +2858,7 @@ impl RuntimeNode {
                         literals,
                         values: vec![None; parameters.len()],
                         parameter_bytes: 0,
+                        held: HeldInput::default(),
                     },
                     state,
                 }
@@ -3703,6 +3771,13 @@ impl RuntimeNode {
                     }
                 }
                 if !operation.ready() {
+                    while let Some(chunk) = input.pull(inputs, inputs_finished)? {
+                        let chunk = expect_evaluated(chunk, "the map node reads")?;
+                        operation
+                            .held
+                            .hold(chunk, &mut state.buffer)
+                            .map_err(|error| state.context(error))?;
+                    }
                     // A parameter like `scalar(selector)` answers only after its input ends.
                     if !inputs_finished
                         || !parameters.iter().all(|parameter| parameter.settled(inputs))
@@ -3733,6 +3808,14 @@ impl RuntimeNode {
                         .parameterized_map(operation, chunk)
                         .map_err(|error| state.context(error))
                         .map(|output| output.map(NativeChunk::Evaluated));
+                }
+                while let Some(chunk) = operation.held.pop() {
+                    if let Some(output) = state
+                        .parameterized_map(operation, chunk)
+                        .map_err(|error| state.context(error))?
+                    {
+                        return Ok(Some(NativeChunk::Evaluated(output)));
+                    }
                 }
                 loop {
                     let chunk = match input.pull(inputs, inputs_finished)? {
@@ -3831,12 +3914,27 @@ impl RuntimeNode {
                     }
                 }
                 if operation.awaits_scalar() {
+                    while let Some(chunk) = vector.pull(inputs, inputs_finished)? {
+                        let chunk = expect_evaluated(chunk, "the binary node broadcasts over")?;
+                        operation
+                            .held
+                            .hold(chunk, &mut state.buffer)
+                            .map_err(|error| state.context(error))?;
+                    }
                     if !inputs_finished || !scalar.settled(inputs) {
                         return Ok(None);
                     }
                     return Err(DataFusionError::Execution(
                         "a broadcast scalar did not hand over its value".to_string(),
                     ));
+                }
+                while let Some(chunk) = operation.held.pop() {
+                    if let Some(output) = state
+                        .broadcast(operation, NativeChunk::Evaluated(chunk))
+                        .map_err(|error| state.context(error))?
+                    {
+                        return Ok(Some(NativeChunk::Evaluated(output)));
+                    }
                 }
                 // A chunk the operation empties entirely yields nothing; keep pulling.
                 loop {
@@ -3943,7 +4041,14 @@ impl RuntimeNode {
                             .map_err(|error| state.context(error))?;
                     }
                     let series = {
+                        // While the parameter is pending, retain the input anyway: queued at the
+                        // source, each slice is billed its whole allocation.
                         if !parameter_node.settled(inputs) {
+                            while let Some(chunk) = input.pull(inputs, inputs_finished)? {
+                                state
+                                    .retain_vector(operation, chunk)
+                                    .map_err(|error| state.context(error))?;
+                            }
                             return Ok(None);
                         }
                         slot.ok_or_else(|| {
@@ -4012,6 +4117,7 @@ impl RuntimeNode {
                 state,
             } => {
                 let operation = vector;
+                let mut pending = false;
                 for index in 0..parameters.len() {
                     if values[index].is_none() {
                         let mut slot = None;
@@ -4035,7 +4141,8 @@ impl RuntimeNode {
                                 state.hold_scalar(&mut parameter_bytes[index], &mut slot, chunk)?;
                             }
                             if !parameter.settled(inputs) {
-                                return Ok(None);
+                                pending = true;
+                                continue;
                             }
                         }
                         let series = slot.ok_or_else(|| {
@@ -4082,10 +4189,17 @@ impl RuntimeNode {
                         parameters[index] = None;
                     }
                 }
+                // A pending parameter's bytes are already reserved; `retain_vector` settles on
+                // `parameter_bytes`, so it must count them.
+                operation.parameter_bytes = parameter_bytes
+                    .iter()
+                    .copied()
+                    .fold(0usize, usize::saturating_add);
+                // While a parameter is pending, retain the input anyway, as `ParameterizedTopK` does.
                 while let Some(chunk) = input.pull(inputs, inputs_finished)? {
                     state.retain_vector(operation, chunk)?;
                 }
-                if !inputs_finished || !input.settled(inputs) {
+                if pending || !inputs_finished || !input.settled(inputs) {
                     return Ok(None);
                 }
                 let collected = values
@@ -4163,11 +4277,15 @@ impl RuntimeNode {
             }
             // What one side of a vector match answers at a point depends on the other side.
             RuntimeOp::Binary { binary, state, .. } => state.queued.is_empty() && binary.computed,
+            RuntimeOp::ParameterizedMap { map, state, .. } => {
+                state.queued.is_empty() && map.held.is_empty()
+            }
+            RuntimeOp::Broadcast {
+                broadcast, state, ..
+            } => state.queued.is_empty() && broadcast.held.is_empty(),
             RuntimeOp::Instant { state, .. }
             | RuntimeOp::Map { state, .. }
-            | RuntimeOp::ParameterizedMap { state, .. }
-            | RuntimeOp::Timestamp { state, .. }
-            | RuntimeOp::Broadcast { state, .. } => state.queued.is_empty(),
+            | RuntimeOp::Timestamp { state, .. } => state.queued.is_empty(),
         };
         own && self.children().all(|(_, child)| child.settled(inputs))
     }
@@ -4544,7 +4662,8 @@ impl NodeState {
         let outcome = match outcome {
             Ok(outcome) => outcome,
             Err(error) => {
-                self.buffer.resize(map.parameter_bytes)?;
+                self.buffer
+                    .resize(map.parameter_bytes.saturating_add(map.held.bytes))?;
                 return Err(error);
             }
         };
@@ -4562,7 +4681,8 @@ impl NodeState {
             metrics.record_grid_points(output.series.time.len());
             metrics.record_output(1, valid_values(output));
         }
-        self.buffer.resize(map.parameter_bytes)?;
+        self.buffer
+            .resize(map.parameter_bytes.saturating_add(map.held.bytes))?;
         Ok(output)
     }
 
@@ -4645,7 +4765,8 @@ impl NodeState {
         let output = match outcome {
             Ok(output) => output,
             Err(error) => {
-                self.buffer.resize(broadcast.scalar_bytes)?;
+                self.buffer
+                    .resize(broadcast.scalar_bytes.saturating_add(broadcast.held.bytes))?;
                 return Err(error);
             }
         };
@@ -4657,7 +4778,8 @@ impl NodeState {
             metrics.record_grid_points(output.series.time.len());
             metrics.record_output(1, valid_values(output));
         }
-        self.buffer.resize(broadcast.scalar_bytes)?;
+        self.buffer
+            .resize(broadcast.scalar_bytes.saturating_add(broadcast.held.bytes))?;
         Ok(output)
     }
 
@@ -5613,6 +5735,17 @@ fn no_live_execution() -> DataFusionError {
     DataFusionError::Internal("the running native execution has no state".to_string())
 }
 
+/// The evaluated chunk a streaming node reads; `reader` names the node in the error.
+fn expect_evaluated(chunk: NativeChunk, reader: &str) -> Result<EvaluatedChunk> {
+    match chunk {
+        NativeChunk::Evaluated(chunk) => Ok(chunk),
+        other => Err(DataFusionError::Execution(format!(
+            "{reader} evaluated chunks, not {}",
+            other.describe()
+        ))),
+    }
+}
+
 /// The error for a node asked to evaluate a window without its evaluator.
 fn no_window() -> DataFusionError {
     DataFusionError::Execution("the node holds no window evaluator".to_string())
@@ -5697,6 +5830,7 @@ fn broadcast_runtime(
         op: broadcast_op(matching)?,
         sample_schema,
         scalar_bytes: 0,
+        held: HeldInput::default(),
         annotations: None,
     })
 }
