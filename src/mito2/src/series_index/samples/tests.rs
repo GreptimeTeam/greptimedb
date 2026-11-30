@@ -1113,7 +1113,14 @@ async fn selective_reads_pin_the_artifact() {
     assert_eq!(result[0].column(0).null_count(), 1);
     // Header, footer, directory, one leaf/root, and the selected block's key from the key area. The
     // all-null projected field has no payload.
-    assert_eq!(reads.lock().unwrap().len(), 6);
+    let reads = reads.lock().unwrap();
+    assert_eq!(reads.len(), 5);
+    assert!(
+        reads
+            .iter()
+            .any(|(_, range)| range.size() == Some(metadata::GROUP_BYTES as u64 + FOOTER_SIZE)),
+        "the cold scan must fetch the directory and footer together"
+    );
 }
 #[test]
 fn payload_limits_and_timestamp_envelopes() {
@@ -1616,7 +1623,7 @@ async fn batches_column_io_reuses_readers_and_releases_reservations() {
         let reads = reads.lock().unwrap();
         // Each stream reads framing/root, one payload read across both blocks, and the part's
         // exact keys from the key area.
-        assert_eq!(14, reads.len());
+        assert_eq!(12, reads.len());
         assert_eq!(
             2 * part_size,
             reads
@@ -1728,7 +1735,7 @@ async fn boundary_blocks_fetch_remaining_columns_only_for_selected_rows() {
         let reads = reads.lock().unwrap();
         // Header, footer, directory, root, the selected block's key, then timestamps only. The other part
         // is pruned.
-        assert_eq!(7, reads.len());
+        assert_eq!(6, reads.len());
         reads
             .iter()
             .find(|(_, range)| range.offset() == HEADER_SIZE)
@@ -1751,7 +1758,7 @@ async fn boundary_blocks_fetch_remaining_columns_only_for_selected_rows() {
     let reads = reads.lock().unwrap();
     // Both boundary blocks read timestamps before fetching remaining columns, and each part
     // reads its own directory and keys.
-    assert_eq!(16, reads.len());
+    assert_eq!(14, reads.len());
     assert_eq!(
         Some(&timestamp_read),
         reads
@@ -1803,7 +1810,7 @@ async fn series_read_windows_are_bounded_and_gap_rows_are_not_returned() {
         // series key, so this fixture's 260 blocks fit one page where a key-carrying descriptor
         // needed two), three windows of at most 128 blocks, and one merged key read for the
         // page's selected keys.
-        assert_eq!(9, reads.len());
+        assert_eq!(8, reads.len());
         // The initial read-ahead window is the first read of block 0's first column: it starts
         // at the payload header, while the header, trailer, and page reads do not. Anchor on
         // that range rather than on an index so a reordered traversal cannot point the
@@ -1866,7 +1873,7 @@ async fn series_read_windows_are_bounded_and_gap_rows_are_not_returned() {
     assert_eq!(vec![input[0], input[2]], collect_rows(&selected));
     // The intervening series is read as a gap, but never decoded or returned: only the
     // leaf that owns both selected blocks and one payload window are fetched.
-    assert_eq!(7, reads.lock().unwrap().len());
+    assert_eq!(6, reads.lock().unwrap().len());
 
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
     // The first pool rejects read-ahead outright. The second admits the first 128-block,

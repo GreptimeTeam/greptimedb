@@ -256,6 +256,7 @@ impl ValueColumn {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Part {
     part_id: u32,
+    directory_bytes: u64,
     file_size: u64,
     num_rows: u64,
     num_blocks: u64,
@@ -285,6 +286,7 @@ impl Part {
         Ok(Self {
             part_id,
             file_size,
+            directory_bytes: (groups.len() * metadata::GROUP_BYTES) as u64,
             num_rows: rows,
             num_blocks: blocks,
             first: bounds.first,

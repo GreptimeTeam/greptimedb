@@ -283,7 +283,7 @@ impl SamplesFormatReader for SamplesReader {
             // reservation, so it has a consumer of its own.
             let boundary_reservation = request.memory_pool.as_ref()
                 .map(|pool| MemoryConsumer::new("ColumnarSamplesBoundaryKey").register(pool));
-            let mut spanning_key: Option<ExactSeriesKey> = None;
+            let mut spanning_key: Option<Arc<ExactSeriesKey>> = None;
             let mut spanning_bytes = 0usize;
             let mut group_id = 0u64;
             for part in &manifest.files {
@@ -317,7 +317,7 @@ impl SamplesFormatReader for SamplesReader {
                         .map(|pool| MemoryConsumer::new("ColumnarSamplesKeys").register(pool));
                     // `KeyRef` is the cache key; its fields are readable, so the map needs no
                     // ordering or hashing of the reference type itself.
-                    let mut group_keys = HashMap::<(u64, u32), ExactSeriesKey>::new();
+                    let mut group_keys = HashMap::<(u64, u32), Arc<ExactSeriesKey>>::new();
                     let mut frames = GroupKeyReader::default();
                     loop {
                         let page = if let Some(page) = active.take() { page } else {
@@ -359,7 +359,10 @@ impl SamplesFormatReader for SamplesReader {
                                 if let std::collections::hash_map::Entry::Vacant(slot) =
                                     group_keys.entry(key_id)
                                 {
-                                    let key = frames.key(reader, group, block, keys_reservation.as_ref(), &mut metrics).await?;
+                                    let carried = spanning_key.as_ref().filter(|key|
+                                        loaded_key.as_ref().is_some_and(|last| last.group() != group_id)
+                                        && key.id() == block.id && key.bytes().len() == block.key.length as usize);
+                                    let key = frames.key(reader, group, block, carried, keys_reservation.as_ref(), &mut metrics).await?;
                                     slot.insert(key);
                                 }
                                 let key = group_keys
@@ -427,7 +430,7 @@ impl SamplesFormatReader for SamplesReader {
                                 let key = group_keys
                                     .get(&key_id)
                                     .ok_or_else(|| invalid("missing sample key"))?
-                                    .clone();
+                                    .as_ref().clone();
                                 *metrics.counts.entry("batches").or_default() += 1;
                                 *metrics.counts.entry("output_rows").or_default() += batch.num_rows() as u64;
                                 // The block's key is emitted once, not once per row.
@@ -450,6 +453,7 @@ impl SamplesFormatReader for SamplesReader {
                             &mut spanning_bytes,
                             &mut spanning_key,
                             retain,
+                            keys_reservation.as_ref(),
                         )?;
                     }
                     if complete { require(row_count == group.rows && block_count == group.blocks, "sample group totals mismatch")?; }
@@ -462,15 +466,22 @@ impl SamplesFormatReader for SamplesReader {
 /// bounds and counts with the manifest before pruning individual groups.
 async fn load_groups(reader: &Reader, part: &super::Part) -> Result<Vec<metadata::Group>> {
     metadata::validate_header(&read_part_range(reader, 0, metadata::HEADER_SIZE).await?)?;
-    let footer_start = part.file_size - metadata::FOOTER_SIZE;
-    let footer = metadata::DirectoryFooter::decode(
-        &read_part_range(reader, footer_start, part.file_size).await?,
+    let length = part.directory_bytes;
+    require(
+        length > 0
+            && length.is_multiple_of(metadata::GROUP_BYTES as u64)
+            && length <= (metadata::MAX_GROUPS * metadata::GROUP_BYTES) as u64,
+        "invalid sample directory length",
     )?;
-    let start = footer_start
-        .checked_sub(footer.length)
+    let start = part
+        .file_size
+        .checked_sub(metadata::FOOTER_SIZE + length)
         .filter(|&n| n >= metadata::HEADER_SIZE)
         .ok_or_else(|| invalid("sample directory offset outside part"))?;
-    let groups = footer.groups(&read_part_range(reader, start, footer_start).await?, start)?;
+    let tail = read_part_range(reader, start, part.file_size).await?;
+    let (entries, footer) = tail.split_at(length as usize);
+    let footer = metadata::DirectoryFooter::decode(footer)?;
+    let groups = footer.groups(entries, start)?;
     require(
         &super::Part::from_groups(part.part_id, part.file_size, &groups)? == part,
         "sample directory/part inventory mismatch",
@@ -502,9 +513,17 @@ fn retained_key_bytes(length: u32) -> usize {
 fn retain_boundary_key(
     reservation: Option<&MemoryReservation>,
     charged: &mut usize,
-    slot: &mut Option<ExactSeriesKey>,
-    key: Option<&ExactSeriesKey>,
+    slot: &mut Option<Arc<ExactSeriesKey>>,
+    key: Option<&Arc<ExactSeriesKey>>,
+    group_pool: Option<&MemoryReservation>,
 ) -> Result<()> {
+    if let Some(key) = key
+        && slot
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(key, current))
+    {
+        return Ok(());
+    }
     *slot = None;
     if let Some(reservation) = reservation {
         let _ = reservation.try_shrink(*charged);
@@ -512,6 +531,9 @@ fn retain_boundary_key(
     *charged = 0;
     if let Some(key) = key {
         let bytes = retained_key_bytes(key.bytes().len() as u32);
+        if let Some(pool) = group_pool {
+            pool.shrink(bytes);
+        }
         reserve_keys(reservation, bytes)?;
         *slot = Some(key.clone());
         *charged = bytes;
@@ -564,21 +586,27 @@ impl GroupKeyReader {
         reader: &Reader,
         group: &metadata::Group,
         block: &Block,
+        carried: Option<&Arc<ExactSeriesKey>>,
         pool: Option<&MemoryReservation>,
         metrics: &mut ColumnarReadMetrics,
-    ) -> Result<ExactSeriesKey> {
+    ) -> Result<Arc<ExactSeriesKey>> {
         use super::key_pages::PAGE_BYTES;
         block.key.validate(group.keys())?;
         let mut position = block.key.offset - group.payload_end;
         let length = block.key.length as usize;
         let spans_frames = position % PAGE_BYTES as u64 + length as u64 > PAGE_BYTES as u64;
         let assembly_bytes = if spans_frames { length } else { 0 };
-        reserve_keys(pool, retained_key_bytes(block.key.length) + assembly_bytes)?;
+        let charge = retained_key_bytes(block.key.length) + assembly_bytes;
+        if carried.is_none() {
+            reserve_keys(pool, charge)?;
+        }
         if self.offsets.is_empty() {
             self.load_directory(reader, group, pool).await?;
         }
-        let mut assembled = Vec::with_capacity(assembly_bytes);
-        while assembled.len() < length {
+        let mut assembled = Vec::new();
+        let mut matching = carried;
+        let mut consumed = 0;
+        while consumed < length {
             let index = (position / PAGE_BYTES as u64) as usize;
             let within = (position % PAGE_BYTES as u64) as usize;
             if self.cached.as_ref().is_none_or(|(i, _)| *i != index) {
@@ -620,21 +648,39 @@ impl GroupKeyReader {
                 .cached
                 .as_ref()
                 .ok_or_else(|| invalid("missing key frame"))?;
-            let take = (length - assembled.len()).min(page.len() - within);
+            let take = (length - consumed).min(page.len() - within);
             let slice = &page[within..within + take];
-            if !spans_frames {
-                return ExactSeriesKey::from_prevalidated_sparse_key(slice)
-                    .ok_or_else(|| invalid("truncated sample key prefix"));
+            if let Some(prior) = matching
+                && prior.bytes()[consumed..consumed + take] != *slice
+            {
+                reserve_keys(pool, charge)?;
+                assembled.reserve_exact(assembly_bytes);
+                assembled.extend_from_slice(&prior.bytes()[..consumed]);
+                matching = None;
             }
-            assembled.extend_from_slice(slice);
+            if matching.is_none() {
+                if !spans_frames {
+                    return ExactSeriesKey::from_prevalidated_sparse_key(slice)
+                        .map(Arc::new)
+                        .ok_or_else(|| invalid("truncated sample key prefix"));
+                }
+                if consumed == 0 {
+                    assembled.reserve_exact(assembly_bytes);
+                }
+                assembled.extend_from_slice(slice);
+            }
+            consumed += take;
             position += take as u64;
+        }
+        if let Some(prior) = matching {
+            return Ok(Arc::clone(prior));
         }
         let key = ExactSeriesKey::from_prevalidated_sparse_key(&assembled)
             .ok_or_else(|| invalid("truncated sample key prefix"))?;
         if let Some(pool) = pool {
             pool.shrink(length);
         }
-        Ok(key)
+        Ok(Arc::new(key))
     }
 }
 

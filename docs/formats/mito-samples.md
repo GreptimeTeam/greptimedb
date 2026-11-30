@@ -73,7 +73,7 @@ identity. A reader returns that key once per output batch — each block belongs
 exactly one series — instead of materializing the column per row, and rejects a
 request that projects it.
 
-Each `files` entry contains `part_id: u32`, `file_size: u64`, `num_rows: u64`,
+Each `files` entry contains `part_id: u32`, `file_size: u64`, `directory_bytes: u64`, `num_rows: u64`,
 `num_blocks: u64`, `first`, `last`, `min_timestamp: i64`, and `max_timestamp: i64`.
 `first` and `last` are inclusive `{ table_id: u32, tsid: u64 }` bounds. Time bounds
 are the minimum and maximum over **all** blocks in the part, not just its first
@@ -398,7 +398,7 @@ are those of its root. Exact keys stay within the group.
 
 The footer contains the eight ASCII bytes `NARTGRP1`, and the directory length (u64)
 in little-endian order. The object size locates the
-footer. The directory is nonempty, a multiple of 108 bytes and at most 8 MiB.
+footer. The manifest records the directory length so the reader fetches both in one range and checks the lengths agree. The directory is nonempty, a multiple of 108 bytes and at most 8 MiB.
 The first group starts at offset 16. Each root ends at the start of the next
 group, or the directory for the final group. Each group's column, key and page
 references must fall within its respective area. The reader checks the combined

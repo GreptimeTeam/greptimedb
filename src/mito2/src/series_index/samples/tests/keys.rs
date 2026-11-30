@@ -1254,7 +1254,7 @@ async fn boundary_key_is_charged_while_it_is_alive() {
         part_bytes: 1,
         ..Default::default()
     };
-    let label = "x".repeat(1024);
+    let label = "x".repeat(96 * 1024);
     let key = new_sparse_primary_key(&[label.as_str(), "z"], &meta, 1, 7);
     // One series, two blocks, one block per part: the series continues across the boundary.
     let handle = build(
@@ -1286,6 +1286,10 @@ async fn boundary_key_is_charged_while_it_is_alive() {
     assert!(
         stream.try_next().await.unwrap().is_some(),
         "the series continues in the second part"
+    );
+    assert!(
+        pool.consumer("ColumnarSamplesKeys") < key.len(),
+        "a continued multi-frame key should retain only the directory and final decoded frame in the group"
     );
     let charged = pool.consumer("ColumnarSamplesBoundaryKey");
     assert!(
@@ -1412,4 +1416,34 @@ async fn pruned_block_does_not_hide_the_boundary_key() {
             .contains("unordered sample exact series keys"),
         "unexpected error: {error}"
     );
+}
+
+#[tokio::test]
+async fn carried_key_with_a_different_final_frame_keeps_its_own_identity() {
+    let store = store();
+    let meta = super::metadata();
+    let format = ColumnarSamplesFormat {
+        part_bytes: 1,
+        ..Default::default()
+    };
+    let common = "x".repeat(96 * 1024);
+    let keys: Vec<_> = ["a", "b"]
+        .into_iter()
+        .map(|suffix| new_sparse_primary_key(&[&format!("{common}{suffix}"), "z"], &meta, 1, 7))
+        .collect();
+    let input = keyed_batch(&meta, &keys, &[20, 10], false);
+    let handle = build(&format, &store, meta, &[input]).await;
+    let batches = format
+        .reader(store, handle)
+        .await
+        .unwrap()
+        .read(request(&["ts"]))
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(batches.len(), 2);
+    for (batch, key) in batches.iter().zip(keys) {
+        assert_eq!(batch.key.bytes(), key);
+    }
 }
