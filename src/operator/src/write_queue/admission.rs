@@ -121,6 +121,11 @@ impl Admission {
         if record.region_id.table_id() != record.sidecar.table.table_id {
             return Err(RejectReason::Unavailable);
         }
+        // The retained request is the replay input. Its own target must match
+        // the record so replay cannot send it to a different region.
+        if record.request_region_id() != Some(record.region_id) {
+            return Err(RejectReason::Unavailable);
+        }
         // A retry budget whose deadline is not representable cannot be
         // admitted; reject before this path takes any charge.
         record

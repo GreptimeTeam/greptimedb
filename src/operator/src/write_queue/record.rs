@@ -26,7 +26,7 @@ use store_api::codec::PrimaryKeyEncoding;
 use store_api::storage::{ColumnId, RegionId};
 use table::metadata::TableIdent;
 
-use crate::write_dispatcher::WriteAttribution;
+use crate::write_dispatcher::{WriteAttribution, write_region_id};
 use crate::write_queue::ledger::ChargeGuard;
 use crate::write_queue::state::{RecordState, RecordStateError};
 
@@ -332,6 +332,24 @@ impl Record {
     /// Returns the queue entry id assigned at publication.
     pub fn entry_id(&self) -> Option<EntryId> {
         self.entry_id
+    }
+
+    /// Returns whether a replay may start at `now`.
+    ///
+    /// A replay may start only strictly before the record's absolute deadline.
+    /// This is a read-only check: it neither extends the deadline nor changes
+    /// the record state.
+    pub fn can_authorize_replay_at(&self, now: Instant) -> bool {
+        now < self.deadline
+    }
+
+    /// Returns the region targeted by the retained request.
+    ///
+    /// The request must be a single-entry insert or delete, or a bulk insert.
+    /// An absent body, an empty entry list, or a multi-entry request has no
+    /// unambiguous target and returns `None`.
+    pub(crate) fn request_region_id(&self) -> Option<RegionId> {
+        write_region_id(&self.request).ok()
     }
 
     /// Returns the exclusive retained bytes, or `None` if unmeasurable.

@@ -19,7 +19,8 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use api::v1::region::RegionRequest;
+use api::v1::region::region_request::Body;
+use api::v1::region::{InsertRequest, InsertRequests, RegionRequest};
 use common_error::ext::RetryHint;
 use common_meta::peer::Peer;
 use store_api::codec::PrimaryKeyEncoding;
@@ -70,6 +71,23 @@ fn record_with_charge(charge: RecordCharge) -> Record {
     Record::new(record_init(charge, Duration::from_secs(60))).unwrap()
 }
 
+fn insert_request(region_ids: &[RegionId]) -> Arc<RegionRequest> {
+    Arc::new(RegionRequest {
+        header: None,
+        body: Some(Body::Inserts(InsertRequests {
+            requests: region_ids
+                .iter()
+                .map(|region_id| InsertRequest {
+                    region_id: region_id.as_u64(),
+                    rows: None,
+                    partition_expr_version: None,
+                    skip_wal: false,
+                })
+                .collect(),
+        })),
+    })
+}
+
 fn record_init(charge: RecordCharge, retry_budget: Duration) -> RecordInit {
     let region_id = RegionId::new(TEST_TABLE_ID, 1);
     RecordInit {
@@ -83,7 +101,7 @@ fn record_init(charge: RecordCharge, retry_budget: Duration) -> RecordInit {
         disposition: FirstRoundDisposition::ObservedRetryableFailure,
         retry_hint: RetryHint::Retryable,
         attribution: Default::default(),
-        request: Arc::new(RegionRequest::default()),
+        request: insert_request(&[region_id]),
         sidecar: CompatibilitySidecar {
             table: TableIdent {
                 table_id: TEST_TABLE_ID,
@@ -274,6 +292,17 @@ fn test_zero_retry_budget_closes_window_at_publication() {
 }
 
 #[test]
+fn test_replay_authorization_stops_at_deadline() {
+    let mut record = record(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    record.set_retry_window(deadline - Duration::from_secs(1), deadline);
+
+    assert!(record.can_authorize_replay_at(deadline - Duration::from_nanos(1)));
+    assert!(!record.can_authorize_replay_at(deadline));
+    assert!(!record.can_authorize_replay_at(deadline + Duration::from_nanos(1)));
+}
+
+#[test]
 fn test_entry_id_exhaustion_rejects_without_leaking_charge() {
     let ledger = MemoryLedger::new(10_000, 10);
     let admission = Admission::with_next_entry_id(ledger.clone(), EntryId::MAX - 1);
@@ -441,6 +470,78 @@ fn test_admission_accepts_consistent_table_identity() {
     drop(admitted);
     assert_eq!(ledger.retained_bytes(), 0);
     assert_eq!(ledger.retained_records(), 0);
+}
+
+#[test]
+fn test_admission_accepts_single_region_request() {
+    let ledger = MemoryLedger::new(u64::MAX, 10);
+    let admission = Admission::new(ledger.clone());
+
+    let admitted = admission.publish(record(10)).unwrap();
+    let published = admitted.record();
+    assert_eq!(published.request_region_id(), Some(published.region_id));
+    assert_eq!(published.state(), RecordState::Runnable);
+    assert_eq!(ledger.retained_records(), 1);
+
+    drop(admitted);
+    assert_eq!(ledger.retained_bytes(), 0);
+    assert_eq!(ledger.retained_records(), 0);
+}
+
+#[test]
+fn test_admission_rejects_request_region_mismatch_without_accounting_changes() {
+    let ledger = MemoryLedger::new(u64::MAX, 10);
+    let admission = Admission::new(ledger.clone());
+
+    let mut mismatched = record(10);
+    let target = mismatched.region_id;
+    // The sidecar still matches the record's table; only the retained request
+    // points at another region.
+    mismatched.request = insert_request(&[RegionId::new(target.table_id(), 2)]);
+
+    match admission.publish(mismatched) {
+        Err(reason) => assert_eq!(reason, RejectReason::Unavailable),
+        Ok(_) => panic!("expected a mismatched request target to be rejected"),
+    }
+    assert_eq!(ledger.retained_bytes(), 0);
+    assert_eq!(ledger.retained_records(), 0);
+}
+
+#[test]
+fn test_admission_rejects_multi_region_request_without_accounting_changes() {
+    let ledger = MemoryLedger::new(u64::MAX, 10);
+    let admission = Admission::new(ledger.clone());
+
+    let mut multi = record(10);
+    let target = multi.region_id;
+    multi.request = insert_request(&[target, RegionId::new(target.table_id(), 2)]);
+
+    match admission.publish(multi) {
+        Err(reason) => assert_eq!(reason, RejectReason::Unavailable),
+        Ok(_) => panic!("expected a multi-region request to be rejected"),
+    }
+    assert_eq!(ledger.retained_bytes(), 0);
+    assert_eq!(ledger.retained_records(), 0);
+}
+
+#[test]
+fn test_admission_rejects_request_without_region_payload_without_accounting_changes() {
+    let ledger = MemoryLedger::new(u64::MAX, 10);
+    let admission = Admission::new(ledger.clone());
+
+    let mut empty = record(10);
+    empty.request = insert_request(&[]);
+    let mut bodyless = record(10);
+    bodyless.request = Arc::new(RegionRequest::default());
+
+    for candidate in [empty, bodyless] {
+        match admission.publish(candidate) {
+            Err(reason) => assert_eq!(reason, RejectReason::Unavailable),
+            Ok(_) => panic!("expected a request without a region payload to be rejected"),
+        }
+        assert_eq!(ledger.retained_bytes(), 0);
+        assert_eq!(ledger.retained_records(), 0);
+    }
 }
 
 #[test]
