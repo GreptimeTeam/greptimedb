@@ -2084,6 +2084,7 @@ async fn test_catchup_again_failed_replay_keeps_rows(#[case] empty_replay: bool)
                 ..Default::default()
             },
             Some(WalEntryReceiver::new(entry_receiver, start_sender)),
+            None,
         );
         // The replay reads no entry.
         drop(entry_sender);

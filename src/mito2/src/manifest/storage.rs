@@ -27,7 +27,7 @@ use common_datasource::compression::CompressionType;
 use common_error::ext::ErrorExt;
 use common_telemetry::{debug, warn};
 use crc32fast::Hasher;
-use futures::TryStreamExt;
+use futures::{TryStream, TryStreamExt};
 use lazy_static::lazy_static;
 use object_store::util::join_dir;
 use object_store::{Lister, ObjectStore, util};
@@ -265,6 +265,34 @@ impl ManifestObjectStore {
     /// Returns whether the directory holds a delta or checkpoint of a version after
     /// `last_version`. It reads the directory without locking it.
     pub(crate) async fn has_version_after(&self, last_version: ManifestVersion) -> Result<bool> {
+        self.versions_after(last_version)
+            .await?
+            .try_any(|version| async move { version.is_some() })
+            .await
+            .context(OpenDalSnafu)
+    }
+
+    /// Returns the largest version of a delta or checkpoint in the directory, or `last_version`
+    /// if none is after it. It reads the directory without locking it.
+    pub(crate) async fn latest_version(
+        &self,
+        last_version: ManifestVersion,
+    ) -> Result<ManifestVersion> {
+        self.versions_after(last_version)
+            .await?
+            .try_fold(last_version, |latest, version| async move {
+                Ok(version.map_or(latest, |version| latest.max(version)))
+            })
+            .await
+            .context(OpenDalSnafu)
+    }
+
+    /// Lists the directory after `last_version`, yielding for each entry the version of a delta
+    /// or checkpoint after it, and None for other entries.
+    async fn versions_after(
+        &self,
+        last_version: ManifestVersion,
+    ) -> Result<impl TryStream<Ok = Option<ManifestVersion>, Error = object_store::Error>> {
         // Skip older files at the object-store layer. Files for `v == last_version`
         // may still appear (`{path}{v:020}` sorts before `{path}{v:020}.json`) but
         // they are filtered out below by the `version > last_version` check.
@@ -275,20 +303,12 @@ impl ManifestObjectStore {
                 .context(EmptyManifestDirSnafu {
                     manifest_dir: self.manifest_dir(),
                 })?;
-
-        streamer
-            .try_any(|entry| async move {
-                let file_name = entry.name();
-                if is_delta_file(file_name) || is_checkpoint_file(file_name) {
-                    let version = file_version(file_name);
-                    if version > last_version {
-                        return true;
-                    }
-                }
-                false
-            })
-            .await
-            .context(OpenDalSnafu)
+        Ok(streamer.map_ok(move |entry| {
+            let file_name = entry.name();
+            (is_delta_file(file_name) || is_checkpoint_file(file_name))
+                .then(|| file_version(file_name))
+                .filter(|version| *version > last_version)
+        }))
     }
 
     /// Returns an iterator of manifests.
@@ -791,6 +811,18 @@ mod tests {
         let manifests = log_store.fetch_manifests(0, 10).await.unwrap();
         let mut it = manifests.into_iter();
         assert!(it.next().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_latest_version_counts_deltas_and_checkpoints() {
+        let mut store = new_test_manifest_store();
+        for v in 0..3 {
+            store.save(v, b"delta").await.unwrap();
+        }
+        assert_eq!(2, store.latest_version(0).await.unwrap());
+        assert_eq!(5, store.latest_version(5).await.unwrap());
+        store.save_checkpoint(7, b"checkpoint").await.unwrap();
+        assert_eq!(7, store.latest_version(2).await.unwrap());
     }
 
     #[tokio::test]

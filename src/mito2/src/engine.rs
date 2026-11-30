@@ -115,7 +115,8 @@ use std::time::{Duration, Instant};
 use api::region::RegionResponse;
 use async_trait::async_trait;
 use common_base::Plugins;
-use common_error::ext::BoxedError;
+use common_error::ext::{BoxedError, ErrorExt, PlainError};
+use common_error::status_code::StatusCode;
 use common_meta::error::UnexpectedSnafu;
 use common_meta::key::SchemaMetadataManagerRef;
 use common_recordbatch::filter::MetadataFilter;
@@ -130,7 +131,7 @@ use futures::future::{self, join_all, try_join_all};
 use futures::stream::{self, Stream, StreamExt};
 use object_store::manager::ObjectStoreManagerRef;
 use region_hook::RegionHookRef;
-use snafu::{OptionExt, ResultExt, ensure};
+use snafu::{IntoError, OptionExt, ResultExt, ensure};
 use store_api::ManifestVersion;
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::compaction_task::{self, CompactionTaskEntry};
@@ -152,7 +153,7 @@ use store_api::region_request::{
 };
 use store_api::sst_entry::{self, ManifestSstEntry, PuffinIndexMetaEntry, StorageSstEntry};
 use store_api::storage::{FileId, FileRefsManifest, RegionId, ScanRequest, SequenceNumber};
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::{Notify, Semaphore, oneshot};
 
 use crate::access_layer::RegionFilePathFactory;
 use crate::cache::{CacheManagerRef, CacheStrategy};
@@ -161,8 +162,9 @@ use crate::config::{MitoConfig, ScanMemoryMode};
 use crate::engine::puffin_index::{IndexEntryContext, collect_index_entries_from_puffin};
 use crate::error::{
     EngineStoppedSnafu, IncrementalQueryStaleSnafu, InvalidRequestSnafu, JoinSnafu,
-    MitoManifestInfoSnafu, RecvSnafu, RegionNotFoundSnafu, Result, SequenceRangeUnsupportedSnafu,
-    SerdeJsonSnafu, SerializeColumnMetadataSnafu, SnapshotFenceStaleSnafu,
+    ListNodeWalSnafu, MitoManifestInfoSnafu, RecvSnafu, RegionNotFoundSnafu,
+    RemoteWalUnsupportedSnafu, Result, SequenceRangeUnsupportedSnafu, SerdeJsonSnafu,
+    SerializeColumnMetadataSnafu, SnapshotFenceStaleSnafu,
 };
 #[cfg(feature = "enterprise")]
 use crate::extension::BoxedExtensionRangeProviderFactory;
@@ -175,6 +177,7 @@ use crate::metrics::{
 };
 use crate::read::scan_region::{ScanRegion, Scanner, exact_sequence_range};
 use crate::read::stream::ScanBatchStream;
+use crate::region::catchup::{TakeoverPrepared, takeover_source};
 use crate::region::opener::PartitionExprFetcherRef;
 use crate::region::options::parse_wal_options;
 use crate::region::{MitoRegionRef, RegionRoleState};
@@ -183,6 +186,7 @@ use crate::sst::file::{FileMeta, RegionFileId, RegionIndexId};
 use crate::sst::file_ref::FileReferenceManagerRef;
 use crate::sst::index::intermediate::IntermediateManager;
 use crate::sst::index::puffin_manager::PuffinManagerFactory;
+use crate::wal::EntryId;
 use crate::wal::entry_distributor::{
     DEFAULT_ENTRY_RECEIVER_BUFFER_SIZE, build_wal_entry_distributor_and_receivers,
 };
@@ -281,6 +285,7 @@ impl<'a, S: LogStore> MitoEngineBuilder<'a, S> {
             wal_raw_entry_reader: RwLock::new(Some(wal_raw_entry_reader)),
             scan_memory_tracker,
             region_hook,
+            heartbeat_request: Arc::new(Notify::new()),
             #[cfg(feature = "enterprise")]
             extension_range_provider_factory: None,
         };
@@ -351,6 +356,12 @@ impl MitoEngine {
     /// Returns the node-lease permission used to fence object-store WAL I/O.
     pub fn object_store_wal_io_permit(&self) -> Arc<dyn ObjectStoreWalIoPermit> {
         self.inner.workers.node_lease_permit()
+    }
+
+    /// Returns what the engine notifies when it needs the leases of a heartbeat sent from now on,
+    /// so the heartbeat task of the node sends a heartbeat soon.
+    pub fn heartbeat_request(&self) -> Arc<Notify> {
+        self.inner.heartbeat_request.clone()
     }
 
     /// Renews the lease of this node from a heartbeat response that carries region leases.
@@ -928,6 +939,9 @@ struct EngineInner {
     /// The region hook (if any) registered via plugins; exposed for the GC worker
     /// to fire [`RegionHook::on_region_gc`].
     region_hook: Option<RegionHookRef>,
+    /// Asks the heartbeat task of the node to send a heartbeat now, see
+    /// [MitoEngine::heartbeat_request].
+    heartbeat_request: Arc<Notify>,
     #[cfg(feature = "enterprise")]
     extension_range_provider_factory: Option<BoxedExtensionRangeProviderFactory>,
 }
@@ -1102,6 +1116,97 @@ impl EngineInner {
         Ok(responses)
     }
 
+    /// Prepares the takeovers among `requests`: catchups that make a region whose manifest is
+    /// published conditionally writable and name a source but no entry it reported. It reads
+    /// the latest manifest version in storage of each, noting when each read returned, then asks
+    /// for one heartbeat for them all, then lists the WAL of each source once, so every listing
+    /// follows every version read. Requests that are not takeovers are left to the worker, which
+    /// also answers a region that is writable or busy. A failure is only that request's result.
+    /// Returns what was prepared for each request, at the request's position.
+    async fn prepare_takeovers(
+        &self,
+        parallelism: usize,
+        requests: &[(RegionId, RegionCatchupRequest)],
+    ) -> Vec<Option<Result<TakeoverPrepared>>> {
+        let mut prepared = Vec::new();
+        prepared.resize_with(requests.len(), || None);
+        let mut takeovers = Vec::new();
+        for (position, (region_id, request)) in requests.iter().enumerate() {
+            let region_id = *region_id;
+            let Some(region) = self.workers.get_region(region_id) else {
+                continue;
+            };
+            let Some(source_node_id) = takeover_source(request, &region) else {
+                continue;
+            };
+            let Some(candidate_lease_id) = request.candidate_lease_id else {
+                let error = InvalidRequestSnafu {
+                    region_id,
+                    reason: "a takeover must name its candidate lease",
+                };
+                prepared[position] = Some(error.fail());
+                continue;
+            };
+            takeovers.push((position, region, source_node_id, candidate_lease_id));
+        }
+        if takeovers.is_empty() {
+            return prepared;
+        }
+
+        let semaphore = Semaphore::new(parallelism);
+        let versions = join_all(takeovers.iter().map(|(_, region, _, _)| async {
+            // Safety: the semaphore is never closed.
+            let _permit = semaphore.acquire().await.unwrap();
+            let version = region.manifest_ctx.latest_stored_version().await;
+            (version, Instant::now())
+        }))
+        .await;
+        // A heartbeat sent from now on is after every version read.
+        self.heartbeat_request.notify_one();
+
+        // The bound of each source's WAL, or the message and status of the failed listing.
+        let mut bounds: HashMap<u64, std::result::Result<Option<EntryId>, (String, StatusCode)>> =
+            HashMap::new();
+        for ((position, region, node_id, candidate_lease_id), (version, read_at)) in
+            takeovers.into_iter().zip(versions)
+        {
+            let region_id = region.region_id;
+            let result = async {
+                let version = version?;
+                let bound = if region.version().options.skip_wal {
+                    None
+                } else {
+                    let bound = match bounds.get(&node_id) {
+                        Some(bound) => bound.clone(),
+                        None => {
+                            let bound = self
+                                .wal_raw_entry_reader()?
+                                .list_upper_bound(node_id, region_id)
+                                .await
+                                .map_err(|e| (e.output_msg(), e.status_code()));
+                            bounds.insert(node_id, bound.clone());
+                            bound
+                        }
+                    };
+                    let bound = bound.map_err(|(msg, status)| {
+                        ListNodeWalSnafu { region_id, node_id }
+                            .into_error(BoxedError::new(PlainError::new(msg, status)))
+                    })?;
+                    Some(bound.context(RemoteWalUnsupportedSnafu { region_id, node_id })?)
+                };
+                Ok(TakeoverPrepared {
+                    version,
+                    read_at,
+                    bound,
+                    candidate_lease_id,
+                })
+            }
+            .await;
+            prepared[position] = Some(result);
+        }
+        prepared
+    }
+
     async fn catchup_topic_regions(
         &self,
         provider: Provider,
@@ -1123,8 +1228,12 @@ impl EngineInner {
         for ((region_id, request), entry_receiver) in
             region_requests.into_iter().zip(entry_receivers)
         {
-            let (request, receiver) =
-                WorkerRequest::new_catchup_region_request(region_id, request, Some(entry_receiver));
+            let (request, receiver) = WorkerRequest::new_catchup_region_request(
+                region_id,
+                request,
+                Some(entry_receiver),
+                None,
+            );
             self.workers.submit_to_worker(region_id, request).await?;
             responses.push(async move { receiver.await.context(RecvSnafu)? });
         }
@@ -1154,6 +1263,8 @@ impl EngineInner {
         parallelism: usize,
         requests: Vec<(RegionId, RegionCatchupRequest)>,
     ) -> Result<Vec<(RegionId, Result<AffectedRows>)>> {
+        // A zero parallelism would hold every request on its permit.
+        let parallelism = parallelism.max(1);
         let mut responses = Vec::with_capacity(requests.len());
         let mut topic_regions: HashMap<Arc<KafkaProvider>, Vec<_>> = HashMap::new();
         let mut remaining_region_requests = vec![];
@@ -1194,16 +1305,24 @@ impl EngineInner {
         }
 
         if !remaining_region_requests.is_empty() {
+            let takeovers = self
+                .prepare_takeovers(parallelism, &remaining_region_requests)
+                .await;
             let mut tasks = Vec::with_capacity(remaining_region_requests.len());
             let mut region_ids = Vec::with_capacity(remaining_region_requests.len());
-            for (region_id, request) in remaining_region_requests {
+            for ((region_id, request), takeover) in
+                remaining_region_requests.into_iter().zip(takeovers)
+            {
+                // A failed preparation is answered by the worker, which first skips the catchup
+                // of a region that is writable and awaits no Leader lease.
                 let semaphore_moved = semaphore.clone();
                 region_ids.push(region_id);
                 tasks.push(async move {
                     // Safety: semaphore must exist
                     let _permit = semaphore_moved.acquire().await.unwrap();
-                    let (request, receiver) =
-                        WorkerRequest::new_catchup_region_request(region_id, request, None);
+                    let (request, receiver) = WorkerRequest::new_catchup_region_request(
+                        region_id, request, None, takeover,
+                    );
 
                     self.workers.submit_to_worker(region_id, request).await?;
 
@@ -1973,6 +2092,7 @@ impl MitoEngine {
                 wal_raw_entry_reader: RwLock::new(Some(wal_raw_entry_reader)),
                 scan_memory_tracker,
                 region_hook: None,
+                heartbeat_request: Arc::new(Notify::new()),
                 #[cfg(feature = "enterprise")]
                 extension_range_provider_factory: None,
             }),
