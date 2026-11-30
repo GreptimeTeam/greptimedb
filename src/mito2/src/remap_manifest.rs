@@ -690,7 +690,7 @@ mod tests {
             let file_id = *old_manifest.files.keys().next().unwrap();
             old_manifest.files.insert(
                 file_id,
-                create_file_meta(old_region_id, file_id, Some(creator_expr.clone())).into(),
+                create_file_meta(old_region_id, file_id, Some(creator_expr.clone())),
             );
             file_ids.push(file_id);
             old_manifests.insert(old_region_id, old_manifest);
@@ -735,7 +735,7 @@ mod tests {
         let file_id = *old_manifest.files.keys().next().unwrap();
         old_manifest.files.insert(
             file_id,
-            create_file_meta(old_region_id, file_id, Some(ancestor_expr)).into(),
+            create_file_meta(old_region_id, file_id, Some(ancestor_expr)),
         );
 
         let mut remapper = RemapManifest::new(
@@ -771,7 +771,7 @@ mod tests {
         let left_file = *left_manifest.files.keys().next().unwrap();
         left_manifest.files.insert(
             left_file,
-            create_file_meta(left_region_id, left_file, Some(shared_expr.clone())).into(),
+            create_file_meta(left_region_id, left_file, Some(shared_expr.clone())),
         );
         let right_manifest = create_manifest(right_region_id, 1, Some(right_expr), 100, 200);
 
@@ -814,7 +814,7 @@ mod tests {
         let file_id = *manifest.files.keys().next().unwrap();
         manifest.files.insert(
             file_id,
-            create_file_meta(region_id, file_id, Some(foreign_expr)).into(),
+            create_file_meta(region_id, file_id, Some(foreign_expr)),
         );
 
         let err = ensure_region_owns_its_files(region_id, &manifest).unwrap_err();
@@ -844,7 +844,7 @@ mod tests {
         let file_id = *old_manifest.files.keys().next().unwrap();
         old_manifest.files.insert(
             file_id,
-            create_file_meta(old_region_id, file_id, Some(ancestor_expr)).into(),
+            create_file_meta(old_region_id, file_id, Some(ancestor_expr)),
         );
 
         // The split itself is accepted: both children inherit the file and each keeps its own
@@ -884,7 +884,7 @@ mod tests {
         old_manifest.files.insert(
             file_id,
             // The file a wider [0, 100) region created, so the target domains are inside it.
-            create_file_meta(old_region_id, file_id, Some(range_expr("x", 0, 100))).into(),
+            create_file_meta(old_region_id, file_id, Some(range_expr("x", 0, 100))),
         );
 
         let mut old_manifests = HashMap::new();
@@ -943,7 +943,7 @@ mod tests {
             let file_id = *old_manifest.files.keys().next().unwrap();
             old_manifest.files.insert(
                 file_id,
-                create_file_meta(old_region_id, file_id, None).into(),
+                create_file_meta(old_region_id, file_id, None),
             );
             file_ids.push((old_region_id, file_id));
             old_manifests.insert(old_region_id, old_manifest);
@@ -986,7 +986,7 @@ mod tests {
         // The left child materialised: its compaction output is stamped with its own expression.
         left_manifest.files.insert(
             left_file,
-            create_file_meta(left_region_id, left_file, Some(left_expr)).into(),
+            create_file_meta(left_region_id, left_file, Some(left_expr)),
         );
 
         let right_expr = range_expr("x", 50, 100);
@@ -995,7 +995,7 @@ mod tests {
         // The right child still holds the ancestor's object, which records no creator.
         right_manifest.files.insert(
             right_file,
-            create_file_meta(right_region_id, right_file, None).into(),
+            create_file_meta(right_region_id, right_file, None),
         );
 
         let mut old_manifests = HashMap::new();
@@ -1038,7 +1038,7 @@ mod tests {
             let file_id = FileId::random();
             old_manifest.files.insert(
                 file_id,
-                create_file_meta(old_region_id, file_id, Some(range_expr("x", 0, 100))).into(),
+                create_file_meta(old_region_id, file_id, Some(range_expr("x", 0, 100))),
             );
             file_ids.push(file_id);
         }
