@@ -273,23 +273,6 @@ impl Instance {
         }
     }
 
-    /// Drops the chunks of one table from this frontend's local rollup cache.
-    ///
-    /// This is the local half of a `CacheIdent::TableId` invalidation: only the
-    /// entries keyed on `table_id` are dropped, and the entries of every other table
-    /// are left as they are. The call is fail-open and never leaves the process — it
-    /// does not touch source data, other frontends, or in-flight queries, and a
-    /// frontend that misses the invalidation still stops serving the chunk once its
-    /// ttl runs out.
-    ///
-    /// A frontend without a rollup cache installed has nothing to drop, so the call
-    /// is a no-op there.
-    pub fn clear_rollup_cache_for_table(&self, table_id: TableId) {
-        if let Some(cache) = self.rollup_cache.as_ref() {
-            cache.clear_table(table_id);
-        }
-    }
-
     pub fn suspend_state(&self) -> Arc<AtomicBool> {
         self.suspend.clone()
     }
@@ -1999,8 +1982,12 @@ impl Instance {
     ///   holds chunks of an evaluation grid;
     /// - a request that demands ordered rows: the original path, because only its
     ///   own plan knows the global ordering;
-    /// - a request with a snapshot, an SST bound, a Flow extension, or a `__schema__`
-    ///   override: the original path, since the cache key encodes none of them;
+    /// - a request with a snapshot, an SST bound, or a Flow extension: the original
+    ///   path, since the cache key encodes none of them;
+    /// - a source table that names another schema through `__schema__` or
+    ///   `__database__`: not windowable at all
+    ///   ([`query::promql::window::windowed_source_table`]), so it keeps the original
+    ///   path with every other expression outside the allowlist;
     /// - a bare top-level selector: the original path, see
     ///   [`Instance::windowed_expr_is_bare_selector`];
     /// - a source table that does not resolve to an id: the original path, since a
@@ -2058,9 +2045,6 @@ impl Instance {
         {
             return Ok(None);
         }
-        if Self::windowed_source_has_schema_override(&eval_stmt.expr) {
-            return Ok(None);
-        }
         // Checked before the identity, so a bare selector never fills and never hits.
         if Self::windowed_expr_is_bare_selector(&eval_stmt.expr) {
             return Ok(None);
@@ -2116,48 +2100,15 @@ impl Instance {
         }
     }
 
-    /// Whether an admitted selector names a schema through `__schema__` or
-    /// `__database__`. The planner resolves those to a schema different from the
-    /// request's current one, while the cache key would otherwise use the current
-    /// schema. Bypass rather than risk answering from another table's chunks.
-    fn windowed_source_has_schema_override(expr: &promql_parser::parser::Expr) -> bool {
-        use promql_parser::parser::Expr;
-
-        fn selector_has_override(selector: &promql_parser::parser::VectorSelector) -> bool {
-            selector
-                .matchers
-                .matchers
-                .iter()
-                .any(|matcher| matcher.name == "__schema__" || matcher.name == "__database__")
-        }
-
-        match expr {
-            Expr::Paren(paren) => Self::windowed_source_has_schema_override(&paren.expr),
-            Expr::VectorSelector(selector) => selector_has_override(selector),
-            Expr::Call(call) if call.func.name == "rate" && call.args.args.len() == 1 => {
-                match call.args.args[0].as_ref() {
-                    Expr::MatrixSelector(matrix) => selector_has_override(&matrix.vs),
-                    _ => true,
-                }
-            }
-            Expr::Aggregate(aggregate) => {
-                Self::windowed_source_has_schema_override(&aggregate.expr)
-            }
-            // The caller only reaches this for a windowable expression; an unknown
-            // shape is not provably about the current schema.
-            _ => true,
-        }
-    }
-
     /// Whether `expr` is a bare top-level selector, however it is parenthesised.
     ///
     /// Such a statement would be served by the cache, but it would be slower that way: a
     /// selector over many series is dominated by the scan and by serializing the rows, so a
     /// chunk served from memory trades that for a copy and a merge of the cached payload
-    /// (and the fill pays for both), which measured ~23% slower on a 2048-series selector.
-    /// The window shapes the cache does help — `sum(rate(x[5m]))` and `rate(x[5m])` —
-    /// separate the scan from the answer enough for the reuse to win, and keep the cached
-    /// path.
+    /// (and the fill pays for both), which measured ~23% slower in a local benchmark on a
+    /// 2048-series selector. The window shapes the cache does help — `sum(rate(x[5m]))`
+    /// and `rate(x[5m])` — separate the scan from the answer enough for the reuse to win,
+    /// and keep the cached path.
     ///
     /// The bypass is a cache decision only: the statement is as valid as any other
     /// windowable one and runs its original plan, it just does not use the cache.
@@ -4213,43 +4164,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invalidating_a_table_drops_only_the_chunks_of_that_table() -> TestResult<()> {
-        let cached = metric_instance(Some(test_rollup_cache())).await?;
-        let cache = cached.rollup_cache().unwrap().clone();
-        let query = metric_range_query("rate(cpu[5m])");
-
-        cached_rows(&cached, &query).await?;
-        assert_eq!(6, cache.entry_count(), "the request filled six chunks");
-
-        // Naming another table leaves every chunk of this one resident.
-        cached.clear_rollup_cache_for_table(CPU_TABLE_ID + 1);
-        assert_eq!(
-            6,
-            cache.entry_count(),
-            "another table's chunks are separate"
-        );
-
-        // The identity carries the id the fixture's `cpu` table is registered under,
-        // so naming it is what drops the chunks of the table the request read.
-        cached.clear_rollup_cache_for_table(CPU_TABLE_ID);
-        assert_eq!(0, cache.entry_count());
-
-        // The chunks are filled again rather than served from the dropped entries.
-        cached_rows(&cached, &query).await?;
-        assert_eq!(6, cache.entry_count());
-        assert_eq!(0, cache.hit_count(), "nothing was served after the drop");
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn invalidating_a_table_without_a_cache_is_a_no_op() -> TestResult<()> {
-        let plain = metric_instance(None).await?;
-        assert!(plain.rollup_cache().is_none());
-        plain.clear_rollup_cache_for_table(CPU_TABLE_ID);
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn a_request_that_demands_output_order_keeps_its_own_plan() -> TestResult<()> {
         // A cached answer concatenates the spans of the request in time order, so a
         // caller that observes the execution order keeps the plan that produced it.
@@ -4277,9 +4191,10 @@ mod tests {
         let cache = cached.rollup_cache().unwrap().clone();
         let plain = metric_instance(None).await?;
 
-        // `__schema__` makes the planner read another schema; the cache key only names
-        // the current one. The expression is a cacheable `rate` so the override, and
-        // not the bare-selector heuristic, is what bypasses.
+        // `__schema__` makes the planner read another schema, and the cache key only
+        // names the current one. The expression is a `rate` around a named selector, so
+        // what bypasses is the override leaving the window allowlist rather than the
+        // bare-selector heuristic.
         let overridden = metric_range_query(r#"rate(cpu{__schema__="public"}[5m])"#);
         let answer = promql_rows(&cached, &overridden, test_query_ctx(1)).await?;
         let uncached = promql_rows(&plain, &overridden, test_query_ctx(2)).await?;
@@ -4374,10 +4289,10 @@ mod tests {
     async fn a_bare_selector_range_query_bypasses_the_rollup_cache() -> TestResult<()> {
         // A bare selector is scan- and serialize-dominated, so a chunk served from memory
         // costs a copy and a merge of the cached payload (and the fill pays for both) on
-        // top of a read that was already cheap: the cached path measured ~23% slower on a
-        // 2048-series selector. Such a request therefore keeps its original plan and
-        // fills nothing. Parentheses only group, so they do not make a selector cacheable
-        // again.
+        // top of a read that was already cheap: the cached path measured ~23% slower in a
+        // local benchmark on a 2048-series selector. Such a request therefore keeps its
+        // original plan and fills nothing. Parentheses only group, so they do not make a
+        // selector cacheable again.
         let cached = metric_instance(Some(test_rollup_cache())).await?;
         let cache = cached.rollup_cache().unwrap().clone();
         let plain = metric_instance(None).await?;
