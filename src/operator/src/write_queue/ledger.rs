@@ -173,13 +173,17 @@ impl MemoryLedger {
         })
     }
 
-    /// Returns the currently retained byte charge.
-    pub fn retained_bytes(&self) -> u64 {
+    /// Returns the currently retained byte charge. Tests use this to assert
+    /// that every release path returns its charge.
+    #[cfg(test)]
+    pub(crate) fn retained_bytes(&self) -> u64 {
         lock(&self.state).retained_bytes
     }
 
-    /// Returns the currently retained record count.
-    pub fn retained_records(&self) -> u64 {
+    /// Returns the currently retained record count. Tests use this to assert
+    /// that every release path returns its slot.
+    #[cfg(test)]
+    pub(crate) fn retained_records(&self) -> u64 {
         lock(&self.state).retained_records
     }
 

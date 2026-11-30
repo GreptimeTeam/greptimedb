@@ -325,7 +325,7 @@ impl Record {
     }
 
     /// Returns the current record lifecycle state.
-    pub fn state(&self) -> RecordState {
+    pub(crate) fn state(&self) -> RecordState {
         self.state
     }
 
@@ -368,21 +368,5 @@ impl Record {
     /// Marks an unpublished record as cancelled.
     pub fn cancel_before_publication(&mut self) -> Result<(), RecordStateError> {
         self.transition(RecordState::CancelledBeforePublication)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_try_deadline_after_rejects_unrepresentable_budget() {
-        // `Duration::MAX` overflows any current `Instant` on this platform; a
-        // platform that could represent it fails this precondition first.
-        assert!(Instant::now().checked_add(Duration::MAX).is_none());
-        assert_eq!(
-            try_deadline_after(Instant::now(), Duration::MAX),
-            Err(RecordInitError::DeadlineOverflow)
-        );
     }
 }

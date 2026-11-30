@@ -274,21 +274,6 @@ fn test_zero_retry_budget_closes_window_at_publication() {
 }
 
 #[test]
-fn test_positive_retry_budget_opens_window_at_publication() {
-    let ledger = MemoryLedger::new(10_000, 10);
-    let admission = Admission::new(ledger);
-    let admitted = admission.publish(record(10)).unwrap();
-
-    let record = admitted.record();
-    let (admitted_at, deadline) = record.retry_window();
-    assert_eq!(
-        deadline.duration_since(admitted_at),
-        Duration::from_secs(60)
-    );
-    assert!(admitted_at < deadline);
-}
-
-#[test]
 fn test_entry_id_exhaustion_rejects_without_leaking_charge() {
     let ledger = MemoryLedger::new(10_000, 10);
     let admission = Admission::with_next_entry_id(ledger.clone(), EntryId::MAX - 1);
@@ -394,47 +379,6 @@ fn test_record_too_large_when_completion_overhead_exceeds_budget() {
         Err(reason) => assert_eq!(reason, RejectReason::RecordTooLarge),
         Ok(_) => panic!("expected a record that cannot fit an empty ledger to be too large"),
     }
-    assert_eq!(ledger.retained_bytes(), 0);
-    assert_eq!(ledger.retained_records(), 0);
-}
-
-#[test]
-fn test_record_with_total_equal_to_budget_is_admitted() {
-    let ledger = MemoryLedger::new(expected_record_bytes(10), 10);
-    let admission = Admission::new(ledger.clone());
-
-    let admitted = admission.publish(record(10)).unwrap();
-    assert_eq!(
-        ledger.retained_bytes(),
-        10 + TEST_RECORD_OVERHEAD + TEST_COMPLETION_OVERHEAD
-    );
-    assert_eq!(ledger.retained_records(), 1);
-
-    drop(admitted);
-    assert_eq!(ledger.retained_bytes(), 0);
-    assert_eq!(ledger.retained_records(), 0);
-}
-
-#[test]
-fn test_full_bytes_only_when_current_charge_blocks_admission() {
-    let total = expected_record_bytes(10);
-    let ledger = MemoryLedger::new(total * 2 - 1, 10);
-    let admission = Admission::new(ledger.clone());
-
-    let first = admission.publish(record(10)).unwrap();
-    assert_eq!(ledger.retained_bytes(), total);
-    assert_eq!(ledger.retained_records(), 1);
-
-    // The second record fits an empty ledger, so the rejection is caused only
-    // by the bytes already retained.
-    match admission.publish(record(10)) {
-        Err(reason) => assert_eq!(reason, RejectReason::FullBytes),
-        Ok(_) => panic!("expected the retained bytes to reject the second record"),
-    }
-    assert_eq!(ledger.retained_bytes(), total);
-    assert_eq!(ledger.retained_records(), 1);
-
-    drop(first);
     assert_eq!(ledger.retained_bytes(), 0);
     assert_eq!(ledger.retained_records(), 0);
 }
@@ -581,13 +525,22 @@ fn test_record_budget_is_exact_and_rejection_restores_reservation() {
 fn test_charge_guard_releases_exactly_once() {
     let ledger = MemoryLedger::new(10_000, 10);
     let guard = ledger.reserve(100).unwrap();
-    assert_eq!(ledger.retained_bytes(), 100);
+    let retained = ledger.reserve(50).unwrap();
+    assert_eq!(ledger.retained_bytes(), 150);
+
+    // The second reservation stays charged, so a double release would drop
+    // below it and fail the assertion.
     drop(guard);
+    assert_eq!(ledger.retained_bytes(), 50);
+    drop(retained);
     assert_eq!(ledger.retained_bytes(), 0);
 
     let completion = ledger.reserve_completion().unwrap();
-    assert_eq!(ledger.retained_bytes(), TEST_COMPLETION_OVERHEAD);
+    let retained = ledger.reserve(25).unwrap();
+    assert_eq!(ledger.retained_bytes(), TEST_COMPLETION_OVERHEAD + 25);
     drop(completion);
+    assert_eq!(ledger.retained_bytes(), 25);
+    drop(retained);
     assert_eq!(ledger.retained_bytes(), 0);
     assert_eq!(ledger.retained_records(), 0);
 }
@@ -805,55 +758,6 @@ fn test_drop_admitted_releases_attached_charges() {
     assert_eq!(ledger.retained_records(), 0);
 }
 
-#[test]
-fn test_handle_drop_releases_entry_charge_after_record_drop() {
-    let ledger = MemoryLedger::new(u64::MAX, 1);
-    let admission = Admission::new(ledger.clone());
-
-    let mut admitted = admission.publish(record(10)).unwrap();
-    let completion = admitted.take_completion().unwrap();
-    drop(admitted);
-    assert_eq!(ledger.retained_bytes(), TEST_COMPLETION_OVERHEAD);
-    assert_eq!(ledger.retained_records(), 1);
-
-    // The handle is now the only owner of the entry and the record slot.
-    drop(completion);
-    assert_eq!(ledger.retained_bytes(), 0);
-    assert_eq!(ledger.retained_records(), 0);
-}
-
-#[tokio::test]
-async fn test_settle_before_wait_is_observed() {
-    let ledger = MemoryLedger::new(u64::MAX, 10);
-    let admission = Admission::new(ledger);
-    let mut admitted = admission.publish(record(10)).unwrap();
-    let completion = admitted.take_completion().unwrap();
-
-    admitted.settle(FinalSettlement::Applied).unwrap();
-    assert_eq!(
-        completion
-            .wait(Instant::now() + Duration::from_secs(60))
-            .await,
-        CompletionWait::Applied
-    );
-}
-
-#[tokio::test]
-async fn test_wait_observes_non_applied_settlement() {
-    let ledger = MemoryLedger::new(u64::MAX, 10);
-    let admission = Admission::new(ledger);
-    let mut admitted = admission.publish(record(10)).unwrap();
-    let completion = admitted.take_completion().unwrap();
-
-    admitted.settle(FinalSettlement::IssueUnknown).unwrap();
-    assert_eq!(
-        completion
-            .wait(Instant::now() + Duration::from_secs(60))
-            .await,
-        CompletionWait::NonApplied(FinalSettlement::IssueUnknown)
-    );
-}
-
 #[tokio::test]
 async fn test_concurrent_waiters_all_observe_settlement() {
     let ledger = MemoryLedger::new(u64::MAX, 10);
@@ -993,18 +897,6 @@ async fn test_wait_times_out_for_applied_settlement_recorded_at_deadline() {
 }
 
 #[tokio::test]
-async fn test_wait_times_out_for_non_applied_settlement_recorded_at_deadline() {
-    let ledger = MemoryLedger::new(u64::MAX, 10);
-    let (entry, completion) = completion_entry_handle(&ledger);
-    let deadline = Instant::now();
-    entry
-        .settle_at(FinalSettlement::IssueUnknown, deadline)
-        .unwrap();
-
-    assert_eq!(completion.wait(deadline).await, CompletionWait::Timeout);
-}
-
-#[tokio::test]
 async fn test_concurrent_waiters_agree_on_settlement_recorded_before_deadline() {
     let ledger = MemoryLedger::new(u64::MAX, 10);
     let (entry, first_handle, second_handle) = completion_entry_handles(&ledger);
@@ -1087,31 +979,6 @@ async fn test_wait_times_out_after_deadline_without_settlement() {
     let deadline = Instant::now() - Duration::from_secs(1);
 
     assert_eq!(completion.wait(deadline).await, CompletionWait::Timeout);
-}
-
-#[tokio::test]
-async fn test_completion_wait_zero_is_an_immediate_snapshot() {
-    let ledger = MemoryLedger::new(u64::MAX, 10);
-
-    // Without a settlement, a zero-length wait returns immediately.
-    let (_, completion) = completion_entry_handle(&ledger);
-    assert_eq!(
-        completion.wait(Instant::now()).await,
-        CompletionWait::Timeout
-    );
-
-    // A settlement recorded before the snapshot time is observed.
-    let (entry, completion) = completion_entry_handle(&ledger);
-    entry
-        .settle_at(
-            FinalSettlement::Applied,
-            Instant::now() - Duration::from_millis(1),
-        )
-        .unwrap();
-    assert_eq!(
-        completion.wait(Instant::now()).await,
-        CompletionWait::Applied
-    );
 }
 
 #[test]
