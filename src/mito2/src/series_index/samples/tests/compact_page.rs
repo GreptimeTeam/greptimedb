@@ -28,10 +28,9 @@ use store_api::metadata::RegionMetadataRef;
 
 use super::*;
 use crate::error::Result;
-use crate::series_index::artifact::{ArtifactFormat, SamplesEntry, SamplesFileHandle};
-use crate::series_index::format::{SamplesFormat, SamplesReadRequest};
+use crate::series_index::artifact::ArtifactFormat;
+use crate::series_index::format::SamplesReadRequest;
 use crate::series_index::identity::{ExactSeriesKey, IdentityEncoding, series_key_suffix};
-use crate::series_index::purger::series_index_channel;
 use crate::series_index::samples::codec;
 use crate::series_index::samples::compact::{self, ChildEntry, CompactPage, Entries};
 use crate::series_index::samples::metadata::{
@@ -42,7 +41,7 @@ use crate::series_index::samples::reader::matches;
 use crate::series_index::samples::{
     COMPACT_VERSION, Manifest, MetricSeriesId, TimestampColumn, TimestampUnit, VERSION, ValueColumn,
 };
-use crate::sst::file::RegionFileId;
+use crate::sst::file::{FileHandle, RegionFileId};
 
 fn id(table_id: u32, tsid: u64) -> MetricSeriesId {
     MetricSeriesId { table_id, tsid }
@@ -133,7 +132,7 @@ fn compact_of(entries: &[ChildEntry]) -> Arc<CompactPage> {
 
 fn manifest_fixture() -> Manifest {
     Manifest {
-        prefix: None,
+        prefix: String::new(),
         format: ArtifactFormat::ColumnarSamples,
         version: VERSION,
         identity_encoding: IdentityEncoding::CURRENT_SAMPLES,
@@ -1103,24 +1102,13 @@ async fn compact_page_under_version_one_is_refused() {
     let handle = build(&format, &store, m.clone(), &[batch(&m, &rows[..], false)]).await;
     let manifest = manifest(&store, &handle).await;
     assert_eq!(COMPACT_VERSION, manifest.version);
-    let (_, trailer, page, _) = part_root(&store, &handle).await;
+    let (_, trailer, page, bytes) = part_root(&store, &handle).await;
     assert!(matches!(page, Page::Compact(_)));
     assert_eq!(compact::ENCODING, trailer.root.payload.encoding);
 
-    let path = manifest.path();
-    let mut downgraded = serde_json::to_value(&manifest).unwrap();
-    downgraded["version"] = serde_json::json!(VERSION);
-    let json = serde_json::to_vec(&downgraded).unwrap();
-    store.write(&path, json.clone()).await.unwrap();
-    let mut entry = handle.entry().clone();
-    for object in &mut entry.artifact.objects {
-        if object.path == path {
-            object.file_size = json.len() as u64;
-        }
-    }
-    entry.artifact.file_size = entry.artifact.objects.iter().map(|o| o.file_size).sum();
-    let (purger, _receiver) = series_index_channel(store.clone());
-    let downgraded = SamplesFileHandle::new(handle.file_id(), entry, purger);
+    let mut downgraded = manifest.clone();
+    downgraded.version = VERSION;
+    let downgraded = rewrite_part(&store, handle, downgraded, bytes).await;
 
     let reader = format.reader(store.clone(), downgraded).await.unwrap();
     let error = match reader
@@ -1138,7 +1126,7 @@ async fn compact_page_under_version_one_is_refused() {
 async fn read_all(
     format: &ColumnarSamplesFormat,
     store: &ObjectStore,
-    handle: SamplesFileHandle,
+    handle: FileHandle,
     m: &RegionMetadataRef,
 ) -> Vec<Sample> {
     let reader = format.reader(store.clone(), handle).await.unwrap();
@@ -1154,10 +1142,7 @@ async fn read_all(
 }
 
 /// The descriptor, trailer, root page, and bytes of a one-part artifact, whatever its depth.
-async fn part_root(
-    store: &ObjectStore,
-    handle: &SamplesFileHandle,
-) -> (Manifest, Trailer, Page, Vec<u8>) {
+async fn part_root(store: &ObjectStore, handle: &FileHandle) -> (Manifest, Trailer, Page, Vec<u8>) {
     let manifest = manifest(store, handle).await;
     assert_eq!(
         1,
@@ -1194,11 +1179,11 @@ async fn part_root(
 /// checksum recomputed, so a test can prove the reader still accepts the older layout.
 async fn rewrite_root(
     store: &ObjectStore,
-    handle: SamplesFileHandle,
+    handle: FileHandle,
     encoding: u16,
     rewrite: impl FnOnce(Page) -> Page,
-) -> SamplesFileHandle {
-    let (mut manifest, mut trailer, page, mut bytes) = part_root(store, &handle).await;
+) -> FileHandle {
+    let (manifest, mut trailer, page, mut bytes) = part_root(store, &handle).await;
     let start = trailer.root.payload.offset as usize;
     let encoded = rewrite(page).encode();
     bytes.truncate(start);
@@ -1213,23 +1198,7 @@ async fn rewrite_root(
     };
     trailer.file_length = (bytes.len() + TRAILER_SIZE as usize) as u64;
     bytes.extend_from_slice(&trailer.encode());
-    let part_path = manifest.part_path(0);
-    store.write(&part_path, bytes.clone()).await.unwrap();
-    manifest.files[0].file_size = bytes.len() as u64;
-    let manifest_path = manifest.path();
-    let json = serde_json::to_vec(&manifest).unwrap();
-    store.write(&manifest_path, json.clone()).await.unwrap();
-    let mut entry = handle.entry().clone();
-    for object in &mut entry.artifact.objects {
-        if object.path == part_path {
-            object.file_size = bytes.len() as u64;
-        } else if object.path == manifest_path {
-            object.file_size = json.len() as u64;
-        }
-    }
-    entry.artifact.file_size = entry.artifact.objects.iter().map(|o| o.file_size).sum();
-    let (purger, _receiver) = series_index_channel(store.clone());
-    SamplesFileHandle::new(handle.file_id(), entry, purger)
+    rewrite_part(store, handle, manifest, bytes).await
 }
 
 struct RecordingRead {
@@ -1276,20 +1245,10 @@ async fn compact_artifact_is_refused_before_any_part_read() {
     let part = manifest.part_path(0);
 
     // The same gate refuses any unknown version before a part is read.
-    let path = manifest.path();
-    let mut future = serde_json::to_value(&manifest).unwrap();
-    future["version"] = serde_json::json!(COMPACT_VERSION + 1);
-    let json = serde_json::to_vec(&future).unwrap();
-    store.write(&path, json.clone()).await.unwrap();
-    let mut entry = handle.entry().clone();
-    for object in &mut entry.artifact.objects {
-        if object.path == path {
-            object.file_size = json.len() as u64;
-        }
-    }
-    entry.artifact.file_size = entry.artifact.objects.iter().map(|o| o.file_size).sum();
-    let (purger, _receiver) = series_index_channel(store.clone());
-    let unknown = SamplesFileHandle::new(handle.file_id(), entry, purger);
+    let mut future = manifest.clone();
+    future.version = COMPACT_VERSION + 1;
+    let part_bytes = store.read(&part).await.unwrap().to_bytes().to_vec();
+    let unknown = rewrite_part(&store, handle, future, part_bytes).await;
 
     let reads = Arc::new(Mutex::new(Vec::new()));
     let observed = reads.clone();
@@ -1317,72 +1276,59 @@ async fn compact_artifact_is_refused_before_any_part_read() {
     assert!(!reads.iter().any(|path| path.ends_with(&part)));
 }
 
-/// Fields the frozen version-2 manifest names, so a test can install it under its own paths.
+/// Fields a frozen manifest names, so a test can install it under its own paths.
 #[derive(serde::Deserialize)]
-struct FrozenV2Manifest {
+struct FrozenManifest {
     region_id: u64,
     source_file_id: FileId,
-    generation: FileId,
 }
 
-/// Installs the frozen version-2 fixture: a depth-two part whose root is a compact page.
-async fn compact_fixture(store: &ObjectStore) -> SamplesFileHandle {
-    let hex = include_str!(
-        "../../../../../../tests/compatibility/wire/mito_columnar_samples/compact-v2-part.hex"
-    )
-    .trim();
+/// Installs one frozen fixture - its part and its manifest - as one Narthex samples SST.
+async fn frozen_handle(
+    store: &ObjectStore,
+    part_hex: &'static str,
+    manifest_json: &'static str,
+) -> FileHandle {
+    let hex = part_hex.trim();
     let bytes = (0..hex.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
         .collect::<Vec<_>>();
-    let json = include_str!(
-        "../../../../../../tests/compatibility/wire/mito_columnar_samples/compact-v2-manifest.json"
-    );
-    let frozen: FrozenV2Manifest = serde_json::from_str(json).unwrap();
-    let prefix = crate::series_index::samples::samples_prefix(frozen.region_id, frozen.generation);
-    let manifest_path = format!("{prefix}manifest.json");
+    let frozen: FrozenManifest = serde_json::from_str(manifest_json).unwrap();
+    let prefix = location::narthex_file_dir(REGION_DIR, frozen.source_file_id);
+    let manifest_path = location::narthex_manifest_path(&prefix);
     let part_path = format!("{prefix}part-0.samples");
-    store.write(&part_path, bytes.clone()).await.unwrap();
-    store.write(&manifest_path, json).await.unwrap();
-    let objects = vec![
-        crate::series_index::artifact::ArtifactObject {
-            path: manifest_path,
-            file_size: json.len() as u64,
-        },
-        crate::series_index::artifact::ArtifactObject {
-            path: part_path,
-            file_size: bytes.len() as u64,
-        },
-    ];
-    let artifact = crate::series_index::artifact::ArtifactMetadata {
-        format: ArtifactFormat::ColumnarSamples,
-        generation: frozen.generation,
-        file_size: (json.len() + bytes.len()) as u64,
-        objects,
-    };
-    let (purger, _) = series_index_channel(store.clone());
-    SamplesFileHandle::new(
+    let part_size = bytes.len() as u64;
+    store.write(&part_path, bytes).await.unwrap();
+    store.write(&manifest_path, manifest_json).await.unwrap();
+    samples_handle(
         RegionFileId::new(
             store_api::storage::RegionId::from_u64(frozen.region_id),
             frozen.source_file_id,
         ),
-        SamplesEntry {
-            source_file_ids: Vec::new(),
-            window: None,
-            source_windows: Default::default(),
-            file_id: frozen.source_file_id,
-            artifact,
-        },
-        purger,
+        manifest_json.len() as u64,
+        std::iter::once(part_size),
     )
 }
 
-/// The frozen version-2 fixture reads: its root is a compact page, and both blocks come back with
-/// their exact values.
+/// The frozen version-2 fixture reads: a suffix key area under a compact root page.
+///
+/// It is the only artifact-level shape that carries both optimisations at once, and it was
+/// assembled from the wire specification rather than by the writer, so it is what a third
+/// implementation of this version must read.
 #[tokio::test]
-async fn compact_fixture_v2_reads() {
+async fn suffix_compact_fixture_v2_reads() {
     let store = store();
-    let handle = compact_fixture(&store).await;
+    let handle = frozen_handle(
+        &store,
+        include_str!(
+            "../../../../../../tests/compatibility/wire/mito_columnar_samples/suffix-v2-part.hex"
+        ),
+        include_str!(
+            "../../../../../../tests/compatibility/wire/mito_columnar_samples/suffix-v2-manifest.json"
+        ),
+    )
+    .await;
     let format = ColumnarSamplesFormat::default();
     let reader = format.reader(store.clone(), handle.clone()).await.unwrap();
     let batches = reader
@@ -1398,14 +1344,13 @@ async fn compact_fixture_v2_reads() {
         ],
         collect_rows(&batches)
     );
-    // The frozen bytes are the compact layout: the root names two children in encoding 2, and the
-    // manifest is version 2 while still naming the whole-key area the fixture stores.
+    // Both fields of the matrix at once: a compact internal page is version 2, and the key area
+    // stores suffixes under the current identity encoding.
     let manifest = manifest(&store, &handle).await;
     assert_eq!(COMPACT_VERSION, manifest.version);
     assert_eq!(
-        IdentityEncoding::ExactSparseKeyArea,
-        manifest.identity_encoding,
-        "version 2 permits compact pages but does not change the key-area layout"
+        IdentityEncoding::CURRENT_SAMPLES,
+        manifest.identity_encoding
     );
     let bytes = store.read(&manifest.part_path(0)).await.unwrap().to_bytes();
     let trailer = Trailer::decode(
@@ -1415,6 +1360,12 @@ async fn compact_fixture_v2_reads() {
     .unwrap();
     assert_eq!(2, trailer.depth);
     assert_eq!(compact::ENCODING, trailer.root.payload.encoding);
+    // The key area holds the series' suffix only: 30 stored bytes plus the checksum of the whole
+    // reconstructed key, and no 22-byte prefix.
+    assert_eq!(
+        30 + KEY_CHECKSUM_BYTES,
+        trailer.key_end - trailer.payload_end
+    );
     let root = Page::decode(
         &trailer
             .root
@@ -1431,6 +1382,36 @@ async fn compact_fixture_v2_reads() {
         panic!("the frozen root must be a compact page")
     };
     assert_eq!(2, page.count());
+}
+
+/// The frozen whole-key fixture is refused at open: that key-area layout is retired.
+///
+/// Its bytes freeze the layout this format wrote before the suffix area, and they still describe a
+/// version-2 part with a compact root - which is exactly why the refusal has to come from the
+/// identity discriminator and not from the metadata layout. Do not rewrite these bytes to make a
+/// reader change pass; a layout change gets its own fixture, as the suffix variant above did.
+#[tokio::test]
+async fn whole_key_fixture_v2_is_rebuilt() {
+    let store = store();
+    let handle = frozen_handle(
+        &store,
+        include_str!(
+            "../../../../../../tests/compatibility/wire/mito_columnar_samples/whole-key-v2-part.hex"
+        ),
+        include_str!(
+            "../../../../../../tests/compatibility/wire/mito_columnar_samples/whole-key-v2-manifest.json"
+        ),
+    )
+    .await;
+    let format = ColumnarSamplesFormat::default();
+    let error = format
+        .reader(store.clone(), handle)
+        .await
+        .err()
+        .expect("a whole-key artifact must be refused at open");
+    // The compatibility property, not the wording: refused, and the remedy is a rebuild.
+    let message = error.to_string();
+    assert!(message.contains("rebuild"), "{message}");
 }
 
 /// The suffix key area and the compact internal page meet in one part: the keys are stored as

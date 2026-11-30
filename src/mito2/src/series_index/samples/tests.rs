@@ -1182,10 +1182,11 @@ struct FrozenSuffixManifest {
 
 /// Installs the frozen suffix fixture - part and manifest - as one Narthex samples SST.
 async fn frozen_suffix_handle(store: &ObjectStore) -> (FileHandle, FrozenSuffixManifest) {
-    let bytes =
-        include_str!("../../../../../tests/compatibility/wire/mito_columnar_samples/suffix-v1-part.hex")
-            .split_whitespace()
-            .collect::<String>();
+    let bytes = include_str!(
+        "../../../../../tests/compatibility/wire/mito_columnar_samples/suffix-v1-part.hex"
+    )
+    .split_whitespace()
+    .collect::<String>();
     let bytes = (0..bytes.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&bytes[i..i + 2], 16).unwrap())

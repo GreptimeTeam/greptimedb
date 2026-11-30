@@ -195,11 +195,32 @@ impl ExactSeriesKey {
     /// are real data — a single 8 KiB label already encodes to a larger sparse key —
     /// so framing validation is the only requirement here.
     pub(crate) fn from_sparse_key(key: &[u8], offsets: &mut SparseOffsetsCache) -> Result<Self> {
-        let mut view = SparsePrimaryKeyView::new(key, offsets).context(DecodeSnafu)?;
+        Self::from_owned_bytes(key.to_vec(), offsets)
+    }
+
+    /// Wraps one already-owned encoded sparse primary key after validating its framing.
+    ///
+    /// A reader that assembles a key itself - a stored suffix recombined with a descriptor's
+    /// identifier - hands that buffer over here, so the allocation it built is the identity's own
+    /// and no second copy exists while the source bytes are still live.
+    pub(crate) fn from_owned_bytes(key: Vec<u8>, offsets: &mut SparseOffsetsCache) -> Result<Self> {
+        let mut view = SparsePrimaryKeyView::new(&key, offsets).context(DecodeSnafu)?;
         // `new` validates the reserved prefix only; walk the labels so a truncated or
         // trailing-garbage key cannot become an identity that happens to share a prefix.
         view.visit_label_ids(|_| Ok(())).context(DecodeSnafu)?;
-        Ok(Self::from_view(&view, key))
+        let id = MetricSeriesId {
+            table_id: view.table_id(),
+            tsid: view.tsid(),
+        };
+        Ok(Self::from_owned(id, key))
+    }
+
+    /// Wraps bytes already validated as a key, with the identifier its prefix decodes to.
+    fn from_owned(id: MetricSeriesId, key: Vec<u8>) -> Self {
+        Self {
+            id,
+            key: key.into(),
+        }
     }
 
     /// The reserved `(table_id, tsid)` prefix. It is a coarse bucket, not identity.
@@ -210,17 +231,6 @@ impl ExactSeriesKey {
     /// The canonical bytes; the only thing that decides identity.
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.key
-    }
-
-    /// Builds the key from a view already validated against `key`.
-    fn from_view(view: &SparsePrimaryKeyView<'_, '_>, key: &[u8]) -> Self {
-        Self {
-            id: MetricSeriesId {
-                table_id: view.table_id(),
-                tsid: view.tsid(),
-            },
-            key: key.into(),
-        }
     }
 }
 
@@ -302,7 +312,13 @@ pub(crate) fn decode_series_identity(
     // Validate every label once and cache its offset; the tag lookups below reuse it,
     // and a truncated key never reaches a persisted row.
     view.visit_label_ids(|_| Ok(())).context(DecodeSnafu)?;
-    let key = ExactSeriesKey::from_view(&view, primary_key);
+    let key = ExactSeriesKey::from_owned(
+        MetricSeriesId {
+            table_id: view.table_id(),
+            tsid: view.tsid(),
+        },
+        primary_key.to_vec(),
+    );
     let mut tags = Vec::with_capacity(tag_columns.len());
     for (column_id, _) in tag_columns {
         tags.push(
@@ -447,12 +463,20 @@ mod tests {
         assert_eq!(bare.id(), labelled.id());
         assert_ne!(bare, labelled);
         // The same suffix under another identifier is a different key, which is why the split
-        // refuses a key whose prefix belongs to someone else.
+        // refuses a key whose prefix belongs to someone else - labelled or bare.
         let other = MetricSeriesId {
             table_id: 9,
             tsid: 8,
         };
-        assert!(series_key_suffix(&encoded, other).is_err());
+        let error =
+            series_key_suffix(&encoded, other).expect_err("a foreign prefix must be refused");
+        assert!(
+            error
+                .to_string()
+                .contains("does not start with its identifier's prefix"),
+            "unexpected error: {error}"
+        );
+        assert!(series_key_suffix(&expected, other).is_err());
         assert_ne!(
             encoded,
             series_key_bytes(other, suffix).unwrap(),

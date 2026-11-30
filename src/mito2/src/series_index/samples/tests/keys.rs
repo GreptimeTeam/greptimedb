@@ -34,14 +34,12 @@ use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder, RegionMetadataR
 use crate::series_index::format::{SamplesBatch, SamplesReadRequest};
 use crate::series_index::identity::{
     ExactSeriesKey, IdentityEncoding, SERIES_KEY_PREFIX_LEN, series_key_bytes, series_key_prefix,
-    series_key_suffix,
 };
 use crate::series_index::samples::ColumnarSamplesFormat;
 use crate::series_index::samples::codec;
 use crate::series_index::samples::metadata::{
     self, KeyRef, MAGIC, Page, PayloadReference, TRAILER_SIZE, Trailer,
 };
-use crate::series_index::samples::Manifest;
 use crate::series_index::{TABLE_ID_COLUMN, TSID_COLUMN};
 use crate::sst::file::FileHandle;
 use crate::test_util::sst_util::new_sparse_primary_key;
@@ -123,78 +121,6 @@ fn wide_batch(meta: &RegionMetadataRef, key: &[u8], times: &[i64]) -> RecordBatc
         arrays.insert(index, base.column(0).clone());
     }
     RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).unwrap()
-}
-
-/// Rewrites a one-part artifact from the suffix key area into the whole-key area it replaced.
-///
-/// The reader accepts both layouts, and this is how a test reaches the older one: the same
-/// descriptors, the same pages, and the same rows, with each stored suffix turned back into the
-/// whole key and the manifest naming `exact-sparse-key-area` again. `edit` sees the rewritten part
-/// and the absolute byte range of every rewritten entry, which is where a test can make a stored
-/// key disagree with the descriptor that references it.
-async fn rewrite_as_whole_key_area(
-    store: &ObjectStore,
-    handle: FileHandle,
-    edit: impl FnOnce(&mut Vec<u8>, &[std::ops::Range<usize>]),
-) -> FileHandle {
-    let (mut manifest, trailer, page, bytes) = root_page(store, &handle).await;
-    let Page::Leaf(blocks) = page else {
-        panic!("one leaf page holds the fixture")
-    };
-    // One whole key per distinct series, in block order, which is also reference order.
-    let mut rewritten = bytes[..trailer.payload_end as usize].to_vec();
-    let mut moved: Vec<(KeyRef, KeyRef)> = Vec::new();
-    for block in &blocks {
-        if moved.iter().any(|(from, _)| *from == block.key) {
-            continue;
-        }
-        // Every block of one series shares its copy, so the first one that names the reference
-        // is the one that holds the suffix; the rest only reuse it.
-        let suffix = &bytes[block.key.offset as usize..block.key.end().unwrap() as usize];
-        let whole = series_key_bytes(block.id, suffix).unwrap();
-        moved.push((
-            block.key,
-            KeyRef {
-                offset: rewritten.len() as u64,
-                length: whole.len() as u32,
-            },
-        ));
-        rewritten.extend_from_slice(&whole);
-        rewritten.extend_from_slice(&codec::checksum(&whole).to_le_bytes());
-    }
-    let ranges = moved
-        .iter()
-        .map(|(_, to)| to.offset as usize..to.checksum_end().unwrap() as usize)
-        .collect::<Vec<_>>();
-    edit(&mut rewritten, &ranges);
-    let key_end = rewritten.len() as u64;
-    // The descriptors keep every field but their reference, so the pages and the recorded bounds
-    // stay the same size.
-    let mut whole_blocks = blocks.clone();
-    for block in &mut whole_blocks {
-        block.key = moved
-            .iter()
-            .find(|(from, _)| *from == block.key)
-            .map(|(_, to)| *to)
-            .expect("every block references a rewritten entry");
-    }
-    let encoded = Page::Leaf(whole_blocks).encode();
-    let page_start = rewritten.len() as u64;
-    rewritten.extend_from_slice(&encoded);
-    let mut trailer = trailer;
-    trailer.root.payload = PayloadReference {
-        offset: page_start,
-        stored: encoded.len() as u32,
-        decoded: encoded.len() as u32,
-        checksum: codec::checksum(&encoded),
-        encoding: 1,
-        compression: 0,
-    };
-    trailer.key_end = key_end;
-    trailer.file_length = rewritten.len() as u64 + TRAILER_SIZE;
-    rewritten.extend_from_slice(&trailer.encode());
-    manifest.identity_encoding = IdentityEncoding::ExactSparseKeyArea;
-    rewrite_part(store, handle, manifest, rewritten).await
 }
 
 /// Keys round-trip byte for byte whatever their label count, and one identifier stays several
@@ -284,42 +210,6 @@ async fn keys_round_trip_byte_for_byte_for_every_label_count() {
         }
         assert_eq!(expected.len(), next, "every block was inspected");
     }
-}
-
-/// The writer stores a key only after proving it starts with the prefix its descriptor names.
-///
-/// A descriptor's identifier is where the reader rebuilds its key's prefix from, so a key stored
-/// under the wrong one would come back as a series the writer never wrote. The split refuses that
-/// instead of stripping whatever the key's first twenty-two bytes happen to be, and it accepts an
-/// empty suffix, which is the key of a series whose labels are all null.
-#[test]
-fn writer_stores_a_key_only_under_its_own_prefix() {
-    let meta = super::metadata();
-    let own = MetricSeriesId {
-        table_id: 1,
-        tsid: 7,
-    };
-    let key = new_sparse_primary_key(&["a", "b"], &meta, 1, 7);
-    assert_eq!(
-        &key[SERIES_KEY_PREFIX_LEN..],
-        series_key_suffix(&key, own).unwrap()
-    );
-    let bare = new_sparse_primary_key(&[], &meta, 1, 7);
-    assert_eq!(SERIES_KEY_PREFIX_LEN, bare.len());
-    assert_eq!(b"".as_slice(), series_key_suffix(&bare, own).unwrap());
-    // The same suffix under another identifier is another series, so the split refuses it.
-    let foreign = MetricSeriesId {
-        table_id: 1,
-        tsid: 8,
-    };
-    let error = series_key_suffix(&key, foreign).expect_err("a foreign prefix must be refused");
-    assert!(
-        error
-            .to_string()
-            .contains("does not start with its identifier's prefix"),
-        "unexpected error: {error}"
-    );
-    assert!(series_key_suffix(&bare, foreign).is_err());
 }
 
 /// A single label this long encodes to a key well past the 65,536-byte page limit. The old
@@ -757,111 +647,87 @@ async fn key_reads_are_merged_per_page() {
     );
 }
 
-/// A key area whose bytes disagree with the descriptor that references them is a corrupt part.
+/// An artifact whose key area stores whole keys is refused at open, never read.
 ///
-/// The suffix layout cannot express this: a descriptor's identifier *is* where its key's reserved
-/// `(table_id, tsid)` prefix comes from, so the bytes are recombined under it by construction. The
-/// whole-key layout the reader still accepts can store any key, so this rewrites the fixture into
-/// it and swaps two whole keys - each with its own valid checksum - between two blocks whose
-/// identifiers differ. Only the identifier check can notice.
+/// That layout is retired, not translated: a manifest that names it names a layout this reader does
+/// not write, so the artifact is rebuilt from its SSTs exactly as the inline-key layout before it
+/// is. The rewrite below is how a test reaches the retired bytes - the same descriptors, pages, and
+/// rows, with each stored suffix turned back into the whole key it was cut from.
 #[tokio::test]
-async fn key_bytes_that_disagree_with_the_descriptor_are_rejected() {
-    let store = store();
-    let meta = super::metadata();
-    let format = ColumnarSamplesFormat::default();
-    // Same labels, different identifiers, so the two stored keys have one length and swapping
-    // whole entries keeps every reference, length, and checksum valid.
-    let first = new_sparse_primary_key(&["host-000001", "z"], &meta, 1, 7);
-    let partner = new_sparse_primary_key(&["host-000001", "z"], &meta, 1, 8);
-    assert_eq!(first.len(), partner.len());
-    let handle = build(
-        &format,
-        &store,
-        meta.clone(),
-        &[keyed_batch(&meta, &[first, partner], &[100, 200], false)],
-    )
-    .await;
-    let handle = rewrite_as_whole_key_area(&store, handle, |bytes, entries| {
-        let [left, right] = [entries[0].clone(), entries[1].clone()];
-        let entry = bytes[left.clone()].to_vec();
-        bytes.copy_within(right.clone(), left.start);
-        bytes[right].copy_from_slice(&entry);
-    })
-    .await;
-    let reader = format.reader(store, handle).await.unwrap();
-    let mut stream = reader.read(request(&[TABLE_ID_COLUMN])).unwrap();
-    let error = stream
-        .try_next()
-        .await
-        .expect_err("a key that disagrees with its descriptor must fail the read");
-    assert!(
-        error.to_string().contains("disagrees with its identifier"),
-        "unexpected error: {error}"
-    );
-}
-
-/// Both key-area layouts are readable: an artifact of the whole-key layout returns exactly the
-/// rows and the exact keys its suffix copy returns.
-///
-/// Nothing else in the part tells the layouts apart, so this rewrites one fixture into the other
-/// layout and reads it back through the same reader. The whole-key area must be larger by exactly
-/// the prefix of every stored series, which is the saving the suffix layout buys.
-#[tokio::test]
-async fn whole_key_area_artifact_is_still_readable() {
+async fn whole_key_area_artifact_is_rebuilt_not_reused() {
     let store = store();
     let meta = super::metadata();
     let format = ColumnarSamplesFormat::default();
     let keys = vec![
         new_sparse_primary_key(&[], &meta, 1, 7),
         new_sparse_primary_key(&["host-000001", "z"], &meta, 1, 7),
-        new_sparse_primary_key(&["host-000002", "z"], &meta, 1, 8),
     ];
     let handle = build(
         &format,
         &store,
         meta.clone(),
-        &[keyed_batch(&meta, &keys, &[100, 200, 300], false)],
+        &[keyed_batch(&meta, &keys, &[100, 200], false)],
     )
     .await;
-    let (_, suffix_trailer, _, _) = root_page(&store, &handle).await;
-    let suffix_area = suffix_trailer.key_end - suffix_trailer.payload_end;
-    let reader = format.reader(store.clone(), handle.clone()).await.unwrap();
-    let before = reader
-        .read(full_request())
-        .unwrap()
-        .try_collect::<Vec<_>>()
+    let (mut manifest, trailer, page, bytes) = root_page(&store, &handle).await;
+    let Page::Leaf(blocks) = page else {
+        panic!("one leaf page holds the fixture")
+    };
+    // One whole key per distinct series, in block order, which is also reference order.
+    let mut rewritten = bytes[..trailer.payload_end as usize].to_vec();
+    let mut moved: Vec<(KeyRef, KeyRef)> = Vec::new();
+    for block in &blocks {
+        if moved.iter().any(|(from, _)| *from == block.key) {
+            continue;
+        }
+        let suffix = &bytes[block.key.offset as usize..block.key.end().unwrap() as usize];
+        let whole = series_key_bytes(block.id, suffix).unwrap();
+        moved.push((
+            block.key,
+            KeyRef {
+                offset: rewritten.len() as u64,
+                length: whole.len() as u32,
+            },
+        ));
+        rewritten.extend_from_slice(&whole);
+        rewritten.extend_from_slice(&codec::checksum(&whole).to_le_bytes());
+    }
+    let key_end = rewritten.len() as u64;
+    let mut whole_blocks = blocks.clone();
+    for block in &mut whole_blocks {
+        block.key = moved
+            .iter()
+            .find(|(from, _)| *from == block.key)
+            .map(|(_, to)| *to)
+            .expect("every block references a rewritten entry");
+    }
+    let encoded = Page::Leaf(whole_blocks).encode();
+    let page_start = rewritten.len() as u64;
+    rewritten.extend_from_slice(&encoded);
+    let mut trailer = trailer;
+    trailer.root.payload = PayloadReference {
+        offset: page_start,
+        stored: encoded.len() as u32,
+        decoded: encoded.len() as u32,
+        checksum: codec::checksum(&encoded),
+        encoding: 1,
+        compression: 0,
+    };
+    trailer.key_end = key_end;
+    trailer.file_length = rewritten.len() as u64 + TRAILER_SIZE;
+    rewritten.extend_from_slice(&trailer.encode());
+    manifest.identity_encoding = IdentityEncoding::ExactSparseKeyArea;
+    let handle = rewrite_part(&store, handle, manifest, rewritten).await;
+
+    // The manifest is refused before any part byte is read, and the remedy is the rebuild the
+    // caller is told about - the same one the retired inline-key layout gets.
+    let error = format
+        .reader(store.clone(), handle)
         .await
-        .unwrap();
-    let handle = rewrite_as_whole_key_area(&store, handle, |_, _| {}).await;
-    assert_eq!(
-        IdentityEncoding::ExactSparseKeyArea,
-        super::manifest(&store, &handle).await.identity_encoding
-    );
-    let reader = format.reader(store.clone(), handle.clone()).await.unwrap();
-    let after = reader
-        .read(full_request())
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    assert_eq!(super::collect_rows(&before), super::collect_rows(&after));
-    assert_eq!(exact_keys(&before), exact_keys(&after));
-    // Same rows, same keys, same descriptors: only the key area grew, by one prefix per series.
-    assert_eq!(
-        vec![
-            exact(&meta, &[], 1, 7),
-            exact(&meta, &["host-000001", "z"], 1, 7),
-            exact(&meta, &["host-000002", "z"], 1, 8),
-        ],
-        exact_keys(&after)
-    );
-    let (_, whole_trailer, _, _) = root_page(&store, &handle).await;
-    let whole_area = whole_trailer.key_end - whole_trailer.payload_end;
-    assert_eq!(
-        (keys.len() * SERIES_KEY_PREFIX_LEN) as u64,
-        whole_area - suffix_area,
-        "the whole-key area stores each series' 22-byte prefix"
-    );
+        .err()
+        .expect("a whole-key artifact must be refused at open");
+    let message = error.to_string();
+    assert!(message.contains("rebuild"), "{message}");
 }
 
 /// The trailer and root page of one part, plus its bytes.

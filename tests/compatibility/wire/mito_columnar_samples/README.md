@@ -58,9 +58,10 @@ cargo nextest run -p mito2 frozen_suffix_samples_fixture_is_readable
 ```
 
 The fixture name carries both fields because they are independent: the manifest's `version`
-names the metadata layout and its `identity_encoding` names the key-area layout, so this fixture
-is the suffix identity at version 1 and the compact fixture below is the whole-key identity at
-version 2.
+names the metadata layout and its `identity_encoding` names the key-area layout. This one is the
+suffix key area at version 1, the version-2 fixture below is the same key area under a compact
+internal page, and `whole-key-v2-*` freezes the retired whole-key key area, which is now a
+rejection fixture.
 
 The part is 1,115 bytes: two leaves under one depth-two root, three one-row
 blocks, and a 54-byte key area. Its manifest names
@@ -96,44 +97,60 @@ explicit little-endian fields, the sparse key encoding, and XXH64 with seed zero
 not regenerate it to make a reader change pass: it exists to prove that a third
 implementation of this version can read what this build writes.
 
-The older whole-key key area is covered by
-`series_index::samples::tests::keys::whole_key_area_artifact_is_still_readable`, which
-rewrites a written artifact into that layout; the version-1 fixture above stays a
-rejection test.
+The retired whole-key key area has its own frozen bytes below, and the reader refuses them:
+`series_index::samples::tests::keys::whole_key_area_artifact_is_rebuilt_not_reused` rewrites a
+written artifact into that layout and asserts the refusal. The version-1 fixture above stays a
+rejection test of its own.
 
 # Mito columnar samples version 2 with a compact internal page
 
-`compact-v2-manifest.json` and `compact-v2-part.hex` freeze the compact internal page
-(metadata encoding 2) introduced with manifest version 2. The manifest names the whole-key area,
-`exact-sparse-key-area`: version 2 permits a compact internal page and says nothing about how keys
-are stored, so this fixture is the whole-key half of the version-2 column. It is exercised by the
+`suffix-v2-manifest.json` and `suffix-v2-part.hex` freeze the compact internal page (metadata
+encoding 2) carrying a suffix key area: the two optimisations in one artifact, which is the shape
+this format writes for any part large enough to need an internal page. It is exercised by the
 owning Mito Rust test:
 
 ```shell
-cargo nextest run -p mito2 -E 'test(compact_fixture_v2_reads)'
+cargo nextest run -p mito2 -E 'test(suffix_compact_fixture_v2_reads)'
 ```
 
-The part is 825 bytes, has depth 2, and its root is a compact page with two entries, one restart
+The part is 803 bytes, has depth 2, and its root is a compact page with two entries, one restart
 and one predicted from it. Both leaves hold one block of the same series
 `(table_id=7, tsid=42)`; the second block continues the first at timestamp 200 and ordinal 1. The
-key area holds one sparse-key copy of that series with its XXH64, and it was assembled from the
-sparse framing field by field, independently of the Rust writer.
+key area holds the labels of that series - 30 bytes, no 22-byte `(table_id, tsid)` prefix, which
+each descriptor already carries as its identifier - followed by the XXH64 of the whole
+reconstructed key.
 
 | Range | Content |
 | --- | --- |
 | 0..16 | Header |
 | 16..84 | Column chunks: constant-step time 100, sequence 9, one put, negative zero, then time 200, sequence 10, one put, 2.5 |
-| 84..144 | Key area: one sparse key and its checksum |
-| 144..388 | Leaf page: one block, four column references |
-| 388..632 | Leaf page: the series' second block |
-| 632..705 | Compact root: header, two entries, one restart offset |
-| 705..825 | Trailer with the root reference, depth 2, and `key_end` |
+| 84..122 | Key area: the series' 30 suffix bytes and the checksum of its whole key |
+| 122..366 | Leaf page: one block, four column references |
+| 366..610 | Leaf page: the series' second block |
+| 610..683 | Compact root: header, two entries, one restart offset |
+| 683..803 | Trailer with the root reference, depth 2, and `key_end` |
 
-A reader that only knows manifest version 1 refuses this artifact while opening the manifest, with
-no part read, which is why the version is part of the fixture. Do not regenerate these bytes to
-make a reader change pass; introduce another versioned fixture when the approved format changes.
+The bytes were assembled from the wire specification, independently of the Rust writer: the
+rewriter that produced them re-encodes the trailer and the compact root from the fields it parses,
+reproduces the whole-key fixture's 825 bytes exactly that way, and only then stores the series'
+suffix instead of its whole key and follows the shifted offsets. The two fixtures therefore differ
+only in the layout under review. A reader that only knows manifest version 1 refuses this artifact
+while opening the manifest, with no part read, which is why the version is part of the fixture.
 
-The fourth combination, the suffix key area under version 2, has no frozen fixture: it is the
-shape this writer produces for any part large enough to need a compact internal page, so
-`series_index::samples::tests::compact_page::suffix_key_area_with_a_compact_root_reads` writes it
-and reads it back instead of freezing bytes.
+## Mito columnar samples version 2 with a whole-key key area (retired)
+
+`whole-key-v2-manifest.json` and `whole-key-v2-part.hex` freeze the key-area layout this format
+wrote before the suffix area, under the same compact internal page. That layout is retired, so the
+fixture is a rejection test, exactly like the inline-key bytes above:
+
+```shell
+cargo nextest run -p mito2 -E 'test(whole_key_fixture_v2_is_rebuilt)'
+```
+
+The part is 825 bytes: the same shape, with a 60-byte key area holding the series' whole 52-byte
+sparse key and its XXH64. Its manifest names `identity_encoding: exact-sparse-key-area` at
+`version: 2`, which is why the bytes are kept as they are: the refusal has to come from the identity
+discriminator, not from the metadata layout, so an artifact a version-1-only reader would accept is
+still refused for what its key area claims to be. Do not regenerate these bytes to make a reader
+change pass; the layout they freeze is no longer written, and the readable shape has its own
+fixture above.

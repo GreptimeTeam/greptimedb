@@ -135,13 +135,12 @@ impl SamplesReader {
             return Err(unsupported("samples manifest version"));
         }
         // Old artifacts can be structurally valid and perfectly ordered, so identity
-        // encoding is the only thing that keeps their lost labels out of reads. Two layouts store
-        // an exact key in a key area and both decode here; the retired inline-key layout is not
-        // one of them, and a future layout is refused rather than guessed at.
-        if !matches!(
-            manifest.identity_encoding,
-            IdentityEncoding::ExactSparseKeyAreaSuffix | IdentityEncoding::ExactSparseKeyArea
-        ) {
+        // encoding is the only thing that keeps their lost labels out of reads. One layout is
+        // current: a key area that stores each series' suffix. Every earlier layout - the retired
+        // inline-key one and the whole-key key area that replaced it - is refused here, before a
+        // part is read, and the artifact is rebuilt from its SSTs: a reader that guessed at a
+        // layout it does not write would have to be trusted with identity it cannot check.
+        if manifest.identity_encoding != IdentityEncoding::CURRENT_SAMPLES {
             return Err(unsupported(
                 "samples manifest identity encoding; rebuild the samples artifact",
             ));
@@ -358,7 +357,6 @@ impl SamplesFormatReader for SamplesReader {
                         blocks,
                         &request,
                         ids.as_ref(),
-                        manifest.identity_encoding,
                         &mut part_keys,
                         keys_reservation.as_ref(),
                         &mut key_offsets,
@@ -402,7 +400,6 @@ impl SamplesFormatReader for SamplesReader {
                                     reader,
                                     trailer.areas(),
                                     block,
-                                    manifest.identity_encoding,
                                     keys_reservation.as_ref(),
                                     &mut key_offsets,
                                     &mut metrics,
@@ -413,12 +410,6 @@ impl SamplesFormatReader for SamplesReader {
                             let key = part_keys
                                 .get(&key_id)
                                 .ok_or_else(|| invalid("missing sample key"))?;
-                            // A key that parses but claims another identifier is a malformed
-                            // reference: ownership would silently point at the wrong series.
-                            require(
-                                key.id() == block.id,
-                                "sample block series key disagrees with its identifier",
-                            )?;
                             // Only the keys this stream loaded can be checked here: a reference
                             // is a location, and selection prunes blocks without reading theirs,
                             // so unvisited ranges are validated structurally only. The check is
@@ -598,19 +589,14 @@ impl Drop for KeyPeak<'_> {
 
 /// Rebuilds one stored key entry into the block's exact key, verifying the stored checksum.
 ///
-/// The reference's length covers the stored key bytes only, so the entry is exactly those bytes
-/// followed by [`KEY_CHECKSUM_BYTES`]. What they are depends on the layout the manifest names:
+/// The stored bytes are the key's bytes after the fixed `(table_id, tsid)` prefix, which the block
+/// descriptor carries as [`Block::id`]; the buffer is the whole key from the moment it is prefixed,
+/// so [`ExactSeriesKey::from_owned_bytes`] adopts it and a read holds one allocation per key. A zero
+/// length is a real series whose key is that prefix alone.
 ///
-/// * [`IdentityEncoding::ExactSparseKeyAreaSuffix`] stores only the bytes after the fixed
-///   `(table_id, tsid)` prefix, which the block descriptor carries as [`Block::id`]; the prefix is
-///   rebuilt from it exactly as the key codec encodes it. A zero length is a real series whose key
-///   is that prefix alone.
-/// * [`IdentityEncoding::ExactSparseKeyArea`] stores the whole key.
-///
-/// Either way the checksum is verified over the whole reconstructed key, so a flipped label byte
-/// keeps the key's framing and identifier valid but still fails here, and so does a stored suffix
-/// recombined under the wrong identifier.
-fn verified_key(entry: &[u8], block: &Block, encoding: IdentityEncoding) -> Result<Vec<u8>> {
+/// The checksum covers the whole reconstructed key, so a flipped label byte keeps the key's
+/// framing and identifier valid but still fails here.
+fn verified_key(entry: &[u8], block: &Block) -> Result<Vec<u8>> {
     let length = block.key.length as usize;
     require(
         entry.len() == length + KEY_CHECKSUM_BYTES,
@@ -620,14 +606,7 @@ fn verified_key(entry: &[u8], block: &Block, encoding: IdentityEncoding) -> Resu
     let checksum: [u8; KEY_CHECKSUM_BYTES] = checksum
         .try_into()
         .map_err(|_| invalid("sample key checksum framing"))?;
-    let key = match encoding {
-        IdentityEncoding::ExactSparseKeyAreaSuffix => series_key_bytes(block.id, stored)?,
-        IdentityEncoding::ExactSparseKeyArea => stored.to_vec(),
-        // A manifest of any other layout is refused when it is opened, so no block reaches here.
-        IdentityEncoding::ExactSparseKey => {
-            return Err(unsupported("samples key area encoding"));
-        }
-    };
+    let key = series_key_bytes(block.id, stored)?;
     require(
         codec::checksum(&key) == u64::from_le_bytes(checksum),
         "sample key checksum mismatch",
@@ -640,13 +619,12 @@ fn verified_key(entry: &[u8], block: &Block, encoding: IdentityEncoding) -> Resu
 /// The page-level prefetch serves a whole page in one read, but it is charged up front. When the
 /// scan pool cannot take that, this path reads one key at a time, so a block that fits the pool
 /// stays readable. Either way the pool is charged the same coexisting peak before any I/O: the
-/// fetched entry, whatever alignment or assembly that fetch costs, and the owned key built from
-/// it. Reading first and refusing the key afterwards would leave the bytes already fetched.
+/// fetched entry, whatever alignment or assembly that fetch costs, and the single owned key that
+/// adopts it. Reading first and refusing the key afterwards would leave the bytes already fetched.
 async fn load_block_key(
     reader: &Reader,
     areas: Areas,
     block: &Block,
-    encoding: IdentityEncoding,
     reservation: Option<&MemoryReservation>,
     offsets: &mut mito_codec::row_converter::SparseOffsetsCache,
     metrics: &mut ColumnarReadMetrics,
@@ -665,15 +643,7 @@ async fn load_block_key(
     let entry = fetched
         .pop()
         .ok_or_else(|| invalid("missing sample key response"))?;
-    let key = ExactSeriesKey::from_sparse_key(&verified_key(&entry, block, encoding)?, offsets)?;
-    // A key that parses but claims another identifier is a malformed reference: ownership would
-    // silently point at the wrong series. The suffix layout rebuilds the prefix from the
-    // descriptor, so this only catches a whole-key copy; there the check is the whole guard.
-    require(
-        key.id() == block.id,
-        "sample block series key disagrees with its identifier",
-    )?;
-    Ok(key)
+    ExactSeriesKey::from_owned_bytes(verified_key(&entry, block)?, offsets)
 }
 
 /// Peak bytes [`fetch_ranges`] can hold at once while serving `ranges`.
@@ -696,7 +666,8 @@ fn fetch_peak(ranges: &[std::ops::Range<u64>]) -> usize {
 /// many short series costs one read rather than one per series.
 ///
 /// The pool is charged the coexisting peak before the read - the fetched or aligned and assembled
-/// bytes plus the owned keys decoded from them - and shrunk back to the retained keys afterwards.
+/// bytes plus the one owned key each of them becomes - and shrunk back to the retained keys
+/// afterwards.
 /// A pool that cannot pay the aligned peak is asked for the unbuffered one, then for a narrower
 /// window; the keys left out are read one at a time, which is where a key that does not fit at all
 /// reports exhaustion. Reading first and refusing the key afterwards would leave the bytes already
@@ -708,7 +679,6 @@ async fn load_page_keys(
     blocks: &[Block],
     request: &SamplesReadRequest,
     ids: Option<&BTreeSet<MetricSeriesId>>,
-    encoding: IdentityEncoding,
     keys: &mut HashMap<(u64, u32), ExactSeriesKey>,
     reservation: Option<&MemoryReservation>,
     offsets: &mut mito_codec::row_converter::SparseOffsetsCache,
@@ -762,15 +732,7 @@ async fn load_page_keys(
     };
     let fetched = fetch_ranges(reader, &ranges, metrics).await?;
     for (block, entry) in wanted.iter().take(window).zip(fetched) {
-        let key =
-            ExactSeriesKey::from_sparse_key(&verified_key(&entry, block, encoding)?, offsets)?;
-        // A key that parses but claims another identifier is a malformed reference: ownership
-        // would silently point at the wrong series. The suffix layout rebuilds the prefix from
-        // the descriptor, so only a stored whole key can disagree with it.
-        require(
-            key.id() == block.id,
-            "sample block series key disagrees with its identifier",
-        )?;
+        let key = ExactSeriesKey::from_owned_bytes(verified_key(&entry, block)?, offsets)?;
         keys.insert((block.key.offset, block.key.length), key);
     }
     Ok(())

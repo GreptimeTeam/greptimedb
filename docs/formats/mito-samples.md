@@ -33,14 +33,22 @@ refuses a version-2 manifest while opening it, before it reads any part.
 ### Version and identity encoding
 
 `version` and `identity_encoding` are orthogonal fields: `version` names the metadata layout, and
-`identity_encoding` names the [key area](#key-area) layout. A reader checks them separately, so
-every combination whose parts are structurally valid is readable:
+`identity_encoding` names the [key area](#key-area) layout. A reader checks them separately: the
+metadata layout decides whether a compact internal page may appear, and the identity encoding
+decides whether the parts may be read at all.
 
 | `identity_encoding` | `version` 1 | `version` 2 |
 | --- | --- | --- |
-| `exact-sparse-key-area` (each copy is a whole key) | readable: fixed internal page only | readable: fixed or compact internal page |
 | `exact-sparse-key-area-suffix` (each copy is the key after its prefix) | readable: fixed internal page only | readable: fixed or compact internal page |
+| `exact-sparse-key-area` (each copy is a whole key) | refused at open | refused at open |
 | `exact-sparse-key` (keys inline in the block descriptors) | refused at open | refused at open |
+
+Only one key-area layout is readable at a time. Both retired layouts - keys inline in the block
+descriptors, then whole keys in the key area - are refused while the manifest is opened, before a
+part is read, and their artifacts are rebuilt from SSTs. Which layout a manifest names is therefore
+a promise the reader holds it to, not a hint it can work around: a layout it does not write may
+have lost, or may store elsewhere, information the current one relies on, and a second decoder
+would keep that ambiguity alive for as long as an artifact of it exists.
 
 The writer emits the suffix identity at version 1 until a part needs a compact internal page, and
 version 2 from then on, so a small artifact stays byte-compatible with an earlier build of the same
@@ -65,10 +73,10 @@ rejected when opened. The same
 applies to an artifact of the earlier layout of this format, whose keys sat inside
 the block descriptors: its `identity_encoding` value is the older
 `exact-sparse-key`, so it is refused when the manifest is opened rather than when a
-part is first read. The earlier key-area layout, `exact-sparse-key-area`, kept the
-whole key in each copy and is still readable: the layout a manifest names tells the
-reader whether to rebuild the prefix, and both decode to the same identity. It shares
-artifact conventions with [Narthex series-index format](mito-series.md).
+part is first read. The key-area layout that followed it, `exact-sparse-key-area`,
+kept the whole key in each copy and is refused the same way: the suffix area is the
+only layout this version reads, and an artifact of either retired layout is rebuilt.
+It shares artifact conventions with [Narthex series-index format](mito-series.md).
 
 Samples store nullable Float64 and native histogram fields, timestamps, sequences,
 and operation types in single-series blocks bounded by rows and decoded bytes.
@@ -89,7 +97,7 @@ generation is unique for each build. A manifest contains:
 | --- | --- |
 | `format` | String `columnar-samples` |
 | `version` | Integer 1 or 2: 2 when any part holds a compact internal page, 1 otherwise |
-| `identity_encoding` | String `exact-sparse-key-area-suffix`; required, never defaulted. It names the identity *and* the layout that stores it, so `exact-sparse-key` (keys inline in the block descriptors) is different and not readable. `exact-sparse-key-area` (whole keys in the key area) is the previous layout of this format and is still readable; `exact-sparse-key-area-suffix` is the only layout written. `version` is independent of it: see [version and identity encoding](#version-and-identity-encoding) |
+| `identity_encoding` | String `exact-sparse-key-area-suffix`; required, never defaulted. It names the identity *and* the layout that stores it, and it is the only value this version reads: `exact-sparse-key` (keys inline in the block descriptors) and `exact-sparse-key-area` (whole keys in the key area) are the retired layouts of this format, refused when the manifest is opened. `version` is independent of it: see [version and identity encoding](#version-and-identity-encoding) |
 | `region_id` | Physical region ID, u64 |
 | `source_file_id` | Physical samples SST file ID |
 | `generation` | Physical samples SST file ID, using `FileId` serialization |
