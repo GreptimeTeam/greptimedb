@@ -138,6 +138,7 @@ impl TableBoundCodec for JsonlCodec {
                 .map(|(index, column)| (index, column.name.clone()))
                 .collect(),
             started: false,
+            string_state: JsonStringState::default(),
         }))
     }
 }
@@ -155,6 +156,38 @@ struct JsonlRecordParser {
     /// Whether the first non-whitespace byte of the stream has been
     /// seen; only that byte can be a top-level array's `[`.
     started: bool,
+    string_state: JsonStringState,
+}
+
+/// Only distinguishes string content from discarded JSON whitespace. Syntax
+/// validation and record boundaries remain entirely arrow-json's job.
+#[derive(Clone, Copy, Default)]
+struct JsonStringState {
+    quoted: bool,
+    escaped: bool,
+}
+
+impl JsonStringState {
+    fn prefix(&mut self, data: &[u8], budget: usize) -> (usize, usize) {
+        let mut charged = 0;
+        for (i, &byte) in data.iter().enumerate() {
+            if !self.quoted && is_json_whitespace(byte) {
+                continue;
+            }
+            if charged == budget {
+                return (i, charged);
+            }
+            charged += 1;
+            if self.escaped {
+                self.escaped = false;
+            } else if byte == b'"' {
+                self.quoted = !self.quoted;
+            } else if self.quoted && byte == b'\\' {
+                self.escaped = true;
+            }
+        }
+        (data.len(), charged)
+    }
 }
 
 const TOP_LEVEL_ARRAY_HINT: &str = "format jsonl expects newline-delimited JSON objects, one \
@@ -166,6 +199,11 @@ fn is_json_whitespace(byte: u8) -> bool {
 }
 
 impl RecordParser for JsonlRecordParser {
+    fn plan_input(&self, data: &[u8], budget: usize) -> (usize, usize) {
+        let mut preview = self.string_state;
+        preview.prefix(data, budget)
+    }
+
     fn decode(&mut self, data: &[u8]) -> PgWireResult<usize> {
         if !self.started {
             // Report the most likely misuse of the `json` alias — a
@@ -178,7 +216,14 @@ impl RecordParser for JsonlRecordParser {
                 }
             }
         }
-        self.decoder.decode(data).map_err(decode_error)
+        let consumed = self.decoder.decode(data).map_err(decode_error)?;
+        // The decoder may stop at a full batch partway through the preview.
+        if self.decoder.has_partial_record() {
+            self.string_state.prefix(&data[..consumed], usize::MAX);
+        } else {
+            self.string_state = JsonStringState::default();
+        }
+        Ok(consumed)
     }
 
     fn is_full(&self) -> bool {
@@ -291,6 +336,27 @@ mod tests {
             None => None,
             Some(ValueData::TimestampMillisecondValue(v)) => Some(*v),
             other => panic!("expected timestamp ms, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_jsonl_input_budget_across_chunks() {
+        let record = br#"{"host":"a\"  b\\  ","ts":0}"#;
+        let data = [record.as_slice(), b" \t\r\n", record].concat();
+        for size in 1..=data.len() {
+            let mut parser = new_parser(&columns());
+            let mut total = 0;
+            for mut chunk in data.chunks(size) {
+                while !chunk.is_empty() {
+                    let (len, charge) = parser.plan_input(chunk, 3);
+                    assert!(len > 0 && charge <= 3);
+                    assert_eq!(parser.decode(&chunk[..len]).unwrap(), len);
+                    total += charge;
+                    chunk = &chunk[len..];
+                }
+            }
+            assert_eq!(total, 2 * record.len());
+            assert_eq!(parser.finish().unwrap().len(), 2);
         }
     }
 

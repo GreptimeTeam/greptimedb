@@ -176,6 +176,13 @@ pub(super) type ParsedRow = api::v1::Row;
 /// The caller reserves memory before decoding and drains each full batch before
 /// supplying more input, even when one CopyData message contains many batches.
 pub(super) trait RecordParser: Send {
+    /// Returns the input prefix to decode and the bytes to charge for it.
+    /// CSV conservatively charges everything; JSON discounts discarded whitespace.
+    fn plan_input(&self, data: &[u8], budget: usize) -> (usize, usize) {
+        let len = data.len().min(budget);
+        (len, len)
+    }
+
     /// Consumes at most one batch, returning the number of input bytes consumed.
     /// An empty input signals EOF for parsers that need it to finalize a record.
     fn decode(&mut self, data: &[u8]) -> PgWireResult<usize>;

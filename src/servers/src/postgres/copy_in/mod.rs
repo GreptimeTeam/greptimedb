@@ -43,9 +43,10 @@ mod prom_write;
 
 use std::fmt::Debug;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 use crate::influxdb::InfluxdbRequest;
-use crate::query_handler::PipelineHandlerRef;
+use crate::query_handler::{CopyInHandler, PipelineHandlerRef};
 use api::helper::ColumnDataTypeWrapper;
 use api::v1::column_def::options_from_column_schema;
 use api::v1::{
@@ -73,6 +74,7 @@ use pgwire::messages::copy::{CopyData, CopyDone, CopyFail};
 use prom_write::{PromWriteOptions, PromWriteVersion};
 use prost::Message;
 use session::context::QueryContextRef;
+use snafu::ResultExt;
 use table::metadata::TableInfo;
 
 use crate::metrics::METRIC_POSTGRES_COPY_IN_ROWS;
@@ -344,10 +346,7 @@ enum Payload {
 /// This is admission accounting, not an exact bound on allocator/RSS usage.
 struct TableCopyMemory {
     limiter: ServerMemoryLimiter,
-    guards: Vec<
-        common_memory_manager::MemoryGuard<crate::request_memory_metrics::RequestMemoryMetrics>,
-    >,
-    granted_bytes: u64,
+    guard: common_memory_manager::MemoryGuard<crate::request_memory_metrics::RequestMemoryMetrics>,
     fixed_bytes: u64,
     batch_bytes: u64,
 }
@@ -372,15 +371,29 @@ impl TableCopyMemory {
             .and_then(|bytes| bytes.checked_add(1024))
             .ok_or_else(|| bad_copy_data("COPY decode memory estimate overflow"))?
             as u64;
-        let mut memory = Self {
+        let guard = limiter.admit_stream(fixed_bytes).await.map_err(|error| {
+            convert_err(crate::prom_remote_write::map_memory_acquire_timeout(error))
+        })?;
+        Ok(Self {
             limiter,
-            guards: Vec::new(),
-            granted_bytes: 0,
+            guard,
             fixed_bytes,
             batch_bytes: 0,
-        };
-        memory.reserve_input(0, 0).await?;
-        Ok(memory)
+        })
+    }
+
+    /// Prefer a prefix that fits immediately, including previously reserved
+    /// capacity. At zero headroom, try one byte so the normal fits check and
+    /// wait policy distinguish a self-limit from temporary contention.
+    fn input_budget(&self) -> usize {
+        let peak = self
+            .guard
+            .granted_bytes()
+            .saturating_add(self.limiter.available_bytes());
+        let capacity = peak.saturating_sub(self.fixed_bytes) / Self::INPUT_EXPANSION;
+        capacity
+            .saturating_sub(self.batch_bytes)
+            .clamp(1, Self::DECODE_BYTES as u64) as usize
     }
 
     async fn reserve_input(&mut self, bytes: usize, wire_bytes: u64) -> PgWireResult<()> {
@@ -390,23 +403,25 @@ impl TableCopyMemory {
             .and_then(|bytes| bytes.checked_mul(Self::INPUT_EXPANSION))
             .and_then(|bytes| bytes.checked_add(self.fixed_bytes))
             .ok_or_else(|| bad_copy_data("COPY decode memory estimate overflow"))?;
-        let uncovered = required.saturating_sub(self.granted_bytes);
+        let uncovered = required.saturating_sub(self.guard.granted_bytes());
         if uncovered != 0 {
-            // Unlimited managers do not round grants. Keep tiny CopyData
-            // fragments from adding one guard per byte even in that mode.
+            // Amortize growth for tiny fragments, including with an unlimited pool.
             let uncovered = uncovered.max(1024);
             let held = self
-                .granted_bytes
+                .guard
+                .granted_bytes()
                 .checked_add(wire_bytes)
                 .ok_or_else(|| bad_copy_data("COPY decode memory estimate overflow"))?;
             self.limiter
                 .check_request_fits(uncovered, held)
                 .map_err(convert_err)?;
-            let guard = self.limiter.acquire(uncovered).await.map_err(|error| {
-                convert_err(crate::prom_remote_write::map_memory_acquire_timeout(error))
-            })?;
-            self.granted_bytes += guard.granted_bytes();
-            self.guards.push(guard);
+            self.guard
+                .acquire_additional_with_policy(uncovered, self.limiter.policy())
+                .await
+                .context(crate::error::MemoryLimitExceededSnafu)
+                .map_err(|error| {
+                    convert_err(crate::prom_remote_write::map_memory_acquire_timeout(error))
+                })?;
         }
         Ok(())
     }
@@ -603,39 +618,101 @@ impl CopyInState {
         Ok(())
     }
 
-    fn should_flush(&self) -> bool {
-        match &self.payload {
-            Payload::Table { rows, .. } => rows.len() >= COPY_IN_FLUSH_ROWS,
-            Payload::Arrow(_) => false,
-            // Completed once at CopyDone, not mid-stream.
-            Payload::Influxdb { .. } | Payload::Otlp { .. } | Payload::PromWrite { .. } => false,
+    async fn feed_table(
+        &mut self,
+        mut data: &[u8],
+        handler: &dyn CopyInHandler,
+    ) -> PgWireResult<()> {
+        let Payload::Table { memory, .. } = &self.payload else {
+            return Err(bad_copy_data("expected table COPY payload"));
+        };
+        // The entire incoming frame stays live while decoding or awaiting an insert.
+        memory
+            .limiter
+            .check_request_fits(data.len() as u64, memory.guard.granted_bytes())
+            .map_err(convert_err)?;
+        let wire = memory
+            .limiter
+            .acquire(data.len() as u64)
+            .await
+            .map_err(|error| {
+                convert_err(crate::prom_remote_write::map_memory_acquire_timeout(error))
+            })?;
+        while !data.is_empty() {
+            let Payload::Table {
+                parser,
+                rows,
+                memory,
+                ..
+            } = &mut self.payload
+            else {
+                return Err(bad_copy_data("expected table COPY payload"));
+            };
+            let slice = &data[..data.len().min(TableCopyMemory::DECODE_BYTES)];
+            let (len, charge) = parser.plan_input(slice, memory.input_budget());
+            memory.reserve_input(charge, wire.granted_bytes()).await?;
+            let consumed = parser.decode(&slice[..len])?;
+            data = &data[consumed..];
+            if parser.is_full() {
+                *rows = parser.flush()?;
+                // Arrow retains its capacity; reset the batch estimate, not the guard.
+                memory.batch_bytes = 0;
+                let written = self.flush_table(handler, wire.granted_bytes()).await?;
+                self.rows_written += written;
+                METRIC_POSTGRES_COPY_IN_ROWS.inc_by(written);
+            } else if consumed == 0 {
+                return Err(bad_copy_data("COPY decoder made no progress"));
+            } else {
+                memory.batch_bytes += charge.min(consumed) as u64;
+            }
         }
+        Ok(())
     }
 
-    /// Takes the buffered rows as an insert request, if any.
-    fn take_requests(&mut self) -> Option<RowInsertRequests> {
+    async fn flush_table(
+        &mut self,
+        handler: &dyn CopyInHandler,
+        wire_bytes: u64,
+    ) -> PgWireResult<u64> {
         let Payload::Table {
             grpc_schema,
             table_name,
             rows,
+            memory,
             ..
         } = &mut self.payload
         else {
-            return None;
+            return Ok(0);
         };
         if rows.is_empty() {
-            return None;
+            return Ok(0);
         }
         let rows = GrpcRows {
             schema: grpc_schema.clone(),
             rows: std::mem::take(rows),
         };
-        Some(RowInsertRequests {
+        let requests = RowInsertRequests {
             inserts: vec![RowInsertRequest {
                 table_name: table_name.clone(),
                 rows: Some(rows),
             }],
-        })
+        };
+        // Publish only for the lifetime of this insert; cloned contexts must
+        // not retain a stale count after the transport releases its permits.
+        let held = Arc::new(AtomicU64::new(memory.guard.granted_bytes() + wire_bytes));
+        let mut ctx = (*self.query_ctx).clone();
+        ctx.set_body_memory_bytes(Arc::downgrade(&held));
+        let output = handler
+            .copy_in_insert(requests, Arc::new(ctx))
+            .await
+            .map_err(convert_err)?;
+        match output.data {
+            OutputData::AffectedRows(rows) => Ok(rows as u64),
+            OutputData::RecordBatches(_) | OutputData::Stream(_) => {
+                warn!("unexpected output from COPY FROM STDIN insert");
+                Ok(0)
+            }
+        }
     }
 
     /// Takes the buffered OTLP payload and its options, if any.
@@ -1032,21 +1109,7 @@ impl PostgresServerHandlerInner {
                 OutputData::RecordBatches(_) | OutputData::Stream(_) => Ok(0),
             };
         }
-        let Some(requests) = state.take_requests() else {
-            return Ok(0);
-        };
-        let output = self
-            .copy_in_handler
-            .copy_in_insert(requests, query_ctx)
-            .await
-            .map_err(convert_err)?;
-        match output.data {
-            OutputData::AffectedRows(rows) => Ok(rows as u64),
-            OutputData::RecordBatches(_) | OutputData::Stream(_) => {
-                warn!("unexpected output from COPY FROM STDIN insert");
-                Ok(0)
-            }
-        }
+        state.flush_table(self.copy_in_handler.as_ref(), 0).await
     }
 
     /// Completes an OTLP copy through the pipeline the matching
@@ -1384,56 +1447,9 @@ impl CopyHandler for PostgresServerHandlerInner {
                 state.feed(&copy_data.data)?;
             }
         } else {
-            let Payload::Table { memory, .. } = &state.payload else {
-                return Err(bad_copy_data("expected table COPY payload"));
-            };
-            // pgwire has already received this frame. Keep its entire body
-            // charged while decoding slices or awaiting an insert; unconsumed
-            // bytes of a large frame remain live throughout the loop.
-            self.memory_limiter
-                .check_request_fits(copy_data.data.len() as u64, memory.granted_bytes)
-                .map_err(convert_err)?;
-            let wire_guard = self
-                .memory_limiter
-                .acquire(copy_data.data.len() as u64)
-                .await
-                .map_err(|error| {
-                    convert_err(crate::prom_remote_write::map_memory_acquire_timeout(error))
-                })?;
-            let mut data = copy_data.data.as_ref();
-            while !data.is_empty() {
-                let Payload::Table {
-                    parser,
-                    rows,
-                    memory,
-                    ..
-                } = &mut state.payload
-                else {
-                    return Err(bad_copy_data("expected table COPY payload"));
-                };
-                let input = &data[..data.len().min(TableCopyMemory::DECODE_BYTES)];
-                memory
-                    .reserve_input(input.len(), wire_guard.granted_bytes())
-                    .await?;
-                let consumed = parser.decode(input)?;
-                memory.batch_bytes += consumed as u64;
-                data = &data[consumed..];
-                if parser.is_full() {
-                    *rows = parser.flush()?;
-                    // The guards remain held: Arrow retains its buffer capacity.
-                    memory.batch_bytes = 0;
-                    let written = self.flush_copy_in(&mut state).await?;
-                    state.rows_written += written;
-                    METRIC_POSTGRES_COPY_IN_ROWS.inc_by(written);
-                } else if consumed == 0 {
-                    return Err(bad_copy_data("COPY decoder made no progress"));
-                }
-            }
-        }
-        if state.should_flush() {
-            let rows = self.flush_copy_in(&mut state).await?;
-            state.rows_written += rows;
-            METRIC_POSTGRES_COPY_IN_ROWS.inc_by(rows);
+            state
+                .feed_table(&copy_data.data, self.copy_in_handler.as_ref())
+                .await?;
         }
         *guard = Some(state);
         Ok(())
@@ -1497,8 +1513,7 @@ impl CopyHandler for PostgresServerHandlerInner {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        // Drop the buffered state; partial data of a failed copy is not
-        // written.
+        // Discard unflushed rows. Batches already inserted are not rolled back.
         self.copy_in_state.lock().await.take();
         copy_in_error(
             PgErrorCode::Ec57014,
@@ -1533,7 +1548,6 @@ mod tests {
                 fixed + 1024 * TableCopyMemory::INPUT_EXPANSION
             );
         }
-        assert!(memory.guards.len() <= 17);
         drop(memory);
         assert_eq!(limiter.used_bytes(), 0);
     }
@@ -1546,7 +1560,7 @@ mod tests {
             memory.reserve_input(1, 0).await.unwrap();
             memory.batch_bytes += 1;
         }
-        assert!(memory.guards.len() <= 17);
+        assert_eq!(memory.guard.granted_bytes(), memory.fixed_bytes + 16 * 1024);
         drop(memory);
         assert_eq!(limiter.used_bytes(), 0);
     }
@@ -1559,7 +1573,7 @@ mod tests {
         );
         let mut memory = TableCopyMemory::new(limiter.clone(), 2).await.unwrap();
         let wire = limiter
-            .acquire(limiter.limit_bytes() - memory.granted_bytes - 1024)
+            .acquire(limiter.limit_bytes() - memory.guard.granted_bytes() - 1024)
             .await
             .unwrap();
         // It cannot fit alongside its OWN frame. Fail immediately, not after
@@ -1582,10 +1596,10 @@ mod tests {
             .await
             .unwrap();
         let limiter = ServerMemoryLimiter::new(
-            probe.granted_bytes,
+            probe.guard.granted_bytes() + 2048,
             common_memory_manager::OnExhaustedPolicy::default(),
         );
-        let first = TableCopyMemory::new(limiter.clone(), 2).await.unwrap();
+        let mut first = TableCopyMemory::new(limiter.clone(), 2).await.unwrap();
         let second = TableCopyMemory::new(limiter.clone(), 2);
         tokio::pin!(second);
         assert!(
@@ -1593,6 +1607,10 @@ mod tests {
                 .await
                 .is_err()
         );
+        // B is waiting, but A can still receive a frame and grow its batch.
+        let wire = limiter.acquire(1).await.unwrap();
+        first.reserve_input(1, wire.granted_bytes()).await.unwrap();
+        drop(wire);
         drop(first);
         let second = tokio::time::timeout(std::time::Duration::from_secs(1), second)
             .await
@@ -1600,6 +1618,163 @@ mod tests {
             .unwrap();
         drop(second);
         assert_eq!(limiter.used_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_table_copy_memory_admission_timeout_sqlstate() {
+        let limiter = ServerMemoryLimiter::new(
+            32 << 20,
+            common_memory_manager::OnExhaustedPolicy::Wait {
+                timeout: std::time::Duration::from_millis(5),
+            },
+        );
+        let _other = limiter.acquire(limiter.limit_bytes()).await.unwrap();
+        let error = TableCopyMemory::new(limiter, 1).await.err().unwrap();
+        assert_eq!(error.code().to_string(), "53000");
+    }
+
+    // Each insert exposes its context, then waits for the test to supply a
+    // downstream reservation size. Use the same fits check as pending rows.
+    struct TestInsert {
+        limiter: ServerMemoryLimiter,
+        inserts: tokio::sync::mpsc::UnboundedSender<(
+            usize,
+            QueryContextRef,
+            tokio::sync::oneshot::Sender<u64>,
+        )>,
+    }
+
+    #[async_trait]
+    impl CopyInHandler for TestInsert {
+        async fn copy_in_validate_scope(
+            &self,
+            _: &str,
+            _: &str,
+            _: QueryContextRef,
+        ) -> crate::error::Result<()> {
+            unreachable!()
+        }
+        async fn copy_in_table(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: QueryContextRef,
+        ) -> crate::error::Result<Option<Arc<TableInfo>>> {
+            unreachable!()
+        }
+        async fn copy_in_insert(
+            &self,
+            requests: RowInsertRequests,
+            ctx: QueryContextRef,
+        ) -> crate::error::Result<common_query::Output> {
+            let rows = requests.inserts[0].rows.as_ref().unwrap().rows.len();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.inserts.send((rows, ctx.clone(), tx)).unwrap();
+            self.limiter
+                .check_request_fits(rx.await.unwrap(), ctx.held_memory_bytes())?;
+            Ok(common_query::Output::new_with_affected_rows(rows))
+        }
+    }
+
+    async fn jsonl_state(limiter: ServerMemoryLimiter) -> CopyInState {
+        let columns = [ColumnSchema::new(
+            "v",
+            datatypes::prelude::ConcreteDataType::string_datatype(),
+            true,
+        )];
+        CopyInState {
+            query_ctx: session::context::QueryContext::arc(),
+            payload: Payload::Table {
+                grpc_schema: vec![],
+                table_name: "test".to_string(),
+                parser: jsonl::JsonlCodec.create_parser(&columns, "UTC").unwrap(),
+                rows: vec![],
+                memory: TableCopyMemory::new(limiter, columns.len()).await.unwrap(),
+            },
+            memory_guards: vec![],
+            granted_bytes: 0,
+            codec_name: "jsonl",
+            codec_format_code: 0,
+            rows_written: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_table_copy_memory_insert_lifetime() {
+        for full in [false, true] {
+            for cancel in [false, true] {
+                let limiter = ServerMemoryLimiter::new(32 << 20, Default::default());
+                let mut state = jsonl_state(limiter.clone()).await;
+                let (inserts, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                let handler = TestInsert {
+                    limiter: limiter.clone(),
+                    inserts,
+                };
+                let count = if full { COPY_IN_FLUSH_ROWS } else { 1 };
+                let mut copy = Box::pin(async move {
+                    state.feed_table(&b"{}".repeat(count), &handler).await?;
+                    state.finish()?;
+                    state.flush_table(&handler, 0).await
+                });
+                assert!(futures::poll!(&mut copy).is_pending());
+                let (rows, ctx, resume) = rx.try_recv().unwrap();
+                assert_eq!(rows, count);
+                let held = ctx.held_memory_bytes();
+                assert!(held > 0);
+                assert_eq!(
+                    held,
+                    limiter.used_bytes(),
+                    "include frame only during CopyData"
+                );
+                if cancel {
+                    drop(copy);
+                } else {
+                    resume.send(limiter.limit_bytes() - held + 1).unwrap();
+                    assert_eq!(copy.await.unwrap_err().code().to_string(), "54000");
+                }
+                assert_eq!(limiter.used_bytes(), 0);
+                assert_eq!(ctx.held_memory_bytes(), 0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_table_copy_memory_batch_boundary() {
+        // A has one row left; the last frame also contains an oversized row.
+        // Only a full A may be inserted, never its buffered prefix.
+        let fixed = TableCopyMemory::new(ServerMemoryLimiter::default(), 1)
+            .await
+            .unwrap()
+            .fixed_bytes;
+        for complete in [false, true] {
+            let mut tail = if complete { b"{}".to_vec() } else { vec![] };
+            tail.extend_from_slice(b"{\"v\":\"");
+            tail.resize(72 * 1024, b'x');
+            let limit = fixed
+                + (2 * COPY_IN_FLUSH_ROWS) as u64 * TableCopyMemory::INPUT_EXPANSION
+                + tail.len() as u64;
+            let limiter = ServerMemoryLimiter::new(limit, Default::default());
+            let mut state = jsonl_state(limiter.clone()).await;
+            let (inserts, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let handler = TestInsert { limiter, inserts };
+            state
+                .feed_table(&b"{}".repeat(COPY_IN_FLUSH_ROWS - 1), &handler)
+                .await
+                .unwrap();
+            let mut copy = Box::pin(state.feed_table(&tail, &handler));
+            if complete {
+                assert!(futures::poll!(&mut copy).is_pending());
+                let (rows, _, resume) = rx.try_recv().unwrap();
+                assert_eq!(rows, COPY_IN_FLUSH_ROWS);
+                resume.send(0).unwrap();
+            }
+            assert!(matches!(
+                futures::poll!(&mut copy),
+                std::task::Poll::Ready(Err(_))
+            ));
+            assert!(rx.try_recv().is_err());
+        }
     }
 
     #[test]
