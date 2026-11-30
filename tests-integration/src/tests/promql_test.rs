@@ -3284,14 +3284,9 @@ async fn native_promql_non_millisecond_time_index_answers_like_legacy() {
 /// so such a selector is declined rather than answered with one source's ticks read in the other's.
 #[tokio::test(flavor = "multi_thread")]
 async fn native_promql_discovery_over_mixed_time_units_is_declined() {
-    let config = mito2::config::MitoConfig {
-        experimental_series_scan_v2: true,
-        ..Default::default()
-    };
-    let (standalone, _observer) = native_test_instance(
-        GreptimeDbStandaloneBuilder::new("native_promql_discovery_mixed_units")
-            .with_mito_config(config),
-    )
+    let (standalone, _observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_discovery_mixed_units",
+    ))
     .await;
     let instance = standalone.fe_instance().clone();
     execute_all(
