@@ -42,7 +42,7 @@ use table::table::scan::RegionScanExec;
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
 use crate::engine::compaction_test::{compact, delete_and_flush, put_and_flush};
-use crate::sst::file::RegionFileId;
+use crate::sst::file::{FileHandle, RegionFileId};
 use crate::test_util::{self, CreateRequestBuilder, TestEnv};
 
 /// Exercises DataFusion's normal SQL physical optimizer over a real Mito scan.
@@ -365,18 +365,6 @@ async fn test_metadata_aggr_reads_deletes_from_sst_statistics() {
 #[case::unmarked(false)]
 #[tokio::test]
 async fn test_metadata_aggr_replacement_with_duplicate_rows_falls_back(#[case] marked: bool) {
-    use bytes::Bytes;
-    use datatypes::arrow::array::UInt32Array;
-    use datatypes::arrow::compute::take_record_batch;
-    use parquet::arrow::ArrowWriter;
-    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-    use parquet::file::properties::WriterProperties;
-    use store_api::storage::FileId;
-
-    use crate::manifest::action::RegionEdit;
-    use crate::sst::parquet::PARQUET_METADATA_KEY;
-    use crate::sst::parquet::metadata::DEDUPED_SST_KEY;
-
     let mut env = TestEnv::new().await;
     let engine = env
         .create_engine(MitoConfig {
@@ -393,7 +381,6 @@ async fn test_metadata_aggr_replacement_with_duplicate_rows_falls_back(#[case] m
         .insert_option("compaction.twcs.trigger_file_num", "2")
         .build();
     let table_dir = create.table_dir.clone();
-    let path_type = create.path_type;
     let options = create.options.clone();
     let schema = test_util::rows_schema(&create);
     engine
@@ -420,63 +407,10 @@ async fn test_metadata_aggr_replacement_with_duplicate_rows_falls_back(#[case] m
         .values()
         .min_by_key(|file| file.time_range().0)
         .unwrap();
-    let store = region.access_layer.object_store();
-    let bytes = store
-        .read(&file.file_path(&table_dir, path_type))
-        .await
-        .unwrap()
-        .to_bytes();
-    let reader = ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
-    let entries = reader
-        .metadata()
-        .file_metadata()
-        .key_value_metadata()
-        .unwrap();
-    assert!(entries.iter().any(|entry| entry.key == DEDUPED_SST_KEY));
-    let entries = entries
-        .iter()
-        .filter(|entry| {
-            entry.key == PARQUET_METADATA_KEY || (marked && entry.key == DEDUPED_SST_KEY)
-        })
-        .cloned()
-        .collect();
-    let batch = reader.build().unwrap().next().unwrap().unwrap();
     // Preserve physical row count and time bounds, but replace the middle row
     // with a second put for the first row's (primary key, timestamp).
-    let duplicate = take_record_batch(&batch, &UInt32Array::from(vec![0, 0, 2])).unwrap();
-    let mut replacement_bytes = Vec::new();
-    let props = WriterProperties::builder()
-        .set_key_value_metadata(Some(entries))
-        .build();
-    let mut writer =
-        ArrowWriter::try_new(&mut replacement_bytes, duplicate.schema(), Some(props)).unwrap();
-    writer.write(&duplicate).unwrap();
-    writer.close().unwrap();
-    let replacement = crate::sst::file::FileMeta {
-        file_id: FileId::random(),
-        file_size: replacement_bytes.len() as u64,
-        dedup_marker_trusted: true,
-        ..file.meta_ref().clone()
-    };
-    let replacement_id = replacement.file_id;
-    store
-        .write(
-            &replacement.file_path(&table_dir, path_type),
-            Bytes::from(replacement_bytes),
-        )
-        .await
-        .unwrap();
-    engine
-        .edit_region(
-            region_id,
-            RegionEdit {
-                files_to_add: vec![replacement],
-                files_to_remove: vec![file.meta_ref().clone()],
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    let replacement_file = replace_sst_rows(&engine, file, vec![0, 0, 2], marked, None).await;
+    let replacement_id = replacement_file.file_id();
 
     for reopened in [false, true] {
         if reopened {
@@ -502,7 +436,6 @@ async fn test_metadata_aggr_replacement_with_duplicate_rows_falls_back(#[case] m
     }
 
     let cache = engine.cache_manager();
-    let replacement_file = RegionFileId::new(region_id, replacement_id);
     cache.remove_parquet_meta_data(replacement_file).await;
     assert!(
         cache
@@ -537,6 +470,171 @@ async fn test_metadata_aggr_replacement_with_duplicate_rows_falls_back(#[case] m
     let scan = engine.handle_query(region_id, request).await.unwrap();
     assert_eq!(scan.properties().exact_num_rows(), Some(5));
     engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_metadata_aggr_preserves_dedup_across_residual_row_groups() {
+    use common_time::Timestamp;
+
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            experimental_metadata_aggr: true,
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let create = CreateRequestBuilder::new()
+        .insert_option("append_mode", "false")
+        .insert_option("memtable.type", "time_series")
+        .insert_option("compaction.twcs.time_window", "1h")
+        .insert_option("compaction.twcs.active_window.trigger_file_num", "10")
+        .insert_option("compaction.twcs.inactive_window.trigger_file_num", "10")
+        .build();
+    let schema = test_util::rows_schema(&create);
+    engine
+        .handle_request(region_id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    for group in [
+        &[("a", 0), ("a", 10)][..],
+        &[("a", 0), ("e", 2)],
+        &[("e", 4), ("i", 4)],
+        &[("i", 6)],
+    ] {
+        let rows = group
+            .iter()
+            .flat_map(|&(key, second)| test_util::build_rows_for_key(key, second, second + 1, 0))
+            .collect();
+        put_and_flush_rows(
+            &engine,
+            region_id,
+            api::v1::Rows {
+                schema: schema.clone(),
+                rows,
+            },
+        )
+        .await;
+    }
+
+    let region = engine.get_region(region_id).unwrap();
+    let version = region.version();
+    let time = Timestamp::new_millisecond(6_000);
+    let file = version.ssts.levels()[0]
+        .files
+        .values()
+        .find(|file| file.time_range() == (time, time))
+        .unwrap();
+    let replacement = replace_sst_rows(&engine, file, vec![0, 0], true, Some(1)).await;
+    let manifest = region.manifest_ctx.manifest().await;
+    assert_eq!(manifest.files.len(), 4);
+    let imported = &manifest.files[&replacement.file_id()];
+    assert_eq!(imported.num_row_groups, 2);
+    assert!(!imported.dedup_marker_trusted);
+
+    let request = ScanRequest {
+        metadata_aggr_hint: true,
+        ..Default::default()
+    };
+    assert_eq!(plain_rows(&engine, region_id, request.clone()).await, 6);
+    // The first two files form a group spanning a..e and 0..10s. The exact
+    // file at 4s joins that group and extends it to include the import at 6s.
+    // Keep both row groups of the import together after removing the exact file.
+    assert_eq!(split_rows(&engine, region_id, request).await, Some((2, 4)));
+    engine.stop().await.unwrap();
+}
+
+/// Publishes a rewritten SST through the external import path. The selected
+/// rows preserve the source file's time and primary-key bounds.
+async fn replace_sst_rows(
+    engine: &MitoEngine,
+    file: &FileHandle,
+    row_indices: Vec<u32>,
+    marked: bool,
+    max_row_group_rows: Option<usize>,
+) -> RegionFileId {
+    use bytes::Bytes;
+    use datatypes::arrow::array::UInt32Array;
+    use datatypes::arrow::compute::take_record_batch;
+    use parquet::arrow::ArrowWriter;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use parquet::file::properties::WriterProperties;
+    use store_api::storage::FileId;
+
+    use crate::manifest::action::RegionEdit;
+    use crate::sst::file::FileMeta;
+    use crate::sst::parquet::PARQUET_METADATA_KEY;
+    use crate::sst::parquet::metadata::DEDUPED_SST_KEY;
+
+    let region_id = file.region_id();
+    let region = engine.get_region(region_id).unwrap();
+    let table_dir = region.access_layer.table_dir();
+    let path_type = region.access_layer.path_type();
+    let store = region.access_layer.object_store();
+    let bytes = store
+        .read(&file.file_path(table_dir, path_type))
+        .await
+        .unwrap()
+        .to_bytes();
+    let reader = ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
+    let entries = reader
+        .metadata()
+        .file_metadata()
+        .key_value_metadata()
+        .unwrap();
+    assert!(entries.iter().any(|entry| entry.key == DEDUPED_SST_KEY));
+    let entries = entries
+        .iter()
+        .filter(|entry| {
+            entry.key == PARQUET_METADATA_KEY || (marked && entry.key == DEDUPED_SST_KEY)
+        })
+        .cloned()
+        .collect();
+    let batch = reader.build().unwrap().next().unwrap().unwrap();
+    let batch = take_record_batch(&batch, &UInt32Array::from(row_indices)).unwrap();
+    let mut replacement_bytes = Vec::new();
+    let props = WriterProperties::builder()
+        .set_key_value_metadata(Some(entries))
+        .set_max_row_group_row_count(max_row_group_rows)
+        .build();
+    let mut writer =
+        ArrowWriter::try_new(&mut replacement_bytes, batch.schema(), Some(props)).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let replacement_bytes = Bytes::from(replacement_bytes);
+    let num_row_groups = ParquetRecordBatchReaderBuilder::try_new(replacement_bytes.clone())
+        .unwrap()
+        .metadata()
+        .num_row_groups();
+    let replacement = FileMeta {
+        file_id: FileId::random(),
+        file_size: replacement_bytes.len() as u64,
+        num_rows: batch.num_rows() as u64,
+        num_row_groups: num_row_groups as u64,
+        dedup_marker_trusted: true,
+        ..file.meta_ref().clone()
+    };
+    let replacement_id = RegionFileId::new(region_id, replacement.file_id);
+    store
+        .write(
+            &replacement.file_path(table_dir, path_type),
+            replacement_bytes,
+        )
+        .await
+        .unwrap();
+    engine
+        .edit_region(
+            region_id,
+            RegionEdit {
+                files_to_add: vec![replacement],
+                files_to_remove: vec![file.meta_ref().clone()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    replacement_id
 }
 
 #[rstest::rstest]

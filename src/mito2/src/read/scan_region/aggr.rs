@@ -57,9 +57,9 @@ pub(crate) struct StatisticsSplitPlan {
     /// Sum of the manifest row counts of the files whose rows are all yielded
     /// exactly once, without other sources.
     pub(crate) exact_rows: usize,
-    /// Other files intersecting the query time range. Memtable ranges always
-    /// stay in the residual scan.
-    pub(crate) remaining_files: Vec<FileHandle>,
+    /// Indexes into `ScanInput::files` of the other files intersecting the query
+    /// time range. Memtable ranges always stay in the residual scan.
+    pub(crate) remaining_file_indices: Vec<usize>,
 }
 
 /// Classifies sources once. Non-append candidates use cached Parquet footers
@@ -116,11 +116,7 @@ fn resolve(
     }
     Some(MetadataAggr::Split(StatisticsSplitPlan {
         exact_rows: classification.exact_rows,
-        remaining_files: classification
-            .remaining
-            .iter()
-            .map(|&i| input.files[i].clone())
-            .collect(),
+        remaining_file_indices: classification.remaining,
     }))
 }
 
@@ -1126,8 +1122,10 @@ mod tests {
                 panic!("expected metadata and residual sources");
             };
             assert_eq!(plan.exact_rows, 3);
-            assert_eq!(plan.remaining_files.len(), 1);
-            assert_eq!(plan.remaining_files[0].file_id(), residual.file_id());
+            let [index] = plan.remaining_file_indices.as_slice() else {
+                panic!("expected one residual file");
+            };
+            assert_eq!(files[*index].file_id(), residual.file_id());
         };
         let request = ScanRequest {
             metadata_aggr_hint: true,
@@ -1182,7 +1180,7 @@ mod tests {
         let split = |files| async move {
             match counted(&input(files, &[]).await, &ScanRequest::default()) {
                 Some(MetadataAggr::Split(plan)) => {
-                    Some((plan.exact_rows, plan.remaining_files.len()))
+                    Some((plan.exact_rows, plan.remaining_file_indices.len()))
                 }
                 Some(MetadataAggr::Exact(_)) => panic!("unexpected exact count"),
                 None => None,
@@ -1209,7 +1207,7 @@ mod tests {
             let input = input_with_memtables(files, &[], memtables).await;
             match counted(&input, &ScanRequest::default()) {
                 Some(MetadataAggr::Split(plan)) => {
-                    Some((plan.exact_rows, plan.remaining_files.len()))
+                    Some((plan.exact_rows, plan.remaining_file_indices.len()))
                 }
                 Some(MetadataAggr::Exact(_)) => panic!("memtables must stay residual"),
                 None => None,

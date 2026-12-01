@@ -89,10 +89,14 @@ pub struct SeqScan {
 impl SeqScan {
     /// Creates a new [SeqScan] with the given input.
     /// If `input.compaction` is true, the scanner will not attempt to split ranges.
-    pub(crate) fn new(mut input: ScanInput) -> Self {
-        let statistics_split = input.statistics_split.take();
-        let mut properties = input.scanner_properties();
-        let stream_ctx = Arc::new(StreamContext::seq_scan_ctx(input));
+    pub(crate) fn new(input: ScanInput) -> Self {
+        Self::with_stream_ctx(StreamContext::seq_scan_ctx(input))
+    }
+
+    fn with_stream_ctx(mut stream_ctx: StreamContext) -> Self {
+        let statistics_split = stream_ctx.input.statistics_split.take();
+        let mut properties = stream_ctx.input.scanner_properties();
+        let stream_ctx = Arc::new(stream_ctx);
         properties.partitions = vec![stream_ctx.partition_ranges()];
 
         // Create the shared pruner with number of workers equal to CPU cores.
@@ -112,17 +116,38 @@ impl SeqScan {
         }
     }
 
-    /// Builds a scanner over a subset of this scan's sources. It keeps the
-    /// properties callers set after construction, such as the metric engine's
-    /// logical region and query-load attribution.
-    fn split_part(&self, input: ScanInput) -> RegionScannerRef {
-        let mut part = Self::new(input);
+    /// Keeps the original deduplication groups when removing exact files.
+    fn residual_scanner(&self, remaining_file_indices: &[usize]) -> Option<RegionScannerRef> {
+        let input = &self.stream_ctx.input;
+        let num_memtables = input.num_memtables();
+        let mut mapping: Vec<_> = (0..num_memtables).map(Some).collect();
+        mapping.resize(num_memtables + input.num_files(), None);
+        let files = remaining_file_indices
+            .iter()
+            .enumerate()
+            .map(|(new, &old)| {
+                mapping[num_memtables + old] = Some(num_memtables + new);
+                input.files[old].clone()
+            })
+            .collect();
+        let residual = input.with_sources(files, input.memtables.clone())?;
+        let ranges = self
+            .stream_ctx
+            .ranges
+            .iter()
+            .filter_map(|range| range.remap_sources(&mapping, &residual))
+            .collect();
+        let mut part = Self::with_stream_ctx(StreamContext::with_ranges(
+            residual,
+            ranges,
+            self.stream_ctx.query_start,
+        ));
         part.properties
             .set_logical_region(self.properties.is_logical_region());
         if let Some(region_id) = self.properties.query_load_region_id() {
             part.properties.set_query_load_region_id(region_id);
         }
-        Box::new(part)
+        Some(Box::new(part))
     }
 
     /// Builds a stream for the query.
@@ -658,11 +683,9 @@ impl RegionScanner for SeqScan {
             return None;
         }
         let plan = self.statistics_split.take()?;
-        let input = &self.stream_ctx.input;
-        let residual = input.with_sources(plan.remaining_files, input.memtables.clone())?;
         Some(StatisticsSplit {
             exact_rows: plan.exact_rows,
-            residual: self.split_part(residual),
+            residual: self.residual_scanner(&plan.remaining_file_indices)?,
         })
     }
 
