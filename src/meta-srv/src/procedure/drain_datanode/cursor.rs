@@ -97,11 +97,7 @@ impl DrainDatanodeCursor {
                         _ => {}
                     }
                     ctx.volatile_ctx.failed_regions.contains(&region_id)
-                        || ctx
-                            .region_migration_manager
-                            .tracker()
-                            .source_node_id(region_id)
-                            == Some(ctx.persistent_ctx.node_id)
+                        || ctx.region_migration_manager.tracker().contains(region_id)
                 },
                 max_regions,
             )
@@ -159,21 +155,10 @@ impl DrainDatanodeCursor {
         let regions = self.region_group.clone();
         let mut tasks = Vec::new();
         for region_id in regions {
-            if ctx.volatile_ctx.failed_regions.contains(&region_id) {
-                continue;
-            }
-            if let Some(source) = ctx
-                .region_migration_manager
-                .tracker()
-                .source_node_id(region_id)
+            if ctx.volatile_ctx.failed_regions.contains(&region_id)
+                || ctx.region_migration_manager.tracker().contains(region_id)
             {
-                if source == ctx.persistent_ctx.node_id {
-                    continue;
-                }
-                return error::RetryLaterSnafu {
-                    reason: format!("Region {region_id} is migrating from datanode {source}"),
-                }
-                .fail();
+                continue;
             }
             match self.prepare_migration_task(ctx, region_id).await {
                 Ok(Some(task)) => tasks.push(task),
@@ -277,10 +262,8 @@ impl State for DrainDatanodeCursor {
                 continue;
             }
             info!(
-                "No more migrations to dispatch for datanode {}, migrated regions: {}, follower regions: {}",
-                ctx.persistent_ctx.node_id,
-                ctx.volatile_ctx.migrated,
-                ctx.volatile_ctx.follower_count
+                "No more migrations to dispatch for datanode {}, followers seen in this scan: {}",
+                ctx.persistent_ctx.node_id, ctx.volatile_ctx.follower_count
             );
             return Ok((Box::new(DrainDatanodeEnd), Status::executing(false)));
         }
@@ -315,7 +298,8 @@ mod tests {
     use crate::procedure::drain_datanode::dispatch::Dispatch;
     use crate::procedure::drain_datanode::drain_datanode_end::DrainDatanodeEnd;
     use crate::procedure::drain_datanode::test_util::{
-        TestEnv, create_kafka_table, follower_region, leader_region, new_persistent_context,
+        TestEnv, assert_migrated_regions, create_kafka_table, follower_region, leader_region,
+        new_persistent_context,
     };
     use crate::procedure::drain_datanode::{DrainDatanodeStrategy, MAX_RESCAN_ROUNDS, State};
     use crate::procedure::region_migration::DEFAULT_REGION_MIGRATION_TIMEOUT;
@@ -471,7 +455,7 @@ mod tests {
                 .unwrap();
             assert!(state.as_any().is::<DrainDatanodeEnd>());
             assert_eq!(vec![region], ctx.volatile_ctx.failed_regions);
-            assert_eq!(0, ctx.volatile_ctx.migrated);
+            assert_migrated_regions(&ctx, 0, 0);
         }
     }
 
@@ -491,7 +475,7 @@ mod tests {
         assert!(state.as_any().is::<DrainDatanodeEnd>());
         assert_eq!(1, ctx.volatile_ctx.rescan_round);
         assert_eq!(1, ctx.volatile_ctx.follower_count);
-        assert_eq!(0, ctx.volatile_ctx.migrated);
+        assert_migrated_regions(&ctx, 0, 0);
     }
 
     #[tokio::test]
@@ -516,7 +500,7 @@ mod tests {
         assert!(matches!(error, error::Error::ExceededDeadline { .. }));
         assert_eq!(2, discovery.calls.load(Ordering::Relaxed));
         assert_eq!(&regions[..2], ctx.volatile_ctx.failed_regions);
-        assert_eq!(0, ctx.volatile_ctx.migrated);
+        assert_migrated_regions(&ctx, 0, 0);
     }
 
     #[tokio::test]
@@ -552,7 +536,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_cursor_waits_for_migration_from_another_node() {
+    async fn test_cursor_skips_migration_from_another_node() {
         let env = TestEnv::new().await.with_follower_migration();
         let id = RegionId::new(1024, 1);
         env.create_table(vec![follower_region(id, 2, 1)]).await;
@@ -573,16 +557,10 @@ mod tests {
         ));
         let procedure_ctx = TestingEnv::procedure_context();
         let mut cursor = DrainDatanodeCursor::default();
-        assert!(
-            cursor
-                .next(&mut ctx, &procedure_ctx)
-                .await
-                .unwrap_err()
-                .is_retryable()
-        );
-        drop(guard);
         let (next, _) = cursor.next(&mut ctx, &procedure_ctx).await.unwrap();
-        assert_eq!(vec![id], dispatch_regions(next.as_ref()));
+        assert!(next.as_any().is::<DrainDatanodeEnd>());
+        assert!(env.region_migration_manager.tracker().contains(id));
+        drop(guard);
     }
 
     #[tokio::test]
@@ -621,7 +599,7 @@ mod tests {
                 .unwrap();
             assert!(matches!(status, Status::Executing { persist: false, .. }));
             assert_eq!(vec![failed], ctx.volatile_ctx.failed_regions);
-            assert_eq!(0, ctx.volatile_ctx.migrated);
+            assert_migrated_regions(&ctx, 0, 0);
             if has_pending_region {
                 assert!(next.as_any().is::<Dispatch>());
                 assert_eq!(vec![pending], dispatch_regions(next.as_ref()));
@@ -800,7 +778,7 @@ mod tests {
             assert!(next.as_any().is::<DrainDatanodeEnd>());
 
             assert!(ctx.volatile_ctx.failed_regions.is_empty());
-            assert_eq!(0, ctx.volatile_ctx.migrated);
+            assert_migrated_regions(&ctx, 0, 0);
             assert!(env.region_migration_manager.tracker().contains(region_id));
         }
     }

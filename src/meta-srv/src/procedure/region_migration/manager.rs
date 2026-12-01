@@ -19,7 +19,6 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use common_event_recorder::PersistentEventContext;
-use common_meta::DatanodeId;
 use common_meta::key::table_info::TableInfoValue;
 use common_meta::key::table_route::TableRouteValue;
 use common_meta::peer::Peer;
@@ -30,6 +29,7 @@ use common_procedure::{
 use common_telemetry::{error, info, warn};
 use serde::{Deserialize, Serialize};
 use snafu::{OptionExt, ResultExt, ensure};
+use store_api::region_engine::RegionRole;
 use store_api::storage::RegionId;
 use table::table_name::TableName;
 
@@ -89,14 +89,6 @@ impl RegionMigrationProcedureTracker {
                     })
             })
             .collect()
-    }
-
-    pub(crate) fn source_node_id(&self, region_id: RegionId) -> Option<DatanodeId> {
-        self.running_procedures
-            .read()
-            .unwrap()
-            .get(&region_id)
-            .map(|task| task.from_peer.id)
     }
 
     /// Returns true if it contains the specific region(`region_id`).
@@ -227,6 +219,7 @@ pub struct SubmitRegionMigrationTaskResult {
 
 /// A constructed migration batch that has not been submitted.
 pub(crate) struct BuiltMigrationBatch {
+    pub(crate) source_role: RegionRole,
     /// Region classifications from tracker, route, and table-info checks.
     pub(crate) analysis: RegionMigrationAnalysis,
     /// The procedure owning guards for the pending regions, if any remain.
@@ -455,6 +448,7 @@ impl RegionMigrationManager {
         let BuiltMigrationBatch {
             analysis,
             procedure,
+            ..
         } = self.build_batch_procedure(procedure_context, task).await?;
         let procedure_id = procedure.as_ref().map(|procedure| procedure.id);
         if let Some(procedure) = procedure {
@@ -541,6 +535,7 @@ impl RegionMigrationManager {
                 Some(factory.build(context, followers, guards).await?)
             };
             batches.push(BuiltMigrationBatch {
+                source_role: RegionRole::Follower,
                 analysis,
                 procedure,
             });
@@ -562,6 +557,7 @@ impl RegionMigrationManager {
         analysis.migrating = migrating;
         if analysis.pending.is_empty() {
             return Ok(BuiltMigrationBatch {
+                source_role: RegionRole::Leader,
                 analysis,
                 procedure: None,
             });
@@ -597,6 +593,7 @@ impl RegionMigrationManager {
         }
         if task.region_ids.is_empty() {
             return Ok(BuiltMigrationBatch {
+                source_role: RegionRole::Leader,
                 analysis,
                 procedure: None,
             });
@@ -623,6 +620,7 @@ impl RegionMigrationManager {
         let procedure =
             ProcedureWithId::with_random_id(Box::new(procedure)).with_context(procedure_context);
         Ok(BuiltMigrationBatch {
+            source_role: RegionRole::Leader,
             analysis,
             procedure: Some(procedure),
         })
@@ -665,7 +663,7 @@ impl RegionMigrationManager {
                 return Ok(None);
             };
             ensure!(
-                !utils::has_region_peer(&region_route, task.to_peer.id),
+                !utils::datanode_hosts_region(&region_route, task.to_peer.id),
                 error::InvalidArgumentsSnafu {
                     err_msg: "The destination is already a leader or follower of the region",
                 }

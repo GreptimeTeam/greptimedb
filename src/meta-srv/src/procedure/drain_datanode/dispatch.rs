@@ -21,6 +21,7 @@ use common_procedure::{
 use common_telemetry::{error, info, warn};
 use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
+use store_api::region_engine::RegionRole;
 use store_api::storage::RegionId;
 
 use crate::error::{self, Result};
@@ -81,29 +82,35 @@ impl Dispatch {
                 );
                 continue;
             };
+            let regions = meta.region_ids.iter().map(|&id| (id, meta.source_role));
             match watcher::wait(&mut receiver).await {
-                Ok(_) => migrated.extend(meta.region_ids.iter().copied()),
+                Ok(_) => migrated.extend(regions),
                 Err(e) => {
                     error!(e; "Migration sub-procedure {} of regions {:?} failed", meta.procedure_id, meta.region_ids);
-                    failed.extend(meta.region_ids.iter().copied());
+                    failed.extend(regions);
                 }
             }
         }
 
         let failed_count = failed.len();
         let mut failed_regions = Vec::new();
-        for region_id in failed {
+        for (region_id, role) in failed {
             // A concurrent failover may have achieved the goal despite the child failure.
             if utils::hosts_region(&ctx.table_metadata_manager, node_id, region_id).await? {
                 failed_regions.push(region_id);
             } else {
-                migrated.push(region_id);
+                migrated.push((region_id, role));
             }
         }
 
         METRIC_META_REGION_MIGRATION_FAIL.inc_by(failed_count as u64);
-        for region_id in migrated {
-            ctx.volatile_ctx.migrated += 1;
+        for (region_id, role) in migrated {
+            match role {
+                RegionRole::Follower => ctx.volatile_ctx.migrated_followers += 1,
+                RegionRole::Leader | RegionRole::DowngradingLeader | RegionRole::StagingLeader => {
+                    ctx.volatile_ctx.migrated_leaders += 1
+                }
+            }
             info!("Region {} left datanode {}", region_id, node_id);
         }
         self.inflight_subprocedures.clear();
@@ -198,6 +205,7 @@ impl Dispatch {
                         if let Some(child) = batch.procedure {
                             targets.push((target_node_id, result.pending.len()));
                             inflight.push(SubprocedureMeta {
+                                source_role: batch.source_role,
                                 region_ids: result.pending,
                                 procedure_id: child.id,
                             });
@@ -205,7 +213,6 @@ impl Dispatch {
                         }
                     }
                 }
-                Err(error::Error::MigrationRunning { .. }) => continue,
                 Err(e) => {
                     if ctx.persistent_ctx.strategy == DrainDatanodeStrategy::FailFast {
                         return Err(e);
@@ -294,6 +301,7 @@ mod tests {
     use common_procedure::{
         Error as ProcedureError, ProcedureId, ProcedureState, Status, SubprocedureRecovery,
     };
+    use store_api::region_engine::RegionRole;
     use store_api::storage::RegionId;
     use tokio::sync::watch;
 
@@ -302,7 +310,7 @@ mod tests {
     use crate::procedure::drain_datanode::dispatch::Dispatch;
     use crate::procedure::drain_datanode::test_util::create_kafka_table;
     use crate::procedure::drain_datanode::test_util::{
-        TestEnv, follower_region, leader_region, new_persistent_context,
+        TestEnv, assert_migrated_regions, follower_region, leader_region, new_persistent_context,
     };
     use crate::procedure::drain_datanode::{DrainDatanodeStrategy, State, SubprocedureMeta};
     use crate::procedure::region_migration::manager::{
@@ -362,7 +370,7 @@ mod tests {
         );
         drop(subprocedures);
         waiting.next(&mut ctx, &procedure_ctx).await.unwrap();
-        assert_eq!(2, ctx.volatile_ctx.migrated);
+        assert_migrated_regions(&ctx, 1, 1);
         for region in [leader, follower] {
             assert!(!env.region_migration_manager.tracker().contains(region));
         }
@@ -478,7 +486,7 @@ mod tests {
         assert!(matches!(status, Status::Executing { persist: false, .. }));
         assert!(dispatch.inflight_subprocedures.is_empty());
         assert!(ctx.volatile_ctx.failed_regions.is_empty());
-        assert_eq!(0, ctx.volatile_ctx.migrated);
+        assert_migrated_regions(&ctx, 0, 0);
         assert!(!manager.tracker().contains(region_id));
         assert!(
             env.table_metadata_manager
@@ -503,6 +511,7 @@ mod tests {
         ));
 
         dispatch.inflight_subprocedures = vec![SubprocedureMeta {
+            source_role: RegionRole::Leader,
             region_ids: vec![region_id],
             procedure_id: ProcedureId::random(),
         }];
@@ -515,7 +524,7 @@ mod tests {
 
         assert!(matches!(status, Status::Executing { .. }));
         assert!(next.as_any().is::<DrainDatanodeCursor>());
-        assert_eq!(1, ctx.volatile_ctx.migrated);
+        assert_migrated_regions(&ctx, 1, 0);
         assert!(dispatch.inflight_subprocedures.is_empty());
     }
 
@@ -559,6 +568,7 @@ mod tests {
         let mut ctx = env.context(persistent_ctx);
 
         dispatch.inflight_subprocedures = vec![SubprocedureMeta {
+            source_role: RegionRole::Leader,
             region_ids: vec![region_id],
             procedure_id: ProcedureId::random(),
         }];
@@ -570,7 +580,7 @@ mod tests {
         // The in-flight batch is settled before the deadline is checked.
         let (mut next, status) = dispatch.next(&mut ctx, &procedure_ctx).await.unwrap();
         assert!(matches!(status, Status::Executing { .. }));
-        assert_eq!(1, ctx.volatile_ctx.migrated);
+        assert_migrated_regions(&ctx, 1, 0);
 
         // The next step observes the exceeded deadline.
         let error = next.next(&mut ctx, &procedure_ctx).await.unwrap_err();
@@ -747,7 +757,7 @@ mod tests {
                         ctx.volatile_ctx.failed_regions
                     );
                 }
-                assert_eq!(0, ctx.volatile_ctx.migrated);
+                assert_migrated_regions(&ctx, 0, 0);
                 assert!(!manager.tracker().contains(pending));
                 assert!(!manager.tracker().contains(moved));
                 assert!(!manager.tracker().contains(removed));
@@ -858,7 +868,7 @@ mod tests {
         assert_eq!(3, dispatch.batches.len());
         assert!(dispatch.inflight_subprocedures.is_empty());
         assert!(ctx.volatile_ctx.failed_regions.is_empty());
-        assert_eq!(0, ctx.volatile_ctx.migrated);
+        assert_migrated_regions(&ctx, 0, 0);
         for region in [ready, failed, checked, unread] {
             assert!(!manager.tracker().contains(region));
         }
@@ -908,6 +918,7 @@ mod tests {
             let procedure_id = ProcedureId::random();
             let mut dispatch = Dispatch::new(vec![]);
             dispatch.inflight_subprocedures = vec![SubprocedureMeta {
+                source_role: RegionRole::Leader,
                 region_ids: regions,
                 procedure_id,
             }];
@@ -930,7 +941,7 @@ mod tests {
                 result.unwrap();
                 assert_eq!(vec![pending, follower], ctx.volatile_ctx.failed_regions);
             }
-            assert_eq!(2, ctx.volatile_ctx.migrated);
+            assert_migrated_regions(&ctx, 2, 0);
             assert!(dispatch.inflight_subprocedures.is_empty());
         }
     }
@@ -948,6 +959,7 @@ mod tests {
 
         let mut dispatch = Dispatch::new(vec![]);
         dispatch.inflight_subprocedures = vec![SubprocedureMeta {
+            source_role: RegionRole::Leader,
             region_ids: vec![region_id],
             procedure_id: ProcedureId::random(),
         }];
@@ -965,7 +977,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(1, ctx.volatile_ctx.migrated);
+        assert_migrated_regions(&ctx, 1, 0);
         assert!(dispatch.inflight_subprocedures.is_empty());
     }
 
@@ -982,6 +994,7 @@ mod tests {
 
         let mut dispatch = Dispatch::new(vec![]);
         dispatch.inflight_subprocedures = vec![SubprocedureMeta {
+            source_role: RegionRole::Leader,
             region_ids: vec![region_id],
             procedure_id: ProcedureId::random(),
         }];
@@ -1003,7 +1016,7 @@ mod tests {
 
         // The whole batch is settled before the procedure aborts.
         assert!(matches!(error, error::Error::DrainDatanodeAbort { .. }));
-        assert_eq!(0, ctx.volatile_ctx.migrated);
+        assert_migrated_regions(&ctx, 0, 0);
         let error::Error::DrainDatanodeAbort { failed_regions, .. } = error else {
             panic!("expected the failed region in the drain error");
         };
@@ -1024,6 +1037,7 @@ mod tests {
 
         let mut dispatch = Dispatch::new(vec![]);
         dispatch.inflight_subprocedures = vec![SubprocedureMeta {
+            source_role: RegionRole::Leader,
             region_ids: vec![region_id],
             procedure_id: ProcedureId::random(),
         }];
@@ -1044,7 +1058,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(vec![region_id], ctx.volatile_ctx.failed_regions);
-        assert_eq!(0, ctx.volatile_ctx.migrated);
+        assert_migrated_regions(&ctx, 0, 0);
         assert!(dispatch.inflight_subprocedures.is_empty());
     }
 
@@ -1063,6 +1077,7 @@ mod tests {
 
         let mut dispatch = Dispatch::new(vec![]);
         dispatch.inflight_subprocedures = vec![SubprocedureMeta {
+            source_role: RegionRole::Follower,
             region_ids: vec![region_id],
             procedure_id: ProcedureId::random(),
         }];
@@ -1082,7 +1097,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(1, ctx.volatile_ctx.migrated);
+        assert_migrated_regions(&ctx, 0, 1);
         assert!(ctx.volatile_ctx.failed_regions.is_empty());
         assert!(dispatch.inflight_subprocedures.is_empty());
     }
@@ -1100,6 +1115,7 @@ mod tests {
 
         let mut dispatch = Dispatch::new(vec![]);
         dispatch.inflight_subprocedures = vec![SubprocedureMeta {
+            source_role: RegionRole::Leader,
             region_ids: vec![region_id],
             procedure_id: ProcedureId::random(),
         }];
@@ -1123,7 +1139,7 @@ mod tests {
         let batches = &next.as_any().downcast_ref::<Dispatch>().unwrap().batches;
         assert_eq!(1, batches.len());
         assert_eq!(vec![region_id], batches[0].region_ids);
-        assert_eq!(0, ctx.volatile_ctx.migrated);
+        assert_migrated_regions(&ctx, 0, 0);
         assert!(ctx.volatile_ctx.failed_regions.is_empty());
     }
 
@@ -1151,10 +1167,12 @@ mod tests {
             let mut dispatch = Dispatch::new(vec![]);
             dispatch.inflight_subprocedures = vec![
                 SubprocedureMeta {
+                    source_role: RegionRole::Leader,
                     region_ids: vec![failed_region],
                     procedure_id: failed_id,
                 },
                 SubprocedureMeta {
+                    source_role: RegionRole::Leader,
                     region_ids: vec![succeeded_region],
                     procedure_id: pending_id,
                 },
@@ -1186,7 +1204,7 @@ mod tests {
                     assert_eq!(vec![failed_region], ctx.volatile_ctx.failed_regions);
                 }
             }
-            assert_eq!(1, ctx.volatile_ctx.migrated);
+            assert_migrated_regions(&ctx, 1, 0);
             assert!(dispatch.inflight_subprocedures.is_empty());
         }
     }
@@ -1218,10 +1236,12 @@ mod tests {
             let mut dispatch = Dispatch::new(vec![]);
             dispatch.inflight_subprocedures = vec![
                 SubprocedureMeta {
+                    source_role: RegionRole::Leader,
                     region_ids: vec![succeeded_region],
                     procedure_id: succeeded_id,
                 },
                 SubprocedureMeta {
+                    source_role: RegionRole::Leader,
                     region_ids: vec![failed_region],
                     procedure_id: failed_id,
                 },
@@ -1252,7 +1272,7 @@ mod tests {
                 .unwrap_err();
             assert!(error.is_retryable());
             assert_eq!(2, dispatch.inflight_subprocedures.len());
-            assert_eq!(0, ctx.volatile_ctx.migrated);
+            assert_migrated_regions(&ctx, 0, 0);
             assert!(ctx.volatile_ctx.failed_regions.is_empty());
             assert_eq!(
                 vec![
@@ -1279,7 +1299,7 @@ mod tests {
                     assert_eq!(vec![failed_region], ctx.volatile_ctx.failed_regions);
                 }
             }
-            assert_eq!(1, ctx.volatile_ctx.migrated);
+            assert_migrated_regions(&ctx, 1, 0);
             assert!(dispatch.inflight_subprocedures.is_empty());
         }
     }

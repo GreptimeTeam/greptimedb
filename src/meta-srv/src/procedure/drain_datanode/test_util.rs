@@ -53,6 +53,11 @@ use crate::procedure::test_util::{MockHeartbeatReceiver, new_open_region_reply};
 use crate::service::mailbox::{Channel, MailboxRef};
 use crate::test_util::{create_meta_peer_client, new_node_scheduling_discovery, put_datanodes};
 
+pub(super) fn assert_migrated_regions(ctx: &Context, leaders: usize, followers: usize) {
+    assert_eq!(leaders, ctx.volatile_ctx.migrated_leaders);
+    assert_eq!(followers, ctx.volatile_ctx.migrated_followers);
+}
+
 pub(super) fn new_persistent_context(
     target_node_id: Option<DatanodeId>,
     strategy: DrainDatanodeStrategy,

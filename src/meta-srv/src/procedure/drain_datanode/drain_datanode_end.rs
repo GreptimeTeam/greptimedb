@@ -38,7 +38,6 @@ impl State for DrainDatanodeEnd {
         _procedure_ctx: &ProcedureContext,
     ) -> Result<(Box<dyn State>, Status)> {
         let node_id = ctx.persistent_ctx.node_id;
-        let migrated = ctx.volatile_ctx.migrated;
         let failed_regions = ctx.volatile_ctx.failed_regions.clone();
 
         if !failed_regions.is_empty() {
@@ -56,8 +55,8 @@ impl State for DrainDatanodeEnd {
         }
 
         info!(
-            "Drained datanode {}, migrated regions: {}",
-            node_id, migrated
+            "Drained datanode {}, migrated leader regions: {}, migrated follower regions: {}",
+            node_id, ctx.volatile_ctx.migrated_leaders, ctx.volatile_ctx.migrated_followers
         );
 
         Ok((Box::new(DrainDatanodeEnd), Status::done()))
@@ -87,7 +86,7 @@ mod tests {
             Some(2),
             DrainDatanodeStrategy::TryAll,
         ));
-        ctx.volatile_ctx.migrated = 1;
+        ctx.volatile_ctx.migrated_leaders = 1;
         let procedure_ctx = TestingEnv::procedure_context();
 
         let (next, status) = DrainDatanodeEnd

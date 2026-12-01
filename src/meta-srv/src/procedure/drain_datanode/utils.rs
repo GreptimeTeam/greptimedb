@@ -59,7 +59,10 @@ pub(crate) async fn hosts_region(
         return Ok(false);
     };
 
-    Ok(migration_utils::has_region_peer(region_route, node_id))
+    Ok(migration_utils::datanode_hosts_region(
+        region_route,
+        node_id,
+    ))
 }
 
 /// Returns an error if the drain exceeded its deadline.
@@ -70,8 +73,10 @@ pub(crate) fn ensure_drain_deadline(ctx: &Context) -> Result<()> {
 
     error::ExceededDeadlineSnafu {
         operation: format!(
-            "Drain datanode {}, migrated: {}",
-            ctx.persistent_ctx.node_id, ctx.volatile_ctx.migrated
+            "Drain datanode {}, migrated leader regions: {}, migrated follower regions: {}",
+            ctx.persistent_ctx.node_id,
+            ctx.volatile_ctx.migrated_leaders,
+            ctx.volatile_ctx.migrated_followers
         ),
     }
     .fail()
@@ -90,7 +95,7 @@ pub(crate) async fn select_migration_target(
         .map(|datanode| datanode.peer)
         .filter(|peer| peer.id != node_id)
         .filter(|peer| target_node_id.is_none_or(|target| peer.id == target))
-        .filter(|peer| !migration_utils::has_region_peer(route, peer.id))
+        .filter(|peer| !migration_utils::datanode_hosts_region(route, peer.id))
         .min_by_key(|peer| peer.id);
 
     match target {

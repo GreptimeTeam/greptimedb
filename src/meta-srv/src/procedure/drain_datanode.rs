@@ -36,6 +36,7 @@ use common_procedure::{
 use common_telemetry::{error, info};
 use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
+use store_api::region_engine::RegionRole;
 use store_api::storage::RegionId;
 
 use crate::error::{self, Result};
@@ -90,6 +91,8 @@ pub struct PersistentContext {
 /// A dispatched migration sub-procedure that is not settled yet.
 #[derive(Debug, Clone)]
 pub struct SubprocedureMeta {
+    /// The role of the regions on the source datanode at dispatch.
+    pub source_role: RegionRole,
     /// The regions migrated by the sub-procedure.
     pub region_ids: Vec<RegionId>,
     /// The procedure id of the sub-procedure.
@@ -108,8 +111,10 @@ pub struct VolatileContext {
     pub(crate) scan: Option<utils::scan::RegionScan>,
     /// Number of followers seen in the current scan.
     pub follower_count: usize,
-    /// The number of regions confirmed to have left the source while collecting batch results.
-    pub migrated: usize,
+    /// Leader regions confirmed to have left the source.
+    pub migrated_leaders: usize,
+    /// Follower regions confirmed to have left the source.
+    pub migrated_followers: usize,
     /// The regions given up by [`DrainDatanodeStrategy::TryAll`] in this run.
     pub failed_regions: Vec<RegionId>,
     /// The number of full scan attempts in this run, including failed reads.
@@ -362,8 +367,8 @@ mod tests {
     use crate::procedure::drain_datanode::drain_datanode_start::DrainDatanodeStart;
     use crate::procedure::drain_datanode::manager::DrainDatanodeProcedureTracker;
     use crate::procedure::drain_datanode::test_util::{
-        TestEnv, follower_region, leader_region, new_persistent_context, run_until_done,
-        spawn_mock_datanode, wait_for_terminal_state,
+        TestEnv, assert_migrated_regions, follower_region, leader_region, new_persistent_context,
+        run_until_done, spawn_mock_datanode, wait_for_terminal_state,
     };
     use crate::procedure::drain_datanode::{
         DEFAULT_PARALLELISM, DrainDatanodeProcedure, DrainDatanodeProcedureTask,
@@ -390,7 +395,7 @@ mod tests {
             .unwrap();
 
         assert!(matches!(status, Status::Done { .. }));
-        assert_eq!(0, ctx.volatile_ctx.migrated);
+        assert_migrated_regions(&ctx, 0, 0);
         assert_eq!(1, ctx.volatile_ctx.follower_count);
         assert!(
             !env.node_scheduling_manager
@@ -457,7 +462,7 @@ mod tests {
         };
         assert_eq!(regions, failed_regions);
         assert_eq!(regions, ctx.volatile_ctx.failed_regions);
-        assert_eq!(0, ctx.volatile_ctx.migrated);
+        assert_migrated_regions(&ctx, 0, 0);
     }
 
     #[tokio::test]
@@ -882,7 +887,7 @@ mod tests {
                 assert!(next.as_any().is::<DrainDatanodeCursor>());
                 assert!(matches!(status, Status::Executing { persist: false, .. }));
                 assert!(ctx.volatile_ctx.failed_regions.is_empty());
-                assert_eq!(0, ctx.volatile_ctx.migrated);
+                assert_migrated_regions(&ctx, 0, 0);
                 assert!(!env.region_migration_manager.tracker().contains(region_id));
             }
         }
