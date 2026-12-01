@@ -34,6 +34,7 @@ use store_api::region_request::PathType;
 use store_api::sst_entry::StorageSstEntry;
 use store_api::storage::{FileId, RegionId, SequenceNumber};
 use strum::IntoStaticStr;
+use tokio_util::sync::CancellationToken;
 
 use crate::cache::file_cache::{FileCacheRef, FileType, IndexKey};
 use crate::cache::write_cache::SstUploadRequest;
@@ -45,6 +46,7 @@ use crate::error::{
 use crate::metrics::{COMPACTION_STAGE_ELAPSED, FLUSH_ELAPSED, TAIL_REPLAY_ELAPSED};
 use crate::read::FlatSource;
 use crate::region::options::IndexOptions;
+use crate::series_index::samples::bulk::NarthexBulkPart;
 use crate::sst::file::{FileHandle, RegionFileId, RegionIndexId};
 use crate::sst::index::build::IndexBuildInputs;
 use crate::sst::index::intermediate::IntermediateManager;
@@ -587,13 +589,23 @@ impl AccessLayer {
     pub(crate) async fn put_narthex_part(
         &self,
         region: RegionId,
-        artifact: &crate::series_index::samples::bulk::NarthexBulkPart,
+        artifact: &NarthexBulkPart,
+        cache_manager: &CacheManagerRef,
+        cancellation: &CancellationToken,
     ) -> Result<()> {
         let prefix = crate::sst::location::narthex_file_dir(
             &self.build_region_dir(region),
             artifact.file_id(),
         );
-        artifact.upload(self.object_store.clone(), &prefix).await
+        artifact
+            .upload(
+                &self.object_store,
+                &prefix,
+                region,
+                cache_manager.write_cache().map(Arc::as_ref),
+                cancellation,
+            )
+            .await
     }
 
     /// Puts encoded SST bytes to the write cache (if enabled) and uploads it to the object store.

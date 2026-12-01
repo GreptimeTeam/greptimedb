@@ -914,6 +914,8 @@ impl MemtableSstWriter {
         let file_total = self.file_total();
         let mut tasks = Vec::with_capacity(flat_sources.encoded.len() + flat_sources.sources.len());
         let num_encoded = flat_sources.encoded.len();
+        let cancellation = state.cancel_token();
+        let mut abort_handles = Vec::with_capacity(tasks.capacity());
         let dedup_mode = (matches!(self.kind, MemtableWriteKind::Flush(_))
             && !version.options.append_mode)
             .then(|| version.options.merge_mode());
@@ -935,6 +937,7 @@ impl MemtableSstWriter {
                 file_total.inc_by(ssts.len() as u64);
                 Ok((max_sequence, ssts, metrics))
             });
+            abort_handles.push(task.abort_handle());
             tasks.push(task);
         }
         let build_index = self.engine_config.index.build_mode == IndexBuildMode::Sync;
@@ -962,13 +965,21 @@ impl MemtableSstWriter {
                     uncommitted.track(std::slice::from_ref(&encoded.sst_info))
                 }
             }
+            let direct_narthex = matches!(&encoded.data, EncodedData::Narthex(_));
+            let task_cancellation = cancellation.clone();
             let task = common_runtime::spawn_global(async move {
-                let _permit = semaphore.acquire().await.unwrap();
+                let _permit = task_cancellation
+                    .run_until_cancelled(semaphore.acquire())
+                    .await
+                    .ok_or_else(|| FlushCancelledSnafu.build())?
+                    .unwrap();
                 let mut metrics = Metrics::new(write_type);
                 match &encoded.data {
                     EncodedData::Narthex(part) => {
                         let start = Instant::now();
-                        access_layer.put_narthex_part(region_id, part).await?;
+                        access_layer
+                            .put_narthex_part(region_id, part, &cache_manager, &task_cancellation)
+                            .await?;
                         metrics.write_batch = start.elapsed();
                     }
                     EncodedData::Parquet(data) => {
@@ -989,16 +1000,15 @@ impl MemtableSstWriter {
                 file_total.inc();
                 Ok((max_sequence, smallvec![encoded.sst_info], metrics))
             });
+            // Direct Narthex writers abort cooperatively before the file ID can be reused.
+            if !direct_narthex {
+                abort_handles.push(task.abort_handle());
+            }
             tasks.push(task);
         }
         let num_sources = tasks.len();
-        let abort_handles = tasks
-            .iter()
-            .map(|task| task.abort_handle())
-            .collect::<Vec<_>>();
         let join_all = futures::future::join_all(tasks);
         tokio::pin!(join_all);
-        let cancellation = state.cancel_token();
         let results = match tokio::select! {
             biased;
             _ = cancellation.cancelled() => None,

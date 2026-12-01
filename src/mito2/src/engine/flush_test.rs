@@ -86,7 +86,20 @@ async fn direct_narthex_flush_manifest_failure(#[case] failure: ManifestWriteFai
         .build()
         .unwrap();
     let mut env = TestEnv::new().await.with_mock_layer(layer);
-    let engine = env.create_engine(MitoConfig::default()).await;
+    let cache_dir = env.data_home().join("write-cache");
+    let engine = env
+        .create_engine(
+            MitoConfig {
+                enable_refill_cache_on_read: false,
+                ..Default::default()
+            }
+            .enable_write_cache(
+                cache_dir.to_string_lossy().into_owned(),
+                ReadableSize::mb(64),
+                None,
+            ),
+        )
+        .await;
     let id = RegionId::new(1024, 0);
     let request = sparse_metric_create_request("narthex");
     let dir = request.table_dir.clone();
@@ -137,6 +150,24 @@ async fn direct_narthex_flush_manifest_failure(#[case] failure: ManifestWriteFai
             .await
             .unwrap()
     );
+    let disk = engine.cache_manager().write_cache().unwrap().file_cache();
+    let cache_keys = [Some(0), None].map(|part| {
+        crate::cache::file_cache::IndexKey::new(
+            id,
+            file_id,
+            crate::cache::file_cache::FileType::Samples(part),
+        )
+    });
+    for key in cache_keys {
+        assert_eq!(disk.get(key).await.is_some(), landed);
+        assert_eq!(
+            disk.local_store()
+                .exists(&disk.cache_file_path(key))
+                .await
+                .unwrap(),
+            landed
+        );
+    }
     if !landed {
         flush_region(&engine, id, None).await;
         assert!(
@@ -144,6 +175,9 @@ async fn direct_narthex_flush_manifest_failure(#[case] failure: ManifestWriteFai
                 .files
                 .contains_key(&file_id)
         );
+        for key in cache_keys {
+            assert!(disk.get(key).await.is_some());
+        }
     }
     reopen_region(&engine, id, dir, true, HashMap::new()).await;
     let stream = engine

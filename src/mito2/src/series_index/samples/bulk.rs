@@ -18,10 +18,14 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use object_store::ObjectStore;
-use snafu::ResultExt;
-use store_api::storage::FileId;
+use snafu::{IntoError, ResultExt};
+use store_api::storage::{FileId, RegionId};
+use tokio_util::sync::CancellationToken;
 
-use crate::error::{OpenDalSnafu, Result};
+use crate::access_layer::OperationType;
+use crate::cache::file_cache::{FileType, IndexKey};
+use crate::cache::write_cache::{UploadOptions, WriteCache};
+use crate::error::{OpenDalSnafu, Result, SstWriteCancelledSnafu};
 use crate::series_index::samples::metadata::{Block, Column};
 use crate::series_index::samples::{MemoryArtifact, ValueColumn};
 use crate::sst::location::{narthex_manifest_path, narthex_part_path};
@@ -52,23 +56,53 @@ impl NarthexBulkPart {
         Self(Arc::new(artifact), retained_bytes)
     }
 
-    pub(crate) async fn upload(&self, store: ObjectStore, prefix: &str) -> Result<()> {
-        let parts = self
-            .parts()
-            .iter()
-            .enumerate()
-            .map(|(i, data)| (narthex_part_path(prefix, i, "samples"), data));
-        for (path, bytes) in parts.chain(std::iter::once((
+    pub(crate) async fn upload(
+        &self,
+        store: &ObjectStore,
+        prefix: &str,
+        region_id: RegionId,
+        cache: Option<&WriteCache>,
+        cancellation: &CancellationToken,
+    ) -> Result<()> {
+        let parts = self.parts().iter().enumerate().map(|(i, data)| {
+            (
+                narthex_part_path(prefix, i, "samples"),
+                Some(i as u32),
+                data,
+            )
+        });
+        for (path, part, bytes) in parts.chain(std::iter::once((
             narthex_manifest_path(prefix),
+            None,
             self.manifest(),
         ))) {
-            if let Err(error) = write_object(&store, &path, bytes.clone()).await {
-                // Finish deleting SST paths before returning: a retry reuses this ID.
-                // On cancellation the flush owns the final paths.
+            if let Some(cache) = cache {
+                let key = IndexKey::new(region_id, self.file_id(), FileType::Samples(part));
+                let files = cache.file_cache();
+                write_object(
+                    &files.local_store(),
+                    &files.cache_file_path(key),
+                    bytes,
+                    cancellation,
+                )
+                .await?;
+                cache
+                    .upload_with_cancellation(
+                        key,
+                        &path,
+                        store,
+                        UploadOptions {
+                            op_type: OperationType::Flush,
+                            write_buffer_size: DEFAULT_WRITE_BUFFER_SIZE,
+                        },
+                        Some(cancellation),
+                    )
+                    .await?;
+            } else if let Err(error) = write_object(store, &path, bytes, cancellation).await {
                 if let Err(err) = store.delete_with(prefix).recursive(true).await {
                     common_telemetry::warn!(err; "Cleaning failed Narthex upload {prefix}");
                 }
-                return Err(error).context(OpenDalSnafu);
+                return Err(error);
             }
         }
         Ok(())
@@ -109,15 +143,34 @@ impl NarthexBulkPart {
     }
 }
 
-async fn write_object(store: &ObjectStore, path: &str, bytes: Bytes) -> object_store::Result<()> {
-    let mut writer = store
-        .writer_with(path)
-        .chunk(DEFAULT_WRITE_BUFFER_SIZE.as_bytes() as usize)
-        .concurrent(DEFAULT_WRITE_CONCURRENCY)
-        .await?;
-    let result = match writer.write(bytes).await {
-        Ok(()) => writer.close().await.map(|_| ()),
-        Err(error) => Err(error),
+async fn write_object(
+    store: &ObjectStore,
+    path: &str,
+    bytes: &Bytes,
+    cancellation: &CancellationToken,
+) -> Result<()> {
+    let mut writer = cancellation
+        .run_until_cancelled(async {
+            store
+                .writer_with(path)
+                .chunk(DEFAULT_WRITE_BUFFER_SIZE.as_bytes() as usize)
+                .concurrent(DEFAULT_WRITE_CONCURRENCY)
+                .await
+        })
+        .await
+        .ok_or_else(|| SstWriteCancelledSnafu.build())?
+        .context(OpenDalSnafu)?;
+    let result = cancellation
+        .run_until_cancelled(async {
+            writer.write(bytes.clone()).await?;
+            writer.close().await
+        })
+        .await;
+    let result = match result {
+        Some(result) => result
+            .map(|_| ())
+            .map_err(|error| OpenDalSnafu.into_error(error)),
+        None => Err(SstWriteCancelledSnafu.build()),
     };
     if result.is_err()
         && let Err(err) = writer.abort().await

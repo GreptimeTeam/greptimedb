@@ -700,11 +700,25 @@ async fn test_narthex_index_counts_rows_across_flushes() -> WhateverResult<()> {
         .await?;
     let region = engine.find_region(id).unwrap();
     let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
+    let mut encoded = None;
     for timestamps in [&[1000, 2000][..], &[3000]] {
         for &ts in timestamps {
             engine
                 .handle_request(id, test_util::sparse_metric_put(key.clone(), ts, Some(1.0)))
                 .await?;
+        }
+        if timestamps.len() > 1 {
+            let version = region.version();
+            let memtable = version.memtables.list_memtables().pop().unwrap();
+            memtable.compact(false).unwrap();
+            let ranges = memtable
+                .ranges(None, crate::memtable::RangesOptions::default())
+                .unwrap();
+            let range = ranges.ranges.values().next().unwrap().encoded().unwrap();
+            let crate::memtable::EncodedData::Narthex(part) = range.data else {
+                panic!("expected encoded Narthex samples");
+            };
+            encoded = Some(part);
         }
         test_util::flush_region(&engine, id, None).await;
     }
@@ -712,6 +726,12 @@ async fn test_narthex_index_counts_rows_across_flushes() -> WhateverResult<()> {
         .handle_request(id, build_series_index_request())
         .await?;
     let version = region.version();
+    let encoded = encoded.unwrap();
+    assert!(
+        version.ssts.levels()[0]
+            .files
+            .contains_key(&encoded.file_id())
+    );
     let file = version.ssts.series_indexes().values().next().unwrap();
     let disk = engine.cache_manager().write_cache().unwrap().file_cache();
     for handle in version
@@ -721,15 +741,20 @@ async fn test_narthex_index_counts_rows_across_flushes() -> WhateverResult<()> {
         .flat_map(|level| level.files.values())
         .chain(std::iter::once(file))
     {
-        for (key, object) in crate::cache::file_cache::IndexKey::narthex_objects(
+        let objects = crate::cache::file_cache::IndexKey::narthex_objects(
             handle.meta_ref(),
             &region.access_layer.build_region_dir(id),
-        ) {
+        );
+        for (i, (key, object)) in objects.into_iter().enumerate() {
             let range = 0..object.file_size;
             let cached = disk
                 .read_ranges(key, std::slice::from_ref(&range))
                 .await
                 .expect("Narthex write-through");
+            if key.file_id == encoded.file_id() {
+                let bytes = encoded.parts().get(i).unwrap_or_else(|| encoded.manifest());
+                assert_eq!(&cached[0], bytes);
+            }
             assert_eq!(
                 cached[0],
                 region
