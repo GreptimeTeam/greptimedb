@@ -266,27 +266,6 @@ pub(super) struct Query {
 }
 
 impl Query {
-    /// The SQL text of one request of this query for the target: the target's session
-    /// statements followed by `query`, or just `query`.
-    ///
-    /// Statements are joined with `;` separators, so both a prefixed and a bare statement stay
-    /// valid SQL.
-    pub(super) fn request_sql(&self, candidate: bool) -> String {
-        let statements = if candidate {
-            &self.candidate_session_sql
-        } else {
-            &self.base_session_sql
-        };
-        if statements.is_empty() {
-            return self.query.clone();
-        }
-        let prefix = statements
-            .iter()
-            .map(|statement| statement.trim().trim_end_matches(';'))
-            .collect::<Vec<_>>()
-            .join(";\n");
-        format!("{prefix};\n{}", self.query)
-    }
 }
 
 const fn one() -> usize {
