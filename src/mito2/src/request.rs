@@ -63,6 +63,7 @@ use crate::memtable::MemtableId;
 use crate::memtable::bulk::part::BulkPart;
 use crate::metrics::COMPACTION_ELAPSED_TOTAL;
 use crate::region::MitoRegionRef;
+use crate::region::catchup::TakeoverPrepared;
 use crate::region::options::RegionOptions;
 use crate::sst::file::FileMeta;
 use crate::sst::index::{IndexBuildType, ResultMpscSender};
@@ -894,12 +895,13 @@ impl WorkerRequest {
         region_id: RegionId,
         request: RegionCatchupRequest,
         entry_receiver: Option<WalEntryReceiver>,
+        takeover: Option<Result<TakeoverPrepared>>,
     ) -> (WorkerRequest, Receiver<Result<AffectedRows>>) {
         let (sender, receiver) = oneshot::channel();
         let worker_request = WorkerRequest::Ddl(SenderDdlRequest {
             region_id,
             sender: sender.into(),
-            request: DdlRequest::Catchup((request, entry_receiver)),
+            request: DdlRequest::Catchup((request, entry_receiver, takeover)),
         });
         (worker_request, receiver)
     }
@@ -1006,7 +1008,7 @@ impl WorkerRequest {
             RegionRequest::Catchup(v) => WorkerRequest::Ddl(SenderDdlRequest {
                 region_id,
                 sender: sender.into(),
-                request: DdlRequest::Catchup((v, None)),
+                request: DdlRequest::Catchup((v, None, None)),
             }),
             RegionRequest::EnterStaging(v) => WorkerRequest::Ddl(SenderDdlRequest {
                 region_id,
@@ -1145,7 +1147,13 @@ pub(crate) enum DdlRequest {
     Compact(RegionCompactRequest),
     BuildIndex(RegionBuildIndexRequest),
     Truncate(RegionTruncateRequest),
-    Catchup((RegionCatchupRequest, Option<WalEntryReceiver>)),
+    Catchup(
+        (
+            RegionCatchupRequest,
+            Option<WalEntryReceiver>,
+            Option<Result<TakeoverPrepared>>,
+        ),
+    ),
     EnterStaging(EnterStagingRequest),
     ApplyStagingManifest(ApplyStagingManifestRequest),
 }
@@ -1544,7 +1552,9 @@ impl Waiters {
 /// Transient execution semantics; this is never serialized into the manifest.
 #[derive(Debug)]
 pub(crate) enum RegionEditKind {
-    Import,
+    Import {
+        external: bool,
+    },
     #[cfg(feature = "enterprise")]
     Compaction(Box<crate::engine::table_compaction::PublicationContext>),
 }
@@ -1575,7 +1585,7 @@ impl RegionEditRequest {
             region_id,
             edit,
             preload_sst_cache,
-            kind: RegionEditKind::Import,
+            kind: RegionEditKind::Import { external: true },
             waiters: Waiters::one(waiter),
             staging_partition_expr: None,
         }
@@ -1583,7 +1593,14 @@ impl RegionEditRequest {
 
     /// Binds the edit to the staging for `partition_expr`.
     pub(crate) fn for_staging(mut self, partition_expr: String) -> Self {
+        self.kind = RegionEditKind::Import { external: false };
         self.staging_partition_expr = Some(partition_expr);
+        self
+    }
+
+    /// Preserves the provenance of SSTs copied from a source region's manifest.
+    pub(crate) fn for_copy_region(mut self) -> Self {
+        self.kind = RegionEditKind::Import { external: false };
         self
     }
 }
@@ -1639,6 +1656,9 @@ pub(crate) struct CaughtUpAgain {
     pub(crate) result: Result<MitoRegionRef>,
     /// Whether the catchup promotes the region.
     pub(crate) set_writable: bool,
+    /// What the engine prepared for a takeover, which commits only after its version and while
+    /// the latest lease is its candidate's.
+    pub(crate) takeover: Option<TakeoverPrepared>,
     /// Receives the result of the catchup.
     pub(crate) sender: OptionOutputTx,
 }

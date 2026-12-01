@@ -41,6 +41,7 @@ use crate::map::MathOp;
 use crate::map_label::LabelRewrite;
 use crate::map_time::DateFunction;
 use crate::range_eval::{RangeFunction, RangeWindow, fold_offset};
+use crate::raw_time::RawTimeUnit;
 use crate::select::SortOrder;
 use crate::vector_match::{
     BinaryMatching, BinaryOp, Cardinality, FillValues, MatchingLabels, SetOp,
@@ -652,6 +653,13 @@ pub struct BoundInput {
     /// The ordering the input guarantees; an instant selection and a window reject an interleaved
     /// one.
     pub ordering: SeriesOrdering,
+    /// The unit of the timestamps a raw input hands over. Evaluated and state inputs are on a
+    /// millisecond grid.
+    ///
+    /// Not part of the tree's encoding: `FusedSeries` carries the units beside the tree, so a tree
+    /// encoded before the unit existed still decodes.
+    #[serde(skip)]
+    pub time_unit: RawTimeUnit,
 }
 
 /// A constant scalar. Varying scalars ([`NativeExpr::EvalTime`], [`NativeExpr::ScalarOf`], a
@@ -1092,6 +1100,51 @@ impl NativeNode {
                 .children()
                 .into_iter()
                 .any(|child| child.any(predicate))
+    }
+
+    /// This node with the time unit of every input leaf set to `units[source_index]`; a leaf whose
+    /// index `units` does not reach keeps its unit.
+    pub fn with_input_time_units(&self, units: &[RawTimeUnit]) -> NativeNode {
+        let expr = match &self.expr {
+            NativeExpr::Input(input) => NativeExpr::Input(BoundInput {
+                time_unit: units
+                    .get(input.source_index)
+                    .copied()
+                    .unwrap_or(input.time_unit),
+                ..input.clone()
+            }),
+            expr => expr.with_children(
+                expr.children()
+                    .into_iter()
+                    .map(|child| child.with_input_time_units(units))
+                    .collect(),
+            ),
+        };
+        NativeNode {
+            expr,
+            output: self.output.clone(),
+        }
+    }
+
+    /// This node with the time units of its input leaves taken from `units` in [`Self::inputs`]
+    /// order; a leaf `units` does not reach keeps its unit.
+    pub fn with_leaf_time_units(&self, units: &mut dyn Iterator<Item = RawTimeUnit>) -> NativeNode {
+        let expr = match &self.expr {
+            NativeExpr::Input(input) => NativeExpr::Input(BoundInput {
+                time_unit: units.next().unwrap_or(input.time_unit),
+                ..input.clone()
+            }),
+            expr => expr.with_children(
+                expr.children()
+                    .into_iter()
+                    .map(|child| child.with_leaf_time_units(units))
+                    .collect(),
+            ),
+        };
+        NativeNode {
+            expr,
+            output: self.output.clone(),
+        }
     }
 
     /// The input leaves below this node in evaluation order, one entry per leaf.
@@ -1862,7 +1915,11 @@ impl NativeNode {
                 }
                 ensure_not_interleaved(input)?;
                 ensure_samples(&self.output, "an instant selection")?;
-                ensure_same_fields(&input.output, &self.output, "an instant selection")?;
+                if op.value == InstantValue::Timestamp {
+                    ensure_timestamp_fields(&input.output, &self.output)?;
+                } else {
+                    ensure_same_fields(&input.output, &self.output, "an instant selection")?;
+                }
                 ensure_grid(&self.output, &op.output_grid, "an instant selection")?;
             }
             NativeExpr::Merge { input } => {
@@ -2056,7 +2113,7 @@ impl NativeNode {
                     return Err(invalid("timestamp consumes an evaluated vector"));
                 };
                 ensure_samples(&self.output, "timestamp")?;
-                ensure_same_fields(&input.output, &self.output, "timestamp")?;
+                ensure_timestamp_fields(&input.output, &self.output)?;
                 ensure_grid(&self.output, input_grid, "timestamp")?;
             }
             NativeExpr::Aggregate { input, op } => {
@@ -2491,6 +2548,18 @@ fn ensure_same_fields(input: &NativeType, output: &NativeType, what: &str) -> Re
         return Ok(());
     };
     ensure_field_count(output.fields.len(), input.fields.len(), what)
+}
+
+/// Checks the fields `timestamp` declares: its input's, or one where a multi-field input's row is one
+/// sample.
+fn ensure_timestamp_fields(input: &NativeType, output: &NativeType) -> Result<()> {
+    let (NativeType::Samples(input), NativeType::Samples(output)) = (input, output) else {
+        return Ok(());
+    };
+    if input.fields.len() > 1 && output.fields.len() == 1 {
+        return Ok(());
+    }
+    ensure_field_count(output.fields.len(), input.fields.len(), "timestamp")
 }
 
 fn ensure_field_count(declared: usize, expected: usize, what: &str) -> Result<()> {

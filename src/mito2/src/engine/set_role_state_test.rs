@@ -1568,6 +1568,7 @@ async fn test_downgrade_during_alter_keeps_acknowledged_writes_with_local_wal() 
                 metadata_entry_id: None,
                 checkpoint: None,
                 source_node_id: None,
+                candidate_lease_id: None,
             }),
         )
         .await

@@ -175,6 +175,17 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display(
+        "Manifest checkpoint {checkpoint_version} in {manifest_dir} covers replay start {replay_start_version}"
+    ))]
+    ManifestCheckpointAdvanced {
+        replay_start_version: ManifestVersion,
+        checkpoint_version: ManifestVersion,
+        manifest_dir: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Failed to serialize manifest, region_id: {}", region_id))]
     SerializeManifest {
         region_id: RegionId,
@@ -545,6 +556,16 @@ pub enum Error {
         source: BoxedError,
     },
 
+    #[snafu(display("Failed to list the WAL of node {} for region {}", node_id, region_id))]
+    ListNodeWal {
+        region_id: RegionId,
+        node_id: u64,
+        #[snafu(implicit)]
+        location: Location,
+        /// Shared by the takeovers of a batch whose source's WAL failed to list.
+        source: Arc<BoxedError>,
+    },
+
     #[snafu(display("Failed to decode WAL entry, region_id: {}", region_id))]
     DecodeWal {
         region_id: RegionId,
@@ -827,6 +848,18 @@ pub enum Error {
     ))]
     RegionLeaseNotReceived {
         region_id: RegionId,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "Region {} did not receive the lease of its migration candidate: {}",
+        region_id,
+        reason
+    ))]
+    CandidateLeaseNotReceived {
+        region_id: RegionId,
+        reason: String,
         #[snafu(implicit)]
         location: Location,
     },
@@ -1704,6 +1737,7 @@ impl ErrorExt for Error {
             | MetadataCopyFileNotFound { .. }
             | ManifestDeltaNotFound { .. }
             | ManifestVersionConflict { .. }
+            | ManifestCheckpointAdvanced { .. }
             | ManifestCheckpointVanished { .. }
             | ReadParquet { .. } => StatusCode::StorageUnavailable,
             WriteWal { source, .. }
@@ -1817,7 +1851,9 @@ impl ErrorExt for Error {
             RegionState { .. } | UpdateManifest { .. } => StatusCode::RegionNotReady,
             RegionLeaseExpired { .. }
             | RegionLeaseNotReceived { .. }
+            | CandidateLeaseNotReceived { .. }
             | UnacknowledgedWrite { .. } => StatusCode::RegionNotReady,
+            ListNodeWal { source, .. } => source.status_code(),
             RegionPendingTails { .. } => StatusCode::RegionNotReady,
             RemoteWalUnsupported { .. } => StatusCode::Unsupported,
             TailEntryMissing { .. } => StatusCode::StorageUnavailable,
@@ -1923,6 +1959,7 @@ impl ErrorExt for Error {
             | RejectWriteInStaging { .. }
             | RegionLeaseExpired { .. }
             | RegionLeaseNotReceived { .. }
+            | CandidateLeaseNotReceived { .. }
             | UnacknowledgedWrite { .. }
             | RegionState {
                 state: RegionRoleState::Follower,
@@ -1945,6 +1982,7 @@ impl ErrorExt for Error {
             | MetadataCopyFileNotFound { .. }
             | ManifestDeltaNotFound { .. }
             | ManifestVersionConflict { .. }
+            | ManifestCheckpointAdvanced { .. }
             | ManifestCheckpointVanished { .. } => RetryHint::Retryable,
 
             OpenDal { error, .. }
@@ -1962,6 +2000,7 @@ impl ErrorExt for Error {
             | HandoffWal { source, .. }
             | FetchManifests { source, .. }
             | External { source, .. } => source.retry_hint(),
+            ListNodeWal { source, .. } => source.retry_hint(),
 
             OpenRegion { source, .. }
             | LoadSstMeta { source, .. }

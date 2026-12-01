@@ -1721,9 +1721,15 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     .await;
                 return;
             }
-            DdlRequest::Catchup((req, wal_entry_receiver)) => {
-                self.handle_catchup_request(ddl.region_id, req, wal_entry_receiver, ddl.sender)
-                    .await;
+            DdlRequest::Catchup((req, wal_entry_receiver, takeover)) => {
+                self.handle_catchup_request(
+                    ddl.region_id,
+                    req,
+                    wal_entry_receiver,
+                    takeover,
+                    ddl.sender,
+                )
+                .await;
                 return;
             }
             DdlRequest::EnterStaging(req) => {
@@ -1836,7 +1842,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             }
             BackgroundNotify::RegionEdit(req) => self.handle_region_edit_result(req).await,
             BackgroundNotify::CopyRegionFromFinished(req) => {
-                self.handle_copy_region_from_finished(req)
+                self.handle_copy_region_from_finished(req).await
             }
             BackgroundNotify::RegionFenced => {}
             BackgroundNotify::RegionReloaded { old, result } => {
