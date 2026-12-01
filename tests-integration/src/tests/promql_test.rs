@@ -2318,6 +2318,140 @@ async fn native_result_rows(output: Output) -> Vec<(i64, String, f64)> {
     native_rows(output, Some("host")).await
 }
 
+/// An append-mode table writes one series and timestamp twice - `(a, 1000)` as both `1` and `5` -
+/// and both routes answer `5`: the merge order puts the row written last first, so the raw stream
+/// and the existing plan collapse the tie to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_append_mode_table_answers_like_legacy() {
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_append_mode_e2e",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    execute_all(
+        &instance,
+        "CREATE TABLE native_append (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY(host)) WITH (append_mode = 'true')",
+        QueryContext::arc(),
+    )
+    .await;
+    execute_all(
+        &instance,
+        "INSERT INTO native_append (host, ts, val) VALUES ('a', 1000, 1), ('a', 2000, 2), ('b', 1000, 10)",
+        QueryContext::arc(),
+    )
+    .await;
+    // The second write of `(a, 1000)`, which is the row both routes read there.
+    execute_all(
+        &instance,
+        "INSERT INTO native_append (host, ts, val) VALUES ('a', 1000, 5), ('a', 3000, 3)",
+        QueryContext::arc(),
+    )
+    .await;
+
+    observer.clear();
+    let native = instance
+        .do_query(
+            "TQL EVAL (0, 3, '1s') native_append",
+            native_query_context(true, 4),
+        )
+        .await
+        .remove(0)
+        .unwrap();
+    let native_rows = native_result_rows(native).await;
+    assert!(
+        observer.fused().is_some(),
+        "an append-mode table reaches the fused node"
+    );
+    let legacy_rows = native_result_rows(
+        instance
+            .do_query(
+                "TQL EVAL (0, 3, '1s') native_append",
+                native_query_context(false, 4),
+            )
+            .await
+            .remove(0)
+            .unwrap(),
+    )
+    .await;
+    let expected = vec![
+        // The repeated timestamp reads as the row written last.
+        (1000, "a".to_string(), 5.0),
+        (1000, "b".to_string(), 10.0),
+        (2000, "a".to_string(), 2.0),
+        (2000, "b".to_string(), 10.0),
+        (3000, "a".to_string(), 3.0),
+        (3000, "b".to_string(), 10.0),
+    ];
+    assert_eq!(expected, legacy_rows, "the existing plan's append answer");
+    assert_eq!(native_rows, legacy_rows, "the fused answer");
+
+    observer.clear();
+    let native_sum = native_scalar_rows(
+        instance
+            .do_query(
+                "TQL EVAL (0, 3, '1s') sum(native_append)",
+                native_query_context(true, 4),
+            )
+            .await
+            .remove(0)
+            .unwrap(),
+    )
+    .await;
+    assert!(
+        observer.fused().is_some(),
+        "the aggregate runs on the fused node"
+    );
+    let legacy_sum = native_scalar_rows(
+        instance
+            .do_query(
+                "TQL EVAL (0, 3, '1s') sum(native_append)",
+                native_query_context(false, 4),
+            )
+            .await
+            .remove(0)
+            .unwrap(),
+    )
+    .await;
+    // 5 + 10 at 1s, 2 + 10 at 2s, 3 + 10 at 3s: one sample per series and instant, the tie included.
+    assert_eq!(
+        vec![(1000, 15.0), (2000, 12.0), (3000, 13.0)],
+        legacy_sum,
+        "the existing plan's append sum"
+    );
+    assert_eq!(native_sum, legacy_sum, "the fused sum");
+
+    observer.clear();
+    let native_rate = native_result_rows(
+        instance
+            .do_query(
+                "TQL EVAL (0, 3, '1s') rate(native_append[5m])",
+                native_query_context(true, 4),
+            )
+            .await
+            .remove(0)
+            .unwrap(),
+    )
+    .await;
+    assert!(
+        observer.fused().is_some(),
+        "the range function runs on the fused node"
+    );
+    let legacy_rate = native_result_rows(
+        instance
+            .do_query(
+                "TQL EVAL (0, 3, '1s') rate(native_append[5m])",
+                native_query_context(false, 4),
+            )
+            .await
+            .remove(0)
+            .unwrap(),
+    )
+    .await;
+    assert!(!legacy_rate.is_empty(), "the range answers samples");
+    assert_eq!(native_rate, legacy_rate, "the fused rate");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn native_promql_clamp_aggregates_execute_on_native_segments() {
     common_telemetry::init_default_ut_logging();
@@ -3351,6 +3485,177 @@ async fn native_promql_otlp_delta_histogram_rates_match_legacy() {
     }
 }
 
+/// A time index in seconds, microseconds or nanoseconds is read natively with the existing route's
+/// semantics: windows and lookbacks are decided on the stored ticks, a kernel reads the time
+/// truncated to milliseconds, and samples less than a millisecond apart stay distinct samples.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_non_millisecond_time_index_answers_like_legacy() {
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_non_millisecond_time_index",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    execute_all(
+        &instance,
+        "CREATE TABLE native_us (ts TIMESTAMP(6) TIME INDEX, series STRING PRIMARY KEY, val DOUBLE); \
+         INSERT INTO native_us VALUES (0, 'window', 1), (1, 'window', 2), (2, 'window', 5), \
+         (1000000, 'window', 3), (1000001, 'window', 4), (999500, 'past', 7), \
+         (1000001, 'future', 9), (999999, 'counter', 1), (1000500, 'counter', 3), \
+         (1999700, 'counter', 8), (-1500, 'negative', 6); \
+         CREATE TABLE native_ns (ts TIMESTAMP(9) TIME INDEX, job STRING PRIMARY KEY, val DOUBLE); \
+         INSERT INTO native_ns VALUES (999999900, 'sub_ms', 999), (999999100, 'sub_ms', 10), \
+         (999999500, 'sub_ms', 13), (998000000, 'one_ms', 10), (999000000, 'one_ms', 13); \
+         CREATE TABLE native_sec (ts TIMESTAMP(0) TIME INDEX, host STRING PRIMARY KEY, val DOUBLE); \
+         INSERT INTO native_sec VALUES (0, 'a', 1), (1, 'a', 2), (2, 'a', 4), (3, 'a', 8)",
+        QueryContext::arc(),
+    )
+    .await;
+    let queries = [
+        (
+            "TQL EVAL (1, 2, '1s', '300s') native_us",
+            ReportedName::Metric("native_us"),
+        ),
+        (
+            "TQL EVAL (0, 0, '1s', '300s') native_us offset -1s",
+            ReportedName::Metric("native_us"),
+        ),
+        (
+            "TQL EVAL (1, 2, '1s', '300s') timestamp(native_us)",
+            ReportedName::Nothing,
+        ),
+        (
+            "TQL EVAL (1, 1, '1s', '0') native_us",
+            ReportedName::Metric("native_us"),
+        ),
+        (
+            "TQL EVAL (1, 1, '1s', '0') native_us @ 1",
+            ReportedName::Metric("native_us"),
+        ),
+        (
+            "TQL EVAL (1, 2, '1s') count_over_time(native_us[1s])",
+            ReportedName::Nothing,
+        ),
+        (
+            "TQL EVAL (1, 2, '1s') sum_over_time(native_us[1s] offset 1ms)",
+            ReportedName::Nothing,
+        ),
+        (
+            "TQL EVAL (1, 2, '1s') last_over_time(native_us[1s])",
+            ReportedName::Metric("native_us"),
+        ),
+        (
+            "TQL EVAL (2, 2, '1s') rate(native_us[2s])",
+            ReportedName::Nothing,
+        ),
+        (
+            "TQL EVAL (1, 1, '1s') irate(native_ns[5s])",
+            ReportedName::Nothing,
+        ),
+        (
+            "TQL EVAL (1, 1, '1s') idelta(native_ns[5s])",
+            ReportedName::Nothing,
+        ),
+        (
+            "TQL EVAL (1, 1, '1s') count_over_time(native_ns[5s])",
+            ReportedName::Nothing,
+        ),
+        (
+            "TQL EVAL (1, 1, '1s', '1s') native_sec offset 500ms",
+            ReportedName::Metric("native_sec"),
+        ),
+        (
+            "TQL EVAL (3, 3, '1s') rate(native_sec[3s])",
+            ReportedName::Nothing,
+        ),
+        // Two selectors over tables in different units, each read in its own.
+        (
+            "TQL EVAL (1, 2, '1s') sum(count_over_time(native_us[2s])) + sum(count_over_time(native_ns[2s]))",
+            ReportedName::Nothing,
+        ),
+        (
+            "TQL EVAL (2, 3, '1s') sum(rate(native_sec[3s])) - sum(rate(native_us[2s]))",
+            ReportedName::Nothing,
+        ),
+    ];
+    // Once from the memtables and once from the flushed files.
+    for flushed in [false, true] {
+        if flushed {
+            for table in ["native_us", "native_ns", "native_sec"] {
+                execute_all(
+                    &instance,
+                    &format!("ADMIN FLUSH_TABLE('{table}')"),
+                    QueryContext::arc(),
+                )
+                .await;
+            }
+        }
+        for (sql, reported) in queries {
+            observer.clear();
+            let native = eval_text_rows(
+                collected(native_tql_output(&instance, sql, true).await).await,
+                reported,
+            );
+            assert_native_rows_plan(&observer);
+            let legacy = eval_text(collected(native_tql_output(&instance, sql, false).await).await);
+            assert_text_rows_close(&legacy, &native, &format!("flushed={flushed}: {sql}"));
+        }
+    }
+}
+
+/// Discovery across physical tables whose time indexes differ in unit is deliberately unsupported:
+/// a native input carries one time unit, so answering would read one source's ticks in the other's.
+/// Fixing it needs a per-source rescale, and the planned one changes the `RawSeriesSource` wire
+/// format (#10767).
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_discovery_over_mixed_time_units_is_unsupported() {
+    let (standalone, _observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_discovery_mixed_units",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    execute_all(
+        &instance,
+        "CREATE TABLE mixed_phy_ms (ts TIMESTAMP TIME INDEX, v DOUBLE) \
+             ENGINE=metric WITH (\"physical_metric_table\" = \"\"); \
+         CREATE TABLE mixed_phy_us (ts TIMESTAMP(6) TIME INDEX, v DOUBLE) \
+             ENGINE=metric WITH (\"physical_metric_table\" = \"\"); \
+         CREATE TABLE mixed_a (host STRING NULL, ts TIMESTAMP NOT NULL, v DOUBLE NULL, \
+             TIME INDEX (ts), PRIMARY KEY (host)) \
+             ENGINE=metric WITH (on_physical_table = 'mixed_phy_ms'); \
+         CREATE TABLE mixed_b (host STRING NULL, ts TIMESTAMP(6) NOT NULL, v DOUBLE NULL, \
+             TIME INDEX (ts), PRIMARY KEY (host)) \
+             ENGINE=metric WITH (on_physical_table = 'mixed_phy_us'); \
+         INSERT INTO mixed_a (host, ts, v) VALUES ('a', 1000, 2); \
+         INSERT INTO mixed_b (host, ts, v) VALUES ('b', 1000000, 8)",
+        QueryContext::arc(),
+    )
+    .await;
+    let mut ctx = QueryContext::with_db_name(None);
+    ctx.set_extension(NATIVE_PROMQL_EXTENSION_KEY, "true".to_string());
+    let declined = || {
+        query::metrics::NATIVE_PROMQL_DECLINED_TOTAL
+            .with_label_values(&["discovered_metrics_disagree_on_time_unit"])
+            .get()
+    };
+    let declined_before = declined();
+    let result = instance
+        .do_query(
+            r#"TQL EVAL (2, 2, '1s') count_over_time({host=~"a|b"}[2s])"#,
+            Arc::new(ctx),
+        )
+        .await
+        .remove(0);
+    assert_eq!(
+        declined() - declined_before,
+        1,
+        "the native route must decline for the mixed units, not for another cause"
+    );
+    // The existing plan, which the statement keeps, refuses a nameless selector.
+    if let Ok(output) = result {
+        panic!("answered natively: {:?}", native_rows(output, None).await);
+    }
+}
+
 /// `output` with its stream read here: [`eval_text_rows`] blocks on the stream, which inside this
 /// runtime stops being woken once the test task has spent its cooperative budget.
 async fn collected(output: Output) -> Output {
@@ -3360,6 +3665,30 @@ async fn collected(output: Output) -> Output {
         }
         _ => output,
     }
+}
+
+/// Two [`eval_text`] answers that agree cell by cell, a float cell up to its last digits: the two
+/// routes sum the same terms in a different order.
+fn assert_text_rows_close(expected: &str, actual: &str, context: &str) {
+    let rows = |text: &str| {
+        text.lines()
+            .map(|line| line.split(" | ").map(str::to_string).collect::<Vec<_>>())
+            .collect::<Vec<_>>()
+    };
+    let (expected_rows, actual_rows) = (rows(expected), rows(actual));
+    let close = expected_rows.len() == actual_rows.len()
+        && expected_rows.iter().zip(&actual_rows).all(|(left, right)| {
+            left.len() == right.len()
+                && left.iter().zip(right).all(|(left, right)| {
+                    left == right
+                        || matches!(
+                            (left.parse::<f64>(), right.parse::<f64>()),
+                            (Ok(left), Ok(right))
+                                if (left - right).abs() <= 1e-12 * left.abs().max(right.abs())
+                        )
+                })
+        });
+    assert!(close, "{context}\nexpected: {expected}\nactual: {actual}");
 }
 
 /// The plan the last query ran is the native one, so a row assertion above is about this route.
@@ -13155,10 +13484,10 @@ async fn native_promql_ranks_a_value_field_grouping_as_one_group() {
 
 /// A selection answers natively, and the shape it cannot answer reports Prometheus's own error.
 ///
-/// `limitk` keeps the first `k` series of each group in input order, and Prometheus leaves which
-/// series those are to the engine: a query that selects some of a series set may keep any subset,
-/// so a route that hands its input over in a different order still answers correctly. What the
-/// native route must not do is keep the statement from being answered at all.
+/// `limitk` keeps the `k` series of each group that rank first by the hash of their labels, so a
+/// route that hands its input over in a different order keeps the same ones. Prometheus leaves
+/// which series those are to the engine, so any subset is a correct answer. What the native route
+/// must not do is keep the statement from being answered at all.
 ///
 /// That is what the earlier version of this test pinned, and it was wrong: the existing planner has
 /// no kernel for `limitk`, so "the plan this statement already had" was an error, and holding the
@@ -13168,11 +13497,11 @@ async fn native_promql_ranks_a_value_field_grouping_as_one_group() {
 /// Two shapes are checked. The wrapper case is the one that can be answered *incorrectly*: with
 /// `vector(scalar(...))` on the left, `on()` matches the right side's two series against one
 /// label set on the left, and Prometheus refuses that as many-to-many. The route must report that
-/// refusal, not pick a side silently. The plain case selects from a one-series input, so the
-/// first-k rule has one answer and the test can name it; a two-series input would leave the pick to
-/// the engine, which is exactly the freedom Prometheus grants.
+/// refusal, not pick a side silently. The plain case selects from a one-series input, so the k-th
+/// member has one answer and the test can name it; over a two-series input the label hash decides
+/// it instead.
 #[tokio::test(flavor = "multi_thread")]
-async fn native_promql_answers_a_selection_that_depends_on_input_order() {
+async fn native_promql_answers_a_ranked_selection() {
     common_telemetry::init_default_ut_logging();
     let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
         "native_promql_limitk_order",
@@ -13238,7 +13567,7 @@ async fn native_promql_answers_a_selection_that_depends_on_input_order() {
         "{query}: {error}"
     );
 
-    // One candidate, so the first-`k` rule keeps it and the answer is the series itself.
+    // One candidate, so the rule keeps it and the answer is the series itself.
     let query = "limitk(1, native_order_only)";
     let sql = format!("TQL EVAL (0, 0, '1s') {query}");
     observer.clear();
@@ -13249,6 +13578,74 @@ async fn native_promql_answers_a_selection_that_depends_on_input_order() {
         "{query}: the route answers it natively"
     );
     assert_eq!(rows, vec![(0, "a".to_string(), 8.0)], "{query}");
+}
+
+/// A `limitk` over more than one input answers natively, keeping `k` series the data holds.
+///
+/// A node over more than one input reads its inputs in the order the gather finishes them, and
+/// `limitk` picks its members by the hash of their labels, so that order does not change them.
+/// Which two of the three hosts the hash ranks first is not asserted, and the answer is not
+/// compared against the plan's: that choice is the engine's.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_answers_a_limitk_over_more_than_one_input() {
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_limitk_multi_input",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    execute_all(
+        &instance,
+        r#"CREATE TABLE native_limitk_phy (
+            ts TIMESTAMP TIME INDEX,
+            val DOUBLE
+        ) ENGINE=metric WITH ("physical_metric_table" = "true");
+        CREATE TABLE native_limitk_left (
+            host STRING,
+            ts TIMESTAMP TIME INDEX,
+            val DOUBLE,
+            PRIMARY KEY (host)
+        ) ENGINE=metric WITH ("on_physical_table" = 'native_limitk_phy');
+        CREATE TABLE native_limitk_right (
+            host STRING,
+            ts TIMESTAMP TIME INDEX,
+            val DOUBLE,
+            PRIMARY KEY (host)
+        ) ENGINE=metric WITH ("on_physical_table" = 'native_limitk_phy');
+        INSERT INTO native_limitk_left (host, ts, val) VALUES ('a', 0, 2), ('b', 0, 4), ('c', 0, 6);
+        INSERT INTO native_limitk_right (host, ts, val) VALUES ('a', 0, 8), ('b', 0, 8), ('c', 0, 8);"#,
+        QueryContext::arc(),
+    )
+    .await;
+
+    // The ranking reads the sum of two tables, so the tree holds two inputs and the `limitk` above
+    // them ranks the group they form. It answers natively: the existing planner has no kernel for
+    // `limitk`, so a refusal would be an error rather than a plan it already had.
+    let query = "limitk(2, native_limitk_left + on(host) native_limitk_right)";
+    let sql = format!("TQL EVAL (0, 0, '1s') {query}");
+    observer.clear();
+    // Reading the answer is the "no error" assertion: `native_tql_output` unwraps the output.
+    let rows = native_result_rows(native_tql_output(&instance, &sql, true).await).await;
+    assert_eq!(
+        observer.take().name(),
+        "FusedSeriesExec",
+        "{query}: the route answers it natively"
+    );
+    assert_eq!(
+        rows.len(),
+        2,
+        "{query}: `limitk` keeps `k` series, not the whole input: {rows:?}"
+    );
+    // Every series it answers is one the unranked sum holds, computed without the ranking over it.
+    let unranked = "TQL EVAL (0, 0, '1s') native_limitk_left + on(host) native_limitk_right";
+    let all = native_result_rows(native_tql_output(&instance, unranked, true).await).await;
+    assert_eq!(all.len(), 3, "`{unranked}`: every host holds a sample");
+    for row in &rows {
+        assert!(
+            all.contains(row),
+            "{query}: {row:?} is not a series the data holds: {all:?}"
+        );
+    }
 }
 
 /// A tree the native runtime cannot execute keeps the existing plan, rather than failing the

@@ -266,6 +266,7 @@ fn raw_input_with_source_index_and_ordering(
             output: output.clone(),
             source_index,
             ordering,
+            time_unit: Default::default(),
         }),
         output,
     }
@@ -279,6 +280,7 @@ fn raw_input_of(count: usize) -> NativeNode {
             output: output.clone(),
             source_index: 0,
             ordering: SeriesOrdering::KeyThenTime,
+            time_unit: Default::default(),
         }),
         output,
     }
@@ -309,6 +311,7 @@ fn evaluated_input_with_source_index_and_ordering(
             output: output.clone(),
             source_index,
             ordering,
+            time_unit: Default::default(),
         }),
         output,
     }
@@ -2261,6 +2264,7 @@ fn timestamp_projection_workspace_failure_releases_runtime() {
             source_index: 0,
             output: NativeType::Samples(Arc::clone(&schema)),
             ordering: SeriesOrdering::Contiguous,
+            time_unit: Default::default(),
         }),
         output: NativeType::Samples(Arc::clone(&schema)),
     };
@@ -2750,7 +2754,8 @@ fn a_binary_over_a_broadcast_registers_every_node_it_runs() {
     }
     assert_eq!(count(&metrics, "root", NodeMetric::OUTPUT_BATCHES), 1);
 
-    // Five nodes of 11 names each, the peak under the partition it belongs to.
+    // Five nodes, each registering every `NodeMetric` name, the peak under the partition it
+    // belongs to.
     let mut expected: Vec<String> = Vec::new();
     for node in [
         "root",
@@ -6307,7 +6312,13 @@ fn instant_candidate_span_covers_native_selection_at_boundaries() {
             value: InstantValue::Sample,
             output_grid: Arc::clone(&out_grid),
         };
-        let mut runtime = InstantRuntime::try_new(&schema, &schema, &selection).unwrap();
+        let mut runtime = InstantRuntime::try_new(
+            &schema,
+            &schema,
+            &selection,
+            crate::raw_time::RawTimeUnit::Millisecond,
+        )
+        .unwrap();
         let values: Vec<_> = case
             .times
             .iter()
@@ -6386,6 +6397,47 @@ fn instant_candidate_span_covers_native_selection_at_boundaries() {
             case.name
         );
         assert!(selected.len() <= estimate, "{}", case.name);
+    }
+}
+
+/// A zero lookback selects only a sample at the instant itself. A microsecond sample just before
+/// the instant shares its window millisecond, and must not stand in for it, anchored or not.
+#[test]
+fn zero_lookback_does_not_select_a_sub_millisecond_sample_before_the_instant() {
+    let schema = raw_schema();
+    for (tick, selected) in [(999_001, false), (1_000_000, true)] {
+        for (value, offset_ms) in [
+            (InstantValue::Sample, 0),
+            (InstantValue::Sample, 1),
+            (InstantValue::Timestamp, 0),
+        ] {
+            for anchored in [false, true] {
+                let instant = 1_000 + offset_ms;
+                let selection = BoundInstant {
+                    lookback_ms: 0,
+                    offset_ms,
+                    at_ms: anchored.then_some(instant),
+                    value,
+                    output_grid: grid(instant, 1_000, 1),
+                };
+                let mut runtime = InstantRuntime::try_new(
+                    &schema,
+                    &schema,
+                    &selection,
+                    crate::raw_time::RawTimeUnit::Microsecond,
+                )
+                .unwrap();
+                let out = runtime
+                    .push(raw_chunk(&schema, &[tick], &[1.0], true))
+                    .unwrap()
+                    .expect("the closing chunk gathers the series");
+                assert_eq!(
+                    sample_values(&out).iter().flatten().count(),
+                    usize::from(selected),
+                    "tick {tick}us, {value:?}, offset {offset_ms}, anchored {anchored}"
+                );
+            }
+        }
     }
 }
 
@@ -6707,6 +6759,7 @@ fn evaluated_input_of(count: usize, grid: Arc<EvalGrid>) -> NativeNode {
             output: output.clone(),
             source_index: 0,
             ordering: SeriesOrdering::KeyThenTime,
+            time_unit: Default::default(),
         }),
         output,
     }
@@ -11953,6 +12006,7 @@ fn a_quantile_stage_the_runtime_does_not_compute_is_named() {
             output: NativeType::AggregateState(state_schema()),
             source_index: 0,
             ordering: SeriesOrdering::Contiguous,
+            time_unit: Default::default(),
         }),
         output: NativeType::AggregateState(state_schema()),
     };
@@ -13256,39 +13310,53 @@ fn scalar_of_reports_what_it_holds_while_its_input_is_retained() {
     assert_eq!(pool.reserved(), 0, "the reservation was not returned");
 }
 
-/// `limitk` takes series in the order its input hands them over, not in label order, and the two
-/// series a map folds into `{job="z"}` are one series placed where it first arrived: it is kept at
-/// both points although `{job="y"}` sorts first and arrived before the piece that fills point 0.
+/// `limitk` keeps the same series whichever order its input arrives in: the pieces one label set
+/// arrives in are merged into one candidate, and the label hash decides between the candidates.
 #[test]
-fn limitk_takes_series_in_input_order() {
+fn limitk_keeps_its_members_whatever_the_arrival_order() {
     let grid = grid(0, 60_000, 2);
     let schema = evaluated_schema(Arc::clone(&grid));
-    let tree = NativeTree::try_new(vector_op(
-        map(evaluated_input(Arc::clone(&grid)), vec![MathOp::Abs]),
-        BoundVectorOp::LimitK {
-            k: 1.0,
-            group: Grouping::By(Arc::from([])),
-        },
-    ))
-    .unwrap();
-    let mut execution = executor(&tree, pool());
-    for chunk in [
-        evaluated_chunk_of(&schema, named_metric("a", "z"), 1, vec![Some(1.0)], true),
-        evaluated_chunk_of(
-            &schema,
-            named_metric("b", "y"),
-            0,
-            vec![Some(2.0), Some(2.0)],
-            true,
-        ),
-        evaluated_chunk_of(&schema, named_metric("c", "z"), 0, vec![Some(3.0)], true),
-    ] {
-        execution.push_evaluated(InputId::new(0), chunk).unwrap();
-    }
-    let chunks = run(&mut execution);
+    let kept = |reverse: bool| {
+        let tree = NativeTree::try_new(vector_op(
+            map(evaluated_input(Arc::clone(&grid)), vec![MathOp::Abs]),
+            BoundVectorOp::LimitK {
+                k: 1.0,
+                group: Grouping::By(Arc::from([])),
+            },
+        ))
+        .unwrap();
+        let mut execution = executor(&tree, pool());
+        let mut chunks = vec![
+            evaluated_chunk_of(
+                &schema,
+                named_metric("b", "y"),
+                0,
+                vec![Some(2.0), Some(2.0)],
+                true,
+            ),
+            evaluated_chunk_of(&schema, named_metric("a", "z"), 1, vec![Some(1.0)], true),
+            evaluated_chunk_of(&schema, named_metric("c", "z"), 0, vec![Some(3.0)], true),
+        ];
+        if reverse {
+            chunks.reverse();
+        }
+        for chunk in chunks {
+            execution.push_evaluated(InputId::new(0), chunk).unwrap();
+        }
+        decided_by_job(&run(&mut execution))
+    };
+    let forward = kept(false);
+    let backward = kept(true);
+    assert_eq!(forward, backward, "the arrival order decided the members");
+    assert_eq!(forward.len(), 1, "`limitk(1, ...)` keeps one series");
     assert_eq!(
-        decided_by_job(&chunks),
-        vec![("z".to_string(), vec![(0, Some(3.0)), (1, Some(1.0))])]
+        forward[0]
+            .1
+            .iter()
+            .map(|(point, _)| *point)
+            .collect::<Vec<_>>(),
+        [0, 1],
+        "the kept series answers both points, so its pieces were merged"
     );
 }
 
@@ -13496,36 +13564,42 @@ fn a_table_shared_by_queued_results_stays_charged_until_the_last_leaves() {
     assert_eq!(pool.reserved(), 0);
 }
 
-/// `limitk` takes the order a sort below it decided: `sort_desc` puts `{job="z"}` first, so it is
-/// the one `limitk(1, ...)` keeps, although `{job="a"}` sorts first by label.
+/// `limitk` keeps the series its label hash ranks first, not the one a sort below it put first:
+/// `sort_desc` moves `{job="z"}` to the front, and `limitk(1, ...)` keeps the same series above the
+/// sorted input as above the unsorted one.
 #[test]
-fn limitk_keeps_the_order_a_sort_below_it_decided() {
+fn limitk_ignores_the_order_a_sort_below_it_decided() {
     let grid = grid(0, 60_000, 1);
     let schema = evaluated_schema(Arc::clone(&grid));
-    let tree = NativeTree::try_new(vector_op(
-        vector_op(
-            evaluated_input(Arc::clone(&grid)),
-            BoundVectorOp::Sort(SortOrder::Desc),
-        ),
-        BoundVectorOp::LimitK {
-            k: 1.0,
-            group: Grouping::By(Arc::from([])),
-        },
-    ))
-    .unwrap();
-    let mut execution = executor(&tree, pool());
-    for (job, value) in [("a", 1.0), ("z", 2.0)] {
-        execution
-            .push_evaluated(
-                InputId::new(0),
-                evaluated_chunk_of(&schema, named_metric("v", job), 0, vec![Some(value)], true),
-            )
-            .unwrap();
-    }
-    assert_eq!(
-        decided_by_job(&run(&mut execution)),
-        vec![("z".to_string(), vec![(0, Some(2.0))])]
-    );
+    let kept = |sorted: bool| {
+        let input = evaluated_input(Arc::clone(&grid));
+        let input = if sorted {
+            vector_op(input, BoundVectorOp::Sort(SortOrder::Desc))
+        } else {
+            input
+        };
+        let tree = NativeTree::try_new(vector_op(
+            input,
+            BoundVectorOp::LimitK {
+                k: 1.0,
+                group: Grouping::By(Arc::from([])),
+            },
+        ))
+        .unwrap();
+        let mut execution = executor(&tree, pool());
+        for (job, value) in [("a", 1.0), ("z", 2.0)] {
+            execution
+                .push_evaluated(
+                    InputId::new(0),
+                    evaluated_chunk_of(&schema, named_metric("v", job), 0, vec![Some(value)], true),
+                )
+                .unwrap();
+        }
+        decided_by_job(&run(&mut execution))
+    };
+    let unsorted = kept(false);
+    assert_eq!(unsorted.len(), 1, "`limitk(1, ...)` keeps one series");
+    assert_eq!(kept(true), unsorted, "the sort below decided the members");
 }
 
 /// `histogram_quantile` reads a classic histogram from the bucket series that share its labels,
@@ -14294,6 +14368,7 @@ fn partial_final_matches_complete_over_concatenated_input() {
                         output: NativeType::AggregateState(Arc::clone(&state_schema)),
                         source_index: 0,
                         ordering: SeriesOrdering::Contiguous,
+                        time_unit: Default::default(),
                     }),
                     output: NativeType::AggregateState(Arc::clone(&state_schema)),
                 }
@@ -14640,4 +14715,159 @@ fn grid_position_reports_a_timestamp_whose_offset_overflows_and_misses_the_latti
     assert_eq!(0, grid_position(&grid, i64::MIN + 5).unwrap());
     let error = grid_position(&grid, i64::MAX).unwrap_err().to_string();
     assert!(error.contains("is not a point of"), "{error}");
+}
+
+/// While a dynamic scalar is pending, a broadcast, a parameterized map, a parameterized `topk` and
+/// a parameterized histogram function pull their vector input instead of leaving it queued at the
+/// source, where every slice of one allocation is billed that whole allocation.
+#[test]
+fn a_node_waiting_for_a_dynamic_scalar_bills_its_input_allocation_once() {
+    const POINTS: usize = 4096;
+    const SLICES: usize = 32;
+    const LEN: usize = POINTS / SLICES;
+    let grid = grid(0, 1_000, POINTS as u64);
+    let schema = evaluated_schema(Arc::clone(&grid));
+    let vector = || evaluated_input(Arc::clone(&grid));
+    let parameter = || scalar_of(evaluated_input_with_source_index(Arc::clone(&grid), 1));
+    let topk = {
+        let input = vector();
+        NativeNode {
+            output: input.output.clone(),
+            expr: NativeExpr::ParameterizedTopK {
+                input: Box::new(input),
+                op: BoundVectorOp::TopK {
+                    k: 0.0,
+                    top: true,
+                    group: Grouping::By(Arc::from([])),
+                },
+                parameter: Box::new(parameter()),
+            },
+        }
+    };
+    let histogram = {
+        let input = vector();
+        NativeNode {
+            output: input.output.clone(),
+            expr: NativeExpr::ParameterizedHistogram {
+                input: Box::new(input),
+                op: BoundVectorOp::Histogram(HistogramFunction::Quantile(0.0)),
+                parameters: vec![parameter()],
+            },
+        }
+    };
+    let answers = |answer: fn(f64) -> f64| {
+        Some(
+            (0..POINTS)
+                .map(|at| Some(answer(at as f64)))
+                .collect::<Vec<_>>(),
+        )
+    };
+    // `x * scalar(y)`, `clamp_min(x, scalar(y))`, `topk(scalar(y), x)` with `y` = 2, and
+    // `histogram_quantile(scalar(y), x)`, which has no histogram to answer from.
+    let cases = [
+        (
+            scalar_binary(vector(), parameter(), binary_matching(BinaryOp::Mul)),
+            answers(|x| x * 2.0),
+        ),
+        (
+            parameterized(vector(), ParameterizedOp::ClampMin, vec![parameter()]),
+            answers(|x| x.max(2.0)),
+        ),
+        (topk, answers(|x| x)),
+        (histogram, None),
+    ];
+    let values = Float64Array::from_iter_values((0..POINTS).map(|at| at as f64));
+    let allocation = POINTS * std::mem::size_of::<f64>();
+    for (root, expected) in cases {
+        let tree = NativeTree::try_new(root).unwrap();
+        let pool = bounded_pool(64 << 20);
+        let mut execution = executor(&tree, Arc::clone(&pool));
+        let x = execution.state().input_ids(0).next().unwrap();
+        let y = execution.state().input_ids(1).next().unwrap();
+        for slice in 0..SLICES {
+            let chunk = evaluated_array_chunk_of(
+                &schema,
+                named_metric("x", "a"),
+                slice * LEN,
+                values.slice(slice * LEN, LEN),
+                slice + 1 == SLICES,
+            );
+            execution.push_evaluated(x, chunk).unwrap();
+            assert!(execution.next_chunk().unwrap().is_none());
+        }
+        // One slice per queued chunk would hold `SLICES` allocations.
+        assert!(pool.reserved() < 4 * allocation, "{}", pool.reserved());
+        execution
+            .push_evaluated(
+                y,
+                evaluated_chunk_of(
+                    &schema,
+                    named_metric("y", "b"),
+                    0,
+                    vec![Some(2.0); POINTS],
+                    true,
+                ),
+            )
+            .unwrap();
+        let chunks = execution.finish().unwrap();
+        let answered: Vec<Option<f64>> = chunks.iter().flat_map(sample_values).collect();
+        match expected {
+            Some(expected) => assert_eq!(answered, expected),
+            None => assert!(answered.iter().all(Option::is_none), "{answered:?}"),
+        }
+        drop(execution);
+        assert_eq!(pool.reserved(), 0);
+    }
+}
+
+/// `sort(x * scalar(y))` over series in allocations of their own: a held chunk's allocation stops
+/// being billed once the broadcast hands it on, so the input and the sort's copy of the output are
+/// not both billed in full. Billing every held allocation until the last one is out needs about 76
+/// allocations here; the source queue releasing per chunk needed about 43.
+#[test]
+fn a_held_chunk_is_released_as_the_broadcast_hands_it_on() {
+    const SERIES: usize = 32;
+    const POINTS: usize = 1024;
+    let grid = grid(0, 1_000, POINTS as u64);
+    let schema = evaluated_schema(Arc::clone(&grid));
+    let root = vector_op(
+        scalar_binary(
+            evaluated_input(Arc::clone(&grid)),
+            scalar_of(evaluated_input_with_source_index(Arc::clone(&grid), 1)),
+            binary_matching(BinaryOp::Mul),
+        ),
+        BoundVectorOp::Sort(SortOrder::Desc),
+    );
+    let tree = NativeTree::try_new(root).unwrap();
+    let pool = bounded_pool(56 * POINTS * std::mem::size_of::<f64>());
+    let mut execution = executor(&tree, Arc::clone(&pool));
+    let x = execution.state().input_ids(0).next().unwrap();
+    let y = execution.state().input_ids(1).next().unwrap();
+    for series in 0..SERIES {
+        let chunk = evaluated_chunk_of(
+            &schema,
+            named_metric("x", &format!("j{series}")),
+            0,
+            vec![Some(series as f64); POINTS],
+            true,
+        );
+        execution.push_evaluated(x, chunk).unwrap();
+        assert!(execution.next_chunk().unwrap().is_none());
+    }
+    execution
+        .push_evaluated(
+            y,
+            evaluated_chunk_of(
+                &schema,
+                named_metric("y", "b"),
+                0,
+                vec![Some(2.0); POINTS],
+                true,
+            ),
+        )
+        .unwrap();
+    let chunks = execution.finish().unwrap();
+    assert_eq!(chunks.len(), SERIES);
+    drop(execution);
+    assert_eq!(pool.reserved(), 0);
 }

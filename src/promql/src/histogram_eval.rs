@@ -20,7 +20,6 @@
 mod aggregate;
 mod bounds;
 mod classic;
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod float_histogram;
 pub(crate) mod legacy_bridge;
 mod native;

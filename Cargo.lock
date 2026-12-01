@@ -2521,6 +2521,7 @@ dependencies = [
  "common-macro",
  "common-meta",
  "common-query",
+ "common-sketch",
  "common-telemetry",
  "common-time",
  "common-version",
@@ -2901,6 +2902,20 @@ version = "1.4.0-alpha.0"
 dependencies = [
  "serde",
  "strum 0.27.1",
+]
+
+[[package]]
+name = "common-sketch"
+version = "1.4.0-alpha.0"
+dependencies = [
+ "bincode",
+ "common-base",
+ "common-error",
+ "common-macro",
+ "datasketches 0.7.0",
+ "hyperloglogplus",
+ "ref-cast",
+ "snafu 0.8.6",
 ]
 
 [[package]]
@@ -4606,6 +4621,11 @@ name = "datasketches"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c286de4e81ea2590afc24d754e0f83810c566f50a1388fa75ebd57928c0d9745"
+
+[[package]]
+name = "datasketches"
+version = "0.7.0"
+source = "git+https://github.com/apache/datasketches-rust.git?rev=8ea78996c96150d104c50c98617343dd004de178#8ea78996c96150d104c50c98617343dd004de178"
 
 [[package]]
 name = "datatypes"
@@ -15240,7 +15260,7 @@ dependencies = [
  "census",
  "crc32fast",
  "crossbeam-channel",
- "datasketches",
+ "datasketches 0.2.0",
  "downcast-rs",
  "fastdivide",
  "fnv",

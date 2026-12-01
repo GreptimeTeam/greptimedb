@@ -48,7 +48,10 @@ pub(crate) struct SeriesReadRequest {
     pub(crate) projection: Vec<String>,
     pub(crate) table_id: Option<u32>,
     pub(crate) ids: Option<BTreeSet<MetricSeriesId>>,
+    /// Predicates the reader applies to select rows, including when mask caching is disabled.
     pub(crate) filters: Vec<SimpleFilterEvaluator>,
+    /// Original expressions in filter order, used for structural mask-cache identity.
+    pub(crate) filter_exprs: std::sync::Arc<[datafusion::logical_expr::Expr]>,
 }
 
 pub(crate) trait FormatReader: Send + Sync {

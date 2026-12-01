@@ -15,9 +15,9 @@
 //! Partial aggregation: the state one execution partition folds its series into, and the merge
 //! of such states into the final result.
 //!
-//! A merge reassociates a serial fold, so results can differ from
-//! [`aggregate_float`](crate::aggregate::aggregate_float) by rounding, and an overflow of finite
-//! values can move: a serial `sum` of `[1e308, 1e308, -1e308]` is `+Inf`, while the merge of
+//! A merge reassociates a serial fold, so results can differ from a serial
+//! [`FloatAggregator`](crate::aggregate::FloatAggregator) fold by rounding, and an overflow of
+//! finite values can move: a serial `sum` of `[1e308, 1e308, -1e308]` is `+Inf`, while the merge of
 //! `[1e308]` and `[1e308, -1e308]` is finite. `stddev`/`stdvar` differ more for nearly equal
 //! samples, since Prometheus' uncompensated Welford update rounds the mean on every sample: for
 //! `[1e16]` and `[1e16 + 2]` Prometheus gives a variance of 2 and the merge the exact 1. Where the
@@ -25,7 +25,6 @@
 //! the one merged first.
 
 use std::collections::btree_map::Entry as BTreeEntry;
-use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::mem::size_of;
 use std::sync::Arc;
@@ -36,17 +35,16 @@ use datatypes::series::SeriesLabels;
 use datatypes::series::aggregate_state::{
     AggregateStateKind, HistogramState, StateComponent, StateFieldsBatch, StatePayload, StateSeries,
 };
-use datatypes::series::samples::{SampleRef, Series, SeriesSchema};
+use datatypes::series::samples::{Series, SeriesSchema};
 use datatypes::series::time::{GridSpan, TimeAxis};
 
 use crate::aggregate::{
-    AggregateOp, BLOCK_POINTS, Counts, FloatAggregator, FloatState, Group, HistogramAccumulator,
-    HistogramEvidence, LabelKey, accumulator_bytes, block_bytes, btree_backing_bytes, count_series,
+    AggregateOp, BLOCK_POINTS, FloatAggregator, FloatState, Group, HistogramAccumulator,
+    HistogramEvidence, LabelKey, accumulator_bytes, block_bytes, btree_backing_bytes,
     evidence_summary, finish_groups, finish_groups_budgeted, hash_map_backing_bytes,
     histogram_backing_bytes, label_key, metric_bytes, next_hash_capacity, state_seen,
 };
 use crate::functions::kahan_inc;
-use crate::map::validate_float_series;
 
 /// A component of [`AccumulatorState`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,11 +99,13 @@ pub struct StateRow {
 
 impl FloatAggregator {
     /// The state folded so far, for merging with other partitions.
-    pub fn finish_partial(self) -> Result<PartialAggregate> {
+    #[cfg(test)]
+    pub(crate) fn finish_partial(self) -> Result<PartialAggregate> {
         self.finish_partial_inner()
     }
 
-    /// [`Self::finish_partial`], admitting the exported groups before building them.
+    /// The state folded so far, for merging with other partitions, admitting the exported groups
+    /// before building them.
     pub(crate) fn finish_partial_budgeted(
         self,
         mut budget: impl FnMut(usize) -> Result<()>,
@@ -1023,10 +1023,18 @@ fn add_compensated(this: (f64, f64), other: (f64, f64)) -> (f64, f64) {
 
 /// Merges `count_values` results of several partitions: series with one label set (value label
 /// included) add their counts per point and field.
-pub fn merge_count_values(
+#[cfg(test)]
+pub(crate) fn merge_count_values(
     schema: &Arc<SeriesSchema>,
     partials: impl IntoIterator<Item = Series>,
 ) -> Result<Vec<Series>> {
+    use std::collections::hash_map::Entry;
+
+    use datatypes::series::samples::SampleRef;
+
+    use crate::aggregate::{Counts, count_series};
+    use crate::map::validate_float_series;
+
     let width = schema.fields.len();
     let mut group_index: HashMap<LabelKey, usize> = HashMap::new();
     let mut groups: Counts = Vec::new();
@@ -1060,7 +1068,7 @@ mod tests {
     use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
     use datafusion::arrow::datatypes::{DataType, Field};
     use datatypes::series::aggregate_state::{AggregateStateSchema, StateComponent};
-    use datatypes::series::samples::FieldSpec;
+    use datatypes::series::samples::{FieldSpec, SampleRef};
     use datatypes::series::time::{EvalGrid, GridRange, GridSpec, TimeAxis};
 
     fn fields_batch() -> StateFieldsBatch {

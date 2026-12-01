@@ -52,7 +52,7 @@ use table::table_name::TableName;
 use crate::dist_plan::PredicateExtractor;
 use crate::dist_plan::merge_scan::{MergeScanExec, MergeScanLogicalPlan};
 use crate::dist_plan::merge_sort::{MergeSortExec, MergeSortLogicalPlan};
-use crate::dist_plan::region_pruner::ConstraintPruner;
+use crate::dist_plan::region_pruner::{ConstraintPruner, partition_comparison_matches};
 use crate::error::{CatalogSnafu, PartitionRuleManagerSnafu, TableNotFoundSnafu};
 use crate::optimizer::expr_depth;
 use crate::region_query::RegionQueryHandlerRef;
@@ -602,16 +602,7 @@ fn simplify_metric_partition_expr(
             if !matches!(bound, Value::Null) && known.data_type() != bound.data_type() {
                 return None;
             }
-            let ordering = known.cmp(&bound);
-            let matches = match op {
-                RestrictedOp::Eq => ordering.is_eq(),
-                RestrictedOp::NotEq => !ordering.is_eq(),
-                RestrictedOp::Lt => ordering.is_lt(),
-                RestrictedOp::LtEq => ordering.is_le(),
-                RestrictedOp::Gt => ordering.is_gt(),
-                RestrictedOp::GtEq => ordering.is_ge(),
-                RestrictedOp::And | RestrictedOp::Or => return None,
-            };
+            let matches = partition_comparison_matches(&op, known.cmp(&bound))?;
             Some(Constant(matches))
         }
         _ => None,

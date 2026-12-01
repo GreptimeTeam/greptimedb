@@ -186,6 +186,7 @@ async fn test_batch_catchup_with_format(factory: Option<LogStoreFactory>, flat_f
                     metadata_entry_id: None,
                     checkpoint: None,
                     source_node_id: None,
+                    candidate_lease_id: None,
                 },
             )
         })
@@ -233,6 +234,7 @@ async fn test_batch_catchup_err_with_format(factory: Option<LogStoreFactory>, fl
                     metadata_entry_id: None,
                     checkpoint: None,
                     source_node_id: None,
+                    candidate_lease_id: None,
                 },
             )
         })

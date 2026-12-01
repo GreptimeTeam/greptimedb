@@ -23,6 +23,7 @@ use common_base::Plugins;
 use common_catalog::consts::{MIN_USER_FLOW_ID, MIN_USER_TABLE_ID};
 use common_event_recorder::{DEFAULT_COMPACTION_TIME_WINDOW, EventRecorderImpl, EventRecorderRef};
 use common_meta::affinity::{AffinityFallback, AffinityRef, NoopAffinity};
+use common_meta::cache_invalidator::CacheInvalidatorRef;
 use common_meta::cluster::Role;
 use common_meta::ddl::flow_meta::FlowMetadataAllocator;
 use common_meta::ddl::table_meta::{TableMetadataAllocator, TableMetadataAllocatorRef};
@@ -35,17 +36,17 @@ use common_meta::ddl_manager::{
 use common_meta::distributed_time_constants::{
     DistributedTimeConstants, default_distributed_time_constants,
 };
-use common_meta::key::TableMetadataManager;
 use common_meta::key::flow::FlowMetadataManager;
 use common_meta::key::flow::flow_state::FlowStateManager;
 use common_meta::key::runtime_switch::{RuntimeSwitchManager, RuntimeSwitchManagerRef};
+use common_meta::key::{TableMetadataManager, TableMetadataManagerRef};
 use common_meta::kv_backend::memory::MemoryKvBackend;
 use common_meta::kv_backend::{KvBackendRef, ResettableKvBackendRef};
 use common_meta::node_expiry_listener::NodeExpiryListener;
 use common_meta::node_manager::NodeManagerRef;
 use common_meta::peer::PeerDiscoveryRef;
 use common_meta::reconciliation::manager::ReconciliationManager;
-use common_meta::region_keeper::MemoryRegionKeeper;
+use common_meta::region_keeper::{MemoryRegionKeeper, MemoryRegionKeeperRef};
 use common_meta::region_registry::LeaderRegionRegistry;
 use common_meta::sequence::SequenceBuilder;
 use common_meta::state_store::KvStateStore;
@@ -424,8 +425,7 @@ impl MetasrvBuilder {
             (Arc::new(NoopRegionFailureDetectorControl) as _, None as _)
         };
 
-        // region migration manager
-        let region_migration_manager = Arc::new(RegionMigrationManager::new(
+        let region_migration_manager = RegionMigrationManager::new(
             procedure_manager.clone(),
             DefaultContextFactory::new(
                 in_memory.clone(),
@@ -436,7 +436,27 @@ impl MetasrvBuilder {
                 options.grpc.server_addr.clone(),
                 cache_invalidator.clone(),
             ),
-        ));
+        );
+        let region_migration_manager = if let Some(configurator) = plugins
+            .as_ref()
+            .and_then(|plugins| plugins.get::<RegionMigrationManagerConfiguratorRef>())
+        {
+            configurator.configure(
+                region_migration_manager,
+                RegionMigrationManagerConfigureContext {
+                    procedure_manager: procedure_manager.clone(),
+                    table_metadata_manager: table_metadata_manager.clone(),
+                    memory_region_keeper: memory_region_keeper.clone(),
+                    mailbox: mailbox.clone(),
+                    server_addr: options.grpc.server_addr.clone(),
+                    cache_invalidator: cache_invalidator.clone(),
+                    meta_peer_client: meta_peer_client.clone(),
+                },
+            )?
+        } else {
+            region_migration_manager
+        };
+        let region_migration_manager = Arc::new(region_migration_manager);
         region_migration_manager.try_start()?;
 
         let drain_datanode_manager = Arc::new(DrainDatanodeManager::new(
@@ -731,7 +751,7 @@ impl MetasrvBuilder {
                 enable_telemetry,
             )
             .await,
-            plugins: plugins.unwrap_or_else(Plugins::default),
+            plugins: plugins.unwrap_or_default(),
             memory_region_keeper,
             region_migration_manager,
             drain_datanode_manager,
@@ -809,6 +829,29 @@ impl Default for MetasrvBuilder {
     }
 }
 
+/// Configures migration extensions before their procedure loaders are started.
+pub trait RegionMigrationManagerConfigurator: Send + Sync {
+    /// Installs migration factories and their recovery loaders before startup.
+    fn configure(
+        &self,
+        manager: RegionMigrationManager,
+        context: RegionMigrationManagerConfigureContext,
+    ) -> Result<RegionMigrationManager>;
+}
+
+pub type RegionMigrationManagerConfiguratorRef = Arc<dyn RegionMigrationManagerConfigurator>;
+
+/// Shared runtime dependencies available while assembling migration extensions.
+pub struct RegionMigrationManagerConfigureContext {
+    pub procedure_manager: ProcedureManagerRef,
+    pub table_metadata_manager: TableMetadataManagerRef,
+    pub memory_region_keeper: MemoryRegionKeeperRef,
+    pub mailbox: MailboxRef,
+    pub server_addr: String,
+    pub cache_invalidator: CacheInvalidatorRef,
+    pub meta_peer_client: MetaPeerClientRef,
+}
+
 /// The context for [`DdlManagerConfiguratorRef`].
 pub struct DdlManagerConfigureContext {
     pub kv_backend: KvBackendRef,
@@ -831,6 +874,49 @@ mod tests {
             Err(error::Error::InvalidArguments { err_msg, .. })
                 if err_msg == "A metasrv user provider requires a permission checker"
         ));
+    }
+
+    #[tokio::test]
+    async fn test_migration_factory_is_resolved_during_construction() {
+        use crate::procedure::region_migration::test_util::TestRegionFollowerMigrationProcedureFactory;
+        struct Configurator;
+        impl RegionMigrationManagerConfigurator for Configurator {
+            fn configure(
+                &self,
+                manager: RegionMigrationManager,
+                _context: RegionMigrationManagerConfigureContext,
+            ) -> Result<RegionMigrationManager> {
+                let factory = Arc::new(TestRegionFollowerMigrationProcedureFactory::default());
+                Ok(manager.with_follower_migration_factory(factory))
+            }
+        }
+        for installed in [false, true] {
+            let plugins = Plugins::default();
+            if installed {
+                plugins.insert::<RegionMigrationManagerConfiguratorRef>(Arc::new(Configurator));
+            }
+            let metasrv = MetasrvBuilder::new()
+                .plugins(plugins.clone())
+                .build()
+                .await
+                .unwrap();
+            assert_eq!(
+                installed,
+                metasrv
+                    .region_migration_manager()
+                    .supports_follower_migration()
+            );
+            // Runtime registry changes do not alter an assembled manager's dependencies.
+            if !installed {
+                plugins.insert::<RegionMigrationManagerConfiguratorRef>(Arc::new(Configurator));
+            }
+            assert_eq!(
+                installed,
+                metasrv
+                    .region_migration_manager()
+                    .supports_follower_migration()
+            );
+        }
     }
 
     #[cfg(feature = "enterprise")]

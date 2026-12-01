@@ -1718,6 +1718,16 @@ impl ManifestContext {
         self.manifest_manager.read().await.has_update().await
     }
 
+    /// Returns the latest manifest version in storage, at least the installed one. The listing
+    /// runs without the manifest lock, so it does not hold up commits or a stop.
+    pub(crate) async fn latest_stored_version(&self) -> Result<ManifestVersion> {
+        let (store, installed) = {
+            let manager = self.manifest_manager.read().await;
+            (manager.store(), manager.last_version())
+        };
+        store.latest_version(installed).await
+    }
+
     /// Waits for the in-flight checkpoint of a stopped manager. A stopped manager starts no
     /// checkpoint, so this instance no longer writes the manifest directory afterwards.
     ///

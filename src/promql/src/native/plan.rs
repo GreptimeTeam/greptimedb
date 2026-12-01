@@ -41,6 +41,7 @@ use crate::map::MathOp;
 use crate::map_label::LabelRewrite;
 use crate::map_time::DateFunction;
 use crate::range_eval::{RangeFunction, RangeWindow, fold_offset};
+use crate::raw_time::RawTimeUnit;
 use crate::select::SortOrder;
 use crate::vector_match::{
     BinaryMatching, BinaryOp, Cardinality, FillValues, MatchingLabels, SetOp,
@@ -652,6 +653,13 @@ pub struct BoundInput {
     /// The ordering the input guarantees; an instant selection and a window reject an interleaved
     /// one.
     pub ordering: SeriesOrdering,
+    /// The unit of the timestamps a raw input hands over. Evaluated and state inputs are on a
+    /// millisecond grid.
+    ///
+    /// Not part of the tree's encoding: `FusedSeries` carries the units beside the tree, so a tree
+    /// encoded before the unit existed still decodes.
+    #[serde(skip)]
+    pub time_unit: RawTimeUnit,
 }
 
 /// A constant scalar. Varying scalars ([`NativeExpr::EvalTime`], [`NativeExpr::ScalarOf`], a
@@ -831,7 +839,7 @@ pub struct BoundAggregate {
 pub enum BoundVectorOp {
     /// `topk` (`top`) or `bottomk`: the `k` largest or smallest values of each group.
     TopK { k: f64, top: bool, group: Grouping },
-    /// `limitk`: the first `k` series of each group that hold a sample, in input order.
+    /// `limitk`: the `k` series of each group that hold a sample and rank first by label hash.
     LimitK { k: f64, group: Grouping },
     /// `limit_ratio`: the series whose label hash falls in the ratio; it keeps whole series, so it
     /// has no grouping.
@@ -1092,6 +1100,51 @@ impl NativeNode {
                 .children()
                 .into_iter()
                 .any(|child| child.any(predicate))
+    }
+
+    /// This node with the time unit of every input leaf set to `units[source_index]`; a leaf whose
+    /// index `units` does not reach keeps its unit.
+    pub fn with_input_time_units(&self, units: &[RawTimeUnit]) -> NativeNode {
+        let expr = match &self.expr {
+            NativeExpr::Input(input) => NativeExpr::Input(BoundInput {
+                time_unit: units
+                    .get(input.source_index)
+                    .copied()
+                    .unwrap_or(input.time_unit),
+                ..input.clone()
+            }),
+            expr => expr.with_children(
+                expr.children()
+                    .into_iter()
+                    .map(|child| child.with_input_time_units(units))
+                    .collect(),
+            ),
+        };
+        NativeNode {
+            expr,
+            output: self.output.clone(),
+        }
+    }
+
+    /// This node with the time units of its input leaves taken from `units` in [`Self::inputs`]
+    /// order; a leaf `units` does not reach keeps its unit.
+    pub fn with_leaf_time_units(&self, units: &mut dyn Iterator<Item = RawTimeUnit>) -> NativeNode {
+        let expr = match &self.expr {
+            NativeExpr::Input(input) => NativeExpr::Input(BoundInput {
+                time_unit: units.next().unwrap_or(input.time_unit),
+                ..input.clone()
+            }),
+            expr => expr.with_children(
+                expr.children()
+                    .into_iter()
+                    .map(|child| child.with_leaf_time_units(units))
+                    .collect(),
+            ),
+        };
+        NativeNode {
+            expr,
+            output: self.output.clone(),
+        }
     }
 
     /// The input leaves below this node in evaluation order, one entry per leaf.

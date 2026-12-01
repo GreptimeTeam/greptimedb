@@ -20,7 +20,9 @@ pub(crate) mod state;
 #[cfg(test)]
 mod tests;
 
-pub use state::{AccumulatorState, FloatMerger, PartialAggregate, StateField, merge_count_values};
+#[cfg(test)]
+pub(crate) use state::merge_count_values;
+pub use state::{AccumulatorState, FloatMerger, PartialAggregate, StateField};
 
 use std::cmp::Reverse;
 use std::collections::hash_map::Entry;
@@ -66,20 +68,8 @@ pub enum Grouping<'a> {
     Without(&'a [&'a str]),
 }
 
-/// Aggregates each field at each absolute evaluation instant.
-///
-/// Each field is aggregated independently; an output row exists where any field has a value,
-/// and a field without input values at that row is null. Ordinary NaNs count as values.
-///
-/// Inputs are folded in slice order. Prometheus folds them in storage postings order, and the
-/// compensated `sum`/`avg` depend on that order in the last bits, so callers must keep it.
-/// Groups are returned in the order their first input appears, as in Prometheus: a nested
-/// aggregation folds them in that order.
-///
-/// Inputs must be evaluated series on the schema's grid. `sum` and `avg` fold histogram samples,
-/// `count` and `group` count them, and the other operations skip them. `by` naming a value field is
-/// rejected.
-pub fn aggregate_float(
+#[cfg(test)]
+pub(crate) fn aggregate_float(
     schema: &Arc<SeriesSchema>,
     input: &[Series],
     op: AggregateOp,
@@ -92,8 +82,19 @@ pub fn aggregate_float(
     aggregator.finish()
 }
 
-/// [`aggregate_float`] fed one series at a time, in arrival order. Owns its grouping labels, so it
-/// can live in a stream's state.
+/// Aggregates each field at each absolute evaluation instant.
+///
+/// Each field is aggregated independently; an output row exists where any field has a value,
+/// and a field without input values at that row is null. Ordinary NaNs count as values.
+///
+/// Series are fed one at a time and folded in arrival order. Prometheus folds them in storage
+/// postings order, and the compensated `sum`/`avg` depend on that order in the last bits, so
+/// callers must keep it. Groups are returned in the order their first input appears, as in
+/// Prometheus: a nested aggregation folds them in that order.
+///
+/// Inputs must be evaluated series on the schema's grid. `sum` and `avg` fold histogram samples,
+/// `count` and `group` count them, and the other operations skip them. `by` naming a value field is
+/// rejected. Owns its grouping labels, so it can live in a stream's state.
 pub struct FloatAggregator {
     schema: Arc<SeriesSchema>,
     op: AggregateOp,
@@ -161,7 +162,8 @@ pub(crate) fn validate_aggregate_series<'a>(
 }
 
 impl FloatAggregator {
-    pub fn try_new(
+    #[cfg(test)]
+    pub(crate) fn try_new(
         schema: &Arc<SeriesSchema>,
         op: AggregateOp,
         grouping: Grouping<'_>,
@@ -213,7 +215,8 @@ impl FloatAggregator {
     ///
     /// A budget refusal in [`Self::update_budgeted`] can leave the state half folded, with no
     /// rollback; the caller must drop the aggregator after one.
-    pub fn update(&mut self, series: &Series) -> Result<()> {
+    #[cfg(test)]
+    pub(crate) fn update(&mut self, series: &Series) -> Result<()> {
         self.update_budgeted(series, |_| Ok(()))
     }
 
@@ -399,7 +402,8 @@ impl FloatAggregator {
     }
 
     /// The result of every group, in the order the groups first appeared.
-    pub fn finish(self) -> Result<Vec<Series>> {
+    #[cfg(test)]
+    pub(crate) fn finish(self) -> Result<Vec<Series>> {
         self.finish_budgeted(|_| Ok(()))
     }
 
