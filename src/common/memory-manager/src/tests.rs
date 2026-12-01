@@ -99,6 +99,47 @@ async fn test_unqueued_admission_wakes_on_fifo_cancellation() {
     );
 }
 
+#[tokio::test]
+async fn test_unqueued_admission_counts_rejection_not_wait_probes() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone, Default)]
+    struct Rejections(Arc<AtomicUsize>);
+
+    impl crate::MemoryMetrics for Rejections {
+        fn set_limit(&self, _: i64) {}
+        fn set_in_use(&self, _: i64) {}
+        fn inc_exhausted(&self, _: &str) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let unit = PERMIT_GRANULARITY_BYTES;
+    let rejections = Rejections::default();
+    let manager = MemoryManager::new(2 * unit, rejections.clone());
+    let first = manager.try_acquire(unit).unwrap();
+    let second = manager.try_acquire(unit).unwrap();
+    let admission = manager.acquire_unqueued_with_policy(2 * unit, Default::default());
+    tokio::pin!(admission);
+    for held in [first, second] {
+        tokio::select! { biased;
+            _ = &mut admission => panic!("not enough permits yet"),
+            _ = std::future::ready(()) => (),
+        }
+        drop(held);
+    }
+    let _grant = admission.await.unwrap();
+    assert_eq!(rejections.0.load(Ordering::Relaxed), 0);
+    assert!(
+        manager
+            .acquire_unqueued_with_policy(unit, crate::OnExhaustedPolicy::Fail)
+            .await
+            .is_err()
+    );
+    assert_eq!(rejections.0.load(Ordering::Relaxed), 1);
+}
+
 #[test]
 fn test_request_additional_success() {
     let limit = 10 * PERMIT_GRANULARITY_BYTES; // 10MB limit

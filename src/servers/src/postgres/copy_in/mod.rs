@@ -1721,7 +1721,22 @@ mod tests {
 
     #[tokio::test]
     async fn test_waiting_http_body_leaves_headroom_for_copy() {
-        use axum::{Router, body::Body, http::Request, middleware, routing::post};
+        waiting_body_leaves_headroom_for_copy(true).await;
+    }
+
+    #[tokio::test]
+    async fn test_waiting_chunked_body_leaves_headroom_for_copy() {
+        waiting_body_leaves_headroom_for_copy(false).await;
+    }
+
+    async fn waiting_body_leaves_headroom_for_copy(with_content_length: bool) {
+        use axum::{
+            Router,
+            body::{Body, Bytes},
+            http::Request,
+            middleware,
+            routing::post,
+        };
         use tower::ServiceExt;
 
         let limiter = ServerMemoryLimiter::new(32 << 20, Default::default());
@@ -1730,19 +1745,32 @@ mod tests {
             .acquire(limiter.available_bytes() - 2048)
             .await
             .unwrap();
-        let app =
-            Router::new()
-                .route("/", post(|| async {}))
-                .layer(middleware::from_fn_with_state(
-                    limiter.clone(),
-                    crate::http::memory_limit_middleware,
-                ));
-        let req = Request::post("/")
-            .header("content-length", 3072)
-            .body(Body::from(vec![0; 3072]))
+        let app = Router::new()
+            .route(
+                "/",
+                post(|body: Bytes| async move { assert_eq!(body.len(), 3072) }),
+            )
+            .layer(middleware::from_fn_with_state(
+                limiter.clone(),
+                crate::http::memory_limit_middleware,
+            ));
+        let mut req = Request::post("/");
+        if with_content_length {
+            req = req.header("content-length", 3072);
+        }
+        let frames = [Bytes::new(), Bytes::from(vec![0; 3072])];
+        let req = req
+            .body(Body::from_stream(futures::stream::iter(
+                frames.map(Ok::<_, std::convert::Infallible>),
+            )))
             .unwrap();
         let mut http = Box::pin(app.oneshot(req));
         assert!(futures::poll!(&mut http).is_pending());
+        assert_eq!(
+            limiter.available_bytes(),
+            2048,
+            "waiting HTTP admission must leave the COPY headroom available"
+        );
         let (inserts, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let handler = TestInsert {
             limiter: limiter.clone(),

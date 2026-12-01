@@ -80,6 +80,11 @@ impl ServerMemoryLimiter {
         self.manager.available_bytes()
     }
 
+    /// Fast path for a caller that will attempt admission on a miss.
+    pub(crate) fn probe(&self, bytes: u64) -> Option<MemoryGuard<RequestMemoryMetrics>> {
+        self.manager.probe(bytes)
+    }
+
     /// Try to acquire memory without waiting.
     pub fn try_acquire(&self, bytes: u64) -> Option<MemoryGuard<RequestMemoryMetrics>> {
         self.manager.try_acquire(bytes)

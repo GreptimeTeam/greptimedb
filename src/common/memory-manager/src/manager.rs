@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use snafu::ensure;
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, TryAcquireError};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::error::{
     MemoryAcquireTimeoutSnafu, MemoryLimitExceededSnafu, MemorySemaphoreClosedSnafu, Result,
@@ -157,6 +157,18 @@ impl<M: MemoryMetrics> MemoryManager<M> {
 
     /// Tries to acquire memory. Returns Some(guard) on success, None if insufficient.
     pub fn try_acquire(&self, bytes: u64) -> Option<MemoryGuard<M>> {
+        let grant = self.probe(bytes);
+        if grant.is_none()
+            && let MemoryQuotaState::Limited(quota) = &self.quota
+        {
+            quota.metrics.inc_exhausted("try_acquire");
+        }
+        grant
+    }
+
+    /// Tries to acquire immediately, without recording a rejection on a miss.
+    /// Use for speculative checks when the caller can still wait for a grant.
+    pub fn probe(&self, bytes: u64) -> Option<MemoryGuard<M>> {
         match &self.quota {
             MemoryQuotaState::Unlimited(quota) => {
                 Some(MemoryGuard::unlimited(quota.clone(), bytes))
@@ -164,16 +176,13 @@ impl<M: MemoryMetrics> MemoryManager<M> {
             MemoryQuotaState::Limited(quota) => {
                 let permits = quota.bytes_to_permits(bytes);
 
-                match quota.semaphore.clone().try_acquire_many_owned(permits) {
-                    Ok(permit) => {
-                        quota.update_in_use_metric();
-                        Some(MemoryGuard::limited(quota.clone(), permit))
-                    }
-                    Err(TryAcquireError::NoPermits) | Err(TryAcquireError::Closed) => {
-                        quota.metrics.inc_exhausted("try_acquire");
-                        None
-                    }
-                }
+                let permit = quota
+                    .semaphore
+                    .clone()
+                    .try_acquire_many_owned(permits)
+                    .ok()?;
+                quota.update_in_use_metric();
+                Some(MemoryGuard::limited(quota.clone(), permit))
             }
         }
     }
@@ -197,7 +206,7 @@ impl<M: MemoryMetrics> MemoryManager<M> {
                 limit_bytes: self.limit_bytes()
             }
         );
-        if let Some(guard) = self.try_acquire(bytes) {
+        if let Some(guard) = self.probe(bytes) {
             return Ok(guard);
         }
         let notify = quota.released.get_or_init(Notify::new);
@@ -206,7 +215,7 @@ impl<M: MemoryMetrics> MemoryManager<M> {
                 // Register before checking: notify_waiters also wakes Notified
                 // futures created before the notification but not yet polled.
                 let released = notify.notified();
-                if let Some(guard) = self.try_acquire(bytes) {
+                if let Some(guard) = self.probe(bytes) {
                     return guard;
                 }
                 released.await;
