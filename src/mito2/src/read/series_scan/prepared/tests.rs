@@ -669,16 +669,17 @@ async fn visibility_uses_named_columns_and_region_time_unit(
 }
 
 #[test]
-fn prefilter_distinguishes_a_tag_name_from_a_compound_predicate() {
+fn prefilter_distinguishes_colliding_debug_strings() {
     use datatypes::arrow::datatypes::{DataType, Field};
-    let tag = "x IS NULL OR x";
-    let schema = Schema::new(vec![
-        Field::new("x", DataType::Utf8, true),
-        Field::new(tag, DataType::Utf8, true),
-    ]);
-    let left = col("x").is_null().or(col("x").is_null());
-    let right = Expr::Column(datafusion_common::Column::from_name(tag)).is_null();
-    assert_eq!(left.to_string(), right.to_string());
+    let schema = Schema::new(vec![Field::new("x", DataType::Utf8, true)]);
+    let predicate = |a: &str, b: &str| col("x").eq(lit(a)).or(col("x").eq(lit(b)));
+    // UTF-8 literals can contain the punctuation separating two Debug operands.
+    let template = format!("{:?}", predicate("FIRST", "LAST"));
+    let (_, suffix) = template.split_once("FIRST").unwrap();
+    let (separator, _) = suffix.split_once("LAST").unwrap();
+    let left = predicate(&format!("a{separator}b"), "c");
+    let right = predicate("a", &format!("b{separator}c"));
+    assert_eq!(format!("{left:?}"), format!("{right:?}"));
     let (left, accepted_left) = series_read_request(&schema, &[&left]);
     let (right, accepted_right) = series_read_request(&schema, &[&right]);
     assert_eq!((accepted_left, accepted_right), (vec![true], vec![true]));

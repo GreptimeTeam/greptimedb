@@ -24,6 +24,7 @@ use bytes::Bytes;
 use common_base::range_read::RangeReader;
 use common_cache::paged::{PageFetchStats, PagedCache};
 
+use crate::cache::columnar::MetadataPart;
 use crate::metrics;
 use crate::sst::file::RegionFileId;
 
@@ -59,8 +60,7 @@ pub(crate) const MAX_PAGE_SIZE: u64 = u32::MAX as u64
 enum PageFile {
     Parquet(RegionFileId),
     Narthex {
-        generation: store_api::storage::FileId,
-        part_id: u32,
+        part: MetadataPart,
         start: u64,
         end: u64,
     },
@@ -151,16 +151,14 @@ impl ParquetPageCache {
     pub(crate) async fn fetch_narthex<R: RangeReader + 'static>(
         &self,
         pool: &common_cache::LoadPool,
-        generation: store_api::storage::FileId,
-        part_id: u32,
+        part: MetadataPart,
         area: Range<u64>,
         ranges: &[Range<u64>],
         reader: Arc<R>,
     ) -> Result<(Vec<Bytes>, PageFetchStats), Arc<io::Error>> {
         let size = area.end - area.start;
         let key = PageFile::Narthex {
-            generation,
-            part_id,
+            part,
             start: area.start,
             end: area.end,
         };
@@ -282,8 +280,11 @@ mod tests {
             let (_, stats) = cache
                 .fetch_narthex(
                     &pool,
-                    id,
-                    part,
+                    MetadataPart {
+                        generation: id,
+                        part_id: part,
+                        samples_location: None,
+                    },
                     area,
                     std::slice::from_ref(&(0..2)),
                     reader.clone(),

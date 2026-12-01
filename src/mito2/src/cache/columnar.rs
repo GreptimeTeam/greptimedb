@@ -31,8 +31,9 @@ use crate::metrics::{CACHE_HIT, CACHE_MISS};
 use crate::series_index::columnar as series;
 use crate::series_index::samples;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct MetadataPart {
+    pub(crate) samples_location: Option<(store_api::storage::RegionId, Arc<str>)>,
     pub(crate) generation: FileId,
     pub(crate) part_id: u32,
 }
@@ -264,8 +265,7 @@ impl ObjectReader {
 pub(crate) struct PartArea {
     pub(crate) reader: ObjectReader,
     cache: Option<MetadataCache>,
-    generation: FileId,
-    part_id: u32,
+    part: MetadataPart,
     bounds: std::ops::Range<u64>,
 }
 
@@ -273,16 +273,14 @@ impl PartArea {
     pub(crate) fn new(
         mut reader: ObjectReader,
         cache: Option<MetadataCache>,
-        generation: FileId,
-        part_id: u32,
+        part: MetadataPart,
         bounds: std::ops::Range<u64>,
     ) -> Self {
         reader.refill_on_read = true;
         Self {
             reader,
             cache,
-            generation,
-            part_id,
+            part,
             bounds,
         }
     }
@@ -295,9 +293,9 @@ impl PartArea {
         let context = self.cache.as_ref()?;
         let manager = context.memory.as_ref()?;
         manager.prefilter_result_cache.as_ref()?;
-        let mut key = PrefilterKey::new(self.generation, 0, None, 0, Default::default());
+        let mut key = PrefilterKey::new(self.part.generation, 0, None, 0, Default::default());
         key.narthex_block = Some(NarthexPrefilterBlock {
-            part_id: self.part_id,
+            part_id: self.part.part_id,
             offset: block_offset,
             predicates: exprs.clone(),
         });
@@ -347,8 +345,7 @@ impl PartArea {
         pages
             .fetch_narthex(
                 manager.narthex_load_pool(),
-                self.generation,
-                self.part_id,
+                self.part.clone(),
                 self.bounds.clone(),
                 &relative,
                 reader,
@@ -500,6 +497,7 @@ mod tests {
             let value = load(
                 Some(&cache),
                 MetadataIdentity::SamplesDirectory(MetadataPart {
+                    samples_location: None,
                     generation,
                     part_id: 0,
                 }),
@@ -535,6 +533,7 @@ mod tests {
             load(
                 Some(&cache),
                 MetadataIdentity::SamplesDirectory(MetadataPart {
+                    samples_location: None,
                     generation,
                     part_id: 0,
                 }),
@@ -568,6 +567,7 @@ mod tests {
         let mut first = Box::pin(load(
             Some(&cache),
             MetadataIdentity::SamplesDirectory(MetadataPart {
+                samples_location: None,
                 generation,
                 part_id: 0,
             }),
@@ -579,6 +579,7 @@ mod tests {
         let mut second = Box::pin(load(
             Some(&cache),
             MetadataIdentity::SamplesDirectory(MetadataPart {
+                samples_location: None,
                 generation,
                 part_id: 0,
             }),

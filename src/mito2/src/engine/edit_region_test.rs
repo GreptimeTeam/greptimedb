@@ -485,6 +485,34 @@ async fn narthex_import_preloads_all_parts_from_the_physical_owner() {
             .await
             .unwrap();
     }
+    // An edit arriving at capacity still publishes. Its optional preload must not
+    // become the first download observed by the listener after capacity returns.
+    let manager = engine.cache_manager();
+    let cache = manager.write_cache().unwrap();
+    let slots: Vec<_> = std::iter::from_fn(|| cache.reserve_edit_preload()).collect();
+    let mut skipped = file.clone();
+    skipped.file_id = FileId::random();
+    for (_, object) in
+        IndexKey::narthex_objects(&skipped, &region.access_layer.build_region_dir(owner))
+    {
+        region
+            .access_layer
+            .object_store()
+            .write(&object.path, vec![0u8; object.file_size as usize])
+            .await
+            .unwrap();
+    }
+    engine
+        .edit_region(
+            target,
+            RegionEdit {
+                files_to_add: vec![skipped],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    drop(slots);
     let id = file.file_id;
     engine
         .edit_region(

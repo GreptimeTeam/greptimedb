@@ -364,11 +364,11 @@ impl ColumnarReader {
                 let timer = metrics.timer("columnar_series_metadata_wall");
                 let path = manifest.part_path(part.part_id);
                 let size = part.file_size;
-                let object = MetadataPart { generation: manifest.generation, part_id: part.part_id };
+                let object = MetadataPart { samples_location: None, generation: manifest.generation, part_id: part.part_id };
                 let reader = ObjectReader::open(cache.as_ref(), Some(&handle), crate::cache::file_cache::FileType::Series(Some(part.part_id)), &store, &path, size).await?;
                 let framing_reader = reader.clone();
                 let expected = (part.first, part.last);
-                let trailer = metadata_cache::load(cache.as_ref(), MetadataIdentity::SeriesTrailer(object), |_| std::mem::size_of::<Trailer>(), move || async move {
+                let trailer = metadata_cache::load(cache.as_ref(), MetadataIdentity::SeriesTrailer(object.clone()), |_| std::mem::size_of::<Trailer>(), move || async move {
                     let framing = framing_reader.fetch(vec![0..metadata::HEADER_SIZE, size-metadata::TRAILER_SIZE..size]).await.context(OpenDalSnafu)?;
                     require(
                         framing.len() == 2
@@ -381,8 +381,8 @@ impl ColumnarReader {
                     require((trailer.root.first, trailer.root.last) == expected, "series part/root bounds mismatch")?;
                     Ok(trailer)
                 }).await?;
-                let area = PartArea::new(reader.clone(), cache.clone(), manifest.generation, part.part_id, metadata::HEADER_SIZE..trailer.payload_end);
-                let root = load_metadata_page(cache.as_ref(), &reader, object, &trailer.root, trailer.depth, trailer.payload_end, &names).await?;
+                let area = PartArea::new(reader.clone(), cache.clone(), object.clone(), metadata::HEADER_SIZE..trailer.payload_end);
+                let root = load_metadata_page(cache.as_ref(), &reader, object.clone(), &trailer.root, trailer.depth, trailer.payload_end, &names).await?;
                 drop(timer);
                 let (mut active, children) = match root.as_ref() {
                     Page::Leaf(_) => (Some(root.clone()), Vec::new()),
@@ -396,7 +396,7 @@ impl ColumnarReader {
                         let Some(child) = child_iter.next() else { break; };
                         if !matches_range(child.first, child.last, &request) { continue; }
                         let timer = metrics.timer("columnar_series_metadata_wall");
-                        let page = load_metadata_page(cache.as_ref(), &reader, object, &child, 1, trailer.payload_end, &names).await?;
+                        let page = load_metadata_page(cache.as_ref(), &reader, object.clone(), &child, 1, trailer.payload_end, &names).await?;
                         drop(timer);
                         page
                     };

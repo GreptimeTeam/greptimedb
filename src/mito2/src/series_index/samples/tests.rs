@@ -1070,12 +1070,98 @@ async fn group_pruning_preserves_colliding_keys_and_skips_unselected_ranges() {
 
     // Each group starts at relative offset zero in its cache extent. Reopening
     // the reader must retrieve the correct key and payload for every group.
+    let env = crate::test_util::TestEnv::new().await;
+    let write_cache = env
+        .create_write_cache(
+            super::tests::store(),
+            common_base::readable_size::ReadableSize::mb(8),
+        )
+        .await;
     let strategy = crate::cache::CacheStrategy::EnableAll(Arc::new(
         crate::cache::CacheManager::builder()
+            .write_cache(Some(write_cache.clone()))
             .page_cache_size(1024 * 1024)
             .sst_meta_cache_size(1024 * 1024)
             .build(),
     ));
+    let cold = reader::SamplesReader::open_cached(
+        store.clone(),
+        handle.clone(),
+        REGION_DIR,
+        strategy.columnar_metadata(),
+    )
+    .await
+    .unwrap();
+    let mut pruned = full_request();
+    pruned.start = Some(20);
+    pruned.end = Some(30);
+    assert!(
+        cold.read(pruned)
+            .unwrap()
+            .try_next()
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Queue a manifest download behind any part refill. Once the FIFO worker reaches
+    // the manifest, a part refill triggered by the pruned read would already be visible.
+    use crate::cache::file_cache::{FileType, IndexKey};
+    let disk = write_cache.file_cache();
+    let manifest_key = IndexKey::new(
+        handle.region_id(),
+        manifest.generation,
+        FileType::Samples(None),
+    );
+    let FileFormat::NarthexSamples(meta) = &handle.meta_ref().format else {
+        unreachable!()
+    };
+    disk.queue_download(
+        manifest_key,
+        manifest.path(),
+        store.clone(),
+        meta.manifest_size,
+        Some(handle.clone()),
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !disk.contains_key(&manifest_key) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!disk.contains_key(&IndexKey::new(
+        handle.region_id(),
+        manifest.generation,
+        FileType::Samples(Some(0))
+    )));
+
+    let mut conflict = handle.meta_ref().clone();
+    conflict.file_size += 1;
+    let bad_size = FileHandle::new(conflict, new_noop_file_purger());
+    assert!(
+        reader::SamplesReader::open_cached(
+            store.clone(),
+            bad_size,
+            REGION_DIR,
+            strategy.columnar_metadata()
+        )
+        .await
+        .is_err()
+    );
+    let mut conflict = handle.meta_ref().clone();
+    conflict.region_id = store_api::storage::RegionId::from_u64(conflict.region_id.as_u64() + 1);
+    let bad_owner = FileHandle::new(conflict, new_noop_file_purger());
+    assert!(
+        reader::SamplesReader::open_cached(
+            store.clone(),
+            bad_owner,
+            REGION_DIR,
+            strategy.columnar_metadata()
+        )
+        .await
+        .is_err()
+    );
     let expected = format
         .reader(store.clone(), handle.clone())
         .await
