@@ -219,10 +219,12 @@ fn merge_raw_chunks(
                 }
             }
             let mut winner = rows[index];
-            for &row in &rows[index..end] {
-                if !row_is_stale(chunks, row, schema.fields.len())? {
-                    winner = row;
-                    break;
+            if end - index > 1 {
+                for &row in &rows[index..end] {
+                    if !row_is_stale(chunks, row, schema.fields.len())? {
+                        winner = row;
+                        break;
+                    }
                 }
             }
             selected.push(winner);

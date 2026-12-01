@@ -695,8 +695,8 @@ fn label_set_merge_keeps_the_smallest_key_at_a_shared_timestamp() {
 }
 
 /// A stale marker of one stored series does not hide another series' sample at the same
-/// timestamp, as legacy filters stale markers before collapsing timestamps; a timestamp every
-/// series marks stale stays stale.
+/// timestamp, as the legacy range path filters stale markers before collapsing timestamps; a
+/// timestamp every series marks stale stays stale.
 #[test]
 fn label_set_merge_prefers_a_live_sample_over_a_stale_marker() {
     let stale = f64::from_bits(PROMETHEUS_STALE_NAN_BITS);
