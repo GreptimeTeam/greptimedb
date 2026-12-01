@@ -16,16 +16,21 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use common_telemetry::{info, warn};
+use futures::try_join;
 use snafu::{OptionExt, ensure};
+use store_api::ManifestVersion;
 use store_api::logstore::LogStore;
-use store_api::storage::SequenceNumber;
+use store_api::region_request::RegionCatchupRequest;
+use store_api::storage::{RegionId, SequenceNumber};
 
 use crate::engine::region_hook::PendingManifestHook;
 use crate::error::{self, Result};
+use crate::lease::{GrantedLeases, NodeLease};
 use crate::manifest::action::{
     HandoffFloor, PendingTail, RegionEdit, RegionManifest, UptoKind, WalRecoveryEdit,
     cap_wal_release,
 };
+use crate::manifest::manager::RegionManifestManager;
 use crate::region::MitoRegion;
 use crate::region::opener::{check_wal_history, replay_memtable};
 use crate::wal::entry_distributor::WalEntryReceiver;
@@ -42,15 +47,104 @@ const HANDOVER_SEQUENCE_GAP: SequenceNumber = 1 << 40;
 /// it to the region's writes, which allocate them without checking for overflow.
 const MAX_HANDOVER_SEQUENCE: SequenceNumber = 1 << 62;
 
+/// What a takeover, a catchup that carries no entry its source reported, prepares before the
+/// worker checks the region.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TakeoverPrepared {
+    /// The latest manifest version in storage when the takeover began. The takeover commits
+    /// the version after it.
+    pub(crate) version: ManifestVersion,
+    /// When reading that version returned. Only a lease of a heartbeat sent later counts.
+    pub(crate) read_at: Instant,
+    /// The bound the listing of the source's WAL returned, at or above every entry in the listed
+    /// objects; None for a region that skips the WAL, which is not listed.
+    pub(crate) bound: Option<EntryId>,
+    /// The candidate lease id of the migration's registration of the region.
+    pub(crate) candidate_lease_id: u64,
+}
+
+/// The candidate lease a takeover waits for before it commits.
+pub(crate) struct CandidateLease<'a> {
+    pub(crate) prepared: TakeoverPrepared,
+    pub(crate) leases: &'a GrantedLeases,
+    pub(crate) node_lease: &'a NodeLease,
+}
+
+impl CandidateLease<'_> {
+    /// Waits for a lease of the region's candidate, see [GrantedLeases::wait_for_candidate_lease].
+    pub(crate) async fn wait(&self, region: &MitoRegion) -> Result<()> {
+        let region_id = region.region_id;
+        self.leases
+            .wait_for_candidate_lease(
+                self.node_lease,
+                region_id,
+                self.prepared.candidate_lease_id,
+                self.prepared.read_at,
+                || region.manifest_ctx.is_stopped(),
+            )
+            .await
+            .map_err(|reason| error::CandidateLeaseNotReceivedSnafu { region_id, reason }.build())
+    }
+
+    /// Checks again that the lease of this node has not expired, that the latest lease of the
+    /// region is the candidate's, and that the manifest `manager` holds is the version the
+    /// takeover began from.
+    pub(crate) fn check(&self, region_id: RegionId, manager: &RegionManifestManager) -> Result<()> {
+        let TakeoverPrepared {
+            candidate_lease_id,
+            read_at,
+            ..
+        } = self.prepared;
+        ensure!(
+            !(self.node_lease.is_enabled() && self.node_lease.is_expired()),
+            error::CandidateLeaseNotReceivedSnafu {
+                region_id,
+                reason: "the lease of this node expired",
+            }
+        );
+        self.leases
+            .get(region_id)
+            .and_then(|lease| lease.of_candidate_after(candidate_lease_id, read_at))
+            .unwrap_or_else(|| Err("no lease sent after the catchup began".to_string()))
+            .map_err(|reason| {
+                error::CandidateLeaseNotReceivedSnafu { region_id, reason }.build()
+            })?;
+        ensure!(
+            manager.manifest().manifest_version == self.prepared.version,
+            error::RegionBusySnafu { region_id }
+        );
+        Ok(())
+    }
+}
+
+/// Returns the source of a takeover: a catchup that makes `region`, whose manifest is published
+/// conditionally, writable and names a source but no entry the source reported.
+pub(crate) fn takeover_source(request: &RegionCatchupRequest, region: &MitoRegion) -> Option<u64> {
+    match (
+        request.set_writable,
+        request.entry_id,
+        request.source_node_id,
+    ) {
+        (true, None, Some(source)) if region.manifest_ctx.is_conditional_publication() => {
+            Some(source)
+        }
+        _ => None,
+    }
+}
+
 /// Hands a region whose manifest is published conditionally over to this node `node_id`, which
-/// becomes its writer, from the source node `source_node_id` that reported `reported_entry_id`
-/// as its last entry. Replays nothing.
+/// becomes its writer, from the source node `source_node_id` that reported `upto` as its last
+/// entry or, in a takeover (`candidate` is set), whose WAL listing returned `upto`, a bound at or
+/// above every entry in the listed objects; entries of the source above `upto` are not recovered.
+/// Replays nothing.
 ///
-/// The log store first hands the region over (see [Wal::handoff]). Then the catchup commits, after
-/// the manifest the region holds, this node's handoff floor, the bound that hand-off returned,
-/// and, if the source has entries after where the manifest recovers its WAL from, a reported tail
-/// of the source over them, raising the committed sequence by [HANDOVER_SEQUENCE_GAP]. The tail is
-/// replayed in the background once the region is writable.
+/// The log store first hands the region over (see [Wal::handoff]); a takeover also waits for the
+/// lease of its candidate meanwhile. Then the catchup commits, after the manifest the region
+/// holds (in a takeover, the version it began from), this node's handoff floor, the bound that
+/// hand-off returned, and, if `upto` is above where the manifest recovers the source's WAL from,
+/// a tail of the source up to `upto` (of kind Reported, or Listed in a takeover), raising the
+/// committed sequence by [HANDOVER_SEQUENCE_GAP]. The tail is replayed in the background once the
+/// region is writable.
 ///
 /// Returns the receipt of the manifest hook and the committed edit, which the region's worker
 /// applies to the region's version, in order with the edits of flushes and compactions.
@@ -63,11 +157,18 @@ pub(crate) async fn hand_over<S: LogStore>(
     wal: &Wal<S>,
     node_id: Option<u64>,
     source_node_id: Option<u64>,
-    reported_entry_id: EntryId,
+    upto: EntryId,
+    candidate: Option<CandidateLease<'_>>,
 ) -> Result<(PendingManifestHook, Option<RegionEdit>)> {
     let region_id = region.region_id;
     if region.version().options.skip_wal {
+        if let Some(candidate) = &candidate {
+            candidate.wait(region).await?;
+        }
         let mut manager = region.manifest_ctx.manifest_manager.write().await;
+        if let Some(candidate) = &candidate {
+            candidate.check(region_id, &manager)?;
+        }
         let pending = region
             .manifest_ctx
             .commit_catchup_locked(&mut manager, RegionEdit::default())
@@ -77,13 +178,14 @@ pub(crate) async fn hand_over<S: LogStore>(
     let node_id = node_id.with_context(|| error::UnexpectedSnafu {
         reason: format!("No node id to hand region {region_id} over to"),
     })?;
+    let upto_kind = if candidate.is_some() {
+        UptoKind::Listed
+    } else {
+        UptoKind::Reported
+    };
     let bound = {
         let manifest = region.manifest_ctx.manifest().await;
-        let bound = handoff_entry_id(
-            reported_entry_id,
-            manifest.flushed_entry_id,
-            &manifest.pending_tails,
-        );
+        let bound = handoff_entry_id(upto, manifest.flushed_entry_id, &manifest.pending_tails);
         // A handover that cannot commit after this manifest fails before the log store hands the
         // region over. The commit builds the edit again for the manifest it commits after.
         handover_edit(
@@ -94,12 +196,25 @@ pub(crate) async fn hand_over<S: LogStore>(
                 entry_id: bound,
             },
             source_node_id,
-            reported_entry_id,
+            upto,
+            upto_kind,
         )?;
         bound
     };
-    let floor = wal.handoff(region_id, &region.provider, bound).await?;
+    let handoff = wal.handoff(region_id, &region.provider, bound);
+    let floor = match &candidate {
+        // An abandoned hand-off leaves a raised sequence floor and a release record of the
+        // unchanged watermark, which only keep this node's later ids higher. If the candidate wait
+        // fails, the log store may still persist them while the region's local history
+        // (`start_region_history`) is not registered; this attempt commits no handover, and a later
+        // successful hand-off registers the history.
+        Some(candidate) => try_join!(handoff, candidate.wait(region))?.0,
+        None => handoff.await?,
+    };
     let mut manager = region.manifest_ctx.manifest_manager.write().await;
+    if let Some(candidate) = &candidate {
+        candidate.check(region_id, &manager)?;
+    }
     let edit = handover_edit(
         &manager.manifest(),
         region.version_control.current().last_sequence,
@@ -108,7 +223,8 @@ pub(crate) async fn hand_over<S: LogStore>(
             entry_id: floor,
         },
         source_node_id,
-        reported_entry_id,
+        upto,
+        upto_kind,
     )?;
     let pending = region
         .manifest_ctx
@@ -322,27 +438,30 @@ impl<S: LogStore> RegionCatchupTask<S> {
     }
 }
 
-/// Returns the entry id a hand-off of the region has to cover: the largest of the one its source
-/// reported, its flushed entry id and the bounds of its pending tails.
+/// Returns the entry id a hand-off of the region has to cover: the largest of `upto` (the source's
+/// reported entry, or the listed bound in a takeover), its flushed entry id and the bounds of its
+/// pending tails.
 fn handoff_entry_id(
-    reported_entry_id: EntryId,
+    upto: EntryId,
     flushed_entry_id: EntryId,
     pending_tails: &[PendingTail],
 ) -> EntryId {
     pending_tails
         .iter()
         .map(|tail| tail.upto)
-        .fold(reported_entry_id.max(flushed_entry_id), EntryId::max)
+        .fold(upto.max(flushed_entry_id), EntryId::max)
 }
 
 /// Returns the edit of a handover to `floor.node_id` (see [hand_over]) that commits after
-/// `manifest`. `last_sequence` is the largest sequence the region used on this node.
+/// `manifest`, recording a tail whose bound is of kind `upto_kind`. `last_sequence` is the largest
+/// sequence the region used on this node.
 fn handover_edit(
     manifest: &RegionManifest,
     last_sequence: SequenceNumber,
     floor: HandoffFloor,
     source_node_id: Option<u64>,
-    reported_entry_id: EntryId,
+    upto: EntryId,
+    upto_kind: UptoKind,
 ) -> Result<RegionEdit> {
     let region_id = manifest.metadata.region_id;
     let mut edit = RegionEdit {
@@ -354,13 +473,13 @@ fn handover_edit(
     };
     // Entries of the source up to here are flushed, in its tails or below its handoff floor.
     let after = manifest.wal_replay_start(source_node_id);
-    if after >= reported_entry_id {
+    if after >= upto {
         return Ok(edit);
     }
     let node_id = source_node_id.with_context(|| error::InvalidRequestSnafu {
         region_id,
         reason: format!(
-            "the request names no source of the entries in ({after}, {reported_entry_id}] to recover"
+            "the request names no source of the entries in ({after}, {upto}] to recover"
         ),
     })?;
     let committed_sequence = manifest
@@ -377,8 +496,8 @@ fn handover_edit(
     tails.push(PendingTail {
         node_id,
         after,
-        upto: reported_entry_id,
-        upto_kind: UptoKind::Reported,
+        upto,
+        upto_kind,
     });
     edit.committed_sequence = Some(committed_sequence);
     edit.wal_recovery.pending_tails = Some(tails);
@@ -393,18 +512,10 @@ mod tests {
     use crate::error::Error;
     use crate::manifest::action::{RegionChange, RegionManifestBuilder};
     use crate::sst::FormatType;
+    use crate::test_util::tail;
 
     const NODE_ID: u64 = 1;
     const SOURCE: u64 = 2;
-
-    fn tail(node_id: u64, after: EntryId, upto: EntryId) -> PendingTail {
-        PendingTail {
-            node_id,
-            after,
-            upto,
-            upto_kind: UptoKind::Reported,
-        }
-    }
 
     /// Returns a manifest flushed through entry 10 and sequence 9, with sequence 7 committed,
     /// the given tails and the handoff floor of [SOURCE].
@@ -453,7 +564,15 @@ mod tests {
             (vec![tail(SOURCE, 10, 20)], Some(25), 25),
         ] {
             let manifest = manifest(tails.clone(), source_floor);
-            let edit = handover_edit(&manifest, 12, floor(50), Some(SOURCE), 40).unwrap();
+            let edit = handover_edit(
+                &manifest,
+                12,
+                floor(50),
+                Some(SOURCE),
+                40,
+                UptoKind::Reported,
+            )
+            .unwrap();
 
             let mut expected = tails;
             expected.push(tail(SOURCE, after, 40));
@@ -463,11 +582,20 @@ mod tests {
             assert_eq!(edit.committed_sequence, Some(12 + HANDOVER_SEQUENCE_GAP));
             assert_eq!(edit.flushed_entry_id, None);
         }
-        let edit = handover_edit(&manifest(vec![], None), 0, floor(50), Some(SOURCE), 40).unwrap();
+        let edit = handover_edit(
+            &manifest(vec![], None),
+            0,
+            floor(50),
+            Some(SOURCE),
+            40,
+            UptoKind::Reported,
+        )
+        .unwrap();
         assert_eq!(edit.committed_sequence, Some(9 + HANDOVER_SEQUENCE_GAP));
         let mut raised = manifest(vec![], None);
         raised.committed_sequence = Some(20);
-        let edit = handover_edit(&raised, 12, floor(50), Some(SOURCE), 40).unwrap();
+        let edit =
+            handover_edit(&raised, 12, floor(50), Some(SOURCE), 40, UptoKind::Reported).unwrap();
         assert_eq!(edit.committed_sequence, Some(20 + HANDOVER_SEQUENCE_GAP));
     }
 
@@ -481,7 +609,15 @@ mod tests {
             (vec![], None, None, 8),
         ] {
             let manifest = manifest(tails, source_floor);
-            let edit = handover_edit(&manifest, 12, floor(50), source, reported).unwrap();
+            let edit = handover_edit(
+                &manifest,
+                12,
+                floor(50),
+                source,
+                reported,
+                UptoKind::Reported,
+            )
+            .unwrap();
             assert_eq!(
                 edit,
                 RegionEdit {
@@ -500,7 +636,8 @@ mod tests {
         // Another node's tail and floor do not count for an unknown source.
         let mut manifest = manifest(vec![tail(3, 10, 40)], None);
         manifest.handoff_floors = BTreeMap::from([(3, 45)]);
-        let error = handover_edit(&manifest, 12, floor(50), None, 40).unwrap_err();
+        let error =
+            handover_edit(&manifest, 12, floor(50), None, 40, UptoKind::Reported).unwrap_err();
         assert!(matches!(error, Error::InvalidRequest { .. }), "{error:?}");
     }
 
@@ -508,10 +645,25 @@ mod tests {
     fn test_handover_fails_without_sequences_left() {
         let manifest = manifest(vec![], None);
         let last_sequence = MAX_HANDOVER_SEQUENCE - HANDOVER_SEQUENCE_GAP;
-        let edit = handover_edit(&manifest, last_sequence, floor(50), Some(SOURCE), 40).unwrap();
+        let edit = handover_edit(
+            &manifest,
+            last_sequence,
+            floor(50),
+            Some(SOURCE),
+            40,
+            UptoKind::Reported,
+        )
+        .unwrap();
         assert_eq!(edit.committed_sequence, Some(MAX_HANDOVER_SEQUENCE));
-        let error =
-            handover_edit(&manifest, last_sequence + 1, floor(50), Some(SOURCE), 40).unwrap_err();
+        let error = handover_edit(
+            &manifest,
+            last_sequence + 1,
+            floor(50),
+            Some(SOURCE),
+            40,
+            UptoKind::Reported,
+        )
+        .unwrap_err();
         assert!(matches!(error, Error::Unexpected { .. }), "{error:?}");
     }
 }

@@ -48,8 +48,8 @@ pub(super) fn descriptor_bytes(columns: usize) -> usize {
     BLOCK_FIXED_BYTES + 36 * columns
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(super) struct PayloadReference {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PayloadReference {
     pub offset: u64,
     pub stored: u32,
     pub decoded: u32,
@@ -190,8 +190,8 @@ pub(super) fn pack_page_into<'a>(
     Ok((reference, stored))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Bounds {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Bounds {
     pub first: MetricSeriesId,
     pub last: MetricSeriesId,
     pub min: i64,
@@ -234,8 +234,8 @@ impl Bounds {
         Ok(result)
     }
 }
-#[derive(Debug, Clone)]
-pub(super) struct PageReference {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PageReference {
     pub bounds: Bounds,
     pub payload: PayloadReference,
 }
@@ -310,8 +310,8 @@ impl KeyRef {
 /// the part, not by `PAGE_LIMIT`. Because blocks are
 /// ordered by exact key, every block of one series is adjacent and shares a single copy of the
 /// key, which makes an equal [`KeyRef`] mean "the same exact series".
-#[derive(Debug, Clone, Copy)]
-pub(super) struct KeyArea {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct KeyArea {
     pub start: u64,
     pub end: u64,
 }
@@ -329,7 +329,7 @@ pub(super) struct Areas {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct Block {
+pub(crate) struct Block {
     /// Coarse `(table_id, tsid)` prefix decoded from the block's exact key.
     ///
     /// It prunes candidates but never names the owner: `(table_id, tsid)` is a hash, so two
@@ -339,12 +339,12 @@ pub(super) struct Block {
     ///
     /// Equal references mean the same exact series; a different series that collides on the
     /// identifier always carries a different reference.
-    pub key: KeyRef,
+    pub(super) key: KeyRef,
     pub min: i64,
     pub max: i64,
     pub ordinal: u64,
     pub rows: u32,
-    pub columns: Vec<Column>,
+    pub(super) columns: Vec<Column>,
 }
 /// The ordering boundary retained between pages and groups, without column descriptors.
 ///
@@ -375,7 +375,7 @@ impl BlockOrder {
     }
 
     /// The block's key reference, a location inside [`Self::group`]'s key area.
-    pub(crate) fn key(&self) -> KeyRef {
+    pub(super) fn key(&self) -> KeyRef {
         self.key
     }
 
@@ -579,7 +579,7 @@ impl Block {
     }
 }
 #[derive(Debug)]
-pub(super) enum Page {
+pub(crate) enum Page {
     Leaf(Vec<Block>),
     Internal(Vec<PageReference>),
 }
@@ -644,7 +644,7 @@ impl Page {
     /// `areas` bounds what the page may reference: column payloads end where the key area
     /// starts, keys live in their own area, and the page area starts at `areas.metadata_start`
     /// so every child page must lie after it and before its parent.
-    pub fn decode(
+    pub(super) fn decode(
         bytes: &[u8],
         reference: &PageReference,
         depth: u32,
@@ -725,7 +725,7 @@ pub(super) fn validate_header(bytes: &[u8]) -> Result<()> {
 /// groups start at the end of the preceding root page.
 pub(super) const GROUP_BYTES: usize = 64 + 4 + 5 * 8;
 #[derive(Debug, Clone)]
-pub(super) struct Group {
+pub(crate) struct Group {
     pub start: u64,
     pub rows: u64,
     pub blocks: u64,
@@ -744,7 +744,7 @@ impl Group {
     }
 
     /// The group's three regions, as page decoding needs them.
-    pub fn areas(&self) -> Areas {
+    pub(super) fn areas(&self) -> Areas {
         Areas {
             payload_start: self.start,
             payload_end: self.payload_end,

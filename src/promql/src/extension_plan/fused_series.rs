@@ -116,6 +116,7 @@ use crate::native::plan::{
     NativeExpr, NativeNode, NativeTree, NativeType, reads_across_series,
 };
 use crate::native::state::{StateChunk, state_row_from_frame_row};
+use crate::raw_time::RawTimeUnit;
 use crate::source::materialize_raw_labels;
 use crate::vector_match::{BinaryMatching, BinaryOp, DuplicateEvidence, MatchingLabels};
 
@@ -373,9 +374,12 @@ fn canonical_evaluated_local_prefix(node: &NativeNode) -> bool {
     }
 }
 
-/// Experimental FusedSeries envelope version. The format is not persisted; any incompatible
-/// layout change may reset this rather than reserving numbers for unreleased revisions.
-const FUSED_SERIES_ENVELOPE_VERSION: u32 = 1;
+/// FusedSeries envelope version. The format is not persisted, but a frontend and a datanode on
+/// different builds exchange it during a rolling upgrade.
+///
+/// Version 2 appends the time unit of every input leaf after the version 1 payload; a version 1
+/// payload reads every leaf in milliseconds.
+const FUSED_SERIES_ENVELOPE_VERSION: u32 = 2;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct FusedSeriesPayload {
@@ -402,7 +406,8 @@ impl FusedSeries {
     /// another machine is a separate decision, made by the planner and the transport, not here.
     ///
     /// The envelope is [`FUSED_SERIES_ENVELOPE_VERSION`], the payload's length in bytes, then the
-    /// postcard payload itself.
+    /// postcard payload itself, followed by the input leaves' time units in
+    /// [`NativeNode::inputs`] order.
     pub fn serialize(&self) -> DataFusionResult<Vec<u8>> {
         let payload = FusedSeriesPayload {
             tree: self.tree.clone(),
@@ -415,7 +420,14 @@ impl FusedSeries {
             output_schema: self.output_schema.as_arrow().clone(),
             canonical_producer: self.canonical_producer,
         };
-        let encoded = postcard::to_stdvec(&payload).map_err(|e| {
+        let time_units = self
+            .tree
+            .root()
+            .inputs()
+            .iter()
+            .map(|input| input.time_unit)
+            .collect::<Vec<_>>();
+        let encoded = postcard::to_stdvec(&(payload, time_units)).map_err(|e| {
             DataFusionError::Plan(format!("cannot serialize FusedSeries payload: {e}"))
         })?;
         let len = u32::try_from(encoded.len())
@@ -436,7 +448,7 @@ impl FusedSeries {
             ));
         }
         let version = u32::from_le_bytes(bytes[..4].try_into().unwrap());
-        if version != FUSED_SERIES_ENVELOPE_VERSION {
+        if version != 1 && version != FUSED_SERIES_ENVELOPE_VERSION {
             return Err(DataFusionError::Plan(format!(
                 "unsupported FusedSeries envelope version {version}"
             )));
@@ -452,10 +464,18 @@ impl FusedSeries {
                 "trailing bytes in FusedSeries payload".into()
             }));
         }
-        let (payload, remainder) = postcard::take_from_bytes::<FusedSeriesPayload>(&bytes[8..])
-            .map_err(|e| {
-                DataFusionError::Plan(format!("cannot deserialize FusedSeries payload: {e}"))
-            })?;
+        let decode_error =
+            |e| DataFusionError::Plan(format!("cannot deserialize FusedSeries payload: {e}"));
+        let ((payload, time_units), remainder) = if version == 1 {
+            let (payload, remainder) = postcard::take_from_bytes::<FusedSeriesPayload>(&bytes[8..])
+                .map_err(decode_error)?;
+            ((payload, None), remainder)
+        } else {
+            let ((payload, units), remainder) =
+                postcard::take_from_bytes::<(FusedSeriesPayload, Vec<RawTimeUnit>)>(&bytes[8..])
+                    .map_err(decode_error)?;
+            ((payload, Some(units)), remainder)
+        };
         if !remainder.is_empty() {
             return Err(DataFusionError::Plan(
                 "trailing bytes in FusedSeries payload".into(),
@@ -472,6 +492,19 @@ impl FusedSeries {
             output_schema,
             canonical_producer: _,
         } = payload;
+        let tree = match time_units {
+            None => tree,
+            Some(units) => {
+                let leaves = tree.root().inputs().len();
+                if units.len() != leaves {
+                    return Err(DataFusionError::Plan(format!(
+                        "FusedSeries payload carries {} input time units for {leaves} inputs",
+                        units.len()
+                    )));
+                }
+                NativeTree::try_new(tree.root().with_leaf_time_units(&mut units.into_iter()))?
+            }
+        };
         let grid = Arc::new(
             EvalGrid::try_deferred(grid)
                 .map_err(|e| DataFusionError::Plan(format!("invalid FusedSeries grid: {e}")))?,
@@ -1625,6 +1658,11 @@ fn state_routing(root: &NativeNode) -> Option<(StateGroup, SeriesRouting)> {
             // A fold that is not this one reads the values of the rows below it and folds whole
             // groups together, so what it reads has to be in one place.
             NativeExpr::Aggregate { input, .. } => find(input, histogram, true),
+            // Which series a ranking keeps depends on the whole vector, so it reads across groups.
+            NativeExpr::Vector {
+                input,
+                op: crate::native::plan::BoundVectorOp::TopK { .. },
+            } => find(input, histogram, true),
             NativeExpr::Vector { input, op } => find(
                 input,
                 histogram || matches!(op, crate::native::plan::BoundVectorOp::Histogram(_)),

@@ -237,6 +237,12 @@ pub(crate) struct SamplesWriter {
     failed: bool,
 }
 impl SamplesWriter {
+    pub(crate) fn set_upload(&mut self, upload: crate::cache::write_cache::NarthexUpload) {
+        if let Destination::Store(outputs) = &mut self.outputs {
+            outputs.upload = Some(upload);
+        }
+    }
+
     pub fn new(
         options: ColumnarSamplesFormat,
         metadata: RegionMetadataRef,
@@ -253,6 +259,7 @@ impl SamplesWriter {
                 active: None,
                 paths: Vec::new(),
                 committed: false,
+                upload: None,
             }),
             prefix,
             source_file_id,
@@ -784,7 +791,7 @@ impl SamplesWriter {
         self.outputs.write(bytes).await?;
         self.outputs.close().await?;
         if let Destination::Store(outputs) = &mut self.outputs {
-            outputs.committed = true;
+            outputs.commit().await;
         }
         Ok(ArtifactMetadata {
             format: ArtifactFormat::ColumnarSamples,
@@ -974,6 +981,7 @@ mod tests {
                 active: None,
                 paths: Vec::new(),
                 committed: false,
+                upload: None,
             }),
             store,
         )

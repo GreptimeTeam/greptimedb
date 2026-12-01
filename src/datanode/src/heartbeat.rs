@@ -307,13 +307,14 @@ impl HeartbeatTask {
         let total_memory_bytes = self.resource_stat.get_total_memory_bytes();
         let resource_stat = self.resource_stat.clone();
         let region_alive_keeper = self.region_alive_keeper.clone();
-        let gc_limiter = self
+        let mito_engine = self
             .region_server
             .mito_engine()
-            .context(RegionEngineNotFoundSnafu { name: "mito" })?
-            .gc_limiter();
+            .context(RegionEngineNotFoundSnafu { name: "mito" })?;
+        let gc_limiter = mito_engine.gc_limiter();
         let mut env_var_extensions = HashMap::new();
         self.env_vars.into_extensions(&mut env_var_extensions);
+        let requested_heartbeat = mito_engine.heartbeat_request();
 
         common_runtime::spawn_hb(async move {
             let sleep = tokio::time::sleep(Duration::from_millis(0));
@@ -346,12 +347,24 @@ impl HeartbeatTask {
                 ..Default::default()
             };
 
+            // Whether the task waits to reconnect, which a requested heartbeat must not shorten.
+            let mut in_backoff = false;
+            // Whether a requested heartbeat must follow the next one, see requested_heartbeat_at.
+            let mut pending_followup = false;
             loop {
                 if !running.load(Ordering::Relaxed) {
                     info!("shutdown heartbeat task");
                     break;
                 }
                 let req = tokio::select! {
+                    // The engine needs the leases of a heartbeat sent from now on.
+                    _ = requested_heartbeat.notified() => {
+                        let (at, followup) =
+                            requested_heartbeat_at(Instant::now(), sleep.deadline(), in_backoff);
+                        sleep.as_mut().reset(at);
+                        pending_followup |= followup;
+                        None
+                    }
                     message = outgoing_rx.recv() => {
                         if let Some(message) = message {
                             match outgoing_message_to_mailbox_message(message) {
@@ -417,7 +430,12 @@ impl HeartbeatTask {
                             info.memory_usage_bytes = resource_stat.get_memory_usage_bytes();
                         }
 
-                        sleep.as_mut().reset(now + Duration::from_millis(interval));
+                        let next = if std::mem::take(&mut pending_followup) {
+                            now + Duration::from_millis(1)
+                        } else {
+                            now + Duration::from_millis(interval)
+                        };
+                        sleep.as_mut().reset(next);
                         Some(req)
                     }
                     // If the heartbeat stream is broken, send a dummy heartbeat request to re-create the heartbeat stream.
@@ -457,12 +475,14 @@ impl HeartbeatTask {
                                 );
                                 // Triggers to send heartbeat immediately.
                                 sleep.as_mut().reset(Instant::now());
+                                in_backoff = false;
                             }
                             Err(e) => {
                                 // Before the META_LEASE_SECS expires,
                                 // any retries are meaningless, it always reads the old meta leader address.
                                 // Triggers to retry after retry_interval from Metasrv config.
                                 sleep.as_mut().reset(Instant::now() + retry_interval);
+                                in_backoff = true;
                                 error!(e; "Failed to reconnect to metasrv!");
                             }
                         }
@@ -520,6 +540,23 @@ impl HeartbeatTask {
     }
 }
 
+/// Returns when to send the next heartbeat once one is requested at `now`, given the one
+/// `scheduled`, and whether another must follow it. A heartbeat due later is brought forward to a
+/// millisecond after the request, so its send time, kept in whole milliseconds, is after the
+/// request. One due sooner is kept, so requests never postpone a heartbeat; as its send time may
+/// not be after the request, another follows it a millisecond after it is sent. While the task
+/// waits to reconnect, the scheduled time is kept.
+fn requested_heartbeat_at(now: Instant, scheduled: Instant, in_backoff: bool) -> (Instant, bool) {
+    let soon = now + Duration::from_millis(1);
+    if in_backoff {
+        (scheduled, false)
+    } else if scheduled > soon {
+        (soon, false)
+    } else {
+        (scheduled, true)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use common_meta::cache_invalidator::DummyCacheInvalidator;
@@ -530,6 +567,23 @@ mod tests {
 
     use super::*;
     use crate::tests::mock_region_server;
+
+    #[test]
+    fn test_requested_heartbeat_is_sent_after_the_request_and_not_during_backoff() {
+        let now = Instant::now();
+        let soon = now + Duration::from_millis(1);
+        let scheduled = now + Duration::from_secs(3);
+        assert_eq!((soon, false), requested_heartbeat_at(now, scheduled, false));
+        assert_eq!(
+            (scheduled, false),
+            requested_heartbeat_at(now, scheduled, true)
+        );
+        // A heartbeat due sooner, as one an earlier request brought forward, is not postponed;
+        // another follows it.
+        assert_eq!((now, true), requested_heartbeat_at(now, now, false));
+        let later = now + Duration::from_micros(500);
+        assert_eq!((soon, true), requested_heartbeat_at(later, soon, false));
+    }
 
     const NODE_ID: u64 = 7;
 
