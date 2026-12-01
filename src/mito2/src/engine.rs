@@ -55,6 +55,8 @@ pub mod listener;
 #[cfg(test)]
 mod merge_mode_test;
 #[cfg(test)]
+mod metadata_aggr_test;
+#[cfg(test)]
 mod object_store_wal_recovery_test;
 #[cfg(test)]
 pub(crate) mod object_store_wal_test;
@@ -133,7 +135,7 @@ use store_api::ManifestVersion;
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::compaction_task::{self, CompactionTaskEntry};
 use store_api::logstore::provider::{KafkaProvider, Provider};
-use store_api::logstore::{LogStore, ObjectStoreWalIoPermit};
+use store_api::logstore::{EntryId, LogStore, ObjectStoreWalIoPermit};
 use store_api::metadata::{ColumnMetadata, RegionMetadataRef};
 use store_api::metric_engine_consts::{
     MANIFEST_INFO_EXTENSION_KEY, TABLE_COLUMN_METADATA_EXTENSION_KEY,
@@ -165,7 +167,7 @@ use crate::error::{
 #[cfg(feature = "enterprise")]
 use crate::extension::BoxedExtensionRangeProviderFactory;
 use crate::gc::GcLimiterRef;
-use crate::manifest::action::{RegionEdit, WalRecoveryEdit};
+use crate::manifest::action::{RegionEdit, WalRecoveryEdit, cap_wal_release};
 use crate::memtable::MemtableStats;
 use crate::metrics::{
     HANDLE_REQUEST_ELAPSED, SCAN_MEMORY_EXHAUSTED_TOTAL, SCAN_MEMORY_USAGE_BYTES,
@@ -173,14 +175,15 @@ use crate::metrics::{
 };
 use crate::read::scan_region::{ScanRegion, Scanner, exact_sequence_range};
 use crate::read::stream::ScanBatchStream;
-use crate::region::opener::PartitionExprFetcherRef;
-use crate::region::options::parse_wal_options;
-use crate::region::{MitoRegionRef, RegionRoleState};
+use crate::region::opener::{PartitionExprFetcherRef, sanitize_open_request_options};
+use crate::region::options::{RegionOptions, parse_wal_options};
+use crate::region::{MitoRegionRef, RegionMetadataLoader, RegionRoleState};
 use crate::request::{RegionEditRequest, WorkerRequest};
 use crate::sst::file::{FileMeta, RegionFileId, RegionIndexId};
 use crate::sst::file_ref::FileReferenceManagerRef;
 use crate::sst::index::intermediate::IntermediateManager;
 use crate::sst::index::puffin_manager::PuffinManagerFactory;
+use crate::sst::location::region_dir_from_table_dir;
 use crate::wal::entry_distributor::{
     DEFAULT_ENTRY_RECEIVER_BUFFER_SIZE, build_wal_entry_distributor_and_receivers,
 };
@@ -401,6 +404,66 @@ impl MitoEngine {
 
     pub fn object_store_manager(&self) -> &ObjectStoreManagerRef {
         self.inner.workers.object_store_manager()
+    }
+
+    /// Returns the entry id through which this node may release the object store WAL of
+    /// `region_id`: `entry_id`, capped by the pending tails of this node in the latest manifest
+    /// of the region. Returns `None` if no manifest exists at the location of the region.
+    ///
+    /// `request` is the request that would open the region on this engine. The manifest is read
+    /// from the object store, without the manifest cache and regardless of whether the region is
+    /// open here, with the location, options and publication mode an open with `request` would
+    /// use. The publication mode follows the lease setting of this engine, and the cap uses the
+    /// node id of this engine.
+    ///
+    /// The bound keeps only the pending tails of this node, not the entries above the flushed
+    /// entry id that no tail covers. The caller must ensure that this node no longer writes the
+    /// region WAL (for example, the region is closed, is a follower, or its lease expired)
+    /// and that the new writer has recorded all entries it still needs from this node as pending
+    /// tails. Entries this node would replay on its own reopen are not kept. Each call reads the
+    /// manifest as a region open does, so the caller bounds how many run concurrently.
+    pub(crate) async fn wal_release_bound(
+        &self,
+        region_id: RegionId,
+        mut request: RegionOpenRequest,
+        entry_id: EntryId,
+    ) -> Result<Option<EntryId>> {
+        ensure!(
+            request.engine == MITO_ENGINE_NAME,
+            InvalidRequestSnafu {
+                region_id,
+                reason: format!("the request is for engine {}", request.engine),
+            }
+        );
+        sanitize_open_request_options(&mut request.options);
+        let options = RegionOptions::try_from_options(region_id, &request.options)?;
+        ensure!(
+            matches!(options.wal_options, WalOptions::ObjectStore(_)),
+            InvalidRequestSnafu {
+                region_id,
+                reason: "the WAL of the region is not the object store WAL",
+            }
+        );
+
+        let workers = &self.inner.workers;
+        let file_ref_manager = workers.file_ref_manager();
+        let node_id = file_ref_manager
+            .node_id()
+            .context(crate::error::UnexpectedSnafu {
+                reason: "a node ID is required to read the WAL release bound",
+            })?;
+        let region_dir =
+            region_dir_from_table_dir(&request.table_dir, region_id, request.path_type);
+        let manifest = RegionMetadataLoader::new(
+            self.inner.config.clone(),
+            workers.object_store_manager().clone(),
+            workers.node_lease().is_enabled(),
+            file_ref_manager.file_metadata_interner.clone(),
+        )
+        .load_manifest(&region_dir, &options)
+        .await?;
+        Ok(manifest
+            .map(|manifest| cap_wal_release(&manifest.pending_tails, Some(node_id), entry_id)))
     }
 
     pub fn puffin_manager_factory(&self) -> &PuffinManagerFactory {
@@ -1340,6 +1403,7 @@ impl EngineInner {
         .with_query_stat_counters(region.region_stats.query_stat_counters())
         .with_max_concurrent_scan_files(self.config.max_concurrent_scan_files)
         .with_scan_memory_tracker(self.scan_memory_tracker.clone())
+        .with_experimental_metadata_aggr(self.config.experimental_metadata_aggr)
         .with_ignore_inverted_index(self.config.inverted_index.apply_on_query.disabled())
         .with_ignore_fulltext_index(self.config.fulltext_index.apply_on_query.disabled())
         .with_ignore_bloom_filter(self.config.bloom_filter_index.apply_on_query.disabled())
@@ -1850,6 +1914,17 @@ impl RegionEngine for MitoEngine {
     ) -> Result<RemapManifestsResponse, BoxedError> {
         self.inner
             .remap_manifests(request)
+            .await
+            .map_err(BoxedError::new)
+    }
+
+    async fn wal_release_bound(
+        &self,
+        region_id: RegionId,
+        request: RegionOpenRequest,
+        entry_id: EntryId,
+    ) -> Result<Option<EntryId>, BoxedError> {
+        MitoEngine::wal_release_bound(self, region_id, request, entry_id)
             .await
             .map_err(BoxedError::new)
     }

@@ -593,6 +593,20 @@ impl DistExtensionPlanner {
                 (Vec::new(), partitions)
             };
 
+            // Repartition publishes new bounds before staging regions serve them. If any route is
+            // staging, skip hash inference for the whole table. This checks only the planning-time
+            // layout: MergeScanExec sends the selected IDs without a partition version.
+            let scan_equalities = if partition_expressions.is_empty()
+                || physical_table_route
+                    .region_routes
+                    .iter()
+                    .any(|route| route.is_leader_staging())
+            {
+                Vec::new()
+            } else {
+                PredicateExtractor::extract_scan_equalities(logical_plan, &partition_columns)
+            };
+
             // Rules that simplify to true impose no constraints on the SQL predicates.
             // Send only the residual rules to the constraint pruner.
             if !partitions.is_empty()
@@ -602,14 +616,15 @@ impl DistExtensionPlanner {
                         table_name,
                         table_info.as_ref(),
                         physical_table_id,
-                        &partition_expressions,
+                        partition_expressions.iter().chain(&scan_equalities),
                     )
                     .await
             {
-                match ConstraintPruner::prune_regions(
+                match ConstraintPruner::prune_regions_with_scan_equalities(
                     &partition_expressions,
                     &partitions,
                     column_types,
+                    &scan_equalities,
                 ) {
                     Ok(pruned) => regions.extend(pruned),
                     Err(err) => {
@@ -660,12 +675,12 @@ impl DistExtensionPlanner {
     /// created. Predicate extraction must remain bounded by the logical schema, while pruning
     /// needs the physical datatypes to evaluate route expressions. Any lookup failure or
     /// logical/physical datatype mismatch returns `None`, preserving the current candidate regions.
-    async fn partition_column_types_for_pruning(
+    async fn partition_column_types_for_pruning<'a>(
         &self,
         table_name: &TableName,
         logical_table_info: &TableInfo,
         physical_table_id: u32,
-        partition_expressions: &[PartitionExpr],
+        partition_expressions: impl Iterator<Item = &'a PartitionExpr>,
     ) -> Option<HashMap<String, ConcreteDataType>> {
         let physical_partition_columns = if physical_table_id == logical_table_info.table_id() {
             partition_column_types(logical_table_info)
@@ -1112,6 +1127,18 @@ mod tests {
         physical_partition_keys: Vec<usize>,
         expressions: Vec<Option<PartitionExpr>>,
     ) -> (DistExtensionPlanner, LogicalPlan, TableName) {
+        let routes = expressions
+            .into_iter()
+            .enumerate()
+            .map(|(index, expression)| region_route(index as u32 + 1, expression))
+            .collect();
+        planner_and_plan_for_routes(physical_partition_keys, routes).await
+    }
+
+    async fn planner_and_plan_for_routes(
+        physical_partition_keys: Vec<usize>,
+        routes: Vec<RegionRoute>,
+    ) -> (DistExtensionPlanner, LogicalPlan, TableName) {
         let logical_info = table_info(LOGICAL_TABLE_ID, "logical", &["host"], vec![0]);
         let physical_info = table_info(
             PHYSICAL_TABLE_ID,
@@ -1153,11 +1180,6 @@ mod tests {
 
         let backend = Arc::new(MemoryKvBackend::default());
         let metadata_manager = TableMetadataManager::new(backend.clone());
-        let routes = expressions
-            .into_iter()
-            .enumerate()
-            .map(|(index, expression)| region_route(index as u32 + 1, expression))
-            .collect();
         metadata_manager
             .create_table_metadata(
                 physical_info,
@@ -1255,6 +1277,65 @@ mod tests {
 
         let (regions, _) = planner.get_regions(&table_name, &plan).await.unwrap();
         assert_eq!(vec![RegionId::new(LOGICAL_TABLE_ID, 1)], regions);
+    }
+
+    fn hash_partition_routes() -> Vec<RegionRoute> {
+        let hash = Operand::IcebergHash(IcebergHash::new("host"));
+        vec![
+            region_route(1, Some(hash.clone().lt(Value::Int32(0)))),
+            region_route(
+                2,
+                Some(
+                    hash.clone()
+                        .gt_eq(Value::Int32(0))
+                        .and(hash.clone().lt(Value::Int32(1_073_741_824))),
+                ),
+            ),
+            region_route(3, Some(hash.gt_eq(Value::Int32(1_073_741_824)))),
+        ]
+    }
+
+    #[tokio::test]
+    async fn hash_pruning_requires_a_scan_local_equality() {
+        let (planner, plan, table_name) =
+            planner_and_plan_for_routes(vec![0], hash_partition_routes()).await;
+        let (mut regions, _) = planner.get_regions(&table_name, &plan).await.unwrap();
+        regions.sort();
+        assert_eq!(
+            regions,
+            vec![
+                RegionId::new(LOGICAL_TABLE_ID, 1),
+                RegionId::new(LOGICAL_TABLE_ID, 2)
+            ]
+        );
+
+        let scan = plan.inputs()[0];
+        let host_eq = df_col("host").eq(lit("a"));
+        let with_or = LogicalPlanBuilder::from(scan.clone())
+            .filter(host_eq.clone().or(df_col("host").lt(lit("z"))))
+            .unwrap()
+            .build()
+            .unwrap();
+        let after_limit = LogicalPlanBuilder::from(scan.clone())
+            .limit(0, Some(1))
+            .unwrap()
+            .filter(host_eq)
+            .unwrap()
+            .build()
+            .unwrap();
+        for plan in [with_or, after_limit] {
+            let (regions, _) = planner.get_regions(&table_name, &plan).await.unwrap();
+            assert_all_logical_regions(regions);
+        }
+    }
+
+    #[tokio::test]
+    async fn hash_pruning_keeps_regions_while_new_bounds_are_staging() {
+        let mut routes = hash_partition_routes();
+        routes[2].set_leader_staging();
+        let (planner, plan, table_name) = planner_and_plan_for_routes(vec![0], routes).await;
+        let (regions, _) = planner.get_regions(&table_name, &plan).await.unwrap();
+        assert_all_logical_regions(regions);
     }
 
     #[tokio::test]

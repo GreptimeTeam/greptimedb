@@ -462,6 +462,7 @@ async fn execute_repartition_chaos(ctx: FuzzContext, input: FuzzInput) -> Result
     } else {
         alter_table_partitions_expr_from_table_ctx(&before_table_ctx, &mut rng, false)
     };
+
     let after_table_ctx = Arc::new(
         Arc::unwrap_or_clone(before_table_ctx.clone())
             .repartition(repartition_expr.clone())

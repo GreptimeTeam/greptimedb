@@ -75,6 +75,7 @@ fn input() -> NativeNode {
             output: output.clone(),
             source_index: 0,
             ordering: SeriesOrdering::KeyThenTime,
+            time_unit: Default::default(),
         }),
         output,
     }
@@ -87,6 +88,7 @@ fn input_on(grid: Arc<EvalGrid>) -> NativeNode {
             output: output.clone(),
             source_index: 0,
             ordering: SeriesOrdering::Contiguous,
+            time_unit: Default::default(),
         }),
         output,
     }
@@ -103,6 +105,7 @@ fn input_with_fields(count: usize) -> NativeNode {
             output: output.clone(),
             source_index: 0,
             ordering: SeriesOrdering::KeyThenTime,
+            time_unit: Default::default(),
         }),
         output,
     }
@@ -116,6 +119,7 @@ fn interleaved_input() -> NativeNode {
             output: output.clone(),
             source_index: 0,
             ordering: SeriesOrdering::Interleaved,
+            time_unit: Default::default(),
         }),
         output,
     }
@@ -1896,6 +1900,7 @@ fn an_input_must_report_the_binding_it_was_bound_to() {
             })),
             source_index: 0,
             ordering: SeriesOrdering::KeyThenTime,
+            time_unit: Default::default(),
         }),
         output: raw(),
     };
@@ -1911,6 +1916,7 @@ fn an_input_can_bind_aggregate_state() {
             output: state.output.clone(),
             source_index: 0,
             ordering: SeriesOrdering::Contiguous,
+            time_unit: Default::default(),
         }),
         output: state.output.clone(),
     };
@@ -1925,6 +1931,7 @@ fn an_input_can_bind_aggregate_state() {
             output: evaluated_a.clone(),
             source_index: 0,
             ordering: SeriesOrdering::Contiguous,
+            time_unit: Default::default(),
         }),
         output: evaluated(fields(2), grid(0, 60_000, 4)),
     };
@@ -1951,6 +1958,7 @@ fn an_input_can_bind_aggregate_state() {
                 output: evaluated_a.clone(),
                 source_index: 0,
                 ordering: SeriesOrdering::Contiguous,
+                time_unit: Default::default(),
             }),
             output,
         };
@@ -1973,6 +1981,7 @@ fn an_input_can_bind_aggregate_state() {
             output: state_a,
             source_index: 0,
             ordering: SeriesOrdering::Contiguous,
+            time_unit: Default::default(),
         }),
         output: state_group_mismatch,
     };
@@ -1998,6 +2007,7 @@ fn an_input_can_bind_aggregate_state() {
             output: bound,
             source_index: 0,
             ordering: SeriesOrdering::Contiguous,
+            time_unit: Default::default(),
         }),
         output,
     };
@@ -2322,6 +2332,7 @@ fn an_included_metric_name_survives_an_arithmetic_match() {
                 output: output.clone(),
                 source_index,
                 ordering: SeriesOrdering::KeyThenTime,
+                time_unit: Default::default(),
             }),
             output,
         }
@@ -2907,6 +2918,7 @@ fn native_expr_variant_indices_are_a_wire_contract() {
                 source_index: 0,
                 output: raw(),
                 ordering: SeriesOrdering::KeyThenTime,
+                time_unit: Default::default(),
             }),
             0u8,
             "Input",
@@ -3125,6 +3137,7 @@ fn native_tree_supported_declines_the_shapes_the_runtime_refuses() {
             output: evaluated(Arc::new([]), Arc::clone(&out)),
             source_index: 0,
             ordering: SeriesOrdering::Interleaved,
+            time_unit: Default::default(),
         }),
         output: evaluated(Arc::new([]), Arc::clone(&out)),
     };
@@ -3437,9 +3450,10 @@ fn native_tree_supported_declines_a_refused_shape_nested_under_another() {
     }
 }
 
-/// Not shapes: the `@` fold offset or the `predict_linear` instants overflow `i64`.
+/// A window whose fold offset does not fit in `i64` is refused by admission as well as the runtime;
+/// a horizon merely wider than `i64` is admitted, since only differences from it are read.
 #[test]
-fn native_tree_supported_declines_the_instants_that_overflow() {
+fn native_tree_supported_declines_the_fold_offsets_that_overflow() {
     // `predict_linear(some_metric[1m] @ 0, 60)` over a grid starting at 5e18 ms.
     let far = grid(5_000_000_000_000_000_000, 5_000, 3);
     let window = |function: RangeFunction, anchor_ms: Option<i64>, out: Arc<EvalGrid>| NativeNode {
@@ -3459,7 +3473,6 @@ fn native_tree_supported_declines_the_instants_that_overflow() {
         },
         output: evaluated(Arc::new([]), out),
     };
-    // Fold offset 5e18 ms plus a grid point of 5e18 ms overflows `i64`.
     let horizon = window(
         RangeFunction::PredictLinear(60.0),
         Some(0),
@@ -3467,16 +3480,26 @@ fn native_tree_supported_declines_the_instants_that_overflow() {
     );
     assert_admission(
         horizon,
-        false,
-        "a predict_linear horizon over the grid that overflows",
+        true,
+        "a predict_linear horizon past i64 over a fitting fold offset",
     );
-    // `@ -5e18` over that grid is a 1e19 ms fold offset on its own.
+    // `@ -5e18` over that grid is a 1e19 ms fold offset on its own, so even `rate` refuses it.
     let anchored = window(
         RangeFunction::Rate,
         Some(-5_000_000_000_000_000_000),
         Arc::clone(&far),
     );
     assert_admission(anchored, false, "an `@` anchor whose fold offset overflows");
+    let anchored_horizon = window(
+        RangeFunction::PredictLinear(60.0),
+        Some(-5_000_000_000_000_000_000),
+        Arc::clone(&far),
+    );
+    assert_admission(
+        anchored_horizon,
+        false,
+        "a predict_linear horizon whose fold offset overflows",
+    );
     let fitting = window(
         RangeFunction::PredictLinear(60.0),
         Some(0),
