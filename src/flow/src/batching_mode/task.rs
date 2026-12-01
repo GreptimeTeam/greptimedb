@@ -22,8 +22,8 @@ use catalog::kvbackend::KvBackendCatalogManager;
 use client::OutputWithMetrics;
 use common_error::ext::BoxedError;
 use common_meta::key::schema_name::SchemaNameKey;
-use common_query::logical_plan::breakup_insert_plan;
 use common_query::OutputData;
+use common_query::logical_plan::breakup_insert_plan;
 use common_telemetry::tracing::warn;
 use common_telemetry::{debug, info};
 use common_time::{TimeToLive, Timestamp};
@@ -39,7 +39,7 @@ use futures::TryStreamExt;
 use query::QueryEngineRef;
 use query::options::{
     FLOW_INCREMENTAL_AFTER_SEQS, FLOW_INCREMENTAL_MODE, FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE,
-    FLOW_REPAIR_MODE, FLOW_REPAIR_MODE_DISCOVERY, FLOW_RETURN_REGION_SEQ,
+    FLOW_READ_ROW_SEQUENCE, FLOW_REPAIR_MODE, FLOW_REPAIR_MODE_DISCOVERY, FLOW_RETURN_REGION_SEQ,
 };
 use query::query_engine::DefaultSerializer;
 use session::context::QueryContextRef;
@@ -1235,11 +1235,20 @@ impl BatchingTask {
 
         let res = res?;
         let (affected_rows, _) = res.output.extract_rows_and_cost();
+        // Derived before the transition so a report the flow cannot expand leaves no state behind.
+        let owed_windows = self.hidden_row_windows(&res)?;
         let decision = {
             let mut state = self.state.write().unwrap();
             Self::apply_query_result_to_state(&mut state, &res, elapsed, coverage)
         };
         Self::record_checkpoint_decision(flow_id, decision);
+        if !owed_windows.is_empty() {
+            let mut state = self.state.write().unwrap();
+            state.dirty_time_windows.add_windows(owed_windows);
+            // The repair the round owes outranks its advance: only a read that does not filter
+            // through the cursor can repair the windows that cursor hid.
+            state.mark_full_snapshot();
+        }
         Ok(Some((affected_rows, elapsed)))
     }
 
@@ -1497,6 +1506,12 @@ impl BatchingTask {
                 if let Some(error) = res.metrics.completion_error() {
                     warn!("Flow {flow_id} completed with terminal metrics error: {error}");
                 }
+                // A read that cannot say whether it hid rows cannot complete the round.
+                if let Err(err) =
+                    Self::ensure_hidden_row_report_stated(&res, &extensions, self.config.flow_id)
+                {
+                    return Ok(Some((Err(err), elapsed)));
+                }
                 debug!(
                     "Flow {flow_id} executed, affected_rows: {affected_rows:?}, elapsed: {:?}, watermark: {:?}",
                     elapsed,
@@ -1530,6 +1545,105 @@ impl BatchingTask {
     /// it could prove any checkpoint advancement.
     fn restore_dirty_windows_after_failure(&self, query: &PlanInfo) {
         self.restore_dirty_windows(&query.dirty_restore);
+    }
+
+    /// Expands the time ranges an exact read hid into the whole Flow windows they fall in.
+    ///
+    /// `Some(vec![])` — the read hid nothing — expands to no window.
+    fn hidden_row_windows(
+        &self,
+        res: &OutputWithMetrics,
+    ) -> Result<Vec<(Timestamp, Timestamp)>, Error> {
+        let Some(reports) = res
+            .metrics
+            .get()
+            .and_then(|metrics| metrics.substituted_row_ranges)
+        else {
+            return Ok(Vec::new());
+        };
+        if reports.is_empty() {
+            return Ok(Vec::new());
+        }
+        let time_window_expr = self
+            .config
+            .time_window_expr
+            .as_ref()
+            .context(UnexpectedSnafu {
+                reason: format!(
+                    "Flow {} hid rows but has no time-window expression to recompute them",
+                    self.config.flow_id
+                ),
+            })?;
+        let mut windows = BTreeSet::new();
+        for report in &reports {
+            for range in &report.ranges {
+                let mut cursor = Timestamp::new_millisecond(range.start_millis);
+                let end = Timestamp::new_millisecond(range.end_millis);
+                loop {
+                    let (lower, upper) = time_window_expr.eval(cursor)?;
+                    let lower = lower.context(UnexpectedSnafu {
+                        reason: format!(
+                            "Flow {} time-window expression returned no lower bound for {cursor:?}",
+                            self.config.flow_id
+                        ),
+                    })?;
+                    let upper = upper.context(UnexpectedSnafu {
+                        reason: format!(
+                            "Flow {} time-window expression returned no upper bound for {cursor:?}",
+                            self.config.flow_id
+                        ),
+                    })?;
+                    windows.insert((lower, upper));
+                    if upper > end {
+                        break;
+                    }
+                    if upper <= cursor {
+                        return UnexpectedSnafu {
+                            reason: format!(
+                                "Flow {} time-window expression does not advance past {cursor:?}",
+                                self.config.flow_id
+                            ),
+                        }
+                        .fail();
+                    }
+                    cursor = upper;
+                }
+            }
+        }
+        Ok(windows.into_iter().collect())
+    }
+
+    /// Rejects a round whose read cannot state whether it hid rows.
+    ///
+    /// A terminal metrics error and an unstated report are both unknown rather than empty: they
+    /// fail the round before any checkpoint state is applied.
+    fn ensure_hidden_row_report_stated(
+        res: &OutputWithMetrics,
+        extensions: &[(&'static str, String)],
+        flow_id: FlowId,
+    ) -> Result<(), Error> {
+        if let Some(error) = res.metrics.completion_error() {
+            return UnexpectedSnafu {
+                reason: format!("Flow {flow_id} terminal read report failed: {error}"),
+            }
+            .fail();
+        }
+        let asked = extensions
+            .iter()
+            .any(|(key, _)| *key == FLOW_READ_ROW_SEQUENCE);
+        if asked
+            && res
+                .metrics
+                .get()
+                .and_then(|metrics| metrics.substituted_row_ranges)
+                .is_none()
+        {
+            return UnexpectedSnafu {
+                reason: format!("Flow {flow_id} exact read did not state whether it hid rows"),
+            }
+            .fail();
+        }
+        Ok(())
     }
 
     /// Restore scoped windows through `TaskState` so fenced repair can decide
