@@ -28,7 +28,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use auth::UserProviderRef;
+use auth::{DefaultPermissionChecker, PermissionCheckerRef, UserProviderRef};
 use axum::{Router as AxumRouter, middleware, routing};
 use servers::http::authorize::{AuthState, check_admin_auth, inner_admin_auth};
 use tonic::body::Body;
@@ -100,6 +100,10 @@ pub fn make_admin_service(metasrv: Arc<Metasrv>) -> Admin {
     Admin {
         router: Arc::new(router),
         user_provider: metasrv.plugins().get::<UserProviderRef>(),
+        permission_checker: metasrv
+            .plugins()
+            .get::<PermissionCheckerRef>()
+            .unwrap_or_else(DefaultPermissionChecker::arc),
     }
 }
 
@@ -120,6 +124,7 @@ where
 {
     router: Arc<Router>,
     user_provider: Option<UserProviderRef>,
+    permission_checker: PermissionCheckerRef,
 }
 
 impl Admin {
@@ -127,6 +132,7 @@ impl Admin {
         Self {
             router: Arc::new(router),
             user_provider: None,
+            permission_checker: DefaultPermissionChecker::arc(),
         }
     }
 }
@@ -147,8 +153,9 @@ impl Service<http::Request<Body>> for Admin {
     fn call(&mut self, req: http::Request<Body>) -> Self::Future {
         let router = self.router.clone();
         let user_provider = self.user_provider.clone();
+        let permission_checker = self.permission_checker.clone();
         Box::pin(async move {
-            let req = match inner_admin_auth(user_provider, req).await {
+            let req = match inner_admin_auth(user_provider, permission_checker, req).await {
                 Ok(req) => req,
                 Err(resp) => return Ok(resp.map(Body::new)),
             };
@@ -246,7 +253,8 @@ fn check_path(path: &str) {
 
 /// Expose admin HTTP endpoints as an Axum router for the main HTTP server.
 pub fn admin_axum_router(metasrv: Arc<Metasrv>) -> AxumRouter {
-    let auth_state = AuthState::new(metasrv.plugins().get::<UserProviderRef>());
+    let auth_state = AuthState::new(metasrv.plugins().get::<UserProviderRef>())
+        .with_permission_checker(metasrv.plugins().get::<PermissionCheckerRef>());
     let node_lease_handler = NodeLeaseHandler {
         meta_peer_client: metasrv.meta_peer_client().clone(),
     };
@@ -695,15 +703,59 @@ mod axum_admin_tests {
     use crate::metasrv::builder::MetasrvBuilder;
     use crate::service::admin::sequencer::NextTableIdResponse;
 
+    struct RejectAdminChecker {
+        error: bool,
+    }
+
+    impl auth::PermissionChecker for RejectAdminChecker {
+        fn check_permission(
+            &self,
+            _: auth::UserInfoRef,
+            req: auth::PermissionReq,
+        ) -> auth::error::Result<auth::PermissionResp> {
+            assert!(matches!(
+                req,
+                auth::PermissionReq::Action(auth::METASRV_ADMIN)
+            ));
+            if self.error {
+                auth::error::PermissionDeniedSnafu.fail()
+            } else {
+                Ok(auth::PermissionResp::Reject)
+            }
+        }
+
+        fn check_permission_with_table_targets(
+            &self,
+            _: auth::UserInfoRef,
+            _: auth::PermissionReq,
+            _: auth::PermissionTableTargets,
+            _: Option<&str>,
+        ) -> auth::error::Result<auth::PermissionResp> {
+            panic!("Cluster administration has no table targets")
+        }
+    }
+
     #[tokio::test]
     async fn test_admin_auth_on_both_listeners() {
         for configured in [false, true] {
-            for legacy in [false, true] {
+            for (legacy, checker_mode) in [
+                (false, 0),
+                (true, 0),
+                (false, 1),
+                (true, 1),
+                (false, 2),
+                (true, 2),
+            ] {
                 let plugins = common_base::Plugins::new();
                 if configured {
                     plugins.insert::<UserProviderRef>(auth::user_provider_from_option(
-                        "static_user_provider:cmd:root:admin=secret,reader:ro=secret,writer:rw=secret",
+                        "static_user_provider:cmd:root=secret,reader:ro=secret,writer:rw=secret,ingest:wo=secret",
                     ).unwrap());
+                }
+                if checker_mode != 0 {
+                    plugins.insert::<PermissionCheckerRef>(Arc::new(RejectAdminChecker {
+                        error: checker_mode == 2,
+                    }));
                 }
                 let metasrv = Arc::new(
                     MetasrvBuilder::new()
@@ -718,7 +770,8 @@ mod axum_admin_tests {
                     (None, StatusCode::UNAUTHORIZED),
                     (Some("Basic cm9vdDpiYWQ="), StatusCode::UNAUTHORIZED),
                     (Some("Basic cmVhZGVyOnNlY3JldA=="), StatusCode::FORBIDDEN),
-                    (Some("Basic d3JpdGVyOnNlY3JldA=="), StatusCode::FORBIDDEN),
+                    (Some("Basic d3JpdGVyOnNlY3JldA=="), StatusCode::OK),
+                    (Some("Basic aW5nZXN0OnNlY3JldA=="), StatusCode::OK),
                     (Some("Basic cm9vdDpzZWNyZXQ="), StatusCode::OK),
                 ] {
                     metasrv
@@ -746,7 +799,11 @@ mod axum_admin_tests {
                             .status()
                     };
                     let expected = if configured {
-                        authenticated_status
+                        if checker_mode != 0 && authenticated_status == StatusCode::OK {
+                            StatusCode::FORBIDDEN
+                        } else {
+                            authenticated_status
+                        }
                     } else {
                         StatusCode::OK
                     };
@@ -762,21 +819,37 @@ mod axum_admin_tests {
                 }
                 if configured {
                     // Health is not an implicit exception to the admin policy.
-                    let request = Request::builder().uri("/admin/health");
-                    let status = if legacy {
-                        make_admin_service(metasrv.clone())
-                            .oneshot(request.body(tonic::body::Body::empty()).unwrap())
-                            .await
-                            .unwrap()
-                            .status()
-                    } else {
-                        admin_axum_router(metasrv.clone())
-                            .oneshot(request.body(Body::empty()).unwrap())
-                            .await
-                            .unwrap()
-                            .status()
-                    };
-                    assert_eq!(status, StatusCode::UNAUTHORIZED);
+                    for (header, expected) in [
+                        (None, StatusCode::UNAUTHORIZED),
+                        (Some("Basic cmVhZGVyOnNlY3JldA=="), StatusCode::FORBIDDEN),
+                        (
+                            Some("Basic d3JpdGVyOnNlY3JldA=="),
+                            if checker_mode == 0 {
+                                StatusCode::OK
+                            } else {
+                                StatusCode::FORBIDDEN
+                            },
+                        ),
+                    ] {
+                        let mut request = Request::builder().uri("/admin/health");
+                        if let Some(header) = header {
+                            request = request.header("Authorization", header);
+                        }
+                        let status = if legacy {
+                            make_admin_service(metasrv.clone())
+                                .oneshot(request.body(tonic::body::Body::empty()).unwrap())
+                                .await
+                                .unwrap()
+                                .status()
+                        } else {
+                            admin_axum_router(metasrv.clone())
+                                .oneshot(request.body(Body::empty()).unwrap())
+                                .await
+                                .unwrap()
+                                .status()
+                        };
+                        assert_eq!(status, expected);
+                    }
                 }
             }
         }

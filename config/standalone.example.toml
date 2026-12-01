@@ -20,8 +20,6 @@ default_column_prefix = "greptime"
 
 ## The user provider for authentication.
 ## Examples: "static_user_provider:file:/path/to/users", "static_user_provider:cmd:greptime_user=greptime_pwd"
-## An explicit `username:admin=password` entry grants administrator identity with read/write access.
-## Existing unmarked, rw, ro, and wo entries remain non-admins.
 ## Password verifier formats: "plain:<password>", "pbkdf2_sha256:<iterations>:<hex_salt>:<hex_hash>",
 ## "mysql_native_password:<hex_sha1_sha1_password>",
 ## "pg_scram_sha256:<iterations>:<hex_salt>:<hex_stored_key>:<hex_server_key>"

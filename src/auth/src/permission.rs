@@ -145,6 +145,9 @@ impl PermissionAction {
     }
 }
 
+/// Cluster administration, authorized independently of database access.
+pub const METASRV_ADMIN: PermissionAction = PermissionAction::write("metasrv.admin");
+
 pub const COPY_TO: PermissionAction = PermissionAction::read("copy.to");
 pub const PROMQL_QUERY: PermissionAction = PermissionAction::read("promql.query");
 pub const LOG_QUERY: PermissionAction = PermissionAction::read("log.query");
@@ -171,6 +174,7 @@ pub const SEMANTIC_GRAPH_QUERY: PermissionAction = PermissionAction::read("seman
 /// Downstream crates may define additional actions with [`PermissionAction::read`] and
 /// [`PermissionAction::write`].
 pub const ALL_ACTIONS: &[PermissionAction] = &[
+    METASRV_ADMIN,
     COPY_TO,
     PROMQL_QUERY,
     LOG_QUERY,
@@ -724,7 +728,6 @@ mod tests {
                 (PermissionMode::ReadOnly, access_mode == AccessMode::Read),
                 (PermissionMode::WriteOnly, access_mode == AccessMode::Write),
                 (PermissionMode::ReadWrite, true),
-                (PermissionMode::Admin, true),
             ] {
                 let user = DefaultUserInfo::with_name_and_permission("test_user", permission_mode);
                 let result = checker.check_permission(user, req.clone()).unwrap();

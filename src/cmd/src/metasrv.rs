@@ -165,7 +165,7 @@ pub struct StartCommand {
     http_addr: Option<String>,
     #[clap(long)]
     http_timeout: Option<u64>,
-    /// User provider for admin authentication; authenticated users must be administrators.
+    /// User provider for admin authentication; authenticated users must have permission for admin operations.
     #[clap(long)]
     user_provider: Option<SecretString>,
     #[clap(long, default_value = "GREPTIMEDB_METASRV")]
@@ -466,13 +466,13 @@ mod tests {
         let cmd = StartCommand::try_parse_from([
             "metasrv",
             "--user-provider",
-            "static_user_provider:cmd:operator:admin=cli-secret",
+            "static_user_provider:cmd:operator:rw=cli-secret",
         ])
         .unwrap();
         assert!(!format!("{cmd:?}").contains("cli-secret"));
         let mut opts = MetasrvOptions::default();
         opts.component.user_provider = Some(
-            "static_user_provider:cmd:operator:admin=file-secret"
+            "static_user_provider:cmd:operator:rw=file-secret"
                 .to_string()
                 .into(),
         );
@@ -484,7 +484,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .expose_secret(),
-            "static_user_provider:cmd:operator:admin=cli-secret"
+            "static_user_provider:cmd:operator:rw=cli-secret"
         );
         assert!(!toml::to_string(&opts).unwrap().contains("cli-secret"));
     }

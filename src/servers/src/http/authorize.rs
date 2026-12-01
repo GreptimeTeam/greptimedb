@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use ::auth::{AuthMethod, UserProviderRef};
+use ::auth::{
+    AuthMethod, DefaultPermissionChecker, METASRV_ADMIN, PermissionCheckerRef, PermissionReq,
+    PermissionResp, UserProviderRef,
+};
 use api::v1::Basic;
 use axum::Json;
 use axum::extract::{Request, State};
@@ -49,11 +52,23 @@ use crate::influxdb::{is_influxdb_request, is_influxdb_v2_request};
 #[derive(Clone)]
 pub struct AuthState {
     user_provider: Option<UserProviderRef>,
+    permission_checker: PermissionCheckerRef,
 }
 
 impl AuthState {
     pub fn new(user_provider: Option<UserProviderRef>) -> Self {
-        Self { user_provider }
+        Self {
+            user_provider,
+            permission_checker: DefaultPermissionChecker::arc(),
+        }
+    }
+
+    /// Uses the registered checker for administration requests.
+    pub fn with_permission_checker(mut self, checker: Option<PermissionCheckerRef>) -> Self {
+        if let Some(checker) = checker {
+            self.permission_checker = checker;
+        }
+        self
     }
 }
 
@@ -225,6 +240,7 @@ pub async fn check_http_auth(
 /// No provider preserves the unauthenticated deployment mode.
 pub async fn inner_admin_auth<B>(
     user_provider: Option<UserProviderRef>,
+    permission_checker: PermissionCheckerRef,
     mut req: Request<B>,
 ) -> std::result::Result<Request<B>, Response> {
     let Some(provider) = user_provider else {
@@ -250,12 +266,19 @@ pub async fn inner_admin_auth<B>(
     }
     .map_err(err_response)?;
 
-    if !user.is_admin() {
+    if matches!(
+        permission_checker
+            .check_permission(user.clone(), PermissionReq::Action(METASRV_ADMIN))
+            .map_err(
+                |err| (StatusCode::FORBIDDEN, ErrorResponse::from_error(err)).into_response()
+            )?,
+        PermissionResp::Reject
+    ) {
         return Err((
             StatusCode::FORBIDDEN,
             ErrorResponse::from_error_message(
                 common_error::status_code::StatusCode::PermissionDenied,
-                "Administrator privileges are required".to_string(),
+                "Permission denied for metasrv administration".to_string(),
             ),
         )
             .into_response());
@@ -276,7 +299,7 @@ pub async fn check_admin_auth(
     req: Request,
     next: Next,
 ) -> Response {
-    match inner_admin_auth(auth_state.user_provider, req).await {
+    match inner_admin_auth(auth_state.user_provider, auth_state.permission_checker, req).await {
         Ok(req) => next.run(req).await,
         Err(resp) => resp,
     }
@@ -639,11 +662,11 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn test_admin_bearer_identity_and_privileges() {
-        for administrator in [false, true] {
-            let option = if administrator {
-                "static_user_provider:cmd:user:admin=secret"
+        for writable in [false, true] {
+            let option = if writable {
+                "static_user_provider:cmd:user:rw=secret"
             } else {
-                "static_user_provider:cmd:user=secret"
+                "static_user_provider:cmd:user:ro=secret"
             };
             let user = auth::user_provider_from_option(option)
                 .unwrap()
@@ -663,19 +686,22 @@ pub(crate) mod tests {
                         .unwrap();
                     let provider: UserProviderRef =
                         std::sync::Arc::new(AdminTokenProvider { user: user.clone() });
-                    let result = inner_admin_auth(Some(provider), req).await;
+                    let result =
+                        inner_admin_auth(Some(provider), DefaultPermissionChecker::arc(), req)
+                            .await;
                     if token != "valid" {
                         assert_eq!(result.unwrap_err().status(), StatusCode::UNAUTHORIZED);
-                    } else if !administrator {
+                    } else if !writable {
                         assert_eq!(result.unwrap_err().status(), StatusCode::FORBIDDEN);
                     } else {
                         let req = result.unwrap();
-                        assert!(
+                        assert_eq!(
                             req.extensions()
                                 .get::<QueryContext>()
                                 .unwrap()
                                 .current_user()
-                                .is_admin()
+                                .username(),
+                            "user"
                         );
                     }
                 }

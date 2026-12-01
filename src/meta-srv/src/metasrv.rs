@@ -1021,11 +1021,11 @@ mod tests {
     fn test_admin_provider_configuration_redaction() {
         use common_base::secrets::ExposeSecret;
         let opts: super::MetasrvOptions =
-            toml::from_str(r#"user_provider = "static_user_provider:cmd:root:admin=admin-secret""#)
+            toml::from_str(r#"user_provider = "static_user_provider:cmd:root:rw=admin-secret""#)
                 .unwrap();
         assert_eq!(
             opts.user_provider.as_ref().unwrap().expose_secret(),
-            "static_user_provider:cmd:root:admin=admin-secret"
+            "static_user_provider:cmd:root:rw=admin-secret"
         );
         let serialized = toml::to_string(&opts).unwrap();
         assert!(!serialized.contains("admin-secret"));

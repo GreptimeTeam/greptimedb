@@ -71,7 +71,7 @@ abstraction, election, key encoding, and the DDL manager live in `common-meta`;
 Clients use the `meta-client` crate (`MetaClient`). On the server side the entry
 points are the gRPC services under `src/meta-srv/src/service/` and the HTTP admin
 API under `src/meta-srv/src/service/admin/`. Both HTTP and legacy RPC admin
-entry points require authentication and `UserInfo::is_admin()` when a user
+entry points require authentication and the `metasrv.admin` permission action when a user
 provider is configured; retain the cross-entry-point rejection/state tests.
 
 ## When you change X, also touch Y

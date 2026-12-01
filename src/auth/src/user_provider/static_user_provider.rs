@@ -101,27 +101,6 @@ pub mod test {
     use crate::user_provider::static_user_provider::StaticUserProvider;
     use crate::user_provider::{Identity, Password};
 
-    #[tokio::test]
-    async fn test_explicit_administrator() {
-        for permission in ["", ":rw", ":ro", ":wo", ":admin"] {
-            let provider =
-                StaticUserProvider::new(&format!("cmd:user{permission}=secret")).unwrap();
-            let user = provider
-                .authenticate(
-                    crate::Identity::UserId("user", None),
-                    crate::Password::PlainText("secret".to_string().into()),
-                )
-                .await
-                .unwrap();
-            assert_eq!(user.is_admin(), permission == ":admin");
-            if permission == ":admin" {
-                let info = user.as_any().downcast_ref::<DefaultUserInfo>().unwrap();
-                assert!(info.permission_mode().can_read());
-                assert!(info.permission_mode().can_write());
-            }
-        }
-    }
-
     async fn test_authenticate(provider: &dyn UserProvider, username: &str, password: &str) {
         let re = provider
             .authenticate(

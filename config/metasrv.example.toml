@@ -1,9 +1,8 @@
 ## User provider for admin authentication. Unset preserves anonymous admin access.
 ## When set, all `/admin/*` requests on both HTTP and legacy RPC listeners require
-## valid credentials and an explicit administrator identity, including `/admin/health`.
-## Static and watched-file providers use `username:admin=password` to grant this role;
-## existing unmarked, rw, ro, and wo users remain non-admins.
-## Example: "static_user_provider:cmd:operator:admin=CHANGE_ME"
+## valid credentials and permission for admin operations, including `/admin/health`.
+## Static and watched-file providers allow default, rw, and wo users; ro users are denied.
+## Example: "static_user_provider:cmd:operator:rw=CHANGE_ME"
 ## Inline credentials are redacted in logs and serialized configuration.
 ## Existing anonymous scripts/probes must send credentials after enabling a provider.
 ## Protect admin credentials with TLS termination.

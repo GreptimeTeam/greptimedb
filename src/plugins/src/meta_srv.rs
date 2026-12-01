@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use auth::UserProviderRef;
+use auth::{DefaultPermissionChecker, PermissionCheckerRef, UserProviderRef};
 use common_base::Plugins;
 use common_base::secrets::ExposeSecret;
 use common_error::ext::BoxedError;
@@ -39,6 +39,7 @@ pub async fn setup_metasrv_plugins_pre_build(
             .map_err(BoxedError::new)
             .context(OtherSnafu)?;
         plugins.insert::<UserProviderRef>(provider);
+        plugins.insert::<PermissionCheckerRef>(DefaultPermissionChecker::arc());
     }
     Ok(())
 }
@@ -75,7 +76,7 @@ mod tests {
             .unwrap();
         assert!(plugins.get::<UserProviderRef>().is_none());
         opts.user_provider = Some(
-            "static_user_provider:cmd:operator:admin=secret"
+            "static_user_provider:cmd:operator:ro=secret"
                 .to_string()
                 .into(),
         );
@@ -91,6 +92,13 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(user.is_admin());
+        assert!(matches!(
+            plugins
+                .get::<PermissionCheckerRef>()
+                .unwrap()
+                .check_permission(user, auth::PermissionReq::Action(auth::METASRV_ADMIN))
+                .unwrap(),
+            auth::PermissionResp::Reject
+        ));
     }
 }
