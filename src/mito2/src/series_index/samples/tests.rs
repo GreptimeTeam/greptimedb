@@ -29,7 +29,7 @@ use object_store::ObjectStore;
 use object_store::layers::mock::{self, MockLayerBuilder, oio};
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::RegionMetadataRef;
-use store_api::storage::FileId;
+use store_api::storage::{FileId, RegionId};
 
 use super::metadata::{Bounds, FOOTER_SIZE, Group, HEADER_SIZE, Page, PayloadReference};
 use super::*;
@@ -286,6 +286,21 @@ async fn build(
         parts.iter().map(|part| part.file_size),
     )
 }
+
+async fn upload_memory_part(
+    store: &ObjectStore,
+    region_id: RegionId,
+    part: &super::bulk::NarthexBulkPart,
+) -> FileHandle {
+    let prefix = location::narthex_file_dir(REGION_DIR, part.file_id());
+    part.upload(store.clone(), &prefix).await.unwrap();
+    samples_handle(
+        RegionFileId::new(region_id, part.file_id()),
+        part.manifest().len() as u64,
+        part.parts().iter().map(|p| p.len() as u64),
+    )
+}
+
 /// Replaces a single part and updates the manifest and SST sizes to match.
 async fn rewrite_part(
     store: &ObjectStore,
@@ -546,13 +561,7 @@ async fn lossless_round_trip_all_units_and_input_batches(#[values(false, true)] 
                 .map(|table_id| new_sparse_primary_key(&["a", "b"], &m, table_id, 42).into())
                 .collect();
             assert_eq!(expected, keys);
-            let prefix = location::narthex_file_dir(REGION_DIR, part.file_id());
-            part.upload(store.clone(), &prefix).await.unwrap();
-            samples_handle(
-                RegionFileId::new(m.region_id, part.file_id()),
-                part.manifest().len() as u64,
-                part.parts().iter().map(|p| p.len() as u64),
-            )
+            upload_memory_part(&store, m.region_id, &part).await
         } else {
             build(&format, &store, m.clone(), &batches).await
         };
@@ -1035,8 +1044,11 @@ impl mock::Read for RecordingRead {
         self.inner.read(range).await
     }
 }
+#[rstest::rstest]
+#[case::object_store(false)]
+#[case::direct_upload(true)]
 #[tokio::test]
-async fn group_pruning_preserves_colliding_keys_and_skips_unselected_ranges() {
+async fn group_pruning_preserves_colliding_keys_and_skips_unselected_ranges(#[case] direct: bool) {
     let store = store();
     let meta = metadata();
     let format = ColumnarSamplesFormat {
@@ -1048,13 +1060,15 @@ async fn group_pruning_preserves_colliding_keys_and_skips_unselected_ranges() {
     let partner = exact(&meta, &["a", "c"], 1, 7);
     let other = exact(&meta, &["a", "d"], 1, 8);
     let keys = [&selected, &selected, &partner, &other].map(|key| key.bytes().to_vec());
-    let handle = build(
-        &format,
-        &store,
-        meta.clone(),
-        &[keyed_batch(&meta, &keys, &[10, 50, 50, 50], true)],
-    )
-    .await;
+    let batch = keyed_batch(&meta, &keys, &[10, 50, 50, 50], true);
+    let handle = if direct {
+        let mut writer = writer::SamplesWriter::memory(meta.clone(), format.clone()).unwrap();
+        writer.push_memory(&batch).unwrap();
+        let part = writer.finish_memory().unwrap();
+        upload_memory_part(&store, meta.region_id, &part).await
+    } else {
+        build(&format, &store, meta, &[batch]).await
+    };
     let manifest = manifest(&store, &handle).await;
     assert_eq!(1, manifest.files.len());
     let path = manifest.part_path(0);
@@ -1088,7 +1102,9 @@ async fn group_pruning_preserves_colliding_keys_and_skips_unselected_ranges() {
         .unwrap();
     assert_eq!(batches.len(), 1);
     assert_eq!(batches[0].key, selected);
-    assert_eq!(collect_rows(&batches)[0].2, 50);
+    let rows = collect_rows(&batches);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].2, 50);
     // Group 0 misses on time and group 3 misses on ID. Group 2 shares both
     // coarse bounds with the match, so only its exact key can disqualify it.
     {
