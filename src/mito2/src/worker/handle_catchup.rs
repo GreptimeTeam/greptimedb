@@ -66,7 +66,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     /// takeover. `takeover` carries what the engine prepared for it (see [TakeoverPrepared]): the
     /// manifest version it began from, when that read returned, the listed bound of the source's
     /// WAL and the candidate lease id; or the error of the preparation, which the worker answers
-    /// after skipping the catchup of a region that is writable and awaits no Leader lease. The
+    /// unless it skips the catchup of a region that is writable and awaits no Leader lease. The
     /// takeover waits for a lease of its candidate before it hands the region over up to that
     /// bound. For any other catchup `takeover` is None, and a takeover without it fails.
     pub(crate) async fn handle_catchup_request(
