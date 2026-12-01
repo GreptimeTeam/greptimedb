@@ -3289,7 +3289,6 @@ fn fused(tree: NativeTree) -> FusedSeries {
     .expect("the binding matches the tree")
 }
 
-/// The physical node of `node` over `input`, reading the complete labels every frame carries.
 /// The evaluated series that `batches` of a frame declared as `schema` decode to.
 async fn decode_frames(schema: SchemaRef, batches: Vec<RecordBatch>) -> Vec<(Series, bool)> {
     unpack_evaluated_series(
@@ -3359,6 +3358,7 @@ fn frame_node(tree: &NativeTree) -> FusedSeries {
     .expect("the tree is evaluated on a grid")
 }
 
+/// The physical node of `node` over `input`, reading the complete labels every frame carries.
 fn plan_of(
     node: FusedSeries,
     input: Arc<dyn ExecutionPlan>,

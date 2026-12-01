@@ -2262,11 +2262,11 @@ async fn pieces_of_one_label_set_meet_on_one_output() {
     );
 }
 
-/// An input whose only contribution to an identity is an empty closing chunk still closes its part:
+/// An input whose only contribution to an identity is an empty closing chunk adds no second close:
 /// the identity is published once, with the other input's rows, and a multi-chunk chain of another
 /// identity merges whole beside it.
 #[tokio::test]
-async fn an_input_contributing_only_an_empty_close_merges_into_the_identity() {
+async fn an_empty_close_from_one_input_adds_no_second_close() {
     let routing = Routing::new(2);
     let shared = labels("web-1");
     let other = labels_elsewhere(&routing, &shared);
@@ -3931,7 +3931,7 @@ async fn composing_two_nodes_does_not_deadlock_when_the_inner_output_is_empty() 
 }
 
 #[tokio::test]
-async fn owner_waits_for_every_input_and_merges_positions_in_order() {
+async fn owner_merges_a_late_earlier_position_into_one_close() {
     let metric = labels("owner-order");
     let switch = Arc::new(Switch::default());
     let child = gated(
