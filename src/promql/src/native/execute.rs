@@ -729,11 +729,16 @@ impl InstantRuntime {
         let time = buffered_time(&self.chunks)?;
         let fields = buffered_fields(&self.chunks, self.schema.fields.len())?;
         // The existing planner's `InstantManipulate` reads a stale marker from the first field
-        // only, so a marker in another field does not suppress the row.
-        let staleness = fields
-            .get(0)
-            .cloned()
-            .map_or_else(|| fields.clone(), SeriesFields::one);
+        // only, so a marker in another field does not suppress the row. A range selector's window
+        // is filtered by `SeriesNormalize` instead, which drops a row stale in any field.
+        let staleness = if self.selection.value == InstantValue::Row {
+            fields.clone()
+        } else {
+            fields
+                .get(0)
+                .cloned()
+                .map_or_else(|| fields.clone(), SeriesFields::one)
+        };
         let grid = Arc::clone(&self.selection.output_grid);
         let spec = grid.spec();
         if let Some(at_ms) = self.selection.at_ms {

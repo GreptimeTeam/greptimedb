@@ -14253,6 +14253,20 @@ async fn native_promql_answers_timestamp_over_a_multi_field_table() {
         assert_eq!(vec!["b_stale"], hosts, "`{query}`");
     }
 
+    // A range selector's window drops a sample stale in any field, as the existing plan's
+    // `SeriesNormalize` does, so neither host has a sample in it.
+    let sql = "TQL EVAL (0, 0, '1s') timestamp_stale[1s]";
+    observer.clear();
+    let native = native_answer(native_tql_output(&instance, sql, true).await).await;
+    assert_eq!(
+        Some("FusedSeriesExec".to_string()),
+        observer.answering_node(),
+        "the range selector must answer from the fused node, not the existing plan"
+    );
+    let legacy = native_answer(native_tql_output(&instance, sql, false).await).await;
+    assert_eq!(native, legacy);
+    assert!(native.rows.is_empty(), "{:?}", native.rows);
+
     for query in [
         "timestamp(timestamp_null)",
         "timestamp(-timestamp_null)",
