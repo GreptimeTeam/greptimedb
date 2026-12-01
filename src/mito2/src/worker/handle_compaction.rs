@@ -31,6 +31,14 @@ use crate::sst::index::IndexBuildType;
 use crate::worker::RegionWorkerLoop;
 use crate::worker::handle_rebuild_index::needs_background_indexes;
 
+fn record_remote_input_bytes(edit: &crate::manifest::action::RegionEdit) {
+    let bytes = edit
+        .files_to_remove
+        .iter()
+        .fold(0u64, |total, file| total.saturating_add(file.file_size));
+    crate::metrics::REMOTE_COMPACTION_APPLIED_INPUT_BYTES.inc_by(bytes);
+}
+
 fn made_progress(files_to_add: usize, files_to_remove: usize) -> bool {
     files_to_add > 0 || files_to_remove > files_to_add
 }
@@ -62,6 +70,9 @@ impl<S> RegionWorkerLoop<S> {
                         let progress =
                             made_progress(edit.files_to_add.len(), edit.files_to_remove.len());
                         self.apply_published_edit(&region, edit.clone(), &[]).await;
+                        if self.compaction_scheduler.is_remote_unit(region_id, plan_id) {
+                            record_remote_input_bytes(&edit);
+                        }
                         self.listener.on_compaction_unit_applied(region_id, plan_id);
                         self.compaction_scheduler.on_unit_finished(
                             region_id,
@@ -230,14 +241,7 @@ impl<S> RegionWorkerLoop<S> {
         self.apply_published_edit(&region, request.edit.clone(), &[])
             .await;
 
-        crate::metrics::REMOTE_COMPACTION_APPLIED_INPUT_BYTES.inc_by(
-            request
-                .edit
-                .files_to_remove
-                .iter()
-                .fold(0u64, |total, file| total.saturating_add(file.file_size)),
-        );
-
+        record_remote_input_bytes(&request.edit);
         let index_build_file_metas = std::mem::take(&mut request.edit.files_to_add)
             .into_iter()
             .filter(needs_background_indexes)

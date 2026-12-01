@@ -14,7 +14,7 @@
 
 use std::fmt;
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use api::v1::region::compact_request;
@@ -252,6 +252,14 @@ impl CompactionScheduler {
         }
     }
 
+    /// Compatibility with deployments that set the per-region limit before the table option existed.
+    fn remote_pick_limits(budget: usize, groups: usize, limit: Option<usize>) -> (usize, usize) {
+        match limit {
+            Some(limit) => (budget.min(limit), if groups == 1 { limit } else { groups }),
+            None => (budget, groups),
+        }
+    }
+
     async fn prepare_compaction(
         request: CompactionRequest,
         options: compact_request::Options,
@@ -261,7 +269,7 @@ impl CompactionScheduler {
         trigger: CompactionTrigger,
     ) -> CompactionPlanningResult {
         let region_id = request.region_id();
-        let (dynamic_compaction_opts, ttl) = find_dynamic_options(
+        let (mut dynamic_compaction_opts, ttl) = find_dynamic_options(
             region_id,
             &request.current_version.options,
             &request.schema_metadata_manager,
@@ -277,7 +285,26 @@ impl CompactionScheduler {
 
         // Bound accepted work independently of discovery. Waiting compensation
         // persists across batches, including when automatic execution is serial.
-        let max_picker_outputs = max_background_compactions.min(request.max_parallelism.max(1));
+        let mut max_picker_outputs = max_background_compactions.min(request.max_parallelism.max(1));
+        let mut max_parallelism = request.max_parallelism;
+        if request.pick_history.is_some()
+            && dynamic_compaction_opts.remote_compaction()
+            && plugins.get::<RemoteJobSchedulerRef>().is_some()
+        {
+            static LIMIT: LazyLock<Option<usize>> = LazyLock::new(|| {
+                std::env::var("GREPTIMEDB_EXPERIMENTAL_REMOTE_COMPACTION_MAX_JOBS_PER_REGION")
+                    .ok()
+                    .and_then(|value| value.parse().ok())
+                    .filter(|limit| *limit > 0)
+            });
+            let crate::region::options::CompactionOptions::Twcs(twcs) = &mut dynamic_compaction_opts;
+            (max_picker_outputs, twcs.experimental_max_groups_per_window) = Self::remote_pick_limits(
+                max_picker_outputs,
+                twcs.experimental_max_groups_per_window,
+                *LIMIT,
+            );
+            max_parallelism = max_parallelism.min(max_picker_outputs);
+        }
         let region_options = RegionOptions {
             compaction: dynamic_compaction_opts,
             ..request.current_version.options.clone()
@@ -294,7 +321,7 @@ impl CompactionScheduler {
             manifest_ctx,
             listener,
             schema_metadata_manager: _,
-            max_parallelism,
+            max_parallelism: _,
         } = request;
 
         let compaction_region = CompactionRegion {
@@ -547,7 +574,7 @@ impl CompactionScheduler {
                 .submit_strict_window_job(prepared, files, waiters, plan_id, scheduler)
                 .await;
         }
-        self.prepare_unit_batch(prepared, files, waiters, remote)
+        self.prepare_unit_batch(prepared, files, waiters, remote, plan_id)
     }
 
     fn prepare_unit_batch(
@@ -556,6 +583,7 @@ impl CompactionScheduler {
         files: CompactingFiles,
         waiters: Vec<OutputTx>,
         scheduler: Option<RemoteJobSchedulerRef>,
+        plan_id: u64,
     ) -> Result<Option<CompactionPhase>> {
         let region = prepared.compaction_region;
         let region_id = region.region_id;
@@ -578,6 +606,8 @@ impl CompactionScheduler {
                 prepared.start_time,
                 prepared.ttl,
                 self.memory_manager.limit_bytes(),
+                plan_id,
+                units.len(),
             )))
         } else {
             units.retain(|unit| {
@@ -621,13 +651,14 @@ impl CompactionScheduler {
             .await
         {
             Ok(job_id) => {
+                crate::metrics::REMOTE_COMPACTION_JOBS_PER_PLAN.observe(1.0);
                 info!("Scheduled remote compaction job {job_id} for region {region_id}");
                 INFLIGHT_COMPACTION_COUNT.inc();
                 Ok(Some(CompactionPhase::Remote { execution }))
             }
             Err(err) if region.region_options.compaction.fallback_to_local() => {
                 warn!(err; "Remote strict-window compaction submission failed for region {region_id}; falling back to local execution");
-                self.prepare_unit_batch(prepared, files, err.waiters, None)
+                self.prepare_unit_batch(prepared, files, err.waiters, None, plan_id)
             }
             Err(err) => {
                 if let Some(status) = self.region_status.get_mut(&region_id) {
@@ -702,4 +733,25 @@ fn refresh_picker_output(output: PickerOutput, current: &SstVersion) -> Option<P
         time_window_size: output.time_window_size,
         max_file_size: output.max_file_size,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CompactionScheduler;
+
+    #[test]
+    fn remote_pick_limits_keep_region_and_window_budgets_separate() {
+        for (budget, groups, limit, expected) in [
+            (8, 1, None, (8, 1)),
+            (8, 1, Some(4), (4, 4)),
+            (8, 2, Some(4), (4, 2)),
+            (2, 8, Some(4), (2, 8)),
+            (8, 4, None, (8, 4)),
+        ] {
+            assert_eq!(
+                expected,
+                CompactionScheduler::remote_pick_limits(budget, groups, limit)
+            );
+        }
+    }
 }

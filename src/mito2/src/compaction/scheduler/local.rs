@@ -445,6 +445,13 @@ impl CompactionScheduler {
         })
     }
 
+    pub(crate) fn is_remote_unit(&self, region_id: RegionId, id: u64) -> bool {
+        self.region_status.get(&region_id).is_some_and(|status| {
+            matches!(&status.active.phase, CompactionPhase::Units(batch)
+                if batch.units.get(&id).is_some_and(|unit| unit.remote.load(Ordering::Relaxed)))
+        })
+    }
+
     /// Records apply progress or failure without ending sibling executions.
     pub(crate) fn on_unit_finished(
         &mut self,

@@ -14,10 +14,11 @@
 
 use std::fmt;
 use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use common_telemetry::{error, warn};
+use common_telemetry::{error, info, warn};
 use common_time::TimeToLive;
 use futures::FutureExt;
 use snafu::ensure;
@@ -47,6 +48,16 @@ pub(crate) struct RemoteUnitScheduler {
     ttl: TimeToLive,
     /// Local merge budget re-checked before a rejected submission falls back.
     local_memory_limit: u64,
+    plan_id: u64,
+    total: usize,
+    accepted: AtomicUsize,
+}
+
+impl Drop for RemoteUnitScheduler {
+    fn drop(&mut self) {
+        crate::metrics::REMOTE_COMPACTION_JOBS_PER_PLAN
+            .observe(self.accepted.load(Ordering::Relaxed) as f64);
+    }
 }
 
 impl fmt::Debug for RemoteUnitScheduler {
@@ -65,6 +76,8 @@ impl RemoteUnitScheduler {
         start_time: Instant,
         ttl: TimeToLive,
         local_memory_limit: u64,
+        plan_id: u64,
+        total: usize,
     ) -> Self {
         // The job's picker output owns its inputs. Keeping the planning snapshot here
         // would pin the SSTs of unrelated units until the last callback returns.
@@ -76,6 +89,9 @@ impl RemoteUnitScheduler {
             start_time,
             ttl,
             local_memory_limit,
+            plan_id,
+            total,
+            accepted: AtomicUsize::new(0),
         }
     }
 
@@ -155,7 +171,15 @@ impl RemoteUnitScheduler {
             self.scheduler.schedule(job, notifier).await
         };
         let job_id = match AssertUnwindSafe(create).catch_unwind().await {
-            Ok(Ok(id)) => Some(id),
+            Ok(Ok(id)) => {
+                self.accepted.fetch_add(1, Ordering::Relaxed);
+                let input_bytes = task.unit.inputs.iter().fold(0u64, |bytes, file| {
+                    bytes.saturating_add(file.size())
+                });
+                info!(%region_id, plan_id = self.plan_id, child_id = task.execution.plan_id(), job_id = %id,
+                      total = self.total, input_count = task.unit.inputs.len(), input_bytes, "Scheduled remote compaction unit");
+                Some(id)
+            }
             // CreateJob can fail after handing the job off. If the publisher won the
             // race, only its callback can finish this unit, even without a returned job ID.
             _ if !permit.0.revoke() => {
@@ -411,6 +435,8 @@ mod tests {
             Instant::now(),
             TimeToLive::default(),
             0,
+            0,
+            1,
         ));
         // A closed coordinator rejects the fallback and drops its task and exit signal.
         let (done, released) = oneshot::channel();
@@ -585,6 +611,8 @@ mod tests {
             Instant::now(),
             TimeToLive::default(),
             0,
+            0,
+            1,
         ));
         let (done, released) = oneshot::channel();
         remote.submit(
