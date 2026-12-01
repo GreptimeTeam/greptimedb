@@ -2,6 +2,7 @@
 ## When set, all `/admin/*` requests on both HTTP and legacy RPC listeners require
 ## valid credentials and permission for admin operations, including `/admin/health`.
 ## Static and watched-file providers allow default, rw, and wo users; ro users are denied.
+## On the HTTP listener, /debug/* requires access to the selected database.
 ## Example: "static_user_provider:cmd:operator:rw=CHANGE_ME"
 ## Inline credentials are redacted in logs and serialized configuration.
 ## Existing anonymous scripts/probes must send credentials after enabling a provider.

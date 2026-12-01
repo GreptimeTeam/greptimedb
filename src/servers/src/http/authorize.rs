@@ -255,7 +255,7 @@ pub async fn inner_admin_auth<B>(
     } else {
         let (username, password) = match auth_header(&req) {
             Ok(AuthScheme::Basic(username, password)) => (username, password),
-            Err(err) => return Err(err_response(err)),
+            Err(err) => return Err(admin_auth_failure(err)),
         };
         provider
             .authenticate(
@@ -264,14 +264,12 @@ pub async fn inner_admin_auth<B>(
             )
             .await
     }
-    .map_err(err_response)?;
+    .map_err(admin_auth_failure)?;
 
     if matches!(
         permission_checker
             .check_permission(user.clone(), PermissionReq::Action(METASRV_ADMIN))
-            .map_err(
-                |err| (StatusCode::FORBIDDEN, ErrorResponse::from_error(err)).into_response()
-            )?,
+            .map_err(|err| ErrorResponse::from_error(err).into_response())?,
         PermissionResp::Reject
     ) {
         return Err((
@@ -293,12 +291,28 @@ pub async fn inner_admin_auth<B>(
     Ok(req)
 }
 
-/// Admin-only middleware, applied at the route boundary without a path allowlist.
+fn admin_auth_failure(err: impl ErrorExt) -> Response {
+    let status = err.status_code();
+    warn!("Admin authentication failed: {}", status.as_ref());
+    crate::metrics::METRIC_AUTH_FAILURE
+        .with_label_values(&[status.as_ref()])
+        .inc();
+    ErrorResponse::from_error(err).into_response()
+}
+
+/// Applies the metasrv policy to matched admin routes, including plugin routes.
 pub async fn check_admin_auth(
     State(auth_state): State<AuthState>,
     req: Request,
     next: Next,
 ) -> Response {
+    let path = req
+        .extensions()
+        .get::<axum::extract::OriginalUri>()
+        .map_or_else(|| req.uri().path(), |uri| uri.path());
+    if !is_namespace(path, "/admin") {
+        return next.run(req).await;
+    }
     match inner_admin_auth(auth_state.user_provider, auth_state.permission_checker, req).await {
         Ok(req) => next.run(req).await,
         Err(resp) => resp,
@@ -651,6 +665,11 @@ pub(crate) mod tests {
             assert_eq!(catalog, common_catalog::consts::DEFAULT_CATALOG_NAME);
             if token == "valid" {
                 Ok(self.user.clone())
+            } else if token == "backend-error" {
+                auth::error::InternalStateSnafu {
+                    msg: "provider unavailable",
+                }
+                .fail()
             } else {
                 auth::error::UnsupportedAuthMethodSnafu {
                     method: "invalid test token",
@@ -677,7 +696,7 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             for header in [http::header::AUTHORIZATION.as_str(), AUTHORIZATION_HEADER] {
-                for token in ["valid", "invalid"] {
+                for token in ["valid", "invalid", "backend-error"] {
                     let req = Request::builder()
                         .uri("/admin/maintenance/enable?db=untrusted")
                         .header(header, format!("Bearer {token}"))
@@ -689,7 +708,12 @@ pub(crate) mod tests {
                     let result =
                         inner_admin_auth(Some(provider), DefaultPermissionChecker::arc(), req)
                             .await;
-                    if token != "valid" {
+                    if token == "backend-error" {
+                        assert_eq!(
+                            result.unwrap_err().status(),
+                            StatusCode::INTERNAL_SERVER_ERROR
+                        );
+                    } else if token != "valid" {
                         assert_eq!(result.unwrap_err().status(), StatusCode::UNAUTHORIZED);
                     } else if !writable {
                         assert_eq!(result.unwrap_err().status(), StatusCode::FORBIDDEN);
@@ -706,6 +730,35 @@ pub(crate) mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_admin_auth_failure_metrics() {
+        use common_error::status_code::StatusCode as ErrorCode;
+
+        let provider =
+            auth::user_provider_from_option("static_user_provider:cmd:user=secret").unwrap();
+        for (header, code) in [
+            ("Basic dXNlcjpiYWQ=", ErrorCode::UserPasswordMismatch),
+            ("Basic YWJj", ErrorCode::InvalidAuthHeader),
+            ("Bearer invalid", ErrorCode::UserPasswordMismatch),
+        ] {
+            let counter = crate::metrics::METRIC_AUTH_FAILURE.with_label_values(&[code.as_ref()]);
+            let before = counter.get();
+            let request = Request::builder()
+                .header(http::header::AUTHORIZATION, header)
+                .body(())
+                .unwrap();
+            let response = inner_admin_auth(
+                Some(provider.clone()),
+                DefaultPermissionChecker::arc(),
+                request,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert!(counter.get() > before, "missing auth failure for {code:?}");
         }
     }
 

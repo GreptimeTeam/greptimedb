@@ -155,6 +155,12 @@ impl Service<http::Request<Body>> for Admin {
         let user_provider = self.user_provider.clone();
         let permission_checker = self.permission_checker.clone();
         Box::pin(async move {
+            if !router.handlers.contains_key(req.uri().path()) {
+                return Ok(http::Response::builder()
+                    .status(http::StatusCode::NOT_FOUND)
+                    .body(Body::empty())
+                    .unwrap());
+            }
             let req = match inner_admin_auth(user_provider, permission_checker, req).await {
                 Ok(req) => req,
                 Err(resp) => return Ok(resp.map(Body::new)),
@@ -255,6 +261,11 @@ fn check_path(path: &str) {
 pub fn admin_axum_router(metasrv: Arc<Metasrv>) -> AxumRouter {
     let auth_state = AuthState::new(metasrv.plugins().get::<UserProviderRef>())
         .with_permission_checker(metasrv.plugins().get::<PermissionCheckerRef>());
+    builtin_admin_router(metasrv)
+        .route_layer(middleware::from_fn_with_state(auth_state, check_admin_auth))
+}
+
+pub(crate) fn builtin_admin_router(metasrv: Arc<Metasrv>) -> AxumRouter {
     let node_lease_handler = NodeLeaseHandler {
         meta_peer_client: metasrv.meta_peer_client().clone(),
     };
@@ -349,9 +360,7 @@ pub fn admin_axum_router(metasrv: Arc<Metasrv>) -> AxumRouter {
             ),
         );
 
-    AxumRouter::new()
-        .nest("/admin", admin_router)
-        .route_layer(middleware::from_fn_with_state(auth_state, check_admin_auth))
+    AxumRouter::new().nest("/admin", admin_router)
 }
 
 #[cfg(test)]
@@ -704,7 +713,7 @@ mod axum_admin_tests {
     use crate::service::admin::sequencer::NextTableIdResponse;
 
     struct RejectAdminChecker {
-        error: bool,
+        error: Option<StatusCode>,
     }
 
     impl auth::PermissionChecker for RejectAdminChecker {
@@ -717,10 +726,14 @@ mod axum_admin_tests {
                 req,
                 auth::PermissionReq::Action(auth::METASRV_ADMIN)
             ));
-            if self.error {
-                auth::error::PermissionDeniedSnafu.fail()
-            } else {
-                Ok(auth::PermissionResp::Reject)
+            match self.error {
+                None => Ok(auth::PermissionResp::Reject),
+                Some(StatusCode::FORBIDDEN) => auth::error::PermissionDeniedSnafu.fail(),
+                Some(StatusCode::INTERNAL_SERVER_ERROR) => auth::error::InternalStateSnafu {
+                    msg: "checker unavailable",
+                }
+                .fail(),
+                Some(other) => panic!("unexpected test status {other}"),
             }
         }
 
@@ -745,6 +758,8 @@ mod axum_admin_tests {
                 (true, 1),
                 (false, 2),
                 (true, 2),
+                (false, 3),
+                (true, 3),
             ] {
                 let plugins = common_base::Plugins::new();
                 if configured {
@@ -754,8 +769,14 @@ mod axum_admin_tests {
                 }
                 if checker_mode != 0 {
                     plugins.insert::<PermissionCheckerRef>(Arc::new(RejectAdminChecker {
-                        error: checker_mode == 2,
+                        error: match checker_mode {
+                            2 => Some(StatusCode::FORBIDDEN),
+                            3 => Some(StatusCode::INTERNAL_SERVER_ERROR),
+                            _ => None,
+                        },
                     }));
+                } else if configured {
+                    plugins.insert::<PermissionCheckerRef>(DefaultPermissionChecker::arc());
                 }
                 let metasrv = Arc::new(
                     MetasrvBuilder::new()
@@ -766,6 +787,13 @@ mod axum_admin_tests {
                         .await
                         .unwrap(),
                 );
+                let expected_status = |status| match (configured, checker_mode, status) {
+                    (false, _, _) => StatusCode::OK,
+                    (_, _, StatusCode::UNAUTHORIZED) => StatusCode::UNAUTHORIZED,
+                    (_, 0, _) => status,
+                    (_, 3, _) => StatusCode::INTERNAL_SERVER_ERROR,
+                    _ => StatusCode::FORBIDDEN,
+                };
                 for (header, authenticated_status) in [
                     (None, StatusCode::UNAUTHORIZED),
                     (Some("Basic cm9vdDpiYWQ="), StatusCode::UNAUTHORIZED),
@@ -798,15 +826,7 @@ mod axum_admin_tests {
                             .unwrap()
                             .status()
                     };
-                    let expected = if configured {
-                        if checker_mode != 0 && authenticated_status == StatusCode::OK {
-                            StatusCode::FORBIDDEN
-                        } else {
-                            authenticated_status
-                        }
-                    } else {
-                        StatusCode::OK
-                    };
+                    let expected = expected_status(authenticated_status);
                     assert_eq!(status, expected, "configured={configured}, legacy={legacy}");
                     assert_eq!(
                         metasrv
@@ -817,19 +837,27 @@ mod axum_admin_tests {
                         expected == StatusCode::OK,
                     );
                 }
+                let unknown = Request::builder().uri("/admin/unknown");
+                let status = if legacy {
+                    make_admin_service(metasrv.clone())
+                        .oneshot(unknown.body(tonic::body::Body::empty()).unwrap())
+                        .await
+                        .unwrap()
+                        .status()
+                } else {
+                    admin_axum_router(metasrv.clone())
+                        .oneshot(unknown.body(Body::empty()).unwrap())
+                        .await
+                        .unwrap()
+                        .status()
+                };
+                assert_eq!(status, StatusCode::NOT_FOUND);
                 if configured {
                     // Health is not an implicit exception to the admin policy.
                     for (header, expected) in [
                         (None, StatusCode::UNAUTHORIZED),
                         (Some("Basic cmVhZGVyOnNlY3JldA=="), StatusCode::FORBIDDEN),
-                        (
-                            Some("Basic d3JpdGVyOnNlY3JldA=="),
-                            if checker_mode == 0 {
-                                StatusCode::OK
-                            } else {
-                                StatusCode::FORBIDDEN
-                            },
-                        ),
+                        (Some("Basic d3JpdGVyOnNlY3JldA=="), StatusCode::OK),
                     ] {
                         let mut request = Request::builder().uri("/admin/health");
                         if let Some(header) = header {
@@ -848,7 +876,7 @@ mod axum_admin_tests {
                                 .unwrap()
                                 .status()
                         };
-                        assert_eq!(status, expected);
+                        assert_eq!(status, expected_status(expected));
                     }
                 }
             }

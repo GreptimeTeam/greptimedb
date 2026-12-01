@@ -495,6 +495,19 @@ pub async fn test_http_auth_from_standalone_user_provider_config() {
 }
 
 pub async fn test_metasrv_admin_http_auth_from_config() {
+    use servers::http::{ExtraHttpRouterProvider, ExtraHttpRouterProviders};
+    use servers::server::Server;
+
+    struct PluginRoutes;
+    impl ExtraHttpRouterProvider for PluginRoutes {
+        fn router(&self) -> axum::Router {
+            axum::Router::new().nest(
+                "/admin",
+                axum::Router::new()
+                    .route("/plugin", axum::routing::get(|| async { StatusCode::OK })),
+            )
+        }
+    }
     common_telemetry::init_default_ut_logging();
 
     for configured in [false, true] {
@@ -505,9 +518,12 @@ pub async fn test_metasrv_admin_http_auth_from_config() {
             ""
         };
         std::fs::write(config.path(), contents).unwrap();
-        let options =
+        let mut options =
             GreptimeOptions::<MetasrvOptions>::load_layered_options(config.path().to_str(), "")
                 .unwrap();
+        options.component.http.addr = "127.0.0.1:0".into();
+        options.component.grpc.bind_addr = "127.0.0.1:0".into();
+        options.component.enable_telemetry = false;
         let mut plugins = Plugins::new();
         plugins::setup_metasrv_plugins_pre_build(
             &mut plugins,
@@ -525,15 +541,12 @@ pub async fn test_metasrv_admin_http_auth_from_config() {
         let metasrv = builder.plugins(plugins).build().await.unwrap();
         let manager = metasrv.runtime_switch_manager().clone();
         let mut instance = MetasrvInstance::new(metasrv).await.unwrap();
-        let server = instance
-            .mut_http_server()
-            .as_mut()
-            .left()
-            .unwrap()
-            .take()
-            .unwrap()
-            .build();
-        let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+        let mut providers = ExtraHttpRouterProviders::new();
+        providers.add(Arc::new(PluginRoutes));
+        instance.plugins().insert(providers);
+        instance.start().await.unwrap();
+        let server = instance.http_server().unwrap();
+        let client = TestClient::from_addr(server.bind_addr().unwrap());
 
         for (credentials, authenticated_status) in [
             (None, StatusCode::UNAUTHORIZED),
@@ -565,12 +578,28 @@ pub async fn test_metasrv_admin_http_auth_from_config() {
                 assert_eq!(response.json::<Value>().await, json!({"enabled": true}));
             }
 
-            let mut request = client.get("/admin/health");
-            if let Some((username, password)) = credentials {
-                request = request.header("Authorization", basic_auth(username, password));
+            for path in ["/admin/health", "/admin/plugin"] {
+                let mut request = client.get(path);
+                if let Some((username, password)) = credentials {
+                    request = request.header("Authorization", basic_auth(username, password));
+                }
+                assert_eq!(request.send().await.status(), expected);
             }
-            assert_eq!(request.send().await.status(), expected);
         }
+        assert_eq!(
+            client
+                .get("/debug/workload_scheduler")
+                .header("Authorization", basic_auth("reader", "secret"))
+                .send()
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client.get("/admin/unknown").send().await.status(),
+            StatusCode::NOT_FOUND
+        );
+        instance.shutdown().await.unwrap();
     }
 }
 
