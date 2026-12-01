@@ -49,7 +49,7 @@ fn bits_argument(case: &GoldenCase, index: usize) -> f64 {
     f64::from_bits(u64::from_str_radix(&case.spec[index], 16).unwrap())
 }
 
-/// Compares a kernel outcome with a fixture outcome; returns whether it was an error.
+/// Compares a kernel outcome with a fixture outcome; returns whether the fixture expected an error.
 fn assert_outcome(
     case: &GoldenCase,
     actual: Result<Vec<Series>, DataFusionError>,
@@ -212,7 +212,7 @@ fn classic_histograms_accept_per_point_parameters() {
 fn classic_histograms_match_prometheus() {
     let cases = golden_cases(include_str!("classic_cases.txt"));
     assert_eq!(cases.len(), 300);
-    let mut failed = 0;
+    let mut errors = 0;
     for case in &cases {
         let schema = schema(case);
         // The fixture lists buckets by bound; the kernel must not rely on input order.
@@ -231,9 +231,9 @@ fn classic_histograms_match_prometheus() {
             other => panic!("unknown case {other}"),
         };
         let actual = evaluate_histograms(function, &schema, &input);
-        failed += usize::from(assert_outcome(case, actual, &case.outcome));
+        errors += usize::from(assert_outcome(case, actual, &case.outcome));
     }
-    assert!(failed > 20, "{failed} failed");
+    assert_eq!(errors, 32);
 }
 
 /// `histogram_quantiles` over classic histograms, evaluated by the Prometheus v3.15.0 engine with
@@ -242,7 +242,7 @@ fn classic_histograms_match_prometheus() {
 fn histogram_quantiles_match_prometheus() {
     let cases = golden_cases(include_str!("quantiles_cases.txt"));
     assert_eq!(cases.len(), 30);
-    let mut failed = 0;
+    let mut errors = 0;
     for case in &cases {
         let schema = schema(case);
         let input: Vec<_> = case
@@ -255,9 +255,9 @@ fn histogram_quantiles_match_prometheus() {
             .map(|bits| f64::from_bits(u64::from_str_radix(bits, 16).unwrap()))
             .collect();
         let actual = histogram_quantiles(&case.spec[1], &quantiles, &schema, &input);
-        failed += usize::from(assert_outcome(case, actual, &case.outcome));
+        errors += usize::from(assert_outcome(case, actual, &case.outcome));
     }
-    assert_eq!(failed, 13, "{failed} failed");
+    assert_eq!(errors, 13);
 }
 
 #[test]

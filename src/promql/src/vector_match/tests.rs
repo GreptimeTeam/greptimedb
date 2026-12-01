@@ -423,7 +423,7 @@ fn random_grid(rng: &mut StdRng) -> Arc<EvalGrid> {
 
 #[test]
 fn binary_vectors_match_prometheus_reference() {
-    let (mut matched, mut failed) = (0, 0);
+    let (mut answers, mut errors) = (0, 0);
     for seed in 0..3_000 {
         let mut rng = StdRng::seed_from_u64(seed);
         let grid = random_grid(&mut rng);
@@ -458,9 +458,9 @@ fn binary_vectors_match_prometheus_reference() {
             )
         });
         if expected.is_ok() {
-            matched += 1;
+            answers += 1;
         } else {
-            failed += 1;
+            errors += 1;
         }
         let actual = binary_vectors(
             &matching,
@@ -504,10 +504,7 @@ fn binary_vectors_match_prometheus_reference() {
         assert_output(reserved, expected.clone(), seed);
         assert_output(actual, expected, seed);
     }
-    assert!(
-        matched > 1_000 && failed > 100,
-        "{matched} matched, {failed} failed"
-    );
+    assert_eq!((answers, errors), (2748, 252));
 }
 
 #[test]
@@ -637,22 +634,14 @@ fn reports_the_earliest_failing_point() {
 /// `prometheus_cases.txt`.
 #[test]
 fn vector_operations_match_prometheus() {
-    let (matched, failed) = check_cases(include_str!("prometheus_cases.txt"));
-    assert!(
-        matched > 100 && failed > 20,
-        "{matched} matched, {failed} failed"
-    );
+    assert_eq!(check_cases(include_str!("prometheus_cases.txt")), (156, 24));
 }
 
 /// Binary operations with fill modifiers, evaluated by the Prometheus engine named in the header of
 /// `fill_cases.txt`.
 #[test]
 fn fill_modifiers_match_prometheus() {
-    let (matched, failed) = check_cases(include_str!("fill_cases.txt"));
-    assert!(
-        matched > 100 && failed > 20,
-        "{matched} matched, {failed} failed"
-    );
+    assert_eq!(check_cases(include_str!("fill_cases.txt")), (134, 66));
 }
 
 fn binary_op(symbol: &str) -> BinaryOp {
@@ -674,7 +663,7 @@ fn binary_op(symbol: &str) -> BinaryOp {
     }
 }
 
-/// Checks each case of a fixture and returns how many matched results and how many failed.
+/// Checks each case of a fixture and returns how many compared an answer and how many an error.
 fn check_cases(text: &str) -> (usize, usize) {
     let names = |list: &str| -> Vec<Arc<str>> {
         list.split(',')
@@ -682,7 +671,7 @@ fn check_cases(text: &str) -> (usize, usize) {
             .map(Arc::from)
             .collect()
     };
-    let (mut matched, mut failed) = (0, 0);
+    let (mut answers, mut errors) = (0, 0);
     for case in vector_golden_cases(text) {
         let spec: Vec<&str> = case.spec.iter().map(String::as_str).collect();
         let schema = field_schema(1, &case.grid);
@@ -765,7 +754,7 @@ fn check_cases(text: &str) -> (usize, usize) {
                     }
                 }
                 assert_close(&folded, &expected, &case_name);
-                matched += 1;
+                answers += 1;
             }
             (Err(actual), Err(expected)) => {
                 let class = |message: &str| {
@@ -778,12 +767,12 @@ fn check_cases(text: &str) -> (usize, usize) {
                     .find(|class| message.contains(class))
                 };
                 assert_eq!(class(&actual.to_string()), class(&expected), "{case_name}");
-                failed += 1;
+                errors += 1;
             }
             (actual, expected) => panic!("{case_name}\ngot {actual:?}, expected {expected:?}"),
         }
     }
-    (matched, failed)
+    (answers, errors)
 }
 
 /// Results that share a label set once `__type__` is dropped fail as a grouping violation within
@@ -896,7 +885,7 @@ fn pow_and_atan2_match_go() {
 /// bucket.
 #[test]
 fn histogram_operators_match_prometheus() {
-    let (mut matched, mut failed, mut histograms) = (0, 0, 0);
+    let (mut answers, mut errors, mut histograms) = (0, 0, 0);
     for case in golden_cases(include_str!("histogram_cases.txt")) {
         let schema = Arc::new(SeriesSchema {
             fields: vec![FieldSpec {
@@ -963,7 +952,7 @@ fn histogram_operators_match_prometheus() {
                     .find(|class| message.contains(class))
                 };
                 assert_eq!(class(&actual.to_string()), class(expected), "{context}");
-                failed += 1;
+                errors += 1;
                 continue;
             }
             (Ok(expected), Ok(actual)) => (expected, actual),
@@ -1022,9 +1011,9 @@ fn histogram_operators_match_prometheus() {
             let wanted: BTreeSet<usize> = floats.keys().chain(texts.keys()).copied().collect();
             assert_eq!(seen, wanted, "{context}");
         }
-        matched += 1;
+        answers += 1;
     }
-    assert_eq!((matched, failed, histograms), (134, 65, 100));
+    assert_eq!((answers, errors, histograms), (134, 65, 100));
 }
 
 /// A pair dropped for contradictory reset hints is not a match: another sample of its group can

@@ -48,7 +48,7 @@ fn name_matcher(text: &str) -> (MatchOp, Arc<str>) {
 /// `info` evaluated by the Prometheus v3.15.0 engine; see the header of `prometheus_cases.txt`.
 #[test]
 fn info_matches_prometheus() {
-    let (mut matched, mut failed) = (0, 0);
+    let (mut answers, mut errors) = (0, 0);
     for case in blocks(include_str!("prometheus_cases.txt")) {
         let spec: Vec<&str> = case.header.split_whitespace().collect();
         let selector = InfoSelector {
@@ -87,7 +87,7 @@ fn info_matches_prometheus() {
                         .extend(points_of(series));
                 }
                 assert_eq!(folded, expected, "{context}");
-                matched += 1;
+                answers += 1;
             }
             (Err(actual), Some(expected)) => {
                 let class = |message: &str| {
@@ -100,12 +100,12 @@ fn info_matches_prometheus() {
                     .find(|class| message.contains(class))
                 };
                 assert_eq!(class(&actual.to_string()), class(expected), "{context}");
-                failed += 1;
+                errors += 1;
             }
             (actual, expected) => panic!("{context}\ngot {actual:?}, expected error {expected:?}"),
         }
     }
-    assert_eq!((matched, failed), (52, 12));
+    assert_eq!((answers, errors), (52, 12));
 }
 
 fn grid_schema(fields: usize) -> Arc<SeriesSchema> {
