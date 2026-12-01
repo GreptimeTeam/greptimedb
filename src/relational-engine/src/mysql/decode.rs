@@ -18,11 +18,10 @@
 //! frozen column type is rejected with [`DecodeRow`], never silently cast.
 
 use common_decimal::Decimal128;
-use datatypes::prelude::{ConcreteDataType, DataType, LogicalTypeId, Value};
+use datatypes::prelude::{ConcreteDataType, Value};
 use mysql_async::Value as MySqlValue;
-use mysql_async::consts::{ColumnFlags, ColumnType};
 
-use crate::error::{DecodeRowSnafu, Result};
+use crate::error::{decode_err, Result};
 
 /// Decodes a single driver value against the frozen column type.
 pub(crate) fn decode_value(
@@ -97,88 +96,6 @@ pub(crate) fn decode_value(
             format!("unsupported column type {other}"),
         )),
     }
-}
-
-pub(crate) fn validate_column(
-    column: &mysql_async::Column,
-    data_type: &ConcreteDataType,
-    name: &str,
-) -> Result<()> {
-    let column_type = column.column_type();
-    let unsigned = column.flags().contains(ColumnFlags::UNSIGNED_FLAG);
-    let matches = match (data_type.logical_type_id(), column_type) {
-        (LogicalTypeId::Int8, ColumnType::MYSQL_TYPE_TINY) => !unsigned,
-        (LogicalTypeId::UInt8, ColumnType::MYSQL_TYPE_TINY) => unsigned,
-        (LogicalTypeId::Int16, ColumnType::MYSQL_TYPE_SHORT) => !unsigned,
-        (LogicalTypeId::Int16, ColumnType::MYSQL_TYPE_YEAR) => true,
-        (LogicalTypeId::UInt16, ColumnType::MYSQL_TYPE_SHORT) => unsigned,
-        (LogicalTypeId::Int32, ColumnType::MYSQL_TYPE_LONG | ColumnType::MYSQL_TYPE_INT24) => {
-            !unsigned
-        }
-        (LogicalTypeId::UInt32, ColumnType::MYSQL_TYPE_LONG | ColumnType::MYSQL_TYPE_INT24) => {
-            unsigned
-        }
-        (LogicalTypeId::Int64, ColumnType::MYSQL_TYPE_LONGLONG) => !unsigned,
-        (LogicalTypeId::UInt64, ColumnType::MYSQL_TYPE_LONGLONG) => unsigned,
-        (LogicalTypeId::Float32, ColumnType::MYSQL_TYPE_FLOAT) => true,
-        (LogicalTypeId::Float64, ColumnType::MYSQL_TYPE_DOUBLE) => true,
-        (
-            LogicalTypeId::Decimal128,
-            ColumnType::MYSQL_TYPE_DECIMAL | ColumnType::MYSQL_TYPE_NEWDECIMAL,
-        ) => true,
-        (
-            LogicalTypeId::String,
-            ColumnType::MYSQL_TYPE_VARCHAR
-            | ColumnType::MYSQL_TYPE_VAR_STRING
-            | ColumnType::MYSQL_TYPE_STRING
-            | ColumnType::MYSQL_TYPE_ENUM
-            | ColumnType::MYSQL_TYPE_SET
-            | ColumnType::MYSQL_TYPE_BLOB
-            | ColumnType::MYSQL_TYPE_TINY_BLOB
-            | ColumnType::MYSQL_TYPE_MEDIUM_BLOB
-            | ColumnType::MYSQL_TYPE_LONG_BLOB,
-        ) => true,
-        (
-            LogicalTypeId::Binary,
-            ColumnType::MYSQL_TYPE_BLOB
-            | ColumnType::MYSQL_TYPE_TINY_BLOB
-            | ColumnType::MYSQL_TYPE_MEDIUM_BLOB
-            | ColumnType::MYSQL_TYPE_LONG_BLOB
-            | ColumnType::MYSQL_TYPE_VAR_STRING
-            | ColumnType::MYSQL_TYPE_STRING,
-        ) => true,
-        (LogicalTypeId::Date, ColumnType::MYSQL_TYPE_DATE | ColumnType::MYSQL_TYPE_NEWDATE) => true,
-        (
-            LogicalTypeId::TimestampSecond
-            | LogicalTypeId::TimestampMillisecond
-            | LogicalTypeId::TimestampMicrosecond
-            | LogicalTypeId::TimestampNanosecond,
-            ColumnType::MYSQL_TYPE_DATETIME
-            | ColumnType::MYSQL_TYPE_DATETIME2
-            | ColumnType::MYSQL_TYPE_TIMESTAMP
-            | ColumnType::MYSQL_TYPE_TIMESTAMP2,
-        ) => true,
-        (LogicalTypeId::Json, ColumnType::MYSQL_TYPE_JSON) => true,
-        _ => false,
-    };
-    if matches {
-        Ok(())
-    } else {
-        Err(decode_err(
-            name,
-            format!(
-                "remote column type {column_type:?} does not match the frozen type {data_type}"
-            ),
-        ))
-    }
-}
-
-fn decode_err(column: &str, reason: impl std::fmt::Display) -> crate::error::Error {
-    DecodeRowSnafu {
-        column: column.to_string(),
-        reason: reason.to_string(),
-    }
-    .build()
 }
 
 /// Truncates a raw value for an error message so a decode error never echoes

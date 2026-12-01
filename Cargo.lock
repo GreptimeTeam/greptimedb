@@ -2868,6 +2868,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "common-relational"
+version = "1.4.0-alpha.0"
+dependencies = [
+ "datatypes",
+]
+
+[[package]]
 name = "common-runtime"
 version = "1.4.0-alpha.0"
 dependencies = [
@@ -10254,6 +10261,7 @@ dependencies = [
  "common-meta",
  "common-query",
  "common-recordbatch",
+ "common-relational",
  "common-runtime",
  "common-sql",
  "common-stat",
@@ -12547,12 +12555,14 @@ name = "relational-engine"
 version = "1.4.0-alpha.0"
 dependencies = [
  "api",
+ "async-stream",
  "async-trait",
  "common-catalog",
  "common-decimal",
  "common-error",
  "common-macro",
  "common-recordbatch",
+ "common-relational",
  "common-telemetry",
  "common-test-util",
  "common-time",

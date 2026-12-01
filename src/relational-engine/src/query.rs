@@ -15,19 +15,15 @@
 //! Scan entry point: builds the remote `SELECT`, freezes the column mapping,
 //! and hands the remote connection over to the streaming task.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use common_recordbatch::SendableRecordBatchStream;
-use datatypes::schema::SchemaRef;
+use datatypes::schema::{ColumnSchema, SchemaRef, RELATIONAL_SYNTHETIC_KEY};
 use snafu::{ResultExt, ensure};
 use store_api::storage::ScanRequest;
 
-use crate::connection;
-use crate::error::{
-    MissingRemoteColumnsSnafu, ProjectSchemaSnafu, ProjectionOutOfBoundsSnafu, Result,
-};
-use crate::mysql_stream;
+use crate::error::{ProjectSchemaSnafu, ProjectionOutOfBoundsSnafu, Result};
+use crate::mysql::{connection, stream};
 use crate::region::RelationalRegion;
 
 #[derive(Debug)]
@@ -42,7 +38,7 @@ pub(crate) struct RelationalScanPlan {
 
 impl RelationalScanPlan {
     pub(crate) fn create_stream(&self) -> SendableRecordBatchStream {
-        mysql_stream::create_stream(
+        stream::create_stream(
             self.opts.clone(),
             self.connection.clone(),
             self.remote_table.clone(),
@@ -56,12 +52,6 @@ impl RelationalScanPlan {
 impl RelationalRegion {
     pub async fn prepare_scan(&self, request: ScanRequest) -> Result<RelationalScanPlan> {
         let options = self.relational_options()?;
-
-        // A manifest written before the `columns` field existed decodes to an
-        // empty list. The frozen remote column list is the only unambiguous way
-        // to tell a real remote column from a synthetic one, so fail fast
-        // rather than fall back to a name heuristic.
-        ensure!(!options.columns.is_empty(), MissingRemoteColumnsSnafu);
 
         // Eagerly parse the DSN and resolve the host, so a bad connection
         // surfaces here rather than as a first-batch stream error.
@@ -94,21 +84,21 @@ impl RelationalRegion {
         };
         let column_schemas = scan_schema.column_schemas().to_vec();
 
-        // Freeze the remote column mapping. A region column whose name is in
-        // the frozen `columns` list is a real remote column; any other column is
-        // synthetic. `scan_to_remote` and the SQL `SELECT` list are derived from
-        // this single list in the same region-schema order, so they cannot drift.
-        let remote_columns: HashSet<&str> = options.columns.iter().map(String::as_str).collect();
+        // Freeze the remote column mapping. A synthetic column (tagged at
+        // CREATE time via `RELATIONAL_SYNTHETIC_KEY`) is filled from its default
+        // at flush time; every other column is a real remote column.
+        // `scan_to_remote` and the SQL `SELECT` list are derived in the same
+        // region-schema order, so they cannot drift.
         let mut select_names: Vec<String> = Vec::new();
         let scan_to_remote: Vec<Option<usize>> = column_schemas
             .iter()
             .map(|column| {
-                if remote_columns.contains(column.name.as_str()) {
+                if is_synthetic(column) {
+                    None
+                } else {
                     let idx = select_names.len();
                     select_names.push(column.name.clone());
                     Some(idx)
-                } else {
-                    None
                 }
             })
             .collect();
@@ -124,4 +114,10 @@ impl RelationalRegion {
             scan_to_remote,
         })
     }
+}
+
+/// Returns whether a column is synthetic: tagged at `CREATE EXTERNAL TABLE`
+/// time and filled from its default constraint rather than the remote table.
+fn is_synthetic(column: &ColumnSchema) -> bool {
+    column.metadata().get(RELATIONAL_SYNTHETIC_KEY).is_some()
 }

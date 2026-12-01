@@ -140,9 +140,12 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Failed to connect to remote database, connection: {}", connection))]
+    #[snafu(display(
+        "Failed to connect to remote database, connection: {}",
+        redacted_connection
+    ))]
     ConnectRemote {
-        connection: String,
+        redacted_connection: String,
         #[snafu(implicit)]
         location: Location,
         source: BoxedError,
@@ -154,14 +157,6 @@ pub enum Error {
         #[snafu(implicit)]
         location: Location,
         source: BoxedError,
-    },
-
-    #[snafu(display(
-        "Remote column list is missing from the region manifest; the table must be re-created"
-    ))]
-    MissingRemoteColumns {
-        #[snafu(implicit)]
-        location: Location,
     },
 
     #[snafu(display(
@@ -206,6 +201,15 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Builds an [`Error::DecodeRow`] for a column decode or validation failure.
+pub(crate) fn decode_err(column: &str, reason: impl std::fmt::Display) -> Error {
+    DecodeRowSnafu {
+        column: column.to_string(),
+        reason: reason.to_string(),
+    }
+    .build()
+}
+
 impl ErrorExt for Error {
     fn status_code(&self) -> StatusCode {
         use Error::*;
@@ -229,8 +233,6 @@ impl ErrorExt for Error {
             | ProjectionOutOfBounds { .. } => StatusCode::InvalidArguments,
 
             ConnectRemote { .. } | FetchRows { .. } => StatusCode::Internal,
-
-            MissingRemoteColumns { .. } => StatusCode::InvalidArguments,
 
             CheckObject { .. }
             | StoreRegionManifest { .. }

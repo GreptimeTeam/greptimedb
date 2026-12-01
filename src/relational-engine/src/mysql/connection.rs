@@ -66,7 +66,7 @@ async fn resolve_host_ips(connection: &str, host: &str) -> Result<Vec<IpAddr>> {
     .and_then(|res| res.map_err(|e| box_foreign_error(e, connection)))
     .and_then(|res| res.map_err(|e| box_foreign_error(e, connection)))
     .with_context(|_| ConnectRemoteSnafu {
-        connection: redact_connection(connection),
+        redacted_connection: redact_connection(connection),
     })?;
 
     let ips: Vec<IpAddr> = addrs.into_iter().map(|addr| addr.ip()).collect();
@@ -79,7 +79,7 @@ async fn resolve_host_ips(connection: &str, host: &str) -> Result<Vec<IpAddr>> {
             connection,
         ))
         .context(ConnectRemoteSnafu {
-            connection: redact_connection(connection),
+            redacted_connection: redact_connection(connection),
         });
     }
     Ok(ips)
@@ -93,7 +93,7 @@ pub(crate) async fn build_mysql_opts(connection: &str) -> Result<mysql_async::Op
     let opts = mysql_async::Opts::from_url(connection)
         .map_err(|e| box_foreign_error(e, connection))
         .with_context(|_| ConnectRemoteSnafu {
-            connection: redact_connection(connection),
+            redacted_connection: redact_connection(connection),
         })?;
 
     // A Unix-socket connection has no TCP host to resolve; an unresolvable

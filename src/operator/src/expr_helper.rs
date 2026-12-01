@@ -46,8 +46,8 @@ use datatypes::schema::{
     COLUMN_FULLTEXT_OPT_KEY_CASE_SENSITIVE, COLUMN_FULLTEXT_OPT_KEY_FALSE_POSITIVE_RATE,
     COLUMN_FULLTEXT_OPT_KEY_GRANULARITY, COLUMN_SKIPPING_INDEX_OPT_KEY_FALSE_POSITIVE_RATE,
     COLUMN_SKIPPING_INDEX_OPT_KEY_GRANULARITY, COLUMN_SKIPPING_INDEX_OPT_KEY_TYPE, COMMENT_KEY,
-    ColumnDefaultConstraint, ColumnSchema, FulltextAnalyzer, FulltextBackend, Schema,
-    SkippingIndexType,
+    ColumnDefaultConstraint, ColumnSchema, FulltextAnalyzer, FulltextBackend,
+    RELATIONAL_SYNTHETIC_KEY, Schema, SkippingIndexType,
 };
 use file_engine::FileOptions;
 use query::sql::{
@@ -206,13 +206,6 @@ async fn create_relational_expr(
         RelationalOptions {
             connection,
             remote_table,
-            // Freeze the remote column list (in INFORMATION_SCHEMA order) into the
-            // manifest, so the scan can tell a real remote column from a synthetic
-            // one without re-querying the remote schema.
-            columns: remote_columns
-                .iter()
-                .map(|column| column.name.clone())
-                .collect(),
         },
         &remote_columns,
     )
@@ -327,6 +320,8 @@ fn build_relational_expr(
 
     check_file_to_table_schema_compatibility(&remote_column_schemas, &table_column_schemas)
         .context(SchemaIncompatibleSnafu)?;
+
+    let table_column_schemas = tag_synthetic_time_index(table_column_schemas, &remote_names);
 
     let column_defs = column_schemas_to_defs(table_column_schemas, &primary_keys)?;
 
@@ -860,6 +855,34 @@ fn columns_to_expr(
 ) -> Result<Vec<api::v1::ColumnDef>> {
     let column_schemas = columns_to_column_schemas(column_defs, time_index, timezone)?;
     column_schemas_to_defs(column_schemas, primary_keys)
+}
+
+/// Tags the synthetic `greptime_timestamp` time index so the scan can tell it
+/// apart from a real remote column without a frozen remote-column-name list.
+///
+/// A column is synthetic exactly when it is the time index, is named
+/// `greptime_timestamp`, and does not come from the remote table — the same
+/// rule the declared form already uses, so a real remote column that happens
+/// to be named `greptime_timestamp` is never tagged.
+fn tag_synthetic_time_index(
+    column_schemas: Vec<ColumnSchema>,
+    remote_names: &HashSet<&str>,
+) -> Vec<ColumnSchema> {
+    column_schemas
+        .into_iter()
+        .map(|column| {
+            let synthetic = column.name == greptime_timestamp()
+                && column.is_time_index()
+                && !remote_names.contains(column.name.as_str());
+            if synthetic {
+                let mut metadata = column.metadata().clone();
+                metadata.insert(RELATIONAL_SYNTHETIC_KEY.to_string(), "true".to_string());
+                column.with_metadata(metadata)
+            } else {
+                column
+            }
+        })
+        .collect()
 }
 
 fn columns_to_column_schemas(
@@ -2529,7 +2552,6 @@ WITH(
             RelationalOptions {
                 connection: "mysql://root:secret@127.0.0.1:3306/testdb".to_string(),
                 remote_table: "testdb.sample".to_string(),
-                columns: vec![],
             },
             remote_columns,
         )

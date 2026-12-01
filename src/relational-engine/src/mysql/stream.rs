@@ -29,9 +29,10 @@ use mysql_async::prelude::Queryable;
 use snafu::{GenerateImplicitData, IntoError, Location, ResultExt};
 use tokio::sync::mpsc;
 
-use crate::connection::{CONNECT_TIMEOUT, QUERY_TIMEOUT, box_foreign_error, box_timeout_error};
-use crate::convert;
 use crate::error::{DecodeRowSnafu, Error, FetchRowsSnafu};
+
+use super::connection::{CONNECT_TIMEOUT, QUERY_TIMEOUT, box_foreign_error, box_timeout_error};
+use super::{convert, decode};
 
 /// Flush a batch once either threshold is reached.
 const ROWS_PER_BATCH: usize = 8192;
@@ -48,26 +49,29 @@ pub(crate) fn create_stream(
     schema: SchemaRef,
     scan_to_remote: Vec<Option<usize>>,
 ) -> SendableRecordBatchStream {
-    let (tx, rx) = mpsc::channel::<RecordBatchResult<RecordBatch>>(CHANNEL_CAPACITY);
+    let (tx, mut rx) = mpsc::channel::<RecordBatchResult<RecordBatch>>(CHANNEL_CAPACITY);
 
     let wrapper_schema = schema.clone();
-    tokio::spawn(async move {
-        stream_task(
-            opts,
-            connection,
-            remote_table,
-            sql,
-            schema,
-            scan_to_remote,
-            tx,
-        )
-        .await;
+    let stream = Box::pin(async_stream::stream! {
+        tokio::spawn(async move {
+            stream_task(
+                opts,
+                connection,
+                remote_table,
+                sql,
+                schema,
+                scan_to_remote,
+                tx,
+            )
+            .await;
+        });
+
+        while let Some(batch) = rx.recv().await {
+            yield batch;
+        }
     });
 
-    Box::pin(RecordBatchStreamWrapper::new(
-        wrapper_schema,
-        tokio_stream::wrappers::ReceiverStream::new(rx),
-    ))
+    Box::pin(RecordBatchStreamWrapper::new(wrapper_schema, stream))
 }
 
 /// Maps a relational [`Error`] into the recordbatch error the stream carries.
@@ -98,6 +102,13 @@ fn validate_remote_columns(
     Ok(())
 }
 
+enum Step {
+    Row(mysql_async::Row),
+    Done,
+    Cancelled,
+    Err(crate::error::Error),
+}
+
 /// Owns a single connection for the lifetime of this task. On any error or
 /// cancellation, the connection is disconnected and the task exits.
 ///
@@ -121,7 +132,7 @@ async fn stream_task(
         Ok(Err(e)) => {
             let _ = tx
                 .send(Err(external(Error::ConnectRemote {
-                    connection: table::requests::redact_connection(&connection),
+                    redacted_connection: table::requests::redact_connection(&connection),
                     source: box_foreign_error(e, &connection),
                     location: Location::generate(),
                 })))
@@ -131,7 +142,7 @@ async fn stream_task(
         Err(_) => {
             let _ = tx
                 .send(Err(external(Error::ConnectRemote {
-                    connection: table::requests::redact_connection(&connection),
+                    redacted_connection: table::requests::redact_connection(&connection),
                     source: box_timeout_error("connecting to the remote database", CONNECT_TIMEOUT),
                     location: Location::generate(),
                 })))
@@ -199,36 +210,46 @@ async fn stream_task(
     let mut builder = BatchBuilder::new(schema, column_schemas, scan_to_remote);
 
     loop {
-        let row = match result.next().await {
-            Ok(Some(row)) => row,
-            Ok(None) => break,
-            Err(e) => {
-                let _ = tx
-                    .send(Err(external(
-                        FetchRowsSnafu {
-                            remote_table: remote_table.clone(),
-                        }
-                        .into_error(box_foreign_error(e, &connection)),
-                    )))
-                    .await;
-                drop(result);
-                let _ = conn.disconnect().await;
-                return;
-            }
+        let step = tokio::select! {
+            biased;
+            _ = tx.closed() => Step::Cancelled,
+            row = result.next() => match row {
+                Ok(Some(row)) => Step::Row(row),
+                Ok(None) => Step::Done,
+                Err(e) => Step::Err(
+                    FetchRowsSnafu {
+                        remote_table: remote_table.clone(),
+                    }
+                    .into_error(box_foreign_error(e, &connection)),
+                ),
+            },
         };
 
-        match builder.push_row(&row) {
-            Ok(Some(batch)) => {
-                if tx.send(Ok(batch)).await.is_err() {
-                    // Downstream dropped the stream: cancel by disconnecting.
+        match step {
+            Step::Row(row) => match builder.push_row(&row) {
+                Ok(Some(batch)) => {
+                    if tx.send(Ok(batch)).await.is_err() {
+                        drop(result);
+                        let _ = conn.disconnect().await;
+                        return;
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = tx.send(Err(e)).await;
                     drop(result);
                     let _ = conn.disconnect().await;
                     return;
                 }
+            },
+            Step::Done => break,
+            Step::Cancelled => {
+                drop(result);
+                let _ = conn.disconnect().await;
+                return;
             }
-            Ok(None) => {}
-            Err(e) => {
-                let _ = tx.send(Err(e)).await;
+            Step::Err(e) => {
+                let _ = tx.send(Err(external(e))).await;
                 drop(result);
                 let _ = conn.disconnect().await;
                 return;
@@ -332,7 +353,7 @@ impl BatchBuilder {
                 }
                 Some(value) => {
                     let decoded =
-                        convert::decode_value(value, &column_schema.data_type, &column_schema.name)
+                        decode::decode_value(value, &column_schema.data_type, &column_schema.name)
                             .map_err(external)?;
                     self.num_bytes += estimated_size(&column_schema.data_type, Some(&decoded));
                     let value_ref = decoded.as_value_ref();
