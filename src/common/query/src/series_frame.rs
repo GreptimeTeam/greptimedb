@@ -1289,8 +1289,7 @@ impl PackChunks for StateChunks {
     fn release(&mut self) {}
 }
 
-/// A stream of chunks and their finality; [`SendableEvaluatedSeriesStream`] and
-/// [`SendableStateSeriesStream`] are its two instances.
+/// A stream of chunks and their finality.
 type SendableChunkStream<T> = Pin<Box<dyn Stream<Item = Result<(T, bool), BoxedError>> + Send>>;
 
 /// The pack stream of [`pack_evaluated_series`] and [`pack_aggregate_state`].
