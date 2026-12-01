@@ -2422,13 +2422,20 @@ impl ManifestContext {
             ensure!(
                 edit.files_to_add.iter().all(|file| {
                     manifest.files.get(&file.file_id).is_none_or(|current| {
-                        // `None` admits every physical row, so anything is narrower.
                         let keeps_or_narrows =
                             match (current.owned_range.as_deref(), file.owned_range.as_deref()) {
+                                // `None` admits every physical row, so anything is narrower.
                                 (None, _) => true,
                                 (Some(_), None) => false,
+                                // Equal keys are the same authorization. Two ranges that
+                                // only compare equal as Rust `Value`s (`t > TIME 1
+                                // second`, `t > TIME 1000 milliseconds`) imply each other
+                                // while admitting different rows, so a respelling is not a
+                                // narrowing, and only a one-way containment is.
                                 (Some(current_range), Some(new_range)) => {
-                                    implies(new_range, current_range)
+                                    new_range.exact_key() == current_range.exact_key()
+                                        || (implies(new_range, current_range)
+                                            && !implies(current_range, new_range))
                                 }
                             };
                         keeps_or_narrows || (is_staging && current.is_same_physical_object(file))
@@ -4293,10 +4300,13 @@ mod tests {
     }
 
     /// A build captures the reference it plans against. A reference re-authorized
-    /// while the build ran is not that source any more, even when the two ranges
-    /// are equal as Rust `Value`s (`t > TIME 1 second` and `t > TIME 1000
-    /// milliseconds`): they admit different rows, and publishing the captured one
-    /// would install the old range over the current one.
+    /// to a narrower range while the build ran is not that source any more:
+    /// publishing the captured one would install the wider range and the stale
+    /// index view over the current reference. Whether it is still the same source
+    /// is decided on exact keys, never on `PartitionExpr` equality: `t > TIME 1
+    /// second` and `t > TIME 1000 milliseconds` compare equal as Rust `Value`s
+    /// while admitting different rows, so an ordinary edit may not move a
+    /// reference between them.
     #[tokio::test]
     async fn test_index_publication_rejects_reauthorized_source_range() {
         use crate::sst::file::PartitionExprRef;
@@ -4313,9 +4323,19 @@ mod tests {
             held, respelled,
             "the two spellings are equal as expressions, which is the trap"
         );
-        let held_key = Some(held.clone().canonicalize().as_json_str().unwrap());
-        let respelled_key = Some(respelled.clone().canonicalize().as_json_str().unwrap());
-        assert_ne!(held_key, respelled_key);
+        assert_ne!(
+            held.exact_key(),
+            respelled.exact_key(),
+            "ownership is compared on exact keys, so the spellings stay distinct"
+        );
+        // A range the commit check can prove narrower than `held`: it keeps the
+        // conjunct and adds one.
+        let narrowed = held.clone().and(partition::expr::col("tag_0").lt(
+            datatypes::value::Value::Timestamp(common_time::Timestamp::new_second(5)),
+        ));
+        let held_key = Some(held.exact_key());
+        let narrowed_key = Some(narrowed.exact_key());
+        assert_ne!(held_key, narrowed_key);
 
         let source = crate::sst::file::FileMeta {
             region_id: region.region_id,
@@ -4341,16 +4361,16 @@ mod tests {
         let source_generation = region.version().metadata.schema_version;
         let captured = IndexBuildSource::new(source.clone(), source_generation);
 
-        // Meanwhile the reference is re-authorized.
+        // Meanwhile the reference is re-authorized to a strictly narrower range.
         let mut reauthorized = source.clone();
-        reauthorized.owned_range = Some(PartitionExprRef::from(respelled));
+        reauthorized.owned_range = Some(PartitionExprRef::from(narrowed));
         region
             .manifest_ctx
             .update_manifest(RegionLeaderState::Writable, edit(reauthorized), false)
             .await
             .unwrap();
         assert_eq!(
-            respelled_key,
+            narrowed_key,
             region.manifest_ctx.manifest().await.files[&source.file_id].owned_range_key()
         );
 
@@ -4368,9 +4388,9 @@ mod tests {
 
         let manifest = region.manifest_ctx.manifest().await;
         assert_eq!(
-            respelled_key,
+            narrowed_key,
             manifest.files[&source.file_id].owned_range_key(),
-            "the stale build must not supersede the re-authorized range"
+            "the stale build must not supersede the narrower range"
         );
         assert_eq!(
             0, manifest.files[&source.file_id].index_version,
