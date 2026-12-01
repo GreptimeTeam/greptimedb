@@ -31,9 +31,12 @@ runs:
       with:
         target: ${{ inputs.arch }}
         components: llvm-tools-preview
+        cache: false
 
     - name: Rust Cache
       uses: Swatinem/rust-cache@v2
+      with:
+        save-if: ${{ github.ref == 'refs/heads/main' }}
 
     - name: Install WSL distribution
       uses: Vampire/setup-wsl@v2

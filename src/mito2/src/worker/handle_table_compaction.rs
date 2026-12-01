@@ -118,17 +118,23 @@ fn is_replay(
             && !edit.files_to_remove.is_empty(),
         StaleCompactionExecutionSnafu { region_id }
     );
-    // "Unchanged" compares the row authorization exactly: two literals that only
-    // compare equal as Rust `Value`s (`TIME 1 second` and `TIME 1000 milliseconds`)
-    // still authorize different rows, so an input re-authorized after this
-    // snapshot was captured is stale, not a repeat.
-    let matches = |file: &FileMeta| {
-        manifest
-            .files
-            .get(&file.file_id)
-            .is_some_and(|current| current.same_reference(file))
+    let matches_input = |input: &FileMeta| {
+        let Some(current) = manifest.files.get(&input.file_id) else {
+            return false;
+        };
+        if current.dedup_marker_trusted && !input.dedup_marker_trusted {
+            // An older compactor drops this field when it decodes the input snapshot.
+            let mut aligned = input.clone();
+            aligned.dedup_marker_trusted = true;
+            current.same_reference(&aligned)
+        } else {
+            // The row authorization is compared exactly: two literals that only compare
+            // equal as Rust `Value`s still authorize different rows, so an input
+            // re-authorized after this snapshot was captured is stale, not a repeat.
+            current.same_reference(input)
+        }
     };
-    if edit.files_to_remove.iter().all(matches) {
+    if edit.files_to_remove.iter().all(matches_input) {
         ensure!(
             edit.files_to_add
                 .iter()
@@ -142,12 +148,14 @@ fn is_replay(
     }
 
     // With no durable receipt, only a still-visible, nonempty replacement proves success.
+    let matches_output =
+        |output: &FileMeta| manifest.files.get(&output.file_id).map(AsRef::as_ref) == Some(output);
     ensure!(
         edit.files_to_remove
             .iter()
             .all(|file| !manifest.files.contains_key(&file.file_id))
             && !edit.files_to_add.is_empty()
-            && edit.files_to_add.iter().all(matches),
+            && edit.files_to_add.iter().all(matches_output),
         StaleCompactionExecutionSnafu { region_id }
     );
     Ok(true)
@@ -193,6 +201,7 @@ fn validate_files(
                 && outputs.insert(file.file_id)
                 && file.partition_expr.as_deref() == partition.as_ref()
                 && file.preserve_row_sequence == trusted
+                && !file.dedup_marker_trusted
                 && file.sequence == sequence),
         InvalidRequestSnafu {
             region_id,

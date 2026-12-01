@@ -42,6 +42,7 @@ use mito2::engine::MitoEngine;
 pub(crate) use options::IndexOptions;
 use snafu::{OptionExt, ResultExt};
 pub(crate) use state::MetricEngineState;
+use store_api::logstore::EntryId;
 use store_api::metadata::RegionMetadataRef;
 use store_api::metric_engine_consts::METRIC_ENGINE_NAME;
 use store_api::region_engine::{
@@ -478,6 +479,18 @@ impl RegionEngine for MetricEngine {
                 UnsupportedRemapManifestsRequestSnafu { region_id }.build(),
             ))
         }
+    }
+
+    async fn wal_release_bound(
+        &self,
+        region_id: RegionId,
+        request: RegionOpenRequest,
+        entry_id: EntryId,
+    ) -> Result<Option<EntryId>, BoxedError> {
+        self.inner
+            .wal_release_bound(region_id, request, entry_id)
+            .await
+            .map_err(BoxedError::new)
     }
 
     async fn set_region_role_state_gracefully(

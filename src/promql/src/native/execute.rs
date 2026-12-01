@@ -65,6 +65,7 @@ use crate::native::plan::{
 };
 use crate::native::state::{StateChunk, state_bytes};
 use crate::range_eval::RangeEvaluator;
+use crate::raw_time::RawTimeUnit;
 use crate::select::{self, SortOrder};
 use crate::vector_match::{
     BinaryKind, BinaryMatching, Cardinality, DuplicateEvidence, FillValues, MatchingLabels,
@@ -557,25 +558,40 @@ struct InstantRuntime {
     selection: BoundInstant,
     /// The input's fields on the selection's output grid.
     schema: Arc<SeriesSchema>,
+    /// The node's own fields on the output grid; `timestamp` over a multi-field input answers one.
+    answer: Arc<SeriesSchema>,
     output: GridSeriesBuilder,
     /// The chunks of the open series; empty while none is open.
     chunks: Vec<RawSeriesChunk>,
     /// The bytes `chunks` hold.
     held: usize,
+    /// The unit of the input's timestamps.
+    time_unit: RawTimeUnit,
 }
 
 impl InstantRuntime {
-    fn try_new(input: &SeriesSchema, op: &BoundInstant) -> Result<Self> {
+    fn try_new(
+        input: &SeriesSchema,
+        output: &SeriesSchema,
+        op: &BoundInstant,
+        time_unit: RawTimeUnit,
+    ) -> Result<Self> {
         let schema = Arc::new(SeriesSchema {
             fields: Arc::clone(&input.fields),
+            eval_grid: Some(Arc::clone(&op.output_grid)),
+        });
+        let answer = Arc::new(SeriesSchema {
+            fields: Arc::clone(&output.fields),
             eval_grid: Some(Arc::clone(&op.output_grid)),
         });
         Ok(Self {
             selection: op.clone(),
             output: GridSeriesBuilder::try_new(Arc::clone(&schema))?,
             schema,
+            answer,
             chunks: Vec::new(),
             held: 0,
+            time_unit,
         })
     }
 
@@ -605,7 +621,14 @@ impl InstantRuntime {
             .flat_map(|chunk| chunk.fields.as_slice())
             .map(|field| field.segments().len())
             .fold(0usize, usize::saturating_add);
-        let axis = rows.saturating_mul(std::mem::size_of::<i64>());
+        // An input finer or coarser than milliseconds is also read as its window times and its
+        // payloads, one millisecond axis each.
+        let axes = if self.time_unit == RawTimeUnit::Millisecond {
+            1
+        } else {
+            3
+        };
+        let axis = rows.saturating_mul(axes * std::mem::size_of::<i64>());
         let layout = chunks
             .saturating_mul(fields)
             .saturating_mul(descriptor)
@@ -646,12 +669,15 @@ impl InstantRuntime {
             return 0;
         }
         let series = || self.chunks.iter().chain(std::iter::once(closing));
+        let window_ms = |tick| self.time_unit.window_ms(tick, 0).ok();
         let endpoints = series()
             .find_map(|chunk| chunk.time.as_buffer().first().copied())
+            .and_then(window_ms)
             .zip(
                 series()
                     .rev()
-                    .find_map(|chunk| chunk.time.as_buffer().last().copied()),
+                    .find_map(|chunk| chunk.time.as_buffer().last().copied())
+                    .and_then(window_ms),
             );
         let span = instant_candidate_span(
             endpoints,
@@ -711,8 +737,36 @@ impl InstantRuntime {
             ));
         };
         let metric = first.metric.clone().ok_or_else(no_labels)?;
-        let time = buffered_time(&self.chunks)?;
+        let ticks = buffered_time(&self.chunks)?;
         let fields = buffered_fields(&self.chunks, self.schema.fields.len())?;
+        // The selection compares window times, and `timestamp()` reports payloads; on a millisecond
+        // input both are the stored ticks.
+        let (mut payloads, mut windows) = (Vec::new(), Vec::new());
+        let (time, window_time): (&[i64], &[i64]) = if self.time_unit == RawTimeUnit::Millisecond {
+            (ticks.as_ref(), ticks.as_ref())
+        } else {
+            self.time_unit
+                .convert(ticks.as_ref(), 0, &mut payloads, &mut windows)?;
+            if self.time_unit.is_whole_millis() {
+                (payloads.as_slice(), payloads.as_slice())
+            } else {
+                (payloads.as_slice(), windows.as_slice())
+            }
+        };
+        // A zero lookback selects only a sample exactly at the instant, and the window time of a
+        // sample less than a millisecond before it is the instant too. The selection's candidate is
+        // the latest sample at or before the instant, so it is the exact one if there is one.
+        let exact_only = |lookback_ms: i64| lookback_ms == 0 && !self.time_unit.is_whole_millis();
+        let at_instant = |index: u64, instant_ms: i128| {
+            self.time_unit
+                .is_at(ticks.as_ref()[index as usize], instant_ms)
+        };
+        // The existing planner's `InstantManipulate` reads a stale marker from the first field
+        // only, so a marker in another field does not suppress the row.
+        let staleness = fields
+            .get(0)
+            .cloned()
+            .map_or_else(|| fields.clone(), SeriesFields::one);
         let grid = Arc::clone(&self.selection.output_grid);
         let spec = grid.spec();
         if let Some(at_ms) = self.selection.at_ms {
@@ -736,21 +790,28 @@ impl InstantRuntime {
             };
             let Some((selection_at, selection_lookback)) = timestamp_window else {
                 let metric = drop_metric_name(&metric)?;
-                return no_row_chunk(&self.schema, metric);
+                return no_row_chunk(&self.answer, metric);
+            };
+            let selection_offset = if self.selection.value == InstantValue::Timestamp {
+                0
+            } else {
+                self.selection.offset_ms
             };
             let Some(index) = select_instant_at(
-                &time,
-                &fields,
+                window_time,
+                &staleness,
                 selection_at,
                 selection_lookback,
-                if self.selection.value == InstantValue::Timestamp {
-                    0
-                } else {
-                    self.selection.offset_ms
-                },
+                selection_offset,
             )?
-            else {
-                return no_row_chunk(&self.schema, self.output_metric(&metric)?);
+            .filter(|&index| {
+                !exact_only(selection_lookback)
+                    || at_instant(
+                        index,
+                        i128::from(selection_at) - i128::from(selection_offset),
+                    )
+            }) else {
+                return no_row_chunk(&self.answer, self.output_metric(&metric)?);
             };
             let grid_len = usize::try_from(spec.len).unwrap_or(usize::MAX);
             if self.selection.value != InstantValue::Sample {
@@ -759,7 +820,7 @@ impl InstantRuntime {
                     .timestamps()
                     .map_err(crate::grid_series::external)?
                     .to_vec();
-                return self.project(&metric, &time, &fields, &indices, &timestamps);
+                return self.project(&metric, time, &fields, &indices, &timestamps);
             }
             self.output.begin_series();
             let mut cursors: Vec<RowCursor<'_>> = fields.iter().map(Samples::cursor).collect();
@@ -776,19 +837,27 @@ impl InstantRuntime {
             }
             return match self.output.finish(metric.clone())? {
                 Some(series) => EvaluatedChunk::try_new(series, true),
-                None => no_row_chunk(&self.schema, metric),
+                None => no_row_chunk(&self.answer, metric),
             };
         }
-        let (indices, timestamps) = select_instants(
-            &time,
-            &fields,
+        let (mut indices, mut timestamps) = select_instants(
+            window_time,
+            &staleness,
             spec.start_ms..=grid_end_ms(spec),
             spec.step_ms,
             self.selection.lookback_ms,
             self.selection.offset_ms,
         )?;
+        if exact_only(self.selection.lookback_ms) {
+            let offset_ms = i128::from(self.selection.offset_ms);
+            (indices, timestamps) = indices
+                .into_iter()
+                .zip(timestamps)
+                .filter(|&(index, timestamp)| at_instant(index, i128::from(timestamp) - offset_ms))
+                .unzip();
+        }
         if self.selection.value != InstantValue::Sample {
-            return self.project(&metric, &time, &fields, &indices, &timestamps);
+            return self.project(&metric, time, &fields, &indices, &timestamps);
         }
         self.output.begin_series();
         let mut cursors: Vec<RowCursor<'_>> = fields.iter().map(Samples::cursor).collect();
@@ -812,7 +881,7 @@ impl InstantRuntime {
         }
         match self.output.finish(metric.clone())? {
             Some(series) => EvaluatedChunk::try_new(series, true),
-            None => no_row_chunk(&self.schema, metric),
+            None => no_row_chunk(&self.answer, metric),
         }
     }
 
@@ -828,17 +897,17 @@ impl InstantRuntime {
     fn project(
         &self,
         metric: &SeriesLabels,
-        time: &RawTimestamps,
+        time: &[i64],
         fields: &SeriesFields,
         indices: &[u64],
         timestamps: &[i64],
     ) -> Result<EvaluatedChunk> {
         let projected = match self.selection.value {
             InstantValue::Timestamp => {
-                timestamp_of_selection(&self.schema, metric, time, fields, indices, timestamps)?
+                timestamp_of_selection(&self.answer, metric, time, fields, indices, timestamps)?
             }
             InstantValue::InfoTimestamp => {
-                info_sample_times(&self.schema, metric, time, fields, indices, timestamps)?
+                info_sample_times(&self.answer, metric, time, fields, indices, timestamps)?
             }
             InstantValue::Sample => {
                 return Err(DataFusionError::Internal(
@@ -848,7 +917,7 @@ impl InstantRuntime {
         };
         match projected {
             Some(series) => EvaluatedChunk::try_new(series, true),
-            None => no_row_chunk(&self.schema, self.output_metric(metric)?),
+            None => no_row_chunk(&self.answer, self.output_metric(metric)?),
         }
     }
 }
@@ -1331,15 +1400,8 @@ impl VectorRuntime {
             _ => None,
         };
         if let Some(group) = bound_grouping {
-            let names: Vec<&str> = match group {
-                Grouping::By(names) | Grouping::Without(names) => {
-                    names.iter().map(AsRef::as_ref).collect()
-                }
-            };
-            let grouping = match group {
-                Grouping::By(_) => aggregate::Grouping::By(&names),
-                Grouping::Without(_) => aggregate::Grouping::Without(&names),
-            };
+            let names = group.names();
+            let grouping = group.kernel(&names);
             match &op {
                 BoundVectorOp::CountValues { label, .. } => {
                     aggregate::validate_count_values(&schema, label, grouping)?
@@ -1387,8 +1449,7 @@ impl VectorRuntime {
                 return Err(error);
             }
         };
-        // `limitk` keeps series in input order, as Prometheus does; pieces of one label set are one
-        // series there, so they are merged first.
+        // Pieces of one label set are one series to `limitk`, so they are merged first.
         let assembled = if self.merge_input {
             let rows = assembled.iter().map(|series| series.time.len()).sum();
             buffer.grow(merge_workspace_bytes(
@@ -1556,17 +1617,8 @@ fn vector_series_with_k(
             collector,
         ),
         BoundVectorOp::CountValues { label, group } => {
-            let (by, labels) = match group {
-                Grouping::By(labels) => (true, labels),
-                Grouping::Without(labels) => (false, labels),
-            };
-            let labels: Vec<&str> = labels.iter().map(|label| &**label).collect();
-            let grouping = if by {
-                aggregate::Grouping::By(&labels)
-            } else {
-                aggregate::Grouping::Without(&labels)
-            };
-            aggregate::count_values(schema, series, label, grouping)
+            let names = group.names();
+            aggregate::count_values(schema, series, label, group.kernel(&names))
         }
         BoundVectorOp::Absent { labels } => Ok(select::absent(schema, series, labels.clone())?
             .into_iter()
@@ -2164,6 +2216,15 @@ fn window_workspace_bytes(
     })
 }
 
+/// The unit of the timestamps `node` hands over: an input leaf's own; every other node answers on a
+/// millisecond grid.
+fn input_time_unit(node: &NativeNode) -> RawTimeUnit {
+    match &node.expr {
+        NativeExpr::Input(input) => input.time_unit,
+        _ => RawTimeUnit::Millisecond,
+    }
+}
+
 /// The time of the last sample a chunk carries, on its own timeline.
 fn last_sample_ms(chunk: &NativeChunk) -> Result<Option<i64>> {
     match chunk {
@@ -2217,6 +2278,28 @@ fn no_row_chunk(schema: &SeriesSchema, metric: SeriesLabels) -> Result<Evaluated
     let series =
         Series::try_new(schema, metric, TimeAxis::Grid(time), fields).map_err(series_error)?;
     EvaluatedChunk::try_new(series, true)
+}
+
+/// The edge from a [`RuntimeNode`] to a child; names the child's metrics.
+#[derive(Clone, Copy)]
+enum ChildRole {
+    Input,
+    Left,
+    Right,
+    Parameter,
+    IndexedParameter(usize),
+}
+
+impl ChildRole {
+    fn metric_name(self, parent: &str) -> String {
+        match self {
+            ChildRole::Input => format!("{parent}.input"),
+            ChildRole::Left => format!("{parent}.left"),
+            ChildRole::Right => format!("{parent}.right"),
+            ChildRole::Parameter => format!("{parent}.parameter"),
+            ChildRole::IndexedParameter(index) => format!("{parent}.parameter{index}"),
+        }
+    }
 }
 
 /// A runtime operator and its directly owned children and metrics.
@@ -2604,9 +2687,19 @@ impl RuntimeNode {
                         "instant selection consumes non-sample input".to_string(),
                     )
                 })?;
+                let output_schema = node.output.samples().cloned().ok_or_else(|| {
+                    DataFusionError::Execution(
+                        "instant selection does not produce samples".to_string(),
+                    )
+                })?;
                 RuntimeOp::Instant {
                     input: Box::new(child),
-                    instant: InstantRuntime::try_new(&input_schema, op)?,
+                    instant: InstantRuntime::try_new(
+                        &input_schema,
+                        &output_schema,
+                        op,
+                        input_time_unit(input),
+                    )?,
                     state: {
                         NodeState::new(
                             format!("native.instant at {location}"),
@@ -2666,12 +2759,15 @@ impl RuntimeNode {
                 );
                 RuntimeOp::Window {
                     input: Box::new(child),
-                    window: Some(RangeEvaluator::try_new(
-                        &input_schema,
-                        Arc::clone(&op.output_grid),
-                        op.window,
-                        op.function,
-                    )?),
+                    window: Some(
+                        RangeEvaluator::try_new(
+                            &input_schema,
+                            Arc::clone(&op.output_grid),
+                            op.window,
+                            op.function,
+                        )?
+                        .with_raw_time_unit(input_time_unit(input)),
+                    ),
                     merge,
                     state,
                 }
@@ -3209,228 +3305,200 @@ impl RuntimeNode {
         Ok(Self { metrics, op })
     }
 
-    fn register_metrics(&self, name: &str, set: &ExecutionPlanMetricsSet, partition: usize) {
-        self.metrics.register(name, set, partition);
+    /// The node's direct children, each with the role its metrics are named by. `children_mut`
+    /// yields the same nodes in the same order.
+    fn children(&self) -> impl Iterator<Item = (ChildRole, &RuntimeNode)> {
+        let mut operands: [Option<(ChildRole, &RuntimeNode)>; 2] = [None, None];
+        let mut parameter: Option<&RuntimeNode> = None;
+        let mut map_parameters: &[RuntimeNode] = &[];
+        let mut histogram_parameters: &[Option<RuntimeNode>] = &[];
         match &self.op {
             RuntimeOp::Input(_) | RuntimeOp::Scalar | RuntimeOp::EvalTime { .. } => {}
-            RuntimeOp::ScalarOf { input, .. } => {
-                input.register_metrics(&format!("{name}.input"), set, partition)
-            }
-            RuntimeOp::Instant { input, .. }
-            | RuntimeOp::Window { input, .. }
+            RuntimeOp::ScalarOf { input, .. }
+            | RuntimeOp::VectorOf { input, .. }
+            | RuntimeOp::Instant { input, .. }
             | RuntimeOp::Merge { input, .. }
+            | RuntimeOp::Window { input, .. }
             | RuntimeOp::Map { input, .. }
             | RuntimeOp::Timestamp { input, .. }
             | RuntimeOp::Aggregate { input, .. }
-            | RuntimeOp::Vector { input, .. }
-            | RuntimeOp::VectorOf { input, .. } => {
-                input.register_metrics(&format!("{name}.input"), set, partition)
-            }
-            RuntimeOp::Binary { left, right, .. } | RuntimeOp::Broadcast { left, right, .. } => {
-                left.register_metrics(&format!("{name}.left"), set, partition);
-                right.register_metrics(&format!("{name}.right"), set, partition);
+            | RuntimeOp::Vector { input, .. } => operands[0] = Some((ChildRole::Input, input)),
+            RuntimeOp::ParameterizedMap {
+                input, parameters, ..
+            } => {
+                operands[0] = Some((ChildRole::Input, input));
+                map_parameters = parameters;
             }
             RuntimeOp::ParameterizedTopK {
-                input, parameter, ..
+                input,
+                parameter: topk_or_quantile,
+                ..
             }
             | RuntimeOp::ParameterizedAggregate {
-                input, parameter, ..
+                input,
+                parameter: topk_or_quantile,
+                ..
             } => {
-                input.register_metrics(&format!("{name}.input"), set, partition);
-                if let Some(parameter) = parameter {
-                    parameter.register_metrics(&format!("{name}.parameter"), set, partition);
-                }
+                operands[0] = Some((ChildRole::Input, input));
+                parameter = topk_or_quantile.as_deref();
             }
             RuntimeOp::ParameterizedHistogram {
                 input, parameters, ..
             } => {
-                input.register_metrics(&format!("{name}.input"), set, partition);
-                for (i, parameter) in parameters.iter().enumerate() {
-                    if let Some(parameter) = parameter {
-                        parameter.register_metrics(&format!("{name}.parameter{i}"), set, partition);
-                    }
-                }
+                operands[0] = Some((ChildRole::Input, input));
+                histogram_parameters = parameters;
             }
+            RuntimeOp::Binary { left, right, .. } | RuntimeOp::Broadcast { left, right, .. } => {
+                operands = [
+                    Some((ChildRole::Left, left)),
+                    Some((ChildRole::Right, right)),
+                ];
+            }
+        }
+        // Only one of the two lists is non-empty. A histogram parameter keeps its slot index after
+        // the earlier ones are released.
+        let indexed = map_parameters.iter().enumerate();
+        let unreleased = histogram_parameters
+            .iter()
+            .enumerate()
+            .filter_map(|(index, parameter)| parameter.as_ref().map(|node| (index, node)));
+        operands
+            .into_iter()
+            .flatten()
+            .chain(parameter.map(|node| (ChildRole::Parameter, node)))
+            .chain(
+                indexed
+                    .chain(unreleased)
+                    .map(|(index, node)| (ChildRole::IndexedParameter(index), node)),
+            )
+    }
+
+    fn children_mut(&mut self) -> impl Iterator<Item = &mut RuntimeNode> {
+        let mut operands: [Option<&mut RuntimeNode>; 2] = [None, None];
+        let mut parameter: Option<&mut RuntimeNode> = None;
+        let mut map_parameters: &mut [RuntimeNode] = &mut [];
+        let mut histogram_parameters: &mut [Option<RuntimeNode>] = &mut [];
+        match &mut self.op {
+            RuntimeOp::Input(_) | RuntimeOp::Scalar | RuntimeOp::EvalTime { .. } => {}
+            RuntimeOp::ScalarOf { input, .. }
+            | RuntimeOp::VectorOf { input, .. }
+            | RuntimeOp::Instant { input, .. }
+            | RuntimeOp::Merge { input, .. }
+            | RuntimeOp::Window { input, .. }
+            | RuntimeOp::Map { input, .. }
+            | RuntimeOp::Timestamp { input, .. }
+            | RuntimeOp::Aggregate { input, .. }
+            | RuntimeOp::Vector { input, .. } => operands[0] = Some(input),
             RuntimeOp::ParameterizedMap {
                 input, parameters, ..
             } => {
-                input.register_metrics(&format!("{name}.input"), set, partition);
-                for (index, parameter) in parameters.iter().enumerate() {
-                    parameter.register_metrics(&format!("{name}.parameter{index}"), set, partition);
-                }
+                operands[0] = Some(input);
+                map_parameters = parameters;
             }
+            RuntimeOp::ParameterizedTopK {
+                input,
+                parameter: topk_or_quantile,
+                ..
+            }
+            | RuntimeOp::ParameterizedAggregate {
+                input,
+                parameter: topk_or_quantile,
+                ..
+            } => {
+                operands[0] = Some(input);
+                parameter = topk_or_quantile.as_deref_mut();
+            }
+            RuntimeOp::ParameterizedHistogram {
+                input, parameters, ..
+            } => {
+                operands[0] = Some(input);
+                histogram_parameters = parameters;
+            }
+            RuntimeOp::Binary { left, right, .. } | RuntimeOp::Broadcast { left, right, .. } => {
+                operands = [Some(left), Some(right)];
+            }
+        }
+        operands
+            .into_iter()
+            .flatten()
+            .chain(parameter)
+            .chain(map_parameters.iter_mut())
+            .chain(histogram_parameters.iter_mut().flatten())
+    }
+
+    fn state(&self) -> Option<&NodeState> {
+        match &self.op {
+            RuntimeOp::Input(_) | RuntimeOp::Scalar => None,
+            RuntimeOp::ScalarOf { state, .. }
+            | RuntimeOp::EvalTime { state, .. }
+            | RuntimeOp::VectorOf { state, .. }
+            | RuntimeOp::Instant { state, .. }
+            | RuntimeOp::Merge { state, .. }
+            | RuntimeOp::Window { state, .. }
+            | RuntimeOp::Map { state, .. }
+            | RuntimeOp::ParameterizedMap { state, .. }
+            | RuntimeOp::Timestamp { state, .. }
+            | RuntimeOp::Binary { state, .. }
+            | RuntimeOp::Broadcast { state, .. }
+            | RuntimeOp::Aggregate { state, .. }
+            | RuntimeOp::Vector { state, .. }
+            | RuntimeOp::ParameterizedTopK { state, .. }
+            | RuntimeOp::ParameterizedAggregate { state, .. }
+            | RuntimeOp::ParameterizedHistogram { state, .. } => Some(state),
+        }
+    }
+
+    fn register_metrics(&self, name: &str, set: &ExecutionPlanMetricsSet, partition: usize) {
+        self.metrics.register(name, set, partition);
+        for (role, child) in self.children() {
+            child.register_metrics(&role.metric_name(name), set, partition);
         }
     }
 
     fn reserved_bytes(&self) -> usize {
-        match &self.op {
-            RuntimeOp::Input(_) | RuntimeOp::Scalar => 0,
-            RuntimeOp::EvalTime { state, .. } => state.buffer.reservation.size(),
-            RuntimeOp::ScalarOf { input, state, .. } => state
-                .buffer
-                .reservation
-                .size()
-                .saturating_add(input.reserved_bytes()),
-            RuntimeOp::Instant { input, state, .. }
-            | RuntimeOp::Window { input, state, .. }
-            | RuntimeOp::Merge { input, state, .. }
-            | RuntimeOp::Map { input, state, .. }
-            | RuntimeOp::Timestamp { input, state, .. }
-            | RuntimeOp::Aggregate { input, state, .. }
-            | RuntimeOp::Vector { input, state, .. }
-            | RuntimeOp::VectorOf { input, state, .. } => state
-                .buffer
-                .reservation
-                .size()
-                .saturating_add(input.reserved_bytes()),
-            RuntimeOp::Binary {
-                left, right, state, ..
-            }
-            | RuntimeOp::Broadcast {
-                left, right, state, ..
-            } => state
-                .buffer
-                .reservation
-                .size()
-                .saturating_add(left.reserved_bytes())
-                .saturating_add(right.reserved_bytes()),
-            RuntimeOp::ParameterizedHistogram {
-                input,
-                parameters,
-                state,
-                ..
-            } => parameters.iter().fold(
-                state
-                    .buffer
-                    .reservation
-                    .size()
-                    .saturating_add(input.reserved_bytes()),
-                |n, p| n.saturating_add(p.as_ref().map_or(0, RuntimeNode::reserved_bytes)),
-            ),
-            RuntimeOp::ParameterizedTopK {
-                input,
-                parameter,
-                state,
-                ..
-            }
-            | RuntimeOp::ParameterizedAggregate {
-                input,
-                parameter,
-                state,
-                ..
-            } => state
-                .buffer
-                .reservation
-                .size()
-                .saturating_add(input.reserved_bytes())
-                .saturating_add(parameter.as_ref().map_or(0, |p| p.reserved_bytes())),
-            RuntimeOp::ParameterizedMap {
-                input,
-                parameters,
-                state,
-                ..
-            } => parameters.iter().fold(
-                state
-                    .buffer
-                    .reservation
-                    .size()
-                    .saturating_add(input.reserved_bytes()),
-                |total, parameter| total.saturating_add(parameter.reserved_bytes()),
-            ),
-        }
+        let own = self
+            .state()
+            .map_or(0, |state| state.buffer.reservation.size());
+        self.children().fold(own, |total, (_, child)| {
+            total.saturating_add(child.reserved_bytes())
+        })
     }
 }
 
 impl RuntimeNode {
     fn set_annotations(&mut self, collector: PromqlAnnotationCollector) {
         match &mut self.op {
-            RuntimeOp::Window { input, window, .. } => {
+            RuntimeOp::Window { window, .. } => {
                 if let Some(window) = window {
                     window.set_annotations(Some(collector.clone()));
                 }
-                input.set_annotations(collector);
             }
-            RuntimeOp::Map { input, .. } => input.set_annotations(collector),
-            RuntimeOp::ParameterizedMap {
-                input, parameters, ..
-            } => {
-                input.set_annotations(collector.clone());
-                for parameter in parameters {
-                    parameter.set_annotations(collector.clone());
-                }
+            RuntimeOp::Binary { binary, .. } => binary.annotations = Some(collector.clone()),
+            RuntimeOp::Broadcast { broadcast, .. } => {
+                broadcast.annotations = Some(collector.clone())
             }
-            RuntimeOp::VectorOf { input, .. }
-            | RuntimeOp::Instant { input, .. }
-            | RuntimeOp::Merge { input, .. } => input.set_annotations(collector),
-            RuntimeOp::Binary {
-                left,
-                right,
-                binary,
-                ..
-            } => {
-                binary.annotations = Some(collector.clone());
-                left.set_annotations(collector.clone());
-                right.set_annotations(collector);
+            RuntimeOp::Aggregate { aggregate, .. }
+            | RuntimeOp::ParameterizedAggregate { aggregate, .. } => {
+                aggregate.set_annotations(collector.clone())
             }
-            RuntimeOp::Broadcast {
-                left,
-                right,
-                broadcast,
-                ..
-            } => {
-                broadcast.annotations = Some(collector.clone());
-                left.set_annotations(collector.clone());
-                right.set_annotations(collector);
+            RuntimeOp::Vector { vector, .. }
+            | RuntimeOp::ParameterizedTopK { vector, .. }
+            | RuntimeOp::ParameterizedHistogram { vector, .. } => {
+                vector.annotations = Some(collector.clone())
             }
-            RuntimeOp::Aggregate {
-                input, aggregate, ..
-            } => {
-                aggregate.set_annotations(collector.clone());
-                input.set_annotations(collector);
-            }
-            RuntimeOp::ParameterizedAggregate {
-                input,
-                parameter,
-                aggregate,
-                ..
-            } => {
-                aggregate.set_annotations(collector.clone());
-                input.set_annotations(collector.clone());
-                if let Some(parameter) = parameter {
-                    parameter.set_annotations(collector);
-                }
-            }
-            RuntimeOp::Timestamp { input, .. } => input.set_annotations(collector),
-            RuntimeOp::Vector { input, vector, .. } => {
-                vector.annotations = Some(collector.clone());
-                input.set_annotations(collector);
-            }
-            RuntimeOp::ScalarOf { input, .. } => input.set_annotations(collector),
-            RuntimeOp::ParameterizedTopK {
-                input,
-                parameter,
-                vector,
-                ..
-            } => {
-                vector.annotations = Some(collector.clone());
-                input.set_annotations(collector.clone());
-                if let Some(parameter) = parameter {
-                    parameter.set_annotations(collector);
-                }
-            }
-            RuntimeOp::ParameterizedHistogram {
-                input,
-                parameters,
-                vector,
-                ..
-            } => {
-                vector.annotations = Some(collector.clone());
-                input.set_annotations(collector.clone());
-                for parameter in parameters.iter_mut().flatten() {
-                    parameter.set_annotations(collector.clone());
-                }
-            }
-            RuntimeOp::Input(_) | RuntimeOp::Scalar | RuntimeOp::EvalTime { .. } => {}
+            RuntimeOp::Input(_)
+            | RuntimeOp::Scalar
+            | RuntimeOp::ScalarOf { .. }
+            | RuntimeOp::EvalTime { .. }
+            | RuntimeOp::VectorOf { .. }
+            | RuntimeOp::Instant { .. }
+            | RuntimeOp::Merge { .. }
+            | RuntimeOp::Map { .. }
+            | RuntimeOp::ParameterizedMap { .. }
+            | RuntimeOp::Timestamp { .. } => {}
+        }
+        for child in self.children_mut() {
+            child.set_annotations(collector.clone());
         }
     }
 
@@ -4131,7 +4199,7 @@ impl RuntimeNode {
     /// collecting window yields nothing until flushed, and a binary node nothing until both
     /// operands are done.
     fn settled(&self, inputs: &[InputSlot]) -> bool {
-        match &self.op {
+        let own = match &self.op {
             RuntimeOp::Input(id) => inputs
                 .get(id.index())
                 .is_some_and(|slot| slot.state.queued.is_empty()),
@@ -4140,389 +4208,140 @@ impl RuntimeNode {
                 produced, state, ..
             } => *produced && state.queued.is_empty(),
             RuntimeOp::ScalarOf {
-                input,
                 produced,
                 retained,
                 state,
                 ..
-            } => {
-                *produced && state.queued.is_empty() && retained.held == 0 && input.settled(inputs)
-            }
-            RuntimeOp::ParameterizedMap {
-                input,
-                parameters,
-                state,
-                ..
-            } => {
-                state.queued.is_empty()
-                    && input.settled(inputs)
-                    && parameters.iter().all(|parameter| parameter.settled(inputs))
-            }
-            RuntimeOp::ParameterizedHistogram {
-                input,
-                vector,
-                state,
-                ..
-            } => {
-                // `computed` implies the released parameters were consumed.
-                state.queued.is_empty() && vector.computed && input.settled(inputs)
-            }
-            RuntimeOp::ParameterizedTopK {
-                input,
-                vector,
-                state,
-                ..
-            } => {
-                // `computed` implies the released parameter was consumed.
-                state.queued.is_empty() && vector.computed && input.settled(inputs)
-            }
+            } => *produced && state.queued.is_empty() && retained.held == 0,
             RuntimeOp::VectorOf {
-                input,
                 literal,
                 produced,
                 state,
                 ..
-            } => {
-                state.queued.is_empty() && (*produced || literal.is_none()) && input.settled(inputs)
-            }
-            RuntimeOp::Instant { input, state, .. }
-            | RuntimeOp::Map { input, state, .. }
-            | RuntimeOp::Timestamp { input, state, .. } => {
-                state.queued.is_empty() && input.settled(inputs)
-            }
+            } => state.queued.is_empty() && (*produced || literal.is_none()),
             // A collecting window still holding its merge input owes output.
-            RuntimeOp::Window {
-                input,
-                merge,
-                state,
-                ..
-            } => state.queued.is_empty() && merge.is_none() && input.settled(inputs),
-            RuntimeOp::Merge {
-                input,
-                merge,
-                state,
-            } => state.queued.is_empty() && merge.is_none() && input.settled(inputs),
-            // A settled child is not enough: the fold must also have run.
-            RuntimeOp::Aggregate {
-                input,
-                aggregate,
-                state,
-            } => state.queued.is_empty() && aggregate.computed && input.settled(inputs),
-            // `computed` implies the released parameter was consumed.
-            RuntimeOp::ParameterizedAggregate {
-                input,
-                aggregate,
-                state,
-                ..
-            } => state.queued.is_empty() && aggregate.computed && input.settled(inputs),
-            RuntimeOp::Vector {
-                input,
-                vector,
-                state,
-            } => state.queued.is_empty() && vector.computed && input.settled(inputs),
-            // A vector match is settled once its kernel ran and both operands are: what one side
-            // answers at a point depends on the other side.
-            RuntimeOp::Binary {
-                left,
-                right,
-                binary,
-                state,
-            } => {
-                state.queued.is_empty()
-                    && binary.computed
-                    && left.settled(inputs)
-                    && right.settled(inputs)
+            RuntimeOp::Window { merge, state, .. } | RuntimeOp::Merge { merge, state, .. } => {
+                state.queued.is_empty() && merge.is_none()
             }
-            RuntimeOp::Broadcast {
-                left, right, state, ..
-            } => state.queued.is_empty() && left.settled(inputs) && right.settled(inputs),
-        }
+            // Settled children are not enough: a whole-input kernel must also have run.
+            RuntimeOp::Aggregate {
+                aggregate, state, ..
+            }
+            | RuntimeOp::ParameterizedAggregate {
+                aggregate, state, ..
+            } => state.queued.is_empty() && aggregate.computed,
+            RuntimeOp::Vector { vector, state, .. }
+            | RuntimeOp::ParameterizedTopK { vector, state, .. }
+            | RuntimeOp::ParameterizedHistogram { vector, state, .. } => {
+                state.queued.is_empty() && vector.computed
+            }
+            // What one side of a vector match answers at a point depends on the other side.
+            RuntimeOp::Binary { binary, state, .. } => state.queued.is_empty() && binary.computed,
+            RuntimeOp::Instant { state, .. }
+            | RuntimeOp::Map { state, .. }
+            | RuntimeOp::ParameterizedMap { state, .. }
+            | RuntimeOp::Timestamp { state, .. }
+            | RuntimeOp::Broadcast { state, .. } => state.queued.is_empty(),
+        };
+        own && self.children().all(|(_, child)| child.settled(inputs))
     }
 
     /// Flushes every collecting window and merge whose input has settled, deepest first, so an
     /// outer one never merges input still held below it. Returns whether anything was flushed.
     fn flush_ready_merges(&mut self, inputs: &[InputSlot]) -> Result<bool> {
+        let mut flushed = false;
+        for child in self.children_mut() {
+            flushed |= child.flush_ready_merges(inputs)?;
+        }
         match &mut self.op {
-            RuntimeOp::Input(_) | RuntimeOp::Scalar | RuntimeOp::EvalTime { .. } => Ok(false),
-            RuntimeOp::ScalarOf { input, .. } => input.flush_ready_merges(inputs),
-            RuntimeOp::ParameterizedMap {
-                input, parameters, ..
-            } => {
-                let mut flushed = input.flush_ready_merges(inputs)?;
-                for parameter in parameters {
-                    flushed |= parameter.flush_ready_merges(inputs)?;
-                }
-                Ok(flushed)
-            }
-            RuntimeOp::Instant { input, .. }
-            | RuntimeOp::Map { input, .. }
-            | RuntimeOp::Timestamp { input, .. }
-            | RuntimeOp::Aggregate { input, .. }
-            | RuntimeOp::Vector { input, .. }
-            | RuntimeOp::VectorOf { input, .. } => input.flush_ready_merges(inputs),
-            RuntimeOp::ParameterizedHistogram {
-                input, parameters, ..
-            } => {
-                let mut flushed = input.flush_ready_merges(inputs)?;
-                for p in parameters.iter_mut().flatten() {
-                    flushed |= p.flush_ready_merges(inputs)?;
-                }
-                Ok(flushed)
-            }
-            RuntimeOp::ParameterizedTopK {
-                input, parameter, ..
-            }
-            | RuntimeOp::ParameterizedAggregate {
-                input, parameter, ..
-            } => {
-                let mut flushed = input.flush_ready_merges(inputs)?;
-                if let Some(parameter) = parameter {
-                    flushed |= parameter.flush_ready_merges(inputs)?;
-                }
-                Ok(flushed)
-            }
-            RuntimeOp::Binary { left, right, .. } | RuntimeOp::Broadcast { left, right, .. } => {
-                let left_flushed = left.flush_ready_merges(inputs)?;
-                let right_flushed = right.flush_ready_merges(inputs)?;
-                Ok(left_flushed || right_flushed)
-            }
             RuntimeOp::Merge {
                 input,
                 merge,
                 state,
-            } => {
-                let mut flushed = input.flush_ready_merges(inputs)?;
-                if merge.is_some() && input.settled(inputs) {
-                    state.flush_canonical_merge(merge)?;
-                    flushed = true;
-                }
-                Ok(flushed)
+            } if merge.is_some() && input.settled(inputs) => {
+                state.flush_canonical_merge(merge)?;
+                flushed = true;
             }
             RuntimeOp::Window {
                 input,
                 window,
                 merge,
                 state,
-            } => {
-                let mut flushed = input.flush_ready_merges(inputs)?;
-                if merge.is_some() && input.settled(inputs) {
-                    let Some(evaluator) = window.as_mut() else {
-                        return Err(no_window());
-                    };
-                    state
-                        .flush_merge(evaluator, merge)
-                        .map_err(|error| state.context(error))?;
-                    flushed = true;
-                }
-                Ok(flushed)
+            } if merge.is_some() && input.settled(inputs) => {
+                let Some(evaluator) = window.as_mut() else {
+                    return Err(no_window());
+                };
+                state
+                    .flush_merge(evaluator, merge)
+                    .map_err(|error| state.context(error))?;
+                flushed = true;
             }
+            _ => {}
         }
+        Ok(flushed)
     }
 
     /// Whether any window still holds collected input that has not been merged.
     fn any_merge_pending(&self) -> bool {
-        match &self.op {
-            RuntimeOp::Input(_) | RuntimeOp::Scalar | RuntimeOp::EvalTime { .. } => false,
-            RuntimeOp::ScalarOf { input, .. } => input.any_merge_pending(),
-            RuntimeOp::ParameterizedMap {
-                input, parameters, ..
-            } => input.any_merge_pending() || parameters.iter().any(RuntimeNode::any_merge_pending),
-            RuntimeOp::Instant { input, .. }
-            | RuntimeOp::Map { input, .. }
-            | RuntimeOp::Timestamp { input, .. }
-            | RuntimeOp::Aggregate { input, .. }
-            | RuntimeOp::Vector { input, .. }
-            | RuntimeOp::VectorOf { input, .. } => input.any_merge_pending(),
-            RuntimeOp::ParameterizedHistogram {
-                input, parameters, ..
-            } => {
-                input.any_merge_pending()
-                    || parameters
-                        .iter()
-                        .flatten()
-                        .any(RuntimeNode::any_merge_pending)
-            }
-            RuntimeOp::ParameterizedTopK {
-                input, parameter, ..
-            }
-            | RuntimeOp::ParameterizedAggregate {
-                input, parameter, ..
-            } => {
-                input.any_merge_pending()
-                    || parameter.as_ref().is_some_and(|p| p.any_merge_pending())
-            }
-            RuntimeOp::Binary { left, right, .. } | RuntimeOp::Broadcast { left, right, .. } => {
-                left.any_merge_pending() || right.any_merge_pending()
-            }
-            RuntimeOp::Window { input, merge, .. } => merge.is_some() || input.any_merge_pending(),
-            RuntimeOp::Merge { input, merge, .. } => merge.is_some() || input.any_merge_pending(),
-        }
+        matches!(
+            &self.op,
+            RuntimeOp::Window { merge: Some(_), .. } | RuntimeOp::Merge { merge: Some(_), .. }
+        ) || self.children().any(|(_, child)| child.any_merge_pending())
     }
 
     /// Refuses input that ended with a series still open, in every node that retains whole series;
     /// otherwise half a series would be read as a complete one.
     fn unclosed(&self) -> Result<()> {
         match &self.op {
-            RuntimeOp::Input(_) | RuntimeOp::Scalar | RuntimeOp::EvalTime { .. } => Ok(()),
             RuntimeOp::ScalarOf {
-                input,
-                retained,
-                state,
-                ..
-            } => {
-                retained
-                    .ensure_closed(Reader::Vector)
-                    .map_err(|error| state.context(error))?;
-                input.unclosed()
+                retained, state, ..
+            } => retained
+                .ensure_closed(Reader::Vector)
+                .map_err(|error| state.context(error))?,
+            RuntimeOp::Vector { vector, state, .. }
+            | RuntimeOp::ParameterizedTopK { vector, state, .. }
+            | RuntimeOp::ParameterizedHistogram { vector, state, .. } => vector
+                .input
+                .ensure_closed(Reader::Vector)
+                .map_err(|error| state.context(error))?,
+            RuntimeOp::Binary { binary, state, .. } => {
+                binary.closed().map_err(|error| state.context(error))?
             }
-            RuntimeOp::ParameterizedMap {
-                input, parameters, ..
-            } => {
-                input.unclosed()?;
-                parameters.iter().try_for_each(RuntimeNode::unclosed)
-            }
-            RuntimeOp::Instant { input, .. }
-            | RuntimeOp::Map { input, .. }
-            | RuntimeOp::Timestamp { input, .. }
-            | RuntimeOp::Window { input, .. }
-            | RuntimeOp::Aggregate { input, .. }
-            | RuntimeOp::VectorOf { input, .. }
-            | RuntimeOp::Merge { input, .. } => input.unclosed(),
-            RuntimeOp::ParameterizedTopK {
-                input,
-                parameter,
-                vector,
-                state,
-            } => {
-                vector
-                    .input
-                    .ensure_closed(Reader::Vector)
-                    .map_err(|e| state.context(e))?;
-                input.unclosed()?;
-                if let Some(parameter) = parameter {
-                    parameter.unclosed()?;
-                }
-                Ok(())
-            }
-            // Only the children are checked: the fold's retained input does not track open series.
-            RuntimeOp::ParameterizedAggregate {
-                input, parameter, ..
-            } => {
-                input.unclosed()?;
-                if let Some(parameter) = parameter {
-                    parameter.unclosed()?;
-                }
-                Ok(())
-            }
-            RuntimeOp::ParameterizedHistogram {
-                input,
-                parameters,
-                vector,
-                state,
-                ..
-            } => {
-                vector
-                    .input
-                    .ensure_closed(Reader::Vector)
-                    .map_err(|e| state.context(e))?;
-                input.unclosed()?;
-                parameters
-                    .iter()
-                    .flatten()
-                    .try_for_each(RuntimeNode::unclosed)
-            }
-            RuntimeOp::Binary {
-                left,
-                right,
-                binary,
-                state,
-            } => {
-                binary.closed().map_err(|error| state.context(error))?;
-                left.unclosed()?;
-                right.unclosed()
-            }
-            RuntimeOp::Broadcast { left, right, .. } => {
-                left.unclosed()?;
-                right.unclosed()
-            }
-            RuntimeOp::Vector {
-                input,
-                vector,
-                state,
-            } => {
-                vector
-                    .input
-                    .ensure_closed(Reader::Vector)
-                    .map_err(|error| state.context(error))?;
-                input.unclosed()
-            }
+            // A fold's retained input does not track open series.
+            RuntimeOp::Aggregate { .. } | RuntimeOp::ParameterizedAggregate { .. } => {}
+            RuntimeOp::Input(_)
+            | RuntimeOp::Scalar
+            | RuntimeOp::EvalTime { .. }
+            | RuntimeOp::VectorOf { .. }
+            | RuntimeOp::Instant { .. }
+            | RuntimeOp::Merge { .. }
+            | RuntimeOp::Window { .. }
+            | RuntimeOp::Map { .. }
+            | RuntimeOp::ParameterizedMap { .. }
+            | RuntimeOp::Timestamp { .. }
+            | RuntimeOp::Broadcast { .. } => {}
         }
+        self.children().try_for_each(|(_, child)| child.unclosed())
     }
 
     /// Finishes every window evaluator still present in this subtree. All are finished even after
     /// one fails, so none keeps its bytes; the first error is returned.
     fn finish_windows(&mut self) -> Result<()> {
-        match &mut self.op {
-            RuntimeOp::Input(_) | RuntimeOp::Scalar | RuntimeOp::EvalTime { .. } => Ok(()),
-            RuntimeOp::ScalarOf { input, .. } => input.finish_windows(),
-            RuntimeOp::ParameterizedMap {
-                input, parameters, ..
-            } => {
-                let first = input.finish_windows();
-                parameters
-                    .iter_mut()
-                    .map(RuntimeNode::finish_windows)
-                    .fold(first, Result::and)
-            }
-            RuntimeOp::Instant { input, .. }
-            | RuntimeOp::Map { input, .. }
-            | RuntimeOp::Timestamp { input, .. }
-            | RuntimeOp::Aggregate { input, .. }
-            | RuntimeOp::Vector { input, .. }
-            | RuntimeOp::VectorOf { input, .. }
-            | RuntimeOp::Merge { input, .. } => input.finish_windows(),
-            RuntimeOp::ParameterizedTopK {
-                input, parameter, ..
-            }
-            | RuntimeOp::ParameterizedAggregate {
-                input, parameter, ..
-            } => {
-                let first = input.finish_windows();
-                let parameter = parameter.as_mut().map_or(Ok(()), |p| p.finish_windows());
-                first.and(parameter)
-            }
-            RuntimeOp::ParameterizedHistogram {
-                input, parameters, ..
-            } => {
-                let first = input.finish_windows();
-                parameters
-                    .iter_mut()
-                    .flatten()
-                    .map(RuntimeNode::finish_windows)
-                    .fold(first, Result::and)
-            }
-            RuntimeOp::Binary { left, right, .. } | RuntimeOp::Broadcast { left, right, .. } => {
-                let first = left.finish_windows();
-                let second = right.finish_windows();
-                first.and(second)
-            }
-            RuntimeOp::Window {
-                input,
-                window,
-                state,
-                ..
-            } => {
-                let child = input.finish_windows();
-                let own = window
-                    .take()
-                    .map_or(Ok(()), |evaluator| {
-                        state.buffer.reserve_grid(evaluator.grid())?;
-                        RangeEvaluator::finish(evaluator)
-                    })
-                    .map_err(|error| state.context(error));
-                child.and(own)
-            }
-        }
+        let children = self
+            .children_mut()
+            .map(RuntimeNode::finish_windows)
+            .fold(Ok(()), Result::and);
+        let own = match &mut self.op {
+            RuntimeOp::Window { window, state, .. } => window
+                .take()
+                .map_or(Ok(()), |evaluator| {
+                    state.buffer.reserve_grid(evaluator.grid())?;
+                    RangeEvaluator::finish(evaluator)
+                })
+                .map_err(|error| state.context(error)),
+            _ => Ok(()),
+        };
+        children.and(own)
     }
 }
 

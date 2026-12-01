@@ -95,6 +95,13 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
   `tests/compatibility/manifest/table_compaction/` and
   `tests/compatibility/manifest/pending_tails/`.
 - **SST/Parquet layout** (`sst/`): readers must stay compatible with existing files.
+  Metadata COUNT (`read/scan_region/aggr.rs`) uses the footer for both file-local
+  uniqueness and all-Put evidence. Only writers that fold versions may add
+  `greptimedb.deduped`. LastNonNull can retain delete barriers, so it requires
+  all-Put output before adding the marker. In non-append regions, a multi-row
+  SST also needs `FileMeta::dedup_marker_trusted`. Old manifests default this
+  field to false. External imports cannot establish trust, and internal file
+  transfers preserve it.
 - **Index extensions**: shared contracts and provider validation live in `sst/index/registry.rs`;
   typed sketch options are enterprise-gated. Lifecycle and failure tests live in
   `engine/index_build_test.rs` and `compaction/`. A background rebuild must not replace a file
@@ -108,6 +115,9 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
   Partition rules on non-tag columns apply to sample rows. Tag-only rules apply during series discovery.
 - **Request types** (`request.rs`): usually tied to proto definitions consumed by `datanode`.
 - **WAL/memtable encoding** (`wal/`, `memtable/`): breaks replay if changed incompatibly.
+
+The grouped Narthex samples layout, including logical key references and physical
+key frames, is specified in [mito-samples.md](../../docs/formats/mito-samples.md).
 
 ## Testing
 
@@ -125,7 +135,7 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   publication. Readers and compaction select storage from region options, not
   by inspecting individual files. Parquet flat/primary-key layouts may coexist.
 
-- Native series-index maintenance and scans share fixed-window sequence watermarks over manifest-tracked index files. The coverage contract lives in `docs/formats/mito-series.md`. Keep the samples and series format specs focused on persisted layout, field semantics, and compatibility. Native index selection and scheduling policy lives in `series_index/task.rs`.
+- Narthex series-index maintenance and scans share fixed-window sequence watermarks over manifest-tracked index files. The coverage contract lives in `docs/formats/mito-series.md`. Keep the samples and series format specs focused on persisted layout, field semantics, and compatibility. Narthex index selection and scheduling policy lives in `series_index/task.rs`.
 
 - Parquet row groups have uniform row counts except for the final group
   (`sst/parquet/row_selection.rs`). Memory-pressure flushing must not create
@@ -146,6 +156,10 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   each manifest version has one fixed object name, created conditionally. A late
   create can succeed again once checkpoint cleanup frees the name, so a commit
   checks its result (`ensure_version_not_checkpointed` in `manifest/storage.rs`).
+  A conditional open lists checkpoints, fetches deltas, then lists checkpoints again. It
+  fails retryably if a checkpoint now covers the replay start. A gap triggers the same check
+  before fetching deltas, allowing recovery of legacy histories with gaps when no checkpoint
+  covers the replay start. Cleanup may only delete deltas below a checkpoint.
 - In those regions a commit after the region's Leader deadline sends nothing, and a version
   conflict fences the region (`ManifestContext::fence_for_reload`): no lease or catchup promotes
   it until the worker swaps in an instance reloaded from the new manifest
@@ -159,7 +173,8 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   to recover; the flushed entry id never prunes them. Opening a region replays its
   WAL after `RegionManifest::wal_replay_start`, and so does a catchup's replay. The WAL
   releases at open, after a flush, on close, after a catchup's replay and after a handover
-  stay below this node's tails (`cap_wal_release`); truncate, drop and offline cleanup
+  stay below this node's tails (`cap_wal_release`), and so does the bound
+  `wal_release_bound` returns; truncate, drop and offline cleanup
   release without that cap. Handoff floors are dropped once the flushed entry id reaches them, in
   `RegionManifestBuilder::try_build`. While a
   region has pending tails, scans and memtable/SST stats fail with
@@ -177,6 +192,10 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   follower's skip-WAL change are refused while the instance is in a catchup, or is fenced while
   the worker holds a catchup or reload registration for the region (`is_catching_up_or_reloading`);
   a follower opened after a close is not refused for its predecessor's catchup.
+  A takeover (no reported entry) is prepared by `prepare_takeovers` in `engine.rs` (manifest
+  version, one heartbeat request, one WAL listing per source of a region that writes the WAL)
+  and waits for its candidate lease (`GrantedLeases::wait_for_candidate_lease`) before it
+  commits after that version.
 - A leader that is writable, altering or editing replays its pending tails in one
   background task (`tail_replay.rs`), started by the worker when a lease, catchup or
   role change makes the region writable, or when it registers a region created or opened

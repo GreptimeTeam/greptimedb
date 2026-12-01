@@ -14,6 +14,7 @@
 
 //! Tests for the background replay of pending WAL tails.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -30,11 +31,12 @@ use common_recordbatch::RecordBatches;
 use common_wal::config::object_store::FIXED_DIRECTORY_GENERATION;
 use common_wal::options::WAL_OPTIONS_KEY;
 use datatypes::arrow::array::Array;
+use futures::FutureExt;
 use log_store::ObjectStoreLogStore;
 use log_store::object_store_wal::{NodeWalPrefix, ObjectStoreWalReaders};
 use object_store::ObjectStore;
 use object_store::layers::mock::{
-    Buffer, Entry as ListEntry, Error as MockError, ErrorKind, List, Metadata, MockLayer,
+    Buffer, Entry as ListEntry, Error as MockError, ErrorKind, List, Lister, Metadata, MockLayer,
     MockLayerBuilder, Result as MockResult, Write, Writer,
 };
 use object_store::services::Memory;
@@ -51,6 +53,7 @@ use store_api::region_request::{
     RegionRequest, RegionTruncateRequest, StagingPartitionDirective,
 };
 use store_api::storage::{RegionId, ScanRequest};
+use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
 use crate::config::MitoConfig;
@@ -59,13 +62,10 @@ use crate::engine::flush_test::MockRegionHook;
 use crate::engine::index_build_test::async_build_mode_config;
 use crate::engine::listener::EventListener;
 use crate::engine::object_store_wal_test::{
-    count_rows, count_ssts, create_leased_region_on, create_region, encode_delta, is_replaced,
-    next_manifest_version, publish_delta, put_range, stored_entry_ids, wait_until, wal_config,
-    wal_options,
+    count_rows, count_ssts, create_leased_region_on, create_region, is_replaced,
+    next_manifest_version, put_range, stored_entry_ids, wait_until, wal_config, wal_options,
 };
-use crate::engine::pending_tail_test::{
-    add_field, commit_edit, pending_tails_edit, set_pending_tails,
-};
+use crate::engine::pending_tail_test::{add_field, commit_edit, set_pending_tails};
 use crate::engine::region_hook::RegionHookRef;
 use crate::error::Error;
 use crate::manifest::action::{
@@ -73,6 +73,7 @@ use crate::manifest::action::{
     WalRecoveryEdit,
 };
 use crate::manifest::storage::delta_file;
+use crate::region::catchup::TakeoverPrepared;
 use crate::region::version::VersionRef;
 use crate::region::{MitoRegion, RegionLeaderState, RegionRoleState};
 use crate::request::{BackgroundNotify, WorkerRequest};
@@ -80,8 +81,8 @@ use crate::sst::file::RegionFileId;
 use crate::sst::location::region_dir_from_table_dir;
 use crate::test_util::{
     CheckpointTaskBlocker, CreateRequestBuilder, DeltaFaults, Gate, TestEnv, build_rows,
-    build_rows_for_key, flush_region, nop_action, put_rows, reopen_region, reopen_region_with,
-    rows_schema, set_skip_wal_request,
+    build_rows_for_key, encode_delta, flush_region, nop_action, pending_tails_edit, publish_delta,
+    put_rows, reopen_region, reopen_region_with, rows_schema, set_skip_wal_request,
 };
 use crate::time_provider::StdTimeProvider;
 use crate::wal::{EntryId, Wal};
@@ -696,6 +697,13 @@ async fn test_replays_own_tail_after_reopen() {
 
     let version = region.version();
     assert_eq!(1, version.ssts.levels()[0].files.len());
+    assert!(
+        !version.ssts.levels()[0]
+            .files()
+            .next()
+            .unwrap()
+            .dedup_marker_trusted()
+    );
     assert_eq!(region.entries[1], version.flushed_entry_id);
     assert_eq!(6, count_rows(&region.engine, region.region_id).await);
     // The commit released the replayed WAL.
@@ -1621,6 +1629,59 @@ struct StalledLister;
 impl List for StalledLister {
     async fn next(&mut self) -> MockResult<Option<ListEntry>> {
         std::future::pending().await
+    }
+}
+
+/// Counts the listings of the paths its layer targets and, while `held` is set, holds each until
+/// `release` has a permit.
+struct ListingGate {
+    listed: AtomicUsize,
+    held: AtomicBool,
+    release: Semaphore,
+}
+
+impl ListingGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            listed: AtomicUsize::new(0),
+            held: AtomicBool::new(false),
+            release: Semaphore::new(0),
+        })
+    }
+
+    fn layer(self: &Arc<Self>, is_target: fn(&str) -> bool) -> MockLayer {
+        let gate = self.clone();
+        MockLayerBuilder::default()
+            .lister_factory(Arc::new(move |path, _args, inner| {
+                if !is_target(path) {
+                    return inner;
+                }
+                gate.listed.fetch_add(1, Ordering::Relaxed);
+                if gate.held.load(Ordering::Relaxed) {
+                    let gate = gate.clone();
+                    Box::new(HeldLister { gate, inner })
+                } else {
+                    inner
+                }
+            }))
+            .build()
+            .unwrap()
+    }
+
+    fn listed(&self) -> usize {
+        self.listed.load(Ordering::Relaxed)
+    }
+}
+
+struct HeldLister {
+    gate: Arc<ListingGate>,
+    inner: Lister,
+}
+
+impl List for HeldLister {
+    async fn next(&mut self) -> MockResult<Option<ListEntry>> {
+        drop(self.gate.release.acquire().await);
+        self.inner.next().await
     }
 }
 
@@ -3751,4 +3812,973 @@ async fn test_handover_commit_conflict_can_be_retried() {
     );
     region.wait_until_replayed().await;
     assert_eq!(9, count_rows(&region.engine, region.region_id).await);
+}
+
+const CANDIDATE_LEASE_ID: u64 = 7;
+const TAKEOVER_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Returns a takeover from [REMOTE_NODE_ID]: a catchup that makes the region writable and names
+/// its source but no entry the source reported.
+fn takeover_request(candidate_lease_id: Option<u64>) -> RegionCatchupRequest {
+    RegionCatchupRequest {
+        set_writable: true,
+        source_node_id: Some(REMOTE_NODE_ID),
+        candidate_lease_id,
+        ..Default::default()
+    }
+}
+
+/// Sends `requests` through the engine's batch entry, which prepares the takeovers among them,
+/// after letting the regions write until the node's deadline once they are writable.
+fn spawn_batch_catchup(
+    engine: &MitoEngine,
+    requests: Vec<(RegionId, RegionCatchupRequest)>,
+) -> tokio::task::JoinHandle<Vec<(RegionId, Result<RegionResponse, BoxedError>)>> {
+    engine.renew_node_lease(Instant::now() + Duration::from_secs(60));
+    let engine = engine.clone();
+    // Every region waits for its lease while it holds a permit.
+    let parallelism = requests.len();
+    tokio::spawn(async move {
+        engine
+            .handle_batch_catchup_requests(parallelism, requests)
+            .await
+            .unwrap()
+    })
+}
+
+impl TestRegion {
+    fn spawn_take_over(
+        &self,
+        request: RegionCatchupRequest,
+    ) -> tokio::task::JoinHandle<Result<RegionResponse, BoxedError>> {
+        let catchup = spawn_batch_catchup(&self.engine, vec![(self.region_id, request)]);
+        tokio::spawn(async move {
+            let mut responses = catchup.await.unwrap();
+            assert_eq!(1, responses.len());
+            responses.pop().unwrap().1
+        })
+    }
+
+    /// Sends `request` through the engine's batch entry and returns the region's result.
+    async fn take_over(&self, request: RegionCatchupRequest) -> Result<RegionResponse, BoxedError> {
+        let catchup = self.spawn_take_over(request);
+        tokio::time::timeout(TAKEOVER_TIMEOUT, catchup)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    /// Sends a takeover of candidate [CANDIDATE_LEASE_ID], waits until it waits for its lease,
+    /// then records a lease of candidate `granted` for a heartbeat sent now. Returns the result.
+    async fn take_over_granting(&self, granted: u64) -> Result<RegionResponse, BoxedError> {
+        let catchup = self.spawn_take_over(takeover_request(Some(CANDIDATE_LEASE_ID)));
+        self.wait_until_lease_waited().await;
+        assert!(!catchup.is_finished());
+        self.record_lease(Some(granted));
+        tokio::time::timeout(TAKEOVER_TIMEOUT, catchup)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    fn is_waiting_for_lease(&self) -> bool {
+        let workers = &self.engine.inner.workers;
+        workers.granted_leases().is_waiting(self.region_id)
+    }
+
+    async fn wait_until_lease_waited(&self) {
+        wait_until(|| self.is_waiting_for_lease()).await;
+    }
+
+    /// Records a lease of candidate `candidate_lease_id` for a heartbeat sent now, which is after
+    /// every takeover that already waits for its lease began.
+    fn record_lease(&self, candidate_lease_id: Option<u64>) {
+        self.engine
+            .record_granted_lease(self.region_id, Instant::now(), candidate_lease_id);
+    }
+
+    /// Submits a takeover with `prepared` to the worker directly and returns its result.
+    async fn take_over_prepared(&self, prepared: TakeoverPrepared) -> crate::error::Result<usize> {
+        let (request, response) = WorkerRequest::new_catchup_region_request(
+            self.region_id,
+            takeover_request(Some(CANDIDATE_LEASE_ID)),
+            None,
+            Some(Ok(prepared)),
+        );
+        let workers = &self.engine.inner.workers;
+        workers
+            .submit_to_worker(self.region_id, request)
+            .await
+            .unwrap();
+        tokio::time::timeout(TAKEOVER_TIMEOUT, response)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn set_skip_wal(&self) {
+        self.engine
+            .handle_request(self.region_id, set_skip_wal_request(true))
+            .await
+            .unwrap();
+    }
+}
+
+fn takeover_prepared(version: u64, bound: Option<EntryId>) -> TakeoverPrepared {
+    TakeoverPrepared {
+        version,
+        read_at: Instant::now(),
+        bound,
+        candidate_lease_id: CANDIDATE_LEASE_ID,
+    }
+}
+
+fn assert_candidate_lease_not_received(error: &BoxedError) {
+    assert!(
+        matches!(
+            error.as_any().downcast_ref::<Error>(),
+            Some(Error::CandidateLeaseNotReceived { .. })
+        ),
+        "{error:?}"
+    );
+    assert!(error.retry_hint().is_retryable());
+}
+
+/// A takeover lists the source's WAL for a bound, waits for the lease of its candidate, then
+/// records a listed tail of the source up to that bound and this node's handoff floor, without
+/// replaying any WAL. The tail is replayed in the background, and its unread part stays until a
+/// Leader lease arrives.
+#[tokio::test]
+async fn test_takeover_records_listed_tail_and_replays_it() {
+    let region = TestRegion::new("takeover-records-tail", true, None).await;
+    region.flush_and_demote().await;
+    let flushed = region.version().flushed_entry_id;
+    region.write_handed_over_remote_rows().await;
+    let bound = region.remote_listed_bound().await;
+    region.listener.hold_from(1);
+
+    region.take_over_granting(CANDIDATE_LEASE_ID).await.unwrap();
+
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+    assert!(mito_region.is_writable());
+    let tails = vec![remote_tail(flushed, bound, UptoKind::Listed)];
+    assert_eq!(tails, region.version().pending_tails);
+    let manifest = region.manifest().await;
+    assert_eq!(tails, manifest.pending_tails);
+    assert!(manifest.handoff_floors[&NODE_ID] >= bound);
+
+    region.listener.hold_from(0);
+    region.promote_with_lease();
+    region.wait_until_replayed().await;
+    assert_eq!(9, count_rows(&region.engine, region.region_id).await);
+}
+
+/// The batch entry prepares each takeover on its own: one heartbeat request for the batch, one
+/// listing per source, and a failure only for the region whose source cannot be listed. Neither
+/// the heartbeat request nor a listing comes before every manifest version read returned. Other
+/// catchups are left as they are.
+#[tokio::test]
+async fn test_batch_prepares_each_takeover_on_its_own() {
+    let (manifests, wal) = (ListingGate::new(), ListingGate::new());
+    let layers = (manifests.layer(is_manifest), wal.layer(is_remote_wal));
+    let region =
+        TestRegion::with_wal_layer("takeover-batch", true, Some(layers.0), Some(layers.1)).await;
+    region.flush_and_demote().await;
+    region.write_handed_over_remote_rows().await;
+    // B is taken over from the same source as A, C from a node whose WAL is empty, and D is
+    // caught up as before.
+    let [b, c, d] = [2, 3, 4].map(|number| RegionId::new(1, number));
+    for region_id in [b, c, d] {
+        create_leased_region_on(&region.engine, region_id).await;
+        region
+            .engine
+            .set_region_role(region_id, RegionRole::Follower)
+            .unwrap();
+    }
+    let requested = region.engine.heartbeat_request();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = {
+        let requests = requests.clone();
+        tokio::spawn(async move {
+            loop {
+                requested.notified().await;
+                requests.fetch_add(1, Ordering::Relaxed);
+            }
+        })
+    };
+    let (manifests_before, listed_before) = (manifests.listed(), wal.listed());
+    manifests.held.store(true, Ordering::Relaxed);
+    let takeover = takeover_request(Some(CANDIDATE_LEASE_ID));
+    let catchup = spawn_batch_catchup(
+        &region.engine,
+        vec![
+            (region.region_id, takeover),
+            (b, takeover),
+            (
+                c,
+                RegionCatchupRequest {
+                    source_node_id: Some(REMOTE_NODE_ID + 8),
+                    ..takeover
+                },
+            ),
+            (
+                d,
+                RegionCatchupRequest {
+                    set_writable: true,
+                    ..Default::default()
+                },
+            ),
+        ],
+    );
+    // The version reads of the three takeovers are held.
+    wait_until(|| manifests.listed() >= manifests_before + 3).await;
+    assert_eq!(0, requests.load(Ordering::Relaxed));
+    assert_eq!(listed_before, wal.listed());
+    manifests.held.store(false, Ordering::Relaxed);
+    manifests.release.add_permits(1);
+    let leases = region.engine.inner.workers.granted_leases();
+    wait_until(|| leases.is_waiting(region.region_id) && leases.is_waiting(b)).await;
+    assert_eq!(listed_before + 1, wal.listed());
+    for region_id in [region.region_id, b] {
+        region
+            .engine
+            .record_granted_lease(region_id, Instant::now(), Some(CANDIDATE_LEASE_ID));
+    }
+
+    let results = tokio::time::timeout(TAKEOVER_TIMEOUT, catchup)
+        .await
+        .unwrap()
+        .unwrap()
+        .into_iter()
+        .collect::<HashMap<_, _>>();
+
+    for region_id in [region.region_id, b, d] {
+        results[&region_id].as_ref().unwrap();
+        assert!(region.engine.get_region(region_id).unwrap().is_writable());
+    }
+    let error = results[&c].as_ref().unwrap_err();
+    assert!(
+        matches!(
+            error.as_any().downcast_ref::<Error>(),
+            Some(Error::ListNodeWal { .. })
+        ),
+        "{error:?}"
+    );
+    assert!(region.engine.get_region(c).unwrap().is_follower());
+    assert_eq!(1, requests.load(Ordering::Relaxed));
+    counter.abort();
+}
+
+/// A takeover that names no candidate lease fails before it reads the manifest, asks for a
+/// heartbeat or lists any WAL, and changes nothing.
+#[tokio::test]
+async fn test_takeover_without_candidate_lease_fails_before_it_starts() {
+    let (manifests, wal) = (ListingGate::new(), ListingGate::new());
+    let layers = (manifests.layer(is_manifest), wal.layer(is_remote_wal));
+    let region = TestRegion::with_wal_layer(
+        "takeover-no-candidate",
+        true,
+        Some(layers.0),
+        Some(layers.1),
+    )
+    .await;
+    region.flush_and_demote().await;
+    region.write_handed_over_remote_rows().await;
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+    let version = next_manifest_version(&mito_region).await;
+    let listed = (manifests.listed(), wal.listed());
+
+    let error = region.take_over(takeover_request(None)).await.unwrap_err();
+
+    assert_eq!(
+        StatusCode::InvalidArguments,
+        error.status_code(),
+        "{error:?}"
+    );
+    assert_eq!(listed, (manifests.listed(), wal.listed()));
+    let requested = region.engine.heartbeat_request();
+    assert!(requested.notified().now_or_never().is_none());
+    assert!(mito_region.is_follower());
+    assert_eq!(version, next_manifest_version(&mito_region).await);
+}
+
+/// Two takeovers of one region in a batch each take their own preparation: the one whose source
+/// can be listed takes the region over from it, and the other fails, with its listing error or as
+/// the region is busy.
+#[tokio::test]
+async fn test_batch_takeovers_of_one_region_keep_their_own_preparation() {
+    let region = TestRegion::new("takeover-same-region", true, None).await;
+    region.flush_and_demote().await;
+    region.write_handed_over_remote_rows().await;
+    let takeover = takeover_request(Some(CANDIDATE_LEASE_ID));
+    let empty_source = RegionCatchupRequest {
+        source_node_id: Some(REMOTE_NODE_ID + 8),
+        candidate_lease_id: Some(CANDIDATE_LEASE_ID + 1),
+        ..takeover
+    };
+    let requests = vec![
+        (region.region_id, takeover),
+        (region.region_id, empty_source),
+    ];
+    let catchup = spawn_batch_catchup(&region.engine, requests);
+    region.wait_until_lease_waited().await;
+    region.record_lease(Some(CANDIDATE_LEASE_ID));
+
+    let results = tokio::time::timeout(TAKEOVER_TIMEOUT, catchup)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let errors = results
+        .iter()
+        .filter_map(|(_, result)| result.as_ref().err())
+        .collect::<Vec<_>>();
+    assert_eq!(1, errors.len(), "{results:?}");
+    assert!(
+        matches!(
+            errors[0].as_any().downcast_ref::<Error>(),
+            Some(Error::ListNodeWal { .. } | Error::RegionBusy { .. })
+        ),
+        "{:?}",
+        errors[0]
+    );
+    assert!(
+        region
+            .engine
+            .get_region(region.region_id)
+            .unwrap()
+            .is_writable()
+    );
+}
+
+/// A takeover that reaches the worker without what the engine prepares, as through the engine's
+/// single-request entry, fails instead of replaying this node's WAL, and ends its catchup, so a
+/// Leader lease promotes the region again. So does one that reaches a region awaiting its Leader
+/// lease.
+#[rstest]
+#[case::follower(false)]
+#[case::awaiting_leader_lease(true)]
+#[tokio::test]
+async fn test_takeover_sent_to_the_worker_directly_fails(#[case] awaiting: bool) {
+    let region = TestRegion::new("takeover-not-prepared", true, None).await;
+    region.flush_and_demote().await;
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+    if awaiting {
+        let manifest_ctx = &mito_region.manifest_ctx;
+        manifest_ctx.start_leader_lease_wait_for_test(region.region_id);
+    }
+    let catchup = RegionRequest::Catchup(takeover_request(Some(CANDIDATE_LEASE_ID)));
+
+    let error = region
+        .engine
+        .handle_request(region.region_id, catchup)
+        .await
+        .unwrap_err();
+
+    assert_eq!(
+        StatusCode::InvalidArguments,
+        error.status_code(),
+        "{error:?}"
+    );
+    assert!(!is_replaced(&region.engine, &mito_region));
+    assert!(mito_region.is_follower());
+    assert!(!region.has_pending_tails());
+    region.promote_with_lease();
+    assert!(mito_region.is_writable());
+}
+
+/// A takeover fails retryably when its region's manifest is not the version it began from: when
+/// the region already holds a newer one, or when it is behind and its reopen finds yet another.
+#[rstest]
+#[case::past_version(false)]
+#[case::reopened_past_version(true)]
+#[tokio::test]
+async fn test_takeover_of_region_not_at_its_version_is_busy(#[case] behind: bool) {
+    let region = TestRegion::new("takeover-not-at-version", true, None).await;
+    region.flush_and_demote().await;
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+    let installed = mito_region.manifest_ctx.manifest_version().await;
+    let version = if behind {
+        // Two writers committed since the takeover read its version.
+        let store = region.env.get_object_store().unwrap();
+        for version in [installed + 1, installed + 2] {
+            let delta = encode_delta(nop_action()).await;
+            publish_delta(&store, &region.region_dir(), version, delta).await;
+        }
+        installed + 1
+    } else {
+        installed - 1
+    };
+
+    let error = region
+        .take_over_prepared(takeover_prepared(version, Some(region.entries[1])))
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, Error::RegionBusy { .. }), "{error:?}");
+    assert_eq!(behind, is_replaced(&region.engine, &mito_region));
+    let current = region.engine.get_region(region.region_id).unwrap();
+    assert!(current.is_follower());
+    // The catchup ended, also on a reopened instance, so a Leader lease promotes it.
+    region.promote_with_lease();
+    assert!(current.is_writable());
+}
+
+/// A takeover fails retryably when the region's choice to skip the WAL changed since the takeover
+/// was prepared, in either direction.
+#[rstest]
+#[case::listed_but_skips_wal(true)]
+#[case::not_listed_but_writes_wal(false)]
+#[tokio::test]
+async fn test_takeover_after_skip_wal_changed_is_busy(#[case] skips_wal: bool) {
+    let region = TestRegion::new("takeover-skip-wal-changed", true, None).await;
+    region.flush_and_demote().await;
+    if skips_wal {
+        region.set_skip_wal().await;
+    }
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+    let installed = mito_region.manifest_ctx.manifest_version().await;
+    // The takeover was prepared for the other choice.
+    let bound = if skips_wal {
+        Some(region.entries[1])
+    } else {
+        None
+    };
+
+    let error = region
+        .take_over_prepared(takeover_prepared(installed, bound))
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, Error::RegionBusy { .. }), "{error:?}");
+    assert!(mito_region.is_follower());
+    assert_eq!(installed, mito_region.manifest_ctx.manifest_version().await);
+}
+
+/// A takeover reopens a region whose manifest is behind the version the takeover began from, and
+/// commits the version after it.
+#[tokio::test]
+async fn test_takeover_reopens_region_behind_its_version() {
+    let region = TestRegion::new("takeover-behind-version", true, None).await;
+    region.flush_and_demote().await;
+    region.write_handed_over_remote_rows().await;
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+    let version = next_manifest_version(&mito_region).await;
+    let store = region.env.get_object_store().unwrap();
+    publish_delta(
+        &store,
+        &region.region_dir(),
+        version,
+        encode_delta(nop_action()).await,
+    )
+    .await;
+
+    region.take_over_granting(CANDIDATE_LEASE_ID).await.unwrap();
+
+    assert!(is_replaced(&region.engine, &mito_region));
+    assert_eq!(version + 1, region.manifest().await.manifest_version);
+}
+
+/// A takeover fails retryably, committing nothing, when the lease that arrives after it began is
+/// not its candidate's, also when that lease arrives after the wait ended but before the commit.
+#[rstest]
+#[case::during_wait(false)]
+#[case::before_commit(true)]
+#[tokio::test]
+async fn test_takeover_fails_on_lease_of_another_candidate(#[case] before_commit: bool) {
+    let region = TestRegion::new("takeover-other-candidate", true, None).await;
+    region.flush_and_demote().await;
+    region.write_handed_over_remote_rows().await;
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+    let version = next_manifest_version(&mito_region).await;
+
+    let error = if before_commit {
+        // The hand-off waits for the object that carries its record while the candidate's lease
+        // ends the wait; a later lease then replaces it.
+        region.log_store.hold_creates();
+        let catchup = region.spawn_take_over(takeover_request(Some(CANDIDATE_LEASE_ID)));
+        tokio::time::timeout(
+            TAKEOVER_TIMEOUT,
+            region.log_store.wait_for_parked_creates(1),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        region.wait_until_lease_waited().await;
+        region.record_lease(Some(CANDIDATE_LEASE_ID));
+        wait_until(|| !region.is_waiting_for_lease()).await;
+        region.engine.record_granted_lease(
+            region.region_id,
+            Instant::now() + Duration::from_millis(2),
+            None,
+        );
+        region.log_store.release_creates();
+        tokio::time::timeout(TAKEOVER_TIMEOUT, catchup)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err()
+    } else {
+        region
+            .take_over_granting(CANDIDATE_LEASE_ID + 1)
+            .await
+            .unwrap_err()
+    };
+
+    assert_candidate_lease_not_received(&error);
+    assert!(mito_region.is_follower());
+    assert_eq!(version, next_manifest_version(&mito_region).await);
+}
+
+/// A lease of the candidate sent before the takeover began does not complete it: the takeover
+/// keeps waiting, here until the lease of this node expires.
+#[tokio::test]
+async fn test_takeover_ignores_candidate_lease_sent_before_it_began() {
+    let region = TestRegion::new("takeover-early-lease", true, None).await;
+    region.flush_and_demote().await;
+    region.write_handed_over_remote_rows().await;
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+    let version = next_manifest_version(&mito_region).await;
+    let sent_before = Instant::now();
+    region
+        .engine
+        .record_granted_lease(region.region_id, sent_before, Some(CANDIDATE_LEASE_ID));
+    region.log_store.hold_creates();
+    let catchup = region.spawn_take_over(takeover_request(Some(CANDIDATE_LEASE_ID)));
+    tokio::time::timeout(
+        TAKEOVER_TIMEOUT,
+        region.log_store.wait_for_parked_creates(1),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    region.wait_until_lease_waited().await;
+
+    // The lease of this node expires, and an older lease wakes the wait.
+    region
+        .engine
+        .freeze_lease_clock(Instant::now() + Duration::from_secs(61));
+    region.engine.record_granted_lease(
+        region.region_id,
+        sent_before - Duration::from_millis(1),
+        Some(CANDIDATE_LEASE_ID),
+    );
+    let error = tokio::time::timeout(TAKEOVER_TIMEOUT, catchup)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+
+    region.log_store.release_creates();
+    assert_candidate_lease_not_received(&error);
+    assert!(format!("{error:?}").contains("expired"), "{error:?}");
+    assert!(mito_region.is_follower());
+    assert_eq!(version, next_manifest_version(&mito_region).await);
+}
+
+/// A close while a takeover waits for its candidate lease ends the takeover, committing nothing.
+#[tokio::test]
+async fn test_close_ends_takeover_waiting_for_lease() {
+    let region = TestRegion::new("takeover-closed", true, None).await;
+    region.flush_and_demote().await;
+    region.write_handed_over_remote_rows().await;
+    let store = region.env.get_object_store().unwrap();
+    let manifest_dir = format!("{}/manifest/", region.region_dir());
+    let manifests = store.list(&manifest_dir).await.unwrap().len();
+    let catchup = region.spawn_take_over(takeover_request(Some(CANDIDATE_LEASE_ID)));
+    region.wait_until_lease_waited().await;
+
+    let close = RegionRequest::Close(RegionCloseRequest::default());
+    region
+        .engine
+        .handle_request(region.region_id, close)
+        .await
+        .unwrap();
+    let error = tokio::time::timeout(TAKEOVER_TIMEOUT, catchup)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+
+    assert_eq!(StatusCode::RegionNotFound, error.status_code(), "{error:?}");
+    assert_eq!(manifests, store.list(&manifest_dir).await.unwrap().len());
+}
+
+/// A takeover whose hand-off fails ends without waiting for its candidate lease.
+#[tokio::test]
+async fn test_takeover_whose_handoff_fails_ends_the_wait() {
+    let region = TestRegion::new("takeover-handoff-fails", true, None).await;
+    region.flush_and_demote().await;
+    region.write_handed_over_remote_rows().await;
+    region.log_store.fail_creates();
+
+    let error = region
+        .take_over(takeover_request(Some(CANDIDATE_LEASE_ID)))
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(
+            error.as_any().downcast_ref::<Error>(),
+            Some(Error::HandoffWal { .. })
+        ),
+        "{error:?}"
+    );
+    assert!(error.retry_hint().is_retryable());
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+    assert!(mito_region.is_follower());
+}
+
+/// A takeover of a region that skips the WAL lists nothing and hands nothing over to the log
+/// store; it waits for its candidate lease and commits an empty edit, or nothing if the lease is
+/// another candidate's or a later lease of no candidate arrives before the commit.
+#[rstest]
+#[case::candidate(CANDIDATE_LEASE_ID, false)]
+#[case::another_candidate(CANDIDATE_LEASE_ID + 1, false)]
+#[case::another_lease_before_commit(CANDIDATE_LEASE_ID, true)]
+#[tokio::test]
+async fn test_takeover_of_region_that_skips_wal(#[case] granted: u64, #[case] before_commit: bool) {
+    let region = TestRegion::new("takeover-skip-wal", true, None).await;
+    region.flush_and_demote().await;
+    region.set_skip_wal().await;
+    let manifest = region.manifest().await;
+    // A hand-off would fail, and so would a listing: the source wrote no WAL.
+    region.log_store.fail_creates();
+
+    let result = if before_commit {
+        // The candidate's lease ends the wait while the manifest lock is held; a later lease
+        // then replaces it.
+        let catchup = region.spawn_take_over(takeover_request(Some(CANDIDATE_LEASE_ID)));
+        region.wait_until_lease_waited().await;
+        let mito_region = region.engine.get_region(region.region_id).unwrap();
+        let manager = mito_region.manifest_ctx.manifest_manager.write().await;
+        region.record_lease(Some(CANDIDATE_LEASE_ID));
+        wait_until(|| !region.is_waiting_for_lease()).await;
+        region.engine.record_granted_lease(
+            region.region_id,
+            Instant::now() + Duration::from_millis(2),
+            None,
+        );
+        drop(manager);
+        tokio::time::timeout(TAKEOVER_TIMEOUT, catchup)
+            .await
+            .unwrap()
+            .unwrap()
+    } else {
+        region.take_over_granting(granted).await
+    };
+
+    let caught_up = region.manifest().await;
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+    if granted == CANDIDATE_LEASE_ID && !before_commit {
+        result.unwrap();
+        assert_eq!(manifest.manifest_version + 1, caught_up.manifest_version);
+        assert!(caught_up.handoff_floors.is_empty());
+        assert!(caught_up.pending_tails.is_empty());
+        assert!(mito_region.is_writable());
+    } else {
+        assert_candidate_lease_not_received(&result.unwrap_err());
+        assert_eq!(manifest.manifest_version, caught_up.manifest_version);
+        assert!(mito_region.is_follower());
+    }
+}
+
+/// A takeover repeated before the Leader lease, as a retry of the same migration sends it, catches
+/// the region up again into a replacement and promotes it. The listed tail of the first takeover
+/// stays recorded and is replayed once the Leader lease arrives.
+#[tokio::test]
+async fn test_repeated_takeover_before_leader_lease_succeeds() {
+    let region = TestRegion::new("takeover-repeated", true, None).await;
+    region.flush_and_demote().await;
+    let flushed = region.version().flushed_entry_id;
+    region.write_handed_over_remote_rows().await;
+    let bound = region.remote_listed_bound().await;
+    region.listener.hold_from(1);
+    region.take_over_granting(CANDIDATE_LEASE_ID).await.unwrap();
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+
+    region.take_over_granting(CANDIDATE_LEASE_ID).await.unwrap();
+
+    assert!(is_replaced(&region.engine, &mito_region));
+    let replacement = region.engine.get_region(region.region_id).unwrap();
+    assert!(replacement.is_writable());
+    let tails = vec![remote_tail(flushed, bound, UptoKind::Listed)];
+    assert_eq!(tails, region.manifest().await.pending_tails);
+    region.listener.hold_from(0);
+    region.promote_with_lease();
+    region.wait_until_replayed().await;
+    assert_eq!(9, count_rows(&region.engine, region.region_id).await);
+}
+
+/// A takeover of a region that awaits its Leader lease commits nothing and keeps the region a
+/// Follower when the lease after it began is another candidate's, or when a later lease of no
+/// candidate arrives after the wait ended but before the commit.
+#[rstest]
+#[case::another_candidate(false)]
+#[case::another_lease_before_commit(true)]
+#[tokio::test]
+async fn test_takeover_of_region_awaiting_leader_lease_fails_on_lease(#[case] before_commit: bool) {
+    let region = TestRegion::new("takeover-awaiting-leader-lease", true, None).await;
+    region.flush_and_demote().await;
+    region.write_handed_over_remote_rows().await;
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+    mito_region
+        .manifest_ctx
+        .start_leader_lease_wait_for_test(region.region_id);
+    let version = mito_region
+        .manifest_ctx
+        .latest_stored_version()
+        .await
+        .unwrap();
+
+    let catchup = region.spawn_take_over(takeover_request(Some(CANDIDATE_LEASE_ID)));
+    region.wait_until_lease_waited().await;
+    // The worker checks the lease again under the manifest lock of the region it replaces.
+    let manager = mito_region.manifest_ctx.manifest_manager.write().await;
+    if before_commit {
+        region.record_lease(Some(CANDIDATE_LEASE_ID));
+        wait_until(|| !region.is_waiting_for_lease()).await;
+        region.engine.record_granted_lease(
+            region.region_id,
+            Instant::now() + Duration::from_millis(2),
+            None,
+        );
+    } else {
+        region.record_lease(Some(CANDIDATE_LEASE_ID + 1));
+    }
+    drop(manager);
+    let result = tokio::time::timeout(TAKEOVER_TIMEOUT, catchup)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_candidate_lease_not_received(&result.unwrap_err());
+    assert!(!is_replaced(&region.engine, &mito_region));
+    assert!(mito_region.is_follower());
+    let stored = mito_region.manifest_ctx.latest_stored_version().await;
+    assert_eq!(version, stored.unwrap());
+}
+
+/// A takeover of a region that awaits its Leader lease fails retryably, committing nothing, when
+/// its replacement opens a manifest past the version the takeover began from.
+#[tokio::test]
+async fn test_takeover_caught_up_again_past_its_version_is_busy() {
+    let region = TestRegion::new("takeover-again-past-version", true, None).await;
+    region.flush_and_demote().await;
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+    let manifest_ctx = &mito_region.manifest_ctx;
+    manifest_ctx.start_leader_lease_wait_for_test(region.region_id);
+    let installed = manifest_ctx.manifest_version().await;
+    // Another writer committed after the takeover read its version.
+    let store = region.env.get_object_store().unwrap();
+    let delta = encode_delta(nop_action()).await;
+    publish_delta(&store, &region.region_dir(), installed + 1, delta).await;
+
+    let prepared = takeover_prepared(installed, Some(region.entries[1]));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    region.engine.renew_node_lease(deadline);
+    let (result, ()) = tokio::join!(region.take_over_prepared(prepared), async {
+        region.wait_until_lease_waited().await;
+        region.record_lease(Some(CANDIDATE_LEASE_ID));
+    });
+
+    let error = result.unwrap_err();
+    assert!(matches!(error, Error::RegionBusy { .. }), "{error:?}");
+    assert!(!is_replaced(&region.engine, &mito_region));
+    assert!(mito_region.is_follower());
+    let stored = manifest_ctx.latest_stored_version().await;
+    assert_eq!(installed + 1, stored.unwrap());
+}
+
+/// A catchup that names a source but no entry, on a region whose manifest is not published
+/// conditionally, is not a takeover: it replays this node's WAL.
+#[tokio::test]
+async fn test_catchup_naming_source_of_region_not_published_conditionally() {
+    let region = TestRegion::new("takeover-not-conditional", false, None).await;
+    let region_id = region.region_id;
+    region
+        .engine
+        .set_region_role(region_id, RegionRole::Follower)
+        .unwrap();
+
+    region
+        .take_over(takeover_request(Some(CANDIDATE_LEASE_ID)))
+        .await
+        .unwrap();
+
+    assert!(region.engine.get_region(region_id).unwrap().is_writable());
+    assert_eq!(6, count_rows(&region.engine, region_id).await);
+}
+
+/// A takeover whose candidate lease arrived commits nothing if the lease of this node expired
+/// before the commit, also on a region that skips the WAL, which hands nothing over to the log
+/// store.
+#[tokio::test]
+async fn test_takeover_after_node_lease_expired_commits_nothing() {
+    let region = TestRegion::new("takeover-node-lease-expired", true, None).await;
+    region.flush_and_demote().await;
+    region.set_skip_wal().await;
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+    let version = next_manifest_version(&mito_region).await;
+    let catchup = region.spawn_take_over(takeover_request(Some(CANDIDATE_LEASE_ID)));
+    region.wait_until_lease_waited().await;
+
+    let manager = mito_region.manifest_ctx.manifest_manager.write().await;
+    region.record_lease(Some(CANDIDATE_LEASE_ID));
+    wait_until(|| !region.is_waiting_for_lease()).await;
+    // The batch entry renewed the lease of this node for 60 seconds.
+    region
+        .engine
+        .freeze_lease_clock(Instant::now() + Duration::from_secs(61));
+    drop(manager);
+    let error = tokio::time::timeout(TAKEOVER_TIMEOUT, catchup)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+
+    assert_candidate_lease_not_received(&error);
+    assert!(format!("{error:?}").contains("expired"), "{error:?}");
+    assert!(mito_region.is_follower());
+    assert_eq!(version, next_manifest_version(&mito_region).await);
+}
+
+/// A takeover whose preparation failed, here as the source's WAL holds no object, still gets the
+/// answer every catchup of a writable region that awaits no Leader lease gets: it is skipped.
+#[tokio::test]
+async fn test_takeover_of_writable_leader_skips_failed_preparation() {
+    let region = TestRegion::new("takeover-writable-leader", true, None).await;
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+    assert!(mito_region.is_writable());
+    assert!(!mito_region.manifest_ctx.awaits_leader_lease());
+
+    region
+        .take_over(takeover_request(Some(CANDIDATE_LEASE_ID)))
+        .await
+        .unwrap();
+
+    assert!(!is_replaced(&region.engine, &mito_region));
+    assert!(mito_region.is_writable());
+}
+
+/// A takeover whose source's WAL holds no object fails with the listing's status, as that region's
+/// own result, before it hands anything over.
+#[tokio::test]
+async fn test_takeover_of_empty_source_wal_fails() {
+    let region = TestRegion::new("takeover-empty-source", true, None).await;
+    region.flush_and_demote().await;
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+    let version = next_manifest_version(&mito_region).await;
+
+    let error = region
+        .take_over(takeover_request(Some(CANDIDATE_LEASE_ID)))
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(
+            error.as_any().downcast_ref::<Error>(),
+            Some(Error::ListNodeWal { .. })
+        ),
+        "{error:?}"
+    );
+    assert_eq!(StatusCode::InvalidArguments, error.status_code());
+    assert!(!error.retry_hint().is_retryable());
+    assert!(mito_region.is_follower());
+    assert_eq!(version, next_manifest_version(&mito_region).await);
+}
+
+/// A takeover whose listing of the source's WAL fails transiently fails with that listing's
+/// status and retry hint.
+#[tokio::test]
+async fn test_takeover_whose_source_listing_fails_transiently_is_retryable() {
+    let fail = Arc::new(AtomicBool::new(false));
+    let failing = fail.clone();
+    let layer = MockLayerBuilder::default()
+        .lister_factory(Arc::new(move |path, _args, inner| {
+            if is_remote_wal(path) && failing.load(Ordering::Relaxed) {
+                Box::new(FailingLister)
+            } else {
+                inner
+            }
+        }))
+        .build()
+        .unwrap();
+    let region =
+        TestRegion::with_wal_layer("takeover-listing-fails", true, None, Some(layer)).await;
+    region.flush_and_demote().await;
+    region.write_handed_over_remote_rows().await;
+    fail.store(true, Ordering::Relaxed);
+
+    let error = region
+        .take_over(takeover_request(Some(CANDIDATE_LEASE_ID)))
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(
+            error.as_any().downcast_ref::<Error>(),
+            Some(Error::ListNodeWal { .. })
+        ),
+        "{error:?}"
+    );
+    assert_eq!(StatusCode::StorageUnavailable, error.status_code());
+    assert!(error.retry_hint().is_retryable());
+}
+
+struct FailingLister;
+
+impl List for FailingLister {
+    async fn next(&mut self) -> MockResult<Option<ListEntry>> {
+        Err(MockError::new(ErrorKind::Unexpected, "listing failed").set_temporary())
+    }
+}
+
+/// A takeover fails retryably, committing nothing, when the region's manifest moves past the
+/// version it began from while it waits for its candidate lease.
+#[tokio::test]
+async fn test_takeover_whose_manifest_moves_during_the_wait_is_busy() {
+    let region = TestRegion::new("takeover-moved-during-wait", true, None).await;
+    region.flush_and_demote().await;
+    region.write_handed_over_remote_rows().await;
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+    let catchup = region.spawn_take_over(takeover_request(Some(CANDIDATE_LEASE_ID)));
+    region.wait_until_lease_waited().await;
+
+    let mut manager = mito_region.manifest_ctx.manifest_manager.write().await;
+    let version = manager.update(nop_action(), false).await.unwrap();
+    drop(manager);
+    region.record_lease(Some(CANDIDATE_LEASE_ID));
+    let error = tokio::time::timeout(TAKEOVER_TIMEOUT, catchup)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+
+    assert_eq!(StatusCode::RegionBusy, error.status_code(), "{error:?}");
+    assert!(mito_region.is_follower());
+    let stored = mito_region.manifest_ctx.latest_stored_version().await;
+    assert_eq!(version, stored.unwrap());
+}
+
+/// A takeover whose reopen fails, here as the newer manifest it reopens cannot be read, ends its
+/// catchup, so a Leader lease still makes the region writable.
+#[tokio::test]
+async fn test_takeover_whose_reopen_fails_leaves_region_promotable() {
+    let region = TestRegion::new("takeover-reopen-fails", true, None).await;
+    region.flush_and_demote().await;
+    region.write_handed_over_remote_rows().await;
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+    let version = next_manifest_version(&mito_region).await;
+    let store = region.env.get_object_store().unwrap();
+    publish_delta(&store, &region.region_dir(), version, b"corrupt".to_vec()).await;
+
+    region
+        .take_over(takeover_request(Some(CANDIDATE_LEASE_ID)))
+        .await
+        .unwrap_err();
+
+    assert!(!is_replaced(&region.engine, &mito_region));
+    region.promote_with_lease();
+    assert!(mito_region.is_writable());
 }

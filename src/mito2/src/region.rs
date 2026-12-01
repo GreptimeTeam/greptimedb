@@ -66,6 +66,7 @@ use crate::manifest::action::{
     PendingTail, RegionChange, RegionEdit, RegionManifest, RegionMetaAction, RegionMetaActionList,
 };
 use crate::manifest::manager::RegionManifestManager;
+use crate::memtable::MemtableId;
 use crate::metrics::manifest_size::RegionManifestSizeMetric;
 use crate::region::version::{VersionControlRef, VersionRef};
 use crate::request::{OnFailure, OptionOutputTx};
@@ -353,6 +354,50 @@ impl MitoRegion {
     pub(crate) fn version(&self) -> VersionRef {
         let version_data = self.version_control.current();
         version_data.version
+    }
+
+    /// Installs an edit reported by a completed manifest publication. Callers
+    /// must be outside the manifest lock.
+    pub(crate) async fn apply_published_edit(
+        &self,
+        mut edit: RegionEdit,
+        memtables_to_remove: &[MemtableId],
+    ) {
+        let ssts = self.version().ssts.clone();
+        let conflicts = |file: &FileMeta| {
+            ssts.levels()
+                .iter()
+                .filter_map(|level| level.files.get(&file.file_id))
+                .any(|visible| {
+                    visible.file_id() == file.file_id()
+                        && visible.dedup_marker_trusted() != file.dedup_marker_trusted
+                })
+        };
+        // An edit can publish while an earlier writer is still firing its manifest hook.
+        // When their proof differs, install the current metadata under the manifest lock.
+        let manifest_guard = if edit.files_to_add.iter().any(&conflicts) {
+            Some(self.manifest_ctx.manifest_manager.read().await)
+        } else {
+            None
+        };
+        if let Some(manager) = &manifest_guard {
+            let manifest = manager.manifest();
+            edit.files_to_add.retain_mut(|file| {
+                if !conflicts(file) {
+                    return true;
+                }
+                let Some(current) = manifest.files.get(&file.file_id) else {
+                    return false;
+                };
+                if current.file_id() != file.file_id() || current.level != file.level {
+                    return false;
+                }
+                *file = current.as_ref().clone();
+                true
+            });
+        }
+        self.version_control
+            .apply_edit(Some(edit), memtables_to_remove, self.file_purger.clone());
     }
 
     /// Returns whether writes to this region should skip WAL.
@@ -1671,6 +1716,16 @@ impl ManifestContext {
 
     pub(crate) async fn has_update(&self) -> Result<bool> {
         self.manifest_manager.read().await.has_update().await
+    }
+
+    /// Returns the latest manifest version in storage, at least the installed one. The listing
+    /// runs without the manifest lock, so it does not hold up commits or a stop.
+    pub(crate) async fn latest_stored_version(&self) -> Result<ManifestVersion> {
+        let (store, installed) = {
+            let manager = self.manifest_manager.read().await;
+            (manager.store(), manager.last_version())
+        };
+        store.latest_version(installed).await
     }
 
     /// Waits for the in-flight checkpoint of a stopped manager. A stopped manager starts no

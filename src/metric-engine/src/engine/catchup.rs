@@ -106,9 +106,13 @@ fn mito_catchup_requests(
                     metadata_entry_id: None,
                 }),
                 // The engine loads the logical tables from the metadata region once the catchup
-                // ends, so the source's unflushed metadata is not left to a background replay: a
-                // catchup that would need it fails.
+                // ends, so the source's unflushed metadata is not left to a background replay: as
+                // the request names no source, a handover fails if the source has entries the
+                // manifest does not cover. In a takeover, this catchup does not recover the
+                // source's unflushed metadata yet: it replays only this node's WAL and commits
+                // with no candidate-lease check.
                 source_node_id: None,
+                candidate_lease_id: None,
             },
         ),
         (
@@ -122,6 +126,7 @@ fn mito_catchup_requests(
                     metadata_entry_id: None,
                 }),
                 source_node_id: req.source_node_id,
+                candidate_lease_id: req.candidate_lease_id,
             },
         ),
     ]
@@ -141,15 +146,23 @@ mod tests {
                 entry_id: Some(10),
                 metadata_entry_id: Some(5),
                 source_node_id: Some(42),
+                candidate_lease_id: Some(9),
                 ..Default::default()
             },
         );
         assert_eq!(utils::to_metadata_region_id(region_id), metadata_region_id);
         assert_eq!(
-            (Some(5), None),
-            (metadata.entry_id, metadata.source_node_id)
+            (Some(5), None, None),
+            (
+                metadata.entry_id,
+                metadata.source_node_id,
+                metadata.candidate_lease_id
+            )
         );
         assert_eq!(utils::to_data_region_id(region_id), data_region_id);
-        assert_eq!((Some(10), Some(42)), (data.entry_id, data.source_node_id));
+        assert_eq!(
+            (Some(10), Some(42), Some(9)),
+            (data.entry_id, data.source_node_id, data.candidate_lease_id)
+        );
     }
 }

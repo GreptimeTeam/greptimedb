@@ -533,6 +533,39 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    fn test_file_meta_dedup_trust_update_retains_a_newer_index(
+        #[values(false, true)] trusted: bool,
+    ) {
+        let purger = new_noop_file_purger();
+        let indexed = FileMeta {
+            file_id: FileId::random(),
+            index_version: 2,
+            available_indexes: smallvec::smallvec![crate::sst::file::IndexType::InvertedIndex],
+            dedup_marker_trusted: trusted,
+            ..Default::default()
+        };
+        let mut version = SstVersion::new(crate::test_util::memtable_util::metadata_for_test());
+        version.add_files(purger.clone(), [indexed.clone()].into_iter());
+        let old_reader = version.levels()[0].files[&indexed.file_id].clone();
+        version.add_files(
+            purger,
+            [FileMeta {
+                index_version: 1,
+                dedup_marker_trusted: !trusted,
+                num_rows: 3,
+                ..indexed.clone()
+            }]
+            .into_iter(),
+        );
+
+        let current = &version.levels()[0].files[&indexed.file_id];
+        assert_eq!(trusted, old_reader.dedup_marker_trusted());
+        assert_eq!(!trusted, current.dedup_marker_trusted());
+        assert_eq!(3, current.num_rows());
+        assert_eq!(current.index_id(), old_reader.index_id());
+    }
+
     #[test]
     fn test_add_files() {
         let purger = new_noop_file_purger();
