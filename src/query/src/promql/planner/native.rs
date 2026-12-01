@@ -1176,6 +1176,17 @@ impl PromPlanner {
         let Some((mut prepared, logical_ids_differ, statement_kind)) = preparation? else {
             return Ok(None);
         };
+        // The existing plan moves a histogram's start timestamp by the selector's effective offset
+        // (`SeriesNormalize`), while a window answered here keeps the stored one.
+        if statement_kind == Some(FieldKind::Histogram)
+            && let Some(selector) = root_matrix_selector(prom_expr)
+            && self
+                .at_modifier_offset(&selector.vs.at, &selector.vs.offset)?
+                .unwrap_or_else(|| Self::offset_millis(&selector.vs.offset))
+                != 0
+        {
+            return Ok(declined("histogram_range_selector_root_with_an_offset"));
+        }
         // `absent_over_time` keeps `__name__`, which a bare scan takes from the binding's metric. A
         // nameless input that is neither sourced nor empty has no name to bind.
         if reads_presence(prom_expr)

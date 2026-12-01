@@ -3349,6 +3349,45 @@ async fn native_promql_otlp_delta_histogram_rates_match_legacy() {
             }
         }
     }
+
+    // The existing plan shifts a histogram's start timestamp by a range selector root's effective
+    // offset, so such a root stays there; an `@` at the evaluation time leaves it unshifted.
+    for (sql, native) in [
+        (
+            "TQL EVAL (240, 240, '1m') otlp_delta_h[2m] offset 1m",
+            false,
+        ),
+        ("TQL EVAL (240, 240, '1m') otlp_delta_h[2m] @ 180", false),
+        ("TQL EVAL (240, 240, '1m') otlp_delta_h[2m] @ 240", true),
+    ] {
+        observer.clear();
+        let output = collected(native_tql_output(&instance, sql, true).await).await;
+        assert_eq!(observer.fused().is_some(), native, "{sql}");
+        // Native publishes float histogram counts where the existing plan keeps integer ones, so
+        // only the start timestamps are compared.
+        let start_timestamps = |text: &str| {
+            let mut stamps = text
+                .split("start_timestamp: ")
+                .skip(1)
+                .map(|rest| rest.split(',').next().unwrap().to_string())
+                .collect::<Vec<_>>();
+            stamps.sort();
+            stamps
+        };
+        let reported = if native {
+            ReportedName::Metric("otlp_delta_h")
+        } else {
+            ReportedName::NoColumn
+        };
+        let native_text = eval_text_rows(output, reported);
+        let legacy = eval_text(collected(native_tql_output(&instance, sql, false).await).await);
+        assert_eq!(start_timestamps(&legacy).len(), 2, "{sql}: {legacy}");
+        assert_eq!(
+            start_timestamps(&legacy),
+            start_timestamps(&native_text),
+            "{sql}"
+        );
+    }
 }
 
 /// An instant query of a range selector answers the samples of its window with their own
