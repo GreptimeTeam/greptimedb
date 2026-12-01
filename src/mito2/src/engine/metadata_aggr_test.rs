@@ -488,6 +488,7 @@ async fn test_metadata_aggr_preserves_dedup_across_residual_row_groups() {
     let create = CreateRequestBuilder::new()
         .insert_option("append_mode", "false")
         .insert_option("memtable.type", "time_series")
+        .insert_option("compaction.type", "twcs")
         .insert_option("compaction.twcs.time_window", "1h")
         .insert_option("compaction.twcs.active_window.trigger_file_num", "10")
         .insert_option("compaction.twcs.inactive_window.trigger_file_num", "10")
@@ -1311,6 +1312,7 @@ async fn flush_disjoint_ssts(engine: &MitoEngine, region_id: RegionId) -> Region
     let create = CreateRequestBuilder::new()
         .insert_option("append_mode", "false")
         .insert_option("memtable.type", "time_series")
+        .insert_option("compaction.type", "twcs")
         .insert_option("compaction.twcs.time_window", "1h")
         .build();
     let schema = test_util::rows_schema(&create);
