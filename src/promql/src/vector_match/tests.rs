@@ -994,7 +994,7 @@ fn histogram_operators_match_prometheus() {
                 }
                 let mut cursor = series.fields.as_slice()[0].cursor();
                 for (point, row) in series.time.positions() {
-                    let sample = cursor.at(row).expect("the axis and the fields are aligned");
+                    let sample = cursor.at(row);
                     match sample {
                         SampleRef::Missing => continue,
                         SampleRef::Float(value) => {
@@ -1420,10 +1420,7 @@ fn budget_operand(schema: &Arc<SeriesSchema>, name: &str, at: &[usize]) -> Serie
 
 /// The first sample of a one-field, one-row series.
 fn first_sample(series: &Series) -> SampleRef<'_> {
-    series.fields.as_slice()[0]
-        .cursor()
-        .at(0)
-        .expect("the one-row operand holds a value")
+    series.fields.as_slice()[0].cursor().at(0)
 }
 
 /// A one-field operand on `grid` whose first point holds a histogram of `buckets` buckets with
@@ -1898,10 +1895,7 @@ fn a_pairing_the_operator_skips_files_no_row() {
     let mut cursor = booled[0].fields.as_slice()[0].cursor();
     for (_, row) in booled[0].time.positions() {
         assert!(
-            matches!(
-                cursor.at(row).expect("the axis and the fields are aligned"),
-                SampleRef::Float(_)
-            ),
+            matches!(cursor.at(row), SampleRef::Float(_)),
             "a `bool` comparison keeps floats"
         );
     }
@@ -2092,7 +2086,7 @@ fn a_field_that_meets_a_histogram_late_backfills_its_column() {
     for (point, row) in output[0].time.positions() {
         kinds.push((
             point,
-            match cursor.at(row).expect("the axis and the fields are aligned") {
+            match cursor.at(row) {
                 SampleRef::Missing => panic!("the row holds a value"),
                 SampleRef::Float(_) => "float",
                 SampleRef::Histogram(_) => "histogram",
@@ -2170,14 +2164,11 @@ fn only_the_field_that_matches_keeps_storage() {
     let mut second = output[0].fields.as_slice()[1].cursor();
     let mut kept = 0;
     for (_, row) in output[0].time.positions() {
-        if let SampleRef::Float(value) = first.at(row).expect("a row never goes back") {
+        if let SampleRef::Float(value) = first.at(row) {
             assert_eq!(value, 2.0);
             kept += 1;
         }
-        assert!(matches!(
-            second.at(row).expect("a row never goes back"),
-            SampleRef::Missing
-        ));
+        assert!(matches!(second.at(row), SampleRef::Missing));
     }
     assert_eq!(kept, points, "the matching field keeps every point");
     // What the operation still holds once its last field released its tables is the rows it filed:
@@ -2239,7 +2230,7 @@ fn successful_fields_keep_no_message_storage() {
             let mut cursor = output[0].fields.as_slice()[field].cursor();
             let mut rows = 0;
             for (_, row) in output[0].time.positions() {
-                match cursor.at(row).expect("the axis and the fields are aligned") {
+                match cursor.at(row) {
                     SampleRef::Float(value) => assert_eq!(value, expected, "{text}"),
                     _ => panic!("a field of the sum holds no float at {row}"),
                 }
@@ -2635,7 +2626,7 @@ fn a_dense_run_charges_its_output_columns_once_per_row() {
             let mut cursor = output[0].fields.as_slice()[field].cursor();
             let mut rows = 0;
             for (_, row) in output[0].time.positions() {
-                match cursor.at(row).expect("a row never goes back") {
+                match cursor.at(row) {
                     SampleRef::Float(value) => assert_eq!(value, 3.0, "{fields} fields"),
                     _ => panic!("a field of the sum holds no float"),
                 }
@@ -2720,7 +2711,7 @@ fn fields_holding_disjoint_points_are_charged_their_columns() {
         .collect();
     for (point, row) in output[0].time.positions() {
         for (field, cursor) in cursors.iter_mut().enumerate() {
-            let value = match cursor.at(row).expect("a row never goes back") {
+            let value = match cursor.at(row) {
                 SampleRef::Missing => None,
                 SampleRef::Float(value) => Some(value),
                 SampleRef::Histogram(_) => panic!("a float field holds no histogram"),
@@ -2891,7 +2882,7 @@ fn sparse_wide_results_are_charged_their_index_columns() {
         rows += 1;
         for (field, cursor) in cursors.iter_mut().enumerate() {
             let owned = field == point % fields;
-            match cursor.at(row).expect("a row never goes back") {
+            match cursor.at(row) {
                 SampleRef::Float(value) => {
                     assert!(owned, "point {point} keeps field {field}");
                     assert!(point < points - fields, "point {point} is not a histogram");
@@ -2997,7 +2988,7 @@ fn a_histogram_comparison_filter_keeps_the_payload_of_the_operand_it_keeps() {
             let name = series.metric.name().unwrap_or_default().to_string();
             let mut cursor = series.fields.as_slice()[0].cursor();
             for (point, row) in series.time.positions() {
-                match cursor.at(row).expect("the axis and the fields are aligned") {
+                match cursor.at(row) {
                     SampleRef::Histogram(view) => kept.push((
                         name.clone(),
                         point,
@@ -3084,7 +3075,7 @@ fn a_histogram_comparison_filter_keeps_the_payload_of_the_operand_it_keeps() {
             let job = series.metric.get("job").unwrap_or_default().to_string();
             let mut cursor = series.fields.as_slice()[0].cursor();
             for (point, row) in series.time.positions() {
-                match cursor.at(row).expect("the axis and the fields are aligned") {
+                match cursor.at(row) {
                     SampleRef::Float(value) => answers.push((job.clone(), point, value)),
                     _ => panic!("a `bool` comparison handed out a sample that is not a float"),
                 }
@@ -3158,7 +3149,7 @@ fn a_set_operation_keeps_the_payload_of_the_sample_it_keeps() {
             let name = series.metric.name().unwrap_or_default().to_string();
             let mut cursor = series.fields.as_slice()[0].cursor();
             for (point, row) in series.time.positions() {
-                match cursor.at(row).expect("the axis and the fields are aligned") {
+                match cursor.at(row) {
                     SampleRef::Histogram(view) => kept.push((
                         name.clone(),
                         point,

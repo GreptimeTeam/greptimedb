@@ -788,12 +788,8 @@ fn binary_field(
                 for offset in 0..pair.len {
                     let point = pair.position + offset;
                     let (many_value, one_value) = (
-                        many_cursor
-                            .at(pair.row + offset)
-                            .expect("a row never goes back"),
-                        one_cursor
-                            .at(pair.other_row + offset)
-                            .expect("a row never goes back"),
+                        many_cursor.at(pair.row + offset),
+                        one_cursor.at(pair.other_row + offset),
                     );
                     slot = pairs.apply(
                         slot,
@@ -825,7 +821,7 @@ fn binary_field(
                 candidates.iter().map(|&index| one.cursor(index)).collect();
             let mut slot = RowSlot::Unfiled(&mut results.series);
             for (point, row) in many.positions(many_index) {
-                let sample = cursor.at(row).expect("a row never goes back");
+                let sample = cursor.at(row);
                 let matched = candidates
                     .iter()
                     .zip(&mut candidate_cursors)
@@ -869,7 +865,7 @@ fn binary_field(
                     .as_ref()
                     .is_some_and(|matched| matched.contains(&(group, point)))
                 {
-                    let sample = cursor.at(row).expect("a row never goes back");
+                    let sample = cursor.at(row);
                     slot = pairs.apply(
                         slot,
                         &mut results.totals,
@@ -1209,7 +1205,7 @@ fn set_field(
             let mut cursor = lhs.cursor(index);
             let mut slot = RowSlot::Unfiled(&mut results.series);
             for (point, row) in lhs.positions(index) {
-                if let Some(value) = owned(cursor.at(row).expect("a row never goes back"))? {
+                if let Some(value) = owned(cursor.at(row))? {
                     slot = slot.file(
                         &mut results.totals,
                         metric,
@@ -1229,7 +1225,7 @@ fn set_field(
         let mut cursor = kept.cursor(index);
         let mut slot = RowSlot::Unfiled(&mut results.series);
         for (point, row) in kept.positions(index) {
-            let sample = cursor.at(row).expect("a row never goes back");
+            let sample = cursor.at(row);
             if matches!(sample, SampleRef::Missing) {
                 continue;
             }
@@ -1287,10 +1283,7 @@ fn group_presence(
         };
         let mut cursor = operand.cursor(index);
         for (point, row) in operand.positions(index) {
-            if !matches!(
-                cursor.at(row).expect("a row never goes back"),
-                SampleRef::Missing
-            ) {
+            if !matches!(cursor.at(row), SampleRef::Missing) {
                 bits[point / 64] |= 1 << (point % 64);
             }
         }
@@ -1798,10 +1791,7 @@ fn overlap(
     for &member in members {
         let mut cursor = operand.cursor(member);
         for (point, row) in operand.positions(member) {
-            if !matches!(
-                cursor.at(row).expect("a row never goes back"),
-                SampleRef::Missing
-            ) {
+            if !matches!(cursor.at(row), SampleRef::Missing) {
                 if points.len() == points.capacity() {
                     let capacity = points.capacity().saturating_mul(2).max(VEC_MIN_CAPACITY);
                     let list = capacity.saturating_mul(std::mem::size_of::<usize>());
@@ -1938,12 +1928,9 @@ impl<'a> Operand<'a> {
     /// Whether `series[index]` holds a value at absolute grid `point`. Points must increase
     /// across calls with the same `cursor`.
     fn present(&self, index: usize, point: usize, cursor: &mut RowCursor<'a>) -> bool {
-        self.axis(index).row_of(point).is_some_and(|row| {
-            !matches!(
-                cursor.at(row).expect("a row never goes back"),
-                SampleRef::Missing
-            )
-        })
+        self.axis(index)
+            .row_of(point)
+            .is_some_and(|row| !matches!(cursor.at(row), SampleRef::Missing))
     }
 
     /// The positions both series carry, as shared runs with each side's row.
@@ -1962,12 +1949,7 @@ impl<'a> Operand<'a> {
         for index in 0..self.series.len() {
             let mut cursor = self.cursor(index);
             for (point, row) in self.positions(index) {
-                if !presence[point]
-                    && !matches!(
-                        cursor.at(row).expect("a row never goes back"),
-                        SampleRef::Missing
-                    )
-                {
+                if !presence[point] && !matches!(cursor.at(row), SampleRef::Missing) {
                     presence[point] = true;
                 }
             }
@@ -2425,11 +2407,9 @@ mod merge_shape_tests {
         let rows = series
             .time
             .positions()
-            .map(|(position, row)| {
-                match cursor.at(row).expect("the axis and the fields are aligned") {
-                    SampleRef::Float(value) => (position, value.to_bits()),
-                    _ => panic!("expected a float sample"),
-                }
+            .map(|(position, row)| match cursor.at(row) {
+                SampleRef::Float(value) => (position, value.to_bits()),
+                _ => panic!("expected a float sample"),
             })
             .collect();
         (series_labels(series), rows)
@@ -2442,22 +2422,20 @@ mod merge_shape_tests {
         let rows = series
             .time
             .positions()
-            .map(|(position, row)| {
-                match cursor.at(row).expect("the axis and the fields are aligned") {
-                    SampleRef::Histogram(view) => {
-                        let histogram = FloatHistogram::try_from_view(&view)
-                            .expect("the histogram is readable");
-                        (
-                            position,
-                            [
-                                histogram.zero_count.to_bits(),
-                                histogram.count.to_bits(),
-                                histogram.sum.to_bits(),
-                            ],
-                        )
-                    }
-                    _ => panic!("expected a histogram sample"),
+            .map(|(position, row)| match cursor.at(row) {
+                SampleRef::Histogram(view) => {
+                    let histogram =
+                        FloatHistogram::try_from_view(&view).expect("the histogram is readable");
+                    (
+                        position,
+                        [
+                            histogram.zero_count.to_bits(),
+                            histogram.count.to_bits(),
+                            histogram.sum.to_bits(),
+                        ],
+                    )
                 }
+                _ => panic!("expected a histogram sample"),
             })
             .collect();
         (series_labels(series), rows)

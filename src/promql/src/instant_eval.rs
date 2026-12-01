@@ -285,9 +285,7 @@ pub fn timestamp_of_evaluated(
         let seconds = timestamps[point] as f64 / 1000.0;
         row.clear();
         for cursor in &mut cursors {
-            let sample = cursor
-                .at(index)
-                .expect("the axis and the fields are aligned");
+            let sample = cursor.at(index);
             row.push((!matches!(sample, SampleRef::Missing)).then_some(seconds));
         }
         builder.push(point, collapsed(schema, &mut row))?;
@@ -368,9 +366,7 @@ fn project_selection(
                 let time = time[index];
                 row.clear();
                 for cursor in &mut cursors {
-                    let sample = cursor
-                        .at(index)
-                        .expect("rows increase and lie in fields as long as the axis");
+                    let sample = cursor.at(index);
                     row.push(match sample {
                         SampleRef::Missing => None,
                         sample => Some(value(sample, time)?),

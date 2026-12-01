@@ -172,7 +172,7 @@ pub(crate) fn info_with_reservation(
         let kept = by_signature.entry((name, values)).or_default();
         let mut cursor = series.fields.as_slice()[0].cursor();
         for (point, row) in series.time.positions() {
-            let timestamp = match cursor.at(row).expect("the axis and the fields are aligned") {
+            let timestamp = match cursor.at(row) {
                 SampleRef::Missing => continue,
                 SampleRef::Float(timestamp) => timestamp,
                 SampleRef::Histogram(_) => {
@@ -228,7 +228,7 @@ pub(crate) fn info_with_reservation(
         for (point, row) in series.time.positions() {
             let mut values = Vec::with_capacity(width);
             for cursor in &mut cursors {
-                let sample = cursor.at(row).expect("the axis and the fields are aligned");
+                let sample = cursor.at(row);
                 if let SampleRef::Histogram(view) = &sample {
                     budget.hold(owned_histogram_bytes(view))?;
                 }

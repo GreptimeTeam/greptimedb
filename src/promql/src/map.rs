@@ -150,15 +150,10 @@ pub fn map_math(schema: &SeriesSchema, series: &Series, op: MathOp) -> Result<Op
         for (point, index) in time.positions() {
             row.clear();
             for cursor in &mut cursors {
-                row.push(
-                    match cursor
-                        .at(index)
-                        .expect("the axis and the fields are aligned")
-                    {
-                        SampleRef::Float(value) => Some(op.calculate(value)),
-                        SampleRef::Missing | SampleRef::Histogram(_) => None,
-                    },
-                );
+                row.push(match cursor.at(index) {
+                    SampleRef::Float(value) => Some(op.calculate(value)),
+                    SampleRef::Missing | SampleRef::Histogram(_) => None,
+                });
             }
             builder.push(point, &row)?;
         }

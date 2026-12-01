@@ -1882,12 +1882,10 @@ fn histogram_starts(chunk: &EvaluatedChunk) -> Vec<Option<i64>> {
         .series
         .time
         .positions()
-        .filter_map(
-            |(_, row)| match cursor.at(row).expect("the axis and the fields are aligned") {
-                SampleRef::Histogram(view) => Some(view.start_timestamp),
-                _ => None,
-            },
-        )
+        .filter_map(|(_, row)| match cursor.at(row) {
+            SampleRef::Histogram(view) => Some(view.start_timestamp),
+            _ => None,
+        })
         .collect()
 }
 
@@ -6839,12 +6837,10 @@ fn histogram_counts(chunk: &EvaluatedChunk) -> Vec<f64> {
         .series
         .time
         .positions()
-        .filter_map(
-            |(_, row)| match cursor.at(row).expect("the axis and the fields align") {
-                SampleRef::Histogram(view) => Some(view.count),
-                _ => None,
-            },
-        )
+        .filter_map(|(_, row)| match cursor.at(row) {
+            SampleRef::Histogram(view) => Some(view.count),
+            _ => None,
+        })
         .collect()
 }
 
@@ -7352,7 +7348,7 @@ fn binary_histogram_add_sub_payload_and_diagnostics() {
             } else {
                 assert_eq!(chunks.len(), 1);
                 let mut cursor = chunks[0].series.fields.as_slice()[0].cursor();
-                let SampleRef::Histogram(h) = cursor.at(0).unwrap() else {
+                let SampleRef::Histogram(h) = cursor.at(0) else {
                     panic!("expected histogram")
                 };
                 assert_eq!(
@@ -7433,7 +7429,7 @@ fn binary_histogram_add_sub_payload_and_diagnostics() {
                 }
                 assert_eq!(chunks.len(), 1);
                 let mut cursor = chunks[0].series.fields.as_slice()[0].cursor();
-                let SampleRef::Histogram(h) = cursor.at(0).unwrap() else {
+                let SampleRef::Histogram(h) = cursor.at(0) else {
                     panic!("expected histogram")
                 };
                 assert_eq!((h.count, h.sum), (5.0 + factor * 2.0, 10.0 + factor * 4.0));

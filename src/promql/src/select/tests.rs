@@ -946,12 +946,7 @@ fn select_operators_read_a_sparse_axis_by_its_positions() {
     let values = scalar_series
         .time
         .positions()
-        .map(|(position, row)| {
-            (
-                position,
-                cursor.at(row).expect("the axis and the fields are aligned"),
-            )
-        })
+        .map(|(position, row)| (position, cursor.at(row)))
         .collect::<Vec<_>>();
     assert!(matches!(values[1].1, SampleRef::Float(value) if value == 1.0));
     assert!(matches!(values[6].1, SampleRef::Float(value) if value == 1.0));
