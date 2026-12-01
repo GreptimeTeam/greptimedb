@@ -600,7 +600,7 @@ pub(crate) struct NarthexUpload {
     manifest_key: IndexKey,
     op_type: OperationType,
     cancellation: Option<CancellationToken>,
-    uploaded: Vec<IndexKey>,
+    next_part: u32,
 }
 
 impl NarthexUpload {
@@ -619,7 +619,7 @@ impl NarthexUpload {
             manifest_key,
             op_type,
             cancellation,
-            uploaded: Vec::new(),
+            next_part: 0,
         }
     }
 
@@ -627,14 +627,14 @@ impl NarthexUpload {
     pub(crate) async fn upload_closed(&mut self, path: &str) -> Result<()> {
         let mut key = self.manifest_key;
         if !path.ends_with("/manifest.json") {
-            let part = Some(self.uploaded.len() as u32);
+            let part = Some(self.next_part);
+            self.next_part += 1;
             key.file_type = match key.file_type {
                 FileType::Samples(_) => FileType::Samples(part),
                 FileType::Series(_) => FileType::Series(part),
                 _ => unreachable!(),
             };
         }
-        self.uploaded.push(key);
         let disk = self.cache.file_cache();
         disk.local_store()
             .rename(&WriteCache::narthex_stage(path), &disk.cache_file_path(key))
@@ -655,10 +655,11 @@ impl NarthexUpload {
     }
 
     pub(crate) async fn clean(&mut self) {
-        for &key in &self.uploaded {
-            self.cache.remove(key).await;
-        }
-        self.uploaded.clear();
+        self.cache
+            .file_cache()
+            .remove_narthex(self.manifest_key.region_id, self.manifest_key.file_id)
+            .await;
+        self.next_part = 0;
         if let Err(error) = self
             .remote
             .delete_with(&self.artifact_dir)

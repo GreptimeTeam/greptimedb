@@ -1329,18 +1329,6 @@ impl UncommittedSsts {
             return Ok(());
         }
 
-        if let Some(cache) = self.cache_manager.as_ref().and_then(|c| c.write_cache()) {
-            let ids: std::collections::HashSet<_> = files
-                .iter()
-                .filter_map(|(id, f)| matches!(f, UncommittedFile::Narthex).then_some(*id))
-                .collect();
-            if !ids.is_empty() {
-                cache
-                    .file_cache()
-                    .remove_narthex(self.region_id, &ids)
-                    .await;
-            }
-        }
         let mut delete_index = false;
         let mut file_ids = Vec::new();
         let mut failure = None;
@@ -1354,6 +1342,9 @@ impl UncommittedSsts {
                     delete_index |= has_index;
                 }
                 UncommittedFile::Narthex => {
+                    if let Some(cache) = self.cache_manager.as_ref().and_then(|c| c.write_cache()) {
+                        cache.file_cache().remove_narthex(self.region_id, id).await;
+                    }
                     if let Err(error) = self
                         .access_layer
                         .delete_narthex_artifact(self.region_id, id)

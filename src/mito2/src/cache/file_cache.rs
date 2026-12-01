@@ -14,7 +14,6 @@
 
 //! A cache for files.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
@@ -72,78 +71,20 @@ struct DownloadTask {
     file_size: u64,
 }
 
-type ArtifactIndex = Arc<std::sync::Mutex<HashMap<(RegionId, FileId), HashMap<FileType, usize>>>>;
-
-// Tie membership to the actual Moka value. Replacements, cancelled insertions and delayed
-// eviction callbacks may overlap, so each live registration owns one reference.
-#[derive(Debug)]
-struct ArtifactRegistration {
-    index: ArtifactIndex,
-    key: IndexKey,
-}
-
-impl Drop for ArtifactRegistration {
-    fn drop(&mut self) {
-        let mut index = self.index.lock().unwrap();
-        let artifact = (self.key.region_id, self.key.file_id);
-        let parts = index.get_mut(&artifact).unwrap();
-        let count = parts.get_mut(&self.key.file_type).unwrap();
-        *count -= 1;
-        if *count == 0 {
-            parts.remove(&self.key.file_type);
-        }
-        if parts.is_empty() {
-            index.remove(&artifact);
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-struct CachedFile {
-    value: IndexValue,
-    _registration: Option<Arc<ArtifactRegistration>>,
-}
-
 /// Inner struct for FileCache that can be used in spawned tasks.
 #[derive(Debug)]
 struct FileCacheInner {
-    artifacts: ArtifactIndex,
     /// Local store to cache files.
     local_store: ObjectStore,
     /// Index to track cached Parquet files.
-    parquet_index: Cache<IndexKey, CachedFile>,
+    parquet_index: Cache<IndexKey, IndexValue>,
     /// Index to track cached Puffin files.
-    puffin_index: Cache<IndexKey, CachedFile>,
+    puffin_index: Cache<IndexKey, IndexValue>,
 }
 
 impl FileCacheInner {
-    async fn insert(&self, key: IndexKey, value: IndexValue) {
-        let registration = matches!(key.file_type, FileType::Samples(_) | FileType::Series(_))
-            .then(|| {
-                let mut index = self.artifacts.lock().unwrap();
-                *index
-                    .entry((key.region_id, key.file_id))
-                    .or_default()
-                    .entry(key.file_type)
-                    .or_default() += 1;
-                Arc::new(ArtifactRegistration {
-                    index: self.artifacts.clone(),
-                    key,
-                })
-            });
-        self.memory_index(key.file_type)
-            .insert(
-                key,
-                CachedFile {
-                    value,
-                    _registration: registration,
-                },
-            )
-            .await;
-    }
-
     /// Returns the appropriate memory index for the given file type.
-    fn memory_index(&self, file_type: FileType) -> &Cache<IndexKey, CachedFile> {
+    fn memory_index(&self, file_type: FileType) -> &Cache<IndexKey, IndexValue> {
         match file_type {
             FileType::Parquet | FileType::Samples(_) => &self.parquet_index,
             FileType::Puffin(_) | FileType::Series(_) => &self.puffin_index,
@@ -163,7 +104,7 @@ impl FileCacheInner {
             .with_label_values(&[key.file_type.metric_label()])
             .add(value.file_size.into());
         let index = self.memory_index(key.file_type);
-        self.insert(key, value).await;
+        index.insert(key, value).await;
 
         // Since files are large items, we run the pending tasks immediately.
         index.run_pending_tasks().await;
@@ -175,6 +116,7 @@ impl FileCacheInner {
         let mut lister = self
             .local_store
             .lister_with(FILE_DIR)
+            .recursive(true)
             .await
             .context(OpenDalSnafu)?;
         // Use i64 for total_size to reduce the risk of overflow.
@@ -190,13 +132,25 @@ impl FileCacheInner {
                 continue;
             };
 
+            if entry.path() != self.cache_file_path(key) {
+                // Flat Narthex entries from the earlier layout are disposable cache copies.
+                if key.file_type.is_narthex() && entry.path() == join_path(FILE_DIR, entry.name()) {
+                    self.local_store
+                        .delete(entry.path())
+                        .await
+                        .context(OpenDalSnafu)?;
+                }
+                continue;
+            }
+
             let meta = self
                 .local_store
                 .stat(entry.path())
                 .await
                 .context(OpenDalSnafu)?;
             let file_size = meta.content_length() as u32;
-            self.insert(key, IndexValue { file_size }).await;
+            let index = self.memory_index(key.file_type);
+            index.insert(key, IndexValue { file_size }).await;
             let size = i64::from(file_size);
             total_size += size;
             total_keys += 1;
@@ -393,7 +347,6 @@ impl FileCache {
 
         // Create inner cache shared with background worker
         let inner = Arc::new(FileCacheInner {
-            artifacts: Default::default(),
             local_store,
             parquet_index,
             puffin_index,
@@ -453,13 +406,13 @@ impl FileCache {
         capacity: u64,
         ttl: Option<Duration>,
         label: &'static str,
-    ) -> Cache<IndexKey, CachedFile> {
+    ) -> Cache<IndexKey, IndexValue> {
         let cache_store = local_store;
         let mut builder = Cache::builder()
             .eviction_policy(EvictionPolicy::lru())
-            .weigher(|_key, value: &CachedFile| -> u32 {
+            .weigher(|_key, value: &IndexValue| -> u32 {
                 // We only measure space on local store.
-                value.value.file_size
+                value.file_size
             })
             .max_capacity(capacity)
             .async_eviction_listener(move |key, value, cause| {
@@ -470,13 +423,13 @@ impl FileCache {
                     if let RemovalCause::Replaced = cause {
                         // The cache is replaced by another file (maybe download again). We don't remove the same
                         // file but updates the metrics as the file is already replaced by users.
-                        CACHE_BYTES.with_label_values(&[label]).sub(value.value.file_size.into());
+                        CACHE_BYTES.with_label_values(&[label]).sub(value.file_size.into());
                         return;
                     }
 
                     match store.delete(&file_path).await {
                         Ok(()) => {
-                            CACHE_BYTES.with_label_values(&[label]).sub(value.value.file_size.into());
+                            CACHE_BYTES.with_label_values(&[label]).sub(value.file_size.into());
                         }
                         Err(e) => {
                             warn!(e; "Failed to delete cached file {} for region {}", file_path, key.region_id);
@@ -499,11 +452,7 @@ impl FileCache {
     }
 
     pub(crate) async fn get(&self, key: IndexKey) -> Option<IndexValue> {
-        self.inner
-            .memory_index(key.file_type)
-            .get(&key)
-            .await
-            .map(|entry| entry.value)
+        self.inner.memory_index(key.file_type).get(&key).await
     }
 
     /// Reads a file from the cache.
@@ -614,29 +563,31 @@ impl FileCache {
         }
     }
 
-    pub(crate) async fn remove_narthex(
-        &self,
-        region_id: RegionId,
-        files: &std::collections::HashSet<FileId>,
-    ) {
-        let keys: Vec<_> = {
-            let index = self.inner.artifacts.lock().unwrap();
-            files
-                .iter()
-                .flat_map(|id| {
-                    index
-                        .get(&(region_id, *id))
-                        .into_iter()
-                        .flat_map(move |parts| {
-                            parts
-                                .keys()
-                                .map(move |kind| IndexKey::new(region_id, *id, *kind))
-                        })
-                })
-                .collect()
-        };
-        for key in keys {
-            self.remove(key).await;
+    /// A generation UUID belongs to one artifact across both native formats. Orphan GC
+    /// can therefore remove its directory even when only the shared manifest name survives.
+    pub(crate) async fn remove_narthex(&self, region_id: RegionId, file_id: FileId) {
+        let dir = narthex_cache_dir(FILE_DIR, region_id, file_id);
+        let store = &self.inner.local_store;
+        match store.list(&dir).await {
+            Ok(entries) => {
+                // Release the weights of just the resident parts and manifest in this directory.
+                for entry in entries {
+                    if let Some(key) = parse_index_key(entry.name())
+                        && key.region_id == region_id
+                        && key.file_id == file_id
+                        && key.file_type.is_narthex()
+                    {
+                        self.inner.memory_index(key.file_type).remove(&key).await;
+                    }
+                }
+                if let Err(e) = store.delete_with(&dir).recursive(true).await {
+                    warn!(e; "Failed to delete cached Narthex directory {dir}");
+                }
+            }
+            Err(e) if e.kind() != ErrorKind::NotFound => {
+                warn!(e; "Failed to list cached Narthex directory {dir}");
+            }
+            Err(_) => {}
         }
     }
 
@@ -696,7 +647,7 @@ impl FileCache {
             // Load metadata from file cache
             let local_store = self.local_store();
             let file_path = self.inner.cache_file_path(key);
-            let file_size = index_value.value.file_size as u64;
+            let file_size = index_value.file_size as u64;
             let mut metadata_loader = MetadataLoader::new(local_store, &file_path, file_size);
             metadata_loader.with_page_index_policy(page_index_policy);
 
@@ -995,6 +946,10 @@ impl fmt::Display for FileType {
 }
 
 impl FileType {
+    fn is_narthex(self) -> bool {
+        matches!(self, Self::Samples(_) | Self::Series(_))
+    }
+
     /// Parses the file type from string.
     pub(crate) fn parse(s: &str) -> Option<FileType> {
         match s {
@@ -1028,11 +983,20 @@ pub(crate) struct IndexValue {
     pub(crate) file_size: u32,
 }
 
-/// Generates the path to the cached file.
-///
-/// The file name format is `{region_id}.{file_id}.{file_type}`
-fn cache_file_path(cache_file_dir: &str, key: IndexKey) -> String {
-    join_path(cache_file_dir, &key.to_string())
+fn narthex_cache_dir(root: &str, region_id: RegionId, file_id: FileId) -> String {
+    join_path(root, &format!("{}/{file_id}/", region_id.as_u64()))
+}
+
+/// Keep the unique basename for recovery and cleanup in the shared atomic-write directory.
+fn cache_file_path(root: &str, key: IndexKey) -> String {
+    if key.file_type.is_narthex() {
+        join_path(
+            &narthex_cache_dir(root, key.region_id, key.file_id),
+            &key.to_string(),
+        )
+    } else {
+        join_path(root, &key.to_string())
+    }
 }
 
 /// Parse index key from the file name.
@@ -1230,6 +1194,16 @@ mod tests {
             total_size += bytes.len();
         }
 
+        // Only one part of this generation is resident. Its manifest and earlier parts
+        // may have been evicted before restart.
+        let native = IndexKey::new(region_id, FileId::random(), FileType::Samples(Some(7)));
+        local_store
+            .write(&cache.cache_file_path(native), "part")
+            .await
+            .unwrap();
+        let legacy = join_path(FILE_DIR, &native.to_string());
+        local_store.write(&legacy, "obsolete").await.unwrap();
+
         // Recover the cache.
         let cache = FileCache::new(
             local_store.clone(),
@@ -1246,6 +1220,17 @@ mod tests {
                 .is_none()
         );
         cache.recover(true, None).await;
+
+        assert!(cache.contains_key(&native));
+        assert!(!local_store.exists(&legacy).await.unwrap());
+        cache.remove_narthex(region_id, native.file_id).await;
+        assert!(!cache.contains_key(&native));
+        assert!(
+            !local_store
+                .exists(&narthex_cache_dir(FILE_DIR, region_id, native.file_id))
+                .await
+                .unwrap()
+        );
 
         // Check size.
         cache.inner.parquet_index.run_pending_tasks().await;
