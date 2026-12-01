@@ -301,11 +301,6 @@ pub fn constant_series(schema: &SeriesSchema, range: GridRange, scalar: f64) -> 
     .map_err(series_error)
 }
 
-/// `pi()` over `range`.
-pub fn map_pi(schema: &SeriesSchema, range: GridRange) -> Result<Series> {
-    constant_series(schema, range, PI)
-}
-
 fn map_float_fields(
     schema: &SeriesSchema,
     series: &Series,

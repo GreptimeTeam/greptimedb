@@ -2754,7 +2754,8 @@ fn a_binary_over_a_broadcast_registers_every_node_it_runs() {
     }
     assert_eq!(count(&metrics, "root", NodeMetric::OUTPUT_BATCHES), 1);
 
-    // Five nodes of 11 names each, the peak under the partition it belongs to.
+    // Five nodes, each registering every `NodeMetric` name, the peak under the partition it
+    // belongs to.
     let mut expected: Vec<String> = Vec::new();
     for node in [
         "root",
