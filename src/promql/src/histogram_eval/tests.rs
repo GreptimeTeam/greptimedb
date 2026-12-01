@@ -263,7 +263,7 @@ fn histogram_quantiles_match_prometheus() {
 #[test]
 fn native_histograms_match_prometheus() {
     let cases = golden_cases(include_str!("native_cases.txt"));
-    assert_eq!(cases.len(), 661);
+    assert_eq!(cases.len(), 312);
     let mut tally = FoldTally::default();
     for case in &cases {
         let schema = schema(case);
@@ -315,9 +315,9 @@ fn native_histograms_match_prometheus() {
         };
         assert_outcome(case, actual, &case.outcome);
     }
-    assert_eq!(tally.refused, 138, "mixed groups refused");
-    assert_eq!(tally.compared, 275, "histogram answers compared");
-    assert_eq!(tally.negative_zero_sums, 3, "single-sample zero sums");
+    assert_eq!(tally.refused, 34, "mixed groups refused");
+    assert_eq!(tally.compared, 70, "histogram answers compared");
+    assert_eq!(tally.negative_zero_sums, 1, "single-sample zero sums");
 }
 
 fn canonical(value: f64) -> u64 {

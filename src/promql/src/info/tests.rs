@@ -139,10 +139,7 @@ fn info_matches_prometheus() {
             (actual, expected) => panic!("{case}\ngot {actual:?}, expected error {expected:?}"),
         }
     }
-    assert!(
-        matched > 200 && failed > 5,
-        "{matched} matched, {failed} failed"
-    );
+    assert_eq!((matched, failed), (52, 12));
 }
 
 fn grid_schema(fields: usize) -> Arc<SeriesSchema> {

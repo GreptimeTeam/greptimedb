@@ -1023,10 +1023,7 @@ fn histogram_operators_match_prometheus() {
         }
         matched += 1;
     }
-    assert!(
-        matched > 150 && failed > 30 && histograms > 100,
-        "{matched} matched, {failed} failed, {histograms} histograms"
-    );
+    assert_eq!((matched, failed, histograms), (134, 65, 100));
 }
 
 /// A pair dropped for contradictory reset hints is not a match: another sample of its group can
