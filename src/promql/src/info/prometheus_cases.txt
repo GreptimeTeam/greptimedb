@@ -321,6 +321,12 @@ info __name__=target_info,job=y,k8s_cluster=c1 ; 6:4103880000000000 7:4104c08000
 info __name__=target_info,instance=i1,job=y,k8s_cluster=c1 ; 0:40f86a0000000000 1:40f86a0000000000 2:40fd4c0000000000 3:40fd4c0000000000 4:40fd4c0000000000 6:4103880000000000 7:4104c08000000000 8:4104c08000000000 9:4107318000000000
 result __name__=a,job=x,version=base ; 1:4056800000000000 2:c08a6b0000000000 3:c085f40000000000 4:405a480000000000 5:405a480000000000 6:405a480000000000 8:c080e60000000000 9:40886f0000000000
 end
+case k8s_cluster false -
+expr info({__name__="a"}, {k8s_cluster=~"c.*"})
+grid 100000 10000 1
+info __name__=target_info,instance=i2,job=y,k8s_cluster=c1 ;
+info __name__=target_info,instance=i1,job=x,k8s_cluster=c1,version=v2 ;
+end
 case k8s_cluster true -
 expr info({__name__=~"a|target_info"}, {k8s_cluster=~"c1|"})
 grid 100000 10000 8

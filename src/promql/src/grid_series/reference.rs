@@ -367,7 +367,14 @@ fn parse_cases(
             }
         }
         let outcome = match block.error {
-            Some(message) => Err(message.to_string()),
+            Some(message) => {
+                assert!(
+                    results.is_empty(),
+                    "{}: an error case has results",
+                    block.header
+                );
+                Err(message.to_string())
+            }
             None => Ok(results),
         };
         cases.push(GoldenCase {

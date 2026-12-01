@@ -263,7 +263,7 @@ fn histogram_quantiles_match_prometheus() {
 #[test]
 fn native_histograms_match_prometheus() {
     let cases = golden_cases(include_str!("native_cases.txt"));
-    assert_eq!(cases.len(), 312);
+    assert_eq!(cases.len(), 313);
     let mut tally = FoldTally::default();
     for case in &cases {
         let schema = schema(case);

@@ -1942,6 +1942,9 @@ series __name__=a|instance=i1|job=z ; 0:H1/0/0/7ff0000000000000/7ff0000000000000
 series __name__=a|instance=i2|job=z ; 0:H-53/0/0/0/0/0/////3fd0000000000000
 end
 case sum
+grid 100000 10000 4
+end
+case sum
 grid 100000 10000 1
 series __name__=a|instance=i1|job=x ; 0:H-53/0/0/0/0/0/////3fd0000000000000
 series __name__=a|instance=i2|job=x ; 0:H-53/0/0/0/0/3/////3ff0000000000000,4000000000000000,4014000000000000

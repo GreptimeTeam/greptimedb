@@ -105,7 +105,7 @@ fn info_matches_prometheus() {
             (actual, expected) => panic!("{context}\ngot {actual:?}, expected error {expected:?}"),
         }
     }
-    assert_eq!((answers, errors), (52, 12));
+    assert_eq!((answers, errors), (53, 12));
 }
 
 fn grid_schema(fields: usize) -> Arc<SeriesSchema> {

@@ -122,6 +122,11 @@ pub(crate) fn cases(text: &str) -> Vec<Case> {
     blocks(text)
         .into_iter()
         .map(|block| {
+            assert!(
+                block.error.is_none(),
+                "{}: these fixtures expect no errors",
+                block.header
+            );
             let schema = Arc::new(SeriesSchema {
                 fields: vec![FieldSpec {
                     name: "value".into(),

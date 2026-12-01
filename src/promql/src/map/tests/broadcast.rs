@@ -510,7 +510,7 @@ fn parameterized_math_matches_prometheus() {
         );
         checked += 1;
     }
-    assert!(checked >= 40, "{checked}");
+    assert_eq!(checked, 41);
 }
 
 /// Parameters are read at each point of the input, whether they cover the grid or not: a point

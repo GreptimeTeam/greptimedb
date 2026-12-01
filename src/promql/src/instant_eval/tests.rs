@@ -414,7 +414,7 @@ fn timestamp_matches_prometheus() {
         assert_eq!(actual, expected, "{}", case.expr.unwrap());
         checked += 1;
     }
-    assert!(checked > 40, "{checked}");
+    assert_eq!(checked, 44);
 }
 
 /// The series `info()` reads holds the original time in milliseconds, keeps its labels, and
