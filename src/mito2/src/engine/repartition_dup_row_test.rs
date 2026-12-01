@@ -158,11 +158,10 @@ async fn apply_staging_manifest(
         .unwrap();
 }
 
-/// One shared SST, two live holders, one holder rewrites it: the merge is refused until
-/// the other holder materialises too, and only then may the halves merge - with every
-/// logical row visible exactly once inside the merged region.
+/// One shared SST, two live holders, one holder rewrites it, then the holders merge:
+/// the same logical row is visible twice inside the merged region.
 ///
-/// The gap is entirely in the storage layer, so the assertions are on a plain scan of
+/// The gap is entirely in the storage layer, so the assertion is on a plain scan of
 /// the merged region (an aggregate over every visible row), no flow/query involved.
 #[tokio::test]
 async fn test_split_shared_file_single_side_compaction_double_counts_after_merge() {
@@ -236,7 +235,6 @@ async fn test_split_shared_file_single_side_compaction_double_counts_after_merge
             new_partition_exprs: [(left, left_expr.clone()), (right, right_expr.clone())]
                 .into_iter()
                 .collect(),
-            validate_only: false,
         })
         .await
         .unwrap();
@@ -320,26 +318,7 @@ async fn test_split_shared_file_single_side_compaction_double_counts_after_merge
         "the other holder is untouched by its co-holder's compaction"
     );
 
-    // ---- Step 3: admission refuses the merge while a holder keeps an object another
-    // region created. That is the guard that stands in front of the duplicate: without
-    // it the merged region would read the original and the copy. ----
-    expect_refused_merge(&engine, right, merged, [left, right], &whole).await;
-
-    // ---- Step 4: materialise the right half as well, then the merge is admitted. ----
-    compact_region(&engine, right).await;
-    let right_after = manifest_files(&engine, right).await;
-    assert_eq!(
-        1,
-        right_after.len(),
-        "the rewrite replaces the shared input"
-    );
-    let right_copy = *right_after.iter().next().unwrap();
-    assert!(
-        !right_files.contains(&right_copy),
-        "the copy is a new file_id"
-    );
-
-    // ---- Step 5: merge both halves back into one region. ----
+    // ---- Step 3: merge both halves back into one region. ----
     engine
         .handle_request(merged, RegionRequest::Create(request.clone()))
         .await
@@ -353,7 +332,6 @@ async fn test_split_shared_file_single_side_compaction_double_counts_after_merge
                 .into_iter()
                 .collect(),
             new_partition_exprs: [(merged, whole.clone())].into_iter().collect(),
-            validate_only: false,
         })
         .await
         .unwrap();
@@ -371,22 +349,21 @@ async fn test_split_shared_file_single_side_compaction_double_counts_after_merge
 
     let merged_files = manifest_files(&engine, merged).await;
     assert_eq!(
-        HashSet::from([copy, right_copy]),
+        HashSet::from([shared, copy]),
         merged_files,
-        "each half publishes only the object it materialised; the split's original is \
-         retired on both sides"
+        "the merge only dedups by file_id, so the original and the copy both survive"
     );
 
-    // ---- Step 6: a plain read of the merged region. ----
+    // ---- Step 4: a plain read of the merged region. ----
     let expected = vec![("0".to_string(), 0.0), ("1".to_string(), 1.0)];
     let observed = scan_rows(&engine, merged).await;
     assert_eq!(
         expected,
         observed,
-        "each logical row must be visible exactly once: the merge is admitted only \
-         after both halves materialised their own copy, so no reference serves a row \
-         another one already serves: got {} rows {:?}. \
-         合并仅在两侧各自物化后才会被接纳，因此同一逻辑行不会被两个引用同时读到。",
+        "each logical row must be visible exactly once, but the merged region holds both \
+         the original SST and the single-side compaction's copy, so one logical row is \
+         visible twice (original + materialized copy): got {} rows {:?}. \
+         同一逻辑行在 merge 后的 region 内可见两次（原件 + 单侧 compaction 的实体副本）。",
         observed.len(),
         observed
     );
@@ -646,7 +623,6 @@ async fn split_region(
             ]
             .into_iter()
             .collect(),
-            validate_only: false,
         })
         .await
         .unwrap();
@@ -664,34 +640,6 @@ async fn split_region(
         )
         .await;
     }
-}
-
-/// Asserts the pre-publication check refuses a merge while `holder` keeps an object it
-/// did not create, and that the merge becomes admissible once every holder materialised.
-async fn expect_refused_merge(
-    engine: &crate::engine::MitoEngine,
-    holder: RegionId,
-    target: RegionId,
-    sources: [RegionId; 2],
-    whole_expr: &str,
-) {
-    let refused = engine
-        .remap_manifests(RemapManifestsRequest {
-            region_id: holder,
-            input_regions: sources.to_vec(),
-            region_mapping: sources
-                .iter()
-                .map(|source| (*source, vec![target]))
-                .collect(),
-            new_partition_exprs: [(target, whole_expr.to_string())].into_iter().collect(),
-            validate_only: true,
-        })
-        .await
-        .unwrap_err();
-    assert!(
-        refused.to_string().contains("did not create"),
-        "{holder} must hold no object it did not create before a merge ({whole_expr}): {refused}"
-    );
 }
 
 /// Merges `sources` into the fresh region `target`: the coordinator's half of a merge,
@@ -717,7 +665,6 @@ async fn merge_regions(
                 .map(|source| (*source, vec![target]))
                 .collect(),
             new_partition_exprs: [(target, whole_expr.to_string())].into_iter().collect(),
-            validate_only: false,
         })
         .await
         .unwrap();
@@ -739,8 +686,7 @@ async fn merge_regions(
 ///
 /// One generation is not enough: the merge publishes references whose `owned_range`s
 /// the next split narrows again, and a rewrite inside that narrower second generation
-/// can materialize a row for the second time. Each merge in the scenario is preceded by
-/// the admission check, so a generation only merges once both halves own their files. The rows are asserted as a multiset after
+/// materializes a row for the second time. The rows are asserted as a multiset after
 /// every merge, and the final manifest is checked for two references that both serve
 /// the same row.
 async fn run_two_generations(case: Gen2Compaction, suffix: &str) {
@@ -844,25 +790,11 @@ async fn run_two_generations(case: Gen2Compaction, suffix: &str) {
     );
     physical_rows.insert(copy, tags(&scan_rows(&engine, left).await));
 
-    // The right half still holds the split's object, which it did not create, so the
-    // merge is refused until it materialises as well.
-    expect_refused_merge(&engine, right, gen1, [left, right], &whole).await;
-    compact_region(&engine, right).await;
-    let right_after = manifest_files(&engine, right).await;
-    assert_eq!(
-        1,
-        right_after.len(),
-        "the rewrite replaces the shared input"
-    );
-    let right_copy = *right_after.iter().next().unwrap();
-    assert_ne!(shared, right_copy, "the copy is a new file_id");
-    physical_rows.insert(right_copy, tags(&scan_rows(&engine, right).await));
-
     merge_regions(&engine, gen1, [left, right], &whole, &request).await;
     assert_eq!(
         expected,
         scan_rows(&engine, gen1).await,
-        "generation 1: split + both halves materialised + merge must expose each row once"
+        "generation 1: split + single-side compaction + merge must expose each row once"
     );
 
     // ---- Generation 1: split the merged region again over the same cut. ----
@@ -897,7 +829,7 @@ async fn run_two_generations(case: Gen2Compaction, suffix: &str) {
     assert_eq!(
         2,
         victim_files.len(),
-        "{case:?}: the half must hold generation 1's two materialised objects"
+        "{case:?}: the half must hold the shared original and generation 1's copy"
     );
     compact_region(&engine, victim).await;
     let victim_after = manifest_files(&engine, victim).await;
@@ -918,29 +850,6 @@ async fn run_two_generations(case: Gen2Compaction, suffix: &str) {
         "{case:?}: the rewrite must keep the half's own row"
     );
 
-    // The other half still holds generation 1's objects, which it did not create, so the
-    // merge is refused until it materialises as well.
-    let other = match case {
-        Gen2Compaction::CompactedHalf => right2,
-        Gen2Compaction::OriginalHalf => left2,
-    };
-    expect_refused_merge(&engine, other, gen2, [left2, right2], &whole).await;
-    let before_other = scan_rows(&engine, other).await;
-    let other_files = manifest_files(&engine, other).await;
-    compact_region(&engine, other).await;
-    let other_after = manifest_files(&engine, other).await;
-    assert_eq!(
-        1,
-        other_after.len(),
-        "{case:?}: the rewrite replaces the half's references with one file"
-    );
-    let other_rewritten = *other_after.iter().next().unwrap();
-    assert!(
-        !other_files.contains(&other_rewritten),
-        "{case:?}: the second rewrite produces its own file_id"
-    );
-    physical_rows.insert(other_rewritten, tags(&before_other));
-
     merge_regions(&engine, gen2, [left2, right2], &whole, &request).await;
     let observed = scan_rows(&engine, gen2).await;
     let entries = manifest_entries(&engine, gen2).await;
@@ -958,10 +867,9 @@ async fn run_two_generations(case: Gen2Compaction, suffix: &str) {
     assert_no_overlapping_references(gen2, &entries, &physical_rows, &universe);
 }
 
-/// A second generation repeats split -> one-side compaction -> (refused merge) -> other
-/// side materialises -> merge on the region the first generation produced. Both choices
-/// of the first rewritten half are covered: the one holding generation 1's materialized
-/// copy, and the one holding the shared original.
+/// A second generation repeats split -> one-side compaction -> merge on the region the
+/// first generation produced. Both choices of the rewritten half are covered: the one
+/// holding generation 1's materialized copy, and the one holding the shared original.
 #[tokio::test]
 async fn test_two_generation_split_compaction_merge_does_not_duplicate() {
     run_two_generations(Gen2Compaction::CompactedHalf, "compacted-half").await;
@@ -1051,7 +959,6 @@ async fn test_respelled_domain_keeps_the_same_rows_across_a_remap() {
             input_regions: vec![source],
             region_mapping: [(source, vec![respelled])].into_iter().collect(),
             new_partition_exprs: [(respelled, millis_json.clone())].into_iter().collect(),
-            validate_only: false,
         })
         .await
         .unwrap();
@@ -1086,7 +993,6 @@ async fn test_respelled_domain_keeps_the_same_rows_across_a_remap() {
             input_regions: vec![respelled],
             region_mapping: [(respelled, vec![merged])].into_iter().collect(),
             new_partition_exprs: [(merged, whole_json.clone())].into_iter().collect(),
-            validate_only: false,
         })
         .await
         .unwrap();
