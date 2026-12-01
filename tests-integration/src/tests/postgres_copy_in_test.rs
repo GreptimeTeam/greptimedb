@@ -1169,8 +1169,11 @@ async fn test_postgres_copy_in_influxdb_payload_bound_configurable() {
         db_error.message().contains("exceeds the 1.0MiB limit"),
         "unexpected error: {error}"
     );
-    // Rejected whole: the table was never created.
-    assert!(client.simple_query("SELECT count(*) FROM m").await.is_err());
+    // The same connection is usable, and the rejected COPY never created m.
+    assert_eq!(
+        count_rows(&client, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'm'").await,
+        0
+    );
     server.shutdown().await.unwrap();
 
     let (_guard, server) = setup_pg_server_with_postgres_options(

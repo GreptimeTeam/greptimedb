@@ -601,21 +601,22 @@ impl CopyInState {
         }
     }
 
-    /// Rejects a chunk that would grow the buffered payload past
+    /// Returns the new payload size, rejecting chunks that would grow it past
     /// `max_bytes` (0: unbounded). The caller checks it BEFORE charging the
     /// chunk against the shared limiter: a chunk the bound rejects must
     /// neither wait for permits nor take memory that other requests need.
-    fn check_payload_bound(&self, chunk_bytes: u64, max_bytes: u64) -> PgWireResult<()> {
-        if max_bytes == 0 {
-            return Ok(());
-        }
-        match self.buffered_bytes().checked_add(chunk_bytes) {
-            Some(total) if total <= max_bytes => Ok(()),
-            _ => Err(bad_copy_data(format!(
+    fn check_payload_bound(&self, chunk_bytes: u64, max_bytes: u64) -> PgWireResult<u64> {
+        let total = self
+            .buffered_bytes()
+            .checked_add(chunk_bytes)
+            .ok_or_else(|| bad_copy_data("COPY FROM STDIN payload size overflow"))?;
+        if max_bytes != 0 && total > max_bytes {
+            return Err(bad_copy_data(format!(
                 "COPY FROM STDIN payload exceeds the {} limit; split the import into multiple COPY statements",
                 ReadableSize(max_bytes)
-            ))),
+            )));
         }
+        Ok(total)
     }
 
     /// Buffers a `CopyData` chunk of a table-less payload. The payload bound
@@ -1451,12 +1452,12 @@ impl CopyHandler for PostgresServerHandlerInner {
         } else if state.buffers_payload() {
             let chunk_bytes = u64::try_from(copy_data.data.len())
                 .map_err(|_| bad_copy_data("chunk too large"))?;
-            let buffered_after = state.buffered_bytes() + chunk_bytes;
             // The payload bound comes first: a chunk it rejects must not
             // wait on the limiter's Wait policy (up to its timeout) nor
             // take permits that other requests could use, and the client
             // should see the bound's error, not a memory-quota one.
-            state.check_payload_bound(chunk_bytes, self.max_copy_in_payload)?;
+            let buffered_after =
+                state.check_payload_bound(chunk_bytes, self.max_copy_in_payload)?;
             // Charge only this chunk's uncovered delta against the
             // shared budget: the limiter rounds each acquisition up to a
             // KiB, so per-chunk full charges would accumulate rounding
@@ -2148,7 +2149,7 @@ mod tests {
     fn test_payload_bound_boundary() {
         let state = influxdb_state_with(1023);
         // Filling the bound exactly is accepted ...
-        state.check_payload_bound(1, 1024).unwrap();
+        assert_eq!(state.check_payload_bound(1, 1024).unwrap(), 1024);
         // ... one byte more is not, as bad copy data (22P04) naming a
         // human-readable size rather than a raw byte count.
         let err = state.check_payload_bound(2, 1024).unwrap_err();
@@ -2179,19 +2180,24 @@ mod tests {
 
     #[test]
     fn test_payload_bound_zero_is_unbounded() {
-        influxdb_state_with(8)
-            .check_payload_bound(u64::MAX - 8, 0)
-            .unwrap();
+        assert_eq!(
+            influxdb_state_with(8)
+                .check_payload_bound(u64::MAX - 8, 0)
+                .unwrap(),
+            u64::MAX
+        );
     }
 
     #[test]
     fn test_payload_bound_size_overflow_rejected() {
         // Defensive: a size that cannot even be represented is rejected
         // rather than wrapping around into the bound.
-        assert!(
-            influxdb_state_with(8)
-                .check_payload_bound(u64::MAX, u64::MAX)
-                .is_err()
-        );
+        let state = influxdb_state_with(8);
+        for cap in [0, u64::MAX] {
+            assert_eq!(
+                state.check_payload_bound(u64::MAX, cap).unwrap_err().code(),
+                PgErrorCode::Ec22P04.code()
+            );
+        }
     }
 }
