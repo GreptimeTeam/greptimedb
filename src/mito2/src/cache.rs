@@ -677,7 +677,27 @@ impl PrefilterKey {
     }
 
     fn mem_usage(&self) -> usize {
-        self.mem_usage
+        use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+        use datafusion_expr::Expr;
+
+        let mut bytes = self.mem_usage;
+        if let Some(block) = &self.narthex_block {
+            for predicate in block.predicates.iter() {
+                predicate
+                    .apply(|node| {
+                        bytes += size_of::<Expr>()
+                            + match node {
+                                Expr::Literal(value, _) => value.size() - mem::size_of_val(value),
+                                Expr::Column(column) => column.name.capacity(),
+                                Expr::Cast(cast) => cast.field.size(),
+                                _ => 0,
+                            };
+                        Ok(TreeNodeRecursion::Continue)
+                    })
+                    .expect("size calculation is infallible");
+            }
+        }
+        bytes
     }
 }
 
@@ -700,7 +720,9 @@ fn new_prefilter_result_cache(capacity: u64) -> PrefilterResultCache {
 }
 
 fn prefilter_result_cache_weight(k: &PrefilterKey, v: &Arc<BooleanBuffer>) -> u32 {
-    (k.mem_usage() + mem::size_of::<BooleanBuffer>() + v.values().len()) as u32
+    (k.mem_usage() + mem::size_of::<BooleanBuffer>() + v.values().len())
+        .try_into()
+        .unwrap_or(u32::MAX)
 }
 
 /// Cache strategies that may only enable a subset of caches.

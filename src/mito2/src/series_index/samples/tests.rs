@@ -1110,7 +1110,7 @@ async fn group_pruning_preserves_colliding_keys_and_skips_unselected_ranges() {
     let disk = write_cache.file_cache();
     let manifest_key = IndexKey::new(
         handle.region_id(),
-        manifest.generation,
+        FileId::random(),
         FileType::Samples(None),
     );
     let FileFormat::NarthexSamples(meta) = &handle.meta_ref().format else {

@@ -1263,7 +1263,7 @@ impl RegionLoadCacheTask {
         CACHE_FILL_PENDING_FILES.add(total_files);
 
         let mut files_downloaded = 0;
-        let mut files_skipped = 0;
+        let mut files_skipped_for_capacity = 0;
 
         let mut remaining = files_to_download.into_iter();
         while let Some((index_key, file_size, _max_timestamp, path, _pin)) = remaining.next() {
@@ -1275,14 +1275,13 @@ impl RegionLoadCacheTask {
                     "Stopping index cache by state: {:?}, region: {}, current_size: {}, capacity: {}",
                     region_state, region_id, current_size, capacity
                 );
-                files_skipped += remaining.len() + 1;
                 CACHE_FILL_PENDING_FILES.sub((remaining.len() + 1) as i64);
                 break;
             }
 
             // Checks if adding this file would exceed capacity
             if file_size > capacity.saturating_sub(current_size) {
-                files_skipped += 1;
+                files_skipped_for_capacity += 1;
                 CACHE_FILL_PENDING_FILES.dec();
                 continue;
             }
@@ -1311,8 +1310,12 @@ impl RegionLoadCacheTask {
         }
 
         info!(
-            "Completed background cache fill task for region {}, total_files: {}, files_downloaded: {}, files_already_cached: {}, files_skipped: {}",
-            region_id, total_files, files_downloaded, files_already_cached, files_skipped
+            "Completed background cache fill task for region {}, total_files: {}, files_downloaded: {}, files_already_cached: {}, files_skipped_for_capacity: {}",
+            region_id,
+            total_files,
+            files_downloaded,
+            files_already_cached,
+            files_skipped_for_capacity
         );
     }
 }

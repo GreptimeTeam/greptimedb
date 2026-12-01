@@ -329,7 +329,7 @@ pub(super) struct Areas {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct Block {
+pub(crate) struct Block {
     /// Coarse `(table_id, tsid)` prefix decoded from the block's exact key.
     ///
     /// It prunes candidates but never names the owner: `(table_id, tsid)` is a hash, so two
@@ -339,12 +339,12 @@ pub(super) struct Block {
     ///
     /// Equal references mean the same exact series; a different series that collides on the
     /// identifier always carries a different reference.
-    pub key: KeyRef,
+    pub(super) key: KeyRef,
     pub min: i64,
     pub max: i64,
     pub ordinal: u64,
     pub rows: u32,
-    pub columns: Vec<Column>,
+    pub(super) columns: Vec<Column>,
 }
 /// The ordering boundary retained between pages and groups, without column descriptors.
 ///
@@ -375,7 +375,7 @@ impl BlockOrder {
     }
 
     /// The block's key reference, a location inside [`Self::group`]'s key area.
-    pub(crate) fn key(&self) -> KeyRef {
+    pub(super) fn key(&self) -> KeyRef {
         self.key
     }
 
@@ -644,7 +644,7 @@ impl Page {
     /// `areas` bounds what the page may reference: column payloads end where the key area
     /// starts, keys live in their own area, and the page area starts at `areas.metadata_start`
     /// so every child page must lie after it and before its parent.
-    pub fn decode(
+    pub(super) fn decode(
         bytes: &[u8],
         reference: &PageReference,
         depth: u32,
@@ -744,7 +744,7 @@ impl Group {
     }
 
     /// The group's three regions, as page decoding needs them.
-    pub fn areas(&self) -> Areas {
+    pub(super) fn areas(&self) -> Areas {
         Areas {
             payload_start: self.start,
             payload_end: self.payload_end,

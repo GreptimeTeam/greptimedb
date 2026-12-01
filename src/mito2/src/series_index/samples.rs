@@ -276,7 +276,7 @@ impl Part {
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct Manifest {
+struct Manifest {
     /// Resolved from the owning file, not persisted in the codec manifest.
     #[serde(skip)]
     prefix: String,

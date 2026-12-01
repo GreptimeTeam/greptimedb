@@ -204,7 +204,7 @@ impl ObjectReader {
             .context(crate::error::OpenDalSnafu)?;
         Ok(Self {
             remote,
-            refill_on_read: false,
+            refill_on_read: matches!(kind, FileType::Samples(None) | FileType::Series(None)),
             local,
             refill,
         })
