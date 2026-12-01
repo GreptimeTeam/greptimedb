@@ -599,8 +599,8 @@ async fn check_native_answers(instance: &Arc<Instance>, observer: &PlanObserver)
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// A tag column named `__name__` has no label to be read as, so the native route keeps the existing
-/// plan rather than merging the two series it tells apart.
+/// A tag column named `__name__` has no label to be read as, so the native route refuses the
+/// statement rather than merging the two series it tells apart.
 async fn check_metric_name_tag_declines(instance: &Arc<Instance>, observer: &PlanObserver) {
     let case = instant("fe_named", 0, vec![]);
     observer.take_node_names();
@@ -610,7 +610,13 @@ async fn check_metric_name_tag_declines(instance: &Arc<Instance>, observer: &Pla
         !nodes.iter().any(|node| node == "RowSeriesSourceExec"),
         "a `__name__` tag column must not reach a row source: {nodes:?}"
     );
-    assert!(answer.is_ok(), "{answer:?}");
+    let Err(error) = answer else {
+        panic!("a `__name__` tag column is refused: {answer:?}");
+    };
+    assert!(
+        error.contains("declined this expression: row_source_tag_named_metric_name"),
+        "the refusal names the tag column it cannot read: {error}"
+    );
 }
 
 fn observer_plugins() -> (Arc<PlanObserver>, Plugins) {

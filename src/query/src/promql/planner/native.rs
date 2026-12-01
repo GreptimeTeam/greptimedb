@@ -18,7 +18,8 @@
 //! when it is accepted, plans it as [`FusedSeries`] nodes over the selectors' table scans.
 //! For splittable aggregates, a `Partial` producer sends state through `SeriesRepartitionExec`
 //! to a `Final` consumer. Aggregates without mergeable state, such as `quantile`, can still be
-//! planned over segments. If the native route declines the statement, the existing planner handles it.
+//! planned over segments. A statement the native route declines is not planned at all: the offer
+//! fails with the cause the route recorded.
 //!
 //! The row output schema is the time index, then the value fields, then the tags: the same shape a
 //! `SeriesNormalize` output has. A statement that reads no data is planned as one node without a
@@ -79,7 +80,8 @@ use store_api::region_engine::RawLabelSource;
 
 use crate::parser::AliasExpr;
 use crate::promql::error::{
-    DataFusionPlanningSnafu, Result, TimeIndexNotFoundSnafu, UnsupportedExprSnafu,
+    DataFusionPlanningSnafu, NativeDeclinedSnafu, Result, TimeIndexNotFoundSnafu,
+    UnsupportedExprSnafu,
 };
 use crate::promql::native_compile::{
     InfoInput, bind_evaluated_binary, compile_selectors_with_grid, compile_statement_with_grid,
@@ -246,7 +248,7 @@ const NATIVE_DECLINE_UNRECORDED: &str = "cause_not_recorded";
 /// another, which the drop merges into one label set.
 const UNPROVED_LABELSET_CHECK_NULLABLE_KEY: &str = "nullable_key";
 
-/// Returns `None` to hand the expression to the existing planner, recording `reason`.
+/// Refuses the expression, recording `reason` as the cause the offer will fail with.
 fn declined<T>(reason: &'static str) -> Option<T> {
     NATIVE_DECLINE.with(|record| record.set(Some(reason)));
     None
@@ -516,14 +518,15 @@ impl PromPlanner {
         prom_expr: &PromExpr,
         query_engine_state: &QueryEngineState,
     ) -> Result<Option<LogicalPlan>> {
-        let alias = match prom_expr {
-            PromExpr::Extension(extension) => extension.expr.as_any().downcast_ref::<AliasExpr>(),
-            _ => None,
-        };
-        let Some(alias) = alias else {
+        let PromExpr::Extension(extension) = prom_expr else {
             return self
                 .try_plan_native_fused(prom_expr, query_engine_state)
                 .await;
+        };
+        let Some(alias) = extension.expr.as_any().downcast_ref::<AliasExpr>() else {
+            // A wrapper such as `EXPLAIN` is not a native expression: the existing planner plans it
+            // and offers what it wraps below.
+            return Ok(None);
         };
         let statement_ctx = self.ctx.clone();
         let Some(plan) = self
@@ -564,20 +567,26 @@ impl PromPlanner {
         match aliased_rows(plan, &alias.alias, &labels, &time)? {
             Some(plan) => Ok(Some(plan)),
             None => {
-                // The existing plan reports a different label set, so only it can answer in its own
-                // layout.
+                // The existing plan reports a different label set, so this route cannot publish the
+                // alias in that layout, and a statement it was offered is not planned another way.
                 self.ctx = statement_ctx;
                 let reason = "alias_labels_differ_from_existing_plan";
+                debug!("Native PromQL route declined this expression ({reason})");
                 crate::metrics::NATIVE_PROMQL_DECLINED_TOTAL
                     .with_label_values(&[reason])
                     .inc();
                 #[cfg(test)]
                 REPORTED_DECLINE.with(|reported| reported.set(Some(reason)));
-                Ok(None)
+                Err(NativeDeclinedSnafu {
+                    reason: reason.to_string(),
+                }
+                .build())
             }
         }
     }
 
+    /// Plans `prom_expr` natively, or fails with the cause it recorded; `Ok(None)` means the route
+    /// was never requested.
     pub(super) async fn try_plan_native_fused(
         &mut self,
         prom_expr: &PromExpr,
@@ -587,6 +596,8 @@ impl PromPlanner {
         if !self.native_fused {
             return Ok(None);
         }
+        // A cause recorded before this offer cannot describe it.
+        let _ = take_native_decline();
         let planned = self
             .try_plan_native(prom_expr, query_engine_state, FusedOutputFormat::PlainRows)
             .await?;
@@ -606,16 +617,16 @@ impl PromPlanner {
             }
             _ => {
                 let reason = take_native_decline().unwrap_or(NATIVE_DECLINE_UNRECORDED);
-                debug!(
-                    "Native PromQL route declined this expression ({reason}); \
-                     the existing planner answers it"
-                );
+                debug!("Native PromQL route declined this expression ({reason})");
                 crate::metrics::NATIVE_PROMQL_DECLINED_TOTAL
                     .with_label_values(&[reason])
                     .inc();
                 #[cfg(test)]
                 REPORTED_DECLINE.with(|reported| reported.set(Some(reason)));
-                Ok(None)
+                Err(NativeDeclinedSnafu {
+                    reason: reason.to_string(),
+                }
+                .build())
             }
         }
     }
@@ -682,6 +693,7 @@ impl PromPlanner {
             return Ok(None);
         };
         let saved = self.ctx.clone();
+        let _ = take_native_decline();
         let left = self
             .try_plan_native(
                 &binary.lhs,
@@ -689,10 +701,14 @@ impl PromPlanner {
                 FusedOutputFormat::SeriesFrame,
             )
             .await;
+        let left_cause = take_native_decline();
         self.ctx = saved.clone();
         let Some(NativePlanned::Frame(left)) = left? else {
-            return Ok(declined("left_operand_is_not_a_frame"));
+            return Ok(declined(
+                left_cause.unwrap_or("left_operand_is_not_a_frame"),
+            ));
         };
+        let _ = take_native_decline();
         let right = self
             .try_plan_native(
                 &binary.rhs,
@@ -700,9 +716,12 @@ impl PromPlanner {
                 FusedOutputFormat::SeriesFrame,
             )
             .await;
+        let right_cause = take_native_decline();
         self.ctx = saved;
         let Some(NativePlanned::Frame(right)) = right? else {
-            return Ok(declined("right_operand_is_not_a_frame"));
+            return Ok(declined(
+                right_cause.unwrap_or("right_operand_is_not_a_frame"),
+            ));
         };
         if left.grid.spec() != right.grid.spec() {
             return Ok(declined("operand_grids_differ"));
@@ -1754,7 +1773,7 @@ impl PromPlanner {
         };
         // With only empty inputs, the time index is the synthetic `time` column
         // (`setup_context_for_empty_metric`); a value of the same name moves it to the first free
-        // `native_time_N`. A value colliding with a tag keeps the existing plan.
+        // `native_time_N`. A value colliding with a tag cannot be declared by this layout.
         let time = if named_by_a_real_input {
             time
         } else {
@@ -1763,7 +1782,7 @@ impl PromPlanner {
                 .iter()
                 .any(|name| output_tags.iter().any(|tag| tag == name))
             {
-                return Ok(None);
+                return Ok(declined("value_column_collides_with_a_tag"));
             }
             free_time_index(&time, &value_names, &output_tags)
         };

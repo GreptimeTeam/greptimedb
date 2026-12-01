@@ -54,8 +54,8 @@ use store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME;
 use crate::dist_plan::DistPlannerOptions;
 use crate::dist_plan::region_local_node;
 use crate::error::{
-    CteColumnSchemaMismatchSnafu, PlanSqlSnafu, QueryPlanSnafu, Result, SqlSnafu,
-    UnimplementedSnafu,
+    CteColumnSchemaMismatchSnafu, NativeColumnsNotPublishableSnafu, PlanSqlSnafu, QueryPlanSnafu,
+    Result, SqlSnafu, UnimplementedSnafu,
 };
 use crate::log_query::planner::LogQueryPlanner;
 use crate::optimizer::expr_depth;
@@ -369,7 +369,7 @@ fn unwrap_dictionary(data_type: &DataType) -> &DataType {
 ///
 /// `None` says the plans admit no such pairing - the value columns differ in number or in type, a
 /// label of one plan is missing from the other, or the result does not publish exactly the existing
-/// columns - and the caller then keeps the existing plan rather than publish a column it cannot fill
+/// columns - and the caller then refuses the statement rather than publish a column it cannot fill
 /// faithfully.
 fn publish_legacy_schema(native: LogicalPlan, legacy: &LogicalPlan) -> Option<LogicalPlan> {
     let native_schema = native.schema().clone();
@@ -383,6 +383,12 @@ fn publish_legacy_schema(native: LogicalPlan, legacy: &LogicalPlan) -> Option<Lo
     }
     if publishes_columns(native_schema.as_ref(), legacy_schema.as_ref()) {
         return Some(native);
+    }
+    // A statement that reads no data publishes two columns the routes mark and name differently;
+    // that one shape is published here, and nothing wider.
+    if let Some(published) = publish_empty_time_columns(&native, legacy) {
+        return publishes_columns(published.schema().as_ref(), legacy_schema.as_ref())
+            .then_some(published);
     }
 
     let is_time_index = |field: &arrow_schema::Field| {
@@ -476,6 +482,90 @@ fn publish_legacy_schema(native: LogicalPlan, legacy: &LogicalPlan) -> Option<Lo
     // The published columns are the ones this set out to publish, or the native plan is not used at
     // all: what a CTE exposes may not change for a reason this did not predict.
     publishes_columns(plan.schema().as_ref(), legacy_schema.as_ref()).then_some(plan)
+}
+
+/// Whether `native` and `legacy` are the two columns a no-input `time()` answer publishes: a
+/// millisecond grid column marked as the time index beside one float, and the same column unmarked
+/// beside one float.
+///
+/// The marking is what tells the two apart, and nothing else here is a time column: a plan that
+/// marks its `time` on both sides is already paired by role, and one that marks neither has no grid
+/// to publish.
+fn is_empty_time_pair(native: &DFSchema, legacy: &DFSchema) -> bool {
+    let (native_fields, legacy_fields) = (native.fields(), legacy.fields());
+    if native_fields.len() != 2 || legacy_fields.len() != 2 {
+        return false;
+    }
+    let millis = DataType::Timestamp(arrow_schema::TimeUnit::Millisecond, None);
+    let marks_time_index = |field: &Arc<arrow_schema::Field>| {
+        field
+            .metadata()
+            .contains_key(datatypes::schema::TIME_INDEX_KEY)
+    };
+    marks_time_index(&native_fields[0])
+        && !marks_time_index(&legacy_fields[0])
+        && native_fields[0].data_type() == &millis
+        && legacy_fields[0].data_type() == &millis
+        && !native_fields[0].is_nullable()
+        && !legacy_fields[0].is_nullable()
+        && native_fields[1].data_type() == &DataType::Float64
+        && legacy_fields[1].data_type() == &DataType::Float64
+}
+
+/// The native plan, wrapped in the projection that publishes a no-input `time()` answer's columns.
+///
+/// A statement that reads no data is one node without a scan: the native node marks its `time` as
+/// the time index and names its value after the expression, while `EmptyMetric` publishes an
+/// unmarked millisecond `time` and the expression it planned. Both carry the same two values -
+/// `time` in milliseconds there, and `time()` as that count over a thousand in the kernel - so this
+/// maps those columns by role. It maps that one shape and no other: the native plan must be the
+/// no-input `EvalTime` node, and [`is_empty_time_pair`] must hold for the two schemas.
+fn publish_empty_time_columns(native: &LogicalPlan, legacy: &LogicalPlan) -> Option<LogicalPlan> {
+    let LogicalPlan::Extension(extension) = native else {
+        return None;
+    };
+    let fused = extension
+        .node
+        .as_any()
+        .downcast_ref::<promql::extension_plan::FusedSeries>()?;
+    if !native.inputs().is_empty()
+        || !matches!(
+            fused.tree().root().expr,
+            promql::native::plan::NativeExpr::EvalTime { date: None }
+        )
+    {
+        return None;
+    }
+    let native_schema = native.schema();
+    let legacy_schema = legacy.schema();
+    if !is_empty_time_pair(native_schema.as_ref(), legacy_schema.as_ref()) {
+        return None;
+    }
+    let (native_fields, legacy_fields) = (native_schema.fields(), legacy_schema.fields());
+    let columns = vec![
+        col(native_fields[0].name().clone()).alias(legacy_fields[0].name().clone()),
+        col(native_fields[1].name().clone()).alias(legacy_fields[1].name().clone()),
+    ];
+    // The published schema is the existing one, byte for byte: its columns and the schema metadata
+    // the empty node carries none of.
+    let published = Arc::new(
+        DFSchema::new_with_metadata(
+            legacy_schema
+                .iter()
+                .map(|(qualifier, field)| (qualifier.cloned(), Arc::clone(field)))
+                .collect(),
+            legacy_schema.metadata().clone(),
+        )
+        .ok()?,
+    );
+    Some(LogicalPlan::Projection(
+        datafusion_expr::Projection::try_new_with_schema(
+            columns,
+            Arc::new(native.clone()),
+            published,
+        )
+        .ok()?,
+    ))
 }
 
 pub struct DfLogicalPlanner {
@@ -930,8 +1020,8 @@ impl DfLogicalPlanner {
     ) -> Result<LogicalPlan> {
         let plan = self.plan_pql(eval, query_ctx.clone(), true).await?;
         if !contains_native_fused(&plan) {
-            // The route was not taken - it is off for this query, or it declined this shape - so
-            // this is the existing plan, which already publishes the existing columns.
+            // The route was not taken - it is off for this query - so this is the existing plan,
+            // which already publishes the existing columns.
             return Ok(plan);
         }
         // The existing planner refuses a selector that names no metric, so the native answer's own
@@ -943,10 +1033,23 @@ impl DfLogicalPlanner {
         // The relation's columns are SQL-visible, and this route names and orders its output its own
         // way, so its own schema cannot stand in for the existing planner's: plan the statement for
         // that schema and publish it over the native answer. A statement whose columns that
-        // projection cannot fill faithfully keeps the existing plan instead of changing the schema
-        // the relation exposes.
+        // projection cannot fill faithfully is refused: publishing the existing plan instead would
+        // answer a statement this route was asked to plan.
         let existing = self.plan_pql(eval, query_ctx, false).await?;
-        Ok(publish_legacy_schema(plan, &existing).unwrap_or(existing))
+        let native: Vec<String> = plan
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect();
+        let expected: Vec<String> = existing
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect();
+        publish_legacy_schema(plan, &existing)
+            .ok_or_else(|| NativeColumnsNotPublishableSnafu { native, expected }.build())
     }
 
     /// Convert TQL to LogicalPlan directly
@@ -2712,13 +2815,126 @@ mod tests {
         );
     }
 
-    /// A statement whose columns do not pair keeps the existing plan.
+    /// The no-input `time()` pair is the only one the narrow publication accepts.
     ///
-    /// Publishing a column this cannot fill would change what the CTE means, so a shape it cannot
-    /// map faithfully is refused instead: the caller keeps the existing plan and the CTE keeps the
-    /// columns it has always published.
+    /// The rule opens for exactly one shape: a marked millisecond grid column beside one float, on
+    /// the native side, against the same column unmarked beside one float on the existing side.
+    /// Every near miss - both sides marked, an integer value, a third column, a microsecond or a
+    /// nullable grid - stays unpublishable, which is what keeps it from publishing a relation whose
+    /// columns really do differ.
     #[test]
-    fn a_shape_with_no_faithful_column_mapping_keeps_the_existing_plan() {
+    fn only_the_no_input_time_pair_is_published_by_the_narrow_rule() {
+        use std::collections::HashMap;
+
+        use arrow_schema::Field;
+
+        let millis = || DataType::Timestamp(arrow_schema::TimeUnit::Millisecond, None);
+        let grid = |marked: bool| {
+            let field = Field::new("time", millis(), false);
+            let field = if marked {
+                field.with_metadata(HashMap::from([(
+                    datatypes::schema::TIME_INDEX_KEY.to_string(),
+                    "true".to_string(),
+                )]))
+            } else {
+                field
+            };
+            (None, Arc::new(field))
+        };
+        let value =
+            |name: &str, data_type: DataType| (None, Arc::new(Field::new(name, data_type, true)));
+        let schema = |fields: Vec<(Option<datafusion_common::TableReference>, Arc<Field>)>| {
+            Arc::new(DFSchema::new_with_metadata(fields, HashMap::new()).unwrap())
+        };
+        let native = schema(vec![grid(true), value("time()", DataType::Float64)]);
+        let legacy = schema(vec![
+            grid(false),
+            value("time / Float64(1000)", DataType::Float64),
+        ]);
+        assert!(
+            is_empty_time_pair(native.as_ref(), legacy.as_ref()),
+            "the empty `time()` pair is published"
+        );
+
+        // Both sides marking their grid is already paired by role, and neither side marking one has
+        // no grid to publish.
+        assert!(!is_empty_time_pair(
+            native.as_ref(),
+            schema(vec![
+                grid(true),
+                value("time / Float64(1000)", DataType::Float64),
+            ])
+            .as_ref()
+        ));
+        assert!(!is_empty_time_pair(
+            schema(vec![grid(false), value("time()", DataType::Float64),]).as_ref(),
+            legacy.as_ref()
+        ));
+        // A value the two routes type differently is not the same answer.
+        assert!(!is_empty_time_pair(
+            native.as_ref(),
+            schema(vec![
+                grid(false),
+                value("time / Float64(1000)", DataType::Int64)
+            ])
+            .as_ref()
+        ));
+        // A third column is a different answer, whatever its type.
+        assert!(!is_empty_time_pair(
+            native.as_ref(),
+            schema(vec![
+                grid(false),
+                value("time / Float64(1000)", DataType::Float64),
+                value("host", DataType::Utf8),
+            ])
+            .as_ref()
+        ));
+        // The grid must be the millisecond one both routes compute on, and non-null.
+        assert!(!is_empty_time_pair(
+            native.as_ref(),
+            schema(vec![
+                (
+                    None,
+                    Arc::new(Field::new(
+                        "time",
+                        DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None),
+                        false,
+                    )),
+                ),
+                value("time / Float64(1000)", DataType::Float64),
+            ])
+            .as_ref()
+        ));
+        assert!(!is_empty_time_pair(
+            Arc::new(
+                DFSchema::new_with_metadata(
+                    vec![
+                        (
+                            None,
+                            Arc::new(Field::new("time", millis(), true).with_metadata(
+                                HashMap::from([(
+                                    datatypes::schema::TIME_INDEX_KEY.to_string(),
+                                    "true".to_string(),
+                                )]),
+                            )),
+                        ),
+                        value("time()", DataType::Float64),
+                    ],
+                    HashMap::new(),
+                )
+                .unwrap(),
+            )
+            .as_ref(),
+            legacy.as_ref()
+        ));
+    }
+
+    /// A statement whose columns do not pair publishes no plan.
+    ///
+    /// Publishing a column this cannot fill would change what the CTE means, so such a shape maps
+    /// to `None` and the caller refuses the statement rather than publish another route's answer.
+    #[test]
+    fn a_shape_with_no_faithful_column_mapping_publishes_nothing() {
         // One native value column cannot fill two of the existing plan's value columns.
         let two_values = plan_publishing_marked(
             &[

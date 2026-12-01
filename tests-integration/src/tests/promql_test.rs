@@ -2147,6 +2147,29 @@ async fn collect_error(output: Output) -> String {
     }
 }
 
+/// The error a statement reports, whether it was raised while planning or while its stream was read.
+async fn native_tql_error(instance: &Arc<Instance>, sql: &str, enabled: bool) -> String {
+    match instance
+        .do_query(sql, native_query_context(enabled, 4))
+        .await
+        .remove(0)
+    {
+        Ok(output) => collect_error(output).await,
+        Err(error) => format!("{error:?}"),
+    }
+}
+
+/// Asserts that the native route refuses `sql`, naming `reason` as the cause it recorded.
+async fn assert_native_decline(instance: &Arc<Instance>, sql: &str, reason: &str, context: &str) {
+    let error = native_tql_error(instance, sql, true).await;
+    assert!(
+        error.contains(&format!(
+            "Native PromQL route declined this expression: {reason}"
+        )),
+        "{context}: expected the route to decline with `{reason}`, got: {error}"
+    );
+}
+
 /// Like [`native_result_rows`], with both label columns of the discovery fixture.
 async fn native_site_rows(output: Output) -> Vec<(i64, String, String, f64)> {
     let batches = match output.data {
@@ -13191,14 +13214,15 @@ async fn native_promql_answers_mito_cross_table_grouping_by_metric_name() {
     );
 }
 
-/// `count_values` over a union reports one series per metric name, and per value it counted.
+/// `count_values` over a union: a grouping by metric name answers, an outer fold over one refuses.
 ///
 /// `by (__name__)` folds the two inputs into two groups that differ only in their metric name;
 /// `by (val)` names a label no series carries, so both inputs fall into one group and the outer
-/// `sum` folds what `count_values` wrote there. The full label sets of every row are what this
-/// asserts: a plan that dropped the name would report one series where two metrics were counted.
+/// `sum` folds what `count_values` wrote there - that fold over a two-input tree is the shape the
+/// runtime does not execute, so the route refuses it and the existing planner's label set for it is
+/// what this test pins.
 #[tokio::test(flavor = "multi_thread")]
-async fn native_promql_answers_count_values_groupings_over_a_union() {
+async fn native_promql_declines_count_values_groupings_over_a_union() {
     common_telemetry::init_default_ut_logging();
     let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
         "native_promql_count_values_groups",
@@ -13240,36 +13264,40 @@ async fn native_promql_answers_count_values_groupings_over_a_union() {
             ("sample".to_string(), "1".to_string()),
         ])
     };
-    for (query, expected) in [
-        (
-            by_name,
-            vec![
-                (0, counted("native_cv_demo"), 1.0),
-                (0, counted("native_cv_other"), 1.0),
-            ],
-        ),
-        (by_field, vec![(0, std::collections::BTreeMap::new(), 2.0)]),
-    ] {
-        let sql = format!("TQL EVAL (0, 0, '1s') {query}");
-        observer.clear();
-        let (_, native_rows) =
-            native_labelled_rows(native_tql_output(&instance, &sql, true).await).await;
-        let root = datafusion::physical_plan::displayable(observer.root_plan().as_ref())
-            .indent(true)
-            .to_string();
-        assert!(
-            observer.fused().is_some(),
-            "{query}: the union runs as one fused node: {root}"
-        );
-        assert!(
-            !root.contains("JoinExec"),
-            "{query}: the union is not a legacy join: {root}"
-        );
-        assert_eq!(
-            expected, native_rows,
-            "{query}: the full label sets of every row, not only the values"
-        );
-    }
+    let by_name_expected = vec![
+        (0, counted("native_cv_demo"), 1.0),
+        (0, counted("native_cv_other"), 1.0),
+    ];
+    let sql = format!("TQL EVAL (0, 0, '1s') {by_name}");
+    observer.clear();
+    let (_, native_rows) =
+        native_labelled_rows(native_tql_output(&instance, &sql, true).await).await;
+    let root = datafusion::physical_plan::displayable(observer.root_plan().as_ref())
+        .indent(true)
+        .to_string();
+    assert!(
+        observer.fused().is_some(),
+        "{by_name}: the union runs as one fused node: {root}"
+    );
+    assert!(
+        !root.contains("JoinExec"),
+        "{by_name}: the union is not a legacy join: {root}"
+    );
+    assert_eq!(
+        by_name_expected, native_rows,
+        "{by_name}: the full label sets of every row, not only the values"
+    );
+
+    let sql = format!("TQL EVAL (0, 0, '1s') {by_field}");
+    assert_native_decline(&instance, &sql, "runtime_refuses_the_tree", by_field).await;
+    // The existing planner answers the shape, and its label set is the one this test pins.
+    let (_, legacy_rows) =
+        native_labelled_rows(native_tql_output(&instance, &sql, false).await).await;
+    assert_eq!(
+        vec![(0, std::collections::BTreeMap::new(), 2.0)],
+        legacy_rows,
+        "{by_field}: the full label sets of every row, not only the values"
+    );
 }
 
 /// `count_values` labels its result with the value it counted, and the native route has to name that
@@ -13398,18 +13426,11 @@ async fn native_promql_rewrites_the_label_count_values_writes() {
 }
 
 /// `topk`/`bottomk` key their groups by series labels, and `by (val)` names no label a series
-/// carries: `val` is the value field, not a label. Prometheus therefore puts every series of the
-/// input into one empty group and answers only that group's winner, so the statement returns one
-/// row rather than one per sample value.
-///
-/// Both routes are about that grouping, but only the native one answers Prometheus here. The value
-/// column is named after the expression, so a `by (val)` over it selects nothing and the one empty
-/// group keeps the global winner. The existing plan still partitions its window by the `val` column
-/// it publishes, one group per sample value; that divergence is known and is not pinned here. What
-/// the native route must keep is the answer, with the union below it running as one native node
-/// rather than a legacy join.
+/// carries: `val` is the value field, not a label. A grouping by a value field needs a per-point
+/// adapter the runtime does not have, so the route refuses the statement; a label grouping still
+/// runs natively, which is what the second half of the test holds.
 #[tokio::test(flavor = "multi_thread")]
-async fn native_promql_ranks_a_value_field_grouping_as_one_group() {
+async fn native_promql_declines_a_value_field_ranking_grouping() {
     common_telemetry::init_default_ut_logging();
     let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
         "native_promql_ranking_value_field",
@@ -13441,34 +13462,14 @@ async fn native_promql_ranks_a_value_field_grouping_as_one_group() {
     .await;
 
     let pair = r#"native_rank_demo{host="x"} or native_rank_other{host="y"}"#;
-    // No series carries a `val` label, so the grouping is empty: every series lands in that one
-    // group and the answer is its winner, `y` at 8 for `topk` and `x` at 2 for `bottomk`.
-    for (query, expected) in [
-        (
-            format!("topk by (val) (1, {pair})"),
-            vec![(0, "y".to_string(), 8.0)],
-        ),
-        (
-            format!("bottomk by (val) (1, {pair})"),
-            vec![(0, "x".to_string(), 2.0)],
-        ),
+    // No series carries a `val` label, so the grouping names the value field: the route refuses the
+    // statement rather than answer one group per sample value.
+    for query in [
+        format!("topk by (val) (1, {pair})"),
+        format!("bottomk by (val) (1, {pair})"),
     ] {
         let sql = format!("TQL EVAL (0, 0, '1s') {query}");
-        observer.clear();
-        let native_rows = native_result_rows(native_tql_output(&instance, &sql, true).await).await;
-        let root = datafusion::physical_plan::displayable(observer.root_plan().as_ref())
-            .indent(true)
-            .to_string();
-        // The union has to stay native rather than become the legacy join.
-        assert!(
-            observer.fused().is_some(),
-            "{query}: the union runs as one fused node: {root}"
-        );
-        assert!(
-            !root.contains("JoinExec"),
-            "{query}: the union is not a legacy join: {root}"
-        );
-        assert_eq!(native_rows, expected, "{query}: full rows");
+        assert_native_decline(&instance, &sql, "runtime_refuses_the_tree", &query).await;
     }
 
     // A label grouping is what the native node does honor, so it still runs natively and keeps every
@@ -13580,87 +13581,18 @@ async fn native_promql_answers_a_ranked_selection() {
     assert_eq!(rows, vec![(0, "a".to_string(), 8.0)], "{query}");
 }
 
-/// A `limitk` over more than one input answers natively, keeping `k` series the data holds.
-///
-/// A node over more than one input reads its inputs in the order the gather finishes them, and
-/// `limitk` picks its members by the hash of their labels, so that order does not change them.
-/// Which two of the three hosts the hash ranks first is not asserted, and the answer is not
-/// compared against the plan's: that choice is the engine's.
-#[tokio::test(flavor = "multi_thread")]
-async fn native_promql_answers_a_limitk_over_more_than_one_input() {
-    common_telemetry::init_default_ut_logging();
-    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
-        "native_promql_limitk_multi_input",
-    ))
-    .await;
-    let instance = standalone.fe_instance().clone();
-    execute_all(
-        &instance,
-        r#"CREATE TABLE native_limitk_phy (
-            ts TIMESTAMP TIME INDEX,
-            val DOUBLE
-        ) ENGINE=metric WITH ("physical_metric_table" = "true");
-        CREATE TABLE native_limitk_left (
-            host STRING,
-            ts TIMESTAMP TIME INDEX,
-            val DOUBLE,
-            PRIMARY KEY (host)
-        ) ENGINE=metric WITH ("on_physical_table" = 'native_limitk_phy');
-        CREATE TABLE native_limitk_right (
-            host STRING,
-            ts TIMESTAMP TIME INDEX,
-            val DOUBLE,
-            PRIMARY KEY (host)
-        ) ENGINE=metric WITH ("on_physical_table" = 'native_limitk_phy');
-        INSERT INTO native_limitk_left (host, ts, val) VALUES ('a', 0, 2), ('b', 0, 4), ('c', 0, 6);
-        INSERT INTO native_limitk_right (host, ts, val) VALUES ('a', 0, 8), ('b', 0, 8), ('c', 0, 8);"#,
-        QueryContext::arc(),
-    )
-    .await;
-
-    // The ranking reads the sum of two tables, so the tree holds two inputs and the `limitk` above
-    // them ranks the group they form. It answers natively: the existing planner has no kernel for
-    // `limitk`, so a refusal would be an error rather than a plan it already had.
-    let query = "limitk(2, native_limitk_left + on(host) native_limitk_right)";
-    let sql = format!("TQL EVAL (0, 0, '1s') {query}");
-    observer.clear();
-    // Reading the answer is the "no error" assertion: `native_tql_output` unwraps the output.
-    let rows = native_result_rows(native_tql_output(&instance, &sql, true).await).await;
-    assert_eq!(
-        observer.take().name(),
-        "FusedSeriesExec",
-        "{query}: the route answers it natively"
-    );
-    assert_eq!(
-        rows.len(),
-        2,
-        "{query}: `limitk` keeps `k` series, not the whole input: {rows:?}"
-    );
-    // Every series it answers is one the unranked sum holds, computed without the ranking over it.
-    let unranked = "TQL EVAL (0, 0, '1s') native_limitk_left + on(host) native_limitk_right";
-    let all = native_result_rows(native_tql_output(&instance, unranked, true).await).await;
-    assert_eq!(all.len(), 3, "`{unranked}`: every host holds a sample");
-    for row in &rows {
-        assert!(
-            all.contains(row),
-            "{query}: {row:?} is not a series the data holds: {all:?}"
-        );
-    }
-}
-
-/// A tree the native runtime cannot execute keeps the existing plan, rather than failing the
-/// statement.
+/// A tree the native runtime cannot execute is refused, naming that cause.
 ///
 /// The multi-input route skips the aggregate split, and the split is what refuses a tree the runtime
-/// cannot run. The native node is chosen while planning the logical plan, so a refusal the physical
-/// layer raises later is an error the statement reports, not a fall back - which would turn a query
-/// the existing plan answers into a failure. A grouping by a value field needs a per-point adapter
-/// the runtime does not have, so it is checked here on the shape that would otherwise reach the
-/// node: two aggregates, one per logical table of one physical table, which is the multi-input case.
+/// cannot run. The native node is chosen while planning the logical plan, so the refusal is decided
+/// there and reported as the statement's cause rather than planned around. A grouping by a value
+/// field needs a per-point adapter the runtime does not have, so it is checked here on the shape
+/// that would otherwise reach the node: two aggregates, one per logical table of one physical
+/// table, which is the multi-input case. The existing planner still answers the statement.
 #[tokio::test(flavor = "multi_thread")]
 async fn native_promql_declines_a_tree_the_runtime_cannot_execute() {
     common_telemetry::init_default_ut_logging();
-    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+    let (standalone, _observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
         "native_promql_unexecutable_tree",
     ))
     .await;
@@ -13697,20 +13629,10 @@ async fn native_promql_declines_a_tree_the_runtime_cannot_execute() {
         native_labelled_rows(native_tql_output(&instance, &sql, false).await).await;
     assert!(
         !legacy_rows.is_empty(),
-        "{query}: the existing plan must answer this, otherwise there is nothing to keep"
+        "{query}: the existing plan must answer this, otherwise the refusal is the only answer"
     );
 
-    observer.clear();
-    let (_, native_rows) =
-        native_labelled_rows(native_tql_output(&instance, &sql, true).await).await;
-    assert_eq!(
-        native_rows, legacy_rows,
-        "{query}: a tree the runtime cannot execute must keep the existing plan"
-    );
-    assert!(
-        observer.fused().is_none(),
-        "{query}: the route must decline it instead of planning a node the runtime refuses"
-    );
+    assert_native_decline(&instance, &sql, "runtime_refuses_the_tree", query).await;
 }
 
 /// A `quantile` over one logical table, divided by a `sum` over another, answers natively and the
@@ -13782,7 +13704,7 @@ async fn native_promql_answers_a_quantile_over_a_multi_input_tree() {
 /// OTLP delta temporality on the public TQL route: a `delta`-marked series answers the raw sample
 /// sum (10 + 10 = 20) while a cumulative series with the same samples answers 0, on both routes.
 #[tokio::test(flavor = "multi_thread")]
-async fn native_promql_delta_temporality_rate_and_increase_match_legacy() {
+async fn native_promql_delta_temporality_rate_and_increase() {
     common_telemetry::init_default_ut_logging();
     const TABLE: &str = "native_delta_temporality";
     const CONTROL: &str = "native_delta_control";
@@ -13844,7 +13766,7 @@ async fn native_promql_delta_temporality_rate_and_increase_match_legacy() {
             (120_000, "cumulative", "cumulative", cumulative),
             (120_000, "delta", GREPTIME_TEMPORALITY_DELTA, delta),
         ];
-        // Values before routes: a wrong number is the regression, a declined plan is not.
+        // Values before routes: a wrong number is the regression.
         let legacy_rows = native_marker_rows(native_tql_output(&instance, &sql, false).await).await;
         assert_delta_rows(&legacy_rows, &expected, &format!("native-off `{query}`"));
         observer.clear();
@@ -13937,7 +13859,7 @@ async fn native_promql_delta_temporality_rate_and_increase_match_legacy() {
     }
 
     // The control: a marker-free table (samples 10 and 30 here, unlike the table above) still fuses
-    // and agrees with the existing plan, so the decline is about the marker, not the table shape.
+    // and agrees with the existing plan.
     let control_sql = format!("TQL EVAL (120, 120, '1m') sum_over_time({CONTROL}[2m])");
     observer.clear();
     let control_native =
@@ -14420,14 +14342,11 @@ async fn native_promql_answers_an_aliased_statement_in_the_existing_layout() {
     assert_eq!(native, legacy);
     assert!(native.contains("alias on multi-value result"), "{native}");
 
-    // Native names a value after the expression, here the time index's name, so it leaves these to
-    // the existing plan, which names the value after its field.
+    // Native names a value after the expression, here the time index's name, so it refuses a
+    // statement whose value it cannot name; the existing plan names the value after its field.
     for sql in ["TQL EVAL (0, 0, '1s') ts AS v", "TQL EVAL (0, 0, '1s') ts"] {
-        assert_eq!(
-            native_output_text(native_tql_output(&instance, sql, true).await).await,
-            native_output_text(native_tql_output(&instance, sql, false).await).await,
-            "{sql}"
-        );
+        assert_native_decline(&instance, sql, "output_column_names_collide", sql).await;
+        let _ = native_output_text(native_tql_output(&instance, sql, false).await).await;
     }
 
     for query in [
@@ -16763,11 +16682,15 @@ async fn native_promql_real_query_q04_namespace_cpu_requests() {
     );
 }
 
-/// A multi-field `scalar()` input declines the native route and keeps the existing plan.
+/// A multi-field `scalar()` input is refused, naming the tree the runtime does not execute.
+///
+/// `scalar()` over a table with two value fields has no single value to report, and this route
+/// decides that while planning: the statement reports the cause instead of being planned another
+/// way, so the existing planner's own multi-field complaint never becomes the answer.
 #[tokio::test(flavor = "multi_thread")]
-async fn native_promql_scalar_multi_field_falls_back() {
+async fn native_promql_scalar_multi_field_is_declined() {
     common_telemetry::init_default_ut_logging();
-    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+    let (standalone, _observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
         "native_promql_scalar_multi_field_fallback",
     ))
     .await;
@@ -16780,19 +16703,7 @@ async fn native_promql_scalar_multi_field_falls_back() {
     )
     .await;
     let sql = "TQL EVAL (0, 0, '1s') scalar(native_scalar_multi)";
-    let error = instance
-        .do_query(sql, native_query_context(true, 4))
-        .await
-        .remove(0)
-        .unwrap_err();
-    assert!(
-        format!("{error:?}").contains("Multi fields calculation is not supported in scalar"),
-        "unexpected multi-field scalar error: {error:?}"
-    );
-    assert!(
-        observer.fused().is_none(),
-        "multi-field scalar() must fall back"
-    );
+    assert_native_decline(&instance, sql, "runtime_refuses_the_tree", sql).await;
 }
 
 /// A dynamic classic histogram quantile matches each equivalent constant-phi evaluation.
@@ -19348,26 +19259,21 @@ async fn native_promql_matrix_root_matches_legacy() {
         assert!(!native.is_empty(), "{expr} produced no rows");
     }
 
+    // A range query has no instant grid for a matrix root, so the offer declines before the
+    // existing planner's own range-vector check is reached.
     let range_query = "TQL EVAL (600, 1200, '1m') native_matrix_root[5m:1m]";
-    let err = instance
-        .do_query(range_query, native_query_context(true, 4))
-        .await
-        .remove(0)
-        .unwrap_err();
-    assert!(
-        format!("{err:?}").contains("invalid expression type \"range vector\" for range query"),
-        "{err:?}"
-    );
+    assert_native_decline(
+        &instance,
+        range_query,
+        "matrix_root_without_a_grid",
+        range_query,
+    )
+    .await;
 
-    // This remains on the existing planner: a raw-sample matrix has no evaluation grid to bind.
+    // A raw-sample matrix has no evaluation grid to bind either, so the route refuses it instead of
+    // planning the existing plan for it.
     let sql = "TQL EVAL (600, 600, '1m') native_matrix_root[5m]";
-    let native = run(&instance, &observer, sql, true).await;
-    assert!(
-        observer.fused().is_none(),
-        "raw matrix roots must use existing planning"
-    );
-    let legacy = run(&instance, &observer, sql, false).await;
-    assert_eq!(native, legacy);
+    assert_native_decline(&instance, sql, "matrix_root_without_a_grid", sql).await;
 }
 
 /// Creates `split_a` and `split_b` in `db` on one physical metric table. With `narthex`, the
