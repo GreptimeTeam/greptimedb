@@ -226,6 +226,11 @@ pub(crate) struct BuiltMigrationBatch {
     pub(crate) procedure: Option<ProcedureWithId>,
 }
 
+pub(crate) struct PreparedMigrationBatch {
+    pub(crate) analysis: RegionMigrationAnalysis,
+    guards: Vec<RegionMigrationProcedureGuard>,
+}
+
 impl RegionMigrationManager {
     /// Returns new [`RegionMigrationManager`]
     pub(crate) fn new(
@@ -499,62 +504,85 @@ impl RegionMigrationManager {
         })
     }
 
-    /// Splits source roles and builds their procedures without submitting them.
-    /// Leader and follower procedures share scheduling and result collection.
-    pub(crate) async fn build_batch_procedures(
+    /// Reserves the regions and classifies them using the current routes.
+    pub(crate) async fn prepare_drain_batches(
         &self,
-        context: ProcedureContext,
-        task: RegionMigrationTaskBatch,
-    ) -> Result<Vec<BuiltMigrationBatch>> {
-        if self.follower_migration_factory.is_none() {
-            return Ok(vec![self.build_batch_procedure(context, task).await?]);
-        }
-        let (leaders, mut followers) =
-            utils::split_region_migration_task(task, &self.context_factory.table_metadata_manager)
-                .await?;
-        let mut batches = Vec::new();
-        if !leaders.region_ids.is_empty() {
-            batches.push(self.build_batch_procedure(context.clone(), leaders).await?);
-        }
-        if let Some(factory) = &self.follower_migration_factory
-            && !followers.region_ids.is_empty()
-        {
-            let (migrating, mut guards) = self.extract_running_regions(&mut followers);
-            let mut analysis = utils::analyze_region_follower_migration_task(
-                &followers,
-                &self.context_factory.table_metadata_manager,
-            )
-            .await?;
-            analysis.migrating = migrating;
-            followers.region_ids.clone_from(&analysis.pending);
-            let procedure = if followers.region_ids.is_empty() {
-                None
-            } else {
-                let pending = followers.region_ids.iter().copied().collect::<HashSet<_>>();
-                guards.retain(|guard| pending.contains(&guard.region_id));
-                Some(factory.build(context, followers, guards).await?)
-            };
-            batches.push(BuiltMigrationBatch {
-                source_role: RegionRole::Follower,
-                analysis,
-                procedure,
-            });
-        }
-        Ok(batches)
+        mut task: RegionMigrationTaskBatch,
+    ) -> Result<(PreparedMigrationBatch, PreparedMigrationBatch)> {
+        let (migrating, guards) = self.extract_running_regions(&mut task);
+        let (mut leaders, followers) = utils::analyze_drain_migrations(
+            &task,
+            &self.context_factory.table_metadata_manager,
+            self.supports_follower_migration(),
+        )
+        .await?;
+        leaders.migrating = migrating;
+        let follower_ids: HashSet<_> = followers.pending.iter().copied().collect();
+        let (follower_guards, leader_guards) = guards
+            .into_iter()
+            .partition(|guard| follower_ids.contains(&guard.region_id));
+        Ok((
+            PreparedMigrationBatch {
+                analysis: leaders,
+                guards: leader_guards,
+            },
+            PreparedMigrationBatch {
+                analysis: followers,
+                guards: follower_guards,
+            },
+        ))
     }
 
-    /// Builds a batch without submitting it. The returned procedure owns the guards
-    /// of its pending regions; skipped regions are reported separately.
-    pub(crate) async fn build_batch_procedure(
+    pub(crate) async fn build_follower_batch_procedure(
         &self,
-        procedure_context: ProcedureContext,
+        context: ProcedureContext,
+        mut task: RegionMigrationTaskBatch,
+        batch: PreparedMigrationBatch,
+    ) -> Result<BuiltMigrationBatch> {
+        let PreparedMigrationBatch { analysis, guards } = batch;
+        task.region_ids.clone_from(&analysis.pending);
+        let procedure = if let Some(factory) = &self.follower_migration_factory
+            && !task.region_ids.is_empty()
+        {
+            Some(factory.build(context, task, guards).await?)
+        } else {
+            None
+        };
+        Ok(BuiltMigrationBatch {
+            source_role: RegionRole::Follower,
+            analysis,
+            procedure,
+        })
+    }
+
+    async fn build_batch_procedure(
+        &self,
+        context: ProcedureContext,
         mut task: RegionMigrationTaskBatch,
     ) -> Result<BuiltMigrationBatch> {
-        let (migrating, procedure_guards) = self.extract_running_regions(&mut task);
+        let (migrating, guards) = self.extract_running_regions(&mut task);
         let mut analysis =
             analyze_region_migration_task(&task, &self.context_factory.table_metadata_manager)
                 .await?;
         analysis.migrating = migrating;
+        self.build_leader_batch_procedure(
+            context,
+            task,
+            PreparedMigrationBatch { analysis, guards },
+        )
+        .await
+    }
+
+    pub(crate) async fn build_leader_batch_procedure(
+        &self,
+        procedure_context: ProcedureContext,
+        mut task: RegionMigrationTaskBatch,
+        batch: PreparedMigrationBatch,
+    ) -> Result<BuiltMigrationBatch> {
+        let PreparedMigrationBatch {
+            mut analysis,
+            guards: procedure_guards,
+        } = batch;
         if analysis.pending.is_empty() {
             return Ok(BuiltMigrationBatch {
                 source_role: RegionRole::Leader,
@@ -654,11 +682,7 @@ impl RegionMigrationManager {
             })?
             .context(error::RegionRouteNotFoundSnafu { region_id })?;
 
-        if region_route
-            .follower_peers
-            .iter()
-            .any(|peer| peer.id == task.from_peer.id)
-        {
+        if utils::has_peer_conflict(&region_route, task.from_peer.id) {
             let Some(factory) = &self.follower_migration_factory else {
                 return Ok(None);
             };
@@ -728,7 +752,7 @@ impl RegionMigrationManager {
         Ok(procedure_with_id)
     }
 
-    /// Submits a new region migration procedure.
+    /// Submits a migration, returning no procedure ID for a follower without a factory.
     pub async fn submit_procedure(
         &self,
         procedure_context: ProcedureContext,
@@ -820,10 +844,21 @@ mod test {
             timeout: Duration::from_secs(30),
             trigger_reason: RegionMigrationTriggerReason::Manual,
         };
-        let batches = manager
-            .build_batch_procedures(ProcedureContext::default(), task.clone())
-            .await
-            .unwrap();
+        let (leaders, followers) = manager.prepare_drain_batches(task.clone()).await.unwrap();
+        let batches = [
+            manager
+                .build_leader_batch_procedure(ProcedureContext::default(), task.clone(), leaders)
+                .await
+                .unwrap(),
+            manager
+                .build_follower_batch_procedure(
+                    ProcedureContext::default(),
+                    task.clone(),
+                    followers,
+                )
+                .await
+                .unwrap(),
+        ];
         assert_eq!(2, batches.len());
         assert_eq!(&regions[..1], batches[0].analysis.pending);
         assert_eq!(&regions[1..], batches[1].analysis.pending);
@@ -834,18 +869,10 @@ mod test {
         for id in &regions {
             assert!(manager.tracker.contains(*id));
         }
-        let skipped = manager
-            .build_batch_procedures(ProcedureContext::default(), task)
-            .await
-            .unwrap();
-        assert!(skipped.iter().all(|batch| batch.procedure.is_none()));
-        assert_eq!(
-            3,
-            skipped
-                .iter()
-                .map(|batch| batch.analysis.migrating.len())
-                .sum::<usize>()
-        );
+        let (leaders, followers) = manager.prepare_drain_batches(task).await.unwrap();
+        assert_eq!(regions, leaders.analysis.migrating);
+        assert!(leaders.analysis.pending.is_empty());
+        assert!(followers.analysis.pending.is_empty());
         drop(batches);
         for id in regions {
             assert!(!manager.tracker.contains(id));

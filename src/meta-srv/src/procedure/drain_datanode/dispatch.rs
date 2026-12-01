@@ -138,6 +138,7 @@ impl Dispatch {
         let mut failed = Vec::new();
         for &region_id in region_ids {
             if ctx.region_migration_manager.tracker().contains(region_id) {
+                ctx.volatile_ctx.deferred_regions.insert(region_id);
                 continue;
             }
             if utils::hosts_region(
@@ -151,6 +152,18 @@ impl Dispatch {
             }
         }
         Ok(failed)
+    }
+
+    async fn reconcile_build_error(
+        ctx: &mut Context,
+        error: error::Error,
+        regions: &[RegionId],
+    ) -> Result<Option<(error::Error, Vec<RegionId>)>> {
+        if ctx.persistent_ctx.strategy == DrainDatanodeStrategy::FailFast {
+            return Err(error);
+        }
+        let failed = Self::collect_failed_regions(ctx, regions).await?;
+        Ok((!failed.is_empty()).then_some((error, failed)))
     }
 
     /// Builds detached children from batches already selected by the cursor.
@@ -172,14 +185,48 @@ impl Dispatch {
         // consume work from the metadata cursor twice.
         for task in self.batches.clone() {
             let target_node_id = task.to_peer.id;
-            let region_ids = task.region_ids.clone();
-            match ctx
-                .region_migration_manager
-                .build_batch_procedures(submission_context.clone(), task)
-                .await
-            {
-                Ok(batches) => {
-                    for batch in batches {
+            let manager = ctx.region_migration_manager.clone();
+            let (leaders, followers) = match manager.prepare_drain_batches(task.clone()).await {
+                Ok(batches) => batches,
+                Err(error) => {
+                    if let Some(failure) =
+                        Self::reconcile_build_error(ctx, error, &task.region_ids).await?
+                    {
+                        failures.push(failure);
+                    }
+                    continue;
+                }
+            };
+            ctx.volatile_ctx
+                .deferred_regions
+                .extend(&leaders.analysis.migrating);
+            for (role, batch) in [
+                (RegionRole::Leader, leaders),
+                (RegionRole::Follower, followers),
+            ] {
+                let region_ids = batch.analysis.pending.clone();
+                let result = match role {
+                    RegionRole::Follower => {
+                        manager
+                            .build_follower_batch_procedure(
+                                submission_context.clone(),
+                                task.clone(),
+                                batch,
+                            )
+                            .await
+                    }
+                    _ => {
+                        manager
+                            .build_leader_batch_procedure(
+                                submission_context.clone(),
+                                task.clone(),
+                                batch,
+                            )
+                            .await
+                    }
+                };
+                match result {
+                    Ok(batch) => {
                         let result = batch.analysis;
                         // The selected datanode may have become a leader or follower.
                         // Leave those regions for the cursor to place on its next scan.
@@ -212,14 +259,12 @@ impl Dispatch {
                             children.push(child);
                         }
                     }
-                }
-                Err(e) => {
-                    if ctx.persistent_ctx.strategy == DrainDatanodeStrategy::FailFast {
-                        return Err(e);
-                    }
-                    let failed = Self::collect_failed_regions(ctx, &region_ids).await?;
-                    if !failed.is_empty() {
-                        failures.push((e, failed));
+                    Err(error) => {
+                        if let Some(failure) =
+                            Self::reconcile_build_error(ctx, error, &region_ids).await?
+                        {
+                            failures.push(failure);
+                        }
                     }
                 }
             }
@@ -318,6 +363,62 @@ mod tests {
     };
     use crate::procedure::region_migration::test_util::TestingEnv;
     use crate::procedure::region_migration::utils::RegionMigrationTaskBatch;
+
+    #[tokio::test]
+    async fn test_try_all_submits_leaders_when_follower_build_fails() {
+        use crate::procedure::region_migration::{
+            RegionFollowerMigrationProcedureFactory, RegionMigrationProcedureGuard,
+        };
+        use common_procedure::{ProcedureContext, ProcedureWithId};
+
+        struct FailingFollowerFactory;
+
+        #[async_trait::async_trait]
+        impl RegionFollowerMigrationProcedureFactory for FailingFollowerFactory {
+            async fn build(
+                &self,
+                _: ProcedureContext,
+                _: RegionMigrationTaskBatch,
+                _: Vec<RegionMigrationProcedureGuard>,
+            ) -> error::Result<ProcedureWithId> {
+                error::UnexpectedSnafu {
+                    violated: "follower build failed",
+                }
+                .fail()
+            }
+        }
+
+        let env = TestEnv::new().await;
+        let leader = RegionId::new(1024, 1);
+        let follower = RegionId::new(1024, 2);
+        env.create_table(vec![
+            leader_region(leader, 1),
+            follower_region(follower, 2, 1),
+        ])
+        .await;
+        let mut ctx = env.context(new_persistent_context(
+            Some(3),
+            DrainDatanodeStrategy::TryAll,
+        ));
+        ctx.region_migration_manager = Arc::new(
+            RegionMigrationManager::new(env.procedure_manager().clone(), env.env.context_factory())
+                .with_follower_migration_factory(Arc::new(FailingFollowerFactory)),
+        );
+        let mut dispatch = Dispatch::new(vec![RegionMigrationTaskBatch {
+            region_ids: vec![leader, follower],
+            from_peer: Peer::empty(1),
+            to_peer: Peer::empty(3),
+            timeout: Duration::from_secs(10),
+            trigger_reason: RegionMigrationTriggerReason::Manual,
+        }]);
+        let children = dispatch
+            .dispatch_migrations(&mut ctx, &TestingEnv::procedure_context())
+            .await
+            .unwrap();
+        assert_eq!(1, children.len());
+        assert_eq!(vec![leader], dispatch.inflight_subprocedures[0].region_ids);
+        assert_eq!(vec![follower], ctx.volatile_ctx.failed_regions);
+    }
 
     #[tokio::test]
     async fn test_drain_mixed_roles_builds_detached_children() {

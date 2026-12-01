@@ -223,49 +223,26 @@ pub async fn analyze_region_migration_task(
     .await
 }
 
-/// Checks that the source is a follower and the destination is free for each region.
-pub(crate) async fn analyze_region_follower_migration_task(
+/// Classifies leader and follower migrations from the same table route snapshot.
+pub(crate) async fn analyze_drain_migrations(
     task: &RegionMigrationTaskBatch,
     metadata: &TableMetadataManagerRef,
-) -> Result<RegionMigrationAnalysis> {
-    analyze_region_migration_task_with(task, metadata, |result, route| {
-        if !route
-            .follower_peers
-            .iter()
-            .any(|peer| peer.id == task.from_peer.id)
-        {
-            result.leader_changed.push(route.region.id);
-        } else if datanode_hosts_region(route, task.to_peer.id) {
-            result.peer_conflict.push(route.region.id);
+    include_followers: bool,
+) -> Result<(RegionMigrationAnalysis, RegionMigrationAnalysis)> {
+    let mut followers = RegionMigrationAnalysis::default();
+    let leaders = analyze_region_migration_task_with(task, metadata, |leaders, route| {
+        if include_followers && has_peer_conflict(route, task.from_peer.id) {
+            if datanode_hosts_region(route, task.to_peer.id) {
+                followers.peer_conflict.push(route.region.id);
+            } else {
+                followers.pending.push(route.region.id);
+            }
+            Ok(())
         } else {
-            result.pending.push(route.region.id);
+            update_result_with_region_route(leaders, route, task.from_peer.id, task.to_peer.id)
         }
-        Ok(())
-    })
-    .await
-}
-
-/// Separates follower regions while leaving missing routes for normal batch reconciliation.
-pub(crate) async fn split_region_migration_task(
-    task: RegionMigrationTaskBatch,
-    metadata: &TableMetadataManagerRef,
-) -> Result<(RegionMigrationTaskBatch, RegionMigrationTaskBatch)> {
-    let mut follower_ids = HashSet::new();
-    analyze_region_migration_task_with(&task, metadata, |_, route| {
-        if route
-            .follower_peers
-            .iter()
-            .any(|peer| peer.id == task.from_peer.id)
-        {
-            follower_ids.insert(route.region.id);
-        }
-        Ok(())
     })
     .await?;
-    let mut followers = task.clone();
-    followers.region_ids.retain(|id| follower_ids.contains(id));
-    let mut leaders = task;
-    leaders.region_ids.retain(|id| !follower_ids.contains(id));
     Ok((leaders, followers))
 }
 

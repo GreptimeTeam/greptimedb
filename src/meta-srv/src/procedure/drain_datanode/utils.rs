@@ -93,7 +93,6 @@ pub(crate) async fn select_migration_target(
         .await?
         .into_iter()
         .map(|datanode| datanode.peer)
-        .filter(|peer| peer.id != node_id)
         .filter(|peer| target_node_id.is_none_or(|target| peer.id == target))
         .filter(|peer| !migration_utils::datanode_hosts_region(route, peer.id))
         .min_by_key(|peer| peer.id);

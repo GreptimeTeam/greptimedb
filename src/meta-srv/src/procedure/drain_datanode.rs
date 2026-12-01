@@ -23,6 +23,7 @@ pub(crate) mod utils;
 mod test_util;
 
 use std::any::Any;
+use std::collections::HashSet;
 use std::fmt::Debug;
 use std::time::Duration;
 
@@ -103,12 +104,13 @@ pub struct SubprocedureMeta {
 ///
 /// It is not persisted: a restart begins a fresh scan. Scans are bounded by
 /// [`MAX_RESCAN_ROUNDS`] per run and rediscover regions still hosted by
-/// the drained datanode. Recovered migrations own their
-/// lifecycle and may finish after this drain procedure ends.
+/// the drained datanode.
 #[derive(Debug, Default)]
 pub struct VolatileContext {
     /// Paused metadata scan; dropped and rebuilt after a metadata read error.
     pub(crate) scan: Option<utils::scan::RegionScan>,
+    /// Regions to revisit after another migration releases its guard.
+    pub(crate) deferred_regions: HashSet<RegionId>,
     /// Number of followers seen in the current scan.
     pub follower_count: usize,
     /// Leader regions confirmed to have left the source.
@@ -563,11 +565,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_drain_datanode_recovered_migration_outlives_parent() {
+    async fn test_drain_datanode_waits_for_recovered_migration() {
         let env = TestEnv::new().await;
         let region_id = RegionId::new(1024, 1);
         env.create_table(vec![leader_region(region_id, 1)]).await;
-        assert_recovered_migration_outlives_parent(env, vec![region_id]).await;
+        assert_drain_waits_for_recovered_migration(env, vec![region_id]).await;
     }
 
     #[tokio::test]
@@ -575,10 +577,10 @@ mod tests {
         let env = TestEnv::new().await;
         create_kafka_table(&env, 1024, 3, 1).await;
         let regions = (0..3).map(|i| RegionId::new(1024, i)).collect();
-        assert_recovered_migration_outlives_parent(env, regions).await;
+        assert_drain_waits_for_recovered_migration(env, regions).await;
     }
 
-    async fn assert_recovered_migration_outlives_parent(
+    async fn assert_drain_waits_for_recovered_migration(
         mut env: TestEnv,
         region_ids: Vec<RegionId>,
     ) {
@@ -659,7 +661,7 @@ mod tests {
                 .all(|id| !env.region_migration_manager.tracker().contains(*id))
         );
 
-        // Queue mailbox requests without replying until the recovered parent has ended.
+        // Queue mailbox requests without replying until recovery has registered the child.
         let mailbox_ctx = env.env.mailbox_context();
         let mut receivers = Vec::new();
         for node_id in [1, 2] {
@@ -674,11 +676,6 @@ mod tests {
         let drain_manager = env.drain_manager();
         drain_manager.try_start().unwrap();
         env.procedure_manager().start().await.unwrap();
-        assert!(
-            wait_for_terminal_state(env.procedure_manager(), parent_id)
-                .await
-                .is_done()
-        );
         assert!(
             region_ids
                 .iter()
@@ -706,6 +703,11 @@ mod tests {
         }
         assert!(
             wait_for_terminal_state(env.procedure_manager(), child_id)
+                .await
+                .is_done()
+        );
+        assert!(
+            wait_for_terminal_state(env.procedure_manager(), parent_id)
                 .await
                 .is_done()
         );

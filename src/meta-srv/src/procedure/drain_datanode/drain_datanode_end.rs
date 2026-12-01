@@ -54,6 +54,14 @@ impl State for DrainDatanodeEnd {
             .fail();
         }
 
+        if ctx.volatile_ctx.follower_count > 0
+            && !ctx.region_migration_manager.supports_follower_migration()
+        {
+            info!(
+                "Skipped {} follower regions in the final scan of datanode {}",
+                ctx.volatile_ctx.follower_count, node_id
+            );
+        }
         info!(
             "Drained datanode {}, migrated leader regions: {}, migrated follower regions: {}",
             node_id, ctx.volatile_ctx.migrated_leaders, ctx.volatile_ctx.migrated_followers
