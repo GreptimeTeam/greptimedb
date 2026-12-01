@@ -1234,6 +1234,23 @@ async fn test_query_prepared() -> Result<()> {
         assert_eq!(rows.len(), 1, "LIMIT 1 should return 1 row");
     }
 
+    // Binary-protocol integer params outside the column type fail instead of wrapping.
+    for (query, value) in [
+        (
+            "SELECT int8s FROM all_datatypes WHERE int8s = ?",
+            mysql_async::Value::Int(200),
+        ),
+        (
+            "SELECT uint64s FROM all_datatypes WHERE uint64s = ?",
+            mysql_async::Value::Int(-1),
+        ),
+    ] {
+        let stmt = connection.prep(query).await.unwrap();
+        let result: std::result::Result<Vec<Row>, _> = connection.exec(stmt, vec![value]).await;
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("out of range"), "{error}");
+    }
+
     // Untyped placeholders should still be advertised in the MySQL prepare
     // response. This used to fail on the client side because the server
     // reported 0 parameters for `SELECT ?`.
