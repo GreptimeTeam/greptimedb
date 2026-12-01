@@ -621,6 +621,29 @@ fn timestamp_instant_rejects_negative_lookback() {
     assert_eq!(pool.reserved(), 0);
 }
 
+/// Prometheus answers an `@`-anchored `predict_linear` horizon past `i64` with an empty matrix: the
+/// anchored window reads the epoch, and the source holds no sample there.
+#[test]
+fn an_anchored_predict_linear_past_i64_answers_an_empty_matrix() {
+    let far = grid(5_000_000_000_000_000_000, 5_000, 3);
+    let mut root = window_with(
+        input(),
+        RangeFunction::PredictLinear(60.0),
+        60_000,
+        None,
+        Arc::clone(&far),
+    );
+    let NativeExpr::Window { op, .. } = &mut root.expr else {
+        unreachable!();
+    };
+    op.window.anchor_ms = Some(0);
+    let tree = NativeTree::try_new(root).unwrap();
+    let pool = pool();
+    let mut execution = executor(&tree, Arc::clone(&pool));
+    assert!(run(&mut execution).is_empty());
+    assert_eq!(pool.reserved(), 0);
+}
+
 fn merge(inner: NativeNode) -> NativeNode {
     let output = inner.output.clone();
     NativeNode {
@@ -6290,6 +6313,7 @@ fn instant_candidate_span_covers_native_selection_at_boundaries() {
         };
         let mut runtime = InstantRuntime::try_new(
             &schema,
+            &schema,
             &selection,
             crate::raw_time::RawTimeUnit::Millisecond,
         )
@@ -6396,6 +6420,7 @@ fn zero_lookback_does_not_select_a_sub_millisecond_sample_before_the_instant() {
                     output_grid: grid(instant, 1_000, 1),
                 };
                 let mut runtime = InstantRuntime::try_new(
+                    &schema,
                     &schema,
                     &selection,
                     crate::raw_time::RawTimeUnit::Microsecond,

@@ -65,7 +65,7 @@ use rskafka::client::{Client, ClientBuilder};
 use rskafka::record::Record;
 use rstest_reuse::template;
 use store_api::ManifestVersion;
-use store_api::logstore::LogStore;
+use store_api::logstore::{EntryId, LogStore};
 use store_api::metadata::{ColumnMetadata, RegionMetadataRef};
 use store_api::region_engine::{RegionEngine, RegionRole};
 use store_api::region_request::{
@@ -82,10 +82,12 @@ use crate::engine::listener::EventListenerRef;
 use crate::engine::{MITO_ENGINE_NAME, MitoEngine};
 use crate::error::Result;
 use crate::flush::{WriteBufferManager, WriteBufferManagerRef};
-use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
+use crate::manifest::action::{
+    PendingTail, RegionEdit, RegionMetaAction, RegionMetaActionList, UptoKind, WalRecoveryEdit,
+};
 use crate::manifest::manager::{RegionManifestManager, RegionManifestOptions};
 use crate::manifest::storage::{
-    LAST_CHECKPOINT_FILE, delta_file, is_checkpoint_file, is_delta_file,
+    LAST_CHECKPOINT_FILE, delta_file, gen_path, is_checkpoint_file, is_delta_file, manifest_dir,
 };
 use crate::read::{Batch, BatchBuilder};
 use crate::region::opener::{PartitionExprFetcher, PartitionExprFetcherRef};
@@ -96,6 +98,52 @@ use crate::sst::index::intermediate::IntermediateManager;
 use crate::sst::index::puffin_manager::PuffinManagerFactory;
 use crate::time_provider::{StdTimeProvider, TimeProviderRef};
 use crate::worker::WorkerGroup;
+
+/// Stores `bytes` as manifest version `version` of the region, as another writer would.
+pub async fn publish_delta(store: &ObjectStore, region_dir: &str, version: u64, bytes: Vec<u8>) {
+    let path = gen_path(
+        &manifest_dir(region_dir),
+        &delta_file(version),
+        CompressionType::Gzip,
+    );
+    store.write(&path, bytes).await.unwrap();
+}
+
+/// Encodes `action_list` as the content of a manifest delta.
+pub async fn encode_delta(action_list: RegionMetaActionList) -> Vec<u8> {
+    CompressionType::Gzip
+        .encode(&action_list.encode().unwrap()[..])
+        .await
+        .unwrap()
+}
+
+/// Returns a pending tail of node `node_id` whose upper bound a source reported.
+pub fn tail(node_id: u64, after: EntryId, upto: EntryId) -> PendingTail {
+    PendingTail {
+        node_id,
+        after,
+        upto,
+        upto_kind: UptoKind::Reported,
+    }
+}
+
+/// Returns an edit that replaces the pending tails of a region with `pending_tails`.
+pub fn pending_tails_edit(pending_tails: Vec<PendingTail>) -> RegionEdit {
+    RegionEdit {
+        files_to_add: vec![],
+        files_to_remove: vec![],
+        timestamp_ms: None,
+        compaction_time_window: None,
+        flushed_entry_id: None,
+        flushed_sequence: None,
+        committed_sequence: None,
+        wal_recovery: WalRecoveryEdit {
+            pending_tails: Some(pending_tails),
+            handoff_floor: None,
+        },
+        ..Default::default()
+    }
+}
 
 /// Returns a manifest action list with one empty edit.
 pub(crate) fn nop_action() -> RegionMetaActionList {

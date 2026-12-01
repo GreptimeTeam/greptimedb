@@ -141,32 +141,33 @@ pub trait PromStoreProtocolHandler {
     /// Writes exemplars using table identities captured while preparing the source metrics.
     async fn write_exemplars_with_sources(
         &self,
-        request: RowInsertRequests,
+        exemplars: operator::insert::ExemplarBatch,
         ctx: QueryContextRef,
         _sources: &[TableInfoRef],
     ) -> Result<Output> {
-        self.write_exemplars_prepared(request, ctx).await
-    }
-
-    /// Authorizes source series, including inputs with no metric samples.
-    async fn check_exemplar_sources(
-        &self,
-        _sources: &std::collections::BTreeSet<String>,
-        _ctx: QueryContextRef,
-    ) -> Result<()> {
-        crate::error::NotSupportedSnafu {
-            feat: "exemplar source authorization",
-        }
-        .fail()
+        self.write_exemplars_prepared(exemplars, ctx).await
     }
 
     async fn write_exemplars_prepared(
         &self,
-        _request: RowInsertRequests,
+        _exemplars: operator::insert::ExemplarBatch,
         _ctx: QueryContextRef,
     ) -> Result<Output> {
         crate::error::NotSupportedSnafu {
             feat: "exemplar ingestion",
+        }
+        .fail()
+    }
+
+    /// Runs routing hooks and authorizes both the exemplar destination and source metric tables.
+    /// Handlers that accept exemplars must override this; [`Self::pre_write`] only sees metric rows.
+    async fn pre_write_exemplars(
+        &self,
+        _exemplars: &operator::insert::ExemplarBatch,
+        _ctx: QueryContextRef,
+    ) -> Result<()> {
+        crate::error::NotSupportedSnafu {
+            feat: "exemplar destination preflight",
         }
         .fail()
     }

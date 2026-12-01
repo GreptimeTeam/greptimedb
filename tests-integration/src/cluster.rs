@@ -259,6 +259,7 @@ pub struct GreptimeDbClusterBuilder {
     store_config: Option<ObjectStoreConfig>,
     store_providers: Option<Vec<StorageType>>,
     datanodes: Option<u32>,
+    mito_config: Option<mito2::config::MitoConfig>,
     datanode_wal_config: DatanodeWalConfig,
     metasrv_wal_config: MetasrvWalConfig,
     datanode_gc_config: GcConfig,
@@ -268,7 +269,7 @@ pub struct GreptimeDbClusterBuilder {
     shared_home_dir: Option<Arc<TempDir>>,
     meta_selector: Option<SelectorRef>,
     plugins: Plugins,
-    frontend_plugins: Plugins,
+    frontend_plugins: Option<Plugins>,
     datanode_plugins: Arc<dyn Fn(DatanodeId) -> Plugins + Send + Sync>,
     local_file_access: LocalFileAccess,
     event_recorder_options: EventRecorderOptions,
@@ -302,6 +303,7 @@ impl GreptimeDbClusterBuilder {
             store_config: None,
             store_providers: None,
             datanodes: None,
+            mito_config: None,
             datanode_wal_config: DatanodeWalConfig::default(),
             metasrv_wal_config: MetasrvWalConfig::default(),
             datanode_gc_config: GcConfig::default(),
@@ -311,7 +313,7 @@ impl GreptimeDbClusterBuilder {
             shared_home_dir: None,
             meta_selector: None,
             plugins: Plugins::default(),
-            frontend_plugins: Plugins::default(),
+            frontend_plugins: None,
             datanode_plugins: Arc::new(|_| Plugins::default()),
             local_file_access: LocalFileAccess::default(),
             event_recorder_options: EventRecorderOptions::default(),
@@ -336,6 +338,12 @@ impl GreptimeDbClusterBuilder {
     #[must_use]
     pub fn with_datanodes(mut self, datanodes: u32) -> Self {
         self.datanodes = Some(datanodes);
+        self
+    }
+
+    /// Overrides the Mito config of each datanode in the test cluster.
+    pub fn with_mito_config(mut self, config: mito2::config::MitoConfig) -> Self {
+        self.mito_config = Some(config);
         self
     }
 
@@ -404,10 +412,11 @@ impl GreptimeDbClusterBuilder {
         self
     }
 
-    /// Plugins installed on the frontend instance only.
+    /// Plugins installed on the frontend instance only. The frontend builder registers its
+    /// own components into this shared map, so a cluster built with it cannot be rebuilt.
     #[must_use]
     pub fn with_frontend_plugins(mut self, plugins: Plugins) -> Self {
-        self.frontend_plugins = plugins;
+        self.frontend_plugins = Some(plugins);
         self
     }
 
@@ -636,6 +645,13 @@ impl GreptimeDbClusterBuilder {
 
                 opts
             };
+            if let Some(config) = &self.mito_config {
+                for engine in &mut opts.region_engine {
+                    if let datanode::config::RegionEngineConfig::Mito(mito) = engine {
+                        *mito = config.clone();
+                    }
+                }
+            }
             // Shared object storage must not make datanodes share a local WAL.
             if self.shared_home_dir.is_some()
                 && let DatanodeWalConfig::RaftEngine(config) = &mut opts.wal
@@ -781,7 +797,7 @@ impl GreptimeDbClusterBuilder {
 
         let fe_opts = self.build_frontend_options();
 
-        let instance = FrontendBuilder::new(
+        let mut builder = FrontendBuilder::new(
             fe_opts.clone(),
             cached_meta_backend.clone(),
             cache_registry.clone(),
@@ -791,11 +807,11 @@ impl GreptimeDbClusterBuilder {
             fe_opts.create_process_manager(None),
         )
         .with_local_file_access(self.local_file_access.clone())
-        .with_plugin(self.frontend_plugins.clone())
-        .with_local_cache_invalidator(cache_registry)
-        .try_build()
-        .await
-        .unwrap();
+        .with_local_cache_invalidator(cache_registry);
+        if let Some(plugins) = &self.frontend_plugins {
+            builder = builder.with_plugin(plugins.clone());
+        }
+        let instance = builder.try_build().await.unwrap();
 
         let heartbeat_task = create_heartbeat_task(&fe_opts, meta_client, &instance);
 

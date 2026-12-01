@@ -28,8 +28,10 @@
 //! histogram ordered as its struct. A field that is null on every such row stays null. The rule
 //! only depends on the rows, not on the files or the order they were read in.
 
+use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::fmt::{self, Formatter};
+use std::ops::Range;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -40,10 +42,10 @@ use common_query::series_frame::{
     PendingBatching, pack_raw_series_with, raw_series_frame_schema_with_ordering,
 };
 use datafusion::arrow::array::{
-    Array, ArrayRef, AsArray, Int64Array, StringArray, UInt32Array, make_comparator,
+    Array, ArrayRef, AsArray, DynComparator, Int64Array, StringArray, UInt32Array, make_comparator,
 };
 use datafusion::arrow::buffer::Buffer;
-use datafusion::arrow::compute::{cast, concat_batches, take};
+use datafusion::arrow::compute::{cast, concat_batches, take, take_record_batch};
 use datafusion::arrow::datatypes::{DataType, Float64Type, Int64Type, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::tree_node::TreeNodeRecursion;
@@ -580,14 +582,20 @@ impl RowSeriesStream {
                 }
             })
             .collect::<DataFusionResult<Vec<ArrayRef>>>()?;
-        let order = SortOptions {
-            descending: false,
-            nulls_first: false,
-        };
         let comparators = fields
             .iter()
-            .map(|field| make_comparator(field.as_ref(), field.as_ref(), order))
-            .collect::<Result<Vec<_>, _>>()?;
+            .map(duplicate_order)
+            .collect::<DataFusionResult<Vec<_>>>()?;
+        // Nulls sort last, so the lowest row is a null only when every row is.
+        let lowest = |compare: &DynComparator, rows: Range<usize>| {
+            (rows.start + 1..rows.end).fold(rows.start, |lowest, candidate| {
+                if compare(candidate, lowest).is_lt() {
+                    candidate
+                } else {
+                    lowest
+                }
+            })
+        };
         let same_sample = |left: usize, right: usize| {
             time.value(left) == time.value(right)
                 && tags.iter().all(|tag| tag.value(left) == tag.value(right))
@@ -634,20 +642,20 @@ impl RowSeriesStream {
             }
             kept.push(row as u32);
             for (compare, picked) in comparators.iter().zip(field_rows.iter_mut()) {
-                // Nulls sort last, so the lowest row is a null only when every row is.
-                let lowest = (row + 1..run_end).fold(row, |lowest, candidate| {
-                    if compare(candidate, lowest).is_lt() {
-                        candidate
-                    } else {
-                        lowest
-                    }
-                });
-                picked.push(lowest as u32);
+                picked.push(lowest(compare, row..run_end) as u32);
             }
             row = run_end;
         }
         if end < rows {
-            self.tail = Some(batch.slice(end, rows - end));
+            // Only a field's lowest row can still win, so a run spanning many batches holds back at
+            // most one row per field.
+            let mut winners = comparators
+                .iter()
+                .map(|compare| lowest(compare, end..rows) as u32)
+                .collect::<Vec<_>>();
+            winners.sort_unstable();
+            winners.dedup();
+            self.tail = Some(take_record_batch(&batch, &UInt32Array::from(winners))?);
         }
         self.publish(&kept, &field_rows, &time, &fields)
     }
@@ -709,6 +717,35 @@ impl RowSeriesStream {
             self.ready.push_back(last);
         }
     }
+}
+
+/// Orders one field's rows for the duplicate rule: nulls last, NaN of either sign above every
+/// number. Arrow's float comparator uses `total_cmp`, which puts a negative NaN below the numbers.
+fn duplicate_order(field: &ArrayRef) -> DataFusionResult<DynComparator> {
+    let Some(values) = field.as_primitive_opt::<Float64Type>() else {
+        let order = SortOptions {
+            descending: false,
+            nulls_first: false,
+        };
+        return Ok(make_comparator(field.as_ref(), field.as_ref(), order)?);
+    };
+    let values = values.clone();
+    Ok(Box::new(move |left, right| {
+        match (values.is_null(left), values.is_null(right)) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            (false, false) => {
+                let (left, right) = (values.value(left), values.value(right));
+                match (left.is_nan(), right.is_nan()) {
+                    (false, false) => left.total_cmp(&right),
+                    // By bits, so which NaN is kept does not depend on the row order.
+                    (true, true) => left.to_bits().cmp(&right.to_bits()),
+                    (left_nan, right_nan) => left_nan.cmp(&right_nan),
+                }
+            }
+        }
+    }))
 }
 
 fn boxed(error: DataFusionError) -> BoxedError {
@@ -908,6 +945,53 @@ mod tests {
                 ),
                 (host("b"), vec![1], vec![vec![Some(5.0)]], false),
                 (host("b"), vec![2], vec![vec![Some(6.0)]], true),
+            ]
+        );
+    }
+
+    /// A run held back across batches keeps each field's lowest row, which can be two rows.
+    #[tokio::test]
+    async fn a_run_across_batches_keeps_every_fields_lowest_row() {
+        let chunks = cut(
+            2,
+            vec![
+                vec![
+                    ("a", 1, vec![Some(1.0), Some(9.0)]),
+                    ("a", 1, vec![Some(5.0), Some(2.0)]),
+                ],
+                vec![("a", 1, vec![Some(3.0), Some(4.0)])],
+                vec![("a", 1, vec![Some(2.0), None])],
+            ],
+        )
+        .await;
+        assert_eq!(
+            chunks,
+            vec![(
+                host("a"),
+                vec![1],
+                vec![vec![Some(1.0)], vec![Some(2.0)]],
+                true
+            )]
+        );
+    }
+
+    /// A NaN of either sign sorts above every number.
+    #[tokio::test]
+    async fn duplicated_timestamps_rank_nan_of_either_sign_above_numbers() {
+        let chunks = cut(
+            1,
+            vec![
+                vec![("a", 1, vec![Some(-f64::NAN)])],
+                vec![("a", 1, vec![Some(3.0)]), ("a", 2, vec![Some(f64::NAN)])],
+                vec![("a", 2, vec![Some(-f64::NAN)]), ("a", 2, vec![Some(1.0)])],
+            ],
+        )
+        .await;
+        assert_eq!(
+            chunks,
+            vec![
+                (host("a"), vec![1], vec![vec![Some(3.0)]], false),
+                (host("a"), vec![2], vec![vec![Some(1.0)]], true),
             ]
         );
     }

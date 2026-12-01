@@ -18,9 +18,9 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::sync::Arc;
 
-use datatypes::arrow::array::{Array, BinaryArray};
+use datatypes::arrow::array::{Array, BinaryArray, DictionaryArray};
 use datatypes::arrow::compute::{cast, max, min};
-use datatypes::arrow::datatypes::DataType;
+use datatypes::arrow::datatypes::{DataType, UInt32Type};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use snafu::ResultExt;
@@ -30,10 +30,9 @@ use store_api::storage::FileId;
 use crate::access_layer::SstInfoArray;
 use crate::access_layer::{AccessLayer, SstWriteRequest};
 use crate::error::{ComputeArrowSnafu, InvalidRecordBatchSnafu, Result};
-use crate::series_index::artifact::SamplesFileHandle;
 use crate::series_index::columnar::reader::ColumnarReader;
 use crate::series_index::columnar::{ColumnarSeriesFormat, invalid, require};
-use crate::series_index::format::{FormatWriter, SamplesFormat, SamplesFormatReader};
+use crate::series_index::format::{FormatWriter, SamplesFormatReader};
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::samples::ColumnarSamplesFormat;
 use crate::series_index::samples::reader::SamplesReader;
@@ -44,6 +43,53 @@ use crate::sst::file::{
 use crate::sst::location;
 use crate::sst::parquet::SstInfo;
 use crate::sst::parquet::writer::SstWriteGuard;
+
+/// Counts changes in a sorted key stream, including across independent Arrow dictionaries.
+fn count_series(keys: &dyn Array, previous_key: &mut Vec<u8>) -> Result<u64> {
+    let mut count = 0;
+    let mut count_key = |key: &[u8]| {
+        if key != previous_key.as_slice() {
+            count += 1;
+            previous_key.clear();
+            previous_key.extend_from_slice(key);
+        }
+    };
+    if let Some(dictionary) = keys.as_any().downcast_ref::<DictionaryArray<UInt32Type>>()
+        && let Some(values) = dictionary.values().as_any().downcast_ref::<BinaryArray>()
+    {
+        // Indices only carry meaning within this batch. Distinct indices may also hold
+        // equal bytes, so check the bytes at each transition.
+        let mut previous_index = None;
+        for index in dictionary.keys().iter().flatten() {
+            if previous_index == Some(index) {
+                continue;
+            }
+            previous_index = Some(index);
+            let index = index as usize;
+            if index >= values.len() {
+                return Err(invalid("invalid narthex dictionary key index"));
+            }
+            if values.is_valid(index) {
+                count_key(values.value(index));
+            }
+        }
+    } else if let Some(keys) = keys.as_any().downcast_ref::<BinaryArray>() {
+        keys.iter().flatten().for_each(count_key);
+    } else {
+        let binary = cast(keys, &DataType::Binary).context(ComputeArrowSnafu)?;
+        let keys = binary
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .ok_or_else(|| {
+                InvalidRecordBatchSnafu {
+                    reason: "invalid narthex primary key".to_string(),
+                }
+                .build()
+            })?;
+        keys.iter().flatten().for_each(count_key);
+    }
+    Ok(count)
+}
 
 /// Reuses the narthex codec and the caller's merged, sequence-normalized source.
 pub(crate) async fn write_samples(
@@ -60,15 +106,13 @@ pub(crate) async fn write_samples(
             .await?;
     }
     let prefix = location::narthex_file_dir(&layer.build_region_dir(region_id), id);
-    let mut writer = ColumnarSamplesFormat::default()
-        .writer(
-            request.metadata.clone(),
-            layer.object_store().clone(),
-            &prefix,
-            id,
-            id,
-        )
-        .await?;
+    let mut writer = ColumnarSamplesFormat::default().writer(
+        request.metadata.clone(),
+        layer.object_store().clone(),
+        &prefix,
+        id,
+        id,
+    )?;
     let mut rows = 0;
     let mut series = 0;
     let mut previous_key = Vec::new();
@@ -101,20 +145,7 @@ pub(crate) async fn write_samples(
                 }
                 .build()
             })?;
-            let keys = cast(keys, &DataType::Binary).context(ComputeArrowSnafu)?;
-            let keys = keys.as_any().downcast_ref::<BinaryArray>().ok_or_else(|| {
-                InvalidRecordBatchSnafu {
-                    reason: "invalid narthex primary key".to_string(),
-                }
-                .build()
-            })?;
-            for key in keys.iter().flatten() {
-                if key != previous_key {
-                    series += 1;
-                    previous_key.clear();
-                    previous_key.extend_from_slice(key);
-                }
-            }
+            series += count_series(keys.as_ref(), &mut previous_key)?;
             rows += batch.num_rows();
             // Narthex files always retain row sequences; import barriers are applied by readers.
             writer.write(&batch).await?;
@@ -178,11 +209,12 @@ async fn series_keys(
     source: &FileHandle,
     metadata: &RegionMetadata,
 ) -> Result<BoxStream<'static, Result<(ExactSeriesKey, u64)>>> {
-    let handle = crate::series_index::SeriesIndexFileHandle::from_narthex(
+    let mut reader = ColumnarReader::open(
+        layer.object_store().clone(),
         source.clone(),
         &layer.build_region_dir(source.region_id()),
-    )?;
-    let mut reader = ColumnarReader::open(layer.object_store().clone(), handle).await?;
+    )
+    .await?;
     reader.adapt_tags(metadata)?;
     Ok(reader.read_full_keys())
 }
@@ -214,14 +246,10 @@ pub(crate) async fn write_series(
         })),
         ..Default::default()
     };
-    let entry = crate::series_index::narthex_series_entry(
-        &file,
-        &layer.build_region_dir(metadata.region_id),
-    )?;
     let mut writer = ColumnarSeriesFormat::default().narthex_writer(
         metadata.clone(),
         layer.object_store().clone(),
-        &entry,
+        &file,
         prefix,
     )?;
     let write_result: Result<()> = async {
@@ -230,17 +258,15 @@ pub(crate) async fn write_series(
         for source in sources {
             let mut stream = match &source.meta_ref().format {
                 FileFormat::NarthexSeriesIndex(_) => series_keys(layer, source, &metadata).await?,
-                FileFormat::NarthexSamples(_) => {
-                    let handle = SamplesFileHandle::from_narthex(
-                        source.clone(),
-                        &layer.build_region_dir(source.region_id()),
-                    )?;
-                    SamplesReader::open(layer.object_store().clone(), handle)
-                        .await?
-                        .read(Default::default())?
-                        .map_ok(|block| (block.key, block.batch.num_rows() as u64))
-                        .boxed()
-                }
+                FileFormat::NarthexSamples(_) => SamplesReader::open(
+                    layer.object_store().clone(),
+                    source.clone(),
+                    &layer.build_region_dir(source.region_id()),
+                )
+                .await?
+                .read(Default::default())?
+                .map_ok(|block| (block.key, block.batch.num_rows() as u64))
+                .boxed(),
                 FileFormat::Parquet => {
                     return Err(invalid("expected native series or samples"));
                 }
@@ -290,4 +316,27 @@ pub(crate) async fn abort_narthex_write(
         common_telemetry::warn!(cleanup_error; "Failed to abort unpublished narthex artifact");
     }
     error
+}
+
+#[cfg(test)]
+mod key_count_tests {
+    use datatypes::arrow::array::UInt32Array;
+
+    use super::*;
+
+    #[test]
+    fn counts_runs_across_dictionary_changes() {
+        let first = DictionaryArray::<UInt32Type>::new(
+            UInt32Array::from(vec![0, 0, 1, 2, 2]),
+            Arc::new(BinaryArray::from_vec(vec![b"a", b"a", b"b"])),
+        );
+        let second = DictionaryArray::<UInt32Type>::new(
+            UInt32Array::from(vec![0, 0, 1]),
+            Arc::new(BinaryArray::from_vec(vec![b"b", b"c"])),
+        );
+        let mut previous = Vec::new();
+        assert_eq!(count_series(&first, &mut previous).unwrap(), 2);
+        assert_eq!(count_series(&second, &mut previous).unwrap(), 1);
+        assert_eq!(previous, b"c");
+    }
 }
