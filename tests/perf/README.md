@@ -374,13 +374,6 @@ on both targets through `base_session_sql` and `candidate_session_sql` compares
 two implementations behind the same opt-in, e.g. the nested and the materialized
 broadcast join.
 
-A SQL query can set `candidate_remote_operator`, e.g. `HashJoinExec`, to require
-one separate untimed `EXPLAIN ANALYZE` with the same session prefix. It must show
-the operator in a positive stage and absent from stage 0; failed requests or
-malformed stage/node/plan rows abort all candidate measurements. This proves only
-the preflight execution, not later timed SELECT plans. The base target and
-candidate cases without the field are unchanged.
-
 ## Native PromQL route enforcement
 
 The native fused-series PromQL route is off by default
@@ -710,10 +703,7 @@ Additional SQL optimizer cases:
   rewrite of the experimental `experimental_dist_join` opt-in. Only the
   candidate target sends the opt-in, through `candidate_session_sql`, and the
   candidate query sets `require_region_statistics = true` so it waits for the
-  region statistics the rewrite needs before it is measured. It also sets
-  `candidate_remote_operator = "HashJoinExec"`, so a candidate run in which the
-  join stayed on the frontend fails without a timed sample instead of only
-  reporting the un-rewritten latency.
+  region statistics the rewrite needs before it is measured.
 
 These cases are not part of the routine default case group; run them by path, for
 example `--cases tests/perf/query_cases/sql_join_dist_broadcast/case.toml`.

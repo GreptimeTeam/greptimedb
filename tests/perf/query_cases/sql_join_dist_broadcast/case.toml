@@ -138,10 +138,8 @@ max_candidate_latency_regression_pct = 50
 # probe region sees the same values. The base predates the opt-in and runs the
 # plain frontend join, which is a latency reference.
 #
-# candidate_remote_operator is intentionally absent: the candidate decides at
-# execution time, so a separate EXPLAIN ANALYZE preflight would not observe the
-# same plan shape. The require_region_statistics wait is still needed so the
-# statistics the heuristic uses are available.
+# The require_region_statistics wait keeps the statistics the heuristic uses
+# available before the first measurement.
 [[scenario.queries]]
 name = "join_dist_broadcast_volatile"
 kind = "sql"

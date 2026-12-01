@@ -346,7 +346,6 @@ async fn run_target(
             require_native: false,
             base_session_sql: Vec::new(),
             candidate_session_sql: Vec::new(),
-            candidate_remote_operator: None,
             require_region_statistics: false,
         });
     }
@@ -937,7 +936,6 @@ mod tests {
             require_native: false,
             base_session_sql: Vec::new(),
             candidate_session_sql: Vec::new(),
-            candidate_remote_operator: None,
             require_region_statistics: false,
         };
         let measurement = |median| Measurement {
@@ -985,7 +983,6 @@ mod tests {
             require_native: true,
             base_session_sql: Vec::new(),
             candidate_session_sql: Vec::new(),
-            candidate_remote_operator: None,
             require_region_statistics: false,
         }
     }

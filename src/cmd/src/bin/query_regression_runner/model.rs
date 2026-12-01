@@ -242,11 +242,6 @@ pub(super) struct Query {
     /// measurements. Defaults to false.
     #[serde(default)]
     pub(super) require_region_statistics: bool,
-    /// An operator that a separate candidate `EXPLAIN ANALYZE` must execute remotely, not in
-    /// stage 0. Failure aborts all candidate measurements. Only SQL queries are supported;
-    /// the preflight uses the same session prefix but proves only its own execution.
-    #[serde(default)]
-    pub(super) candidate_remote_operator: Option<String>,
     #[serde(default)]
     pub(super) warmup: usize,
     #[serde(default = "one")]
@@ -338,7 +333,6 @@ mod tests {
                 .collect(),
             base_session_sql: Vec::new(),
             require_region_statistics: false,
-            candidate_remote_operator: None,
             warmup: 0,
             iterations: 1,
             thresholds: Map::new(),
@@ -404,20 +398,5 @@ mod tests {
         }))
         .unwrap();
         assert!(opted_in.require_region_statistics);
-    }
-
-    #[test]
-    fn query_defaults_to_no_candidate_remote_operator() {
-        let query: Query = serde_json::from_value(json!({"query": "SELECT 1"})).unwrap();
-        assert!(query.candidate_remote_operator.is_none());
-        let configured: Query = serde_json::from_value(json!({
-            "query": "SELECT 1",
-            "candidate_remote_operator": "HashJoinExec",
-        }))
-        .unwrap();
-        assert_eq!(
-            Some("HashJoinExec"),
-            configured.candidate_remote_operator.as_deref()
-        );
     }
 }

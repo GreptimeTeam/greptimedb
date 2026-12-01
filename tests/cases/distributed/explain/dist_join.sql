@@ -121,22 +121,6 @@ ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
 WHERE p.p_id < 200
 ORDER BY p.p_val, p.p_id, b.b_val, b.b_id;
 
--- Unsetting the opt-in reverts the plan.
--- SQLNESS PROTOCOL MYSQL
-SET experimental_dist_join = false;
-
--- SQLNESS PROTOCOL MYSQL
--- SQLNESS REPLACE (-+) -
--- SQLNESS REPLACE (\s\s+) _
--- SQLNESS REPLACE (RoundRobinBatch.*) REDACTED
--- SQLNESS REPLACE (Hash.*) REDACTED
--- SQLNESS REPLACE (peers.*) REDACTED
-EXPLAIN SELECT p.p_id, p.p_key, p.p_val, b.b_id, b.b_key, b.b_val
-FROM dist_join_probe p INNER JOIN dist_join_build b
-ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
-WHERE p.p_id < 200
-ORDER BY p.p_val, p.p_id, b.b_val, b.b_id;
-
 DROP TABLE dist_join_probe;
 
 DROP TABLE dist_join_build;

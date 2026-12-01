@@ -517,17 +517,6 @@ impl MergeScanLogicalPlan {
         &self.input
     }
 
-    /// Rebuilds the node with another remote input, keeping the local schema and
-    /// the placeholder flag.
-    pub fn with_input(&self, input: LogicalPlan) -> Self {
-        Self {
-            input,
-            output_schema: self.output_schema.clone(),
-            is_placeholder: self.is_placeholder,
-            remote_dyn_filter_producer_id: self.remote_dyn_filter_producer_id,
-        }
-    }
-
     pub fn remote_dyn_filter_producer_id(&self) -> Option<RemoteDynFilterProducerId> {
         self.remote_dyn_filter_producer_id
     }
@@ -596,7 +585,6 @@ pub struct MergeScanExec {
     captured_remote_dyn_filters: Arc<Mutex<[Vec<CapturedDynFilter>; 2]>>,
     target_partition: usize,
     enable_per_region_metrics: bool,
-    row_estimate: Option<usize>,
     /// The local build side when this stage is a materialized broadcast join.
     broadcast: Option<MergeScanBroadcast>,
 }
@@ -685,7 +673,6 @@ impl MergeScanExec {
             captured_remote_dyn_filters: Arc::default(),
             target_partition,
             enable_per_region_metrics,
-            row_estimate: None,
             broadcast: None,
         })
     }
@@ -728,35 +715,21 @@ impl MergeScanExec {
         Ok(self)
     }
 
-    /// Attaches an ordinary-scan row estimate to this merge scan.
-    pub fn with_row_estimate(mut self, row_estimate: usize) -> Self {
-        self.row_estimate = Some(row_estimate);
-        self
-    }
-
-    /// Row estimate for the whole merge scan, or a conservative plan-derived upper bound.
+    /// Conservative row-count upper bound for all selected regions.
     ///
-    /// The explicit estimate is inexact, not a bound. The fallback plan-derived upper bound is
-    /// also represented as inexact because `Statistics` has no upper-bound precision.
+    /// This is not an expected cardinality: DataFusion receives it as an
+    /// inexact estimate only because `Statistics` has no upper-bound precision.
     fn estimated_num_rows(&self) -> Precision<usize> {
         if self.regions.is_empty() {
             return Precision::Inexact(0);
         }
 
         let Some(rows_per_region) = remote_plan_row_bound(&self.plan) else {
-            return self
-                .row_estimate
-                .map_or(Precision::Absent, Precision::Inexact);
+            return Precision::Absent;
         };
-        let Some(row_bound) = rows_per_region.checked_mul(self.regions.len()) else {
-            return self
-                .row_estimate
-                .map_or(Precision::Absent, Precision::Inexact);
-        };
-        Precision::Inexact(
-            self.row_estimate
-                .map_or(row_bound, |estimate| estimate.min(row_bound)),
-        )
+        rows_per_region
+            .checked_mul(self.regions.len())
+            .map_or(Precision::Absent, Precision::Inexact)
     }
 
     /// Number of partitions populated by the region striping in [`Self::to_stream`].
@@ -1942,157 +1915,6 @@ mod tests {
         assert!(
             payloads.windows(2).all(|pair| pair[0] == pair[1]),
             "the payload is encoded once"
-        );
-    }
-
-    /// The build side has no run-time size limit: a build side far above the former row budget is
-    /// materialized and shipped to the probe regions instead of failing the query.
-    #[tokio::test]
-    async fn merge_scan_broadcast_ships_a_build_side_beyond_any_row_budget() {
-        let slot_schema = int64_schema(&["a"]);
-        let slot = MaterializedInput::new(
-            Arc::new(DFSchema::try_from(slot_schema.arrow_schema().as_ref().clone()).unwrap()),
-            Vec::new(),
-        );
-        let rows = 10_001usize;
-        let oversized = record_batch(
-            slot_schema.clone(),
-            vec![Arc::new(Int64Vector::from_vec(vec![1i64; rows])) as _],
-        );
-        let build = TestMemoryExec::try_new(
-            &[vec![oversized.into_df_record_batch()]],
-            slot_schema.arrow_schema().clone(),
-            None,
-        )
-        .unwrap();
-        let handler = Arc::new(TestRegionQueryHandler::new(vec![(
-            RegionId::new(1024, 1),
-            record_batch(
-                slot_schema.clone(),
-                vec![Arc::new(Int64Vector::from_slice([10])) as _],
-            ),
-        )]));
-        let exec = MergeScanExec::new(
-            &SessionStateBuilder::new().build(),
-            TableName::new("catalog", "schema", "table"),
-            vec![RegionId::new(1024, 1)],
-            slot.into_logical_plan(),
-            slot_schema.arrow_schema().as_ref(),
-            handler.clone(),
-            QueryContext::arc(),
-            1,
-            None,
-            false,
-        )
-        .unwrap()
-        .with_broadcast(MergeScanBroadcast::new(Arc::new(MaterializeExec::new(
-            Arc::new(build),
-        ))));
-
-        let batches: Vec<_> = exec
-            .execute(0, Arc::new(TaskContext::default()))
-            .unwrap()
-            .try_collect()
-            .await
-            .unwrap();
-        assert_eq!(1, batches.len(), "the probe region answers the join");
-
-        let requests = handler.requests.lock().unwrap();
-        assert_eq!(1, requests.len());
-        assert!(
-            requests[0]
-                .plan
-                .display_indent()
-                .to_string()
-                .contains(&format!("rows={rows}")),
-            "the whole build side is shipped, got: {}",
-            requests[0].plan.display_indent()
-        );
-        assert!(
-            requests[0].prepared_plan.is_some(),
-            "the shipped stage carries the encoded join"
-        );
-    }
-
-    #[test]
-    fn merge_scan_reports_attached_row_estimate_and_preserves_plan_bound() {
-        let regions = vec![RegionId::new(1024, 1), RegionId::new(1024, 2)];
-        let uncapped = LogicalPlanBuilder::empty(true)
-            .project(vec![lit(1i64).alias("col")])
-            .unwrap()
-            .build()
-            .unwrap();
-        let exec = merge_scan_exec_with_plan(regions, uncapped, 10).with_row_estimate(123);
-        let stats = merge_scan_statistics(&exec);
-        assert_eq!(stats.num_rows, Precision::Inexact(123));
-        assert_eq!(stats.total_byte_size, Precision::Absent);
-        assert!(stats.column_statistics.iter().all(|column| {
-            column.null_count == Precision::Absent
-                && column.max_value == Precision::Absent
-                && column.min_value == Precision::Absent
-                && column.distinct_count == Precision::Absent
-        }));
-        assert_eq!(
-            exec.statistics_from_inputs(&[], &StatisticsArgs::new().with_partition(Some(0)),)
-                .unwrap()
-                .num_rows,
-            Precision::Absent
-        );
-        let limited = LogicalPlanBuilder::empty(true)
-            .project(vec![lit(1i64).alias("col")])
-            .unwrap()
-            .limit(0, Some(50))
-            .unwrap()
-            .build()
-            .unwrap();
-        let exec = merge_scan_exec_with_plan(vec![RegionId::new(1024, 1)], limited, 10)
-            .with_row_estimate(100);
-        assert_eq!(
-            merge_scan_statistics(&exec).num_rows,
-            Precision::Inexact(50)
-        );
-
-        let two_region_limit = LogicalPlanBuilder::empty(true)
-            .project(vec![lit(1i64).alias("col")])
-            .unwrap()
-            .limit(0, Some(50))
-            .unwrap()
-            .build()
-            .unwrap();
-        let exec = merge_scan_exec_with_plan(
-            vec![RegionId::new(1024, 1), RegionId::new(1024, 2)],
-            two_region_limit,
-            10,
-        )
-        .with_row_estimate(123);
-        assert_eq!(
-            merge_scan_statistics(&exec).num_rows,
-            Precision::Inexact(100)
-        );
-
-        let overflow_limit = LogicalPlanBuilder::empty(true)
-            .project(vec![lit(1i64).alias("col")])
-            .unwrap()
-            .limit(0, Some(i64::MAX as usize))
-            .unwrap()
-            .build()
-            .unwrap();
-        let overflow_cap = i64::MAX as usize;
-        assert_eq!(Some(overflow_cap), remote_plan_row_bound(&overflow_limit));
-        assert_eq!(None, overflow_cap.checked_mul(3));
-        let exec = merge_scan_exec_with_plan(
-            vec![
-                RegionId::new(1024, 1),
-                RegionId::new(1024, 2),
-                RegionId::new(1024, 3),
-            ],
-            overflow_limit,
-            10,
-        )
-        .with_row_estimate(123);
-        assert_eq!(
-            merge_scan_statistics(&exec).num_rows,
-            Precision::Inexact(123)
         );
     }
 
