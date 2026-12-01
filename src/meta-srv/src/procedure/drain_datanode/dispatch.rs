@@ -30,6 +30,7 @@ use crate::procedure::drain_datanode::cursor::DrainDatanodeCursor;
 use crate::procedure::drain_datanode::{
     Context, DrainDatanodeStrategy, State, SubprocedureMeta, utils,
 };
+use crate::procedure::region_migration::manager::BuiltMigrationBatch;
 use crate::procedure::region_migration::utils::RegionMigrationTaskBatch;
 
 /// Submits the cursor's prepared batches as detached children and collects their results.
@@ -138,7 +139,6 @@ impl Dispatch {
         let mut failed = Vec::new();
         for &region_id in region_ids {
             if ctx.region_migration_manager.tracker().contains(region_id) {
-                ctx.volatile_ctx.deferred_regions.insert(region_id);
                 continue;
             }
             if utils::hosts_region(
@@ -197,77 +197,63 @@ impl Dispatch {
                     continue;
                 }
             };
-            ctx.volatile_ctx
-                .deferred_regions
-                .extend(&leaders.analysis.migrating);
-            for (role, batch) in [
-                (RegionRole::Leader, leaders),
-                (RegionRole::Follower, followers),
-            ] {
-                let region_ids = batch.analysis.pending.clone();
-                let result = match role {
-                    RegionRole::Follower => {
-                        manager
-                            .build_follower_batch_procedure(
-                                submission_context.clone(),
-                                task.clone(),
-                                batch,
-                            )
-                            .await
+            let mut collect_batch =
+                async |result: Result<BuiltMigrationBatch>, region_ids: Vec<RegionId>| {
+                    match result {
+                        Ok(batch) => {
+                            let result = batch.analysis;
+                            // The selected datanode may have become a leader or follower.
+                            // Leave those regions for the cursor to place on its next scan.
+                            if ctx.persistent_ctx.target_node_id.is_some()
+                                && !result.peer_conflict.is_empty()
+                            {
+                                let err = error::DrainDatanodeAbortSnafu {
+                                    node_id,
+                                    failed_regions: result.peer_conflict.clone(),
+                                }
+                                .build();
+                                if ctx.persistent_ctx.strategy == DrainDatanodeStrategy::FailFast {
+                                    return Err(err);
+                                }
+                                failures.push((err, result.peer_conflict));
+                            }
+                            if !result.table_not_found.is_empty() {
+                                warn!(
+                                    "Skipping dropped regions while draining datanode {}: {:?}",
+                                    node_id, result.table_not_found
+                                );
+                            }
+                            if let Some(child) = batch.procedure {
+                                targets.push((target_node_id, result.pending.len()));
+                                inflight.push(SubprocedureMeta {
+                                    source_role: batch.source_role,
+                                    region_ids: result.pending,
+                                    procedure_id: child.id,
+                                });
+                                children.push(child);
+                            }
+                        }
+                        Err(error) => {
+                            if let Some(failure) =
+                                Self::reconcile_build_error(ctx, error, &region_ids).await?
+                            {
+                                failures.push(failure);
+                            }
+                        }
                     }
-                    _ => {
-                        manager
-                            .build_leader_batch_procedure(
-                                submission_context.clone(),
-                                task.clone(),
-                                batch,
-                            )
-                            .await
-                    }
+                    Ok(())
                 };
-                match result {
-                    Ok(batch) => {
-                        let result = batch.analysis;
-                        // The selected datanode may have become a leader or follower.
-                        // Leave those regions for the cursor to place on its next scan.
-                        if ctx.persistent_ctx.target_node_id.is_some()
-                            && !result.peer_conflict.is_empty()
-                        {
-                            let err = error::DrainDatanodeAbortSnafu {
-                                node_id,
-                                failed_regions: result.peer_conflict.clone(),
-                            }
-                            .build();
-                            if ctx.persistent_ctx.strategy == DrainDatanodeStrategy::FailFast {
-                                return Err(err);
-                            }
-                            failures.push((err, result.peer_conflict));
-                        }
-                        if !result.table_not_found.is_empty() {
-                            warn!(
-                                "Skipping dropped regions while draining datanode {}: {:?}",
-                                node_id, result.table_not_found
-                            );
-                        }
-                        if let Some(child) = batch.procedure {
-                            targets.push((target_node_id, result.pending.len()));
-                            inflight.push(SubprocedureMeta {
-                                source_role: batch.source_role,
-                                region_ids: result.pending,
-                                procedure_id: child.id,
-                            });
-                            children.push(child);
-                        }
-                    }
-                    Err(error) => {
-                        if let Some(failure) =
-                            Self::reconcile_build_error(ctx, error, &region_ids).await?
-                        {
-                            failures.push(failure);
-                        }
-                    }
-                }
-            }
+            let leader_ids = leaders.analysis.pending.clone();
+            let leader = manager
+                .build_leader_batch_procedure(submission_context.clone(), task.clone(), leaders)
+                .await;
+            collect_batch(leader, leader_ids).await?;
+
+            let follower_ids = followers.analysis.pending.clone();
+            let follower = manager
+                .build_follower_batch_procedure(submission_context.clone(), task, followers)
+                .await;
+            collect_batch(follower, follower_ids).await?;
         }
         // Reconciliation can fail; publish failures only after every batch is checked.
         for (error, regions) in failures {

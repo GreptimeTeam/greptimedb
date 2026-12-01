@@ -23,7 +23,6 @@ pub(crate) mod utils;
 mod test_util;
 
 use std::any::Any;
-use std::collections::HashSet;
 use std::fmt::Debug;
 use std::time::Duration;
 
@@ -109,8 +108,6 @@ pub struct SubprocedureMeta {
 pub struct VolatileContext {
     /// Paused metadata scan; dropped and rebuilt after a metadata read error.
     pub(crate) scan: Option<utils::scan::RegionScan>,
-    /// Regions to revisit after another migration releases its guard.
-    pub(crate) deferred_regions: HashSet<RegionId>,
     /// Number of followers seen in the current scan.
     pub follower_count: usize,
     /// Leader regions confirmed to have left the source.
@@ -565,11 +562,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_drain_datanode_waits_for_recovered_migration() {
+    async fn test_drain_datanode_rescan_limit_during_recovered_migration() {
         let env = TestEnv::new().await;
         let region_id = RegionId::new(1024, 1);
         env.create_table(vec![leader_region(region_id, 1)]).await;
-        assert_drain_waits_for_recovered_migration(env, vec![region_id]).await;
+        assert_recovered_migration_outlives_drain(env, vec![region_id]).await;
     }
 
     #[tokio::test]
@@ -577,10 +574,10 @@ mod tests {
         let env = TestEnv::new().await;
         create_kafka_table(&env, 1024, 3, 1).await;
         let regions = (0..3).map(|i| RegionId::new(1024, i)).collect();
-        assert_drain_waits_for_recovered_migration(env, regions).await;
+        assert_recovered_migration_outlives_drain(env, regions).await;
     }
 
-    async fn assert_drain_waits_for_recovered_migration(
+    async fn assert_recovered_migration_outlives_drain(
         mut env: TestEnv,
         region_ids: Vec<RegionId>,
     ) {
@@ -698,16 +695,25 @@ mod tests {
                 .len()
         );
 
+        let state = wait_for_terminal_state(env.procedure_manager(), parent_id).await;
+        let ProcedureState::Failed { error } = state else {
+            panic!("expected drain to exhaust its scans: {state:?}");
+        };
+        let common_procedure::Error::External { source, .. } = error.as_ref() else {
+            panic!("unexpected drain error: {error:?}");
+        };
+        assert!(
+            matches!(
+                source.as_any().downcast_ref::<error::Error>(),
+                Some(error::Error::DrainDatanodeRescanExceeded { .. })
+            ),
+            "{source:?}"
+        );
         for rx in receivers {
             spawn_mock_datanode(mailbox.clone(), rx);
         }
         assert!(
             wait_for_terminal_state(env.procedure_manager(), child_id)
-                .await
-                .is_done()
-        );
-        assert!(
-            wait_for_terminal_state(env.procedure_manager(), parent_id)
                 .await
                 .is_done()
         );
@@ -721,7 +727,10 @@ mod tests {
         // Completion must release the recovered guard and clean its own checkpoints.
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                let mut records = store.walk_top_down("procedure/").await.unwrap();
+                let mut records = store
+                    .walk_top_down(&format!("procedure/{child_id}/"))
+                    .await
+                    .unwrap();
                 if records.try_next().await.unwrap().is_none()
                     && region_ids
                         .iter()
