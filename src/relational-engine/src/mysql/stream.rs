@@ -31,8 +31,10 @@ use tokio::sync::mpsc;
 
 use crate::error::{DecodeRowSnafu, Error, FetchRowsSnafu};
 
-use super::connection::{CONNECT_TIMEOUT, QUERY_TIMEOUT, box_foreign_error, box_timeout_error};
-use super::{convert, decode};
+use crate::mysql::connection::{
+    CONNECT_TIMEOUT, QUERY_TIMEOUT, box_foreign_error, box_timeout_error,
+};
+use crate::mysql::{convert, decode};
 
 /// Flush a batch once either threshold is reached.
 const ROWS_PER_BATCH: usize = 8192;
