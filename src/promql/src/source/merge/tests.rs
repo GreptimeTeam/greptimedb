@@ -14,6 +14,7 @@
 
 use std::sync::Arc;
 
+use common_query::prometheus::PROMETHEUS_STALE_NAN_BITS;
 use datafusion::arrow::array::{Float64Array, UInt32Array};
 use datafusion::arrow::buffer::Buffer;
 use datatypes::series::histogram::{BucketSideView, CounterResetHint, HistogramBatchBuilder};
@@ -633,7 +634,7 @@ fn merge_releases_transient_row_workspace() {
 }
 
 /// Stored series of one label set chain into one series; a timestamp several of them hold keeps
-/// the sample of the smallest key whatever order the pieces arrived in, while two pieces of one
+/// the sample of the smallest key whatever order the pieces arrived in, while two pieces of any one
 /// key still have to agree.
 #[test]
 fn label_set_merge_keeps_the_smallest_key_at_a_shared_timestamp() {
@@ -678,9 +679,59 @@ fn label_set_merge_keeps_the_smallest_key_at_a_shared_timestamp() {
     ];
     assert!(merge(&mut conflicting).is_err());
 
+    // The pieces of a key that does not win still have to agree.
+    let mut conflicting_loser = vec![
+        chunk(b"a", "x", vec![1], vec![vec![Some(1.0)]]),
+        chunk(b"b", "x", vec![1], vec![vec![Some(9.0)]]),
+        chunk(b"b", "x", vec![1], vec![vec![Some(8.0)]]),
+    ];
+    assert!(merge(&mut conflicting_loser).is_err());
+
     let mut other_labels = vec![
         chunk(b"a", "x", vec![1], vec![vec![Some(1.0)]]),
         chunk(b"b", "y", vec![2], vec![vec![Some(2.0)]]),
     ];
     assert!(merge(&mut other_labels).is_err());
+}
+
+/// A stale marker of one stored series does not hide another series' sample at the same
+/// timestamp, as legacy filters stale markers before collapsing timestamps; a timestamp every
+/// series marks stale stays stale.
+#[test]
+fn label_set_merge_prefers_a_live_sample_over_a_stale_marker() {
+    let stale = f64::from_bits(PROMETHEUS_STALE_NAN_BITS);
+    let schema = schema(2);
+    let mut chunks = vec![
+        chunk(
+            b"a",
+            "x",
+            vec![1, 2],
+            vec![vec![Some(1.0), Some(stale)], vec![Some(stale), Some(2.0)]],
+        ),
+        chunk(
+            b"b",
+            "x",
+            vec![1, 2],
+            vec![vec![Some(10.0), Some(stale)], vec![Some(11.0), Some(stale)]],
+        ),
+    ];
+    let merged =
+        merge_raw_label_set_charging(&schema, &mut chunks, &mut |_| Ok(()), &mut |_| {}).unwrap();
+    assert_eq!(merged.primary_key.as_slice(), b"a");
+    let bits = |field: usize| {
+        merged
+            .fields
+            .get(field)
+            .unwrap()
+            .iter()
+            .map(|s| match s {
+                datatypes::series::samples::SampleRef::Float(v) => v.to_bits(),
+                _ => 0,
+            })
+            .collect::<Vec<_>>()
+    };
+    // At 1 `a`'s row is stale through its second field, so `b`'s row wins; at 2 both are stale
+    // and `a`'s marker is kept.
+    assert_eq!(bits(0), vec![10f64.to_bits(), PROMETHEUS_STALE_NAN_BITS]);
+    assert_eq!(bits(1), vec![11f64.to_bits(), 2f64.to_bits()]);
 }

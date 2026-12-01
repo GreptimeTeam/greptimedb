@@ -2398,10 +2398,10 @@ async fn native_promql_clamp_aggregates_execute_on_native_segments() {
 }
 
 /// Logical tables `{prefix}_a`, `{prefix}_b` and `{prefix}_c` on the physical table `{prefix}`.
-/// `a` and `b` both store `{host="x"}`, and both hold a sample at `0`; `c` stores `{host="x"}`
-/// under one more label.
-fn physical_table_fixture(prefix: &str, partition: &str) -> String {
-    format!(
+/// `a` and `b` both store `{host="x"}`, and both hold a sample at `0` and at `30s`, where `a`'s is a
+/// stale marker; `c` stores `{host="x"}` under one more label.
+async fn physical_table_fixture(instance: &Arc<Instance>, prefix: &str, partition: &str) {
+    let sql = format!(
         "CREATE TABLE {prefix} (ts TIMESTAMP TIME INDEX, val DOUBLE) {partition} \
              ENGINE=metric WITH ('physical_metric_table' = 'true'); \
          CREATE TABLE {prefix}_a (host STRING NULL, ts TIMESTAMP NOT NULL, val DOUBLE NULL, \
@@ -2413,17 +2413,57 @@ fn physical_table_fixture(prefix: &str, partition: &str) -> String {
              ENGINE=metric WITH (on_physical_table = '{prefix}'); \
          INSERT INTO {prefix}_a (host, ts, val) VALUES ('x', 0, 1), ('x', 60000, 2), \
              ('x', 120000, 3), ('y', 0, 10); \
-         INSERT INTO {prefix}_b (host, ts, val) VALUES ('x', 0, 50), ('x', 180000, 4), \
-             ('x', 240000, 5); \
+         INSERT INTO {prefix}_b (host, ts, val) VALUES ('x', 0, 50), ('x', 30000, 7), \
+             ('x', 180000, 4), ('x', 240000, 5); \
          INSERT INTO {prefix}_c (host, job, ts, val) VALUES ('x', 'j', 0, 100)"
-    )
+    );
+    execute_all(instance, &sql, QueryContext::arc()).await;
+    let column = |name: &str, datatype: ColumnDataType, semantic_type: SemanticType| ColumnSchema {
+        column_name: name.into(),
+        datatype: datatype as i32,
+        semantic_type: semantic_type as i32,
+        ..Default::default()
+    };
+    instance
+        .handle_row_inserts(
+            RowInsertRequests {
+                inserts: vec![RowInsertRequest {
+                    table_name: format!("{prefix}_a"),
+                    rows: Some(Rows {
+                        schema: vec![
+                            column("host", ColumnDataType::String, SemanticType::Tag),
+                            column(
+                                "ts",
+                                ColumnDataType::TimestampMillisecond,
+                                SemanticType::Timestamp,
+                            ),
+                            column("val", ColumnDataType::Float64, SemanticType::Field),
+                        ],
+                        rows: vec![Row {
+                            values: vec![
+                                ValueData::StringValue("x".into()).into(),
+                                ValueData::TimestampMillisecondValue(30_000).into(),
+                                ValueData::F64Value(f64::from_bits(PROMETHEUS_STALE_NAN_BITS))
+                                    .into(),
+                            ],
+                        }],
+                    }),
+                }],
+            },
+            QueryContext::arc(),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
 }
 
 /// What Prometheus answers over [`physical_table_fixture`] on `TQL EVAL (0, 240, '60s')`.
 ///
 /// Prometheus reads series with identical labels as one series, samples chained by timestamp and
 /// one sample per timestamp, so `a` and `b` are one `{host="x"}`. Both hold a sample at `0`; `a`'s
-/// stored key sorts first (its `__table_id` is smaller), so its `1` is the one kept.
+/// stored key sorts first (its `__table_id` is smaller), so its `1` is the one kept. At `30s`
+/// `a`'s stale marker does not hide `b`'s `7`.
 fn physical_table_expected(query: &str) -> Vec<(i64, String, f64)> {
     let x = [1.0, 2.0, 3.0, 4.0, 5.0];
     let mut rows = Vec::new();
@@ -2437,8 +2477,9 @@ fn physical_table_expected(query: &str) -> Vec<(i64, String, f64)> {
         } else {
             let (x, xj, y) = match query {
                 "PHY + 0" => (x[step], 100.0, 10.0),
-                // The window `(t - 5m, t]` holds every merged sample up to `t`: the two at `0` are one.
-                "count_over_time(PHY[5m])" => ((step + 1) as f64, 1.0, 1.0),
+                // The window `(t - 5m, t]` holds every merged sample up to `t`: the two at `0` are
+                // one, and from `60s` on it holds `b`'s `7` at `30s` too.
+                "count_over_time(PHY[5m])" => ((step + 1 + usize::from(step > 0)) as f64, 1.0, 1.0),
                 _ => unreachable!("{query}"),
             };
             add("host=x", x);
@@ -2468,12 +2509,7 @@ async fn native_promql_physical_table_merges_equal_label_sets() {
     ))
     .await;
     let instance = standalone.fe_instance().clone();
-    execute_all(
-        &instance,
-        &physical_table_fixture("native_phy", ""),
-        QueryContext::arc(),
-    )
-    .await;
+    physical_table_fixture(&instance, "native_phy", "").await;
     for query in PHYSICAL_TABLE_QUERIES {
         let expression = query.replace("PHY", "native_phy");
         let sql = format!("TQL EVAL (0, 240, '60s') {expression}");
@@ -4465,15 +4501,12 @@ async fn distributed_native_promql_physical_table_merges_label_sets_across_regio
         .build(false)
         .await;
     let instance = cluster.fe_instance().clone();
-    execute_all(
+    physical_table_fixture(
         &instance,
-        &physical_table_fixture(
-            "dist_phy",
-            "PARTITION ON COLUMNS (ts) (ts < '1970-01-01 00:01:00', \
-             ts >= '1970-01-01 00:01:00' AND ts < '1970-01-01 00:03:00', \
-             ts >= '1970-01-01 00:03:00')",
-        ),
-        QueryContext::arc(),
+        "dist_phy",
+        "PARTITION ON COLUMNS (ts) (ts < '1970-01-01 00:01:00', \
+         ts >= '1970-01-01 00:01:00' AND ts < '1970-01-01 00:03:00', \
+         ts >= '1970-01-01 00:03:00')",
     )
     .await;
     for query in PHYSICAL_TABLE_QUERIES {

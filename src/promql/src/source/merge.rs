@@ -15,6 +15,7 @@
 #[cfg(test)]
 mod tests;
 
+use common_query::prometheus::is_prometheus_stale_nan;
 use datafusion::arrow::buffer::{Buffer, ScalarBuffer};
 use datafusion_common::DataFusionError;
 use datatypes::error::InvalidSeriesSnafu;
@@ -61,10 +62,12 @@ pub(crate) fn merge_raw_identity_charging(
 /// (`storage.ChainedSeriesMerge`): samples in timestamp order, one per timestamp.
 ///
 /// Prometheus keeps an arbitrary one of the samples several series hold at one timestamp. Here the
-/// sample of the series whose stored primary key sorts first wins, so the answer does not depend on
-/// which region or partition delivered a piece first. The merged series is published under that
-/// key and that series' labels. Pieces of one stored series still have to agree at a shared
-/// timestamp, exactly as [`merge_raw_identity_charging`] requires.
+/// first sample that is not a stale marker wins, in the order of the stored primary keys, so the
+/// answer does not depend on which region or partition delivered a piece first, and one series
+/// going stale does not hide a live sample of another; only a timestamp every series marks stale
+/// keeps the marker. The merged series is published under the smallest key and that series'
+/// labels. Pieces of one stored series still have to agree at a shared timestamp, exactly as
+/// [`merge_raw_identity_charging`] requires.
 pub(crate) fn merge_raw_label_set_charging(
     schema: &SeriesSchema,
     chunks: &mut [RawSeriesChunk],
@@ -111,7 +114,8 @@ fn invalid(reason: &str) -> DataFusionError {
 }
 
 /// Chains `chunks` by timestamp. At a timestamp several chunks hold, the earliest chunk in `chunks`
-/// wins; a later chunk of the same primary key has to hold the same sample there.
+/// whose row is not a stale marker wins, or the earliest one if every row is. Chunks of one
+/// primary key have to be adjacent in `chunks` and hold the same sample there.
 fn merge_raw_chunks(
     schema: &SeriesSchema,
     chunks: &[RawSeriesChunk],
@@ -198,28 +202,30 @@ fn merge_raw_chunks(
             while end < rows.len() && rows[end].0 == rows[index].0 {
                 end += 1;
             }
-            for duplicate in &rows[index + 1..end] {
-                if chunks[duplicate.1].primary_key != chunks[rows[index].1].primary_key {
+            // `chunks` is ordered by primary key, so the rows of one key are adjacent here.
+            let mut key_first = index;
+            for current in index + 1..end {
+                if chunks[rows[current].1].primary_key != chunks[rows[key_first].1].primary_key {
+                    key_first = current;
                     continue;
                 }
                 for field_index in 0..schema.fields.len() {
                     if !samples_equal(
-                        chunks[rows[index].1]
-                            .fields
-                            .get(field_index)
-                            .ok_or_else(|| invalid("field index out of bounds"))?
-                            .sample(rows[index].2),
-                        chunks[duplicate.1]
-                            .fields
-                            .get(field_index)
-                            .ok_or_else(|| invalid("field index out of bounds"))?
-                            .sample(duplicate.2),
+                        field_sample(chunks, rows[key_first], field_index)?,
+                        field_sample(chunks, rows[current], field_index)?,
                     ) {
                         return Err(invalid(&conflicting_samples(&labels, rows[index].0)));
                     }
                 }
             }
-            selected.push(rows[index]);
+            let mut winner = rows[index];
+            for &row in &rows[index..end] {
+                if !row_is_stale(chunks, row, schema.fields.len())? {
+                    winner = row;
+                    break;
+                }
+            }
+            selected.push(winner);
             index = end;
         }
 
@@ -286,6 +292,37 @@ fn conflicting_samples(labels: &SeriesLabels, timestamp: i64) -> String {
          region kept one version",
         render_label_set(&label_set(labels))
     )
+}
+
+fn field_sample(
+    chunks: &[RawSeriesChunk],
+    (_, chunk_index, row_index): (i64, usize, usize),
+    field_index: usize,
+) -> std::result::Result<SampleRef<'_>, DataFusionError> {
+    Ok(chunks[chunk_index]
+        .fields
+        .get(field_index)
+        .ok_or_else(|| invalid("field index out of bounds"))?
+        .sample(row_index))
+}
+
+/// Matches the range and instant evaluators: a stale marker in any field makes the row stale.
+fn row_is_stale(
+    chunks: &[RawSeriesChunk],
+    row: (i64, usize, usize),
+    field_count: usize,
+) -> std::result::Result<bool, DataFusionError> {
+    for field_index in 0..field_count {
+        let stale = match field_sample(chunks, row, field_index)? {
+            SampleRef::Float(value) => is_prometheus_stale_nan(value),
+            SampleRef::Histogram(histogram) => is_prometheus_stale_nan(histogram.sum),
+            SampleRef::Missing => false,
+        };
+        if stale {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn samples_equal(left: SampleRef<'_>, right: SampleRef<'_>) -> bool {
