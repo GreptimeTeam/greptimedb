@@ -83,7 +83,7 @@ impl RegionScan {
         }
     }
 
-    /// Includes individual follower migrations when a plugin is installed.
+    /// Includes follower migrations when a plugin is installed.
     pub(crate) fn with_followers(mut self, include: bool) -> Self {
         self.include_followers = include;
         self
@@ -145,11 +145,14 @@ impl RegionScan {
                 .any(|peer| peer.id == self.node_id)
             {
                 self.follower_count += 1;
-                if self.include_followers && !should_skip(route.region.id) {
-                    return Some(vec![route.region.id]);
-                }
             }
-            if route.leader_peer.as_ref().map(|peer| peer.id) != Some(self.node_id)
+            let source_follower = self.include_followers
+                && route
+                    .follower_peers
+                    .iter()
+                    .any(|peer| peer.id == self.node_id);
+            if (route.leader_peer.as_ref().map(|peer| peer.id) != Some(self.node_id)
+                && !source_follower)
                 || should_skip(route.region.id)
             {
                 continue;

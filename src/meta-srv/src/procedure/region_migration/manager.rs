@@ -18,7 +18,6 @@ use std::fmt::Display;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use common_base::Plugins;
 use common_event_recorder::PersistentEventContext;
 use common_meta::key::table_info::TableInfoValue;
 use common_meta::key::table_route::TableRouteValue;
@@ -49,7 +48,7 @@ pub struct RegionMigrationManager {
     procedure_manager: ProcedureManagerRef,
     context_factory: DefaultContextFactory,
     tracker: RegionMigrationProcedureTracker,
-    plugins: Plugins,
+    follower_migration_factory: Option<RegionFollowerMigrationProcedureFactoryRef>,
 }
 
 #[derive(Default, Clone)]
@@ -74,6 +73,21 @@ impl RegionMigrationProcedureTracker {
                 })
             }
         }
+    }
+
+    /// Acquires all guards for a batch, releasing earlier guards if any region is busy.
+    pub fn insert_running_batch(
+        &self,
+        task: &RegionMigrationTaskBatch,
+    ) -> Result<Vec<RegionMigrationProcedureGuard>> {
+        task.tasks()
+            .map(|task| {
+                self.insert_running_procedure(&task)
+                    .context(error::MigrationRunningSnafu {
+                        region_id: task.region_id,
+                    })
+            })
+            .collect()
     }
 
     /// Returns true if it contains the specific region(`region_id`).
@@ -128,16 +142,17 @@ pub struct RegionMigrationProcedureTask {
 /// in the procedure through execution and rollback. Recovery loaders must acquire
 /// the same guard and be registered before procedure recovery.
 #[async_trait::async_trait]
-pub trait RegionFollowerMigrationFactory: Send + Sync {
+pub trait RegionFollowerMigrationProcedureFactory: Send + Sync {
     /// Builds a procedure without submitting it; the caller owns its scheduling.
     async fn build(
         &self,
         context: ProcedureContext,
-        task: RegionMigrationProcedureTask,
+        task: RegionMigrationTaskBatch,
     ) -> Result<ProcedureWithId>;
 }
 
-pub type RegionFollowerMigrationFactoryRef = Arc<dyn RegionFollowerMigrationFactory>;
+pub type RegionFollowerMigrationProcedureFactoryRef =
+    Arc<dyn RegionFollowerMigrationProcedureFactory>;
 
 /// The reason why the region migration procedure is triggered.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::Display)]
@@ -221,21 +236,22 @@ impl RegionMigrationManager {
             procedure_manager,
             context_factory,
             tracker: RegionMigrationProcedureTracker::default(),
-            plugins: Plugins::default(),
+            follower_migration_factory: None,
         }
     }
 
-    /// Uses the shared plugin registry for follower migration procedure construction.
-    pub(crate) fn with_plugins(mut self, plugins: Plugins) -> Self {
-        self.plugins = plugins;
+    /// Installs the follower procedure factory resolved by the assembly layer.
+    pub fn with_follower_migration_factory(
+        mut self,
+        factory: RegionFollowerMigrationProcedureFactoryRef,
+    ) -> Self {
+        self.follower_migration_factory = Some(factory);
         self
     }
 
     /// Returns whether follower migration is available to RPC and drain callers.
     pub(crate) fn supports_follower_migration(&self) -> bool {
-        self.plugins
-            .get::<RegionFollowerMigrationFactoryRef>()
-            .is_some()
+        self.follower_migration_factory.is_some()
     }
 
     /// Returns the [`RegionMigrationProcedureTracker`].
@@ -502,6 +518,55 @@ impl RegionMigrationManager {
         })
     }
 
+    /// Splits source roles and builds their procedures without submitting them.
+    /// Leader and follower procedures share scheduling and result collection.
+    pub(crate) async fn build_batch_procedures(
+        &self,
+        context: ProcedureContext,
+        task: RegionMigrationTaskBatch,
+    ) -> Result<Vec<BuiltMigrationBatch>> {
+        if self.follower_migration_factory.is_none() {
+            return Ok(vec![self.build_batch_procedure(context, task).await?]);
+        }
+        let (leaders, mut followers) =
+            utils::split_region_migration_task(task, &self.context_factory.table_metadata_manager)
+                .await?;
+        let mut batches = Vec::new();
+        if !leaders.region_ids.is_empty() {
+            batches.push(self.build_batch_procedure(context.clone(), leaders).await?);
+        }
+        if let Some(factory) = &self.follower_migration_factory
+            && !followers.region_ids.is_empty()
+        {
+            let mut migrating = Vec::new();
+            followers.region_ids.retain(|id| {
+                if self.tracker.contains(*id) {
+                    migrating.push(*id);
+                    false
+                } else {
+                    true
+                }
+            });
+            let mut analysis = utils::analyze_region_follower_migration_task(
+                &followers,
+                &self.context_factory.table_metadata_manager,
+            )
+            .await?;
+            analysis.migrating = migrating;
+            followers.region_ids.clone_from(&analysis.pending);
+            let procedure = if followers.region_ids.is_empty() {
+                None
+            } else {
+                Some(factory.build(context, followers).await?)
+            };
+            batches.push(BuiltMigrationBatch {
+                analysis,
+                procedure,
+            });
+        }
+        Ok(batches)
+    }
+
     /// Builds a batch without submitting it. The returned procedure owns the guards
     /// of its pending regions; skipped regions are reported separately.
     pub(crate) async fn build_batch_procedure(
@@ -617,7 +682,7 @@ impl RegionMigrationManager {
             .iter()
             .any(|peer| peer.id == task.from_peer.id)
         {
-            let Some(factory) = self.plugins.get::<RegionFollowerMigrationFactoryRef>() else {
+            let Some(factory) = &self.follower_migration_factory else {
                 return Ok(None);
             };
             ensure!(
@@ -630,7 +695,10 @@ impl RegionMigrationManager {
                     err_msg: "The destination already hosts a replica of the region",
                 }
             );
-            return factory.build(procedure_context, task).await.map(Some);
+            return factory
+                .build(procedure_context, task.into())
+                .await
+                .map(Some);
         }
 
         self.build_leader_subprocedure(procedure_context, task, &region_route)
@@ -754,14 +822,99 @@ mod test {
 
     use super::*;
     use crate::procedure::region_migration::test_util::{
-        TestFollowerMigrationFactory, TestingEnv, new_persistent_context,
+        TestRegionFollowerMigrationProcedureFactory, TestingEnv, new_persistent_context,
     };
+
+    #[tokio::test]
+    async fn test_build_mixed_role_batches() {
+        let env = TestingEnv::new();
+        let regions = (1..=3).map(|n| RegionId::new(1024, n)).collect::<Vec<_>>();
+        env.create_physical_table_metadata(
+            new_test_table_info(1024),
+            regions
+                .iter()
+                .enumerate()
+                .map(|(i, id)| RegionRoute {
+                    region: Region::new_test(*id),
+                    leader_peer: Some(Peer::empty(if i == 0 { 2 } else { 1 })),
+                    follower_peers: if i == 0 { vec![] } else { vec![Peer::empty(2)] },
+                    ..Default::default()
+                })
+                .collect(),
+        )
+        .await;
+        let manager =
+            RegionMigrationManager::new(env.procedure_manager().clone(), env.context_factory());
+        let factory = Arc::new(TestRegionFollowerMigrationProcedureFactory {
+            tracker: manager.tracker().clone(),
+        });
+        let manager = manager.with_follower_migration_factory(factory);
+        let task = RegionMigrationTaskBatch {
+            region_ids: regions.clone(),
+            from_peer: Peer::empty(2),
+            to_peer: Peer::empty(3),
+            timeout: Duration::from_secs(30),
+            trigger_reason: RegionMigrationTriggerReason::Manual,
+        };
+        let batches = manager
+            .build_batch_procedures(ProcedureContext::default(), task.clone())
+            .await
+            .unwrap();
+        assert_eq!(2, batches.len());
+        assert_eq!(&regions[..1], batches[0].analysis.pending);
+        assert_eq!(&regions[1..], batches[1].analysis.pending);
+        assert_eq!(
+            "test-follower-migration",
+            batches[1].procedure.as_ref().unwrap().procedure.type_name()
+        );
+        for id in &regions {
+            assert!(manager.tracker.contains(*id));
+        }
+        let skipped = manager
+            .build_batch_procedures(ProcedureContext::default(), task)
+            .await
+            .unwrap();
+        assert!(skipped.iter().all(|batch| batch.procedure.is_none()));
+        assert_eq!(
+            3,
+            skipped
+                .iter()
+                .map(|batch| batch.analysis.migrating.len())
+                .sum::<usize>()
+        );
+        drop(batches);
+        for id in regions {
+            assert!(!manager.tracker.contains(id));
+        }
+    }
+
+    #[test]
+    fn test_batch_guard_failure_releases_partial_registration() {
+        let tracker = RegionMigrationProcedureTracker::default();
+        let task = RegionMigrationTaskBatch {
+            region_ids: vec![RegionId::new(1024, 1), RegionId::new(1024, 2)],
+            from_peer: Peer::empty(1),
+            to_peer: Peer::empty(2),
+            timeout: Duration::from_secs(30),
+            trigger_reason: RegionMigrationTriggerReason::Manual,
+        };
+        let running = task.tasks().nth(1).unwrap();
+        let guard = tracker.insert_running_procedure(&running).unwrap();
+        assert!(tracker.insert_running_batch(&task).is_err());
+        assert!(!tracker.contains(task.region_ids[0]));
+        assert!(tracker.contains(task.region_ids[1]));
+        drop(guard);
+        let guards = tracker.insert_running_batch(&task).unwrap();
+        assert_eq!(2, guards.len());
+        drop(guards);
+        assert!(!tracker.contains(task.region_ids[0]));
+        assert!(!tracker.contains(task.region_ids[1]));
+    }
 
     #[tokio::test]
     async fn test_follower_migration_plugin_dispatch() {
         for installed in [false, true] {
             let env = TestingEnv::new();
-            let plugins = Plugins::default();
             let region_id = RegionId::new(1024, 1);
             env.create_physical_table_metadata(
                 new_test_table_info(1024),
@@ -773,16 +926,13 @@ mod test {
                 }],
             )
             .await;
-            let manager =
-                RegionMigrationManager::new(env.procedure_manager().clone(), env.context_factory())
-                    .with_plugins(plugins.clone());
-            // Register after manager construction, as enterprise initialization does.
+            let mut manager =
+                RegionMigrationManager::new(env.procedure_manager().clone(), env.context_factory());
             if installed {
-                plugins.insert::<RegionFollowerMigrationFactoryRef>(Arc::new(
-                    TestFollowerMigrationFactory {
-                        tracker: manager.tracker().clone(),
-                    },
-                ));
+                let factory = Arc::new(TestRegionFollowerMigrationProcedureFactory {
+                    tracker: manager.tracker().clone(),
+                });
+                manager = manager.with_follower_migration_factory(factory);
             }
             let task = RegionMigrationProcedureTask::new(
                 region_id,
@@ -822,7 +972,6 @@ mod test {
     async fn test_submit_follower_migration() {
         for installed in [false, true] {
             let env = TestingEnv::new();
-            let plugins = Plugins::default();
             let region_id = RegionId::new(1024, 1);
             env.create_physical_table_metadata(
                 new_test_table_info(1024),
@@ -834,15 +983,13 @@ mod test {
                 }],
             )
             .await;
-            let manager =
-                RegionMigrationManager::new(env.procedure_manager().clone(), env.context_factory())
-                    .with_plugins(plugins.clone());
+            let mut manager =
+                RegionMigrationManager::new(env.procedure_manager().clone(), env.context_factory());
             if installed {
-                plugins.insert::<RegionFollowerMigrationFactoryRef>(Arc::new(
-                    TestFollowerMigrationFactory {
-                        tracker: manager.tracker().clone(),
-                    },
-                ));
+                let factory = Arc::new(TestRegionFollowerMigrationProcedureFactory {
+                    tracker: manager.tracker().clone(),
+                });
+                manager = manager.with_follower_migration_factory(factory);
             }
             let task = RegionMigrationProcedureTask::new(
                 region_id,
@@ -894,15 +1041,12 @@ mod test {
     #[tokio::test]
     async fn test_follower_migration_rejects_existing_replica() {
         let env = TestingEnv::new();
-        let plugins = Plugins::default();
-        plugins.insert::<RegionFollowerMigrationFactoryRef>(Arc::new(
-            TestFollowerMigrationFactory {
-                tracker: RegionMigrationProcedureTracker::default(),
-            },
-        ));
         let manager =
-            RegionMigrationManager::new(env.procedure_manager().clone(), env.context_factory())
-                .with_plugins(plugins);
+            RegionMigrationManager::new(env.procedure_manager().clone(), env.context_factory());
+        let factory = Arc::new(TestRegionFollowerMigrationProcedureFactory {
+            tracker: manager.tracker().clone(),
+        });
+        let manager = manager.with_follower_migration_factory(factory);
         let region_id = RegionId::new(1024, 1);
         env.create_physical_table_metadata(
             new_test_table_info(1024),

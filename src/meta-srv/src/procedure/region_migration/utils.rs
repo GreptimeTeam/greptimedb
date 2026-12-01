@@ -43,7 +43,32 @@ pub struct RegionMigrationTaskBatch {
     pub trigger_reason: RegionMigrationTriggerReason,
 }
 
+impl From<RegionMigrationProcedureTask> for RegionMigrationTaskBatch {
+    fn from(task: RegionMigrationProcedureTask) -> Self {
+        Self {
+            region_ids: vec![task.region_id],
+            from_peer: task.from_peer,
+            to_peer: task.to_peer,
+            timeout: task.timeout,
+            trigger_reason: task.trigger_reason,
+        }
+    }
+}
+
 impl RegionMigrationTaskBatch {
+    /// Returns the per-region tasks sharing this batch's peers and execution budget.
+    pub fn tasks(&self) -> impl Iterator<Item = RegionMigrationProcedureTask> + '_ {
+        self.region_ids.iter().copied().map(|region_id| {
+            RegionMigrationProcedureTask::new(
+                region_id,
+                self.from_peer.clone(),
+                self.to_peer.clone(),
+                self.timeout,
+                self.trigger_reason,
+            )
+        })
+    }
+
     /// Constructs a [`RegionMigrationTaskBatch`] from a vector of region migration procedure tasks.
     ///
     /// Aggregates region IDs, determines source and destination peers, sets an appropriate timeout,
@@ -183,6 +208,68 @@ pub async fn analyze_region_migration_task(
     task: &RegionMigrationTaskBatch,
     table_metadata_manager: &TableMetadataManagerRef,
 ) -> Result<RegionMigrationAnalysis> {
+    analyze_region_migration_task_with(task, table_metadata_manager, |result, route| {
+        update_result_with_region_route(result, route, task.from_peer.id, task.to_peer.id)
+    })
+    .await
+}
+
+/// Uses the same route traversal for follower validation and leader validation.
+pub(crate) async fn analyze_region_follower_migration_task(
+    task: &RegionMigrationTaskBatch,
+    metadata: &TableMetadataManagerRef,
+) -> Result<RegionMigrationAnalysis> {
+    analyze_region_migration_task_with(task, metadata, |result, route| {
+        if !route
+            .follower_peers
+            .iter()
+            .any(|peer| peer.id == task.from_peer.id)
+        {
+            result.leader_changed.push(route.region.id);
+        } else if route
+            .leader_peer
+            .as_ref()
+            .is_some_and(|peer| peer.id == task.to_peer.id)
+            || has_peer_conflict(route, task.to_peer.id)
+        {
+            result.peer_conflict.push(route.region.id);
+        } else {
+            result.pending.push(route.region.id);
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Separates follower regions while leaving missing routes for normal batch reconciliation.
+pub(crate) async fn split_region_migration_task(
+    task: RegionMigrationTaskBatch,
+    metadata: &TableMetadataManagerRef,
+) -> Result<(RegionMigrationTaskBatch, RegionMigrationTaskBatch)> {
+    let mut follower_ids = HashSet::new();
+    analyze_region_migration_task_with(&task, metadata, |_, route| {
+        if route
+            .follower_peers
+            .iter()
+            .any(|peer| peer.id == task.from_peer.id)
+        {
+            follower_ids.insert(route.region.id);
+        }
+        Ok(())
+    })
+    .await?;
+    let mut followers = task.clone();
+    followers.region_ids.retain(|id| follower_ids.contains(id));
+    let mut leaders = task;
+    leaders.region_ids.retain(|id| !follower_ids.contains(id));
+    Ok((leaders, followers))
+}
+
+async fn analyze_region_migration_task_with(
+    task: &RegionMigrationTaskBatch,
+    table_metadata_manager: &TableMetadataManagerRef,
+    mut classify: impl FnMut(&mut RegionMigrationAnalysis, &RegionRoute) -> Result<()>,
+) -> Result<RegionMigrationAnalysis> {
     if task.to_peer.id == task.from_peer.id {
         return error::InvalidArgumentsSnafu {
             err_msg: format!(
@@ -225,12 +312,7 @@ pub async fn analyze_region_migration_task(
             .iter()
             .filter(|r| region_ids.contains(&r.region.id))
         {
-            update_result_with_region_route(
-                &mut result,
-                region_route,
-                task.from_peer.id,
-                task.to_peer.id,
-            )?;
+            classify(&mut result, region_route)?;
         }
 
         for region_id in region_ids {

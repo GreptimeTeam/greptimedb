@@ -54,14 +54,15 @@ use common_procedure::{
 };
 use common_telemetry::{debug, error, info};
 pub use manager::{
-    RegionFollowerMigrationFactory, RegionFollowerMigrationFactoryRef, RegionMigrationManagerRef,
-    RegionMigrationProcedureGuard, RegionMigrationProcedureTask, RegionMigrationProcedureTracker,
-    RegionMigrationTriggerReason,
+    RegionFollowerMigrationProcedureFactory, RegionFollowerMigrationProcedureFactoryRef,
+    RegionMigrationManager, RegionMigrationManagerRef, RegionMigrationProcedureGuard,
+    RegionMigrationProcedureTask, RegionMigrationProcedureTracker, RegionMigrationTriggerReason,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use snafu::{OptionExt, ResultExt};
 use store_api::storage::{RegionId, TableId};
 use tokio::time::Instant;
+pub use utils::RegionMigrationTaskBatch;
 
 use self::migration_start::RegionMigrationStart;
 use crate::error::{self, Result};

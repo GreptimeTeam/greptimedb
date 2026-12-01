@@ -42,7 +42,6 @@ use common_procedure::{
 use common_procedure_test::MockContextProvider;
 use common_telemetry::debug;
 use futures::future::BoxFuture;
-use snafu::OptionExt;
 use store_api::storage::{RegionId, TableId};
 use table::metadata::TableInfo;
 
@@ -54,7 +53,7 @@ use crate::procedure::region_migration::close_downgraded_region::CloseDowngraded
 use crate::procedure::region_migration::downgrade_leader_region::DowngradeLeaderRegion;
 use crate::procedure::region_migration::flush_leader_region::PreFlushRegion;
 use crate::procedure::region_migration::manager::{
-    RegionFollowerMigrationFactory, RegionMigrationProcedureGuard, RegionMigrationProcedureTask,
+    RegionFollowerMigrationProcedureFactory, RegionMigrationProcedureGuard,
     RegionMigrationProcedureTracker,
 };
 use crate::procedure::region_migration::migration_abort::RegionMigrationAbort;
@@ -734,7 +733,7 @@ fn table_metadata_manager_observing_keeper(
 }
 
 struct TestFollowerMigration {
-    _guard: RegionMigrationProcedureGuard,
+    _guards: Vec<RegionMigrationProcedureGuard>,
 }
 
 #[async_trait::async_trait]
@@ -756,25 +755,20 @@ impl Procedure for TestFollowerMigration {
     }
 }
 
-pub(crate) struct TestFollowerMigrationFactory {
+pub(crate) struct TestRegionFollowerMigrationProcedureFactory {
     pub(crate) tracker: RegionMigrationProcedureTracker,
 }
 
 #[async_trait::async_trait]
-impl RegionFollowerMigrationFactory for TestFollowerMigrationFactory {
+impl RegionFollowerMigrationProcedureFactory for TestRegionFollowerMigrationProcedureFactory {
     async fn build(
         &self,
         context: common_procedure::ProcedureContext,
-        task: RegionMigrationProcedureTask,
+        task: crate::procedure::region_migration::utils::RegionMigrationTaskBatch,
     ) -> Result<ProcedureWithId> {
-        let guard =
-            self.tracker
-                .insert_running_procedure(&task)
-                .context(error::MigrationRunningSnafu {
-                    region_id: task.region_id,
-                })?;
+        let guards = self.tracker.insert_running_batch(&task)?;
         Ok(
-            ProcedureWithId::with_random_id(Box::new(TestFollowerMigration { _guard: guard }))
+            ProcedureWithId::with_random_id(Box::new(TestFollowerMigration { _guards: guards }))
                 .with_context(context),
         )
     }

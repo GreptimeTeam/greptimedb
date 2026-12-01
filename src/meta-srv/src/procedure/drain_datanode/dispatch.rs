@@ -29,7 +29,6 @@ use crate::procedure::drain_datanode::cursor::DrainDatanodeCursor;
 use crate::procedure::drain_datanode::{
     Context, DrainDatanodeStrategy, State, SubprocedureMeta, utils,
 };
-use crate::procedure::region_migration::RegionMigrationProcedureTask;
 use crate::procedure::region_migration::utils::RegionMigrationTaskBatch;
 
 /// Submits the cursor's prepared batches as detached children and collects their results.
@@ -39,9 +38,6 @@ pub(crate) struct Dispatch {
     /// Prepared batches retained until all children have been built successfully.
     #[serde(skip)]
     pub(crate) batches: Vec<RegionMigrationTaskBatch>,
-    /// Individual follower migrations selected by the cursor.
-    #[serde(skip)]
-    pub(crate) follower_tasks: Vec<RegionMigrationProcedureTask>,
     /// Dispatched children whose results have not been collected yet.
     #[serde(skip)]
     inflight_subprocedures: Vec<SubprocedureMeta>,
@@ -52,15 +48,8 @@ impl Dispatch {
     pub(crate) fn new(batches: Vec<RegionMigrationTaskBatch>) -> Self {
         Self {
             batches,
-            follower_tasks: vec![],
             inflight_subprocedures: vec![],
         }
-    }
-
-    /// Adds follower migrations without mixing them into leader batches.
-    pub(crate) fn with_followers(mut self, tasks: Vec<RegionMigrationProcedureTask>) -> Self {
-        self.follower_tasks = tasks;
-        self
     }
 
     /// Waits for every migration in the batch before applying the drain strategy.
@@ -179,35 +168,37 @@ impl Dispatch {
             let region_ids = task.region_ids.clone();
             match ctx
                 .region_migration_manager
-                .build_batch_procedure(submission_context.clone(), task)
+                .build_batch_procedures(submission_context.clone(), task)
                 .await
             {
-                Ok(batch) => {
-                    let result = batch.analysis;
-                    if !result.peer_conflict.is_empty() {
-                        let err = error::DrainDatanodeAbortSnafu {
-                            node_id,
-                            failed_regions: result.peer_conflict.clone(),
+                Ok(batches) => {
+                    for batch in batches {
+                        let result = batch.analysis;
+                        if !result.peer_conflict.is_empty() {
+                            let err = error::DrainDatanodeAbortSnafu {
+                                node_id,
+                                failed_regions: result.peer_conflict.clone(),
+                            }
+                            .build();
+                            if ctx.persistent_ctx.strategy == DrainDatanodeStrategy::FailFast {
+                                return Err(err);
+                            }
+                            failures.push((err, result.peer_conflict));
                         }
-                        .build();
-                        if ctx.persistent_ctx.strategy == DrainDatanodeStrategy::FailFast {
-                            return Err(err);
+                        if !result.table_not_found.is_empty() {
+                            warn!(
+                                "Skipping dropped regions while draining datanode {}: {:?}",
+                                node_id, result.table_not_found
+                            );
                         }
-                        failures.push((err, result.peer_conflict));
-                    }
-                    if !result.table_not_found.is_empty() {
-                        warn!(
-                            "Skipping dropped regions while draining datanode {}: {:?}",
-                            node_id, result.table_not_found
-                        );
-                    }
-                    if let Some(child) = batch.procedure {
-                        targets.push((target_node_id, result.pending.len()));
-                        inflight.push(SubprocedureMeta {
-                            region_ids: result.pending,
-                            procedure_id: child.id,
-                        });
-                        children.push(child);
+                        if let Some(child) = batch.procedure {
+                            targets.push((target_node_id, result.pending.len()));
+                            inflight.push(SubprocedureMeta {
+                                region_ids: result.pending,
+                                procedure_id: child.id,
+                            });
+                            children.push(child);
+                        }
                     }
                 }
                 Err(e) => {
@@ -221,40 +212,11 @@ impl Dispatch {
                 }
             }
         }
-        for task in self.follower_tasks.clone() {
-            let region_id = task.region_id;
-            let target_node_id = task.to_peer.id;
-            match ctx
-                .region_migration_manager
-                .build_subprocedure(submission_context.clone(), task)
-                .await
-            {
-                Ok(Some(child)) => {
-                    targets.push((target_node_id, 1));
-                    inflight.push(SubprocedureMeta {
-                        region_ids: vec![region_id],
-                        procedure_id: child.id,
-                    });
-                    children.push(child);
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    let failed = Self::collect_failed_regions(ctx, &[region_id]).await?;
-                    if !failed.is_empty() {
-                        if ctx.persistent_ctx.strategy == DrainDatanodeStrategy::FailFast {
-                            return Err(e);
-                        }
-                        failures.push((e, failed));
-                    }
-                }
-            }
-        }
         // Reconciliation can fail; publish failures only after every batch is checked.
         for (error, regions) in failures {
             ctx.handle_migration_error(error, &regions)?;
         }
         self.batches.clear();
-        self.follower_tasks.clear();
         self.inflight_subprocedures = inflight;
         for (target, count) in targets {
             METRIC_META_REGION_MIGRATION_DATANODES
@@ -295,7 +257,6 @@ impl State for Dispatch {
         Ok((
             Box::new(Self {
                 batches: vec![],
-                follower_tasks: vec![],
                 inflight_subprocedures: std::mem::take(&mut self.inflight_subprocedures),
             }),
             Status::Suspended {

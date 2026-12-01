@@ -18,7 +18,6 @@ use std::time::Duration;
 
 use api::v1::meta::MailboxMessage;
 use api::v1::meta::mailbox_message::Payload;
-use common_base::Plugins;
 use common_meta::DatanodeId;
 use common_meta::affinity::NoopAffinity;
 use common_meta::instruction::{
@@ -45,9 +44,11 @@ use crate::procedure::drain_datanode::{
     Context, DEFAULT_PARALLELISM, DrainDatanodeStrategy, PersistentContext, State,
 };
 use crate::procedure::region_migration::manager::{
-    RegionFollowerMigrationFactoryRef, RegionMigrationManager, RegionMigrationManagerRef,
+    RegionMigrationManager, RegionMigrationManagerRef,
 };
-use crate::procedure::region_migration::test_util::{TestFollowerMigrationFactory, TestingEnv};
+use crate::procedure::region_migration::test_util::{
+    TestRegionFollowerMigrationProcedureFactory, TestingEnv,
+};
 use crate::procedure::test_util::{MockHeartbeatReceiver, new_open_region_reply};
 use crate::service::mailbox::{Channel, MailboxRef};
 use crate::test_util::{create_meta_peer_client, new_node_scheduling_discovery, put_datanodes};
@@ -142,18 +143,14 @@ impl TestEnv {
     }
 
     pub(crate) fn with_follower_migration(mut self) -> Self {
-        let plugins = Plugins::default();
         let manager = RegionMigrationManager::new(
             self.env.procedure_manager().clone(),
             self.env.context_factory(),
-        )
-        .with_plugins(plugins.clone());
-        plugins.insert::<RegionFollowerMigrationFactoryRef>(Arc::new(
-            TestFollowerMigrationFactory {
-                tracker: manager.tracker().clone(),
-            },
-        ));
-        self.region_migration_manager = Arc::new(manager);
+        );
+        let factory = Arc::new(TestRegionFollowerMigrationProcedureFactory {
+            tracker: manager.tracker().clone(),
+        });
+        self.region_migration_manager = Arc::new(manager.with_follower_migration_factory(factory));
         self
     }
 

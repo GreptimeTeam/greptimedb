@@ -57,9 +57,11 @@ abstraction, election, key encoding, and the DDL manager live in `common-meta`;
   `common-meta`'s `DdlManager`, executed via `common-procedure`.
 - **Region migration**: `procedure/region_migration/manager.rs` plus per-step
   files; triggered by failover or an explicit command. Single-region submissions
-  dispatch source followers through the optional `RegionFollowerMigrationFactory` trait; without
-  a factory they return no procedure. Drain batches leaders and migrates followers
-  individually, excluding all existing replicas when choosing destinations. Plugins register recovery loaders before startup.
+  dispatch source followers through the optional `RegionFollowerMigrationProcedureFactory` trait; without
+  a factory they return no procedure. Drain batches both roles and excludes existing replicas
+  when choosing destinations. The builder resolves migration configurators; managers
+  hold typed factory references, not the plugin registry. Recovery loaders are
+  registered during construction, before startup.
 - **HTTP drain administration**: `service/admin/datanode.rs` checks the same leader
   predicate as gRPC procedure submission. Drain submissions and restoring scheduling
   wait for procedure recovery and share admission control in `procedure/drain_datanode/manager.rs`; retain both
