@@ -556,7 +556,9 @@ fn timestamp_parameter(
     client_type: &Type,
 ) -> PgWireResult<ScalarValue> {
     match server_type {
-        Some(ConcreteDataType::Timestamp(unit)) => timestamp_scalar(ts, arrow_time_unit(*unit)),
+        Some(ConcreteDataType::Timestamp(unit)) => {
+            timestamp_scalar(ts, unit.unit().as_arrow_time_unit())
+        }
         Some(server_type) => Err(invalid_parameter_error(
             "invalid_parameter_type",
             Some(format!("Expected: {}, found: {}", server_type, client_type)),
@@ -572,7 +574,7 @@ fn timestamp_array_parameter(
 ) -> PgWireResult<ScalarValue> {
     let unit = match server_type {
         Some(ConcreteDataType::List(list_type)) => match list_type.item_type() {
-            ConcreteDataType::Timestamp(unit) => arrow_time_unit(*unit),
+            ConcreteDataType::Timestamp(unit) => unit.unit().as_arrow_time_unit(),
             item_type => {
                 return Err(invalid_parameter_error(
                     "invalid_parameter_type",
@@ -610,15 +612,6 @@ fn timestamp_scalar(ts: Option<DateTime<Utc>>, unit: TimeUnit) -> PgWireResult<S
             None,
         ),
     })
-}
-
-fn arrow_time_unit(unit: TimestampType) -> TimeUnit {
-    match unit {
-        TimestampType::Second(_) => TimeUnit::Second,
-        TimestampType::Millisecond(_) => TimeUnit::Millisecond,
-        TimestampType::Microsecond(_) => TimeUnit::Microsecond,
-        TimestampType::Nanosecond(_) => TimeUnit::Nanosecond,
-    }
 }
 
 fn string_parameter_to_scalar_value(
