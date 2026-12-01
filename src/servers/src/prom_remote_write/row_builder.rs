@@ -33,6 +33,19 @@ pub struct PromCtx {
     pub physical_table: Option<String>,
 }
 
+impl From<PromCtx> for ContextOpt {
+    fn from(prom_ctx: PromCtx) -> Self {
+        let mut opt = ContextOpt::default();
+        if let Some(schema) = prom_ctx.schema {
+            opt.set_schema(schema);
+        }
+        if let Some(physical_table) = prom_ctx.physical_table {
+            opt.set_physical_table(physical_table);
+        }
+        opt
+    }
+}
+
 #[derive(Default, Debug)]
 pub struct TablesBuilder<'a> {
     pub tables: HashMap<PromCtx, HashMap<String, TableBuilder<'a>>>,
@@ -67,14 +80,7 @@ impl<'a> TablesBuilder<'a> {
         self.tables
             .drain()
             .map(|(prom, mut tables)| {
-                let mut opt = ContextOpt::default();
-                if let Some(physical_table) = prom.physical_table {
-                    opt.set_physical_table(physical_table);
-                }
-                if let Some(schema) = prom.schema {
-                    opt.set_schema(schema);
-                }
-
+                let opt = ContextOpt::from(prom);
                 let mut ctx_req = ContextReq::default();
                 let reqs = tables
                     .drain()
@@ -151,8 +157,14 @@ impl<'a> TableBuilder<'a> {
             ));
             let tag_num = self.col_indexes.len();
 
-            if let Some(e) = self.col_indexes.get_mut(raw_tag_name) {
-                row[*e].value_data = tag_value;
+            if let Some(&index) = self.col_indexes.get(raw_tag_name) {
+                if index < 2 {
+                    return Err(DecodeError::new(format!(
+                        "Label `{}` conflicts with a reserved column",
+                        String::from_utf8_lossy(raw_tag_name)
+                    )));
+                }
+                row[index].value_data = tag_value;
                 continue;
             }
 
@@ -309,6 +321,30 @@ mod tests {
                 Some(&ValueData::StringValue("v2".to_string())),
                 row.values[3].value_data.as_ref()
             );
+        }
+    }
+
+    #[test]
+    fn test_rejects_reserved_label_names() {
+        let sample = [Sample {
+            value: 1.0,
+            timestamp: 1,
+        }];
+        for labels in [
+            vec![PromLabel {
+                name: greptime_value().as_bytes(),
+                value: b"a",
+            }],
+            vec![PromLabel {
+                name: greptime_timestamp().as_bytes(),
+                value: b"a",
+            }],
+        ] {
+            let mut builder = TableBuilder::default();
+            let error = builder
+                .add_labels_and_samples(&labels, &sample, PromValidationMode::Strict)
+                .unwrap_err();
+            assert!(error.to_string().contains("reserved column"), "{error}");
         }
     }
 

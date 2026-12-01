@@ -168,10 +168,8 @@ impl PromTimeSeries {
         let row_num = self.samples.len();
 
         if !self.exemplars.is_empty() {
-            if self.duplicate_labels || self.table_name.is_empty() {
-                return Err(DecodeError::new(
-                    "exemplar series requires a metric name and unique labels",
-                ));
+            if self.table_name.is_empty() {
+                return Err(DecodeError::new("exemplar series requires a metric name"));
             }
             let inherited = self
                 .labels
@@ -310,6 +308,11 @@ impl<'a> PromWriteRequest<'a> {
                             return Err(DecodeError::new("delimited length exceeded"));
                         }
 
+                        if self.series.duplicate_labels {
+                            return Err(DecodeError::new(
+                                "Remote Write series has repeated label names",
+                            ));
+                        }
                         if processor.use_pipeline && !self.series.exemplars.is_empty() {
                             return Err(DecodeError::new(
                                 "Remote Write pipelines with exemplars are unsupported",
@@ -767,6 +770,46 @@ mod tests {
             assert_eq!(
                 write_request.as_row_insert_requests().ref_all_req().count(),
                 0
+            );
+        }
+    }
+
+    #[test]
+    fn test_decode_rejects_repeated_label_names() {
+        let label = |name: &str, value: &str| Label {
+            name: name.to_string(),
+            value: value.to_string(),
+        };
+        for labels in [
+            vec![label("__name__", "metric_a"), label("__name__", "metric_b")],
+            vec![
+                label("__name__", "metric"),
+                label("host", "a"),
+                label("host", "b"),
+            ],
+        ] {
+            let request = WriteRequest {
+                timeseries: vec![TimeSeries {
+                    labels,
+                    samples: vec![Sample {
+                        value: 1.0,
+                        timestamp: 1000,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let mut processor = PromSeriesProcessor::default_processor();
+            let error = PromWriteRequest::default()
+                .decode(
+                    request.encode_to_vec(),
+                    PromValidationMode::Strict,
+                    &mut processor,
+                )
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("repeated label names"),
+                "{error}"
             );
         }
     }
