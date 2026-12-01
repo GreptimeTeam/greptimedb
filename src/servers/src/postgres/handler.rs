@@ -408,6 +408,17 @@ impl QueryParser for DefaultQueryParser {
             return Ok(None);
         }
 
+        // Checked before the fixture and COPY shortcuts: their prefix matches
+        // would otherwise accept the first statement and drop the rest.
+        let parsed_statements = self.compatibility_parser.parse(sql);
+        if matches!(&parsed_statements, Ok(statements) if statements.len() > 1) {
+            return Err(PgWireError::UserError(Box::new(
+                PgErrorCode::Ec42601.to_err_info(
+                    "cannot insert multiple commands into a prepared statement".to_string(),
+                ),
+            )));
+        }
+
         if fixtures::matches(sql) {
             return Ok(Some(PgSqlPlan {
                 plan: SqlPlan::Shortcut(sql.to_string()),
@@ -428,15 +439,9 @@ impl QueryParser for DefaultQueryParser {
             }));
         }
 
-        let parsed_statements = self.compatibility_parser.parse(sql);
         let (sql, copy_to_stdout_format) = if let Ok(mut statements) = parsed_statements {
             if statements.is_empty() {
                 return Ok(None);
-            }
-            if statements.len() > 1 {
-                return Err(PgWireError::UserError(Box::new(ErrorInfo::from(
-                    PgErrorCode::Ec42P14,
-                ))));
             }
             let first_stmt = statements.remove(0);
             let format = check_copy_to_stdout(&first_stmt);

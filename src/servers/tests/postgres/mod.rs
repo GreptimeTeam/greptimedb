@@ -973,8 +973,10 @@ async fn test_extended_query_rejects_multiple_statements() -> Result<()> {
     let client = create_connection_with_given_db(server_port, DEFAULT_SCHEMA_NAME)
         .await
         .unwrap();
-    let error = client.prepare("SELECT 1; SELECT 2").await.unwrap_err();
-    assert_eq!(error.code().map(|code| code.code()), Some("42P14"));
+    for sql in ["SELECT 1; SELECT 2", "BEGIN; SELECT 1", "COMMIT; SELECT 1"] {
+        let error = client.prepare(sql).await.unwrap_err();
+        assert_eq!(error.code().map(|code| code.code()), Some("42601"), "{sql}");
+    }
 
     Ok(())
 }
