@@ -1611,13 +1611,6 @@ impl RegionEditRequest {
         self.staging_partition_expr = Some(partition_expr);
         self
     }
-
-    /// Preserves the provenance of SSTs copied from a source region's manifest.
-    #[cfg(feature = "enterprise")]
-    pub(crate) fn for_copy_region(mut self) -> Self {
-        self.kind = RegionEditKind::Import { external: false };
-        self
-    }
 }
 
 /// Whether the worker needs to install the edit in the in-memory version.

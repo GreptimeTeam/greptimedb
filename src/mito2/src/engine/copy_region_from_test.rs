@@ -47,7 +47,7 @@ async fn test_copy_shared_reference_contract(
     #[case] trusted_shared: bool,
 ) {
     use crate::manifest::action::RegionEdit;
-    use crate::request::{RegionEditRequest, WorkerRequest};
+    use crate::request::{RegionEditKind, RegionEditRequest, WorkerRequest};
     use crate::sst::file::{FileMeta, LEVEL_SHARED, RegionFileId, SHARED_LEVEL_SLOT};
     use crate::test_util::flush_region;
     use std::collections::HashSet;
@@ -109,7 +109,8 @@ async fn test_copy_shared_reference_contract(
         if trusted_shared {
             assert!(shared.dedup_marker_trusted);
             let (tx, rx) = tokio::sync::oneshot::channel();
-            let request = RegionEditRequest::new(id, edit, false, tx).for_copy_region();
+            let mut request = RegionEditRequest::new(id, edit, false, tx);
+            request.kind = RegionEditKind::Import { external: false };
             engine
                 .inner
                 .workers
@@ -1611,4 +1612,177 @@ async fn test_copy_region_from_write_after_barrier_waits_for_files() {
         target.state(),
         "the copy publish window must be released after the publish"
     );
+}
+
+// A copied shared reference is another region's bytes: it must land in the holder as a
+// reference, with the founder's ownership, the trusted dedup marker and an admission
+// sequence the holder's exact reads can use. A physically copied file is re-homed and
+// backfilled at the copy barrier instead.
+#[cfg(feature = "enterprise")]
+#[tokio::test]
+async fn test_copy_region_keeps_shared_reference_provenance() {
+    use crate::manifest::action::RegionEdit;
+    use crate::request::{RegionEditKind, RegionEditRequest, WorkerRequest};
+    use crate::sst::file::{FileMeta, LEVEL_SHARED, SHARED_LEVEL_SLOT};
+    use crate::test_util::flush_region;
+
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .await;
+    let owner_id = RegionId::new(3, 0);
+    let source_id = RegionId::new(3, 1);
+    let target_id = RegionId::new(3, 2);
+    let create = CreateRequestBuilder::new().build();
+    for id in [owner_id, source_id, target_id] {
+        engine
+            .handle_request(id, RegionRequest::Create(create.clone()))
+            .await
+            .unwrap();
+    }
+    // The founder owns the bytes every other region references.
+    put_rows(
+        &engine,
+        owner_id,
+        Rows {
+            schema: rows_schema(&create),
+            rows: build_rows(0, 3),
+        },
+    )
+    .await;
+    flush_region(&engine, owner_id, None).await;
+    let owner_file = engine.get_region(owner_id).unwrap().version().ssts.levels()[0]
+        .files()
+        .next()
+        .unwrap()
+        .meta_ref()
+        .clone();
+    assert!(owner_file.dedup_marker_trusted);
+
+    // A write first, so the source admits the reference at a sequence of its own.
+    put_rows(
+        &engine,
+        source_id,
+        Rows {
+            schema: rows_schema(&create),
+            rows: build_rows(10, 13),
+        },
+    )
+    .await;
+    let shared = FileMeta {
+        level: LEVEL_SHARED,
+        ..owner_file.clone()
+    };
+    let edit = RegionEdit {
+        files_to_add: vec![shared.clone()],
+        ..Default::default()
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut request = RegionEditRequest::new(source_id, edit, false, tx);
+    request.kind = RegionEditKind::Import { external: false };
+    engine
+        .inner
+        .workers
+        .submit_to_worker(source_id, WorkerRequest::EditRegion(request))
+        .await
+        .unwrap();
+    rx.await.unwrap().unwrap();
+    let source_shared = engine
+        .get_region(source_id)
+        .unwrap()
+        .version()
+        .ssts
+        .levels()[SHARED_LEVEL_SLOT]
+        .files[&shared.file_id]
+        .meta_ref()
+        .clone();
+    assert!(source_shared.dedup_marker_trusted);
+    assert!(
+        source_shared.sequence.is_some(),
+        "the source admits the reference at a sequence of its own"
+    );
+    let source_sequence = source_shared.sequence;
+    flush_region(&engine, source_id, None).await;
+
+    let target = engine.get_region(target_id).unwrap();
+    let barrier = target.version_control.current().last_sequence + 1;
+    engine
+        .copy_region_from(
+            target_id,
+            MitoCopyRegionFromRequest {
+                source_region_id: source_id,
+                parallelism: 1,
+            },
+        )
+        .await
+        .unwrap();
+
+    let installed = target.version();
+    let installed_shared = installed.ssts.levels()[SHARED_LEVEL_SLOT].files[&shared.file_id]
+        .meta_ref()
+        .clone();
+    assert_eq!(
+        owner_id, installed_shared.region_id,
+        "a reference keeps the founder's ownership"
+    );
+    assert!(
+        installed_shared.dedup_marker_trusted,
+        "a reference keeps the trusted dedup marker the source admitted"
+    );
+    assert_eq!(
+        Some(barrier),
+        installed_shared.sequence.map(|sequence| sequence.get()),
+        "the reference is re-admitted at the holder's barrier"
+    );
+    assert_ne!(
+        source_sequence, installed_shared.sequence,
+        "the holder admits the reference into its own domain instead of copying the source's sequence"
+    );
+    assert!(!installed_shared.preserve_row_sequence);
+
+    let installed_levels = installed.ssts.levels();
+    let physical = installed_levels[0]
+        .files()
+        .map(|file| file.meta_ref().clone())
+        .find(|file| file.file_id != shared.file_id)
+        .expect("the physically copied file is published");
+    assert_eq!(
+        target_id, physical.region_id,
+        "a physically copied file is re-homed to the holder"
+    );
+    assert!(physical.dedup_marker_trusted);
+    assert_eq!(
+        Some(barrier),
+        physical.sequence.map(|sequence| sequence.get()),
+        "the physically copied file is backfilled at the barrier"
+    );
+    assert!(!physical.preserve_row_sequence);
+    assert_eq!(
+        barrier,
+        target.version_control.committed_sequence(),
+        "the copy publishes the barrier as its watermark"
+    );
+
+    // The reference carries a sequence, so admitting an exact read on the holder takes it as
+    // part of the holder's domain instead of rejecting it as a broken sequence domain.
+    let (admitted, _) = crate::read::scan_region::exact_sequence_range(
+        &ScanRequest {
+            exact_sequence_range: true,
+            memtable_min_sequence: Some(0),
+            memtable_max_sequence: Some(barrier),
+            ..Default::default()
+        },
+        &installed,
+    )
+    .unwrap();
+    assert!(
+        admitted
+            .iter()
+            .any(|file| file.meta_ref().file_id == shared.file_id),
+        "the exact read admits the copied reference"
+    );
+    engine.stop().await.unwrap();
 }

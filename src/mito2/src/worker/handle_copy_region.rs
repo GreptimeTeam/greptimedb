@@ -31,6 +31,7 @@ use crate::request::{
 };
 use crate::sst::file::{self, FileMeta};
 use crate::sst::location::region_dir_from_table_dir;
+use crate::worker::handle_manifest::prepare_region_edit;
 use crate::worker::{RegionWorkerLoop, WorkerRequestWithTime, resume_queued_writes};
 
 /// COPY locks shared by one region worker and its background tasks.
@@ -280,16 +281,7 @@ impl<S> RegionWorkerLoop<S> {
         files_to_add.retain(|file| !visible_files.contains(&file.file_id));
 
         if !files_to_add.is_empty() {
-            // Backfill the barrier on the copied files in the same publish: a barrier-less
-            // copy would be reported as an incomplete discovery candidate set forever, so
-            // the degraded path could never make progress. The rows are virtualized at the
-            // barrier, which is exactly what `remap_copied_file_meta` refuses to trust from
-            // the source domain.
-            for file in &mut files_to_add {
-                file.sequence = std::num::NonZeroU64::new(barrier);
-                file.preserve_row_sequence = false;
-            }
-            let edit = RegionEdit {
+            let mut edit = RegionEdit {
                 files_to_add,
                 files_to_remove: vec![],
                 timestamp_ms: Some(chrono::Utc::now().timestamp_millis()),
@@ -301,6 +293,38 @@ impl<S> RegionWorkerLoop<S> {
                 committed_sequence: Some(barrier),
                 ..Default::default()
             };
+            if edit
+                .files_to_add
+                .iter()
+                .any(|file| file.level == file::LEVEL_SHARED)
+            {
+                // A shared reference is another region's bytes: the rows keep the creator's
+                // numbering, so the copy admits it through the import rules (`external =
+                // false`) the edit lane uses, instead of re-marking it as rewritten bytes.
+                // That is what keeps the founder's `region_id`, the trusted dedup marker and
+                // the reference `sequence` an exact read needs (a foreign-owned file without
+                // one is refused as a broken sequence domain, see
+                // `read::scan_region::exact_sequence_range`), and it validates the shared
+                // compounds this path would otherwise admit unchecked.
+                prepare_region_edit(region, &mut edit, false)?;
+                // The helper allocates the same barrier the window reserved; clamping keeps a
+                // publication that landed inside the window from making the watermark disagree
+                // with the sequences it stamped on the files.
+                edit.committed_sequence = Some(
+                    edit.committed_sequence
+                        .map_or(barrier, |prepared| prepared.max(barrier)),
+                );
+            } else {
+                // Backfill the barrier on the copied files in the same publish: a barrier-less
+                // copy would be reported as an incomplete discovery candidate set forever, so
+                // the degraded path could never make progress. The rows are virtualized at the
+                // barrier, which is exactly what `remap_copied_file_meta` refuses to trust from
+                // the source domain.
+                for file in &mut edit.files_to_add {
+                    file.sequence = std::num::NonZeroU64::new(barrier);
+                    file.preserve_row_sequence = false;
+                }
+            }
             // Shared references are persisted on this path too. Handing them to the region
             // edit lane instead would drop them back onto the publish window this publication
             // holds, so they must be persisted and published in the window like physically

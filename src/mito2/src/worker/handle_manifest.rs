@@ -1035,7 +1035,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     }
 }
 
-fn prepare_region_edit(
+/// Prepares an edit for admission: validates the formats and the shared references, and
+/// attributes the files to the region's sequence domain.
+pub(super) fn prepare_region_edit(
     region: &MitoRegionRef,
     edit: &mut RegionEdit,
     external: bool,

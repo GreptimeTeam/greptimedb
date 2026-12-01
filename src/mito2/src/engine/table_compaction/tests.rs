@@ -142,7 +142,8 @@ async fn promote_flushed_files(
     };
     if trusted_inputs {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let request = RegionEditRequest::new(region_id, edit, false, tx).for_copy_region();
+        let mut request = RegionEditRequest::new(region_id, edit, false, tx);
+        request.kind = crate::request::RegionEditKind::Import { external: false };
         engine
             .inner
             .workers
