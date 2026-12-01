@@ -348,8 +348,8 @@ impl BatchingTask {
             if capable {
                 // A `sequence_range` delta is the only read that must split an adopted file into
                 // already-consumed and not-yet-consumed rows. It reads the physical `__sequence`
-                // column and lets the file's own substituted cut hide the rows whose number a
-                // compaction substituted.
+                // column; a file whose sequences a compaction rewrote cannot serve that split, so
+                // the read is refused and the flow recomputes the round's windows without a cursor.
                 extensions.push((FLOW_READ_ROW_SEQUENCE, "true".to_string()));
             }
         }

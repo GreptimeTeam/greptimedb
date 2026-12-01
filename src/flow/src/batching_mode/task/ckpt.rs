@@ -30,6 +30,10 @@ use crate::metrics::{
 };
 use crate::{Error, FlowId};
 
+/// The prefix storage states when it refuses an exact sequence-range read because a file's row
+/// sequences were rewritten.
+const SEQUENCE_RANGE_UNSUPPORTED: &str = "SEQUENCE_RANGE_UNSUPPORTED";
+
 impl BatchingTask {
     /// Classify execution errors into checkpoint fallback reasons. A stale
     /// snapshot fence is special only for fenced repair chunks.
@@ -43,11 +47,37 @@ impl BatchingTask {
             } else {
                 FlowQueryFallbackReason::StaleCursor
             }
+        } else if Self::is_exact_read_refusal(err, coverage) {
+            FlowQueryFallbackReason::ExactReadRefused
         } else if matches!(coverage, QueryCoverage::IncrementalDelta) {
             FlowQueryFallbackReason::IncrementalQueryFailure
         } else {
             FlowQueryFallbackReason::QueryFailure
         }
+    }
+
+    /// Whether this round's exact read was refused rather than merely failing.
+    ///
+    /// A refusal is permanent for the file that caused it, so it is classified apart from a
+    /// generic incremental failure: the status code is the contract, and a refusal whose status
+    /// was wrapped still names itself in the message chain.
+    fn is_exact_read_refusal(err: &Error, coverage: &QueryCoverage) -> bool {
+        coverage.is_incremental_delta()
+            && (err.status_code() == StatusCode::Unsupported
+                || Self::exact_read_refusal_detail(err).is_some())
+    }
+
+    /// The message that refused the read, if any, carrying the refused region and file.
+    pub(super) fn exact_read_refusal_detail(err: &Error) -> Option<String> {
+        let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
+        while let Some(error) = current {
+            let message = error.to_string();
+            if message.contains(SEQUENCE_RANGE_UNSUPPORTED) {
+                return Some(message);
+            }
+            current = error.source();
+        }
+        None
     }
 
     /// Apply the conservative state transition for a failed query. This never

@@ -23,7 +23,7 @@ use catalog::memory::MemoryCatalogManager;
 use catalog::{DeregisterTableRequest, RegisterTableRequest};
 use client::OutputWithMetrics;
 use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
-use common_error::ext::BoxedError;
+use common_error::ext::{BoxedError, ErrorExt};
 use common_error::mock::MockError;
 use common_error::status_code::StatusCode;
 use common_query::Output;
@@ -4347,13 +4347,7 @@ impl crate::batching_mode::frontend_client::GrpcQueryHandlerWithBoxedError
             ),
             "the rewritten delta-sink merge must dispatch as an insert plan"
         );
-        let mut output = Output::new_with_affected_rows(0);
-        // An exact read has to state the rows it hid; this peer's read hid none.
-        output.meta.terminal_metrics = Some(RecordBatchMetrics {
-            substituted_row_ranges: Some(Vec::new()),
-            ..Default::default()
-        });
-        Ok(output)
+        Ok(Output::new_with_affected_rows(0))
     }
 }
 
@@ -4831,220 +4825,63 @@ async fn test_build_flow_query_extensions_marks_fenced_repair_dml() {
     );
 }
 
-/// A frontend that answers an exact incremental read, stating the hidden-row report the flow must
-/// recompute (`None` leaves the report unstated).
-#[derive(Default)]
-struct HiddenRowReportHandler {
-    report:
-        std::sync::Mutex<Option<Option<Vec<common_recordbatch::adapter::SubstitutedRowRanges>>>>,
+/// Storage refusing an exact read: the status code plus the message that names the file and region
+/// it could not serve exactly.
+#[derive(Debug)]
+struct RefusedExactRead {
+    code: StatusCode,
+}
+
+impl std::fmt::Display for RefusedExactRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "SEQUENCE_RANGE_UNSUPPORTED: exact sequence-range read unsupported, region: 1, \
+             min_seq: 10, max_seq: 20, reason: the file's substituted cut cannot serve an exact \
+             read, retry_hint: FALLBACK_MEMTABLE_ONLY_OR_FULL_RECOMPUTE"
+        )
+    }
+}
+
+impl std::error::Error for RefusedExactRead {}
+
+impl common_error::ext::StackError for RefusedExactRead {
+    fn debug_fmt(&self, _: usize, _: &mut Vec<String>) {}
+
+    fn next(&self) -> Option<&dyn common_error::ext::StackError> {
+        None
+    }
+}
+
+impl common_error::ext::ErrorExt for RefusedExactRead {
+    fn status_code(&self) -> StatusCode {
+        self.code
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn retry_hint(&self) -> common_error::ext::RetryHint {
+        common_error::ext::RetryHint::NonRetryable
+    }
+}
+
+/// A frontend that refuses the first `refused_rounds` exact reads and then answers with the
+/// watermarks of that round.
+struct RefusingExactReadHandler {
+    refused_rounds: usize,
+    code: StatusCode,
+    round: std::sync::atomic::AtomicUsize,
     dispatched: std::sync::atomic::AtomicUsize,
+    incremental: std::sync::Mutex<Vec<bool>>,
+    watermarks: std::sync::Mutex<Vec<Vec<(u64, u64)>>>,
 }
 
 #[async_trait::async_trait]
 impl crate::batching_mode::frontend_client::GrpcQueryHandlerWithBoxedError
-    for HiddenRowReportHandler
+    for RefusingExactReadHandler
 {
-    async fn do_query(
-        &self,
-        query: api::v1::greptime_request::Request,
-        _ctx: QueryContextRef,
-    ) -> std::result::Result<Output, BoxedError> {
-        let api::v1::greptime_request::Request::Query(request) = query else {
-            panic!("an incremental delta must issue a query request");
-        };
-        assert!(
-            matches!(
-                request.query,
-                Some(api::v1::query_request::Query::InsertIntoPlan(_))
-            ),
-            "the incremental delta must be dispatched as an insert plan"
-        );
-        self.dispatched.fetch_add(1, Ordering::SeqCst);
-        let mut output = Output::new_with_affected_rows(2);
-        output.meta.terminal_metrics = Some(RecordBatchMetrics {
-            region_watermarks: vec![
-                RegionWatermarkEntry {
-                    region_id: 1,
-                    partition_expr: None,
-                    watermark: Some(30),
-                },
-                RegionWatermarkEntry {
-                    region_id: 2,
-                    partition_expr: None,
-                    watermark: Some(40),
-                },
-            ],
-            substituted_row_ranges: self.report.lock().unwrap().clone().unwrap_or(None),
-            ..Default::default()
-        });
-        Ok(output)
-    }
-}
-
-fn hidden_row_report_frontend(
-    report: Option<Vec<common_recordbatch::adapter::SubstitutedRowRanges>>,
-) -> (Arc<FrontendClient>, Arc<HiddenRowReportHandler>) {
-    let handler = Arc::new(HiddenRowReportHandler::default());
-    *handler.report.lock().unwrap() = Some(report);
-    let as_handler: Arc<dyn crate::batching_mode::frontend_client::GrpcQueryHandlerWithBoxedError> =
-        handler.clone();
-    (
-        Arc::new(FrontendClient::from_grpc_handler(
-            Arc::downgrade(&as_handler),
-            QueryOptions::default(),
-        )),
-        handler,
-    )
-}
-
-fn hidden_ranges(
-    region_id: u64,
-    start_millis: i64,
-    end_millis: i64,
-) -> Vec<common_recordbatch::adapter::SubstitutedRowRanges> {
-    vec![common_recordbatch::adapter::SubstitutedRowRanges {
-        region_id,
-        ranges: vec![common_recordbatch::adapter::SubstitutedRange {
-            start_millis,
-            end_millis,
-        }],
-    }]
-}
-
-/// The rows an exact read hid owe the whole windows they fall in: the round dispatches its insert
-/// plan, then leaves incremental mode with those windows dirty so the next execution re-reads them
-/// without the cursor that hid them - even though it proved watermarks that advance the cursor.
-#[tokio::test]
-async fn test_incremental_delta_owes_whole_windows_for_hidden_rows() {
-    let TestTaskParts {
-        task, query_engine, ..
-    } = new_fenced_incremental_test_task().await;
-    let plan = seed_fenced_incremental_plan(
-        &task,
-        &query_engine,
-        HashMap::from([(1_u64, 10_u64), (2_u64, 20_u64)]),
-    )
-    .await;
-    // 7s and 12s fall in the flow's own 5-second windows 5s..10s and 10s..15s.
-    let (frontend, handler) = hidden_row_report_frontend(Some(hidden_ranges(1, 7_000, 12_000)));
-
-    let executed = task
-        .execute_logical_plan_unlocked(
-            &query_engine,
-            &frontend,
-            &plan.plan,
-            &plan.dirty_restore,
-            &plan.coverage,
-        )
-        .await
-        .expect("the round must execute");
-
-    assert_eq!(1, handler.dispatched.load(Ordering::SeqCst));
-    assert_eq!(executed.map(|(rows, _)| rows), Some(2));
-    let state = task.state.read().unwrap();
-    assert_eq!(
-        state.checkpoint_mode(),
-        CheckpointMode::FullSnapshot,
-        "the repair the round owes must outrank its advance"
-    );
-    assert_eq!(
-        state.dirty_time_windows.len(),
-        2,
-        "the hidden range must be expanded to the two whole windows it touches"
-    );
-    assert_eq!(
-        state.dirty_time_windows.window_size(),
-        std::time::Duration::from_secs(10),
-        "both windows must be recomputed whole, never the 5 seconds the range spans"
-    );
-}
-
-/// A read that asked for the report and stated nothing is unknown, not "hid nothing": the round
-/// fails before its checkpoint transition, so the owed work is retried instead of advanced past.
-#[tokio::test]
-async fn test_incremental_delta_without_a_hidden_row_report_does_not_advance() {
-    let TestTaskParts {
-        task, query_engine, ..
-    } = new_fenced_incremental_test_task().await;
-    let plan = seed_fenced_incremental_plan(
-        &task,
-        &query_engine,
-        HashMap::from([(1_u64, 10_u64), (2_u64, 20_u64)]),
-    )
-    .await;
-    let (frontend, _handler) = hidden_row_report_frontend(None);
-
-    let err = task
-        .execute_logical_plan_unlocked(
-            &query_engine,
-            &frontend,
-            &plan.plan,
-            &plan.dirty_restore,
-            &plan.coverage,
-        )
-        .await
-        .expect_err("an unstated report must not complete the round");
-
-    assert!(
-        err.to_string()
-            .contains("did not state whether it hid rows"),
-        "unexpected error: {err}"
-    );
-    let state = task.state.read().unwrap();
-    assert_eq!(
-        state.checkpoints(),
-        &BTreeMap::from([(1_u64, 10_u64), (2_u64, 20_u64)]),
-        "the affected round must not advance"
-    );
-    assert_eq!(state.checkpoint_mode(), CheckpointMode::FullSnapshot);
-}
-
-/// An affirmative "hid nothing" is not a repair: the round advances and no window is owed.
-#[tokio::test]
-async fn test_incremental_delta_with_an_empty_hidden_row_report_advances() {
-    let TestTaskParts {
-        task, query_engine, ..
-    } = new_fenced_incremental_test_task().await;
-    let plan = seed_fenced_incremental_plan(
-        &task,
-        &query_engine,
-        HashMap::from([(1_u64, 10_u64), (2_u64, 20_u64)]),
-    )
-    .await;
-    let (frontend, _handler) = hidden_row_report_frontend(Some(Vec::new()));
-
-    task.execute_logical_plan_unlocked(
-        &query_engine,
-        &frontend,
-        &plan.plan,
-        &plan.dirty_restore,
-        &plan.coverage,
-    )
-    .await
-    .expect("an affirmative empty report must complete the round");
-
-    let state = task.state.read().unwrap();
-    assert_eq!(state.checkpoint_mode(), CheckpointMode::Incremental);
-    assert_eq!(
-        state.checkpoints(),
-        &BTreeMap::from([(1_u64, 30_u64), (2_u64, 40_u64)])
-    );
-    assert!(state.dirty_time_windows.is_empty());
-}
-
-/// A frontend that answers round by round, so one test can run a hidden read and the repair it
-/// owes through the real execution entry point.
-#[derive(Default)]
-struct RepairRoundsHandler {
-    round: std::sync::atomic::AtomicUsize,
-    dispatched: std::sync::atomic::AtomicUsize,
-    reports: std::sync::Mutex<Vec<Option<Vec<common_recordbatch::adapter::SubstitutedRowRanges>>>>,
-    watermarks: std::sync::Mutex<Vec<Vec<(u64, u64)>>>,
-    incremental: std::sync::Mutex<Vec<bool>>,
-}
-
-#[async_trait::async_trait]
-impl crate::batching_mode::frontend_client::GrpcQueryHandlerWithBoxedError for RepairRoundsHandler {
     async fn do_query(
         &self,
         query: api::v1::greptime_request::Request,
@@ -5063,10 +4900,12 @@ impl crate::batching_mode::frontend_client::GrpcQueryHandlerWithBoxedError for R
                 request.query,
                 Some(api::v1::query_request::Query::InsertIntoPlan(_))
             ),
-            "both a hidden read and the repair it owes must dispatch as insert plans"
+            "a batching round must be dispatched as an insert plan"
         );
         self.dispatched.fetch_add(1, Ordering::SeqCst);
-        let report = self.reports.lock().unwrap().get(round).cloned().flatten();
+        if round < self.refused_rounds {
+            return Err(BoxedError::new(RefusedExactRead { code: self.code }));
+        }
         let watermarks = self
             .watermarks
             .lock()
@@ -5074,30 +4913,38 @@ impl crate::batching_mode::frontend_client::GrpcQueryHandlerWithBoxedError for R
             .get(round)
             .cloned()
             .unwrap_or_default();
-        let mut output = Output::new_with_affected_rows(2);
-        output.meta.terminal_metrics = Some(RecordBatchMetrics {
-            region_watermarks: watermarks
-                .into_iter()
-                .map(|(region_id, watermark)| RegionWatermarkEntry {
-                    region_id,
-                    partition_expr: None,
-                    watermark: Some(watermark),
-                })
-                .collect(),
-            substituted_row_ranges: report,
-            ..Default::default()
-        });
-        Ok(output)
+        Ok(Output::new_with_stream(Box::pin(RecoveryMetricsStream {
+            schema: Arc::new(Schema::new(vec![])),
+            batches: vec![],
+            metrics: Some(RecordBatchMetrics {
+                region_watermarks: watermarks
+                    .into_iter()
+                    .map(|(region_id, watermark)| RegionWatermarkEntry {
+                        region_id,
+                        partition_expr: None,
+                        watermark: Some(watermark),
+                    })
+                    .collect(),
+                ..Default::default()
+            }),
+            fail: false,
+        })))
     }
 }
 
-fn repair_rounds_frontend(
-    reports: Vec<Option<Vec<common_recordbatch::adapter::SubstitutedRowRanges>>>,
+fn refusing_exact_read_frontend(
+    refused_rounds: usize,
+    code: StatusCode,
     watermarks: Vec<Vec<(u64, u64)>>,
-) -> (Arc<FrontendClient>, Arc<RepairRoundsHandler>) {
-    let handler = Arc::new(RepairRoundsHandler::default());
-    *handler.reports.lock().unwrap() = reports;
-    *handler.watermarks.lock().unwrap() = watermarks;
+) -> (Arc<FrontendClient>, Arc<RefusingExactReadHandler>) {
+    let handler = Arc::new(RefusingExactReadHandler {
+        refused_rounds,
+        code,
+        round: std::sync::atomic::AtomicUsize::new(0),
+        dispatched: std::sync::atomic::AtomicUsize::new(0),
+        incremental: std::sync::Mutex::new(Vec::new()),
+        watermarks: std::sync::Mutex::new(watermarks),
+    });
     let as_handler: Arc<dyn crate::batching_mode::frontend_client::GrpcQueryHandlerWithBoxedError> =
         handler.clone();
     (
@@ -5117,118 +4964,163 @@ async fn seed_incremental_checkpoints_and_dirty(task: &BatchingTask) {
         .add_window(Timestamp::new_second(0), Some(Timestamp::new_second(5)));
 }
 
-/// The whole chain, not just its bookkeeping: a read that hid rows dispatches, owes the windows it
-/// touched, and the next execution re-reads them without the cursor that hid them, writes them and
-/// resumes incremental at the watermarks the repair proved.
+/// Storage refusing an exact read is not a transient failure: the round fails without advancing,
+/// hands back the windows it dispatched and leaves incremental mode, so the next execution
+/// recomputes them without the cursor that could not serve them.
 #[tokio::test]
-async fn test_hidden_row_repair_rereads_owed_windows_and_resumes_incremental() {
+async fn test_exact_read_refusal_restores_the_round_windows_without_advancing() {
     let TestTaskParts {
         task, query_engine, ..
     } = new_fenced_incremental_test_task().await;
     seed_incremental_checkpoints_and_dirty(&task).await;
-    let (frontend, handler) = repair_rounds_frontend(
-        vec![Some(hidden_ranges(1, 7_000, 12_000)), Some(Vec::new())],
-        vec![vec![(1, 30), (2, 40)], vec![(1, 40), (2, 50)]],
-    );
-
-    let first = task
-        .execute_once_serialized(&query_engine, &frontend, None)
-        .await
-        .expect("the hidden read must complete the round")
-        .expect("the hidden read must dispatch");
-    assert_eq!(2, first.0);
-    {
-        let state = task.state.read().unwrap();
-        assert_eq!(
-            CheckpointMode::FullSnapshot,
-            state.checkpoint_mode(),
-            "the repair a round owes outranks its advance"
-        );
-        assert_eq!(
-            &BTreeMap::from([(1_u64, 30_u64), (2_u64, 40_u64)]),
-            state.checkpoints()
-        );
-        assert_eq!(
-            2,
-            state.dirty_time_windows.len(),
-            "7s..12s at a 5s window owes both windows it touches"
-        );
-    }
-
-    let second = task
-        .execute_once_serialized(&query_engine, &frontend, None)
-        .await
-        .expect("the repair round must complete")
-        .expect("the repair must dispatch");
-    assert_eq!(2, second.0);
-    assert_eq!(
-        &vec![true, false],
-        &*handler.incremental.lock().unwrap(),
-        "the repair round must read without the incremental cursor"
-    );
-    assert_eq!(2, handler.dispatched.load(Ordering::SeqCst));
-    let state = task.state.read().unwrap();
-    assert_eq!(
-        CheckpointMode::Incremental,
-        state.checkpoint_mode(),
-        "a discharged repair returns the flow to incremental mode"
-    );
-    assert_eq!(
-        &BTreeMap::from([(1_u64, 40_u64), (2_u64, 50_u64)]),
-        state.checkpoints()
-    );
-    assert!(state.dirty_time_windows.is_empty());
-}
-
-/// A round that cannot say whether it hid rows fails the write, hands back the windows it consumed,
-/// and the retry through the same entry point writes them and advances.
-#[tokio::test]
-async fn test_unstated_hidden_row_report_fails_the_round_and_the_retry_repairs_it() {
-    let TestTaskParts {
-        task, query_engine, ..
-    } = new_fenced_incremental_test_task().await;
-    seed_incremental_checkpoints_and_dirty(&task).await;
-    let (frontend, handler) = repair_rounds_frontend(
-        vec![None, Some(Vec::new())],
-        vec![vec![(1, 30), (2, 40)], vec![(1, 30), (2, 40)]],
-    );
+    let (frontend, handler) = refusing_exact_read_frontend(1, StatusCode::Unsupported, vec![]);
 
     let err = task
         .execute_once_serialized(&query_engine, &frontend, None)
         .await
-        .expect_err("an unstated report must fail the round");
-    assert!(
-        err.to_string()
-            .contains("did not state whether it hid rows"),
-        "unexpected error: {err}"
-    );
-    {
-        let state = task.state.read().unwrap();
-        assert_eq!(
-            &BTreeMap::from([(1_u64, 10_u64), (2_u64, 20_u64)]),
-            state.checkpoints(),
-            "an unstated report must not advance"
-        );
-        assert_eq!(CheckpointMode::FullSnapshot, state.checkpoint_mode());
-        assert_eq!(
-            1,
-            state.dirty_time_windows.len(),
-            "the failed round must hand back the windows it consumed"
-        );
-    }
+        .expect_err("a refused exact read must fail the round");
+    assert_eq!(StatusCode::Unsupported, err.status_code());
+    assert_eq!(1, handler.dispatched.load(Ordering::SeqCst));
+    assert_eq!(&vec![true], &*handler.incremental.lock().unwrap());
 
-    let retried = task
+    let state = task.state.read().unwrap();
+    assert_eq!(
+        &BTreeMap::from([(1_u64, 10_u64), (2_u64, 20_u64)]),
+        state.checkpoints(),
+        "a refused read must not advance the cursor it could not serve"
+    );
+    assert_eq!(
+        CheckpointMode::FullSnapshot,
+        state.checkpoint_mode(),
+        "the round must leave incremental mode for the recompute"
+    );
+    assert!(
+        !state.is_incremental_disabled(),
+        "a refusal must not permanently disable the flow: the recompute resumes incremental"
+    );
+    assert_eq!(
+        1,
+        state.dirty_time_windows.len(),
+        "the failed round must hand back the windows it dispatched"
+    );
+}
+
+/// The refusal is classified from the status code, and from the message when the status arrives
+/// wrapped; a read that never had a cursor is not a refusal.
+#[test]
+fn test_query_failure_reason_classifies_an_exact_read_refusal() {
+    let refused = |code| {
+        Err::<(), _>(BoxedError::new(RefusedExactRead { code }))
+            .context(crate::error::ExternalSnafu)
+            .unwrap_err()
+    };
+
+    assert_eq!(
+        FlowQueryFallbackReason::ExactReadRefused,
+        BatchingTask::query_failure_reason(
+            &refused(StatusCode::Unsupported),
+            &QueryCoverage::IncrementalDelta,
+        )
+    );
+    assert_eq!(
+        FlowQueryFallbackReason::ExactReadRefused,
+        BatchingTask::query_failure_reason(
+            &refused(StatusCode::Internal),
+            &QueryCoverage::IncrementalDelta,
+        ),
+        "a refusal whose status was wrapped still names itself in its message"
+    );
+    assert_eq!(
+        FlowQueryFallbackReason::QueryFailure,
+        BatchingTask::query_failure_reason(
+            &refused(StatusCode::Internal),
+            &QueryCoverage::ScopedBaseRepair,
+        ),
+        "a cursor-free read cannot be refused for its cursor"
+    );
+}
+
+/// A flow configured to require exact reads surfaces the refusal instead of degrading the round.
+#[tokio::test]
+async fn test_exact_read_refusal_fails_the_round_when_exact_reads_are_required() {
+    let TestTaskParts {
+        mut task,
+        query_engine,
+        ..
+    } = new_fenced_incremental_test_task().await;
+    Arc::get_mut(&mut task.config)
+        .expect("test task config should be uniquely owned")
+        .exact_sequence_range_required = true;
+    seed_incremental_checkpoints_and_dirty(&task).await;
+    let (frontend, handler) = refusing_exact_read_frontend(1, StatusCode::Unsupported, vec![]);
+
+    let err = task
         .execute_once_serialized(&query_engine, &frontend, None)
         .await
-        .expect("the retry must complete")
-        .expect("the retry must dispatch");
-    assert_eq!(2, retried.0);
-    assert_eq!(&vec![true, false], &*handler.incremental.lock().unwrap());
+        .expect_err("a required exact read must fail the round rather than degrade");
+    assert_eq!(StatusCode::Unsupported, err.status_code());
+    assert_eq!(1, handler.dispatched.load(Ordering::SeqCst));
+
     let state = task.state.read().unwrap();
-    assert_eq!(CheckpointMode::Incremental, state.checkpoint_mode());
     assert_eq!(
-        &BTreeMap::from([(1_u64, 30_u64), (2_u64, 40_u64)]),
+        CheckpointMode::Incremental,
+        state.checkpoint_mode(),
+        "a required exact read must fail fast, not fall back"
+    );
+    assert!(
+        !state.is_incremental_disabled(),
+        "failing fast must not silently disable the flow's incremental reads"
+    );
+    assert_eq!(
+        &BTreeMap::from([(1_u64, 10_u64), (2_u64, 20_u64)]),
         state.checkpoints()
+    );
+    assert_eq!(
+        1,
+        state.dirty_time_windows.len(),
+        "the failed round must hand back the windows it dispatched"
+    );
+}
+
+/// The whole chain: the refusal fails the round, and the next execution recomputes the windows the
+/// refused read dispatched without a cursor and advances from the watermarks that read proved.
+#[tokio::test]
+async fn test_exact_read_refusal_recomputes_the_windows_without_a_cursor() {
+    let TestTaskParts {
+        task, query_engine, ..
+    } = new_fenced_incremental_test_task().await;
+    seed_incremental_checkpoints_and_dirty(&task).await;
+    let (frontend, handler) = refusing_exact_read_frontend(
+        1,
+        StatusCode::Unsupported,
+        vec![Vec::new(), vec![(1, 40), (2, 50)]],
+    );
+
+    task.execute_once_serialized(&query_engine, &frontend, None)
+        .await
+        .expect_err("a refused exact read must fail the round");
+
+    let recomputed = task
+        .execute_once_serialized(&query_engine, &frontend, None)
+        .await
+        .expect("the recompute must complete the round")
+        .expect("the recompute must dispatch");
+    assert_eq!(
+        0, recomputed.0,
+        "a stream statement reports no affected rows"
+    );
+    assert_eq!(2, handler.dispatched.load(Ordering::SeqCst));
+    assert_eq!(
+        &vec![true, false],
+        &*handler.incremental.lock().unwrap(),
+        "the recompute must read without the incremental cursor"
+    );
+
+    let state = task.state.read().unwrap();
+    assert_eq!(
+        &BTreeMap::from([(1_u64, 40_u64), (2_u64, 50_u64)]),
+        state.checkpoints(),
+        "the recompute's watermarks must advance the checkpoints the refusal held back"
     );
     assert!(state.dirty_time_windows.is_empty());
 }

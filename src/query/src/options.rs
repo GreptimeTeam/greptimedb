@@ -34,6 +34,10 @@ pub const FLOW_INCREMENTAL_MODE: &str = "flow.incremental_mode";
 /// [`FlowQueryExtensions::incremental_after_shards`] cursors, which is what lets a scan split a
 /// file it adopted from another region into consumed and unconsumed rows. Only Flow's
 /// `sequence_range` delta sets it.
+///
+/// A file whose row sequences a compaction rewrote cannot serve that split, so such a read is
+/// refused rather than served approximately: the extension requests the physical-sequence read,
+/// and the refusal is how that read reports what it could not do.
 pub const FLOW_READ_ROW_SEQUENCE: &str = "flow.read_row_sequence";
 /// Marks a Flow repair read: it only discovers or overwrites time windows, so it must never be
 /// refused for holding an old cursor - it is the read that repairs the state a stale cursor can

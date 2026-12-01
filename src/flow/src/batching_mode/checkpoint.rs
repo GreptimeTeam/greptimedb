@@ -42,6 +42,9 @@ pub(super) enum FlowQueryFallbackReason {
     /// A non-stale-cursor query failure; the Flow resets to full snapshot
     /// to avoid cascading errors.
     IncrementalQueryFailure,
+    /// Storage refused this round's exact sequence-range read because a file's row
+    /// sequences were rewritten, so the round's windows are recomputed without a cursor.
+    ExactReadRefused,
     /// A non-incremental query failed while the task was already in full
     /// snapshot or scoped repair mode.
     QueryFailure,
@@ -59,6 +62,7 @@ impl FlowQueryFallbackReason {
             Self::StaleCursor => "stale_cursor",
             Self::SnapshotFenceExpired => "snapshot_fence_expired",
             Self::IncrementalQueryFailure => "incremental_query_failure",
+            Self::ExactReadRefused => "exact_read_refused",
             Self::QueryFailure => "query_failure",
             Self::IncrementalDisabled => "incremental_disabled",
         }
