@@ -177,15 +177,12 @@ pub(super) type ParsedRow = api::v1::Row;
 /// supplying more input, even when one CopyData message contains many batches.
 pub(super) trait RecordParser: Send {
     /// Returns the input prefix to decode and the bytes to charge for it.
-    /// CSV conservatively charges everything; JSON discounts discarded whitespace.
-    fn plan_input(&self, data: &[u8], budget: usize) -> (usize, usize) {
-        let len = data.len().min(budget);
-        (len, len)
-    }
+    fn plan_input(&self, data: &[u8], budget: usize) -> (usize, usize);
 
-    /// Consumes at most one batch, returning the number of input bytes consumed.
+    /// Consumes at most one batch, returning (bytes consumed, bytes charged)
+    /// for the actual prefix, which may be shorter than the preview.
     /// An empty input signals EOF for parsers that need it to finalize a record.
-    fn decode(&mut self, data: &[u8]) -> PgWireResult<usize>;
+    fn decode(&mut self, data: &[u8]) -> PgWireResult<(usize, usize)>;
     /// Whether a complete batch is ready to flush.
     fn is_full(&self) -> bool;
     /// Converts the buffered batch into rows. Only valid at a full batch or EOF.
@@ -201,7 +198,7 @@ pub(super) trait RecordParser: Send {
     fn feed(&mut self, mut data: &[u8]) -> PgWireResult<Vec<ParsedRow>> {
         let mut rows = Vec::new();
         while !data.is_empty() {
-            let consumed = self.decode(data)?;
+            let (consumed, _) = self.decode(data)?;
             data = &data[consumed..];
             if self.is_full() {
                 rows.extend(self.flush()?);

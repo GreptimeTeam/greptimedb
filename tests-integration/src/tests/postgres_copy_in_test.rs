@@ -2410,8 +2410,9 @@ async fn test_postgres_copy_in_table_memory_quota() {
     ] {
         let sql = format!("COPY copy_quota FROM STDIN WITH (FORMAT {format})");
         // One unfinished field across many messages used to grow uncharged.
-        // Spaces in a quoted JSON string (or CSV field) are retained bytes.
-        let payload = format!("{prefix}{}", " ".repeat(2 * 1024 * 1024));
+        // Newlines in a quoted CSV field, like spaces in a JSON string, are data.
+        let retained = if format == "csv" { "\n" } else { " " };
+        let payload = format!("{prefix}{}", retained.repeat(2 * 1024 * 1024));
         let error = feed_copy_in(
             &client,
             &sql,
@@ -2436,16 +2437,19 @@ async fn test_postgres_copy_in_table_memory_quota() {
         client.simple_query("SELECT 1").await.unwrap();
         assert_eq!(limiter.used_bytes(), 0, "quota error: {format}");
 
-        if format == "jsonl" {
-            let padded = format!("{valid}{}{valid}", " \t\r\n".repeat(512 * 1024));
-            assert_eq!(
-                feed_copy_in(&client, &sql, vec![Bytes::from(padded)])
-                    .await
-                    .unwrap(),
-                2
-            );
-            assert_eq!(limiter.used_bytes(), 0);
-        }
+        let blank = if format == "csv" {
+            "\r\n\r\n"
+        } else {
+            " \t\r\n"
+        };
+        let padded = format!("{valid}{}{valid}", blank.repeat(512 * 1024));
+        assert_eq!(
+            feed_copy_in(&client, &sql, vec![Bytes::from(padded)])
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(limiter.used_bytes(), 0);
 
         let error = feed_copy_in(
             &client,

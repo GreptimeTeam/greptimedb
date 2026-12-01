@@ -113,6 +113,7 @@ pub mod utils;
 mod workload_scheduler;
 
 pub use memory_limit::decoded_body_accounting_middleware;
+pub(crate) use memory_limit::memory_limit_middleware;
 use result::HttpOutputWriter;
 pub(crate) use timeout::DynamicTimeoutLayer;
 
@@ -1093,7 +1094,7 @@ impl HttpServer {
                     // memory limit layer - must be before body is consumed
                     .layer(middleware::from_fn_with_state(
                         self.memory_limiter.clone(),
-                        memory_limit::memory_limit_middleware,
+                        memory_limit_middleware,
                     ))
                     // auth layer
                     .layer(middleware::from_fn_with_state(

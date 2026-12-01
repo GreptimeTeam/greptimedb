@@ -396,6 +396,22 @@ impl TableCopyMemory {
             .clamp(1, Self::DECODE_BYTES as u64) as usize
     }
 
+    /// Release only the speculative growth from this decode. Arrow may retain
+    /// all capacity covered by earlier grants, even across a batch flush.
+    fn discard_unused_grant(&mut self, previous_grant: u64) {
+        // reserve_input already checked this estimate for the entire preview.
+        let required = self.fixed_bytes + self.batch_bytes * Self::INPUT_EXPANSION;
+        let mut excess = self.guard.granted_bytes() - previous_grant.max(required);
+        if self.limiter.limit_bytes() != 0 {
+            // release_partial rounds *up* to permits. Release whole KiB only
+            // so that the consumed prefix is still covered during the insert.
+            let unit = common_memory_manager::PermitGranularity::Kilobyte.bytes();
+            excess -= excess % unit;
+        }
+        let released = self.guard.release_partial(excess);
+        debug_assert!(released);
+    }
+
     async fn reserve_input(&mut self, bytes: usize, wire_bytes: u64) -> PgWireResult<()> {
         let required = self
             .batch_bytes
@@ -650,8 +666,13 @@ impl CopyInState {
             };
             let slice = &data[..data.len().min(TableCopyMemory::DECODE_BYTES)];
             let (len, charge) = parser.plan_input(slice, memory.input_budget());
+            let previous_grant = memory.guard.granted_bytes();
             memory.reserve_input(charge, wire.granted_bytes()).await?;
-            let consumed = parser.decode(&slice[..len])?;
+            let (consumed, actual_charge) = parser.decode(&slice[..len])?;
+            memory.batch_bytes += actual_charge as u64;
+            if actual_charge < charge {
+                memory.discard_unused_grant(previous_grant);
+            }
             data = &data[consumed..];
             if parser.is_full() {
                 *rows = parser.flush()?;
@@ -662,8 +683,6 @@ impl CopyInState {
                 METRIC_POSTGRES_COPY_IN_ROWS.inc_by(written);
             } else if consumed == 0 {
                 return Err(bad_copy_data("COPY decoder made no progress"));
-            } else {
-                memory.batch_bytes += charge.min(consumed) as u64;
             }
         }
         Ok(())
@@ -1701,6 +1720,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_waiting_http_body_leaves_headroom_for_copy() {
+        use axum::{Router, body::Body, http::Request, middleware, routing::post};
+        use tower::ServiceExt;
+
+        let limiter = ServerMemoryLimiter::new(32 << 20, Default::default());
+        let mut state = jsonl_state(limiter.clone()).await;
+        let other = limiter
+            .acquire(limiter.available_bytes() - 2048)
+            .await
+            .unwrap();
+        let app =
+            Router::new()
+                .route("/", post(|| async {}))
+                .layer(middleware::from_fn_with_state(
+                    limiter.clone(),
+                    crate::http::memory_limit_middleware,
+                ));
+        let req = Request::post("/")
+            .header("content-length", 3072)
+            .body(Body::from(vec![0; 3072]))
+            .unwrap();
+        let mut http = Box::pin(app.oneshot(req));
+        assert!(futures::poll!(&mut http).is_pending());
+        let (inserts, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let handler = TestInsert {
+            limiter: limiter.clone(),
+            inserts,
+        };
+        state.feed_table(b"{}", &handler).await.unwrap();
+        state.finish().unwrap();
+        let mut insert = Box::pin(state.flush_table(&handler, 0));
+        assert!(futures::poll!(&mut insert).is_pending());
+        rx.try_recv().unwrap().2.send(0).unwrap();
+        assert_eq!(insert.await.unwrap(), 1);
+        drop(state);
+        assert!(http.await.unwrap().status().is_success());
+        drop(other);
+        assert_eq!(limiter.used_bytes(), 0);
+    }
+
+    #[tokio::test]
     async fn test_table_copy_memory_insert_lifetime() {
         for full in [false, true] {
             for cancel in [false, true] {
@@ -1774,6 +1834,48 @@ mod tests {
                 std::task::Poll::Ready(Err(_))
             ));
             assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_table_copy_releases_only_speculative_suffix() {
+        for first_extra in [0, 1024] {
+            let limiter = ServerMemoryLimiter::new(16 << 20, Default::default());
+            let mut state = jsonl_state(limiter.clone()).await;
+            let fixed = limiter.used_bytes();
+            let (inserts, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let handler = TestInsert {
+                limiter: limiter.clone(),
+                inserts,
+            };
+            let almost_full = b"{}".repeat(COPY_IN_FLUSH_ROWS - 1);
+            // Establish a real previous peak, then fill the second batch up to
+            // its final row. Exercise previous peaks both above and below it.
+            for (i, extra) in [first_extra, 128].into_iter().enumerate() {
+                state.feed_table(&almost_full, &handler).await.unwrap();
+                let mut frame = format!("\n{{\"v\":\"{}\"}}", "x".repeat(extra)).into_bytes();
+                if i == 1 {
+                    frame.extend(b"{}".repeat(4096));
+                }
+                let mut feed = Box::pin(state.feed_table(&frame, &handler));
+                assert!(futures::poll!(&mut feed).is_pending());
+                let (rows, ctx, resume) = rx.try_recv().unwrap();
+                assert_eq!(rows, COPY_IN_FLUSH_ROWS);
+                let actual = almost_full.len() + 8 + extra.max(first_extra);
+                let peak = fixed
+                    + (actual as u64 * TableCopyMemory::INPUT_EXPANSION).next_multiple_of(1024);
+                assert_eq!(
+                    ctx.held_memory_bytes(),
+                    peak + (frame.len() as u64).next_multiple_of(1024)
+                );
+                resume.send(0).unwrap();
+                feed.await.unwrap();
+                assert_eq!(limiter.used_bytes(), peak);
+            }
+            // This frame fits exactly beside the true retained peak, not the
+            // 8 KiB preview. Its whitespace needs no decoder grant.
+            let frame = vec![b'\n'; limiter.available_bytes() as usize];
+            state.feed_table(&frame, &handler).await.unwrap();
         }
     }
 

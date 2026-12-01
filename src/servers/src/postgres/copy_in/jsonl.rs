@@ -204,7 +204,7 @@ impl RecordParser for JsonlRecordParser {
         preview.prefix(data, budget)
     }
 
-    fn decode(&mut self, data: &[u8]) -> PgWireResult<usize> {
+    fn decode(&mut self, data: &[u8]) -> PgWireResult<(usize, usize)> {
         if !self.started {
             // Report the most likely misuse of the `json` alias — a
             // top-level array — specifically; arrow-json would only say
@@ -218,12 +218,7 @@ impl RecordParser for JsonlRecordParser {
         }
         let consumed = self.decoder.decode(data).map_err(decode_error)?;
         // The decoder may stop at a full batch partway through the preview.
-        if self.decoder.has_partial_record() {
-            self.string_state.prefix(&data[..consumed], usize::MAX);
-        } else {
-            self.string_state = JsonStringState::default();
-        }
-        Ok(consumed)
+        Ok(self.string_state.prefix(&data[..consumed], usize::MAX))
     }
 
     fn is_full(&self) -> bool {
@@ -350,7 +345,7 @@ mod tests {
                 while !chunk.is_empty() {
                     let (len, charge) = parser.plan_input(chunk, 3);
                     assert!(len > 0 && charge <= 3);
-                    assert_eq!(parser.decode(&chunk[..len]).unwrap(), len);
+                    assert_eq!(parser.decode(&chunk[..len]).unwrap(), (len, charge));
                     total += charge;
                     chunk = &chunk[len..];
                 }

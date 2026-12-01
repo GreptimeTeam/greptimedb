@@ -67,7 +67,9 @@ pub async fn memory_limit_middleware(
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0);
 
-    let guard = match limiter.acquire(content_length).await {
+    // A fresh request must not claim partial FIFO permits that an active
+    // request (including PostgreSQL COPY) needs to finish.
+    let guard = match limiter.admit_stream(content_length).await {
         Ok(guard) => guard,
         Err(e) => {
             return (
