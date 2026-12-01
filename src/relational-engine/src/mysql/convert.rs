@@ -98,12 +98,12 @@ pub(crate) fn validate_column(
 }
 
 /// Resolves the fractional-seconds precision of a `DATETIME`/`TIMESTAMP` column.
+///
+/// The text protocol reports both `DATETIME` and `DATETIME2` (and `TIMESTAMP`
+/// / `TIMESTAMP2`), but the fractional-seconds precision is always carried in
+/// the `decimals` field regardless of the reported column type.
 fn datetime_fsp(column: &mysql_async::Column) -> u8 {
-    match column.column_type() {
-        ColumnType::MYSQL_TYPE_DATETIME | ColumnType::MYSQL_TYPE_TIMESTAMP => 0,
-        ColumnType::MYSQL_TYPE_DATETIME2 | ColumnType::MYSQL_TYPE_TIMESTAMP2 => column.decimals(),
-        _ => 0,
-    }
+    column.decimals()
 }
 
 #[cfg(test)]
@@ -219,16 +219,17 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_column_timestamp_family() {
-        // The scan's text protocol reports DATETIME(6) as MYSQL_TYPE_DATETIME
-        // without the fractional-seconds precision, so scan validation must not
-        // compare fsp — only the timestamp type family.
+    fn test_validate_column_timestamp_fsp_drift() {
+        // A DATETIME(3) frozen as milliseconds must not match a drifted DATETIME(6):
+        // the fsp is carried in the column's `decimals` field even when the text
+        // protocol reports the column as MYSQL_TYPE_DATETIME.
         let ms_frozen = ConcreteDataType::timestamp_millisecond_datatype();
         let dt3 = col(ColumnType::MYSQL_TYPE_DATETIME2).with_decimals(3);
         assert!(validate_column(&dt3, &ms_frozen, "c").is_ok());
         let dt6 = col(ColumnType::MYSQL_TYPE_DATETIME2).with_decimals(6);
-        assert!(validate_column(&dt6, &ms_frozen, "c").is_ok());
-        let dt_plain = col(ColumnType::MYSQL_TYPE_DATETIME);
-        assert!(validate_column(&dt_plain, &ms_frozen, "c").is_ok());
+        assert!(validate_column(&dt6, &ms_frozen, "c").is_err());
+        // DATETIME(6) reported as MYSQL_TYPE_DATETIME still carries fsp 6.
+        let dt6_plain = col(ColumnType::MYSQL_TYPE_DATETIME).with_decimals(6);
+        assert!(validate_column(&dt6_plain, &ms_frozen, "c").is_err());
     }
 }

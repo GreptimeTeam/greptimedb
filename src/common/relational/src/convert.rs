@@ -152,13 +152,6 @@ impl MySqlType {
                 precision: None,
                 scale,
             } => matches!(frozen, ConcreteDataType::Decimal128(dt) if dt.scale() == *scale),
-            // The scan reads columns over the MySQL text protocol, which reports
-            // every DATETIME/TIMESTAMP as MYSQL_TYPE_DATETIME/MYSQL_TYPE_TIMESTAMP
-            // regardless of fractional-seconds precision. The fsp is therefore
-            // unavailable at scan time, and unlike DECIMAL scale it is not a
-            // storage constraint: any datetime value decodes losslessly into any
-            // timestamp column. A type-family check is sufficient.
-            MySqlType::Timestamp { .. } => matches!(frozen, ConcreteDataType::Timestamp(_)),
             other => other.to_greptime_type().as_ref() == Some(frozen),
         }
     }
@@ -439,13 +432,12 @@ mod tests {
     }
 
     #[test]
-    fn test_matches_timestamp_family() {
-        // The scan's text protocol drops the fsp, so a timestamp matches any
-        // frozen timestamp column regardless of precision.
+    fn test_matches_timestamp_fsp_drift() {
+        // A DATETIME(3) frozen as milliseconds must not match a drifted DATETIME(6).
         let frozen_ms = ConcreteDataType::timestamp_millisecond_datatype();
         assert!(MySqlType::Timestamp { fsp: 3 }.matches(&frozen_ms));
-        assert!(MySqlType::Timestamp { fsp: 6 }.matches(&frozen_ms));
-        assert!(MySqlType::Timestamp { fsp: 0 }.matches(&frozen_ms));
+        assert!(!MySqlType::Timestamp { fsp: 6 }.matches(&frozen_ms));
+        assert!(!MySqlType::Timestamp { fsp: 0 }.matches(&frozen_ms));
         assert!(!MySqlType::Text.matches(&frozen_ms));
     }
 }
