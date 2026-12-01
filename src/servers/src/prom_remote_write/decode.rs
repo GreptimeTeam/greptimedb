@@ -313,6 +313,15 @@ impl<'a> PromWriteRequest<'a> {
                                 "Remote Write series has repeated label names",
                             ));
                         }
+                        if let Some(label) = self.series.labels.iter().find(|label| {
+                            label.name == greptime_timestamp().as_bytes()
+                                || label.name == greptime_value().as_bytes()
+                        }) {
+                            return Err(DecodeError::new(format!(
+                                "Label `{}` conflicts with a reserved column",
+                                String::from_utf8_lossy(label.name)
+                            )));
+                        }
                         if processor.use_pipeline && !self.series.exemplars.is_empty() {
                             return Err(DecodeError::new(
                                 "Remote Write pipelines with exemplars are unsupported",
@@ -811,6 +820,48 @@ mod tests {
                 error.to_string().contains("repeated label names"),
                 "{error}"
             );
+        }
+    }
+
+    #[test]
+    fn test_decode_rejects_reserved_label_names() {
+        for (name, use_pipeline) in [
+            (greptime_value(), false),
+            (greptime_timestamp(), false),
+            (greptime_value(), true),
+            (greptime_timestamp(), true),
+        ] {
+            let request = WriteRequest {
+                timeseries: vec![TimeSeries {
+                    labels: vec![
+                        Label {
+                            name: "__name__".to_string(),
+                            value: "metric".to_string(),
+                        },
+                        Label {
+                            name: name.to_string(),
+                            value: "a".to_string(),
+                        },
+                    ],
+                    samples: vec![Sample {
+                        value: 1.0,
+                        timestamp: 1000,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let mut processor = PromSeriesProcessor::default_processor();
+            processor.use_pipeline = use_pipeline;
+            let error = PromWriteRequest::default()
+                .decode(
+                    request.encode_to_vec(),
+                    PromValidationMode::Strict,
+                    &mut processor,
+                )
+                .unwrap_err();
+            assert!(error.to_string().contains("reserved column"), "{error}");
+            assert!(processor.table_values.is_empty());
         }
     }
 
