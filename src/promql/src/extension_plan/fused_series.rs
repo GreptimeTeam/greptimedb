@@ -353,26 +353,6 @@ pub struct FusedSeries {
     canonical_producer: bool,
 }
 
-fn canonical_evaluated_local_prefix(node: &NativeNode) -> bool {
-    match &node.expr {
-        NativeExpr::Input(input) => input
-            .output
-            .samples()
-            .is_some_and(|schema| schema.eval_grid.is_some()),
-        NativeExpr::Merge { input } => canonical_evaluated_local_prefix(input),
-        NativeExpr::Map { input, .. } | NativeExpr::Timestamp { input } => {
-            canonical_evaluated_local_prefix(input)
-        }
-        NativeExpr::ParameterizedMap {
-            input, parameters, ..
-        } => {
-            canonical_evaluated_local_prefix(input)
-                && parameters.iter().all(canonical_evaluated_local_prefix)
-        }
-        _ => false,
-    }
-}
-
 /// Experimental FusedSeries envelope version. The format is not persisted; any incompatible
 /// layout change may reset this rather than reserving numbers for unreleased revisions.
 const FUSED_SERIES_ENVELOPE_VERSION: u32 = 1;
@@ -683,13 +663,6 @@ impl FusedSeries {
             format: FusedOutputFormat::SeriesFrame,
             canonical_producer: true,
         })
-    }
-
-    /// Whether a canonical producer's input prefix is safe to run at its local execution width.
-    pub fn canonical_producer_prefix_is_local(&self) -> bool {
-        matches!(&self.tree.root().expr, NativeExpr::Merge { input }
-            if matches!(input_locality(input), InputLocality::PartitionLocal)
-                || canonical_evaluated_local_prefix(input))
     }
 
     /// Whether this node is the partition-local producer of a canonical boundary.
