@@ -17,64 +17,27 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, Float64Array};
 use datafusion::error::DataFusionError;
+use datatypes::series::SeriesLabels;
 use datatypes::series::samples::{
-    DenseSamplesRef, FieldSpec, SampleRef, Samples, Series, SeriesFields, SeriesSchema,
+    DenseSamplesRef, SampleRef, Samples, Series, SeriesFields, SeriesSchema,
 };
 use datatypes::series::time::{EvalGrid, GridRange, GridSpec, TimeAxis};
-use datatypes::series::{Label, SeriesLabels};
 
 use super::{
     Grouping, LabelMatcher, MatchOp, SortOrder, absent, absent_labels, calls, limit_ratio, limitk,
     natural_less, sample_offset, scalar, sort_instant, topk,
 };
-use crate::golden::fold_pieces;
+use crate::golden::{fold_pieces, parse_metric as metric};
 use crate::grid_series::reference::{
-    Dense, Labels, OwnedHistogram, Points, assert_pieces_eq, assert_result_eq, piece_ranges,
-    run_ranges, sparse_series,
+    Dense, Labels, OwnedHistogram, Points, assert_pieces_eq, assert_result_eq, field_schema,
+    labels_of, metric_of, piece_ranges, run_ranges, series_of, sparse_series, vector_golden_cases,
 };
 use crate::grid_series::{GridSample, GridSeriesBuilder};
 use crate::histogram_eval::float_histogram::{FloatHistogram, copies};
 
-fn schema(points: u64, fields: usize) -> SeriesSchema {
-    SeriesSchema {
-        fields: (0..fields)
-            .map(|index| FieldSpec {
-                name: Arc::from(format!("f{index}")),
-            })
-            .collect::<Vec<_>>()
-            .into(),
-        eval_grid: Some(Arc::new(
-            EvalGrid::try_new(GridSpec::try_new(100_000, 10_000, points).unwrap()).unwrap(),
-        )),
-    }
-}
-
-/// Parses `name=value,...`, with `__name__` as the metric name; `-` is no labels.
-fn metric(labels: &str) -> SeriesLabels {
-    let mut name = None;
-    let mut tags = Vec::new();
-    for pair in labels.split(',').filter(|pair| *pair != "-") {
-        let (label, value) = pair.split_once('=').unwrap();
-        if label == "__name__" {
-            name = Some(Arc::from(value));
-        } else {
-            tags.push(Label {
-                name: Arc::from(label),
-                value: Arc::from(value),
-            });
-        }
-    }
-    SeriesLabels::try_new(name, tags).unwrap()
-}
-
-fn dense(points: usize, values: &str) -> Dense {
-    let mut dense = vec![vec![None]; points];
-    for point in values.split_whitespace() {
-        let (index, bits) = point.split_once(':').unwrap();
-        dense[index.parse::<usize>().unwrap()][0] =
-            Some(f64::from_bits(u64::from_str_radix(bits, 16).unwrap()));
-    }
-    dense
+fn schema(points: u64, fields: usize) -> Arc<SeriesSchema> {
+    let grid = GridSpec::try_new(100_000, 10_000, points).unwrap();
+    field_schema(fields, &Arc::new(EvalGrid::try_new(grid).unwrap()))
 }
 
 /// The `dense` matrix as one trimmed series with holes as nulls, `None` when every row is missing.
@@ -245,7 +208,7 @@ fn limit_operators_keep_histogram_samples() {
     };
 
     let two_fields = schema(3, 2);
-    let mut builder = GridSeriesBuilder::try_new(Arc::new(two_fields.clone())).unwrap();
+    let mut builder = GridSeriesBuilder::try_new(two_fields.clone()).unwrap();
     builder
         .push_samples(0, &[Some(GridSample::Float(1.0)), Some(sample())])
         .unwrap();
@@ -257,7 +220,7 @@ fn limit_operators_keep_histogram_samples() {
     assert_eq!(kinds(&kept[0], 1), [(0, "histogram"), (2, "histogram")]);
 
     let one_field = schema(3, 1);
-    let mut builder = GridSeriesBuilder::try_new(Arc::new(one_field.clone())).unwrap();
+    let mut builder = GridSeriesBuilder::try_new(one_field.clone()).unwrap();
     builder.push_samples(1, &[Some(sample())]).unwrap();
     let series = builder.finish(metric("__name__=a")).unwrap().unwrap();
     let kept = limitk(1.0, &Grouping::By(Vec::new()), &one_field, &[series]).unwrap();
@@ -270,7 +233,7 @@ fn topk_skips_histogram_samples() {
     let histogram =
         OwnedHistogram::parse("0/0/0/3ff0000000000000/3ff0000000000000/0/1_1/3ff0000000000000///");
     let schema = schema(1, 1);
-    let mut builder = GridSeriesBuilder::try_new(Arc::new(schema.clone())).unwrap();
+    let mut builder = GridSeriesBuilder::try_new(schema.clone()).unwrap();
     builder
         .push_samples(
             0,
@@ -293,8 +256,8 @@ fn topk_skips_histogram_samples() {
 fn sort_drops_histogram_samples() {
     let histogram =
         OwnedHistogram::parse("0/0/0/3ff0000000000000/3ff0000000000000/0/1_1/3ff0000000000000///");
-    let mixed = |schema: &SeriesSchema, name: &str| {
-        let mut builder = GridSeriesBuilder::try_new(Arc::new(schema.clone())).unwrap();
+    let mixed = |schema: &Arc<SeriesSchema>, name: &str| {
+        let mut builder = GridSeriesBuilder::try_new(schema.clone()).unwrap();
         builder
             .push_samples(
                 0,
@@ -338,7 +301,7 @@ fn scalar_ignores_histogram_samples() {
         OwnedHistogram::parse("0/0/0/3ff0000000000000/3ff0000000000000/0/1_1/3ff0000000000000///");
     let schema = schema(1, 1);
     let hist = |name: &str| -> Series {
-        let mut builder = GridSeriesBuilder::try_new(Arc::new(schema.clone())).unwrap();
+        let mut builder = GridSeriesBuilder::try_new(schema.clone()).unwrap();
         builder
             .push_samples(
                 0,
@@ -448,7 +411,7 @@ fn limit_operators_keep_the_start_timestamp_of_a_selected_sample() {
     let expected = |point: usize| (point, source.count, source.sum, Some(start));
 
     let schema = schema(3, 1);
-    let mut builder = GridSeriesBuilder::try_new(Arc::new(schema.clone())).unwrap();
+    let mut builder = GridSeriesBuilder::try_new(schema.clone()).unwrap();
     builder.push_samples(0, &[Some(stamped())]).unwrap();
     builder.push_samples(2, &[Some(stamped())]).unwrap();
     let series = builder.finish(metric("__name__=a")).unwrap().unwrap();
@@ -475,7 +438,7 @@ fn limit_operators_pass_histograms_through_without_an_owned_form() {
     let histogram =
         OwnedHistogram::parse("0/0/0/3ff0000000000000/3ff0000000000000/0/1_1/3ff0000000000000///");
     let schema = schema(3, 1);
-    let mut builder = GridSeriesBuilder::try_new(Arc::new(schema.clone())).unwrap();
+    let mut builder = GridSeriesBuilder::try_new(schema.clone()).unwrap();
     builder
         .push_refs(0, &[SampleRef::Histogram(histogram.view())])
         .unwrap();
@@ -616,54 +579,40 @@ fn check_cases(
     eval: impl Fn(&[&str], &SeriesSchema, &[Series]) -> Result<Vec<Series>, DataFusionError>,
 ) -> usize {
     let mut checked = 0;
-    for case in text.split("end\n").filter(|case| case.contains("case ")) {
-        let lines: Vec<&str> = case.lines().filter(|line| !line.starts_with('#')).collect();
-        let spec: Vec<&str> = lines[0].split_whitespace().skip(1).collect();
-        let points: usize = lines[1].split_whitespace().nth(3).unwrap().parse().unwrap();
-        let schema = schema(points as u64, 1);
-        let mut inputs = Vec::new();
-        let mut expected: BTreeMap<String, Dense> = BTreeMap::new();
-        let mut error = None;
-        for line in &lines[2..] {
-            if let Some(message) = line.strip_prefix("error ") {
-                error = Some(message);
-                continue;
-            }
-            let (kind, rest) = line.split_once(' ').unwrap();
-            let (labels, values) = rest.split_once(" ;").unwrap();
-            match kind {
-                "series" => inputs.push((metric(labels), dense(points, values))),
-                "result" => {
-                    expected.insert(labels.to_string(), dense(points, values));
-                }
-                other => panic!("unexpected line {other} in {case}"),
-            }
-        }
-        let series: Vec<Series> = inputs
+    for case in vector_golden_cases(text) {
+        let spec: Vec<&str> = case.spec.iter().map(String::as_str).collect();
+        let schema = field_schema(1, &case.grid);
+        let series: Vec<Series> = case
+            .inputs
             .iter()
-            .filter_map(|(metric, dense)| build(&schema, metric.clone(), dense))
+            .filter_map(|(labels, points)| series_of(&schema, labels, points))
             .collect();
+        let case_name = spec.join(" ");
 
-        let actual = match (eval(&spec, &schema, &series), error) {
-            (Ok(actual), None) => actual,
-            (Err(actual), Some(expected)) => {
-                assert_eq!(actual.message(), expected, "{case}");
+        let (actual, expected) = match (eval(&spec, &schema, &series), case.outcome) {
+            (Ok(actual), Ok(expected)) => (actual, expected),
+            (Err(actual), Err(expected)) => {
+                assert_eq!(actual.message(), expected, "{case_name}");
                 continue;
             }
-            (actual, expected) => panic!("{case}\ngot {actual:?}, expected error {expected:?}"),
+            (actual, expected) => panic!("{case_name}\ngot {actual:?}, expected {expected:?}"),
         };
 
-        let actual: BTreeMap<String, Series> = fold_pieces(actual)
+        let actual: BTreeMap<Labels, Series> = fold_pieces(actual)
             .into_iter()
-            .map(|series| (render(&series.metric), series))
+            .map(|series| (labels_of(&series.metric), series))
             .collect();
         assert_eq!(
             actual.keys().collect::<Vec<_>>(),
             expected.keys().collect::<Vec<_>>(),
-            "{case}"
+            "{case_name}"
         );
-        for (labels, dense) in &expected {
-            assert_result_eq(actual.get(labels), dense, &metric(labels));
+        for (labels, points) in &expected {
+            let mut dense = vec![vec![None]; case.grid.spec().len as usize];
+            for (&point, &bits) in points {
+                dense[point][0] = Some(f64::from_bits(bits));
+            }
+            assert_result_eq(actual.get(labels), &dense, &metric_of(labels));
             checked += 1;
         }
     }
@@ -691,7 +640,7 @@ fn render(metric: &SeriesLabels) -> String {
         .join(",")
 }
 
-fn instant(values: &[(&str, Option<f64>)]) -> (SeriesSchema, Vec<Series>) {
+fn instant(values: &[(&str, Option<f64>)]) -> (Arc<SeriesSchema>, Vec<Series>) {
     let schema = schema(1, 1);
     let series = values
         .iter()
@@ -835,7 +784,7 @@ fn absent_evaluates_fields_independently() {
 
 #[test]
 fn select_operators_read_a_sparse_axis_by_its_positions() {
-    let schema = Arc::new(schema(8, 1));
+    let schema = schema(8, 1);
     let labels = Labels::from([("host".to_string(), "a".to_string())]);
     let mut points = Points::new();
     for position in [1, 2, 6] {
@@ -885,7 +834,7 @@ fn select_operators_read_a_sparse_axis_by_its_positions() {
 /// `bottomk(1)` picks `b` at 6, a winner in a later run.
 #[test]
 fn topk_breaks_ties_across_a_gap_by_label_order() {
-    let schema = Arc::new(schema(10, 1));
+    let schema = schema(10, 1);
     let operand = |name: &str, points: &[(usize, f64)]| -> Series {
         let labels = Labels::from([("host".to_string(), name.to_string())]);
         let points: Points = points

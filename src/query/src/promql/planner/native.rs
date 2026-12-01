@@ -30,14 +30,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common_catalog::consts::{METRIC_ENGINE, MITO_ENGINE, MITO2_ENGINE};
 use common_query::native_histogram::native_histogram_value_type;
-use common_query::prelude::OTLP_AGGREGATION_TEMPORALITY_LABEL;
 use common_query::series_frame::raw_series_frame_schema_with_ordering;
 use common_telemetry::debug;
 use datafusion::arrow::datatypes::DataType as ArrowDataType;
-use datafusion::common::{DFSchema, DFSchemaRef};
+use datafusion::common::{Column, DFSchema, DFSchemaRef};
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::UserDefinedLogicalNode;
-use datafusion::logical_expr::{EmptyRelation, Extension, LogicalPlan, TableScanBuilder, Union};
+use datafusion::logical_expr::{
+    EmptyRelation, Extension, LogicalPlan, LogicalPlanBuilder, TableScanBuilder, Union,
+};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::Expr as DfExpr;
 use datafusion_expr::Expr;
@@ -65,19 +66,21 @@ pub(crate) use promql::native::segment::{
     independent_scan_pair, is_empty_discovered_input, pointwise_operand,
 };
 use promql_parser::label::{METRIC_NAME, MatchOp, Matcher, Matchers};
-use promql_parser::parser::token;
 use promql_parser::parser::value::ValueType;
 use promql_parser::parser::{
     EvalStmt, Expr as PromExpr, MatrixSelector, ParenExpr, SubqueryExpr, VectorSelector,
 };
 use session::context::{MetricDiscoveryScope, QueryContextRef};
-use snafu::{ResultExt, ensure};
+use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY,
 };
 use store_api::region_engine::RawLabelSource;
 
-use crate::promql::error::{DataFusionPlanningSnafu, DuplicateOutputColumnsSnafu, Result};
+use crate::parser::AliasExpr;
+use crate::promql::error::{
+    DataFusionPlanningSnafu, Result, TimeIndexNotFoundSnafu, UnsupportedExprSnafu,
+};
 use crate::promql::native_compile::{
     InfoInput, bind_evaluated_binary, compile_selectors_with_grid, compile_statement_with_grid,
     info_input, statement_grid, subquery_child_grid,
@@ -275,13 +278,9 @@ pub(crate) fn take_reported_unproved_labelset_check() -> Option<&'static str> {
 impl PromPlanner {
     /// Builds the scan of the one logical table the current context is bound to. The caller has
     /// already preprocessed this selector's matchers and set the context to its table.
-    #[allow(clippy::too_many_arguments)]
     async fn prepare_one_scan(
         &mut self,
         matchers: Matchers,
-        under_rate_or_increase: bool,
-        // Decides whether the existing plan reports a numeric field as `Float64`.
-        statement_expr: &PromExpr,
         logical_scan_id: &mut Option<u32>,
         logical_ids_differ: &mut bool,
         statement_kind: &mut Option<FieldKind>,
@@ -297,16 +296,6 @@ impl PromPlanner {
         // The raw series scan has no equivalent of the `__field__` projection.
         if self.ctx.field_column_matcher.is_some() || fields.is_empty() {
             return Ok(declined("field_selector_without_raw_series_equivalent"));
-        }
-        // Delta samples are increments: the existing planner sums them for `increase` and
-        // divides by the range for `rate`, while the native tree assumes cumulative samples.
-        // Decline only when this selector is read by one of those calls.
-        if tags
-            .iter()
-            .any(|tag| tag == OTLP_AGGREGATION_TEMPORALITY_LABEL)
-            && under_rate_or_increase
-        {
-            return Ok(declined("delta_temporality_under_rate_or_increase"));
         }
         // Built by the existing path's method so both paths read the same columns.
         let table_ref = self.table_ref()?;
@@ -413,24 +402,14 @@ impl PromPlanner {
         let split_series = !table_meta
             .partition_column_names()
             .all(|column| tags.iter().any(|tag| tag == column));
-        // Every field must read as one kind: `Float64` or the native histogram struct. The raw scan
-        // casts numeric fields to `Float64`, but the existing plan keeps a numeric field's own type
-        // for shapes that do not cast (a bare selector, `sum` of integers, `count`); those decline
-        // so the output column type does not change.
-        let mut keeps_its_own_type = false;
+        // Every field must read as one kind: `Float64` or the native histogram struct; any other
+        // type, or a statement whose fields disagree, keeps the existing plan. The raw scan casts
+        // numeric fields to `Float64`, and the answer publishes `Float64` even where the existing
+        // plan keeps the field's own type, as in the Prometheus data model.
         let read_types = fields
             .iter()
-            .map(|field| {
-                Self::field_column_type(input.schema(), field).map(|data_type| {
-                    keeps_its_own_type |= is_raw_numeric(data_type)
-                        && !publishes_float_values(statement_expr, data_type);
-                    read_field_type(data_type, statement_expr)
-                })
-            })
+            .map(|field| Self::field_column_type(input.schema(), field).map(read_field_type))
             .collect::<Vec<_>>();
-        if keeps_its_own_type {
-            return Ok(declined("field_keeps_its_own_type"));
-        }
         let Some(field_kind) =
             uniform_field_kind(read_types.iter().map(|data_type| data_type.as_ref()))
         else {
@@ -480,6 +459,80 @@ impl PromPlanner {
             split_series,
             keys_survive,
         )))
+    }
+
+    /// Offers a statement root to the native route, including a TQL `AS` alias over the expression
+    /// it names.
+    ///
+    /// An alias is not a PromQL shape: it renames the answer's one value column. So the aliased
+    /// expression is offered, and its rows are laid out the way the existing planner's
+    /// `apply_alias` publishes them - the value under the alias, then the labels, then the time
+    /// index - which a flow sinking the answer into a table relies on.
+    pub(super) async fn try_plan_native_statement(
+        &mut self,
+        prom_expr: &PromExpr,
+        query_engine_state: &QueryEngineState,
+    ) -> Result<Option<LogicalPlan>> {
+        let alias = match prom_expr {
+            PromExpr::Extension(extension) => extension.expr.as_any().downcast_ref::<AliasExpr>(),
+            _ => None,
+        };
+        let Some(alias) = alias else {
+            return self
+                .try_plan_native_fused(prom_expr, query_engine_state)
+                .await;
+        };
+        let statement_ctx = self.ctx.clone();
+        let Some(plan) = self
+            .try_plan_native_fused(&alias.expr, query_engine_state)
+            .await?
+        else {
+            return Ok(None);
+        };
+        // The label order of the existing layout is a by-product of planning the whole expression
+        // (`ctx.tag_columns`), not a rule that can be read off its shape: `by(...)` keeps the order
+        // it names, `topk by(...)` keeps its input's, `count_values` appends its label, and a wrapper
+        // keeps whatever it wraps. So the existing planner is asked, with the native route off so
+        // that it does not answer itself.
+        let native_ctx = std::mem::replace(&mut self.ctx, statement_ctx.clone());
+        let native_fused = std::mem::replace(&mut self.native_fused, false);
+        let existing = self
+            .prom_expr_to_plan(&alias.expr, query_engine_state)
+            .await
+            .map(|_| {
+                (
+                    std::mem::take(&mut self.ctx.field_columns),
+                    std::mem::take(&mut self.ctx.tag_columns),
+                    self.ctx.time_index_column.take(),
+                )
+            });
+        self.native_fused = native_fused;
+        self.ctx = native_ctx;
+        let (fields, labels, time) = existing?;
+        ensure!(
+            fields.len() == 1,
+            UnsupportedExprSnafu {
+                name: "alias on multi-value result"
+            }
+        );
+        let time = time.context(TimeIndexNotFoundSnafu {
+            table: statement_ctx.table_name.clone().unwrap_or_default(),
+        })?;
+        match aliased_rows(plan, &alias.alias, &labels, &time)? {
+            Some(plan) => Ok(Some(plan)),
+            None => {
+                // The existing plan reports a different label set, so only it can answer in its own
+                // layout.
+                self.ctx = statement_ctx;
+                let reason = "alias_labels_differ_from_existing_plan";
+                crate::metrics::NATIVE_PROMQL_DECLINED_TOTAL
+                    .with_label_values(&[reason])
+                    .inc();
+                #[cfg(test)]
+                REPORTED_DECLINE.with(|reported| reported.set(Some(reason)));
+                Ok(None)
+            }
+        }
     }
 
     pub(super) async fn try_plan_native_fused(
@@ -773,7 +826,6 @@ impl PromPlanner {
         if !collect_selectors_with_set_operations(
             &stmt,
             effective_expr,
-            false,
             &mut selectors,
             &mut set_operations,
         ) {
@@ -819,13 +871,19 @@ impl PromPlanner {
             };
             // A data-free tree reads no input, so every field it answers is a float.
             let output_schema = match format {
-                FusedOutputFormat::PlainRows => fused_output_schema(
-                    &expression,
-                    &values,
-                    &with_row_name_column(tree.root(), output_tags.clone()),
-                    &time_index,
-                    FieldKind::Float,
-                )?,
+                FusedOutputFormat::PlainRows => {
+                    let Some(schema) = fused_output_schema(
+                        &expression,
+                        &values,
+                        &with_row_name_column(tree.root(), output_tags.clone()),
+                        &time_index,
+                        FieldKind::Float,
+                    )?
+                    else {
+                        return Ok(declined("output_column_names_collide"));
+                    };
+                    schema
+                }
                 FusedOutputFormat::SeriesFrame => {
                     let frame =
                         FusedSeries::series_frame_schema(&tree).context(DataFusionPlanningSnafu)?;
@@ -867,7 +925,7 @@ impl PromPlanner {
             let mut logical_ids_differ = false;
             // Selectors must agree on one field kind.
             let mut statement_kind: Option<FieldKind> = None;
-            for (selector, under_rate_or_increase) in &selectors {
+            for selector in &selectors {
                 self.ctx = original_context.clone();
                 if !selector.matchers.or_matchers.is_empty() {
                     return Ok(declined("or_matchers_have_no_single_raw_scan"));
@@ -991,8 +1049,6 @@ impl PromPlanner {
                         )) = self
                             .prepare_one_scan(
                                 matchers.clone(),
-                                *under_rate_or_increase,
-                                &stmt.expr,
                                 &mut logical_scan_id,
                                 &mut logical_ids_differ,
                                 &mut statement_kind,
@@ -1107,8 +1163,6 @@ impl PromPlanner {
                 let Some(one) = self
                     .prepare_one_scan(
                         matchers,
-                        *under_rate_or_increase,
-                        &stmt.expr,
                         &mut logical_scan_id,
                         &mut logical_ids_differ,
                         &mut statement_kind,
@@ -1182,7 +1236,7 @@ impl PromPlanner {
         // `collect_selectors_with_set_operations`; a mismatch is an internal error.
         let identities: Vec<(Option<String>, Matchers, i64, Option<i64>)> = selectors
             .iter()
-            .map(|(selector, _)| {
+            .map(|selector| {
                 let offset_ms = selector
                     .offset
                     .as_ref()
@@ -1479,11 +1533,11 @@ impl PromPlanner {
         } else {
             None
         };
-        // Neither the aggregate split nor a node over several sources can fold histogram state. The
-        // kind entering each aggregate decides, not the root's shape: `sum(h) * 2` has a binary
-        // root.
+        // A tree over several inputs folds every partition in one node above them, histograms
+        // included. The kind entering each aggregate decides, not the root's shape: `sum(h) * 2` has
+        // a binary root.
         if let Some(kind @ FieldKind::Histogram) = statement_kind
-            && ((multi_input && per_source_inputs) || aggregate_reads_histogram(root, kind))
+            && aggregate_reads_histogram(root, kind)
         {
             return Ok(declined("histogram_aggregate_needs_state_this_route_lacks"));
         }
@@ -1579,9 +1633,10 @@ impl PromPlanner {
                     grid,
                 )));
             }
-            // A segment reads assembled frames, and no histogram fold here runs over those; every
-            // histogram fold reads its own scan.
-            if binds_histogram_state_anywhere(root) {
+            // A segment reads assembled frames, and no single-input histogram fold runs over those.
+            // A tree over several inputs is segmented below its fold, which runs once above every
+            // operand's frames.
+            if !multi_input && binds_histogram_state_anywhere(root) {
                 return Ok(declined("histogram_state_above_a_segment_boundary"));
             }
         }
@@ -1654,7 +1709,12 @@ impl PromPlanner {
         }
         let output_schema = match format {
             FusedOutputFormat::PlainRows => {
-                fused_output_schema(&expression, &root_fields, &output_tags, &time, root_kind)?
+                let Some(schema) =
+                    fused_output_schema(&expression, &root_fields, &output_tags, &time, root_kind)?
+                else {
+                    return Ok(declined("output_column_names_collide"));
+                };
+                schema
             }
             FusedOutputFormat::SeriesFrame => {
                 let frame =
@@ -1699,8 +1759,8 @@ impl PromPlanner {
 
     /// The columns a [`FusedSeries`] node over `tree` produces.
     ///
-    /// `Ok(None)` when the root is not a value the node can publish or its tags cannot be derived.
-    /// Duplicate column names are an error, not a decline.
+    /// `Ok(None)` when the root is not a value the node can publish, its tags cannot be derived, or
+    /// two of its columns share a name.
     fn fused_root_schema(
         expression: &str,
         tree: &NativeTree,
@@ -1723,7 +1783,7 @@ impl PromPlanner {
         };
         // `root_kind` comes from the uncut tree: after segmentation an input leaf no longer shows
         // that `count_over_time(h[5m])` turned histograms into floats.
-        fused_output_schema(expression, &root_fields, &output_tags, time, root_kind).map(Some)
+        fused_output_schema(expression, &root_fields, &output_tags, time, root_kind)
     }
 
     /// The rows layout a segmented statement root publishes, under the segment builders' callback.
@@ -1804,22 +1864,29 @@ fn empty_discovered_series_schema(fields: Vec<String>) -> Arc<SeriesSchema> {
 
 /// The value fields an input that reads no table declares.
 ///
-/// The fields named by `=` `__field__` matchers, or the default field without a matcher. `None` for
-/// `!=`, `=~` or `!~`, which need a table's columns to resolve.
+/// The fields named by `=` `__field__` matchers, or the default field when no matcher states a name and
+/// the remaining operators keep it. `None` when nothing is left to declare.
 fn empty_discovered_fields(matchers: Option<&[Matcher]>) -> Option<Vec<String>> {
     let Some(matchers) = matchers else {
         return Some(vec![DEFAULT_FIELD_COLUMN.to_string()]);
     };
     let mut fields = Vec::with_capacity(matchers.len());
-    for matcher in matchers {
-        if matcher.op != MatchOp::Equal {
-            return None;
-        }
+    for matcher in matchers
+        .iter()
+        .filter(|matcher| matcher.op == MatchOp::Equal)
+    {
         if !fields.iter().any(|field| field == &matcher.value) {
             fields.push(matcher.value.clone());
         }
     }
-    Some(fields)
+    if !fields.is_empty() {
+        return Some(fields);
+    }
+    // No matcher states a name, so the default field is the one these operators keep or drop.
+    let keeps_default = matchers
+        .iter()
+        .all(|matcher| matcher.is_match(DEFAULT_FIELD_COLUMN));
+    keeps_default.then(|| vec![DEFAULT_FIELD_COLUMN.to_string()])
 }
 
 /// Whether `expr` asks for `absent_over_time`, whose window is read through a fold that keeps the
@@ -1862,6 +1929,58 @@ fn epoch_millis(millis: i64) -> Option<SystemTime> {
     } else {
         UNIX_EPOCH.checked_add(Duration::from_millis(millis as u64))
     }
+}
+
+/// Projects a native rows answer into the layout of an aliased statement: the value column under
+/// `alias`, then `labels` in the order the existing planner reports them, then the time index under
+/// the existing planner's name `time`.
+///
+/// A rows layout is the time index, the value columns, the labels as strings and the metric name
+/// last; the existing planner publishes no metric name for an alias. `None` when the answer's labels
+/// are not exactly `labels`, as a layout with a label missing or added is not the existing one.
+fn aliased_rows(
+    plan: LogicalPlan,
+    alias: &str,
+    labels: &[String],
+    time: &str,
+) -> Result<Option<LogicalPlan>> {
+    let mut columns = plan
+        .schema()
+        .iter()
+        .filter(|(_, field)| field.name() != METRIC_NAME)
+        .map(|(qualifier, field)| Column::from((qualifier, field)));
+    let Some(native_time) = columns.next() else {
+        return Err(DataFusionError::Plan(
+            "a native rows answer has no time index".to_string(),
+        ))
+        .context(DataFusionPlanningSnafu);
+    };
+    let (label_columns, values): (Vec<_>, Vec<_>) =
+        columns.partition(|column| labels.contains(&column.name));
+    // An answer column that is not one of `labels` is a value or a label the existing plan lacks,
+    // so anything but one such column is a layout the existing plan does not report.
+    let [value] = values.as_slice() else {
+        return Ok(None);
+    };
+    let Some(label_columns) = labels
+        .iter()
+        .map(|label| label_columns.iter().find(|column| &column.name == label))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Ok(None);
+    };
+    let projection = std::iter::once(DfExpr::Column(value.clone()).alias(alias))
+        .chain(
+            label_columns
+                .into_iter()
+                .map(|column| DfExpr::Column(column.clone())),
+        )
+        .chain(std::iter::once(DfExpr::Column(native_time).alias(time)));
+    LogicalPlanBuilder::from(plan)
+        .project(projection)
+        .and_then(LogicalPlanBuilder::build)
+        .map(Some)
+        .context(DataFusionPlanningSnafu)
 }
 
 /// Finds a subquery at the statement root, treating parentheses as transparent.
@@ -1923,38 +2042,27 @@ fn free_time_index(time_index: &str, value_names: &[String], tags: &[String]) ->
 /// tags.
 ///
 /// Values are named by [`expression_field_names`]; the layout is
-/// [`segment::fused_output_schema`]'s. Errors with the colliding names when a column name repeats.
+/// [`segment::fused_output_schema`]'s. `None` when a column name repeats: a value is named after
+/// the expression, which can be the time index's or a tag's name, while the existing plan names
+/// its value after the field and answers such a statement.
 fn fused_output_schema(
     expression: &str,
     fields: &[String],
     tags: &[String],
     time_index: &str,
     field_kind: FieldKind,
-) -> Result<DFSchemaRef> {
+) -> Result<Option<DFSchemaRef>> {
     let value_names = expression_field_names(expression, fields);
-    // Detected here because `DFSchema`'s own error does not name the columns.
-    let mut names = Vec::with_capacity(value_names.len() + tags.len() + 1);
-    names.push(time_index.to_string());
-    names.extend(value_names.iter().cloned());
-    names.extend(tags.iter().cloned());
-    let mut occurrences: std::collections::HashMap<&str, usize> =
-        std::collections::HashMap::with_capacity(names.len());
-    for name in &names {
-        *occurrences.entry(name.as_str()).or_default() += 1;
+    let mut names = std::collections::HashSet::with_capacity(value_names.len() + tags.len() + 1);
+    let distinct = std::iter::once(time_index)
+        .chain(value_names.iter().map(String::as_str))
+        .chain(tags.iter().map(String::as_str))
+        .all(|name| names.insert(name));
+    if !distinct {
+        return Ok(None);
     }
-    let mut reported = std::collections::HashSet::new();
-    let duplicates = names
-        .iter()
-        .filter(|name| occurrences[name.as_str()] > 1 && reported.insert(name.as_str()))
-        .map(String::as_str)
-        .collect::<Vec<_>>();
-    ensure!(
-        duplicates.is_empty(),
-        DuplicateOutputColumnsSnafu {
-            names: duplicates.join(", ")
-        }
-    );
     segment::fused_output_schema(&value_names, tags, time_index, field_kind)
+        .map(Some)
         .context(DataFusionPlanningSnafu)
 }
 
@@ -2061,6 +2169,8 @@ fn scan_time_filter(start: i64, end: i64, inclusive: bool, time_column: &str) ->
 fn aggregate_reads_histogram(node: &NativeNode, input_kind: FieldKind) -> bool {
     // `count` and `group` count a histogram as one sample; `min`, `max`, `stddev`, `stdvar` and
     // `quantile` skip it as Prometheus does (legacy: `create_native_histogram_aggregate_expr`).
+    // `sum` and `avg` fold the payload only when they bind histogram state. A kind the walk cannot
+    // name, such as a set operation whose sides disagree, is refused.
     node.any(&|node| {
         matches!(
             &node.expr,
@@ -2198,60 +2308,32 @@ struct SetOperation {
 fn collect_selectors_with_set_operations<'a>(
     stmt: &EvalStmt,
     expr: &'a PromExpr,
-    under_rate_or_increase: bool,
-    out: &mut Vec<(Cow<'a, VectorSelector>, bool)>,
+    out: &mut Vec<Cow<'a, VectorSelector>>,
     set_operations: &mut Vec<SetOperation>,
 ) -> bool {
     match expr {
-        PromExpr::VectorSelector(selector) => {
-            out.push((Cow::Borrowed(selector), under_rate_or_increase))
-        }
-        PromExpr::MatrixSelector(MatrixSelector { vs, .. }) => {
-            out.push((Cow::Borrowed(vs), under_rate_or_increase))
-        }
+        PromExpr::VectorSelector(selector) => out.push(Cow::Borrowed(selector)),
+        PromExpr::MatrixSelector(MatrixSelector { vs, .. }) => out.push(Cow::Borrowed(vs)),
         PromExpr::Paren(ParenExpr { expr }) => {
-            return collect_selectors_with_set_operations(
-                stmt,
-                expr,
-                under_rate_or_increase,
-                out,
-                set_operations,
-            );
+            return collect_selectors_with_set_operations(stmt, expr, out, set_operations);
         }
         PromExpr::Call(call) if call.func.name == "info" => {
             let Ok(InfoInput { selector, .. }) = info_input(stmt, &call.args.args) else {
                 return false;
             };
-            if !collect_selectors_with_set_operations(
-                stmt,
-                &call.args.args[0],
-                under_rate_or_increase,
-                out,
-                set_operations,
-            ) {
+            if !collect_selectors_with_set_operations(stmt, &call.args.args[0], out, set_operations)
+            {
                 return false;
             }
-            out.push((Cow::Owned(selector), under_rate_or_increase));
+            out.push(Cow::Owned(selector));
         }
         PromExpr::Binary(binary) => {
             let lhs_start = out.len();
-            if !collect_selectors_with_set_operations(
-                stmt,
-                &binary.lhs,
-                under_rate_or_increase,
-                out,
-                set_operations,
-            ) {
+            if !collect_selectors_with_set_operations(stmt, &binary.lhs, out, set_operations) {
                 return false;
             }
             let lhs_end = out.len();
-            if !collect_selectors_with_set_operations(
-                stmt,
-                &binary.rhs,
-                under_rate_or_increase,
-                out,
-                set_operations,
-            ) {
+            if !collect_selectors_with_set_operations(stmt, &binary.rhs, out, set_operations) {
                 return false;
             }
             if binary.op.is_set_operator() {
@@ -2270,13 +2352,7 @@ fn collect_selectors_with_set_operations<'a>(
         }
         PromExpr::NumberLiteral(_) => return true,
         PromExpr::Unary(unary) => {
-            return collect_selectors_with_set_operations(
-                stmt,
-                &unary.expr,
-                under_rate_or_increase,
-                out,
-                set_operations,
-            );
+            return collect_selectors_with_set_operations(stmt, &unary.expr, out, set_operations);
         }
         // The compiler binds the vector (last argument) before the parameters.
         PromExpr::Call(call)
@@ -2285,21 +2361,10 @@ fn collect_selectors_with_set_operations<'a>(
             let Some((vector, parameters)) = call.args.args.split_last() else {
                 return false;
             };
-            return collect_selectors_with_set_operations(
-                stmt,
-                vector,
-                under_rate_or_increase,
-                out,
-                set_operations,
-            ) && parameters.iter().all(|parameter| {
-                collect_selectors_with_set_operations(
-                    stmt,
-                    parameter,
-                    under_rate_or_increase,
-                    out,
-                    set_operations,
-                )
-            });
+            return collect_selectors_with_set_operations(stmt, vector, out, set_operations)
+                && parameters.iter().all(|parameter| {
+                    collect_selectors_with_set_operations(stmt, parameter, out, set_operations)
+                });
         }
         PromExpr::Call(call) => {
             if matches!(call.func.name, "label_replace" | "label_join") {
@@ -2313,19 +2378,12 @@ fn collect_selectors_with_set_operations<'a>(
                     && collect_selectors_with_set_operations(
                         stmt,
                         &call.args.args[0],
-                        under_rate_or_increase,
                         out,
                         set_operations,
                     );
             }
             for arg in &call.args.args {
-                if !collect_selectors_with_set_operations(
-                    stmt,
-                    arg,
-                    under_rate_or_increase || matches!(call.func.name, "rate" | "increase"),
-                    out,
-                    set_operations,
-                ) {
+                if !collect_selectors_with_set_operations(stmt, arg, out, set_operations) {
                     return false;
                 }
             }
@@ -2335,17 +2393,12 @@ fn collect_selectors_with_set_operations<'a>(
             return collect_selectors_with_set_operations(
                 stmt,
                 &aggregate.expr,
-                under_rate_or_increase,
                 out,
                 set_operations,
             ) && match &aggregate.param {
-                Some(param) => collect_selectors_with_set_operations(
-                    stmt,
-                    param,
-                    under_rate_or_increase,
-                    out,
-                    set_operations,
-                ),
+                Some(param) => {
+                    collect_selectors_with_set_operations(stmt, param, out, set_operations)
+                }
                 None => true,
             };
         }
@@ -2353,7 +2406,6 @@ fn collect_selectors_with_set_operations<'a>(
             return collect_selectors_with_set_operations(
                 stmt,
                 &subquery.expr,
-                under_rate_or_increase,
                 out,
                 set_operations,
             );
@@ -2410,12 +2462,12 @@ fn supports_native_raw_series(engine: &str) -> bool {
     matches!(engine, MITO_ENGINE | MITO2_ENGINE | METRIC_ENGINE)
 }
 
-/// The type the raw series scan hands one field of `statement` to the fused node as.
+/// The type the raw series scan hands one field to the fused node as.
 ///
-/// A numeric field reads as `Float64` only where the existing plan also publishes `Float64`
-/// ([`publishes_float_values`]); any other type is returned unchanged for the field-kind guard.
-fn read_field_type(data_type: &ArrowDataType, statement: &PromExpr) -> ArrowDataType {
-    if is_raw_numeric(data_type) && publishes_float_values(statement, data_type) {
+/// The type the raw scan hands over for a field: `Float64` for a numeric one; any other type is
+/// returned unchanged for the field-kind guard.
+fn read_field_type(data_type: &ArrowDataType) -> ArrowDataType {
+    if is_raw_numeric(data_type) {
         ArrowDataType::Float64
     } else {
         data_type.clone()
@@ -2439,157 +2491,6 @@ fn is_raw_numeric(data_type: &ArrowDataType) -> bool {
             | ArrowDataType::Float16
             | ArrowDataType::Float32
     )
-}
-
-/// The range functions whose existing-plan UDF (`promql::functions`) returns `Float64` for any
-/// numeric window, so `rate(integer_field[5m])` publishes `Float64`.
-const FLOAT_ANSWERING_RANGE_FUNCTIONS: &[&str] = &[
-    "avg_over_time",
-    "changes",
-    "count_over_time",
-    "delta",
-    "deriv",
-    "double_exponential_smoothing",
-    "holt_winters",
-    "idelta",
-    "increase",
-    "irate",
-    "last_over_time",
-    "max_over_time",
-    "min_over_time",
-    "predict_linear",
-    "present_over_time",
-    "quantile_over_time",
-    "rate",
-    "resets",
-    "stddev_over_time",
-    "stdvar_over_time",
-    "sum_over_time",
-];
-
-/// The type class the existing planner publishes for one expression over one field. Not a boolean
-/// because `sum` keeps an integer's type but widens `Float32` to `Float64`.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PublishedValues {
-    Float64,
-    /// `Float16` or `Float32`.
-    NarrowFloat,
-    /// Any signed or unsigned integer.
-    Integer,
-    /// A type or shape not modeled here; never admitted.
-    Other,
-}
-
-/// Whether the existing planner publishes a `Float64` for `field_type` under `statement`.
-///
-/// Anything not proved is `false`, which declines. Proved, with the existing planner's deciding
-/// site:
-///
-/// - arithmetic: `PromPlanner::prom_token_to_binary_expr_builder` wraps operands in `cast_float`,
-///   unless an operand folds before the cast ([`folds_before_cast`]),
-/// - `min`/`max` (`Extremum`) and `avg`, `stddev`, `stdvar`, `quantile`, `group`
-///   (`PromPlanner::create_numeric_aggregate_expr`) return `Float64`,
-/// - `sum` returns `Float64` for float input and the input type for integers,
-/// - [`FLOAT_ANSWERING_RANGE_FUNCTIONS`].
-///
-/// Parentheses, subqueries and the selecting aggregates publish their input's class; a bare
-/// selector publishes the field's own type. Not proved: `count`/`count_values` (`Int64`), math and
-/// label functions, `-x`, comparisons and set operations.
-fn publishes_float_values(statement: &PromExpr, field_type: &ArrowDataType) -> bool {
-    published_values(statement, field_type) == PublishedValues::Float64
-}
-
-/// The class [`publishes_float_values`] reads: what the existing plan publishes for `statement`.
-fn published_values(statement: &PromExpr, field_type: &ArrowDataType) -> PublishedValues {
-    match statement {
-        PromExpr::Paren(ParenExpr { expr }) => published_values(expr, field_type),
-        PromExpr::Subquery(SubqueryExpr { expr, .. }) => published_values(expr, field_type),
-        PromExpr::VectorSelector(_) | PromExpr::MatrixSelector(_) => field_values(field_type),
-        // Comparisons and set operations are not modeled.
-        PromExpr::Binary(binary) => {
-            let arithmetic = matches!(
-                binary.op.id(),
-                token::T_ADD
-                    | token::T_SUB
-                    | token::T_MUL
-                    | token::T_DIV
-                    | token::T_MOD
-                    | token::T_POW
-                    | token::T_ATAN2
-            );
-            if !arithmetic
-                || folds_before_cast(&binary.lhs, field_type)
-                || folds_before_cast(&binary.rhs, field_type)
-            {
-                PublishedValues::Other
-            } else {
-                PublishedValues::Float64
-            }
-        }
-        PromExpr::Aggregate(aggregate) => match aggregate.op.id() {
-            token::T_MIN
-            | token::T_MAX
-            | token::T_AVG
-            | token::T_STDDEV
-            | token::T_STDVAR
-            | token::T_QUANTILE
-            | token::T_GROUP => PublishedValues::Float64,
-            token::T_SUM => match published_values(&aggregate.expr, field_type) {
-                PublishedValues::Float64 | PublishedValues::NarrowFloat => PublishedValues::Float64,
-                PublishedValues::Integer => PublishedValues::Integer,
-                PublishedValues::Other => PublishedValues::Other,
-            },
-            token::T_COUNT | token::T_COUNT_VALUES => PublishedValues::Integer,
-            token::T_TOPK | token::T_BOTTOMK | token::T_LIMITK | token::T_LIMIT_RATIO => {
-                published_values(&aggregate.expr, field_type)
-            }
-            _ => PublishedValues::Other,
-        },
-        PromExpr::Call(call) => {
-            if FLOAT_ANSWERING_RANGE_FUNCTIONS.contains(&call.func.name) {
-                PublishedValues::Float64
-            } else {
-                PublishedValues::Other
-            }
-        }
-        _ => PublishedValues::Other,
-    }
-}
-
-/// Whether `statement` folds samples into a non-float before an arithmetic `cast_float` reaches
-/// them.
-///
-/// The existing plan then folds exactly (`sum` of `Int64` adds integers) while the raw scan casts
-/// first; integers above `2^53` can answer differently, so `sum(integer_field) * 1` declines.
-fn folds_before_cast(statement: &PromExpr, field_type: &ArrowDataType) -> bool {
-    match statement {
-        PromExpr::Paren(ParenExpr { expr }) => folds_before_cast(expr, field_type),
-        PromExpr::Subquery(SubqueryExpr { expr, .. }) => folds_before_cast(expr, field_type),
-        PromExpr::Binary(binary) => {
-            folds_before_cast(&binary.lhs, field_type) || folds_before_cast(&binary.rhs, field_type)
-        }
-        PromExpr::Unary(unary) => folds_before_cast(&unary.expr, field_type),
-        PromExpr::Aggregate(_) => !publishes_float_values(statement, field_type),
-        // Selectors, literals and calls hand over single samples; nothing folds before the cast.
-        _ => false,
-    }
-}
-
-/// What a bare selector over a field of this type publishes.
-fn field_values(field_type: &ArrowDataType) -> PublishedValues {
-    match field_type {
-        ArrowDataType::Float64 => PublishedValues::Float64,
-        ArrowDataType::Float16 | ArrowDataType::Float32 => PublishedValues::NarrowFloat,
-        ArrowDataType::Int8
-        | ArrowDataType::Int16
-        | ArrowDataType::Int32
-        | ArrowDataType::Int64
-        | ArrowDataType::UInt8
-        | ArrowDataType::UInt16
-        | ArrowDataType::UInt32
-        | ArrowDataType::UInt64 => PublishedValues::Integer,
-        _ => PublishedValues::Other,
-    }
 }
 
 /// Recognizes the metric logical-table scan emitted by `create_table_scan_plan` and returns the
@@ -2770,13 +2671,12 @@ mod tests {
         assert!(collect_selectors_with_set_operations(
             &statement,
             &expr,
-            false,
             &mut selectors,
             &mut Vec::new()
         ));
         selectors
             .iter()
-            .map(|(selector, _)| selector.name.clone().unwrap_or_default())
+            .map(|selector| selector.name.clone().unwrap_or_default())
             .collect()
     }
 
@@ -3309,10 +3209,9 @@ mod tests {
 
     /// The value columns are named after the expression, so a tree whose own field is named
     /// `__name__` still publishes that value under the expression's name - the name column is the
-    /// layout's own. A time index of that name collides with it, and the collision is reported
-    /// rather than published as a layout the reader cannot address.
+    /// layout's own. A time index of that name collides with it, which is no layout to publish.
     #[test]
-    fn a_time_index_named_after_the_metric_name_is_reported() {
+    fn a_time_index_named_after_the_metric_name_collides() {
         let sources = [vec!["host".to_string()]];
         // The field is renamed by the expression, so it no longer stands where the name column is.
         let tree = compiled_test_tree_with_fields("x", &[METRIC_NAME]);
@@ -3327,14 +3226,13 @@ mod tests {
                 .map(|field| field.name().as_str())
                 .collect::<Vec<_>>()
         );
-        // A time index of that name collides with the row-name column, and the error names it.
         let tree = compiled_test_tree("x");
-        let error =
+        assert!(
             PromPlanner::fused_root_schema("x", &tree, &sources, METRIC_NAME, FieldKind::Float)
-                .expect_err("a time index named after the metric collides with the name column");
-        let message = error.to_string().to_lowercase();
-        assert!(message.contains("duplicate"), "{message}");
-        assert!(message.contains(METRIC_NAME), "{message}");
+                .unwrap()
+                .is_none(),
+            "a time index named after the metric collides with the name column"
+        );
     }
 
     /// A `__name__` rewrite publishes a name column, canonicalizes the complete runtime label set,
@@ -3517,6 +3415,7 @@ mod tests {
             "ts",
             FieldKind::Float,
         )
+        .unwrap()
         .unwrap();
         assert_eq!(
             vec![

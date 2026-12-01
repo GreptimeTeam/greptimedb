@@ -797,12 +797,12 @@ impl DirtyTimeWindows {
                 end.to_iso8601_string()
             );
 
-            use datafusion_expr::{col, lit};
+            use datafusion_expr::{ident, lit};
             let lower = to_df_literal(start)?;
             let upper = to_df_literal(end)?;
-            let expr = col(col_name)
+            let expr = ident(col_name)
                 .gt_eq(lit(lower))
-                .and(col(col_name).lt(lit(upper)));
+                .and(ident(col_name).lt(lit(upper)));
             expr_lst.push(expr);
         }
         let expr = expr_lst.into_iter().reduce(|a, b| a.or(b));

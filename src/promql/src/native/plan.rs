@@ -40,7 +40,7 @@ use crate::info::InfoSelector;
 use crate::map::MathOp;
 use crate::map_label::LabelRewrite;
 use crate::map_time::DateFunction;
-use crate::range_eval::{RangeFunction, RangeWindow, fold_offset, predict_linear_instants};
+use crate::range_eval::{RangeFunction, RangeWindow, fold_offset};
 use crate::select::SortOrder;
 use crate::vector_match::{
     BinaryMatching, BinaryOp, Cardinality, FillValues, MatchingLabels, SetOp,
@@ -790,6 +790,28 @@ pub enum Grouping {
     By(Arc<[Arc<str>]>),
     /// The labels a group is not identified by; these are dropped, and so is `__name__`.
     Without(Arc<[Arc<str>]>),
+}
+
+impl Grouping {
+    /// The labels listed in `by(...)` or `without(...)`.
+    pub(crate) fn labels(&self) -> &[Arc<str>] {
+        match self {
+            Grouping::By(labels) | Grouping::Without(labels) => labels,
+        }
+    }
+
+    /// [`Self::labels`] borrowed as the names [`Self::kernel`] takes.
+    pub(crate) fn names(&self) -> Vec<&str> {
+        self.labels().iter().map(AsRef::as_ref).collect()
+    }
+
+    /// This grouping in the kernel's form, over `names` from [`Self::names`].
+    pub(crate) fn kernel<'a>(&self, names: &'a [&'a str]) -> crate::aggregate::Grouping<'a> {
+        match self {
+            Grouping::By(_) => crate::aggregate::Grouping::By(names),
+            Grouping::Without(_) => crate::aggregate::Grouping::Without(names),
+        }
+    }
 }
 
 /// An aggregate bound to its kind, grouping and stage.
@@ -1576,7 +1598,7 @@ impl<'de> serde::Deserialize<'de> for NativeTree {
 ///   a value field, and a `count_values` with an empty label;
 /// - an `anchored` or `smoothed` window over evaluated input, over a function its kernel does not
 ///   correct, or with a negative lookback;
-/// - a window whose `@` fold offset or `predict_linear` instants overflow `i64`.
+/// - a window whose `@` fold offset overflows `i64`.
 ///
 /// A memory reservation refusal is left to the runtime.
 pub fn native_tree_supported(tree: &NativeTree) -> bool {
@@ -1605,7 +1627,7 @@ fn native_node_supported_within_stack(node: &NativeNode) -> bool {
         NativeExpr::Window { input, op } => {
             native_node_supported(input)
                 && window_modifier_supported(input, op)
-                && window_instants_fit(op)
+                && window_fold_offset_fits(op)
         }
         NativeExpr::ParameterizedMap {
             input, parameters, ..
@@ -1738,13 +1760,9 @@ fn vector_op_supported(schema: &SeriesSchema, op: &BoundVectorOp) -> bool {
             grouping_supported(schema, group)
         }
         BoundVectorOp::CountValues { label, group } => {
-            let names = group_names(group);
-            crate::aggregate::validate_count_values(
-                schema,
-                label.as_ref(),
-                kernel_grouping(group, &names),
-            )
-            .is_ok()
+            let names = group.names();
+            crate::aggregate::validate_count_values(schema, label.as_ref(), group.kernel(&names))
+                .is_ok()
         }
         BoundVectorOp::LimitRatio { .. }
         | BoundVectorOp::Sort(_)
@@ -1755,21 +1773,8 @@ fn vector_op_supported(schema: &SeriesSchema, op: &BoundVectorOp) -> bool {
 
 /// The grouping check `FloatAggregator::try_new_budgeted` and `VectorRuntime::try_new` run.
 fn grouping_supported(schema: &SeriesSchema, group: &Grouping) -> bool {
-    let names = group_names(group);
-    crate::aggregate::validate_vector_grouping(schema, kernel_grouping(group, &names)).is_ok()
-}
-
-fn group_names(group: &Grouping) -> Vec<&str> {
-    match group {
-        Grouping::By(names) | Grouping::Without(names) => names.iter().map(AsRef::as_ref).collect(),
-    }
-}
-
-fn kernel_grouping<'a>(group: &Grouping, names: &'a [&'a str]) -> crate::aggregate::Grouping<'a> {
-    match group {
-        Grouping::By(_) => crate::aggregate::Grouping::By(names),
-        Grouping::Without(_) => crate::aggregate::Grouping::Without(names),
-    }
+    let names = group.names();
+    crate::aggregate::validate_vector_grouping(schema, group.kernel(&names)).is_ok()
 }
 
 /// The [`check_modifier`](crate::range_eval::check_modifier) rule
@@ -1783,17 +1788,11 @@ fn window_modifier_supported(input: &NativeNode, op: &BoundWindow) -> bool {
     })
 }
 
-/// Whether the `@` fold offset and `predict_linear` instants fit in `i64`, asked through the same
-/// functions the runtime calls.
-fn window_instants_fit(op: &BoundWindow) -> bool {
-    let grid = op.output_grid.spec();
-    let Ok(fold_offset) = fold_offset(grid, op.window) else {
-        return false;
-    };
-    match op.function {
-        RangeFunction::PredictLinear(_) => predict_linear_instants(grid, fold_offset).is_ok(),
-        _ => true,
-    }
+/// Whether the window's fold offset fits in `i64`: the shift every sample it reads takes, asked
+/// through [`fold_offset`] so a query refused here keeps the plan it had instead of failing while
+/// the runtime is built.
+fn window_fold_offset_fits(op: &BoundWindow) -> bool {
+    fold_offset(op.output_grid.spec(), op.window).is_ok()
 }
 
 /// Stack reserve before a tree walk grows its stack. Trees have no depth limit, and in a debug build
@@ -1863,7 +1862,11 @@ impl NativeNode {
                 }
                 ensure_not_interleaved(input)?;
                 ensure_samples(&self.output, "an instant selection")?;
-                ensure_same_fields(&input.output, &self.output, "an instant selection")?;
+                if op.value == InstantValue::Timestamp {
+                    ensure_timestamp_fields(&input.output, &self.output)?;
+                } else {
+                    ensure_same_fields(&input.output, &self.output, "an instant selection")?;
+                }
                 ensure_grid(&self.output, &op.output_grid, "an instant selection")?;
             }
             NativeExpr::Merge { input } => {
@@ -2057,7 +2060,7 @@ impl NativeNode {
                     return Err(invalid("timestamp consumes an evaluated vector"));
                 };
                 ensure_samples(&self.output, "timestamp")?;
-                ensure_same_fields(&input.output, &self.output, "timestamp")?;
+                ensure_timestamp_fields(&input.output, &self.output)?;
                 ensure_grid(&self.output, input_grid, "timestamp")?;
             }
             NativeExpr::Aggregate { input, op } => {
@@ -2492,6 +2495,18 @@ fn ensure_same_fields(input: &NativeType, output: &NativeType, what: &str) -> Re
         return Ok(());
     };
     ensure_field_count(output.fields.len(), input.fields.len(), what)
+}
+
+/// Checks the fields `timestamp` declares: its input's, or one where a multi-field input's row is one
+/// sample.
+fn ensure_timestamp_fields(input: &NativeType, output: &NativeType) -> Result<()> {
+    let (NativeType::Samples(input), NativeType::Samples(output)) = (input, output) else {
+        return Ok(());
+    };
+    if input.fields.len() > 1 && output.fields.len() == 1 {
+        return Ok(());
+    }
+    ensure_field_count(output.fields.len(), input.fields.len(), "timestamp")
 }
 
 fn ensure_field_count(declared: usize, expected: usize, what: &str) -> Result<()> {
