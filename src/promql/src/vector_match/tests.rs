@@ -27,8 +27,9 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
 use super::{
-    BinaryMatching, BinaryOp, Cardinality, FillValues, MatchingLabels, SetOp, binary_vectors,
-    binary_vectors_with_reservation, set_vectors, set_vectors_with_reservation,
+    BinaryMatching, BinaryOp, Budget, Cardinality, FillValues, MatchingLabels, ResultRows, Results,
+    SetOp, binary_vectors, binary_vectors_with_reservation, key_of, merge_fields,
+    merge_multi_field, merge_single_field, set_vectors, set_vectors_with_reservation,
 };
 use crate::grid_series::reference::{
     Dense, Labels, OwnedHistogram, Points, assert_histogram_close, assert_result_eq,
@@ -3644,5 +3645,123 @@ fn duplicate_evidence_filling_uses_published_gate_and_rejects_disagreement() {
         non_filling
             .publish(0, 0, &[false, false], &[false, false], true)
             .is_err()
+    );
+}
+
+/// One field's result table: a label set with holes and a filtered sample, one starting late, and
+/// one whose every sample was filtered.
+fn merge_input() -> Results {
+    let mut results = Results::default();
+    let label_sets = [
+        (
+            "m1",
+            vec![
+                (0, Some(1.5)),
+                (1, None),
+                (3, Some(3.5)),
+                (4, Some(4.5)),
+                (7, Some(7.5)),
+            ],
+        ),
+        ("m2", vec![(2, Some(2.5)), (5, Some(5.5)), (6, None)]),
+        ("m3", vec![(0, None), (2, None)]),
+    ];
+    for (name, rows) in label_sets {
+        let metric = metric_of(&Labels::from([("__name__".to_string(), name.to_string())]));
+        results.totals.rows += rows.len();
+        results.totals.kept += rows.iter().filter(|(_, value)| value.is_some()).count();
+        let filed = ResultRows {
+            metric: metric.clone(),
+            points: rows.iter().map(|(point, _)| *point).collect(),
+            groups: vec![0; rows.len()],
+            values: rows
+                .iter()
+                .map(|(_, value)| value.map(GridSample::Float))
+                .collect(),
+        };
+        results.series.insert(key_of(&metric), filed);
+    }
+    results
+}
+
+type Merge = fn(
+    Vec<Results>,
+    Arc<SeriesSchema>,
+    Option<&mut Budget<'_>>,
+) -> Result<Vec<Series>, DataFusionError>;
+
+/// The last figure a merge of [`merge_input`] handed its budget.
+fn merge_reservation(merge: Merge) -> usize {
+    let reserved = std::cell::Cell::new(0usize);
+    let mut reserve = |bytes: usize| {
+        reserved.set(bytes);
+        Ok(())
+    };
+    let mut budget = Budget::new(&mut reserve);
+    merge(
+        vec![merge_input()],
+        field_schema(1, &budget_grid(12)),
+        Some(&mut budget),
+    )
+    .expect("the merge of one field");
+    reserved.get()
+}
+
+#[test]
+fn the_one_field_merge_bills_the_rows_the_multi_field_merge_bills() {
+    let multi = merge_reservation(merge_multi_field);
+    let single = merge_reservation(merge_single_field);
+    assert!(single > 0, "the one-field merge reserved nothing");
+    assert_eq!(
+        multi, single,
+        "the one-field merge reserved {single} bytes, the multi-field merge {multi}"
+    );
+}
+
+#[test]
+fn a_column_reservation_over_the_limit_reaches_the_caller() {
+    let schema = field_schema(1, &budget_grid(12));
+    // The first figure the merge asks for is its phase.
+    let entry = std::cell::Cell::new(None);
+    let mut record = |total: usize| {
+        if entry.get().is_none() {
+            entry.set(Some(total));
+        }
+        Ok(())
+    };
+    let merged = merge_fields(
+        vec![merge_input()],
+        schema.clone(),
+        Some(&mut Budget::new(&mut record)),
+    )
+    .expect("the merge of one field under an unbounded budget");
+    assert!(!merged.is_empty(), "the fixture writes series");
+    let limit = entry.get().expect("the merge enters its phase figure");
+    assert!(limit > 0, "the phase figure is what the fixture holds");
+
+    // A limit at the phase figure admits the entry and refuses the columns reserved after it.
+    let mut refused = Vec::new();
+    let mut reserve = |total: usize| {
+        if total > limit {
+            refused.push(total);
+            return Err(DataFusionError::ResourcesExhausted(format!(
+                "the one-field merge needs {total} bytes, more than the {limit} admitted"
+            )));
+        }
+        Ok(())
+    };
+    let error = merge_fields(
+        vec![merge_input()],
+        schema,
+        Some(&mut Budget::new(&mut reserve)),
+    )
+    .expect_err("a column reservation over the limit is refused");
+    assert!(
+        matches!(error, DataFusionError::ResourcesExhausted(_)),
+        "{error}"
+    );
+    assert!(
+        !refused.is_empty(),
+        "the refusal is a reservation past the phase figure"
     );
 }
