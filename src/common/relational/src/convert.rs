@@ -28,25 +28,15 @@ use datatypes::prelude::ConcreteDataType;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MySqlType {
     /// `TINYINT`.
-    TinyInt {
-        unsigned: bool,
-    },
+    TinyInt { unsigned: bool },
     /// `SMALLINT`.
-    SmallInt {
-        unsigned: bool,
-    },
+    SmallInt { unsigned: bool },
     /// `MEDIUMINT` (reported as `INT24` on the wire).
-    MediumInt {
-        unsigned: bool,
-    },
+    MediumInt { unsigned: bool },
     /// `INT` / `INTEGER`.
-    Int {
-        unsigned: bool,
-    },
+    Int { unsigned: bool },
     /// `BIGINT`.
-    BigInt {
-        unsigned: bool,
-    },
+    BigInt { unsigned: bool },
     /// `YEAR`.
     Year,
     /// `FLOAT`.
@@ -58,10 +48,7 @@ pub enum MySqlType {
     /// `precision` is `None` on the scan side, where the wire protocol does not
     /// report a `DECIMAL`'s precision reliably; [`MySqlType::matches`] then
     /// falls back to a scale-only comparison.
-    Decimal {
-        precision: Option<u8>,
-        scale: i8,
-    },
+    Decimal { precision: Option<u8>, scale: i8 },
     /// A character string: `CHAR`/`VARCHAR`/`*TEXT`/`ENUM`/`SET` with a
     /// non-binary charset.
     Text,
@@ -71,9 +58,7 @@ pub enum MySqlType {
     /// `DATE`.
     Date,
     /// `DATETIME` / `TIMESTAMP`.
-    Timestamp {
-        fsp: u8,
-    },
+    Timestamp { fsp: u8 },
     /// `JSON`.
     Json,
 }
@@ -117,7 +102,9 @@ impl MySqlType {
                 }
                 ConcreteDataType::decimal128_datatype(p, scale)
             }
-            MySqlType::Decimal { precision: None, .. } => return None,
+            MySqlType::Decimal {
+                precision: None, ..
+            } => return None,
             MySqlType::Text => ConcreteDataType::string_datatype(),
             MySqlType::Binary => ConcreteDataType::binary_datatype(),
             MySqlType::Date => ConcreteDataType::date_datatype(),
@@ -209,7 +196,9 @@ pub fn from_mysql_type_name(
             MySqlType::Binary
         }
         "date" => MySqlType::Date,
-        "datetime" | "timestamp" => MySqlType::Timestamp { fsp: fsp.unwrap_or(0) },
+        "datetime" | "timestamp" => MySqlType::Timestamp {
+            fsp: fsp.unwrap_or(0),
+        },
         "year" => MySqlType::Year,
         "json" => MySqlType::Json,
         _ => return None,
@@ -262,7 +251,10 @@ mod tests {
             ty("bigint", true, None, None, None, "utf8mb4"),
             Some(MySqlType::BigInt { unsigned: true })
         );
-        assert_eq!(ty("year", false, None, None, None, "utf8mb4"), Some(MySqlType::Year));
+        assert_eq!(
+            ty("year", false, None, None, None, "utf8mb4"),
+            Some(MySqlType::Year)
+        );
     }
 
     #[test]
@@ -295,12 +287,18 @@ mod tests {
 
     #[test]
     fn test_float_double_real() {
-        assert_eq!(ty("float", false, None, None, None, "utf8mb4"), Some(MySqlType::Float));
+        assert_eq!(
+            ty("float", false, None, None, None, "utf8mb4"),
+            Some(MySqlType::Float)
+        );
         assert_eq!(
             ty("double", false, None, None, None, "utf8mb4"),
             Some(MySqlType::Double)
         );
-        assert_eq!(ty("real", false, None, None, None, "utf8mb4"), Some(MySqlType::Double));
+        assert_eq!(
+            ty("real", false, None, None, None, "utf8mb4"),
+            Some(MySqlType::Double)
+        );
         assert_eq!(
             MySqlType::Float.to_greptime_type(),
             Some(ConcreteDataType::float32_datatype())
@@ -315,32 +313,61 @@ mod tests {
     fn test_decimal() {
         assert_eq!(
             ty("decimal", false, Some(12), Some(2), None, "utf8mb4"),
-            Some(MySqlType::Decimal { precision: Some(12), scale: 2 })
+            Some(MySqlType::Decimal {
+                precision: Some(12),
+                scale: 2
+            })
         );
         // Defaults to (10, 0).
         assert_eq!(
             ty("decimal", false, None, None, None, "utf8mb4"),
-            Some(MySqlType::Decimal { precision: Some(10), scale: 0 })
+            Some(MySqlType::Decimal {
+                precision: Some(10),
+                scale: 0
+            })
         );
         // `numeric` is a synonym.
         assert_eq!(
             ty("numeric", false, Some(18), Some(6), None, "utf8mb4"),
-            Some(MySqlType::Decimal { precision: Some(18), scale: 6 })
+            Some(MySqlType::Decimal {
+                precision: Some(18),
+                scale: 6
+            })
         );
         // precision > 38 is rejected.
-        assert_eq!(ty("decimal", false, Some(65), Some(30), None, "utf8mb4"), None);
+        assert_eq!(
+            ty("decimal", false, Some(65), Some(30), None, "utf8mb4"),
+            None
+        );
         // A precision of 260 must not truncate to 4 and sneak through.
-        assert_eq!(ty("decimal", false, Some(260), Some(0), None, "utf8mb4"), None);
+        assert_eq!(
+            ty("decimal", false, Some(260), Some(0), None, "utf8mb4"),
+            None
+        );
         // scale out of range is rejected.
-        assert_eq!(ty("decimal", false, Some(10), Some(11), None, "utf8mb4"), None);
-        assert_eq!(ty("decimal", false, Some(10), Some(-1), None, "utf8mb4"), None);
+        assert_eq!(
+            ty("decimal", false, Some(10), Some(11), None, "utf8mb4"),
+            None
+        );
+        assert_eq!(
+            ty("decimal", false, Some(10), Some(-1), None, "utf8mb4"),
+            None
+        );
 
         assert_eq!(
-            MySqlType::Decimal { precision: Some(12), scale: 2 }.to_greptime_type(),
+            MySqlType::Decimal {
+                precision: Some(12),
+                scale: 2
+            }
+            .to_greptime_type(),
             Some(ConcreteDataType::decimal128_datatype(12, 2))
         );
         assert_eq!(
-            MySqlType::Decimal { precision: Some(39), scale: 0 }.to_greptime_type(),
+            MySqlType::Decimal {
+                precision: Some(39),
+                scale: 0
+            }
+            .to_greptime_type(),
             None
         );
     }
@@ -348,21 +375,45 @@ mod tests {
     #[test]
     fn test_string_vs_binary_by_charset() {
         // Text strings.
-        assert_eq!(ty("varchar", false, None, None, None, "utf8mb4"), Some(MySqlType::Text));
-        assert_eq!(ty("text", false, None, None, None, "utf8mb4"), Some(MySqlType::Text));
-        assert_eq!(ty("enum", false, None, None, None, "utf8mb4"), Some(MySqlType::Text));
-        assert_eq!(ty("set", false, None, None, None, "utf8mb4"), Some(MySqlType::Text));
+        assert_eq!(
+            ty("varchar", false, None, None, None, "utf8mb4"),
+            Some(MySqlType::Text)
+        );
+        assert_eq!(
+            ty("text", false, None, None, None, "utf8mb4"),
+            Some(MySqlType::Text)
+        );
+        assert_eq!(
+            ty("enum", false, None, None, None, "utf8mb4"),
+            Some(MySqlType::Text)
+        );
+        assert_eq!(
+            ty("set", false, None, None, None, "utf8mb4"),
+            Some(MySqlType::Text)
+        );
         // A `_bin` collation is still a text column: its charset stays utf8mb4.
-        assert_eq!(ty("varchar", false, None, None, None, "utf8mb4"), Some(MySqlType::Text));
+        assert_eq!(
+            ty("varchar", false, None, None, None, "utf8mb4"),
+            Some(MySqlType::Text)
+        );
         // Binary strings.
         assert_eq!(
             ty("varbinary", false, None, None, None, "binary"),
             Some(MySqlType::Binary)
         );
-        assert_eq!(ty("blob", false, None, None, None, "binary"), Some(MySqlType::Binary));
+        assert_eq!(
+            ty("blob", false, None, None, None, "binary"),
+            Some(MySqlType::Binary)
+        );
         // The `BINARY` attribute / `CHARACTER SET binary` turns a text type binary.
-        assert_eq!(ty("varchar", false, None, None, None, "binary"), Some(MySqlType::Binary));
-        assert_eq!(ty("char", false, None, None, None, "binary"), Some(MySqlType::Binary));
+        assert_eq!(
+            ty("varchar", false, None, None, None, "binary"),
+            Some(MySqlType::Binary)
+        );
+        assert_eq!(
+            ty("char", false, None, None, None, "binary"),
+            Some(MySqlType::Binary)
+        );
 
         assert_eq!(
             MySqlType::Text.to_greptime_type(),
@@ -376,7 +427,10 @@ mod tests {
 
     #[test]
     fn test_temporal() {
-        assert_eq!(ty("date", false, None, None, None, "utf8mb4"), Some(MySqlType::Date));
+        assert_eq!(
+            ty("date", false, None, None, None, "utf8mb4"),
+            Some(MySqlType::Date)
+        );
         assert_eq!(
             ty("datetime", false, None, None, None, "utf8mb4"),
             Some(MySqlType::Timestamp { fsp: 0 })
@@ -408,7 +462,10 @@ mod tests {
 
     #[test]
     fn test_json_and_unsupported() {
-        assert_eq!(ty("json", false, None, None, None, "utf8mb4"), Some(MySqlType::Json));
+        assert_eq!(
+            ty("json", false, None, None, None, "utf8mb4"),
+            Some(MySqlType::Json)
+        );
         assert_eq!(
             MySqlType::Json.to_greptime_type(),
             Some(ConcreteDataType::json_datatype())
@@ -422,13 +479,43 @@ mod tests {
     fn test_matches_decimal() {
         let frozen = ConcreteDataType::decimal128_datatype(12, 2);
         // Precision known: full comparison.
-        assert!(MySqlType::Decimal { precision: Some(12), scale: 2 }.matches(&frozen));
-        assert!(!MySqlType::Decimal { precision: Some(10), scale: 2 }.matches(&frozen));
-        assert!(!MySqlType::Decimal { precision: Some(12), scale: 4 }.matches(&frozen));
+        assert!(
+            MySqlType::Decimal {
+                precision: Some(12),
+                scale: 2
+            }
+            .matches(&frozen)
+        );
+        assert!(
+            !MySqlType::Decimal {
+                precision: Some(10),
+                scale: 2
+            }
+            .matches(&frozen)
+        );
+        assert!(
+            !MySqlType::Decimal {
+                precision: Some(12),
+                scale: 4
+            }
+            .matches(&frozen)
+        );
 
         // Precision unknown: scale-only comparison.
-        assert!(MySqlType::Decimal { precision: None, scale: 2 }.matches(&frozen));
-        assert!(!MySqlType::Decimal { precision: None, scale: 4 }.matches(&frozen));
+        assert!(
+            MySqlType::Decimal {
+                precision: None,
+                scale: 2
+            }
+            .matches(&frozen)
+        );
+        assert!(
+            !MySqlType::Decimal {
+                precision: None,
+                scale: 4
+            }
+            .matches(&frozen)
+        );
     }
 
     #[test]

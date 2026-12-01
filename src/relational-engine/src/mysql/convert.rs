@@ -19,7 +19,7 @@ use common_relational::MySqlType;
 use datatypes::prelude::ConcreteDataType;
 use mysql_async::consts::{ColumnFlags, ColumnType};
 
-use crate::error::{decode_err, Result};
+use crate::error::{Result, decode_err};
 
 /// Normalizes a wire-reported MySQL column into a [`MySqlType`].
 ///
@@ -127,14 +127,19 @@ mod tests {
             Some(MySqlType::TinyInt { unsigned: true })
         );
         assert_eq!(
-            from_column(&col(ColumnType::MYSQL_TYPE_LONGLONG).with_flags(ColumnFlags::UNSIGNED_FLAG)),
+            from_column(
+                &col(ColumnType::MYSQL_TYPE_LONGLONG).with_flags(ColumnFlags::UNSIGNED_FLAG)
+            ),
             Some(MySqlType::BigInt { unsigned: true })
         );
         assert_eq!(
             from_column(&col(ColumnType::MYSQL_TYPE_INT24)),
             Some(MySqlType::MediumInt { unsigned: false })
         );
-        assert_eq!(from_column(&col(ColumnType::MYSQL_TYPE_YEAR)), Some(MySqlType::Year));
+        assert_eq!(
+            from_column(&col(ColumnType::MYSQL_TYPE_YEAR)),
+            Some(MySqlType::Year)
+        );
     }
 
     #[test]
@@ -146,19 +151,30 @@ mod tests {
         );
         // VARBINARY/BINARY carry BINARY_FLAG.
         assert_eq!(
-            from_column(&col(ColumnType::MYSQL_TYPE_VAR_STRING).with_flags(ColumnFlags::BINARY_FLAG)),
+            from_column(
+                &col(ColumnType::MYSQL_TYPE_VAR_STRING).with_flags(ColumnFlags::BINARY_FLAG)
+            ),
             Some(MySqlType::Binary)
         );
         // TEXT reports as the BLOB column type without BINARY_FLAG.
-        assert_eq!(from_column(&col(ColumnType::MYSQL_TYPE_BLOB)), Some(MySqlType::Text));
+        assert_eq!(
+            from_column(&col(ColumnType::MYSQL_TYPE_BLOB)),
+            Some(MySqlType::Text)
+        );
         // BLOB reports as the BLOB column type with BINARY_FLAG.
         assert_eq!(
             from_column(&col(ColumnType::MYSQL_TYPE_BLOB).with_flags(ColumnFlags::BINARY_FLAG)),
             Some(MySqlType::Binary)
         );
         // ENUM/SET are always text.
-        assert_eq!(from_column(&col(ColumnType::MYSQL_TYPE_ENUM)), Some(MySqlType::Text));
-        assert_eq!(from_column(&col(ColumnType::MYSQL_TYPE_SET)), Some(MySqlType::Text));
+        assert_eq!(
+            from_column(&col(ColumnType::MYSQL_TYPE_ENUM)),
+            Some(MySqlType::Text)
+        );
+        assert_eq!(
+            from_column(&col(ColumnType::MYSQL_TYPE_SET)),
+            Some(MySqlType::Text)
+        );
     }
 
     #[test]
@@ -181,8 +197,14 @@ mod tests {
 
     #[test]
     fn test_from_column_temporal() {
-        assert_eq!(from_column(&col(ColumnType::MYSQL_TYPE_DATE)), Some(MySqlType::Date));
-        assert_eq!(from_column(&col(ColumnType::MYSQL_TYPE_NEWDATE)), Some(MySqlType::Date));
+        assert_eq!(
+            from_column(&col(ColumnType::MYSQL_TYPE_DATE)),
+            Some(MySqlType::Date)
+        );
+        assert_eq!(
+            from_column(&col(ColumnType::MYSQL_TYPE_NEWDATE)),
+            Some(MySqlType::Date)
+        );
         // DATETIME/TIMESTAMP have fixed fsp 0.
         assert_eq!(
             from_column(&col(ColumnType::MYSQL_TYPE_DATETIME)),
@@ -197,7 +219,10 @@ mod tests {
             from_column(&col(ColumnType::MYSQL_TYPE_TIMESTAMP2).with_decimals(6)),
             Some(MySqlType::Timestamp { fsp: 6 })
         );
-        assert_eq!(from_column(&col(ColumnType::MYSQL_TYPE_JSON)), Some(MySqlType::Json));
+        assert_eq!(
+            from_column(&col(ColumnType::MYSQL_TYPE_JSON)),
+            Some(MySqlType::Json)
+        );
     }
 
     #[test]
@@ -211,8 +236,7 @@ mod tests {
     fn test_validate_column_binary_drift() {
         // A VARBINARY frozen as Binary must not match a drifted VARCHAR (text).
         let binary_frozen = ConcreteDataType::binary_datatype();
-        let varbinary =
-            col(ColumnType::MYSQL_TYPE_VAR_STRING).with_flags(ColumnFlags::BINARY_FLAG);
+        let varbinary = col(ColumnType::MYSQL_TYPE_VAR_STRING).with_flags(ColumnFlags::BINARY_FLAG);
         assert!(validate_column(&varbinary, &binary_frozen, "c").is_ok());
         let varchar = col(ColumnType::MYSQL_TYPE_VAR_STRING);
         assert!(validate_column(&varchar, &binary_frozen, "c").is_err());

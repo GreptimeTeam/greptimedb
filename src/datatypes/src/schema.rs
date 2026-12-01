@@ -40,8 +40,8 @@ pub use crate::schema::column_schema::{
     ColumnExtType, ColumnSchema, CompressionOptions, CompressionType, FULLTEXT_KEY,
     FulltextAnalyzer, FulltextBackend, FulltextOptions, HLL_KEY, INVERTED_INDEX_KEY, KLL_KEY,
     METRIC_NAME_KEY, MG_KEY, Metadata, RELATIONAL_SYNTHETIC_KEY, SKIPPING_INDEX_KEY,
-    SkippingIndexOptions, SkippingIndexType,
-    TIME_INDEX_KEY, is_metric_name_field, metric_name_field_metadata,
+    SkippingIndexOptions, SkippingIndexType, TIME_INDEX_KEY, is_metric_name_field,
+    metric_name_field_metadata,
 };
 pub use crate::schema::constraint::ColumnDefaultConstraint;
 #[cfg(feature = "enterprise")]

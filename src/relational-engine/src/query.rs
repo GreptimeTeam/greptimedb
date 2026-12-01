@@ -18,7 +18,7 @@
 use std::sync::Arc;
 
 use common_recordbatch::SendableRecordBatchStream;
-use datatypes::schema::{ColumnSchema, SchemaRef, RELATIONAL_SYNTHETIC_KEY};
+use datatypes::schema::{ColumnSchema, RELATIONAL_SYNTHETIC_KEY, SchemaRef};
 use snafu::{ResultExt, ensure};
 use store_api::storage::ScanRequest;
 

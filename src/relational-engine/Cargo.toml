@@ -28,7 +28,6 @@ snafu.workspace = true
 store-api.workspace = true
 table.workspace = true
 tokio.workspace = true
-tokio-stream.workspace = true
 
 [dev-dependencies]
 common-test-util.workspace = true

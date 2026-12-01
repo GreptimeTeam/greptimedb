@@ -21,7 +21,7 @@ use common_decimal::Decimal128;
 use datatypes::prelude::{ConcreteDataType, Value};
 use mysql_async::Value as MySqlValue;
 
-use crate::error::{decode_err, Result};
+use crate::error::{Result, decode_err};
 
 /// Decodes a single driver value against the frozen column type.
 pub(crate) fn decode_value(
