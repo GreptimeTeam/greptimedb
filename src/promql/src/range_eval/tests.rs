@@ -45,6 +45,7 @@ use crate::evaluated::EvaluatedChunk;
 use crate::functions::{
     Changes, CountOverTime, IDelta, LastOverTime, MaxOverTime, MinOverTime, PresentOverTime, Resets,
 };
+use crate::golden::blocks;
 use crate::grid_series::reference::{
     Dense, GoldenCase, Labels, OwnedHistogram, Points, assert_histogram_close, assert_pieces_eq,
     assert_series_eq, assert_series_eq_any_nan, close, expand, golden_cases, labels_of, metric_of,
@@ -3389,11 +3390,10 @@ fn anchored_window_before_the_series_retains_nothing() {
 fn absent_over_time_is_absent_over_present_over_time() {
     let text = include_str!("absent_over_time_cases.txt");
     let mut checked = 0;
-    for case in text.split("end\n").filter(|case| case.contains("case ")) {
-        let lines: Vec<&str> = case.lines().filter(|line| !line.starts_with('#')).collect();
-        let spec: Vec<&str> = lines[0].split_whitespace().collect();
-        let range_ms: i64 = spec[2].parse().unwrap();
-        let matchers: Vec<LabelMatcher> = spec[3]
+    for case in blocks(text) {
+        let spec: Vec<&str> = case.header.split_whitespace().collect();
+        let range_ms: i64 = spec[1].parse().unwrap();
+        let matchers: Vec<LabelMatcher> = spec[2]
             .split(',')
             .filter(|matcher| *matcher != "-")
             .map(|matcher| {
@@ -3413,12 +3413,8 @@ fn absent_over_time_is_absent_over_present_over_time() {
                 }
             })
             .collect();
-        let grid_spec: Vec<i64> = lines[1]
-            .split_whitespace()
-            .skip(1)
-            .map(|field| field.parse().unwrap())
-            .collect();
-        let grid = grid(grid_spec[0], grid_spec[1], grid_spec[2] as u64);
+        let grid_spec = case.grid;
+        let grid = grid(grid_spec.start_ms, grid_spec.step_ms, grid_spec.len);
         let window = RangeWindow {
             range_ms,
             offset_ms: 0,
@@ -3427,33 +3423,24 @@ fn absent_over_time_is_absent_over_present_over_time() {
         };
         let mut present = Vec::new();
         let mut expected = None;
-        for (host, line) in lines[2..].iter().enumerate() {
-            let (kind, rest) = line.split_once(' ').unwrap();
-            let (labels, points) = rest.split_once(" ;").unwrap();
-            let points: Vec<(i64, f64)> = points
-                .split_whitespace()
-                .map(|point| {
-                    let (index, bits) = point.split_once(':').unwrap();
-                    let ts = grid_spec[0] + index.parse::<i64>().unwrap() * grid_spec[1];
-                    (ts, f64::from_bits(u64::from_str_radix(bits, 16).unwrap()))
-                })
-                .collect();
-            if kind == "result" {
-                let mut dense = vec![vec![None]; grid_spec[2] as usize];
-                for (ts, value) in points {
-                    dense[((ts - grid_spec[0]) / grid_spec[1]) as usize][0] = Some(value);
+        for (host, line) in case.lines.iter().enumerate() {
+            let points = line.float_points();
+            if line.kind == "result" {
+                let mut dense = vec![vec![None]; grid_spec.len as usize];
+                for (index, bits) in points {
+                    dense[index][0] = Some(f64::from_bits(bits));
                 }
-                let labels = labels
-                    .split(',')
-                    .filter(|pair| *pair != "-")
-                    .map(|pair| {
-                        let (name, value) = pair.split_once('=').unwrap();
-                        (name.to_string(), value.to_string())
-                    })
-                    .collect();
-                expected = Some((dense, metric_of(&labels)));
+                expected = Some((dense, metric_of(&line.labels(','))));
                 continue;
             }
+            let labels = line.label_text;
+            let points: Vec<(i64, f64)> = points
+                .into_iter()
+                .map(|(index, bits)| {
+                    let ts = grid_spec.start_ms + index as i64 * grid_spec.step_ms;
+                    (ts, f64::from_bits(bits))
+                })
+                .collect();
             let selected = matchers.iter().all(|matcher| {
                 let value = labels
                     .split(',')
@@ -3488,7 +3475,7 @@ fn absent_over_time_is_absent_over_present_over_time() {
         let actual = absent(&schema, &present, absent_labels(&matchers).unwrap()).unwrap();
         let (expected, labels) = expected.unwrap_or_else(|| {
             let none = SeriesLabels::try_new(None, Vec::new()).unwrap();
-            (vec![vec![None]; grid_spec[2] as usize], none)
+            (vec![vec![None]; grid_spec.len as usize], none)
         });
         // `absent` over single-field inputs writes a value at every point where it is absent, so
         // the one series, expanded over the grid, gives the dense expectation.
