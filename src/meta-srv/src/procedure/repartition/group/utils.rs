@@ -13,23 +13,12 @@
 // limitations under the License.
 
 use std::collections::HashMap;
-use std::time::Instant;
 
-use api::v1::meta::MailboxMessage;
-use common_error::ext::ErrorExt;
-use common_meta::instruction::{Instruction, InstructionReply};
 use common_meta::peer::Peer;
 use common_meta::rpc::router::RegionRoute;
-use common_telemetry::tracing_context::TracingContext;
-use common_telemetry::warn;
-use common_time::util as time_util;
-use snafu::{OptionExt, ResultExt};
 use store_api::storage::RegionId;
 
-use crate::error::{self, Error, Result};
-use crate::handler::HeartbeatMailbox;
-use crate::procedure::repartition::group::Context;
-use crate::service::mailbox::{Channel, MailboxRef};
+use crate::error::{Error, Result};
 
 /// Groups the region routes by the leader peer.
 ///
