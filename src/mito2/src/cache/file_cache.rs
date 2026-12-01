@@ -126,22 +126,6 @@ impl FileCacheInner {
         let (mut parquet_size, mut puffin_size) = (0i64, 0i64);
         while let Some(entry) = lister.try_next().await.context(OpenDalSnafu)? {
             let meta = entry.metadata();
-            // Older builds grouped native artifacts under a numeric region directory.
-            // Everything under that retired local-cache prefix can be fetched again.
-            if meta.is_dir()
-                && entry
-                    .path()
-                    .strip_prefix(FILE_DIR)
-                    .and_then(|p| p.strip_suffix('/'))
-                    .is_some_and(|name| name.parse::<u64>().is_ok())
-            {
-                self.local_store
-                    .delete_with(entry.path())
-                    .recursive(true)
-                    .await
-                    .context(OpenDalSnafu)?;
-                continue;
-            }
             if !meta.is_file() {
                 continue;
             }
@@ -150,13 +134,6 @@ impl FileCacheInner {
             };
 
             if entry.path() != self.cache_file_path(key) {
-                // Flat Narthex entries from the earlier layout are disposable cache copies.
-                if key.file_type.is_narthex() && entry.path() == join_path(FILE_DIR, entry.name()) {
-                    self.local_store
-                        .delete(entry.path())
-                        .await
-                        .context(OpenDalSnafu)?;
-                }
                 continue;
             }
 
@@ -1270,11 +1247,6 @@ mod tests {
             .write(&cache.cache_file_path(native), "part")
             .await
             .unwrap();
-        let legacy = join_path(FILE_DIR, &native.to_string());
-        local_store.write(&legacy, "obsolete").await.unwrap();
-        let old_region_dir = join_path(FILE_DIR, &format!("{}/", region_id.as_u64()));
-        let old_part = join_path(&old_region_dir, &format!("{}/{}", native.file_id, native));
-        local_store.write(&old_part, "obsolete").await.unwrap();
 
         // Recover the cache.
         let cache = FileCache::new(
@@ -1294,8 +1266,6 @@ mod tests {
         cache.recover(true, None).await;
 
         assert!(cache.contains_key(&native));
-        assert!(!local_store.exists(&legacy).await.unwrap());
-        assert!(!local_store.exists(&old_region_dir).await.unwrap());
         cache.remove_narthex(region_id, native.file_id).await;
         assert!(!cache.contains_key(&native));
         assert!(
