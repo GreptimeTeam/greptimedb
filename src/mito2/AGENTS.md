@@ -156,6 +156,10 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   each manifest version has one fixed object name, created conditionally. A late
   create can succeed again once checkpoint cleanup frees the name, so a commit
   checks its result (`ensure_version_not_checkpointed` in `manifest/storage.rs`).
+  A conditional open lists checkpoints, fetches deltas, then lists checkpoints again. It
+  fails retryably if a checkpoint now covers the replay start. A gap triggers the same check
+  before fetching deltas, allowing recovery of legacy histories with gaps when no checkpoint
+  covers the replay start. Cleanup may only delete deltas below a checkpoint.
 - In those regions a commit after the region's Leader deadline sends nothing, and a version
   conflict fences the region (`ManifestContext::fence_for_reload`): no lease or catchup promotes
   it until the worker swaps in an instance reloaded from the new manifest
@@ -169,7 +173,8 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   to recover; the flushed entry id never prunes them. Opening a region replays its
   WAL after `RegionManifest::wal_replay_start`, and so does a catchup's replay. The WAL
   releases at open, after a flush, on close, after a catchup's replay and after a handover
-  stay below this node's tails (`cap_wal_release`); truncate, drop and offline cleanup
+  stay below this node's tails (`cap_wal_release`), and so does the bound
+  `wal_release_bound` returns; truncate, drop and offline cleanup
   release without that cap. Handoff floors are dropped once the flushed entry id reaches them, in
   `RegionManifestBuilder::try_build`. While a
   region has pending tails, scans and memtable/SST stats fail with

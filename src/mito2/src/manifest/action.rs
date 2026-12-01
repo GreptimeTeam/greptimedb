@@ -876,6 +876,7 @@ mod tests {
     use common_time::Timestamp;
 
     use crate::sst::file_metadata::MetadataRef;
+    use crate::test_util::tail;
 
     use super::*;
 
@@ -1638,15 +1639,6 @@ mod tests {
                 .files
                 .contains(&RemovedFile::File(file_id, None))
         );
-    }
-
-    fn tail(node_id: u64, after: EntryId, upto: EntryId) -> PendingTail {
-        PendingTail {
-            node_id,
-            after,
-            upto,
-            upto_kind: UptoKind::Reported,
-        }
     }
 
     fn wal_recovery_edit(

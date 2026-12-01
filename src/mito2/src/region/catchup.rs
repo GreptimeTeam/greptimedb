@@ -509,18 +509,10 @@ mod tests {
     use crate::error::Error;
     use crate::manifest::action::{RegionChange, RegionManifestBuilder};
     use crate::sst::FormatType;
+    use crate::test_util::tail;
 
     const NODE_ID: u64 = 1;
     const SOURCE: u64 = 2;
-
-    fn tail(node_id: u64, after: EntryId, upto: EntryId) -> PendingTail {
-        PendingTail {
-            node_id,
-            after,
-            upto,
-            upto_kind: UptoKind::Reported,
-        }
-    }
 
     /// Returns a manifest flushed through entry 10 and sequence 9, with sequence 7 committed,
     /// the given tails and the handoff floor of [SOURCE].
