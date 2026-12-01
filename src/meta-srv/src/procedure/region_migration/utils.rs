@@ -141,11 +141,16 @@ pub(crate) struct RegionMigrationAnalysis {
 
 /// Returns true if `to_peer_id` is already a follower of the region (conflict).
 pub(crate) fn has_peer_conflict(region_route: &RegionRoute, to_peer_id: u64) -> bool {
+    is_follower_peer(region_route, to_peer_id)
+}
+
+/// Returns whether the datanode is a follower in this region route.
+pub(crate) fn is_follower_peer(region_route: &RegionRoute, node_id: u64) -> bool {
     region_route
         .follower_peers
         .iter()
         .map(|p| p.id)
-        .contains(&to_peer_id)
+        .contains(&node_id)
 }
 
 /// Returns whether the datanode is the leader or a follower in this region route.
@@ -154,7 +159,7 @@ pub(crate) fn datanode_hosts_region(route: &RegionRoute, node_id: u64) -> bool {
         .leader_peer
         .as_ref()
         .is_some_and(|peer| peer.id == node_id)
-        || has_peer_conflict(route, node_id)
+        || is_follower_peer(route, node_id)
 }
 
 fn leader_peer(region_route: &RegionRoute) -> Result<&Peer> {
@@ -231,7 +236,7 @@ pub(crate) async fn analyze_drain_migrations(
 ) -> Result<(RegionMigrationAnalysis, RegionMigrationAnalysis)> {
     let mut followers = RegionMigrationAnalysis::default();
     let leaders = analyze_region_migration_task_with(task, metadata, |leaders, route| {
-        if include_followers && has_peer_conflict(route, task.from_peer.id) {
+        if include_followers && is_follower_peer(route, task.from_peer.id) {
             if datanode_hosts_region(route, task.to_peer.id) {
                 followers.peer_conflict.push(route.region.id);
             } else {

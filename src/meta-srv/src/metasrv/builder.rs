@@ -862,7 +862,7 @@ mod tests {
                 manager: RegionMigrationManager,
                 _context: RegionMigrationManagerConfigureContext,
             ) -> Result<RegionMigrationManager> {
-                let factory = Arc::new(TestRegionFollowerMigrationProcedureFactory);
+                let factory = Arc::new(TestRegionFollowerMigrationProcedureFactory::default());
                 Ok(manager.with_follower_migration_factory(factory))
             }
         }

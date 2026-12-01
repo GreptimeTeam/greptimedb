@@ -27,8 +27,8 @@ use store_api::region_engine::RegionRole;
 use store_api::storage::RegionId;
 
 use crate::error::{self, Result};
+use crate::procedure::drain_datanode::utils;
 use crate::procedure::drain_datanode::utils::batch_aggregator::BatchAggregator;
-use crate::procedure::region_migration::utils::has_peer_conflict;
 
 /// A paused scan owns at most a metadata page, one table's routes/WAL options,
 /// and the bounded topic accumulator. It never collects all of the node's regions.
@@ -133,21 +133,12 @@ impl RegionScan {
     ) -> Option<Vec<RegionId>> {
         let (value, routes) = self.current_table.as_mut()?;
         for route in routes.by_ref() {
-            let role = if route
-                .leader_peer
-                .as_ref()
-                .is_some_and(|peer| peer.id == self.node_id)
-            {
-                let Some(role) = route.leader_region_role() else {
-                    continue;
-                };
-                role
-            } else if has_peer_conflict(&route, self.node_id) {
-                self.follower_count += 1;
-                RegionRole::Follower
-            } else {
+            let Some(role) = utils::region_role(&route, self.node_id) else {
                 continue;
             };
+            if role == RegionRole::Follower {
+                self.follower_count += 1;
+            }
             if should_skip(route.region.id, role) {
                 continue;
             }

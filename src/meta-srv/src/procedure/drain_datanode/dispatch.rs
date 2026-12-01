@@ -97,7 +97,7 @@ impl Dispatch {
         let mut failed_regions = Vec::new();
         for (region_id, role) in failed {
             // A concurrent failover may have achieved the goal despite the child failure.
-            if utils::hosts_region(&ctx.table_metadata_manager, node_id, region_id).await? {
+            if utils::region_to_drain(ctx, region_id).await?.is_some() {
                 failed_regions.push(region_id);
             } else {
                 migrated.push((region_id, role));
@@ -112,7 +112,10 @@ impl Dispatch {
                     ctx.volatile_ctx.migrated_leaders += 1
                 }
             }
-            info!("Region {} left datanode {}", region_id, node_id);
+            info!(
+                "Drained {:?} region {} from datanode {}",
+                role, region_id, node_id
+            );
         }
         self.inflight_subprocedures.clear();
         match strategy {
@@ -141,13 +144,7 @@ impl Dispatch {
             if ctx.region_migration_manager.tracker().contains(region_id) {
                 continue;
             }
-            if utils::hosts_region(
-                &ctx.table_metadata_manager,
-                ctx.persistent_ctx.node_id,
-                region_id,
-            )
-            .await?
-            {
+            if utils::region_to_drain(ctx, region_id).await?.is_some() {
                 failed.push(region_id);
             }
         }
@@ -202,8 +199,7 @@ impl Dispatch {
                     match result {
                         Ok(batch) => {
                             let result = batch.analysis;
-                            // The selected datanode may have become a leader or follower.
-                            // Leave those regions for the cursor to place on its next scan.
+                            // A pinned destination cannot be reselected on the next scan.
                             if ctx.persistent_ctx.target_node_id.is_some()
                                 && !result.peer_conflict.is_empty()
                             {
@@ -988,48 +984,61 @@ mod tests {
             DrainDatanodeStrategy::FailFast,
             DrainDatanodeStrategy::TryAll,
         ] {
-            let env = TestEnv::new().await;
-            let pending = RegionId::new(1024, 1);
-            let moved = RegionId::new(1024, 2);
-            let removed = RegionId::new(2048, 1);
-            let follower = RegionId::new(1024, 3);
-            env.create_table(vec![
-                leader_region(pending, 1),
-                leader_region(moved, 2),
-                follower_region(follower, 2, 1),
-            ])
-            .await;
-            let mut ctx = env.context(new_persistent_context(Some(2), strategy));
-            let regions = vec![pending, moved, removed, follower];
-
-            let procedure_id = ProcedureId::random();
-            let mut dispatch = Dispatch::new(vec![]);
-            dispatch.inflight_subprocedures = vec![SubprocedureMeta {
-                source_role: RegionRole::Leader,
-                region_ids: regions,
-                procedure_id,
-            }];
-            let procedure_ctx = procedure_context_with_receivers(HashMap::from([(
-                procedure_id,
-                procedure_state_receiver(ProcedureState::failed(Arc::new(
-                    ProcedureError::external(MockError::new(StatusCode::Internal)),
-                ))),
-            )]));
-            let result = dispatch
-                .wait_for_inflight_subprocedures(&mut ctx, &procedure_ctx, strategy)
-                .await;
-            if strategy == DrainDatanodeStrategy::FailFast {
-                let error::Error::DrainDatanodeAbort { failed_regions, .. } = result.unwrap_err()
-                else {
-                    panic!("unexpected error");
+            for with_factory in [false, true] {
+                let env = TestEnv::new().await;
+                let env = if with_factory {
+                    env.with_follower_migration()
+                } else {
+                    env
                 };
-                assert_eq!(vec![pending, follower], failed_regions);
-            } else {
-                result.unwrap();
-                assert_eq!(vec![pending, follower], ctx.volatile_ctx.failed_regions);
+                let pending = RegionId::new(1024, 1);
+                let moved = RegionId::new(1024, 2);
+                let removed = RegionId::new(2048, 1);
+                let follower = RegionId::new(1024, 3);
+                env.create_table(vec![
+                    leader_region(pending, 1),
+                    leader_region(moved, 2),
+                    follower_region(follower, 2, 1),
+                ])
+                .await;
+                let mut ctx = env.context(new_persistent_context(Some(2), strategy));
+                let regions = vec![pending, moved, removed, follower];
+
+                let procedure_id = ProcedureId::random();
+                let mut dispatch = Dispatch::new(vec![]);
+                dispatch.inflight_subprocedures = vec![SubprocedureMeta {
+                    source_role: RegionRole::Leader,
+                    region_ids: regions,
+                    procedure_id,
+                }];
+                let procedure_ctx = procedure_context_with_receivers(HashMap::from([(
+                    procedure_id,
+                    procedure_state_receiver(ProcedureState::failed(Arc::new(
+                        ProcedureError::external(MockError::new(StatusCode::Internal)),
+                    ))),
+                )]));
+                let result = dispatch
+                    .wait_for_inflight_subprocedures(&mut ctx, &procedure_ctx, strategy)
+                    .await;
+                let expected = if with_factory {
+                    vec![pending, follower]
+                } else {
+                    vec![pending]
+                };
+                if strategy == DrainDatanodeStrategy::FailFast {
+                    let error::Error::DrainDatanodeAbort { failed_regions, .. } =
+                        result.unwrap_err()
+                    else {
+                        panic!("unexpected error");
+                    };
+                    assert_eq!(expected, failed_regions);
+                } else {
+                    result.unwrap();
+                    assert_eq!(expected, ctx.volatile_ctx.failed_regions);
+                }
+                assert_migrated_regions(&ctx, if with_factory { 2 } else { 3 }, 0);
+                assert!(dispatch.inflight_subprocedures.is_empty());
             }
-            assert_migrated_regions(&ctx, 2, 0);
-            assert!(dispatch.inflight_subprocedures.is_empty());
         }
     }
 

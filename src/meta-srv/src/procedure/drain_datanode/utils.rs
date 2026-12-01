@@ -22,6 +22,7 @@ use common_meta::peer::Peer;
 use common_meta::rpc::router::RegionRoute;
 use common_time::util::current_time_millis;
 use snafu::ResultExt;
+use store_api::region_engine::RegionRole;
 use store_api::storage::RegionId;
 
 use crate::error::{self, Result};
@@ -30,39 +31,49 @@ use crate::procedure::drain_datanode::Context;
 use crate::procedure::region_migration::utils as migration_utils;
 use crate::selector::common;
 
-/// Returns true if `node_id` still hosts `region_id`.
-///
-/// The table route is authoritative, so a region that is not listed anymore is reported as
-/// not hosted by the datanode.
-pub(crate) async fn hosts_region(
-    table_metadata_manager: &TableMetadataManagerRef,
-    node_id: DatanodeId,
+/// Returns the datanode's current role in the region.
+pub(super) fn region_role(route: &RegionRoute, node_id: DatanodeId) -> Option<RegionRole> {
+    if route
+        .leader_peer
+        .as_ref()
+        .is_some_and(|peer| peer.id == node_id)
+    {
+        route.leader_region_role()
+    } else {
+        migration_utils::is_follower_peer(route, node_id).then_some(RegionRole::Follower)
+    }
+}
+
+/// Returns the latest route if the region still exists.
+pub(super) async fn get_region_route(
+    metadata: &TableMetadataManagerRef,
     region_id: RegionId,
-) -> Result<bool> {
-    let Some(table_route) = table_metadata_manager
+) -> Result<Option<RegionRoute>> {
+    let route = metadata
         .table_route_manager()
         .table_route_storage()
         .get(region_id.table_id())
         .await
-        .context(error::TableMetadataManagerSnafu)?
-    else {
-        return Ok(false);
+        .context(error::TableMetadataManagerSnafu)?;
+    let Some(TableRouteValue::Physical(route)) = route else {
+        return Ok(None);
     };
-    let TableRouteValue::Physical(table_route) = table_route else {
-        return Ok(false);
-    };
-    let Some(region_route) = table_route
+    Ok(route
         .region_routes
-        .iter()
-        .find(|region_route| region_route.region.id == region_id)
-    else {
-        return Ok(false);
-    };
+        .into_iter()
+        .find(|route| route.region.id == region_id))
+}
 
-    Ok(migration_utils::datanode_hosts_region(
-        region_route,
-        node_id,
-    ))
+/// Returns the route if the source still hosts a role covered by this drain.
+pub(super) async fn region_to_drain(
+    ctx: &mut Context,
+    region_id: RegionId,
+) -> Result<Option<RegionRoute>> {
+    let route = get_region_route(&ctx.table_metadata_manager, region_id).await?;
+    Ok(route.filter(|route| {
+        region_role(route, ctx.persistent_ctx.node_id)
+            .is_some_and(|role| ctx.region_migration_manager.supports_region_role(role))
+    }))
 }
 
 /// Returns an error if the drain exceeded its deadline.

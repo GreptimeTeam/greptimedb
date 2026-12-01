@@ -755,16 +755,20 @@ impl Procedure for TestFollowerMigration {
     }
 }
 
-pub(crate) struct TestRegionFollowerMigrationProcedureFactory;
+#[derive(Default)]
+pub(crate) struct TestRegionFollowerMigrationProcedureFactory {
+    pub(crate) task: Mutex<Option<RegionMigrationTaskBatch>>,
+}
 
 #[async_trait::async_trait]
 impl RegionFollowerMigrationProcedureFactory for TestRegionFollowerMigrationProcedureFactory {
     async fn build(
         &self,
         context: common_procedure::ProcedureContext,
-        _task: RegionMigrationTaskBatch,
+        task: RegionMigrationTaskBatch,
         guards: Vec<RegionMigrationProcedureGuard>,
     ) -> Result<ProcedureWithId> {
+        *self.task.lock().unwrap() = Some(task);
         Ok(
             ProcedureWithId::with_random_id(Box::new(TestFollowerMigration { _guards: guards }))
                 .with_context(context),

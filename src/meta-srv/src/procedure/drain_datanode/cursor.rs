@@ -14,13 +14,10 @@
 
 use std::any::Any;
 
-use common_meta::key::table_route::TableRouteValue;
 use common_meta::peer::Peer;
 use common_procedure::{Context as ProcedureContext, Status};
 use common_telemetry::info;
 use serde::{Deserialize, Serialize};
-use snafu::ResultExt;
-use store_api::region_engine::RegionRole;
 use store_api::storage::RegionId;
 
 use crate::error::{self, Result};
@@ -32,7 +29,7 @@ use crate::procedure::region_migration::DEFAULT_REGION_MIGRATION_TIMEOUT;
 use crate::procedure::region_migration::manager::{
     RegionMigrationProcedureTask, RegionMigrationTriggerReason,
 };
-use crate::procedure::region_migration::utils::{RegionMigrationTaskBatch, has_peer_conflict};
+use crate::procedure::region_migration::utils::RegionMigrationTaskBatch;
 
 /// Buffers a multiple of the round budget to gather same-topic regions while bounding memory.
 const SCAN_BUFFER_FACTOR: usize = 4;
@@ -88,15 +85,8 @@ impl DrainDatanodeCursor {
         let mut next = scan
             .next_group(
                 |region_id, role| {
-                    match role {
-                        RegionRole::Follower
-                            if !ctx.region_migration_manager.supports_follower_migration() =>
-                        {
-                            return true;
-                        }
-                        _ => {}
-                    }
-                    ctx.volatile_ctx.failed_regions.contains(&region_id)
+                    !ctx.region_migration_manager.supports_region_role(role)
+                        || ctx.volatile_ctx.failed_regions.contains(&region_id)
                 },
                 max_regions,
             )
@@ -190,35 +180,15 @@ impl DrainDatanodeCursor {
         ctx: &mut Context,
         region_id: RegionId,
     ) -> Result<Option<RegionMigrationProcedureTask>> {
-        let table_route = ctx
-            .table_metadata_manager
-            .table_route_manager()
-            .table_route_storage()
-            .get(region_id.table_id())
-            .await
-            .context(error::TableMetadataManagerSnafu)?;
         let node_id = ctx.persistent_ctx.node_id;
-        let Some(TableRouteValue::Physical(table_route)) = table_route else {
+        let Some(region_route) = utils::region_to_drain(ctx, region_id).await? else {
             return Ok(None);
         };
-        let Some(region_route) = table_route
-            .region_routes
-            .iter()
-            .find(|region_route| region_route.region.id == region_id)
-        else {
-            return Ok(None);
-        };
-        let is_follower = has_peer_conflict(region_route, node_id);
-        if region_route.leader_peer.as_ref().map(|peer| peer.id) != Some(node_id)
-            && !(is_follower && ctx.region_migration_manager.supports_follower_migration())
-        {
-            return Ok(None);
-        }
         let to_peer = utils::select_migration_target(
             &ctx.selector_ctx,
             node_id,
             ctx.persistent_ctx.target_node_id,
-            region_route,
+            &region_route,
         )
         .await?;
 

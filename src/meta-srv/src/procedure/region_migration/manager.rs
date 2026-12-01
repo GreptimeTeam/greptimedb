@@ -259,6 +259,11 @@ impl RegionMigrationManager {
         self.follower_migration_factory.is_some()
     }
 
+    /// Returns whether a migration can be built for this source role.
+    pub(crate) fn supports_region_role(&self, role: RegionRole) -> bool {
+        role != RegionRole::Follower || self.supports_follower_migration()
+    }
+
     /// Returns the [`RegionMigrationProcedureTracker`].
     pub fn tracker(&self) -> &RegionMigrationProcedureTracker {
         &self.tracker
@@ -418,15 +423,9 @@ impl RegionMigrationManager {
         let mut migrating_region_ids = Vec::new();
         let mut procedure_guards = Vec::with_capacity(task.region_ids.len());
 
-        for region_id in &task.region_ids {
-            let Some(guard) = self.insert_running_procedure(&RegionMigrationProcedureTask::new(
-                *region_id,
-                task.from_peer.clone(),
-                task.to_peer.clone(),
-                task.timeout,
-                task.trigger_reason,
-            )) else {
-                migrating_region_ids.push(*region_id);
+        for migration in task.tasks() {
+            let Some(guard) = self.insert_running_procedure(&migration) else {
+                migrating_region_ids.push(migration.region_id);
                 continue;
             };
             procedure_guards.push(guard);
@@ -682,7 +681,7 @@ impl RegionMigrationManager {
             })?
             .context(error::RegionRouteNotFoundSnafu { region_id })?;
 
-        if utils::has_peer_conflict(&region_route, task.from_peer.id) {
+        if utils::is_follower_peer(&region_route, task.from_peer.id) {
             let Some(factory) = &self.follower_migration_factory else {
                 return Ok(None);
             };
@@ -835,8 +834,8 @@ mod test {
         .await;
         let manager =
             RegionMigrationManager::new(env.procedure_manager().clone(), env.context_factory());
-        let factory = Arc::new(TestRegionFollowerMigrationProcedureFactory);
-        let manager = manager.with_follower_migration_factory(factory);
+        let factory = Arc::new(TestRegionFollowerMigrationProcedureFactory::default());
+        let manager = manager.with_follower_migration_factory(factory.clone());
         let task = RegionMigrationTaskBatch {
             region_ids: regions.clone(),
             from_peer: Peer::empty(2),
@@ -859,6 +858,11 @@ mod test {
                 .await
                 .unwrap(),
         ];
+        let received = factory.task.lock().unwrap().take().unwrap();
+        assert_eq!(&regions[1..], received.region_ids);
+        assert_eq!(task.from_peer, received.from_peer);
+        assert_eq!(task.to_peer, received.to_peer);
+        assert_eq!(task.timeout, received.timeout);
         assert_eq!(2, batches.len());
         assert_eq!(&regions[..1], batches[0].analysis.pending);
         assert_eq!(&regions[1..], batches[1].analysis.pending);
@@ -920,7 +924,7 @@ mod test {
             let mut manager =
                 RegionMigrationManager::new(env.procedure_manager().clone(), env.context_factory());
             if installed {
-                let factory = Arc::new(TestRegionFollowerMigrationProcedureFactory);
+                let factory = Arc::new(TestRegionFollowerMigrationProcedureFactory::default());
                 manager = manager.with_follower_migration_factory(factory);
             }
             let task = RegionMigrationProcedureTask::new(
@@ -975,7 +979,7 @@ mod test {
             let mut manager =
                 RegionMigrationManager::new(env.procedure_manager().clone(), env.context_factory());
             if installed {
-                let factory = Arc::new(TestRegionFollowerMigrationProcedureFactory);
+                let factory = Arc::new(TestRegionFollowerMigrationProcedureFactory::default());
                 manager = manager.with_follower_migration_factory(factory);
             }
             let task = RegionMigrationProcedureTask::new(
@@ -1029,7 +1033,7 @@ mod test {
         let env = TestingEnv::new();
         let manager =
             RegionMigrationManager::new(env.procedure_manager().clone(), env.context_factory());
-        let factory = Arc::new(TestRegionFollowerMigrationProcedureFactory);
+        let factory = Arc::new(TestRegionFollowerMigrationProcedureFactory::default());
         let manager = manager.with_follower_migration_factory(factory);
         let region_id = RegionId::new(1024, 1);
         env.create_physical_table_metadata(

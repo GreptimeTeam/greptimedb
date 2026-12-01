@@ -152,7 +152,7 @@ impl TestEnv {
             self.env.procedure_manager().clone(),
             self.env.context_factory(),
         );
-        let factory = Arc::new(TestRegionFollowerMigrationProcedureFactory);
+        let factory = Arc::new(TestRegionFollowerMigrationProcedureFactory::default());
         self.region_migration_manager = Arc::new(manager.with_follower_migration_factory(factory));
         self
     }
