@@ -300,15 +300,23 @@ impl DirectSpan {
 }
 
 /// The cache key of one materialized chunk.
+///
+/// The identity is shared rather than copied: one request plans many chunks of the
+/// same identity, and a long query text would otherwise be duplicated once per key.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TimeChunkKey {
-    identity: QueryIdentity,
+    identity: Arc<QueryIdentity>,
     chunk: TimeChunk,
 }
 
 impl TimeChunkKey {
     /// The key of the canonical `chunk` of `identity`.
     pub fn new(identity: QueryIdentity, chunk: TimeChunk) -> Self {
+        Self::from_shared(Arc::new(identity), chunk)
+    }
+
+    /// The key of `chunk` of an identity the caller already shares.
+    fn from_shared(identity: Arc<QueryIdentity>, chunk: TimeChunk) -> Self {
         Self { identity, chunk }
     }
 
@@ -317,11 +325,23 @@ impl TimeChunkKey {
         self.chunk
     }
 
-    /// The heap bytes the key holds, which is what an entry is charged for it.
+    /// How many keys share this key's identity allocation, this one included.
+    ///
+    /// Only a test reads it back: planning allocates one identity per request, so
+    /// every key it makes must point at that identity instead of at a copy of it.
+    #[cfg(test)]
+    pub fn identity_share_count(&self) -> usize {
+        Arc::strong_count(&self.identity)
+    }
+
+    /// The heap bytes the key's identity holds, which is what an entry is charged for
+    /// it.
     ///
     /// Every dimension that is text is a heap allocation, and the query text is the
-    /// caller's own string: a long selector costs as much to key as to hold. The two
-    /// integers are covered by the per-entry overhead.
+    /// caller's own string: a long selector costs as much to key as to hold. One
+    /// request shares its identity between all of its keys, so this charges that text
+    /// once per entry and over-states what an entry adds — an upper bound, which is
+    /// what a budget wants. The two integers are covered by the per-entry overhead.
     fn bytes(&self) -> u64 {
         let identity = &self.identity;
         [
@@ -607,6 +627,12 @@ pub enum Insert {
     Stored,
     /// The chunk is empty, so nothing was written.
     Bypassed,
+    /// The chunk weighs more than a cache weight can express, so it is not stored.
+    ///
+    /// A weight is a `u32`, and clamping such a chunk to the largest one would charge
+    /// it a few bytes while it holds gigabytes. The read that produced it is served as
+    /// usual; only the entry is refused.
+    TooLarge,
 }
 
 /// Why a [`RollupCacheConfig`] is unusable.
@@ -616,7 +642,8 @@ pub enum ConfigError {
     Bytes,
     /// A chunk must cover at least one millisecond.
     Chunk,
-    /// An entry must live at least one millisecond.
+    /// An entry must live at least one millisecond, and no longer than the longest ttl
+    /// moka accepts ([`MAX_TTL`]).
     Ttl,
 }
 
@@ -625,17 +652,24 @@ impl fmt::Display for ConfigError {
         match self {
             Self::Bytes => f.write_str("the cache byte budget must be positive"),
             Self::Chunk => f.write_str("the chunk duration must be positive"),
-            Self::Ttl => f.write_str("the ttl must be positive"),
+            Self::Ttl => f.write_str("the ttl must be positive and no longer than 365000 days"),
         }
     }
 }
 
 impl std::error::Error for ConfigError {}
 
+/// The longest ttl a moka builder accepts: 365,000 days, a little under 1,000 years.
+///
+/// moka panics on a longer `time_to_live`, so a configuration is rejected here rather
+/// than by starting the cache.
+pub const MAX_TTL: Duration = Duration::from_secs(365_000 * 86_400);
+
 /// The bounds a [`RollupCache`] enforces.
 ///
 /// `tail` is a [`Duration`], so it is non-negative by construction and needs no
-/// check; `max_bytes`, `chunk`, and `ttl` all have to be positive.
+/// check; `max_bytes`, `chunk`, and `ttl` all have to be positive, and `ttl` also has
+/// to fit what moka's builder accepts ([`MAX_TTL`]).
 ///
 /// `chunk` cannot be resolved into a chunk length here, because the length is the
 /// target aligned down to the query's steps and the step belongs to the query, not
@@ -663,7 +697,7 @@ impl RollupCacheConfig {
         if chunk.is_zero() {
             return Err(ConfigError::Chunk);
         }
-        if ttl.is_zero() {
+        if ttl.is_zero() || ttl > MAX_TTL {
             return Err(ConfigError::Ttl);
         }
         Ok(Self {
@@ -818,13 +852,17 @@ struct Entry {
 }
 
 impl Entry {
-    /// The bytes one entry is charged, clamped to what a cache weight can hold.
+    /// The bytes one entry is charged, or [`None`] when they do not fit a cache weight.
     ///
     /// The key and the annotations count: a chunk whose read recorded a long message,
     /// or one reached by a long selector, costs more to keep than the same rows under
     /// a short key and no message, so eviction stays within the budget the
     /// configuration names.
-    fn weigh(key: &TimeChunkKey, payload: &RecordBatches, annotations: &CachedAnnotations) -> u32 {
+    fn weigh(
+        key: &TimeChunkKey,
+        payload: &RecordBatches,
+        annotations: &CachedAnnotations,
+    ) -> Option<u32> {
         let data: usize = payload
             .iter()
             .map(|batch| batch.buffer_memory_size())
@@ -834,8 +872,16 @@ impl Entry {
             .saturating_add(key.bytes())
             .saturating_add(annotations.bytes())
             .saturating_add(ENTRY_OVERHEAD_BYTES);
-        u32::try_from(bytes).unwrap_or(u32::MAX)
+        cache_weight(bytes)
     }
+}
+
+/// `bytes` as a cache weight, or [`None`] when it is larger than a weight can express.
+///
+/// Clamping instead would charge a multi-gigabyte chunk a few bytes and let it stay
+/// resident however small the budget is.
+fn cache_weight(bytes: u64) -> Option<u32> {
+    u32::try_from(bytes).ok()
 }
 
 /// A bounded, frontend-local, read-through cache of whole PromQL chunks.
@@ -923,9 +969,12 @@ impl RollupCache {
             Err(reason) => ChunkPlan::Bypass(reason),
             Ok(spans) => {
                 let (span, chunks, direct, tail) = spans.into_parts();
+                // One allocation for every key of this request: a year of five-minute
+                // chunks is a hundred thousand keys, and none of them may copy the query.
+                let identity = Arc::new(identity);
                 let chunks = chunks
                     .into_iter()
-                    .map(|chunk| TimeChunkKey::new(identity.clone(), chunk))
+                    .map(|chunk| TimeChunkKey::from_shared(identity.clone(), chunk))
                     .collect();
                 ChunkPlan::Planned(PlannedChunks {
                     span,
@@ -962,11 +1011,13 @@ impl RollupCache {
 
     /// Stores what a read of `key` produced.
     ///
-    /// A non-empty chunk is stored unconditionally: the cache has no notion of a
-    /// read being un-publishable, so the caller's insert is the whole decision. An
-    /// empty chunk is not stored, since nothing was ever materialized for it
-    /// ([`BypassReason::EmptyChunk`]); [`RollupCache::lookup`] refuses it for the
-    /// same reason.
+    /// A non-empty chunk is stored as it is: the cache has no notion of a read being
+    /// un-publishable, so the caller's insert is the whole decision. An empty chunk is
+    /// not stored, since nothing was ever materialized for it
+    /// ([`BypassReason::EmptyChunk`]); [`RollupCache::lookup`] refuses it for the same
+    /// reason. A chunk that would weigh more than a cache weight can express is not
+    /// stored either ([`Insert::TooLarge`]), because charging it anything less would
+    /// let it outlive the budget.
     pub fn insert(
         &self,
         key: &TimeChunkKey,
@@ -976,8 +1027,11 @@ impl RollupCache {
         if key.chunk().is_empty() {
             return Insert::Bypassed;
         }
+        let Some(weight) = Entry::weigh(key, &payload, &annotations) else {
+            return Insert::TooLarge;
+        };
         let entry = Entry {
-            weight: Entry::weigh(key, &payload, &annotations),
+            weight,
             payload,
             annotations,
         };
@@ -1176,6 +1230,39 @@ mod tests {
                 TimeChunk::new(HEAD_MS + CHUNK_MS, HEAD_MS + 2 * CHUNK_MS),
                 TimeChunk::new(HEAD_MS + 2 * CHUNK_MS, HEAD_MS + 3 * CHUNK_MS),
             ]
+        );
+    }
+
+    #[test]
+    fn a_plan_keys_every_one_of_its_chunks_with_one_identity() {
+        let cache = cache();
+        // Two chunks stand in for the hundred thousand a year of five-minute ones would
+        // make: one allocation is the whole claim.
+        let stmt = stmt_from("rate(http_requests_total[5m])", HEAD_MS, 10, STEP_MS);
+        let ChunkPlan::Planned(planned) = cache.plan(identity(), &stmt, at(LATER_MS)) else {
+            panic!("the statement should plan");
+        };
+        let chunks = planned.chunks();
+        assert_eq!(chunks.len(), 2);
+        // `plan` drops the reference it made the keys with, so one count per key is a
+        // single shared allocation; a copy per key would count one for each.
+        assert!(
+            chunks
+                .iter()
+                .all(|key| key.identity_share_count() == chunks.len()),
+            "every key of a plan must share one identity allocation"
+        );
+
+        // Held beside keys made from it, the same identity counts one reference more.
+        let shared = Arc::new(identity());
+        let keys: Vec<TimeChunkKey> = chunks
+            .iter()
+            .map(|key| TimeChunkKey::from_shared(shared.clone(), key.chunk()))
+            .collect();
+        assert!(
+            keys.iter()
+                .all(|key| key.identity_share_count() == keys.len() + 1),
+            "keys of one shared identity must not copy it"
         );
     }
 
@@ -1424,11 +1511,10 @@ mod tests {
     fn the_byte_budget_bounds_the_entries() {
         // An empty result costs its key and the fixed overhead, so a budget of two of
         // them holds two.
-        let per_entry = u64::from(Entry::weigh(
-            &chunk_key_at(0),
-            &payload(),
-            &CachedAnnotations::default(),
-        ));
+        let per_entry = u64::from(
+            Entry::weigh(&chunk_key_at(0), &payload(), &CachedAnnotations::default())
+                .expect("the test entry fits a weight"),
+        );
         let tiny = RollupCacheConfig::new(per_entry * 2, Duration::ZERO, CHUNK, TTL)
             .expect("the test configuration is valid");
         let cache = RollupCache::new(tiny);
@@ -1458,14 +1544,28 @@ mod tests {
         let empty = payload();
         let annotations = CachedAnnotations::default();
 
-        let short_weight = u64::from(Entry::weigh(&short, &empty, &annotations));
-        let long_weight = u64::from(Entry::weigh(&long, &empty, &annotations));
+        let short_weight = u64::from(
+            Entry::weigh(&short, &empty, &annotations).expect("the short key fits a weight"),
+        );
+        let long_weight = u64::from(
+            Entry::weigh(&long, &empty, &annotations).expect("the long key fits a weight"),
+        );
         assert_eq!(short_weight, ENTRY_OVERHEAD_BYTES + short.bytes());
         assert_eq!(
             long_weight - short_weight,
             u64::try_from(selector.len() - identity().query.len()).unwrap(),
             "the entry is charged every byte the key's text holds"
         );
+    }
+
+    #[test]
+    fn a_chunk_too_large_for_a_weight_is_never_stored() {
+        // A weight is a `u32`: a chunk that does not fit one must be refused rather than
+        // clamped, which would charge it a few bytes and let it stay resident.
+        assert_eq!(Some(42), cache_weight(42));
+        assert_eq!(Some(u32::MAX), cache_weight(u64::from(u32::MAX)));
+        assert_eq!(None, cache_weight(u64::from(u32::MAX) + 1));
+        assert_eq!(None, cache_weight(u64::MAX));
     }
 
     #[test]
@@ -1576,5 +1676,17 @@ mod tests {
         // A zero tail is a valid configuration: it caches every point the query asks
         // for, which is what a test that runs at wall-clock time wants.
         assert!(RollupCacheConfig::new(1 << 20, Duration::ZERO, CHUNK, TTL).is_ok());
+        // The longest ttl moka accepts is valid, and a millisecond more is not: a longer
+        // one would panic the builder instead of failing here.
+        assert!(RollupCacheConfig::new(1 << 20, Duration::ZERO, CHUNK, MAX_TTL).is_ok());
+        assert_eq!(
+            RollupCacheConfig::new(
+                1 << 20,
+                Duration::ZERO,
+                CHUNK,
+                MAX_TTL + Duration::from_millis(1)
+            ),
+            Err(ConfigError::Ttl)
+        );
     }
 }
