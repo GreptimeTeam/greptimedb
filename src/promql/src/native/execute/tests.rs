@@ -13256,39 +13256,53 @@ fn scalar_of_reports_what_it_holds_while_its_input_is_retained() {
     assert_eq!(pool.reserved(), 0, "the reservation was not returned");
 }
 
-/// `limitk` takes series in the order its input hands them over, not in label order, and the two
-/// series a map folds into `{job="z"}` are one series placed where it first arrived: it is kept at
-/// both points although `{job="y"}` sorts first and arrived before the piece that fills point 0.
+/// `limitk` keeps the same series whichever order its input arrives in: the pieces one label set
+/// arrives in are merged into one candidate, and the label hash decides between the candidates.
 #[test]
-fn limitk_takes_series_in_input_order() {
+fn limitk_keeps_its_members_whatever_the_arrival_order() {
     let grid = grid(0, 60_000, 2);
     let schema = evaluated_schema(Arc::clone(&grid));
-    let tree = NativeTree::try_new(vector_op(
-        map(evaluated_input(Arc::clone(&grid)), vec![MathOp::Abs]),
-        BoundVectorOp::LimitK {
-            k: 1.0,
-            group: Grouping::By(Arc::from([])),
-        },
-    ))
-    .unwrap();
-    let mut execution = executor(&tree, pool());
-    for chunk in [
-        evaluated_chunk_of(&schema, named_metric("a", "z"), 1, vec![Some(1.0)], true),
-        evaluated_chunk_of(
-            &schema,
-            named_metric("b", "y"),
-            0,
-            vec![Some(2.0), Some(2.0)],
-            true,
-        ),
-        evaluated_chunk_of(&schema, named_metric("c", "z"), 0, vec![Some(3.0)], true),
-    ] {
-        execution.push_evaluated(InputId::new(0), chunk).unwrap();
-    }
-    let chunks = run(&mut execution);
+    let kept = |reverse: bool| {
+        let tree = NativeTree::try_new(vector_op(
+            map(evaluated_input(Arc::clone(&grid)), vec![MathOp::Abs]),
+            BoundVectorOp::LimitK {
+                k: 1.0,
+                group: Grouping::By(Arc::from([])),
+            },
+        ))
+        .unwrap();
+        let mut execution = executor(&tree, pool());
+        let mut chunks = vec![
+            evaluated_chunk_of(
+                &schema,
+                named_metric("b", "y"),
+                0,
+                vec![Some(2.0), Some(2.0)],
+                true,
+            ),
+            evaluated_chunk_of(&schema, named_metric("a", "z"), 1, vec![Some(1.0)], true),
+            evaluated_chunk_of(&schema, named_metric("c", "z"), 0, vec![Some(3.0)], true),
+        ];
+        if reverse {
+            chunks.reverse();
+        }
+        for chunk in chunks {
+            execution.push_evaluated(InputId::new(0), chunk).unwrap();
+        }
+        decided_by_job(&run(&mut execution))
+    };
+    let forward = kept(false);
+    let backward = kept(true);
+    assert_eq!(forward, backward, "the arrival order decided the members");
+    assert_eq!(forward.len(), 1, "`limitk(1, ...)` keeps one series");
     assert_eq!(
-        decided_by_job(&chunks),
-        vec![("z".to_string(), vec![(0, Some(3.0)), (1, Some(1.0))])]
+        forward[0]
+            .1
+            .iter()
+            .map(|(point, _)| *point)
+            .collect::<Vec<_>>(),
+        [0, 1],
+        "the kept series answers both points, so its pieces were merged"
     );
 }
 
@@ -13496,36 +13510,42 @@ fn a_table_shared_by_queued_results_stays_charged_until_the_last_leaves() {
     assert_eq!(pool.reserved(), 0);
 }
 
-/// `limitk` takes the order a sort below it decided: `sort_desc` puts `{job="z"}` first, so it is
-/// the one `limitk(1, ...)` keeps, although `{job="a"}` sorts first by label.
+/// `limitk` keeps the series its label hash ranks first, not the one a sort below it put first:
+/// `sort_desc` moves `{job="z"}` to the front, and `limitk(1, ...)` keeps the same series above the
+/// sorted input as above the unsorted one.
 #[test]
-fn limitk_keeps_the_order_a_sort_below_it_decided() {
+fn limitk_ignores_the_order_a_sort_below_it_decided() {
     let grid = grid(0, 60_000, 1);
     let schema = evaluated_schema(Arc::clone(&grid));
-    let tree = NativeTree::try_new(vector_op(
-        vector_op(
-            evaluated_input(Arc::clone(&grid)),
-            BoundVectorOp::Sort(SortOrder::Desc),
-        ),
-        BoundVectorOp::LimitK {
-            k: 1.0,
-            group: Grouping::By(Arc::from([])),
-        },
-    ))
-    .unwrap();
-    let mut execution = executor(&tree, pool());
-    for (job, value) in [("a", 1.0), ("z", 2.0)] {
-        execution
-            .push_evaluated(
-                InputId::new(0),
-                evaluated_chunk_of(&schema, named_metric("v", job), 0, vec![Some(value)], true),
-            )
-            .unwrap();
-    }
-    assert_eq!(
-        decided_by_job(&run(&mut execution)),
-        vec![("z".to_string(), vec![(0, Some(2.0))])]
-    );
+    let kept = |sorted: bool| {
+        let input = evaluated_input(Arc::clone(&grid));
+        let input = if sorted {
+            vector_op(input, BoundVectorOp::Sort(SortOrder::Desc))
+        } else {
+            input
+        };
+        let tree = NativeTree::try_new(vector_op(
+            input,
+            BoundVectorOp::LimitK {
+                k: 1.0,
+                group: Grouping::By(Arc::from([])),
+            },
+        ))
+        .unwrap();
+        let mut execution = executor(&tree, pool());
+        for (job, value) in [("a", 1.0), ("z", 2.0)] {
+            execution
+                .push_evaluated(
+                    InputId::new(0),
+                    evaluated_chunk_of(&schema, named_metric("v", job), 0, vec![Some(value)], true),
+                )
+                .unwrap();
+        }
+        decided_by_job(&run(&mut execution))
+    };
+    let unsorted = kept(false);
+    assert_eq!(unsorted.len(), 1, "`limitk(1, ...)` keeps one series");
+    assert_eq!(kept(true), unsorted, "the sort below decided the members");
 }
 
 /// `histogram_quantile` reads a classic histogram from the bucket series that share its labels,

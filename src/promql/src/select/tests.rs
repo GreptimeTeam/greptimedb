@@ -24,8 +24,8 @@ use datatypes::series::samples::{
 use datatypes::series::time::{EvalGrid, GridRange, GridSpec, TimeAxis};
 
 use super::{
-    Grouping, LabelMatcher, MatchOp, SortOrder, absent, absent_labels, calls, limit_ratio, limitk,
-    natural_less, sample_offset, scalar, sort_instant, topk,
+    GroupKey, Grouping, LabelMatcher, MatchOp, SortOrder, absent, absent_labels, calls, group_key,
+    limit_ratio, limitk, natural_less, sample_offset, scalar, sort_instant, topk,
 };
 use crate::golden::{fold_pieces, parse_metric as metric};
 use crate::grid_series::reference::{
@@ -81,6 +81,7 @@ fn names(list: &str) -> Vec<Arc<str>> {
 fn select_operators_match_prometheus() {
     let checked = check_cases(
         include_str!("prometheus_cases.txt"),
+        |_| false,
         |spec, schema, series| match spec[0] {
             "topk" => {
                 let k: f64 = spec[2].parse().unwrap();
@@ -144,13 +145,17 @@ fn select_operators_match_prometheus() {
 /// `limit_cases.txt`.
 #[test]
 fn limit_operators_match_prometheus() {
-    let checked = check_cases(include_str!("limit_cases.txt"), |spec, schema, series| {
-        let param: f64 = spec[2].parse().unwrap();
-        match spec[1] {
-            "limitk" => limitk(param, &grouping(spec[3], spec[4]), schema, series),
-            _ => limit_ratio(param, schema, series),
-        }
-    });
+    let checked = check_cases(
+        include_str!("limit_cases.txt"),
+        |spec| spec[1] == "limitk",
+        |spec, schema, series| {
+            let param: f64 = spec[2].parse().unwrap();
+            match spec[1] {
+                "limitk" => limitk(param, &grouping(spec[3], spec[4]), schema, series),
+                _ => limit_ratio(param, schema, series),
+            }
+        },
+    );
     assert!(checked > 200, "{checked} result series checked");
 }
 
@@ -179,6 +184,47 @@ fn sample_offset_hashes_labels_like_prometheus() {
     for (labels, offset) in cases {
         assert_eq!(sample_offset(&metric(&labels)).to_bits(), offset);
     }
+}
+
+/// `limitk` keeps the members its label hash ranks first, so reversing the order the input arrives
+/// in keeps the same ones: the members are a function of the label sets, not of their position.
+#[test]
+fn limitk_keeps_the_same_members_whatever_the_input_order() {
+    let (schema, series) = instant(&[
+        ("__name__=req,host=h0", Some(1.0)),
+        ("__name__=req,host=h1", Some(1.0)),
+        ("__name__=req,host=h2", Some(1.0)),
+        ("__name__=req,host=h3", Some(1.0)),
+        ("__name__=req,host=h4", Some(1.0)),
+        ("__name__=req,host=h5", Some(1.0)),
+    ]);
+    let forward = limitk(2.0, &Grouping::By(Vec::new()), &schema, &series).unwrap();
+    let mut reversed = series.clone();
+    reversed.reverse();
+    let backward = limitk(2.0, &Grouping::By(Vec::new()), &schema, &reversed).unwrap();
+
+    assert_eq!(forward.len(), 2, "`limitk` keeps `k` members");
+    assert_eq!(
+        rendered(&forward),
+        rendered(&backward),
+        "the arrival order decided the members"
+    );
+
+    // `limit_ratio`'s hash over `u64::MAX` is non-negative, so the bits order it like the offsets.
+    let mut by_hash: Vec<(u64, String)> = series
+        .iter()
+        .map(|item| (sample_offset(&item.metric).to_bits(), render(&item.metric)))
+        .collect();
+    by_hash.sort();
+    let mut expected: Vec<String> = by_hash
+        .into_iter()
+        .take(2)
+        .map(|(_, labels)| labels)
+        .collect();
+    expected.sort();
+    let mut kept = rendered(&forward);
+    kept.sort();
+    assert_eq!(kept, expected, "the members are not the label hash's first");
 }
 
 /// `limit_ratio` keeps every field of a kept series, histograms included.
@@ -573,9 +619,11 @@ fn grouping(kind: &str, labels: &str) -> Grouping {
 }
 
 /// Evaluates each case of a fixture with `eval` and returns how many result series matched; a
-/// case with an `error` line must fail with that message.
+/// case with an `error` line must fail with that message. `arbitrary_selection` marks the cases
+/// whose kept members the engine picks, which are matched by [`assert_same_membership`].
 fn check_cases(
     text: &str,
+    arbitrary_selection: impl Fn(&[&str]) -> bool,
     eval: impl Fn(&[&str], &SeriesSchema, &[Series]) -> Result<Vec<Series>, DataFusionError>,
 ) -> usize {
     let mut checked = 0;
@@ -602,6 +650,11 @@ fn check_cases(
             .into_iter()
             .map(|series| (labels_of(&series.metric), series))
             .collect();
+        if arbitrary_selection(&spec) {
+            assert_same_membership(case, &spec, &inputs, &expected, &actual);
+            checked += expected.len();
+            continue;
+        }
         assert_eq!(
             actual.keys().collect::<Vec<_>>(),
             expected.keys().collect::<Vec<_>>(),
@@ -617,6 +670,61 @@ fn check_cases(
         }
     }
     checked
+}
+
+/// Compares a case whose kept members the engine chooses: Prometheus leaves them to storage order,
+/// so the fixture pins how many members each group holds at each point and that every kept sample
+/// is one the input held, not which of them an implementation picks.
+fn assert_same_membership(
+    case: &str,
+    spec: &[&str],
+    inputs: &[(SeriesLabels, Dense)],
+    expected: &BTreeMap<String, Dense>,
+    actual: &BTreeMap<String, Series>,
+) {
+    let grouping = grouping(spec[3], spec[4]);
+    let mut expected_counts: BTreeMap<(GroupKey, usize), usize> = BTreeMap::new();
+    for (labels, dense) in expected {
+        let key = group_key(&metric(labels), &grouping);
+        for (point, row) in dense.iter().enumerate() {
+            if row[0].is_some() {
+                *expected_counts.entry((key.clone(), point)).or_default() += 1;
+            }
+        }
+    }
+    let mut actual_counts: BTreeMap<(GroupKey, usize), usize> = BTreeMap::new();
+    for (labels, series) in actual {
+        let key = group_key(&metric(labels), &grouping);
+        let samples = &series.fields.as_slice()[0];
+        for (point, row) in series.time.positions() {
+            if !matches!(samples.sample(row), SampleRef::Missing) {
+                *actual_counts.entry((key.clone(), point)).or_default() += 1;
+            }
+        }
+    }
+    assert_eq!(actual_counts, expected_counts, "{case}");
+
+    let inputs: BTreeMap<String, &Dense> = inputs
+        .iter()
+        .map(|(metric, dense)| (render(metric), dense))
+        .collect();
+    for (labels, series) in actual {
+        let input = inputs
+            .get(labels)
+            .unwrap_or_else(|| panic!("{case}: {labels} is not an input series"));
+        let samples = &series.fields.as_slice()[0];
+        for (point, row) in series.time.positions() {
+            let SampleRef::Float(value) = samples.sample(row) else {
+                continue;
+            };
+            let source = input[point][0].expect("a kept sample the input does not hold");
+            assert_eq!(
+                value.to_bits(),
+                source.to_bits(),
+                "{case}: {labels} at {point}"
+            );
+        }
+    }
 }
 
 /// The fixture's label rendering: `name=value` pairs in name order, `-` when empty.

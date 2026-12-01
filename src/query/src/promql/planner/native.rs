@@ -50,9 +50,9 @@ use promql::extension_plan::{
     RawSeriesSource, input_locality, keys_survive_metadata_drop, matching_operands_drop_key,
 };
 use promql::native::plan::{
-    AggregateKind, BoundAggregate, BoundInput, BoundVectorOp, NativeExpr, NativeNode, NativeTree,
-    NativeType, aggregate_state_binding, binary_output_field_kind, fused_output_tags,
-    native_tree_supported, uniform_field_kind,
+    AggregateKind, BoundAggregate, BoundInput, NativeExpr, NativeNode, NativeTree, NativeType,
+    aggregate_state_binding, binary_output_field_kind, fused_output_tags, native_tree_supported,
+    uniform_field_kind,
 };
 use promql::native::segment::{
     self, NATIVE_ORDERING, canonical_boundary_stages, canonical_local_prefix,
@@ -361,21 +361,16 @@ impl PromPlanner {
         {
             return Ok(declined("engine_without_raw_series_scanner"));
         }
-        // The region's raw-series preflight refuses these, and the physical layer turns that
-        // refusal into an error, so decline this route here instead.
+        // The region's raw-series preflight refuses a non-millisecond time index, and the physical
+        // layer turns that refusal into an error, so decline this route here instead.
         let time_index_type = table_meta
             .schema
             .timestamp_column()
             .map(|column| &column.data_type);
         if time_index_type
             != Some(&datatypes::prelude::ConcreteDataType::timestamp_millisecond_datatype())
-            || table_meta
-                .options
-                .extra_options
-                .get(store_api::mito_engine_options::APPEND_MODE_KEY)
-                .is_some_and(|value| value.eq_ignore_ascii_case("true"))
         {
-            return Ok(declined("unsupported_time_index_type_or_append_mode"));
+            return Ok(declined("unsupported_time_index_type"));
         }
         // Admitted: such inputs are read through a raw source, which reconciles the fragments.
         let split_series = !table_meta
@@ -1427,12 +1422,26 @@ impl PromPlanner {
         {
             return Ok(declined("histogram_aggregate_needs_state_this_route_lacks"));
         }
-        // A node over several inputs reads their partitions in arrival order.
-        if multi_input && depends_on_input_order(root) {
-            return Ok(declined("answer_depends_on_input_order"));
-        }
-        // Physical planning cannot fall back, so runtime shape refusals are checked here for plans
-        // that commit to one fused node.
+        // A tree over more than one input reads its inputs' partitions in the order they became
+        // ready, which decides nothing: `limitk` picks its members by the hash of their labels, so
+        // a group gathered in any order keeps the same ones. No other operation is left to that
+        // order: a shape whose own selection or fold would be is refused where it is bound, by
+        // `native_tree_supported` or by its node's `validate`.
+        //
+        // The native output schema can name only compiled value fields, the time index and the tag
+        // columns a source declares, and `source_tags` declares the metric name of every occurrence of
+        // a statement reading more than one input - the label a grouping by `__name__` keeps, so that
+        // the groups two metrics form stay apart. A discovered source declares `__name__` because the
+        // name tells two metrics with equal labels apart (#10106); a named source needs the column for
+        // the same reason, so it is declared rather than refused. A statement reading one input binds
+        // one metric, whose grouping by that name cannot separate two rows it names alike; there the
+        // column is the appended one, and no shape needs refusing.
+        //
+        // Catch the shape refusals before choosing native execution: errors raised during physical
+        // planning cannot fall back. This includes unsupported aggregates and `topk`, `limitk` or
+        // CountValues groupings; it does not cover data-dependent errors raised while executing the
+        // tree. A plan split over regions commits to the fused node without the split or a segment
+        // above it, so it checks itself the same way before that choice.
         if (multi_input || per_source_inputs) && !native_tree_supported(&tree) {
             return Ok(declined("runtime_refuses_the_tree"));
         }
@@ -2087,48 +2096,9 @@ pub fn discovers_metric_name(selector: &VectorSelector) -> bool {
             }))
 }
 
-/// Whether `node` holds an operation whose answer depends on the order its input arrives in.
+/// One side of a set operation, as the slice of the pre-order selector list it reads.
 ///
-/// Only `limitk`, which keeps the first `k` series in input order ([`promql::select::limitk`]).
-/// `topk` breaks ties by label and `limit_ratio` selects by label hash.
-fn depends_on_input_order(node: &NativeNode) -> bool {
-    match &node.expr {
-        NativeExpr::Input(_) | NativeExpr::Scalar(_) | NativeExpr::EvalTime { .. } => false,
-        NativeExpr::Instant { input, .. }
-        | NativeExpr::Merge { input }
-        | NativeExpr::Window { input, .. }
-        | NativeExpr::Map { input, .. }
-        | NativeExpr::Timestamp { input }
-        | NativeExpr::Aggregate { input, .. }
-        // e.g. `vector(scalar(limitk(1, a)))`.
-        | NativeExpr::VectorOf { input }
-        | NativeExpr::ScalarOf { input } => depends_on_input_order(input),
-        NativeExpr::ParameterizedMap {
-            input, parameters, ..
-        } => depends_on_input_order(input) || parameters.iter().any(depends_on_input_order),
-        NativeExpr::ParameterizedTopK {
-            input, parameter, ..
-        } => depends_on_input_order(input) || depends_on_input_order(parameter),
-        // e.g. `quantile(scalar(limitk(1, a)), b)`.
-        NativeExpr::ParameterizedAggregate {
-            input, parameter, ..
-        } => depends_on_input_order(input) || depends_on_input_order(parameter),
-        NativeExpr::ParameterizedHistogram {
-            input, parameters, ..
-        } => depends_on_input_order(input) || parameters.iter().any(depends_on_input_order),
-        NativeExpr::Vector { input, op } => {
-            matches!(op, BoundVectorOp::LimitK { .. }) || depends_on_input_order(input)
-        }
-        NativeExpr::Binary { left, right, .. } | NativeExpr::Set { left, right, .. } => {
-            depends_on_input_order(left) || depends_on_input_order(right)
-        }
-        NativeExpr::Info { base, info, .. } => {
-            depends_on_input_order(base) || depends_on_input_order(info)
-        }
-    }
-}
-
-/// One side of a set operation, as its range in the pre-order selector list.
+/// The slice is the side's whole subtree, so it also says whether the side reads a table at all.
 #[derive(Clone, Copy, Debug)]
 struct SetOperand {
     start: usize,
