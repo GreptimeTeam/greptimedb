@@ -481,7 +481,7 @@ impl WriteCache {
             .await
     }
 
-    pub(crate) async fn upload_with_cancellation(
+    async fn upload_with_cancellation(
         &self,
         index_key: IndexKey,
         upload_path: &str,
@@ -543,14 +543,9 @@ impl WriteCache {
             if cancellation.is_some_and(CancellationToken::is_cancelled) {
                 return error::SstWriteCancelledSnafu.fail();
             }
-            let close = match cancellation {
-                Some(token) => token
-                    .run_until_cancelled(writer.close())
-                    .await
-                    .ok_or_else(|| error::SstWriteCancelledSnafu.build())?,
-                None => writer.close().await,
-            };
-            close
+            writer
+                .close()
+                .await
                 .map_err(std::io::Error::from)
                 .context(error::UploadSnafu {
                     region_id,
@@ -780,7 +775,6 @@ mod tests {
     struct CancellingUploadWriter {
         inner: object_store::layers::mock::oio::Writer,
         cancellation: CancellationToken,
-        cancel_on_close: bool,
         bytes_written: Arc<std::sync::atomic::AtomicUsize>,
         aborted: Arc<std::sync::atomic::AtomicBool>,
     }
@@ -791,18 +785,12 @@ mod tests {
             self.inner.write(buffer).await?;
             self.bytes_written
                 .fetch_add(len, std::sync::atomic::Ordering::Relaxed);
-            if !self.cancel_on_close {
-                self.cancellation.cancel();
-            }
+            self.cancellation.cancel();
             Ok(())
         }
         async fn close(
             &mut self,
         ) -> object_store::layers::mock::Result<object_store::layers::mock::Metadata> {
-            if self.cancel_on_close {
-                self.cancellation.cancel();
-                std::future::pending::<()>().await;
-            }
             self.inner.close().await
         }
         async fn abort(&mut self) -> object_store::Result<()> {
@@ -812,11 +800,8 @@ mod tests {
         }
     }
 
-    #[rstest::rstest]
-    #[case::during_write(false)]
-    #[case::during_close(true)]
     #[tokio::test]
-    async fn test_cancel_upload_aborts_incomplete_object(#[case] cancel_on_close: bool) {
+    async fn test_cancel_upload_aborts_incomplete_object() {
         use object_store::layers::mock::MockLayerBuilder;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -833,7 +818,6 @@ mod tests {
                 Box::new(CancellingUploadWriter {
                     inner,
                     cancellation: signal.clone(),
-                    cancel_on_close,
                     bytes_written: bytes.clone(),
                     aborted: abort.clone(),
                 })
@@ -850,33 +834,28 @@ mod tests {
             .write(&cache.file_cache.cache_file_path(key), data.clone())
             .await
             .unwrap();
-        let upload = cache.upload_with_cancellation(
-            key,
-            "cancelled.parquet",
-            &remote_store,
-            UploadOptions {
-                op_type: OperationType::Compact,
-                write_buffer_size: ReadableSize::kb(1),
-            },
-            Some(&cancellation),
-        );
-        let result = tokio::time::timeout(std::time::Duration::from_secs(5), upload)
-            .await
-            .unwrap();
+        let result = cache
+            .upload_with_cancellation(
+                key,
+                "cancelled.parquet",
+                &remote_store,
+                UploadOptions {
+                    op_type: OperationType::Compact,
+                    write_buffer_size: ReadableSize::kb(1),
+                },
+                Some(&cancellation),
+            )
+            .await;
         assert!(matches!(
             result,
             Err(error::Error::SstWriteCancelled { .. })
         ));
         assert!(aborted.load(Ordering::Relaxed));
         let bytes = bytes_written.load(Ordering::Relaxed);
-        if cancel_on_close {
-            assert_eq!(bytes, data.len());
-        } else {
-            assert!(
-                bytes > 0 && bytes < data.len(),
-                "wrote {bytes} bytes before cancelling"
-            );
-        }
+        assert!(
+            bytes > 0 && bytes < data.len(),
+            "wrote {bytes} bytes before cancelling"
+        );
         assert!(!remote_store.exists("cancelled.parquet").await.unwrap());
     }
 

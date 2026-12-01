@@ -34,7 +34,6 @@ use store_api::region_request::PathType;
 use store_api::sst_entry::StorageSstEntry;
 use store_api::storage::{FileId, RegionId, SequenceNumber};
 use strum::IntoStaticStr;
-use tokio_util::sync::CancellationToken;
 
 use crate::cache::file_cache::{FileCacheRef, FileType, IndexKey};
 use crate::cache::write_cache::SstUploadRequest;
@@ -591,7 +590,6 @@ impl AccessLayer {
         region: RegionId,
         artifact: &NarthexBulkPart,
         cache_manager: &CacheManagerRef,
-        cancellation: &CancellationToken,
     ) -> Result<()> {
         let prefix = crate::sst::location::narthex_file_dir(
             &self.build_region_dir(region),
@@ -603,7 +601,6 @@ impl AccessLayer {
                 &prefix,
                 region,
                 cache_manager.write_cache().map(Arc::as_ref),
-                cancellation,
             )
             .await
     }

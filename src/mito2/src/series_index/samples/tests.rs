@@ -30,11 +30,9 @@ use object_store::layers::mock::{self, MockLayerBuilder, oio};
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::RegionMetadataRef;
 use store_api::storage::{FileId, RegionId};
-use tokio_util::sync::CancellationToken;
 
 use super::metadata::{Bounds, FOOTER_SIZE, Group, HEADER_SIZE, Page, PayloadReference};
 use super::*;
-
 use crate::series_index::columnar::codec as columnar_codec;
 use crate::series_index::format::{
     FormatWriter, SamplesBatch, SamplesFormatReader, SamplesReadRequest,
@@ -315,9 +313,7 @@ async fn upload_memory_part(
     part: &super::bulk::NarthexBulkPart,
 ) -> FileHandle {
     let prefix = location::narthex_file_dir(REGION_DIR, part.file_id());
-    part.upload(store, &prefix, region_id, None, &CancellationToken::new())
-        .await
-        .unwrap();
+    part.upload(store, &prefix, region_id, None).await.unwrap();
     samples_handle(
         RegionFileId::new(region_id, part.file_id()),
         part.manifest().len() as u64,
@@ -1756,8 +1752,6 @@ async fn output_failures_and_cancelled_finish_clean_up(#[values(false, true)] di
         let prefix_for_write = prefix.clone();
         let metadata = m.clone();
         let format = format.clone();
-        let cancellation = CancellationToken::new();
-        let upload_cancellation = cancellation.clone();
         let write = async move {
             if direct {
                 let region_id = metadata.region_id;
@@ -1771,14 +1765,8 @@ async fn output_failures_and_cancelled_finish_clean_up(#[values(false, true)] di
                 writer.push_memory(&batch)?;
                 let part = writer.finish_memory()?;
                 assert_eq!(part.parts().len(), 2);
-                part.upload(
-                    &target,
-                    &prefix_for_write,
-                    region_id,
-                    None,
-                    &upload_cancellation,
-                )
-                .await
+                part.upload(&target, &prefix_for_write, region_id, None)
+                    .await
             } else {
                 let mut writer =
                     format.writer(metadata, target, &prefix_for_write, id, generation)?;
@@ -1791,18 +1779,11 @@ async fn output_failures_and_cancelled_finish_clean_up(#[values(false, true)] di
             tokio::time::timeout(Duration::from_secs(5), closing.notified())
                 .await
                 .unwrap();
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
             if direct {
-                cancellation.cancel();
-                assert!(matches!(
-                    tokio::time::timeout(Duration::from_secs(5), task)
-                        .await
-                        .unwrap()
-                        .unwrap(),
-                    Err(crate::error::Error::SstWriteCancelled { .. })
-                ));
-            } else {
-                task.abort();
-                assert!(task.await.unwrap_err().is_cancelled());
+                // Flush owns the final objects when it cancels a direct upload.
+                continue;
             }
         } else {
             assert!(write.await.is_err());
