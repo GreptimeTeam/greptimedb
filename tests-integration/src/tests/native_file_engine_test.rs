@@ -22,16 +22,23 @@
 //! rows and `''` on others, and an integer tag. `fe_histogram` mirrors the sqlness case
 //! `promql/delta_exponential_histogram`. Expected answers are worked out by hand from Prometheus
 //! semantics, which keep one sample per timestamp per series, read an empty label as an absent one
-//! and compare label values as strings.
+//! and compare label values as strings. `fe_wide` is a Parquet file with two `DOUBLE` fields and a
+//! microsecond time index, where each row holds a stale marker in one of them.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use api::v1::value::ValueData;
+use api::v1::{
+    ColumnDataType, ColumnSchema, RowInsertRequest, RowInsertRequests, Rows, SemanticType,
+};
 use common_base::Plugins;
 use common_datasource::object_store::LocalFileAccess;
 use common_query::OutputData;
+use common_query::prometheus::PROMETHEUS_STALE_NAN_BITS;
 use common_recordbatch::util::collect_batches;
 use common_test_util::find_workspace_path;
+use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::physical_plan::ExecutionPlan;
 use datatypes::arrow::array::{Array, Float64Array, Int64Array, StringArray};
 use datatypes::arrow::compute::cast;
@@ -509,6 +516,77 @@ async fn create_tables(instance: &Arc<Instance>, dir: &std::path::Path) {
     )
     .await;
 
+    let wide_file = prepare_path(&format!("{}/wide.parquet", dir.display()));
+    execute(
+        instance,
+        "CREATE TABLE fe_wide_source (
+            ts TIMESTAMP(6) TIME INDEX, host STRING PRIMARY KEY, a DOUBLE, b DOUBLE
+        )",
+    )
+    .await;
+    let stale = f64::from_bits(PROMETHEUS_STALE_NAN_BITS);
+    let column = |name: &str, datatype: ColumnDataType, semantic_type: SemanticType| ColumnSchema {
+        column_name: name.into(),
+        datatype: datatype as i32,
+        semantic_type: semantic_type as i32,
+        ..Default::default()
+    };
+    instance
+        .handle_row_inserts(
+            RowInsertRequests {
+                inserts: vec![RowInsertRequest {
+                    table_name: "fe_wide_source".into(),
+                    rows: Some(Rows {
+                        schema: vec![
+                            column("host", ColumnDataType::String, SemanticType::Tag),
+                            column(
+                                "ts",
+                                ColumnDataType::TimestampMicrosecond,
+                                SemanticType::Timestamp,
+                            ),
+                            column("a", ColumnDataType::Float64, SemanticType::Field),
+                            column("b", ColumnDataType::Float64, SemanticType::Field),
+                        ],
+                        rows: [("a_stale", stale, 1.0), ("b_stale", 1.0, stale)]
+                            .into_iter()
+                            .map(|(host, a, b)| api::v1::Row {
+                                values: vec![
+                                    ValueData::StringValue(host.into()).into(),
+                                    ValueData::TimestampMicrosecondValue(BASE_SECS * 1_000_000)
+                                        .into(),
+                                    ValueData::F64Value(a).into(),
+                                    ValueData::F64Value(b).into(),
+                                ],
+                            })
+                            .collect(),
+                    }),
+                }],
+            },
+            QueryContext::arc(),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    execute(
+        instance,
+        &format!("COPY (SELECT ts, host, a, b FROM fe_wide_source) TO '{wide_file}'"),
+    )
+    .await;
+    execute(
+        instance,
+        &format!(
+            "CREATE EXTERNAL TABLE fe_wide (
+                ts TIMESTAMP(6) TIME INDEX,
+                host STRING,
+                a DOUBLE,
+                b DOUBLE,
+                PRIMARY KEY (host)
+            ) WITH (location = '{wide_file}', format = 'parquet')"
+        ),
+    )
+    .await;
+
     // The fixture of `promql/delta_exponential_histogram`.
     let histogram_file = prepare_path(&format!("{}/histogram.parquet", dir.display()));
     execute(
@@ -714,6 +792,72 @@ async fn check_metric_name_tag_declines(instance: &Arc<Instance>, observer: &Pla
     assert!(answer.is_ok(), "{answer:?}");
 }
 
+/// The rows of a multi-field answer as `(time, labels, values)`, without the metric name.
+async fn wide_rows(
+    instance: &Arc<Instance>,
+    sql: &str,
+    native: bool,
+) -> Vec<(i64, Vec<String>, Vec<String>)> {
+    let mut ctx = QueryContext::with_db_name(None);
+    ctx.set_extension(NATIVE_PROMQL_EXTENSION_KEY, native.to_string());
+    let output = instance
+        .do_query(sql, Arc::new(ctx))
+        .await
+        .remove(0)
+        .unwrap_or_else(|error| panic!("`{sql}` (native={native}) failed: {error:?}"));
+    let batches = match output.data {
+        OutputData::Stream(stream) => collect_batches(stream).await.unwrap(),
+        OutputData::RecordBatches(batches) => batches,
+        other => panic!("`{sql}` returned {other:?}"),
+    };
+    let mut rows = Vec::new();
+    for batch in batches.iter() {
+        let df = batch.df_record_batch();
+        let schema = df.schema();
+        let text = |index: usize, row: usize| array_value_to_string(df.column(index), row).unwrap();
+        for row in 0..df.num_rows() {
+            let (mut time, mut labels, mut values) = (None, Vec::new(), Vec::new());
+            for (index, field) in schema.fields().iter().enumerate() {
+                match field.data_type() {
+                    DataType::Timestamp(_, _) => {
+                        let ts = cast(df.column(index), &DataType::Int64).unwrap();
+                        time = Some(ts.as_any().downcast_ref::<Int64Array>().unwrap().value(row));
+                    }
+                    _ if field.name() == "__name__" => {}
+                    DataType::Utf8 => labels.push(format!("{}={}", field.name(), text(index, row))),
+                    _ => values.push(text(index, row)),
+                }
+            }
+            rows.push((time.expect("a time column"), labels, values));
+        }
+    }
+    rows.sort();
+    rows
+}
+
+/// The existing plan reads a stale marker from the first field only, so of `fe_wide` it drops
+/// `a_stale` and keeps `b_stale`, whose stale marker is in the second field.
+async fn check_stale_second_field(instance: &Arc<Instance>, observer: &PlanObserver) {
+    for query in ["fe_wide", "timestamp(fe_wide)"] {
+        let sql = format!("TQL EVAL ({BASE_SECS}, {BASE_SECS}, '60s') {query}");
+        observer.take_node_names();
+        let native = wide_rows(instance, &sql, true).await;
+        let nodes = observer.take_node_names();
+        assert!(
+            nodes.iter().any(|node| node == "FusedSeriesExec")
+                && nodes.iter().any(|node| node == "RowSeriesSourceExec"),
+            "`{query}` did not run on the native route: {nodes:?}"
+        );
+        let legacy = wide_rows(instance, &sql, false).await;
+        assert_eq!(native, legacy, "`{query}`");
+        let hosts = native
+            .iter()
+            .map(|(_, labels, _)| labels.join(","))
+            .collect::<Vec<_>>();
+        assert_eq!(vec!["host=b_stale"], hosts, "`{query}`");
+    }
+}
+
 fn observer_plugins() -> (Arc<PlanObserver>, Plugins) {
     let observer = Arc::new(PlanObserver::default());
     let plugins = Plugins::new();
@@ -742,6 +886,7 @@ async fn native_promql_over_file_engine_standalone() {
     create_tables(&instance, dir.path()).await;
     check_native_answers(&instance, &observer).await;
     check_metric_name_tag_declines(&instance, &observer).await;
+    check_stale_second_field(&instance, &observer).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -760,4 +905,5 @@ async fn native_promql_over_file_engine_distributed() {
     create_tables(&instance, dir.path()).await;
     check_native_answers(&instance, &observer).await;
     check_metric_name_tag_declines(&instance, &observer).await;
+    check_stale_second_field(&instance, &observer).await;
 }
