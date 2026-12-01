@@ -425,6 +425,7 @@ mod tests {
     use common_meta::rpc::router::{LeaderState, Region, RegionRoute};
     use common_meta::wal_provider::RegionWalOptions;
     use store_api::storage::RegionId;
+    use tokio::sync::mpsc::error::TryRecvError;
     use tokio::time::Instant;
 
     use super::*;
@@ -1072,34 +1073,37 @@ mod tests {
         mailbox_ctx
             .insert_heartbeat_response_receiver(Channel::Datanode(to_peer_id), candidate_tx)
             .await;
-        // The first two attempts fail at once with a retryable error; the third gets no reply.
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let attempts_moved = attempts.clone();
-        common_runtime::spawn_global(async move {
-            while let Some(Ok(resp)) = rx.recv().await {
-                let id = resp.mailbox_message.unwrap().id;
-                if attempts_moved.fetch_add(1, Ordering::Relaxed) < 2 {
-                    let reply = new_downgrade_region_reply(id, None, true, Some("retry".into()));
-                    mailbox.on_recv(id, Ok(reply)).await.unwrap();
-                }
-            }
-        });
         // The slow path waits for the leader's lease no longer than the procedure's time.
         ctx.volatile_ctx
             .set_leader_region_lease_deadline(ctx.persistent_ctx.timeout);
 
         let procedure_ctx = new_procedure_context();
-        let (mut next, _) = state.next(&mut ctx, &procedure_ctx).await.unwrap();
-        assert_eq!(3, attempts.load(Ordering::Relaxed));
+        let mut fast_replies = 0;
+        let (mut next, status) = {
+            let mut downgrade = std::pin::pin!(state.next(&mut ctx, &procedure_ctx));
+            loop {
+                tokio::select! {
+                    result = &mut downgrade => break result.unwrap(),
+                    Some(Ok(resp)) = rx.recv(), if fast_replies < 2 => {
+                        let id = resp.mailbox_message.unwrap().id;
+                        let reply = new_downgrade_region_reply(id, None, true, Some("retry".into()));
+                        mailbox.on_recv(id, Ok(reply)).await.unwrap();
+                        fast_replies += 1;
+                    }
+                }
+            }
+        };
+        assert_eq!(2, fast_replies);
+        // The third request stayed in the leader's queue until its mailbox deadline expired.
+        assert_matches!(rx.try_recv(), Ok(Ok(_)));
+        assert_matches!(rx.try_recv(), Err(TryRecvError::Empty));
+        assert_matches!(status, Status::Executing { persist: false, .. });
         assert!(ctx.next_operation_timeout().is_none());
-        let _ = next
-            .as_any()
-            .downcast_ref::<UpgradeCandidateRegion>()
-            .unwrap();
+        assert!(next.as_any().is::<UpgradeCandidateRegion>());
 
         let (next, _) = next.next(&mut ctx, &procedure_ctx).await.unwrap();
         let update_metadata = next.as_any().downcast_ref::<UpdateMetadata>().unwrap();
         assert_matches!(update_metadata, UpdateMetadata::Rollback);
-        assert!(candidate_rx.try_recv().is_err());
+        assert_matches!(candidate_rx.try_recv(), Err(TryRecvError::Empty));
     }
 }
