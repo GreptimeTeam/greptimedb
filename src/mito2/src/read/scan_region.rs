@@ -72,6 +72,7 @@ use crate::memtable::{MemtableRange, PieceCursor, RangesOptions, RegionPieceCurs
 use crate::metrics::READ_SST_COUNT;
 use crate::read::compat::{self, FlatCompatBatch};
 use crate::read::flat_projection::FlatProjectionMapper;
+use crate::read::piece_cursor::agreed_piece_rows_or_refuse;
 use crate::read::range::{FileRangeBuilder, MemRangeBuilder, RangeMeta, RowGroupIndex};
 use crate::read::range_cache::{ScanRequestFingerprint, implied_time_range_from_exprs};
 use crate::read::read_columns::ReadColumns;
@@ -623,7 +624,7 @@ impl ScanRegion {
         let Some(first) = shards.first() else {
             return Ok(None);
         };
-        reject_disagreeing_creator_cursors(
+        agreed_piece_rows_or_refuse(
             self.region_id(),
             &format!("the memtable of region {}", self.region_id()),
             shards,
@@ -1932,7 +1933,7 @@ impl ScanInput {
             .postpone_time_index_filter(postpone_time_index_filter)
             .decode_primary_key_values(decode_pk_values)
             .read_row_sequence(self.read_row_sequence)
-            .creator_slice_cursors(self.creator_slice_cursors(file)?)
+            .creator_slice_cursors(self.creator_mode_cursors(file))
             .build_reader_input(reader_metrics)
             .await;
         let read_input = match res {
@@ -2176,17 +2177,16 @@ impl ScanInput {
     /// The file-level row filter of a physical-sequence read of `file`: the piece cursors of the
     /// region that allocated its numbers, which is what bounds the file before any row is read.
     ///
-    /// The candidates are selected by [`cursor_slice_may_hold_file_rows`], and the filter is the
-    /// *conservative* one they allow: the least advanced cursor bounds the file from below, and
-    /// from above only when every candidate states a bound — the greatest of them, since a row
-    /// above its own piece's bound is refused per row, but a row below another piece's bound
-    /// must not be dropped here. The per-row rule
-    /// ([`ScanInput::creator_slice_cursors`] with `evaluate_creator_slices`) is the exact one.
+    /// The cursors are the pieces of the file's own region, and the filter is the *conservative*
+    /// one they allow: the least advanced cursor bounds the file from below, and from above only
+    /// when every piece states a bound — the greatest of them, since a row above its own piece's
+    /// bound is refused per row, but a row below another piece's bound must not be dropped here.
+    /// The per-row rule ([`ScanInput::creator_slice_cursors`]) is the exact one.
     ///
     /// A region's **own** files are bounded the same way, and additionally by the scan's own
-    /// `H`: their rows carry this region's numbers, so `H` bounds them whenever no candidate
-    /// states a bound. A creator's numbers are not bounded by any statement of this region, so
-    /// an adopted file stays unbounded above instead.
+    /// `H`: their rows carry this region's numbers, so `H` bounds them whenever no piece states a
+    /// bound. A creator's numbers are not bounded by any statement of this region, so an adopted
+    /// file stays unbounded above instead.
     ///
     /// `None` means this scan has no cursor of the file's region (or is not a
     /// physical-sequence read at all).
@@ -2209,9 +2209,6 @@ impl ScanInput {
         let mut bound: Option<SequenceNumber> = None;
         let mut every_bound = true;
         for shard in cursors {
-            if !cursor_slice_may_hold_file_rows(shard, meta)? {
-                continue;
-            }
             cursor = Some(cursor.map_or(shard.seq, |current| current.min(shard.seq)));
             match shard.until {
                 Some(until) => bound = Some(bound.map_or(until, |current| current.max(until))),
@@ -2242,63 +2239,24 @@ impl ScanInput {
         }))
     }
 
-    /// The candidate piece cursors of a physical-sequence read of `file`, as the reader compiles
-    /// them: one shard per piece whose expression may hold a row of the file.
+    /// The piece cursors a physical-sequence read of `file` decides each row against: those of
+    /// the region that allocated its numbers.
     ///
-    /// This is the same candidate selection [`ScanInput::creator_domain_sequence_range`] uses,
-    /// so the file-level bound stays; the reader uses the candidates to decide per row which
-    /// cursor applies. A file carrying this region's own numbers is read the same way — the
-    /// candidates are then this region's own pieces — so that a row is compared against the
-    /// cursor of the piece it belongs to rather than against one floor for the whole region.
+    /// A file carrying this region's own numbers is read the same way — the cursors are then this
+    /// region's own pieces — so that a row is compared against the cursor of the piece it belongs
+    /// to rather than against one floor for the whole region.
     ///
-    /// `Ok(None)` means the per-row rule cannot narrow the file's floor any further: no cursor
-    /// of the file's region is known, no candidate may hold a row of it, or one candidate covers
-    /// the whole value domain. The last one keeps the file-level floor only while the candidates
-    /// agree; otherwise an exact read fails rather than re-deliver the rows a more advanced piece
-    /// has already consumed.
-    pub(crate) fn creator_slice_cursors(
-        &self,
-        file: &FileHandle,
-    ) -> Result<Option<Arc<Vec<CursorShard>>>> {
+    /// `None` means the per-row rule cannot narrow the file's floor any further: no cursor of the
+    /// file's region is known (`row_sequence_filter` still fails an adopted file closed).
+    pub(crate) fn creator_mode_cursors(&self, file: &FileHandle) -> Option<Arc<Vec<CursorShard>>> {
         if !self.read_row_sequence {
-            return Ok(None);
+            return None;
         }
         let meta = file.meta_ref();
-        let Some(cursors) = self
-            .creator_slice_cursors
-            .as_ref()
-            .and_then(|cursors| cursors.get(&meta.region_id.as_u64()))
-        else {
-            // No cursor of the file's region is known: there is no per-piece cursor to resolve
-            // (`row_sequence_filter` still fails an adopted file closed).
-            return Ok(None);
-        };
-        let mut candidates = Vec::with_capacity(cursors.len());
-        for shard in cursors {
-            if cursor_slice_may_hold_file_rows(shard, meta)? {
-                candidates.push(shard.clone());
-            }
-        }
-        if candidates.is_empty() {
-            // No piece may hold a row of the file, so no piece's cursor is attributable to one of
-            // its rows: there is nothing to decide and the file keeps its current bound.
-            return Ok(None);
-        }
-        for shard in &candidates {
-            if shard.partition_expr.is_some() {
-                continue;
-            }
-            reject_disagreeing_creator_cursors(
-                self.region_metadata().region_id,
-                &format!("file {} of region {}", meta.file_id, meta.region_id),
-                &candidates,
-                "one cursor shard of its region covers the whole value domain, so no row of the \
-                 file can be attributed to a piece",
-            )?;
-            return Ok(None);
-        }
-
-        Ok(Some(Arc::new(candidates)))
+        self.creator_slice_cursors
+            .as_ref()?
+            .get(&meta.region_id.as_u64())
+            .map(|shards| Arc::new(shards.clone()))
     }
 
     /// The row filter a physical-sequence read applies to `file` at file granularity: the cursors
@@ -2466,106 +2424,6 @@ fn pre_filter_mode(append_mode: bool, merge_mode: MergeMode) -> PreFilterMode {
     match merge_mode {
         MergeMode::LastRow => PreFilterMode::SkipFields,
         MergeMode::LastNonNull => PreFilterMode::SkipFields,
-    }
-}
-
-/// Fails when the candidate piece cursors of one region disagree on the rows they owe, and
-/// succeeds when they all carry the same range.
-///
-/// This is the one rule for every case in which the per-row rule of a physical-sequence read
-/// cannot be applied — a file of an adopted creator, this region's own memtable, or a piece
-/// cursor no expression can select a row for. When the candidates all carry the **same** range,
-/// that range is exact: it delivers exactly the rows the per-row rule delivers, so the fallback
-/// stays, silently and without any evaluation of its own. When they carry several, the least
-/// advanced cursor re-delivers the rows of the pieces a more advanced one has already consumed:
-/// that is a **duplicate**, not a replay, and an exact read must not degrade that way without
-/// saying so, so the read fails with
-/// [`SequenceRangeUnsupported`](crate::error::Error::SequenceRangeUnsupported).
-///
-/// `target` names what could not be resolved.
-fn reject_disagreeing_creator_cursors(
-    region_id: RegionId,
-    target: &str,
-    candidates: &[CursorShard],
-    detail: &str,
-) -> Result<()> {
-    let Some(first) = candidates.first() else {
-        return Ok(());
-    };
-    if candidates
-        .iter()
-        .all(|shard| shard.seq == first.seq && shard.until == first.until)
-    {
-        return Ok(());
-    }
-    let Some((min, max)) = candidate_cursor_bounds(candidates) else {
-        return Ok(());
-    };
-    SequenceRangeUnsupportedSnafu {
-        region_id,
-        min_seq: min,
-        max_seq: max,
-        reason: format!(
-            "the physical-sequence read of {} cannot resolve a per-piece cursor while the \
-             candidate pieces of the region that allocated its numbers disagree on the rows they \
-             owe (cursors {}..={}): bounding it by the least advanced cursor {} would deliver the \
-             rows a more advanced piece has already consumed. {}",
-            target, min, max, min, detail
-        ),
-    }
-    .fail()
-}
-
-/// The least and the greatest cursor value of a candidate set, or `None` when it is empty.
-fn candidate_cursor_bounds(candidates: &[CursorShard]) -> Option<(SequenceNumber, SequenceNumber)> {
-    let mut bounds: Option<(SequenceNumber, SequenceNumber)> = None;
-    for shard in candidates {
-        bounds = Some(match bounds {
-            None => (shard.seq, shard.seq),
-            Some((min, max)) => (min.min(shard.seq), max.max(shard.seq)),
-        });
-    }
-    bounds
-}
-
-/// Whether `meta` may hold rows of the value domain the piece cursor `shard` was consumed in,
-/// i.e. whether `shard` is one of the candidate pieces of this file.
-///
-/// This is a file-level selection: the caller bounds the whole file with what the candidates
-/// allow ([`ScanInput::creator_domain_sequence_range`]) and decides each row against them.
-///
-/// * a whole-domain cursor (`partition_expr: None`) is a candidate for every file;
-/// * a file that states no expression covers its region's complete value domain, so every
-///   cursor of the region is a candidate;
-/// * otherwise the cursor is a candidate when both expressions can be satisfied by a common
-///   row, which is the overlap question of `partition::overlap::associate_from_to`;
-/// * an expression that cannot be analysed is a candidate as well.
-fn cursor_slice_may_hold_file_rows(
-    shard: &CursorShard,
-    meta: &crate::sst::file::FileMeta,
-) -> Result<bool> {
-    let Some(identity) = shard.partition_expr.as_deref() else {
-        return Ok(true);
-    };
-    // Decoding can only fail for a cursor this build did not produce (the caller validates the
-    // identity before it hands it to a scan), and the conservative reading of an unknown domain
-    // is the creator's whole value domain.
-    let Some(shard_expr) =
-        PartitionExpr::from_json_str(identity).with_context(|_| InvalidPartitionExprSnafu {
-            expr: identity.to_string(),
-        })?
-    else {
-        return Ok(true);
-    };
-    let Some(file_expr) = meta.partition_expr.as_ref() else {
-        return Ok(true);
-    };
-
-    let shard_exprs = [shard_expr];
-    let file_exprs = [file_expr.as_ref().clone()];
-    match partition::overlap::associate_from_to(&shard_exprs, &file_exprs) {
-        Ok(assoc) => Ok(assoc.first().is_some_and(|overlaps| !overlaps.is_empty())),
-        Err(_) => Ok(true),
     }
 }
 

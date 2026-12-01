@@ -325,16 +325,6 @@ impl RemapManifest {
             }
         );
 
-        // Two overlapping sources reach the same physical object, so they must agree on what
-        // its bytes state; a merge cannot combine their statements into a stronger one.
-        ensure!(
-            existing.row_sequence_provenance == new.row_sequence_provenance,
-            error::InconsistentFileSnafu {
-                file_id: existing.file_id,
-                reason: "row_sequence_provenance mismatch",
-            }
-        );
-
         ensure!(
             existing.partition_expr == new.partition_expr,
             error::InconsistentFileSnafu {

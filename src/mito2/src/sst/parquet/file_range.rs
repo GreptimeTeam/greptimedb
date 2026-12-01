@@ -33,16 +33,17 @@ use parquet::file::metadata::ParquetMetaData;
 use snafu::{OptionExt, ResultExt};
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::RegionMetadataRef;
-use store_api::storage::{ColumnId, SequenceNumber, SequenceRange, TimeSeriesRowSelector};
+use store_api::storage::{ColumnId, SequenceRange, TimeSeriesRowSelector};
 use table::predicate::Predicate;
 
 use crate::cache::CacheStrategy;
 use crate::error::{
     ComputeArrowSnafu, DecodeStatsSnafu, EvalPartitionFilterSnafu, NewRecordBatchSnafu,
-    RecordBatchSnafu, Result, SequenceRangeUnsupportedSnafu, StatsNotPresentSnafu, UnexpectedSnafu,
+    RecordBatchSnafu, Result, StatsNotPresentSnafu, UnexpectedSnafu,
 };
 use crate::read::compat::FlatCompatBatch;
 use crate::read::last_row::FlatRowGroupLastRowCachedReader;
+use crate::read::piece_cursor::agreed_piece_rows_or_refuse;
 use crate::read::prune::FlatPruneReader;
 use crate::sst::file::FileHandle;
 use crate::sst::parquet::flat_format::{
@@ -383,29 +384,6 @@ pub(crate) struct CreatorSliceFilter {
     /// The rows the piece still owes: `cursor < number <= until`, or `cursor < number` when
     /// the piece states no upper bound.
     pub(crate) range: SequenceRange,
-}
-
-impl CreatorSliceFilter {
-    /// Returns the piece's cursor, i.e. the exclusive lower bound of [`Self::range`].
-    fn cursor(&self) -> SequenceNumber {
-        match self.range {
-            SequenceRange::Gt { min } | SequenceRange::GtLtEq { min, .. } => min,
-            SequenceRange::LtEq { .. } => 0,
-        }
-    }
-}
-
-/// The least and the greatest cursor value of a piece set.
-fn creator_cursor_span(slices: &[CreatorSliceFilter]) -> (SequenceNumber, SequenceNumber) {
-    let mut span: Option<(SequenceNumber, SequenceNumber)> = None;
-    for slice in slices {
-        let cursor = slice.cursor();
-        span = Some(match span {
-            None => (cursor, cursor),
-            Some((min, max)) => (min.min(cursor), max.max(cursor)),
-        });
-    }
-    span.unwrap_or_default()
 }
 
 /// Common fields for a range to read and filter batches.
@@ -804,28 +782,16 @@ impl RangeBase {
                 keep = match &fallback {
                     Some(fallback) => fallback.value(row),
                     None => {
-                        let (min, max) = creator_cursor_span(slices);
+                        // The reader states no fallback exactly while the candidates disagree,
+                        // which the refusal proves.
                         let region_id = self.read_format.metadata().region_id;
-                        return SequenceRangeUnsupportedSnafu {
+                        agreed_piece_rows_or_refuse(
                             region_id,
-                            min_seq: min,
-                            max_seq: max,
-                            reason: format!(
-                                "the physical-sequence read of a file of region {} cannot \
-                                 resolve a per-piece cursor: row {} of {} matches no candidate \
-                                 piece while the candidate pieces disagree on the rows they owe \
-                                 (cursors {}..={}), so bounding it by the least advanced cursor \
-                                 {} would deliver the rows a more advanced piece has already \
-                                 consumed",
-                                region_id,
-                                row + 1,
-                                num_rows,
-                                min,
-                                max,
-                                min
-                            ),
-                        }
-                        .fail();
+                            &format!("a file of region {region_id}"),
+                            slices,
+                            &format!("row {} of {} matches no candidate piece", row + 1, num_rows),
+                        )?;
+                        false
                     }
                 };
             }

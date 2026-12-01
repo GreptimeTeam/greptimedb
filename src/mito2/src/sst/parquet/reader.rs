@@ -49,7 +49,7 @@ use partition::expr::PartitionExpr;
 use snafu::{OptionExt, ResultExt};
 use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataRef};
 use store_api::region_request::PathType;
-use store_api::storage::{ColumnId, CursorShard, FileId, RegionId, SequenceNumber, SequenceRange};
+use store_api::storage::{ColumnId, CursorShard, FileId};
 use table::predicate::Predicate;
 
 use crate::cache::index::result_cache::PredicateKey;
@@ -59,9 +59,10 @@ use crate::cache::{
 };
 use crate::error::{
     InvalidPartitionExprSnafu, ParquetToArrowSchemaSnafu, ReadDataPartSnafu, Result,
-    SequenceRangeUnsupportedSnafu, SerializePartitionExprSnafu, UnexpectedSnafu,
+    SerializePartitionExprSnafu, UnexpectedSnafu,
 };
 use crate::metrics::{READ_ROWS_TOTAL, READ_STAGE_ELAPSED};
+use crate::read::piece_cursor::{PieceCursorBound, agreed_piece_rows, agreed_piece_rows_or_refuse};
 use crate::read::prune::FlatPruneReader;
 use crate::read::read_columns::ReadColumns;
 use crate::sst::file::FileHandle;
@@ -738,75 +739,6 @@ impl ParquetReaderBuilder {
         Ok((region_partition_expr, is_same))
     }
 
-    /// The rows one candidate piece still owes: `cursor < number <= until`, or
-    /// `cursor < number` when the piece states no upper bound.
-    fn piece_range(cursor: &CursorShard) -> SequenceRange {
-        match cursor.until {
-            Some(max) => SequenceRange::GtLtEq {
-                min: cursor.seq,
-                max,
-            },
-            None => SequenceRange::Gt { min: cursor.seq },
-        }
-    }
-
-    /// The rows every candidate piece still owes, or `None` when there is no candidate.
-    fn piece_ranges(cursors: &[CursorShard]) -> Option<Vec<SequenceRange>> {
-        (!cursors.is_empty()).then(|| cursors.iter().map(Self::piece_range).collect())
-    }
-
-    /// The least and the greatest cursor value of a candidate set.
-    fn cursor_span(cursors: &[CursorShard]) -> (SequenceNumber, SequenceNumber) {
-        let mut span: Option<(SequenceNumber, SequenceNumber)> = None;
-        for cursor in cursors {
-            span = Some(match span {
-                None => (cursor.seq, cursor.seq),
-                Some((min, max)) => (min.min(cursor.seq), max.max(cursor.seq)),
-            });
-        }
-        span.unwrap_or_default()
-    }
-
-    /// Fails when the candidate piece cursors of the file disagree on the rows they owe.
-    ///
-    /// The one caller is the per-row rule of a physical-sequence read: an identity this build
-    /// cannot read back cannot be evaluated, and approximating it would decide a row's piece by
-    /// guesswork, so the file is left with what its candidates agree on — which exists only when
-    /// they all carry the same range. Otherwise the least advanced cursor would deliver the rows
-    /// a more advanced piece has already consumed, so the read fails.
-    fn reject_disagreeing_piece_cursors(
-        &self,
-        region_id: RegionId,
-        cursors: &[CursorShard],
-    ) -> Result<()> {
-        let Some(rows_owed) = Self::piece_ranges(cursors) else {
-            return Ok(());
-        };
-        let Some(first) = rows_owed.first() else {
-            return Ok(());
-        };
-        if rows_owed.iter().all(|range| range == first) {
-            return Ok(());
-        }
-        let (min, max) = Self::cursor_span(cursors);
-        let meta = self.file_handle.meta_ref();
-        SequenceRangeUnsupportedSnafu {
-            region_id,
-            min_seq: min,
-            max_seq: max,
-            reason: format!(
-                "the physical-sequence read of file {} of region {} cannot resolve a per-piece \
-                 cursor: it cannot read back the partition expression of one of its candidate \
-                 pieces, while the candidates of the region that allocated the file's numbers \
-                 disagree on the rows they owe (cursors {}..={}), so bounding the file by the \
-                 least advanced cursor {} would deliver the rows a more advanced piece has \
-                 already consumed",
-                meta.file_id, meta.region_id, min, max, min
-            ),
-        }
-        .fail()
-    }
-
     /// Builds the dependency-only schema for row-level partition evaluation.
     /// Its indices are independent of both Parquet and converted batch projections;
     /// precise filtering gathers these columns temporarily before compatibility.
@@ -857,12 +789,25 @@ impl ParquetReaderBuilder {
             .as_ref()
             .map(|metadata| metadata.region_id)
             .unwrap_or_else(|| read_format.metadata().region_id);
+        let meta = self.file_handle.meta_ref();
+        let refuse = |detail: &str| -> Result<()> {
+            agreed_piece_rows_or_refuse(
+                scan_region_id,
+                &format!("file {} of region {}", meta.file_id, meta.region_id),
+                cursors,
+                detail,
+            )
+            .map(|_| ())
+        };
         let mut piece_exprs = Vec::with_capacity(cursors.len());
         for cursor in cursors {
+            // A whole-domain cursor applies to every row, so no expression can tell which piece a
+            // row belongs to; only the candidates' agreement is left.
             let Some(identity) = cursor.partition_expr.as_deref() else {
-                // A whole-domain cursor applies to every row, so no expression can tell which
-                // piece a row belongs to; only the candidates' agreement is left.
-                self.reject_disagreeing_piece_cursors(scan_region_id, cursors)?;
+                refuse(
+                    "one cursor of its region covers the whole value domain, so no row of the \
+                     file can be attributed to a piece",
+                )?;
                 return Ok(None);
             };
             let Some(expr) = PartitionExpr::from_json_str(identity).with_context(|_| {
@@ -871,15 +816,13 @@ impl ParquetReaderBuilder {
                 }
             })?
             else {
-                debug!(
-                    "Cannot read back piece cursor expression {}; keeping what the candidates agree on",
-                    identity
-                );
-                self.reject_disagreeing_piece_cursors(scan_region_id, cursors)?;
+                refuse(
+                    "it cannot read back the partition expression of one of its candidate pieces",
+                )?;
                 return Ok(None);
             };
             expr.collect_column_names(&mut referenced_columns);
-            piece_exprs.push((expr, Self::piece_range(cursor)));
+            piece_exprs.push((expr, cursor.rows_owed()));
         }
 
         // Build a partition_schema containing only referenced columns.
@@ -925,10 +868,7 @@ impl ParquetReaderBuilder {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let fallback_range = Self::piece_ranges(cursors).and_then(|ranges| {
-            let first = *ranges.first()?;
-            ranges.iter().all(|range| *range == first).then_some(first)
-        });
+        let fallback_range = agreed_piece_rows(cursors);
 
         Ok(Some(PartitionFilterContext {
             region_partition_physical_expr,

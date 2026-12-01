@@ -21,6 +21,7 @@ pub mod flat_dedup;
 pub mod flat_merge;
 pub mod flat_projection;
 pub mod last_row;
+pub(crate) mod piece_cursor;
 pub mod projection;
 pub(crate) mod prune;
 pub(crate) mod pruner;
@@ -44,9 +45,7 @@ use std::time::Duration;
 
 use api::v1::OpType;
 use arrow_schema::SchemaRef;
-use common_telemetry::debug;
 use common_time::Timestamp;
-use datafusion::physical_plan::PhysicalExpr;
 use datafusion_common::arrow::array::UInt8Array;
 use datatypes::arrow;
 use datatypes::arrow::array::{Array, ArrayRef, BooleanArray};
@@ -72,10 +71,11 @@ use store_api::metadata::RegionMetadataRef;
 use store_api::storage::{ColumnId, RegionId, SequenceNumber, SequenceRange};
 
 use crate::error::{
-    ComputeArrowSnafu, ComputeVectorSnafu, ConvertVectorSnafu, DecodeSnafu,
-    EvalPartitionFilterSnafu, InvalidBatchSnafu, Result, SequenceRangeUnsupportedSnafu,
+    ComputeArrowSnafu, ComputeVectorSnafu, ConvertVectorSnafu, DecodeSnafu, InvalidBatchSnafu,
+    Result,
 };
 use crate::memtable::{BoxedRecordBatchIterator, PieceCursor};
+use crate::read::piece_cursor::{agreed_piece_rows_or_refuse, evaluate_piece_filter};
 use crate::region::options::MergeMode;
 
 pub(crate) fn timestamp_array_to_i64_slice(arr: &ArrayRef) -> &[i64] {
@@ -200,39 +200,6 @@ fn piece_probe_batch(
     RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).ok()
 }
 
-/// The least and the greatest cursor value of a piece set, or `None` when the set is empty.
-fn piece_cursor_bounds(slices: &[PieceCursor]) -> Option<(SequenceNumber, SequenceNumber)> {
-    let mut bounds: Option<(SequenceNumber, SequenceNumber)> = None;
-    for slice in slices {
-        bounds = Some(match bounds {
-            None => (slice.seq, slice.seq),
-            Some((min, max)) => (min.min(slice.seq), max.max(slice.seq)),
-        });
-    }
-    bounds
-}
-
-/// Evaluates a partition expression against the single row of a probe batch, treating a null
-/// result as "not selected" (the same rule the region partition filter applies).
-fn evaluate_piece_filter(filter: &dyn PhysicalExpr, probe: &RecordBatch) -> Result<bool> {
-    let columnar_value = filter.evaluate(probe).context(EvalPartitionFilterSnafu)?;
-    let array = columnar_value
-        .into_array(probe.num_rows())
-        .context(EvalPartitionFilterSnafu)?;
-    let boolean =
-        array
-            .as_any()
-            .downcast_ref::<BooleanArray>()
-            .context(crate::error::UnexpectedSnafu {
-                reason: format!(
-                    "a partition expression must evaluate to a boolean array, got {:?}",
-                    array.data_type()
-                ),
-            })?;
-
-    Ok(boolean.is_valid(0) && boolean.value(0))
-}
-
 /// Which candidate pieces select the rows of one time-series batch.
 enum PieceSelection {
     /// One flag per candidate piece, in the order the pieces were given.
@@ -241,47 +208,24 @@ enum PieceSelection {
     Unresolved(String),
 }
 
-/// The whole rule for a batch whose piece cannot be resolved: the rows every candidate piece owes
-/// when they all owe the same ones, and a failure when they do not.
+/// The range a time-series memtable batch takes when its piece cannot be resolved: the rows every
+/// candidate piece owes, or the refusal when they disagree on them.
 ///
 /// One range for every piece is the region's floor, so bounding the batch by it delivers exactly
-/// the rows the per-piece rule delivers. Several ranges mean the least advanced cursor is not
-/// exact — it delivers the rows a more advanced piece has already consumed, a duplicate rather
-/// than a replay — and the same holds for an upper bound only some pieces state, so an exact read
-/// must not degrade that way without saying so.
+/// the rows the per-piece rule delivers. An empty candidate set bounds nothing, so the batch keeps
+/// the rows above 0.
 fn unresolved_piece_cursor(
     region_id: RegionId,
     slices: &[PieceCursor],
     detail: &str,
 ) -> Result<SequenceRange> {
-    let Some((min, max)) = piece_cursor_bounds(slices) else {
-        return Ok(SequenceRange::Gt { min: 0 });
-    };
-    let Some(first) = slices.first() else {
-        return Ok(SequenceRange::Gt { min });
-    };
-    let rows_owed = first.rows_owed();
-    let agreed = slices.iter().all(|slice| slice.rows_owed() == rows_owed);
-    debug!(
-        "Cannot resolve the piece cursor of a batch of region {} (candidate cursors {}..={}), detail: {}",
-        region_id, min, max, detail
-    );
-    if agreed {
-        return Ok(rows_owed);
-    }
-    SequenceRangeUnsupportedSnafu {
+    let agreed = agreed_piece_rows_or_refuse(
         region_id,
-        min_seq: min,
-        max_seq: max,
-        reason: format!(
-            "the per-piece cursor of a time-series memtable batch of region {} cannot be \
-             resolved while the pieces of the region disagree on the rows they owe \
-             (cursors {}..={}): bounding the batch by the least advanced cursor {} would \
-             deliver the rows a more advanced piece has already consumed. {}",
-            region_id, min, max, min, detail
-        ),
-    }
-    .fail()
+        &format!("a time-series memtable batch of region {region_id}"),
+        slices,
+        detail,
+    )?;
+    Ok(agreed.unwrap_or(SequenceRange::Gt { min: 0 }))
 }
 
 impl Batch {
@@ -687,7 +631,7 @@ impl Batch {
             };
             match expr.try_as_physical_expr(probe.schema_ref()) {
                 Ok(filter) => match evaluate_piece_filter(filter.as_ref(), probe) {
-                    Ok(is_selected) => selected.push(is_selected),
+                    Ok(is_selected) => selected.push(is_selected.value(0)),
                     Err(e) => {
                         return PieceSelection::Unresolved(format!(
                             "a piece expression cannot be evaluated: {e}"
