@@ -36,12 +36,12 @@ use crate::region::options::IndexOptions;
 use crate::region::{IndexBuildSource, MitoRegionRef, RegionLeaderState, RegionRoleState};
 use crate::request::{BuildIndexRequest, IndexBuildFinished, IndexBuildStopped, OptionOutputTx};
 use crate::sst::file::{self, FileHandle, FileMeta, FileMetaRef, RegionFileId, RegionIndexId};
-use crate::sst::index::handler::{IndexKindProviderRef, PlanContext};
+use crate::sst::index::handler::{IndexKindProviderRef, JsonIndexRebuildSource, PlanContext};
 use crate::sst::index::kind::{ExtensionIndexKind, IndexKind};
 use crate::sst::index::registry::{IndexRegistry, IndexRegistryRef};
 use crate::sst::index::{
     IndexBuildOutcome, IndexBuildTask, IndexBuildType, IndexerBuilderImpl, ResultMpscSender,
-    cleanup_stale_index_caches,
+    cleanup_stale_index_caches, has_json_path_indexes,
 };
 use crate::worker::{RegionWorkerLoop, index_registry};
 
@@ -128,6 +128,7 @@ impl<S> RegionWorkerLoop<S> {
         });
 
         IndexBuildTask {
+            manual_request_id: None,
             region_id: region.region_id,
             file: file.clone(),
             target_region_metadata: snapshot.metadata.clone(),
@@ -387,9 +388,10 @@ impl<S> RegionWorkerLoop<S> {
 
         let file_ids = build_tasks
             .iter()
-            .map(|(file, _)| file.meta_ref().file_id)
+            .map(|(_, meta)| meta.file_id)
             .collect::<Vec<_>>();
         let build_type = request.build_type.clone();
+        let manual_request_id = (build_type == IndexBuildType::Manual).then(uuid::Uuid::new_v4);
         // Each task holds a sender and reports at most once, so sends never block.
         let (tx, mut rx) = mpsc::channel::<Result<IndexBuildOutcome>>(build_tasks.len());
         let mut stopped = false;
@@ -419,7 +421,7 @@ impl<S> RegionWorkerLoop<S> {
 
             let mut result_senders = request.result_senders.clone();
             result_senders.push(tx.clone());
-            let task = self.new_index_build_task(
+            let mut task = self.new_index_build_task(
                 &region,
                 &snapshot,
                 registry.clone(),
@@ -427,6 +429,7 @@ impl<S> RegionWorkerLoop<S> {
                 request.build_type.clone(),
                 result_senders,
             );
+            task.manual_request_id = manual_request_id;
             if is_retry {
                 self.index_build_scheduler
                     .schedule_retry(&region.version_control, task)
@@ -442,10 +445,16 @@ impl<S> RegionWorkerLoop<S> {
         // Wait for all index build tasks to finish and notify the caller.
         common_runtime::spawn_global(async move {
             let mut abort_reasons = Vec::new();
+            let mut verified_files = HashMap::new();
             // The channel closes once every task has reported or been dropped.
             while let Some(result) = rx.recv().await {
                 match result {
                     Ok(IndexBuildOutcome::Finished) => {}
+                    Ok(IndexBuildOutcome::Verified { request_id, file }) => {
+                        if Some(request_id) == manual_request_id {
+                            verified_files.insert(file.file_id, file);
+                        }
+                    }
                     Ok(IndexBuildOutcome::Aborted(reason)) => abort_reasons.push(reason),
                     Err(e) => {
                         warn!(e; "Index build task failed for region: {}", region_id);
@@ -462,23 +471,34 @@ impl<S> RegionWorkerLoop<S> {
             let manifest = region.manifest_ctx.manifest().await;
             let (present, removed): (Vec<_>, Vec<_>) = file_ids
                 .into_iter()
-                .partition(|file_id| manifest.files.contains_key(file_id));
+                .partition(|id| manifest.files.contains_key(id));
             if !removed.is_empty() && build_type == IndexBuildType::Manual {
                 warn!(
                     "Files were removed during the manual index build, their replacements follow the compaction index options, region: {}, files: {:?}",
                     region_id, removed
                 );
             }
-            let incomplete = present
-                .into_iter()
-                .filter(|file_id| {
-                    let file = &manifest.files[file_id];
-                    !file.is_index_consistent_with_region(
-                        &snapshot.metadata.column_metadatas,
-                        &snapshot.index_options,
-                    ) || index_needs_rebuild(&registry, &snapshot, file, build_type.clone())
-                })
-                .collect::<Vec<_>>();
+            let mut incomplete = Vec::new();
+            for id in present {
+                let file = &manifest.files[&id];
+                match published_indexes_are_current(
+                    &registry,
+                    &snapshot,
+                    &region,
+                    file,
+                    verified_files.get(&id),
+                    &build_type,
+                )
+                .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => incomplete.push(file.file_id),
+                    Err(err) => {
+                        sender.send(Err(err));
+                        return;
+                    }
+                }
+            }
             let result = if incomplete.is_empty() {
                 Ok(0)
             } else {
@@ -546,9 +566,12 @@ impl<S> RegionWorkerLoop<S> {
 
         let manager = region.manifest_ctx.manifest_manager.read().await;
         let manifest = manager.manifest();
-        let is_current =
-            manifest.files.get(&file_meta.file_id).map(AsRef::as_ref) == Some(&file_meta);
-        if is_current {
+        let current_file = manifest
+            .files
+            .get(&file_meta.file_id)
+            .filter(|&meta| meta.as_ref() == &file_meta)
+            .cloned();
+        if current_file.is_some() {
             region.version_control.apply_edit(
                 Some(RegionEdit {
                     files_to_add: vec![file_meta.clone()],
@@ -566,9 +589,12 @@ impl<S> RegionWorkerLoop<S> {
         }
         drop(manager);
 
-        let outcome = if is_current {
+        let outcome = if let Some(file) = current_file {
             self.listener.on_index_build_finish(region_file_id).await;
-            IndexBuildOutcome::Finished
+            match request.verified_request {
+                Some(request_id) => IndexBuildOutcome::Verified { request_id, file },
+                None => IndexBuildOutcome::Finished,
+            }
         } else {
             INDEX_PUBLICATION_STALE_TOTAL
                 .with_label_values(&["worker_apply"])
@@ -634,6 +660,8 @@ fn validate_rebuild_plan(
     let plan = registry.plan(&PlanContext {
         metadata: &snapshot.metadata,
         index_options: &snapshot.index_options,
+        rebuild_source: (build_type == IndexBuildType::Manual)
+            .then_some(JsonIndexRebuildSource::RegionHints),
         build_type,
         existing_indexes: &[],
     });
@@ -648,10 +676,85 @@ fn index_needs_rebuild(
     file: &FileMeta,
     build_type: IndexBuildType,
 ) -> bool {
+    let source =
+        (build_type == IndexBuildType::Manual).then_some(JsonIndexRebuildSource::RegionHints);
+    index_needs_rebuild_with_source(registry, snapshot, file, build_type, source)
+}
+
+// A missing configured path can be valid for an older SST. Only read its schema
+// when the manifest alone cannot confirm that a manual build completed.
+async fn published_indexes_are_current(
+    registry: &IndexRegistry,
+    snapshot: &IndexBuildSnapshot,
+    region: &MitoRegionRef,
+    file: &FileMeta,
+    verified: Option<&FileMetaRef>,
+    build_type: &IndexBuildType,
+) -> Result<bool> {
+    if verified.is_some_and(|checked| {
+        let checked = checked.as_ref();
+        std::ptr::eq(checked, file) || checked == file
+    }) {
+        return Ok(true);
+    }
+    if !file.is_index_consistent_with_region(
+        &snapshot.metadata.column_metadatas,
+        &snapshot.index_options,
+    ) {
+        return Ok(false);
+    }
+    if !index_needs_rebuild(registry, snapshot, file, build_type.clone()) {
+        return Ok(true);
+    }
+    if *build_type != IndexBuildType::Manual || !has_json_path_indexes(&snapshot.metadata)? {
+        return Ok(false);
+    }
+    // Pin only this SST while checking its physical schema.
+    let handle = region
+        .version()
+        .ssts
+        .levels()
+        .iter()
+        .find_map(|level| level.files.get(&file.file_id))
+        .cloned();
+    let Some(handle) = handle else {
+        // Compaction may have removed the file since we took the manifest snapshot.
+        let manifest = region.manifest_ctx.manifest().await;
+        return Ok(!manifest.files.contains_key(&file.file_id));
+    };
+    let reader = region
+        .access_layer
+        .read_sst(handle)
+        .expected_metadata(Some(snapshot.metadata.clone()))
+        .build()
+        .await?;
+    let Some(reader) = reader else {
+        return Ok(false);
+    };
+    Ok(!index_needs_rebuild_with_source(
+        registry,
+        snapshot,
+        file,
+        build_type.clone(),
+        Some(JsonIndexRebuildSource::Sst(
+            reader.metadata(),
+            reader.output_schema(),
+        )),
+    ))
+}
+
+fn index_needs_rebuild_with_source(
+    registry: &IndexRegistry,
+    snapshot: &IndexBuildSnapshot,
+    file: &FileMeta,
+    build_type: IndexBuildType,
+    rebuild_source: Option<JsonIndexRebuildSource<'_>>,
+) -> bool {
     let context = PlanContext {
         metadata: &snapshot.metadata,
         index_options: &snapshot.index_options,
         build_type,
+        rebuild_source,
         existing_indexes: &file.indexes,
     };
     let plan = registry.plan(&context);
@@ -718,6 +821,134 @@ mod tests {
             vec![sketched.file_id, plain.file_id],
             select(IndexBuildType::Manual)
         );
+    }
+
+    #[tokio::test]
+    async fn test_completion_check_preserves_latest_purge_version() {
+        use std::time::Duration;
+
+        use api::v1::SemanticType;
+        use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
+        use datatypes::json::{JsonSettings, JsonTypeHint};
+        use datatypes::prelude::ConcreteDataType;
+        use datatypes::schema::ColumnSchema;
+        use datatypes::types::json_type::JsonNativeType;
+        use store_api::metadata::ColumnMetadata;
+        use store_api::region_engine::RegionEngine;
+        use store_api::region_request::{RegionRequest, RegionTruncateRequest};
+
+        use crate::engine::compaction_test::put_and_flush;
+        use crate::sst::location::index_file_path;
+        use crate::test_util::{TestEnv, rows_schema};
+
+        let mut env = TestEnv::new().await;
+        let engine = env.create_engine(Default::default()).await;
+        let region_id = RegionId::new(1, 1);
+        let create = CreateRequestBuilder::new().build_with_index();
+        let schema = rows_schema(&create);
+        engine
+            .handle_request(region_id, RegionRequest::Create(create))
+            .await
+            .unwrap();
+        put_and_flush(&engine, region_id, &schema, 0..2).await;
+        let region = engine.get_region(region_id).unwrap();
+        let mut file = region.all_manifest_files().await.0.pop().unwrap();
+        assert!(file.exists_index());
+
+        // A path added after flush forces completion to check the physical SST schema.
+        let mut target = RegionMetadataBuilder::from_existing((*region.version().metadata).clone());
+        let mut json = ColumnSchema::new(
+            "payload",
+            ConcreteDataType::json2(JsonNativeType::object()),
+            true,
+        );
+        let hint = JsonTypeHint {
+            path: vec!["message".into()],
+            data_type: ConcreteDataType::string_datatype(),
+            inverted_index: true,
+            skipping_index: None,
+            fulltext_index: None,
+        };
+        json.with_extension_type(&Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+            JsonSettings::try_new(vec![hint], Some(0)).unwrap(),
+        ))));
+        target.push_column_metadata(ColumnMetadata {
+            column_schema: json,
+            semantic_type: SemanticType::Field,
+            column_id: 10,
+        });
+        let snapshot = IndexBuildSnapshot {
+            metadata: Arc::new(target.build().unwrap()),
+            index_options: IndexOptions::default(),
+        };
+        let registry =
+            IndexRegistry::new(Default::default(), Default::default(), Default::default());
+
+        // The check captured v1 before a concurrent publication installed v2.
+        file.index_version = 1;
+        let stale = FileMetaRef::from(file.clone());
+        file.index_version = 2;
+        let layer = &region.access_layer;
+        let path = index_file_path(layer.table_dir(), file.index_id(), layer.path_type());
+        layer.object_store().write(&path, "v2").await.unwrap();
+        region.version_control.apply_edit(
+            Some(RegionEdit {
+                files_to_add: vec![file],
+                ..Default::default()
+            }),
+            &[],
+            region.file_purger.clone(),
+        );
+        assert!(index_needs_rebuild(
+            &registry,
+            &snapshot,
+            &stale,
+            IndexBuildType::Manual
+        ));
+        assert!(
+            published_indexes_are_current(
+                &registry,
+                &snapshot,
+                &region,
+                &stale,
+                None,
+                &IndexBuildType::Manual
+            )
+            .await
+            .unwrap()
+        );
+
+        // A replacement generation lost a required index after the earlier check.
+        let mut replacement = stale.as_ref().clone();
+        replacement.index_version += 1;
+        replacement.indexes.clear();
+        assert!(
+            !published_indexes_are_current(
+                &registry,
+                &snapshot,
+                &region,
+                &replacement,
+                Some(&stale),
+                &IndexBuildType::Manual
+            )
+            .await
+            .unwrap()
+        );
+
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Truncate(RegionTruncateRequest::All),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while layer.object_store().exists(&path).await.unwrap() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("purger must delete the latest index version");
     }
 
     #[derive(Debug)]
@@ -888,6 +1119,7 @@ mod tests {
                 metadata: &snapshot.metadata,
                 index_options: &snapshot.index_options,
                 build_type: reason.clone(),
+                rebuild_source: None,
                 existing_indexes: &file.indexes,
             });
             assert!(plan.entries().next().is_none());
@@ -952,6 +1184,7 @@ mod tests {
                         metadata: &snapshot.metadata,
                         index_options: &snapshot.index_options,
                         build_type: IndexBuildType::Flush,
+                        rebuild_source: None,
                         existing_indexes: &[],
                     })
                     .check_success()
