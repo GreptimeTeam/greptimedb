@@ -108,12 +108,35 @@ fn builtin_is_current<'a>(
         .iter()
         .filter_map(|index| Some(((index.column_id, index.json_path.as_deref()?), index)))
         .collect();
+    let mut options_by_column = std::collections::HashMap::new();
     paths.all(|(path, version)| {
+        let options = options_by_column
+            .entry(path.column_id())
+            .or_insert_with(|| {
+                context
+                    .metadata
+                    .column_by_id(path.column_id())
+                    .and_then(|col| crate::sst::index::column::json_path_options(col).ok())
+                    .unwrap_or_default()
+            });
+
         recorded
             .get(&(path.column_id(), path.path()))
             .is_some_and(|index| {
                 index.created_indexes.contains(&kind.index_type())
                     && index.fulltext_bloom_version >= version
+                    && index
+                        .json_path_options
+                        .as_deref()
+                        .zip(options.get(path.path()))
+                        .is_some_and(|(saved, current)| {
+                            saved.data_type == current.data_type
+                                && match kind {
+                                    IndexKind::Fulltext => saved.fulltext == current.fulltext,
+                                    IndexKind::Bloom => saved.skipping == current.skipping,
+                                    _ => true,
+                                }
+                        })
             })
             || file
                 .json_path_index_skips

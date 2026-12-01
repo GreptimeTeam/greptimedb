@@ -829,7 +829,7 @@ impl MemtableSstWriter {
                         .as_ref()
                         .and_then(|meta| extract_primary_key_range(meta, &version.metadata));
                     file_metas.push(Self::new_file_meta(
-                        self.region_id,
+                        &version.metadata,
                         max_sequence,
                         sst_info,
                         partition_expr.clone(),
@@ -982,7 +982,7 @@ impl MemtableSstWriter {
     }
 
     fn new_file_meta(
-        region_id: RegionId,
+        metadata: &RegionMetadataRef,
         max_sequence: u64,
         sst_info: &SstInfo,
         partition_expr: Option<PartitionExpr>,
@@ -994,7 +994,7 @@ impl MemtableSstWriter {
             None => (None, None),
         };
         Ok(FileMeta {
-            region_id,
+            region_id: metadata.region_id,
             file_id: sst_info.file_id,
             time_range: sst_info.time_range,
             level: 0,
@@ -1003,7 +1003,7 @@ impl MemtableSstWriter {
             max_row_group_decoded_size: sst_info.max_row_group_decoded_size,
             json_path_index_skips: Vec::new(),
             available_indexes: sst_info.index_metadata.build_available_indexes(),
-            indexes: sst_info.index_metadata.build_indexes()?,
+            indexes: sst_info.index_metadata.build_region_indexes(metadata)?,
             index_file_size: sst_info.index_metadata.file_size,
             index_version: 0,
             num_rows: sst_info.num_rows as u64,

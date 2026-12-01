@@ -200,7 +200,9 @@ impl<'a> TargetWriter<'a> {
             max_row_group_decoded_size: info.max_row_group_decoded_size,
             json_path_index_skips: Vec::new(),
             available_indexes: info.index_metadata.build_available_indexes(),
-            indexes: info.index_metadata.build_indexes()?,
+            indexes: info
+                .index_metadata
+                .build_region_indexes(&self.target.metadata)?,
             index_file_size: info.index_metadata.file_size,
             index_version: 0,
             num_rows: info.num_rows as u64,

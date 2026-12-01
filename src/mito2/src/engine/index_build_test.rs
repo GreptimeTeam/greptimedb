@@ -1433,7 +1433,7 @@ async fn test_rebuilt_indexes_distinguish_nested_and_dotted_json_keys() {
         );
     }
 
-    columns[0].column_schema.set_inverted_index(true);
+    // Only the analyzer changes. No unrelated index should be needed to trigger a rebuild.
     columns[1]
         .column_schema
         .with_extension_type(&extension(FulltextAnalyzer::Chinese));
@@ -1497,7 +1497,10 @@ async fn test_rebuilt_indexes_distinguish_nested_and_dotted_json_keys() {
             .build(std::slice::from_ref(&filter))
             .unwrap()
             .unwrap();
-        let plan = applier.plan_for_sst(&source_metadata).unwrap().unwrap();
+        let plan = applier
+            .plan_for_sst(&source_metadata, Some(&after))
+            .unwrap()
+            .unwrap();
         let hits = applier
             .apply(
                 after.index_id(),

@@ -227,6 +227,29 @@ impl IndexOutput {
         kinds.into_iter().map(kind::IndexKind::index_type).collect()
     }
 
+    /// Attach the settings of the build to the successful path descriptors.
+    pub(crate) fn build_region_indexes(
+        &self,
+        region: &store_api::metadata::RegionMetadata,
+    ) -> Result<Vec<ColumnIndexMetadata>> {
+        let mut indexes = self.build_indexes()?;
+        for group in indexes.chunk_by_mut(|a, b| a.column_id == b.column_id) {
+            if group[0].json_path.is_none() {
+                continue;
+            }
+            let Some(column) = region.column_by_id(group[0].column_id) else {
+                continue;
+            };
+            let mut options = column::json_path_options(column)?;
+            for index in group {
+                if let Some(path) = &index.json_path {
+                    index.json_path_options = options.remove(path).map(Box::new);
+                }
+            }
+        }
+        Ok(indexes)
+    }
+
     /// Builds column metadata, rejecting values that cannot be represented on disk.
     pub fn build_indexes(&self) -> Result<Vec<ColumnIndexMetadata>> {
         let mut map = BTreeMap::new();
@@ -1150,7 +1173,7 @@ impl IndexBuildTask {
             skips = column::json_path_index_skips(
                 &self.target_region_metadata,
                 batch.schema().as_ref(),
-            )?;
+            );
             if !skips.is_empty() && skips != self.source.file_meta.json_path_index_skips {
                 let mut observed = self.source.file_meta.clone();
                 observed.json_path_index_skips = skips.clone();
@@ -1355,7 +1378,7 @@ impl IndexBuildTask {
 
         let mut updated = self.source.file_meta.clone();
         updated.available_indexes = index_output.build_available_indexes();
-        updated.indexes = index_output.build_indexes()?;
+        updated.indexes = index_output.build_region_indexes(&self.target_region_metadata)?;
         updated.index_file_size = index_output.file_size;
         updated.index_version = new_index_version;
         updated.json_path_index_skips = skips;
@@ -3096,6 +3119,35 @@ mod tests {
     }
 
     #[test]
+    fn test_published_json_path_options_round_trip() {
+        let expected: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../tests/compatibility/manifest/json_path_indexes/published-path.json"
+        ))
+        .unwrap();
+        let index: ColumnIndexMetadata = serde_json::from_value(expected.clone()).unwrap();
+        assert_eq!(
+            index.json_path_options.as_ref().unwrap().data_type,
+            datatypes::data_type::ConcreteDataType::int64_datatype()
+        );
+        assert_eq!(serde_json::to_value(&index).unwrap(), expected);
+        let file = FileMeta {
+            indexes: vec![index],
+            ..Default::default()
+        };
+        let path = IndexTarget::new_json_path(7, vec!["a".into(), "b".into()]).unwrap();
+        assert_eq!(
+            column::published_target_type(Some(&file), &path, IndexType::InvertedIndex, || None),
+            Some(datatypes::data_type::ConcreteDataType::int64_datatype())
+        );
+        assert_eq!(
+            column::published_target_type(Some(&file), &path, IndexType::BloomFilterIndex, || {
+                Some(datatypes::data_type::ConcreteDataType::int64_datatype())
+            }),
+            None
+        );
+    }
+
+    #[test]
     fn test_completed_entries_preserve_all_kinds_in_order() {
         use crate::sst::index::kind::{ExtensionIndexKind, IndexKind};
 
@@ -3184,12 +3236,14 @@ mod tests {
             vec![
                 ColumnIndexMetadata {
                     column_id: 2,
+                    json_path_options: None,
                     json_path: None,
                     created_indexes: expected_kinds.into(),
                     fulltext_bloom_version: FULLTEXT_BLOOM_VERSION,
                 },
                 ColumnIndexMetadata {
                     column_id: 3,
+                    json_path_options: None,
                     json_path: None,
                     created_indexes: vec![IndexType::FulltextIndex].into(),
                     fulltext_bloom_version: 0,
@@ -4405,6 +4459,7 @@ mod tests {
                 .indexes
                 .push(crate::sst::file::ColumnIndexMetadata {
                     column_id: metadata.column_metadatas[0].column_id,
+                    json_path_options: None,
                     json_path: None,
                     created_indexes: smallvec::smallvec![crate::sst::file::IndexType::HllIndex],
                     fulltext_bloom_version: 0,

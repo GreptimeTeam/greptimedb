@@ -531,6 +531,16 @@ pub enum JsonPathIndexSkipReason {
     },
 }
 
+/// Settings used to build a materialized JSON path's indexes.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct JsonPathIndexOptions {
+    pub data_type: datatypes::data_type::ConcreteDataType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fulltext: Option<datatypes::schema::FulltextOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipping: Option<datatypes::schema::SkippingIndexOptions>,
+}
+
 /// Metadata of indexes created for a specific column in an SST file.
 ///
 /// This structure tracks which index types have been successfully created for a column.
@@ -548,6 +558,9 @@ pub struct ColumnIndexMetadata {
     /// Path segments within the root JSON column. Absent for a whole-column index.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub json_path: Option<Vec<String>>,
+    /// Absent in older manifests and for whole-column indexes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub json_path_options: Option<Box<JsonPathIndexOptions>>,
     /// Index types successfully created for this column or path.
     pub created_indexes: IndexTypes,
     /// Version of the column's fulltext bloom index. `0` means not recorded: the column
@@ -2004,6 +2017,7 @@ mod tests {
                 column_id: 1,
                 created_indexes: SmallVec::from_iter([IndexType::FulltextIndex]),
                 fulltext_bloom_version,
+                json_path_options: None,
                 json_path: None,
             }],
             ..Default::default()

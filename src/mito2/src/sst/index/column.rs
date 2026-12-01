@@ -59,17 +59,72 @@ pub(crate) fn json_index_hints(
     Ok(current.metadata().json_settings().type_hints().to_vec())
 }
 
+pub(super) fn json_path_options(
+    column: &ColumnMetadata,
+) -> Result<std::collections::HashMap<Vec<String>, crate::sst::file::JsonPathIndexOptions>> {
+    let Some(extension) = json_extension(column)? else {
+        return Ok(Default::default());
+    };
+    Ok(extension
+        .metadata()
+        .json_settings()
+        .type_hints()
+        .iter()
+        .map(|hint| {
+            (
+                hint.path.clone(),
+                crate::sst::file::JsonPathIndexOptions {
+                    data_type: hint.data_type.clone(),
+                    fulltext: hint.fulltext_index.clone(),
+                    skipping: hint.skipping_index.clone(),
+                },
+            )
+        })
+        .collect())
+}
+
+/// Uses the published path descriptor for rebuilt SSTs and the footer for legacy SSTs.
+pub(super) fn published_target_type(
+    file: Option<&crate::sst::file::FileMeta>,
+    target: &IndexTarget,
+    kind: crate::sst::file::IndexType,
+    legacy: impl FnOnce() -> Option<datatypes::data_type::ConcreteDataType>,
+) -> Option<datatypes::data_type::ConcreteDataType> {
+    let (Some(file), IndexTarget::JsonPath(path)) = (file, target) else {
+        return legacy();
+    };
+    if file
+        .json_path_index_skips
+        .iter()
+        .any(|skip| skip.column_id == path.column_id() && skip.path == path.path())
+    {
+        return None;
+    }
+    if let Some(index) = file.indexes.iter().find(|index| {
+        index.column_id == path.column_id() && index.json_path.as_deref() == Some(path.path())
+    }) {
+        if !index.created_indexes.contains(&kind) {
+            return None;
+        }
+        if let Some(options) = &index.json_path_options {
+            return Some(options.data_type.clone());
+        }
+    }
+    legacy()
+}
+
 /// Determines physical limitations from the schema of a batch read without nested projection.
 pub(super) fn json_path_index_skips(
     metadata: &RegionMetadata,
     schema: &arrow_schema::Schema,
-) -> Result<Vec<JsonPathIndexSkip>> {
+) -> Vec<JsonPathIndexSkip> {
     let mut skips = Vec::new();
     for column in &metadata.column_metadatas {
         if !column.column_schema.data_type.is_json2() {
             continue;
         }
-        let Some(extension) = json_extension(column)? else {
+        // The planner already handles invalid hints according to the build mode.
+        let Ok(Some(extension)) = json_extension(column) else {
             continue;
         };
         for hint in extension.metadata().json_settings().type_hints() {
@@ -110,7 +165,7 @@ pub(super) fn json_path_index_skips(
             });
         }
     }
-    Ok(skips)
+    skips
 }
 
 /// A type mismatch is evidence only for the type requested when the SST was scanned.
@@ -417,7 +472,7 @@ mod tests {
             .into(),
         );
         let schema = Schema::new(vec![Field::new(&column.column_schema.name, root, true)]);
-        let skips = json_path_index_skips(&metadata, &schema).unwrap();
+        let skips = json_path_index_skips(&metadata, &schema);
         assert_eq!(skips.len(), 3);
         assert!(skips.iter().any(|s| s.path == path_hint("wrong_type").path
             && matches!(
