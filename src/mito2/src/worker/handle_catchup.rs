@@ -61,6 +61,14 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     /// under a local WAL, are dropped, while flushed rows stay in its SSTs. Only a catchup with
     /// `set_writable` promotes the region again. The replay of a remote WAL first waits until the
     /// entries the region acknowledged are durable.
+    ///
+    /// A catchup that makes such a region writable and names its source but no reported entry is a
+    /// takeover. `takeover` carries what the engine prepared for it (see [TakeoverPrepared]): the
+    /// manifest version it began from, when that read returned, the listed bound of the source's
+    /// WAL and the candidate lease id; or the error of the preparation, which the worker answers
+    /// after skipping the catchup of a region that is writable and awaits no Leader lease. The
+    /// takeover waits for a lease of its candidate before it hands the region over up to that
+    /// bound. For any other catchup `takeover` is None, and a takeover without it fails.
     pub(crate) async fn handle_catchup_request(
         &mut self,
         region_id: RegionId,
@@ -769,9 +777,10 @@ impl<S> RegionWorkerLoop<S> {
     }
 }
 
-/// Returns what the engine prepared for the takeover of `region`. Fails with the error of the
-/// preparation, if the engine prepared nothing, as for a catchup sent to the worker directly, and
-/// retryably if the region's choice to skip the WAL changed since, as the takeover then listed the
+/// Returns what the engine prepared for the takeover of `region`. `None` means the engine prepared
+/// nothing, as for a catchup sent to the worker directly, and fails with `InvalidRequest`;
+/// `Some(Err(e))` fails with the error of the preparation. Fails retryably with `RegionBusy` if the
+/// region's choice to skip the WAL changed since the preparation, as the takeover then listed the
 /// source's WAL or not by mistake.
 fn check_takeover(
     region: &MitoRegion,

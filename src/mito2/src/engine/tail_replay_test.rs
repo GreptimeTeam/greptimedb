@@ -4103,8 +4103,8 @@ async fn test_takeover_without_candidate_lease_fails_before_it_starts() {
 }
 
 /// Two takeovers of one region in a batch each take their own preparation: the one whose source
-/// can be listed takes the region over from it, and the other fails retryably, with its listing
-/// error or as the region is busy.
+/// can be listed takes the region over from it, and the other fails, with its listing error or as
+/// the region is busy.
 #[tokio::test]
 async fn test_batch_takeovers_of_one_region_keep_their_own_preparation() {
     let region = TestRegion::new("takeover-same-region", true, None).await;
@@ -4134,7 +4134,14 @@ async fn test_batch_takeovers_of_one_region_keep_their_own_preparation() {
         .filter_map(|(_, result)| result.as_ref().err())
         .collect::<Vec<_>>();
     assert_eq!(1, errors.len(), "{results:?}");
-    assert!(errors[0].retry_hint().is_retryable(), "{:?}", errors[0]);
+    assert!(
+        matches!(
+            errors[0].as_any().downcast_ref::<Error>(),
+            Some(Error::ListNodeWal { .. } | Error::RegionBusy { .. })
+        ),
+        "{:?}",
+        errors[0]
+    );
     assert!(
         region
             .engine
@@ -4654,10 +4661,10 @@ async fn test_takeover_of_writable_leader_skips_failed_preparation() {
     assert!(mito_region.is_writable());
 }
 
-/// A takeover whose source's WAL holds no object fails retryably, as that region's own result,
-/// before it hands anything over.
+/// A takeover whose source's WAL holds no object fails with the listing's status, as that region's
+/// own result, before it hands anything over.
 #[tokio::test]
-async fn test_takeover_of_empty_source_wal_fails_retryably() {
+async fn test_takeover_of_empty_source_wal_fails() {
     let region = TestRegion::new("takeover-empty-source", true, None).await;
     region.flush_and_demote().await;
     let mito_region = region.engine.get_region(region.region_id).unwrap();
@@ -4675,7 +4682,103 @@ async fn test_takeover_of_empty_source_wal_fails_retryably() {
         ),
         "{error:?}"
     );
-    assert!(error.retry_hint().is_retryable());
+    assert_eq!(StatusCode::InvalidArguments, error.status_code());
+    assert!(!error.retry_hint().is_retryable());
     assert!(mito_region.is_follower());
     assert_eq!(version, next_manifest_version(&mito_region).await);
+}
+
+/// A takeover whose listing of the source's WAL fails transiently fails with that listing's
+/// status and retry hint.
+#[tokio::test]
+async fn test_takeover_whose_source_listing_fails_transiently_is_retryable() {
+    let fail = Arc::new(AtomicBool::new(false));
+    let failing = fail.clone();
+    let layer = MockLayerBuilder::default()
+        .lister_factory(Arc::new(move |path, _args, inner| {
+            if is_remote_wal(path) && failing.load(Ordering::Relaxed) {
+                Box::new(FailingLister)
+            } else {
+                inner
+            }
+        }))
+        .build()
+        .unwrap();
+    let region =
+        TestRegion::with_wal_layer("takeover-listing-fails", true, None, Some(layer)).await;
+    region.flush_and_demote().await;
+    region.write_handed_over_remote_rows().await;
+    fail.store(true, Ordering::Relaxed);
+
+    let error = region
+        .take_over(takeover_request(Some(CANDIDATE_LEASE_ID)))
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(
+            error.as_any().downcast_ref::<Error>(),
+            Some(Error::ListNodeWal { .. })
+        ),
+        "{error:?}"
+    );
+    assert_eq!(StatusCode::StorageUnavailable, error.status_code());
+    assert!(error.retry_hint().is_retryable());
+}
+
+struct FailingLister;
+
+impl List for FailingLister {
+    async fn next(&mut self) -> MockResult<Option<ListEntry>> {
+        Err(MockError::new(ErrorKind::Unexpected, "listing failed").set_temporary())
+    }
+}
+
+/// A takeover fails retryably, committing nothing, when the region's manifest moves past the
+/// version it began from while it waits for its candidate lease.
+#[tokio::test]
+async fn test_takeover_whose_manifest_moves_during_the_wait_is_busy() {
+    let region = TestRegion::new("takeover-moved-during-wait", true, None).await;
+    region.flush_and_demote().await;
+    region.write_handed_over_remote_rows().await;
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+    let catchup = region.spawn_take_over(takeover_request(Some(CANDIDATE_LEASE_ID)));
+    region.wait_until_lease_waited().await;
+
+    let mut manager = mito_region.manifest_ctx.manifest_manager.write().await;
+    let version = manager.update(nop_action(), false).await.unwrap();
+    drop(manager);
+    region.record_lease(Some(CANDIDATE_LEASE_ID));
+    let error = tokio::time::timeout(TAKEOVER_TIMEOUT, catchup)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+
+    assert_eq!(StatusCode::RegionBusy, error.status_code(), "{error:?}");
+    assert!(mito_region.is_follower());
+    let stored = mito_region.manifest_ctx.latest_stored_version().await;
+    assert_eq!(version, stored.unwrap());
+}
+
+/// A takeover whose reopen fails, here as the newer manifest it reopens cannot be read, ends its
+/// catchup, so a Leader lease still makes the region writable.
+#[tokio::test]
+async fn test_takeover_whose_reopen_fails_leaves_region_promotable() {
+    let region = TestRegion::new("takeover-reopen-fails", true, None).await;
+    region.flush_and_demote().await;
+    region.write_handed_over_remote_rows().await;
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+    let version = next_manifest_version(&mito_region).await;
+    let store = region.env.get_object_store().unwrap();
+    publish_delta(&store, &region.region_dir(), version, b"corrupt".to_vec()).await;
+
+    region
+        .take_over(takeover_request(Some(CANDIDATE_LEASE_ID)))
+        .await
+        .unwrap_err();
+
+    assert!(!is_replaced(&region.engine, &mito_region));
+    region.promote_with_lease();
+    assert!(mito_region.is_writable());
 }

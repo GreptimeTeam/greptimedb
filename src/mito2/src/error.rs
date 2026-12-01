@@ -562,7 +562,8 @@ pub enum Error {
         node_id: u64,
         #[snafu(implicit)]
         location: Location,
-        source: BoxedError,
+        /// Shared by the takeovers of a batch whose source's WAL failed to list.
+        source: Arc<BoxedError>,
     },
 
     #[snafu(display("Failed to decode WAL entry, region_id: {}", region_id))]
@@ -1852,7 +1853,7 @@ impl ErrorExt for Error {
             | RegionLeaseNotReceived { .. }
             | CandidateLeaseNotReceived { .. }
             | UnacknowledgedWrite { .. } => StatusCode::RegionNotReady,
-            ListNodeWal { .. } => StatusCode::StorageUnavailable,
+            ListNodeWal { source, .. } => source.status_code(),
             RegionPendingTails { .. } => StatusCode::RegionNotReady,
             RemoteWalUnsupported { .. } => StatusCode::Unsupported,
             TailEntryMissing { .. } => StatusCode::StorageUnavailable,
@@ -1974,7 +1975,6 @@ impl ErrorExt for Error {
             | RegionStopped { .. }
             | RegionBusy { .. }
             | RegionPendingTails { .. }
-            | ListNodeWal { .. }
             | EndStaging { .. }
             | EndStagingPending { .. }
             | ManualCompactionAlreadyRunning { .. }
@@ -2000,6 +2000,7 @@ impl ErrorExt for Error {
             | HandoffWal { source, .. }
             | FetchManifests { source, .. }
             | External { source, .. } => source.retry_hint(),
+            ListNodeWal { source, .. } => source.retry_hint(),
 
             OpenRegion { source, .. }
             | LoadSstMeta { source, .. }

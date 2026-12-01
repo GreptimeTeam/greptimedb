@@ -231,10 +231,11 @@ impl GrantedLeases {
         }
     }
 
-    /// Waits until region `region_id` records the lease of a heartbeat sent after `after`, and
-    /// returns whether it carries `candidate_lease_id`; send times have millisecond precision. Fails
-    /// with the reason if `is_stopped` holds, or if the lease of this node, `node_lease`, expires
-    /// before such a lease is recorded.
+    /// Waits until region `region_id` records the lease of a heartbeat sent after `after`; send
+    /// times have millisecond precision. Returns `Ok(())` only if that lease carries
+    /// `candidate_lease_id`, and fails with the reason as soon as a lease sent after `after`
+    /// carries another candidate lease id or none. Also fails with the reason if `is_stopped`
+    /// holds, or if the lease of this node, `node_lease`, expires before such a lease is recorded.
     ///
     /// The wait has no bound of its own: every reply to a heartbeat sent after `after` records a
     /// lease of the region, or, once the migration ends, the metasrv closes the region, and a node

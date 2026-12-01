@@ -204,7 +204,10 @@ pub(crate) async fn hand_over<S: LogStore>(
     let handoff = wal.handoff(region_id, &region.provider, bound);
     let floor = match &candidate {
         // An abandoned hand-off leaves a raised sequence floor and a release record of the
-        // unchanged watermark, which only keep this node's later ids higher.
+        // unchanged watermark, which only keep this node's later ids higher. If the candidate wait
+        // fails, the log store may still persist them while the region's local history
+        // (`start_region_history`) is not registered; this attempt commits no handover, and a later
+        // successful hand-off registers the history.
         Some(candidate) => try_join!(handoff, candidate.wait(region))?.0,
         None => handoff.await?,
     };

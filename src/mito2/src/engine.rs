@@ -115,8 +115,7 @@ use std::time::{Duration, Instant};
 use api::region::RegionResponse;
 use async_trait::async_trait;
 use common_base::Plugins;
-use common_error::ext::{BoxedError, ErrorExt, PlainError};
-use common_error::status_code::StatusCode;
+use common_error::ext::BoxedError;
 use common_meta::error::UnexpectedSnafu;
 use common_meta::key::SchemaMetadataManagerRef;
 use common_recordbatch::filter::MetadataFilter;
@@ -131,7 +130,7 @@ use futures::future::{self, join_all, try_join_all};
 use futures::stream::{self, Stream, StreamExt};
 use object_store::manager::ObjectStoreManagerRef;
 use region_hook::RegionHookRef;
-use snafu::{IntoError, OptionExt, ResultExt, ensure};
+use snafu::{OptionExt, ResultExt, ensure};
 use store_api::ManifestVersion;
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::compaction_task::{self, CompactionTaskEntry};
@@ -1224,8 +1223,8 @@ impl EngineInner {
         // A heartbeat sent from now on is after every version read.
         self.heartbeat_request.notify_one();
 
-        // The bound of each source's WAL, or the message and status of the failed listing.
-        let mut bounds: HashMap<u64, std::result::Result<Option<EntryId>, (String, StatusCode)>> =
+        // The bound of each source's WAL, or the error of its listing.
+        let mut bounds: HashMap<u64, std::result::Result<Option<EntryId>, Arc<BoxedError>>> =
             HashMap::new();
         for ((position, region, node_id, candidate_lease_id), (version, read_at)) in
             takeovers.into_iter().zip(versions)
@@ -1243,15 +1242,12 @@ impl EngineInner {
                                 .wal_raw_entry_reader()?
                                 .list_upper_bound(node_id, region_id)
                                 .await
-                                .map_err(|e| (e.output_msg(), e.status_code()));
+                                .map_err(Arc::new);
                             bounds.insert(node_id, bound.clone());
                             bound
                         }
                     };
-                    let bound = bound.map_err(|(msg, status)| {
-                        ListNodeWalSnafu { region_id, node_id }
-                            .into_error(BoxedError::new(PlainError::new(msg, status)))
-                    })?;
+                    let bound = bound.context(ListNodeWalSnafu { region_id, node_id })?;
                     Some(bound.context(RemoteWalUnsupportedSnafu { region_id, node_id })?)
                 };
                 Ok(TakeoverPrepared {
