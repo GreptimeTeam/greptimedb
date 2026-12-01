@@ -235,9 +235,6 @@ pub(crate) async fn standalone() -> Arc<dyn MockInstance> {
     Arc::new(instance)
 }
 
-/// The admin token the rollup cache of an end-to-end test is configured with.
-pub(crate) const ROLLUP_CACHE_RESET_TOKEN: &str = "rollup-cache-e2e-token";
-
 /// The rollup cache options an end-to-end test runs with.
 ///
 /// The cache is read-through, so nothing has to run for it between requests and
@@ -254,7 +251,6 @@ pub(crate) fn rollup_cache_options() -> RollupCacheOptions {
         chunk: Duration::from_secs(300),
         tail: Duration::from_secs(600),
         ttl: Duration::from_secs(3_600),
-        reset_token: Some(ROLLUP_CACHE_RESET_TOKEN.to_string()),
     }
 }
 
