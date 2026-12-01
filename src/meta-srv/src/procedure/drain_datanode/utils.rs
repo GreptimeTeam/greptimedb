@@ -28,11 +28,11 @@ use crate::metasrv::SelectorContext;
 use crate::procedure::drain_datanode::Context;
 use crate::selector::common;
 
-/// Returns true if `node_id` still leads `region_id`.
+/// Returns true if `node_id` still hosts `region_id`.
 ///
 /// The table route is authoritative, so a region that is not listed anymore is reported as
-/// not led by the datanode.
-pub(crate) async fn leads_region(
+/// not hosted by the datanode.
+pub(crate) async fn hosts_region(
     table_metadata_manager: &TableMetadataManagerRef,
     node_id: DatanodeId,
     region_id: RegionId,
@@ -57,7 +57,13 @@ pub(crate) async fn leads_region(
         return Ok(false);
     };
 
-    Ok(region_route.leader_peer.as_ref().map(|peer| peer.id) == Some(node_id))
+    Ok(
+        region_route.leader_peer.as_ref().map(|peer| peer.id) == Some(node_id)
+            || region_route
+                .follower_peers
+                .iter()
+                .any(|peer| peer.id == node_id),
+    )
 }
 
 /// Returns an error if the drain exceeded its deadline.
@@ -80,13 +86,13 @@ pub(crate) fn ensure_drain_deadline(ctx: &Context) -> Result<()> {
 /// Returns the pinned target when the procedure has one, otherwise the schedulable
 /// datanode with the smallest peer id. Candidates come from the
 /// peer discovery, so the returned peer carries its address and was not marked
-/// unschedulable; the drained datanode and the existing followers are excluded.
+/// unschedulable; the drained datanode and the existing replicas are excluded.
 pub(crate) async fn select_migration_target(
     selector_ctx: &SelectorContext,
     node_id: DatanodeId,
     target_node_id: Option<DatanodeId>,
     region_id: RegionId,
-    follower_peers: &[Peer],
+    replica_peers: &[Peer],
 ) -> Result<Peer> {
     let target = common::active_schedulable_datanodes(selector_ctx, None)
         .await?
@@ -94,7 +100,7 @@ pub(crate) async fn select_migration_target(
         .map(|datanode| datanode.peer)
         .filter(|peer| peer.id != node_id)
         .filter(|peer| target_node_id.is_none_or(|target| peer.id == target))
-        .filter(|peer| !follower_peers.iter().any(|follower| follower.id == peer.id))
+        .filter(|peer| !replica_peers.iter().any(|replica| replica.id == peer.id))
         .min_by_key(|peer| peer.id);
 
     match target {

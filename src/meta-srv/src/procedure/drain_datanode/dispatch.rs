@@ -29,6 +29,7 @@ use crate::procedure::drain_datanode::cursor::DrainDatanodeCursor;
 use crate::procedure::drain_datanode::{
     Context, DrainDatanodeStrategy, State, SubprocedureMeta, utils,
 };
+use crate::procedure::region_migration::RegionMigrationProcedureTask;
 use crate::procedure::region_migration::utils::RegionMigrationTaskBatch;
 
 /// Submits the cursor's prepared batches as detached children and collects their results.
@@ -38,6 +39,9 @@ pub(crate) struct Dispatch {
     /// Prepared batches retained until all children have been built successfully.
     #[serde(skip)]
     pub(crate) batches: Vec<RegionMigrationTaskBatch>,
+    /// Individual follower migrations selected by the cursor.
+    #[serde(skip)]
+    pub(crate) follower_tasks: Vec<RegionMigrationProcedureTask>,
     /// Dispatched children whose results have not been collected yet.
     #[serde(skip)]
     inflight_subprocedures: Vec<SubprocedureMeta>,
@@ -48,8 +52,15 @@ impl Dispatch {
     pub(crate) fn new(batches: Vec<RegionMigrationTaskBatch>) -> Self {
         Self {
             batches,
+            follower_tasks: vec![],
             inflight_subprocedures: vec![],
         }
+    }
+
+    /// Adds follower migrations without mixing them into leader batches.
+    pub(crate) fn with_followers(mut self, tasks: Vec<RegionMigrationProcedureTask>) -> Self {
+        self.follower_tasks = tasks;
+        self
     }
 
     /// Waits for every migration in the batch before applying the drain strategy.
@@ -94,7 +105,7 @@ impl Dispatch {
         let mut failed_regions = Vec::new();
         for region_id in failed {
             // A concurrent failover may have achieved the goal despite the child failure.
-            if utils::leads_region(&ctx.table_metadata_manager, node_id, region_id).await? {
+            if utils::hosts_region(&ctx.table_metadata_manager, node_id, region_id).await? {
                 failed_regions.push(region_id);
             } else {
                 migrated.push(region_id);
@@ -133,7 +144,7 @@ impl Dispatch {
             if ctx.region_migration_manager.tracker().contains(region_id) {
                 continue;
             }
-            if utils::leads_region(
+            if utils::hosts_region(
                 &ctx.table_metadata_manager,
                 ctx.persistent_ctx.node_id,
                 region_id,
@@ -157,18 +168,18 @@ impl Dispatch {
         let mut inflight = Vec::new();
         let mut targets = Vec::new();
         let mut failures = Vec::new();
+        let submission_context = match procedure_ctx.event_context.clone() {
+            Some(event_context) => SubmissionContext::from_event_context(event_context),
+            None => SubmissionContext::default(),
+        };
         // Keep the prepared batches until construction succeeds, so retries do not
         // consume work from the metadata cursor twice.
         for task in self.batches.clone() {
             let target_node_id = task.to_peer.id;
             let region_ids = task.region_ids.clone();
-            let submission_context = match procedure_ctx.event_context.clone() {
-                Some(event_context) => SubmissionContext::from_event_context(event_context),
-                None => SubmissionContext::default(),
-            };
             match ctx
                 .region_migration_manager
-                .build_batch_procedure(submission_context, task)
+                .build_batch_procedure(submission_context.clone(), task)
                 .await
             {
                 Ok(batch) => {
@@ -210,11 +221,40 @@ impl Dispatch {
                 }
             }
         }
+        for task in self.follower_tasks.clone() {
+            let region_id = task.region_id;
+            let target_node_id = task.to_peer.id;
+            match ctx
+                .region_migration_manager
+                .build_subprocedure(submission_context.clone(), task)
+                .await
+            {
+                Ok(Some(child)) => {
+                    targets.push((target_node_id, 1));
+                    inflight.push(SubprocedureMeta {
+                        region_ids: vec![region_id],
+                        procedure_id: child.id,
+                    });
+                    children.push(child);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    let failed = Self::collect_failed_regions(ctx, &[region_id]).await?;
+                    if !failed.is_empty() {
+                        if ctx.persistent_ctx.strategy == DrainDatanodeStrategy::FailFast {
+                            return Err(e);
+                        }
+                        failures.push((e, failed));
+                    }
+                }
+            }
+        }
         // Reconciliation can fail; publish failures only after every batch is checked.
         for (error, regions) in failures {
             ctx.handle_migration_error(error, &regions)?;
         }
         self.batches.clear();
+        self.follower_tasks.clear();
         self.inflight_subprocedures = inflight;
         for (target, count) in targets {
             METRIC_META_REGION_MIGRATION_DATANODES
@@ -255,6 +295,7 @@ impl State for Dispatch {
         Ok((
             Box::new(Self {
                 batches: vec![],
+                follower_tasks: vec![],
                 inflight_subprocedures: std::mem::take(&mut self.inflight_subprocedures),
             }),
             Status::Suspended {
@@ -303,6 +344,63 @@ mod tests {
     };
     use crate::procedure::region_migration::test_util::TestingEnv;
     use crate::procedure::region_migration::utils::RegionMigrationTaskBatch;
+
+    #[tokio::test]
+    async fn test_drain_mixed_roles_builds_detached_children() {
+        let env = TestEnv::new().await.with_follower_migration();
+        let leader = RegionId::new(1024, 1);
+        let follower = RegionId::new(1024, 2);
+        env.create_table(vec![
+            leader_region(leader, 1),
+            follower_region(follower, 2, 1),
+        ])
+        .await;
+        let mut ctx = env.context(new_persistent_context(
+            None,
+            DrainDatanodeStrategy::FailFast,
+        ));
+        let procedure_ctx = TestingEnv::procedure_context();
+        let (mut dispatch, _) = DrainDatanodeCursor::default()
+            .next(&mut ctx, &procedure_ctx)
+            .await
+            .unwrap();
+        let (mut waiting, status) = dispatch.next(&mut ctx, &procedure_ctx).await.unwrap();
+        let Status::Suspended {
+            subprocedures,
+            recovery,
+            ..
+        } = status
+        else {
+            panic!("expected children")
+        };
+        assert_eq!(SubprocedureRecovery::Detach, recovery);
+        assert_eq!(2, subprocedures.len());
+        assert!(
+            subprocedures
+                .iter()
+                .any(|p| p.procedure.type_name() == "test-follower-migration")
+        );
+        for region in [leader, follower] {
+            assert!(env.region_migration_manager.tracker().contains(region));
+        }
+        let procedure_ctx = procedure_context_with_receivers(
+            subprocedures
+                .iter()
+                .map(|p| {
+                    (
+                        p.id,
+                        procedure_state_receiver(ProcedureState::Done { output: None }),
+                    )
+                })
+                .collect(),
+        );
+        drop(subprocedures);
+        waiting.next(&mut ctx, &procedure_ctx).await.unwrap();
+        assert_eq!(2, ctx.volatile_ctx.migrated);
+        for region in [leader, follower] {
+            assert!(!env.region_migration_manager.tracker().contains(region));
+        }
+    }
 
     #[tokio::test]
     async fn test_drain_datanode_dispatch_transitions_to_cursor() {
@@ -807,10 +905,15 @@ mod tests {
             let pending = RegionId::new(1024, 1);
             let moved = RegionId::new(1024, 2);
             let removed = RegionId::new(2048, 1);
-            env.create_table(vec![leader_region(pending, 1), leader_region(moved, 2)])
-                .await;
+            let follower = RegionId::new(1024, 3);
+            env.create_table(vec![
+                leader_region(pending, 1),
+                leader_region(moved, 2),
+                follower_region(follower, 2, 1),
+            ])
+            .await;
             let mut ctx = env.context(new_persistent_context(Some(2), strategy));
-            let regions = vec![pending, moved, removed];
+            let regions = vec![pending, moved, removed, follower];
 
             let procedure_id = ProcedureId::random();
             let mut dispatch = Dispatch::new(vec![]);
@@ -832,10 +935,10 @@ mod tests {
                 else {
                     panic!("unexpected error");
                 };
-                assert_eq!(vec![pending], failed_regions);
+                assert_eq!(vec![pending, follower], failed_regions);
             } else {
                 result.unwrap();
-                assert_eq!(vec![pending], ctx.volatile_ctx.failed_regions);
+                assert_eq!(vec![pending, follower], ctx.volatile_ctx.failed_regions);
             }
             assert_eq!(2, ctx.volatile_ctx.migrated);
             assert!(dispatch.inflight_subprocedures.is_empty());

@@ -25,7 +25,7 @@ use common_meta::key::table_route::TableRouteValue;
 use common_meta::peer::Peer;
 use common_meta::rpc::router::RegionRoute;
 use common_procedure::{
-    Procedure, ProcedureContext, ProcedureId, ProcedureManagerRef, ProcedureWithId, watcher,
+    ProcedureContext, ProcedureId, ProcedureManagerRef, ProcedureWithId, watcher,
 };
 use common_telemetry::{error, info, warn};
 use serde::{Deserialize, Serialize};
@@ -122,41 +122,22 @@ pub struct RegionMigrationProcedureTask {
     pub trigger_reason: RegionMigrationTriggerReason,
 }
 
-/// Builds a follower migration procedure supplied by a plugin.
+/// Builds follower migrations using caller-selected datanodes.
 ///
-/// The implementation owns the running-procedure guard and must register its loader
-/// before procedure recovery. Node selection remains the caller's responsibility.
-#[derive(Clone)]
-pub struct RegionFollowerMigrationProcedureFactory {
-    build: Arc<
-        dyn Fn(
-                RegionMigrationProcedureTask,
-                TableName,
-                RegionMigrationProcedureGuard,
-            ) -> Box<dyn Procedure>
-            + Send
-            + Sync,
-    >,
+/// Implementations acquire a guard from the shared migration tracker and retain it
+/// in the procedure through execution and rollback. Recovery loaders must acquire
+/// the same guard and be registered before procedure recovery.
+#[async_trait::async_trait]
+pub trait RegionFollowerMigrationFactory: Send + Sync {
+    /// Builds a procedure without submitting it; the caller owns its scheduling.
+    async fn build(
+        &self,
+        context: ProcedureContext,
+        task: RegionMigrationProcedureTask,
+    ) -> Result<ProcedureWithId>;
 }
 
-impl RegionFollowerMigrationProcedureFactory {
-    /// Creates a factory from the plugin's procedure constructor.
-    pub fn new<F>(build: F) -> Self
-    where
-        F: Fn(
-                RegionMigrationProcedureTask,
-                TableName,
-                RegionMigrationProcedureGuard,
-            ) -> Box<dyn Procedure>
-            + Send
-            + Sync
-            + 'static,
-    {
-        Self {
-            build: Arc::new(build),
-        }
-    }
-}
+pub type RegionFollowerMigrationFactoryRef = Arc<dyn RegionFollowerMigrationFactory>;
 
 /// The reason why the region migration procedure is triggered.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::Display)]
@@ -248,6 +229,13 @@ impl RegionMigrationManager {
     pub(crate) fn with_plugins(mut self, plugins: Plugins) -> Self {
         self.plugins = plugins;
         self
+    }
+
+    /// Returns whether follower migration is available to RPC and drain callers.
+    pub(crate) fn supports_follower_migration(&self) -> bool {
+        self.plugins
+            .get::<RegionFollowerMigrationFactoryRef>()
+            .is_some()
     }
 
     /// Returns the [`RegionMigrationProcedureTracker`].
@@ -601,15 +589,14 @@ impl RegionMigrationManager {
     pub async fn build_subprocedure(
         &self,
         procedure_context: ProcedureContext,
-        mut task: RegionMigrationProcedureTask,
+        task: RegionMigrationProcedureTask,
     ) -> Result<Option<ProcedureWithId>> {
-        let Some(guard) = self.insert_running_procedure(&task) else {
-            return error::MigrationRunningSnafu {
+        ensure!(
+            !self.tracker.contains(task.region_id),
+            error::MigrationRunningSnafu {
                 region_id: task.region_id,
             }
-            .fail();
-        };
-
+        );
         self.verify_task(&task)?;
 
         let region_id = task.region_id;
@@ -630,10 +617,7 @@ impl RegionMigrationManager {
             .iter()
             .any(|peer| peer.id == task.from_peer.id)
         {
-            let Some(factory) = self
-                .plugins
-                .get::<RegionFollowerMigrationProcedureFactory>()
-            else {
+            let Some(factory) = self.plugins.get::<RegionFollowerMigrationFactoryRef>() else {
                 return Ok(None);
             };
             ensure!(
@@ -646,14 +630,30 @@ impl RegionMigrationManager {
                     err_msg: "The destination already hosts a replica of the region",
                 }
             );
-            let table_name = self.retrieve_table_info(region_id).await?.table_name();
-            let procedure = (factory.build)(task, table_name, guard);
-            return Ok(Some(
-                ProcedureWithId::with_random_id(procedure).with_context(procedure_context),
-            ));
+            return factory.build(procedure_context, task).await.map(Some);
         }
 
-        if self.has_migrated(&region_route, &task)? {
+        self.build_leader_subprocedure(procedure_context, task, &region_route)
+            .await
+            .map(Some)
+    }
+
+    /// Builds a leader migration after the source-role dispatch.
+    async fn build_leader_subprocedure(
+        &self,
+        procedure_context: ProcedureContext,
+        mut task: RegionMigrationProcedureTask,
+        region_route: &RegionRoute,
+    ) -> Result<ProcedureWithId> {
+        let Some(guard) = self.insert_running_procedure(&task) else {
+            return error::MigrationRunningSnafu {
+                region_id: task.region_id,
+            }
+            .fail();
+        };
+
+        let region_id = task.region_id;
+        if self.has_migrated(region_route, &task)? {
             info!("Skipping region migration task: {task}");
             return error::RegionMigratedSnafu {
                 region_id,
@@ -662,8 +662,8 @@ impl RegionMigrationManager {
             .fail();
         }
 
-        self.verify_region_leader_peer(&region_route, &mut task)?;
-        self.verify_region_follower_peers(&region_route, &task)?;
+        self.verify_region_leader_peer(region_route, &mut task)?;
+        self.verify_region_follower_peers(region_route, &task)?;
         let table_info = self.retrieve_table_info(region_id).await?;
         let TableName {
             catalog_name,
@@ -691,7 +691,7 @@ impl RegionMigrationManager {
         );
         let procedure_with_id =
             ProcedureWithId::with_random_id(Box::new(procedure)).with_context(procedure_context);
-        Ok(Some(procedure_with_id))
+        Ok(procedure_with_id)
     }
 
     /// Submits a new region migration procedure.
@@ -753,30 +753,9 @@ mod test {
     use tokio::sync::Notify;
 
     use super::*;
-    use crate::procedure::region_migration::test_util::{TestingEnv, new_persistent_context};
-
-    struct TestFollowerMigration {
-        _guard: RegionMigrationProcedureGuard,
-    }
-
-    #[async_trait::async_trait]
-    impl Procedure for TestFollowerMigration {
-        fn type_name(&self) -> &str {
-            "test-follower-migration"
-        }
-        async fn execute(
-            &mut self,
-            _: &common_procedure::Context,
-        ) -> common_procedure::Result<common_procedure::Status> {
-            Ok(common_procedure::Status::done())
-        }
-        fn dump(&self) -> common_procedure::Result<String> {
-            Ok("{}".into())
-        }
-        fn lock_key(&self) -> common_procedure::LockKey {
-            common_procedure::LockKey::new(vec![])
-        }
-    }
+    use crate::procedure::region_migration::test_util::{
+        TestFollowerMigrationFactory, TestingEnv, new_persistent_context,
+    };
 
     #[tokio::test]
     async fn test_follower_migration_plugin_dispatch() {
@@ -799,14 +778,9 @@ mod test {
                     .with_plugins(plugins.clone());
             // Register after manager construction, as enterprise initialization does.
             if installed {
-                plugins.insert(RegionFollowerMigrationProcedureFactory::new(
-                    move |task, table_name, guard| {
-                        assert_eq!(region_id, task.region_id);
-                        assert_eq!(2, task.from_peer.id);
-                        assert_eq!(3, task.to_peer.id);
-                        assert_eq!(Duration::from_secs(30), task.timeout);
-                        assert_eq!("greptime", table_name.catalog_name);
-                        Box::new(TestFollowerMigration { _guard: guard })
+                plugins.insert::<RegionFollowerMigrationFactoryRef>(Arc::new(
+                    TestFollowerMigrationFactory {
+                        tracker: manager.tracker().clone(),
                     },
                 ));
             }
@@ -817,13 +791,20 @@ mod test {
                 Duration::from_secs(30),
                 RegionMigrationTriggerReason::Manual,
             );
+            let context = ProcedureContext {
+                actor: Some("test-user".into()),
+                event_context: Some(PersistentEventContext::new(
+                    task.trigger_reason.to_trigger_reason(),
+                )),
+            };
             let procedure = manager
-                .build_subprocedure(ProcedureContext::default(), task.clone())
+                .build_subprocedure(context.clone(), task.clone())
                 .await
                 .unwrap();
             assert_eq!(installed, procedure.is_some());
             assert_eq!(installed, manager.tracker.contains(region_id));
             if let Some(procedure) = &procedure {
+                assert_eq!(context, procedure.context);
                 assert_eq!("test-follower-migration", procedure.procedure.type_name());
                 assert_matches!(
                     manager
@@ -838,12 +819,87 @@ mod test {
     }
 
     #[tokio::test]
+    async fn test_submit_follower_migration() {
+        for installed in [false, true] {
+            let env = TestingEnv::new();
+            let plugins = Plugins::default();
+            let region_id = RegionId::new(1024, 1);
+            env.create_physical_table_metadata(
+                new_test_table_info(1024),
+                vec![RegionRoute {
+                    region: Region::new_test(region_id),
+                    leader_peer: Some(Peer::empty(1)),
+                    follower_peers: vec![Peer::empty(2)],
+                    ..Default::default()
+                }],
+            )
+            .await;
+            let manager =
+                RegionMigrationManager::new(env.procedure_manager().clone(), env.context_factory())
+                    .with_plugins(plugins.clone());
+            if installed {
+                plugins.insert::<RegionFollowerMigrationFactoryRef>(Arc::new(
+                    TestFollowerMigrationFactory {
+                        tracker: manager.tracker().clone(),
+                    },
+                ));
+            }
+            let task = RegionMigrationProcedureTask::new(
+                region_id,
+                Peer::empty(2),
+                Peer::empty(3),
+                Duration::from_secs(30),
+                RegionMigrationTriggerReason::Manual,
+            );
+            // Failed submission must release the factory-acquired guard.
+            let result = manager
+                .submit_procedure(ProcedureContext::default(), task.clone())
+                .await;
+            if installed {
+                assert_matches!(result, Err(error::Error::SubmitProcedure { .. }));
+            } else {
+                assert!(result.unwrap().is_none());
+            }
+            assert!(!manager.tracker().contains(region_id));
+            env.procedure_manager().start().await.unwrap();
+            let id = manager
+                .submit_procedure(ProcedureContext::default(), task)
+                .await
+                .unwrap();
+            assert_eq!(installed, id.is_some());
+            if let Some(id) = id {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let state = env
+                            .procedure_manager()
+                            .procedure_state(id)
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        if state.is_done() {
+                            break;
+                        }
+                        assert!(!state.is_failed());
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+            env.procedure_manager().stop().await.unwrap();
+            assert!(!manager.tracker().contains(region_id));
+        }
+    }
+
+    #[tokio::test]
     async fn test_follower_migration_rejects_existing_replica() {
         let env = TestingEnv::new();
         let plugins = Plugins::default();
-        plugins.insert(RegionFollowerMigrationProcedureFactory::new(|_, _, _| {
-            panic!("must reject before constructing procedure")
-        }));
+        plugins.insert::<RegionFollowerMigrationFactoryRef>(Arc::new(
+            TestFollowerMigrationFactory {
+                tracker: RegionMigrationProcedureTracker::default(),
+            },
+        ));
         let manager =
             RegionMigrationManager::new(env.procedure_manager().clone(), env.context_factory())
                 .with_plugins(plugins);

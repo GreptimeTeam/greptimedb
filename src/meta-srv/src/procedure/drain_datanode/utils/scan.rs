@@ -49,6 +49,7 @@ pub(crate) struct RegionScan {
     produced_group: bool,
     /// Number of source-node followers encountered in this scan.
     follower_count: usize,
+    include_followers: bool,
 }
 
 impl fmt::Debug for RegionScan {
@@ -78,7 +79,14 @@ impl RegionScan {
             exhausted: false,
             produced_group: false,
             follower_count: 0,
+            include_followers: false,
         }
+    }
+
+    /// Includes individual follower migrations when a plugin is installed.
+    pub(crate) fn with_followers(mut self, include: bool) -> Self {
+        self.include_followers = include;
+        self
     }
 
     /// Returns whether this scan has emitted any group, including previous calls.
@@ -137,6 +145,9 @@ impl RegionScan {
                 .any(|peer| peer.id == self.node_id)
             {
                 self.follower_count += 1;
+                if self.include_followers && !should_skip(route.region.id) {
+                    return Some(vec![route.region.id]);
+                }
             }
             if route.leader_peer.as_ref().map(|peer| peer.id) != Some(self.node_id)
                 || should_skip(route.region.id)

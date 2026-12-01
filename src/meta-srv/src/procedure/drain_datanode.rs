@@ -48,9 +48,9 @@ use crate::procedure::drain_datanode::manager::{
 };
 use crate::procedure::region_migration::manager::RegionMigrationManagerRef;
 
-/// The default number of leader regions migrated concurrently.
+/// The default number of regions migrated concurrently.
 pub const DEFAULT_PARALLELISM: usize = 4;
-/// The maximum number of leader regions migrated concurrently.
+/// The maximum number of regions migrated concurrently.
 pub const MAX_PARALLELISM: usize = 32;
 /// The default budget of the whole drain.
 pub const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(20 * 60);
@@ -77,9 +77,9 @@ pub enum DrainDatanodeStrategy {
 pub struct PersistentContext {
     /// The datanode to drain.
     pub node_id: DatanodeId,
-    /// The pinned destination of leader regions. Resolved by the selector when `None`.
+    /// The pinned destination of regions. Resolved by the selector when `None`.
     pub target_node_id: Option<DatanodeId>,
-    /// The number of leader regions migrated concurrently.
+    /// The number of regions migrated concurrently.
     pub parallelism: usize,
     /// The error handling strategy.
     pub strategy: DrainDatanodeStrategy,
@@ -121,9 +121,9 @@ pub struct VolatileContext {
 pub struct DrainDatanodeProcedureTask {
     /// The datanode to drain.
     pub node_id: DatanodeId,
-    /// The pinned destination of leader regions. Resolved by the selector when `None`.
+    /// The pinned destination of regions. Resolved by the selector when `None`.
     pub target_node_id: Option<DatanodeId>,
-    /// The number of leader regions migrated concurrently.
+    /// The number of regions migrated concurrently.
     pub parallelism: usize,
     /// The error handling strategy.
     pub strategy: DrainDatanodeStrategy,
@@ -143,7 +143,7 @@ pub struct Context {
     pub node_scheduling_manager: NodeSchedulingManagerRef,
     /// The region migration manager, used to build migration sub-procedures.
     pub region_migration_manager: RegionMigrationManagerRef,
-    /// The selector context, used to resolve the destination of a leader region.
+    /// The selector context, used to resolve the destination of a region.
     pub selector_ctx: SelectorContext,
 }
 
@@ -229,7 +229,8 @@ pub(crate) trait State: Sync + Send + Debug {
 /// [`RegionMigrationProcedure`](crate::procedure::region_migration::RegionMigrationProcedure)
 /// sub-procedures, and rescans for regions that still need a new migration. Migrations
 /// already registered in the tracker continue independently and may outlive this
-/// procedure. Follower regions are counted but not removed yet.
+/// procedure. When a follower migration plugin is installed, followers migrate as
+/// individual sub-procedures; otherwise they are only counted.
 pub(crate) struct DrainDatanodeProcedure {
     state: Box<dyn State>,
     context: Context,
@@ -711,7 +712,7 @@ mod tests {
         );
         for &region_id in &region_ids {
             assert!(
-                !crate::procedure::drain_datanode::utils::leads_region(
+                !crate::procedure::drain_datanode::utils::hosts_region(
                     &env.table_metadata_manager,
                     1,
                     region_id,

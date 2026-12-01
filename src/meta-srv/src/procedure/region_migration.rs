@@ -54,7 +54,7 @@ use common_procedure::{
 };
 use common_telemetry::{debug, error, info};
 pub use manager::{
-    RegionFollowerMigrationProcedureFactory, RegionMigrationManagerRef,
+    RegionFollowerMigrationFactory, RegionFollowerMigrationFactoryRef, RegionMigrationManagerRef,
     RegionMigrationProcedureGuard, RegionMigrationProcedureTask, RegionMigrationProcedureTracker,
     RegionMigrationTriggerReason,
 };

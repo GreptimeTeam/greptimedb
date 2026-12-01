@@ -57,7 +57,7 @@ impl State for DrainDatanodeEnd {
         }
 
         info!(
-            "Drained datanode {}, migrated leader regions: {}, follower regions left: {}",
+            "Drained datanode {}, migrated regions: {}, follower regions left: {}",
             node_id, migrated, follower_regions
         );
 
