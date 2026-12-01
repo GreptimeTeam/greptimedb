@@ -90,6 +90,9 @@ impl MetasrvInstance {
             .with_metrics_handler(MetricsHandler)
             .with_greptime_config_options(opts.to_toml().context(error::TomlFormatSnafu)?);
         builder = builder.with_extra_router(extra_routers);
+        if let Some(provider) = plugins.get::<auth::UserProviderRef>() {
+            builder = builder.with_user_provider(provider);
+        }
 
         // put metasrv into plugins for later use
         plugins.insert::<Arc<Metasrv>>(metasrv.clone());

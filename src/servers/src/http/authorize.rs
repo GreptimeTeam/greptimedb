@@ -221,6 +221,67 @@ pub async fn check_http_auth(
     }
 }
 
+/// Authenticates a cluster administration request independently of database access.
+/// No provider preserves the unauthenticated deployment mode.
+pub async fn inner_admin_auth<B>(
+    user_provider: Option<UserProviderRef>,
+    mut req: Request<B>,
+) -> std::result::Result<Request<B>, Response> {
+    let Some(provider) = user_provider else {
+        return Ok(req);
+    };
+    let user = if let Some(token) = extract_bearer_token(&req) {
+        // Admin operations have no database target. Never let a caller-selected
+        // catalog change the identity used for cluster administration.
+        provider
+            .authenticate_bearer_token(token, common_catalog::consts::DEFAULT_CATALOG_NAME)
+            .await
+    } else {
+        let (username, password) = match auth_header(&req) {
+            Ok(AuthScheme::Basic(username, password)) => (username, password),
+            Err(err) => return Err(err_response(err)),
+        };
+        provider
+            .authenticate(
+                auth::Identity::UserId(&username, None),
+                auth::Password::PlainText(password),
+            )
+            .await
+    }
+    .map_err(err_response)?;
+
+    if !user.is_admin() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            ErrorResponse::from_error_message(
+                common_error::status_code::StatusCode::PermissionDenied,
+                "Administrator privileges are required".to_string(),
+            ),
+        )
+            .into_response());
+    }
+    let query_ctx = req
+        .extensions()
+        .get::<QueryContext>()
+        .cloned()
+        .unwrap_or_else(|| QueryContextBuilder::default().build());
+    query_ctx.set_current_user(user);
+    req.extensions_mut().insert(query_ctx);
+    Ok(req)
+}
+
+/// Admin-only middleware, applied at the route boundary without a path allowlist.
+pub async fn check_admin_auth(
+    State(auth_state): State<AuthState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    match inner_admin_auth(auth_state.user_provider, req).await {
+        Ok(req) => next.run(req).await,
+        Err(resp) => resp,
+    }
+}
+
 /// HEC-shaped auth error (`{"text","code"}`) so Splunk clients can branch on `code`.
 fn splunk_hec_err(status: StatusCode, code: u32) -> Response {
     let text = match code {
@@ -529,6 +590,96 @@ pub(crate) mod tests {
             let user = auth::userinfo_by_name(Some("reader".to_string()));
             self.authorize(catalog, schema, &user).await?;
             Ok(user)
+        }
+    }
+
+    struct AdminTokenProvider {
+        user: auth::UserInfoRef,
+    }
+
+    #[async_trait::async_trait]
+    impl auth::UserProvider for AdminTokenProvider {
+        fn name(&self) -> &str {
+            "admin-token-test"
+        }
+
+        async fn authenticate(
+            &self,
+            _: auth::Identity<'_>,
+            _: auth::Password<'_>,
+        ) -> auth::error::Result<auth::UserInfoRef> {
+            unreachable!("Bearer requests must not use password authentication")
+        }
+
+        async fn authorize(
+            &self,
+            _: &str,
+            _: &str,
+            _: &auth::UserInfoRef,
+        ) -> auth::error::Result<()> {
+            unreachable!("Cluster administration must not use database authorization")
+        }
+
+        async fn authenticate_bearer_token(
+            &self,
+            token: &str,
+            catalog: &str,
+        ) -> auth::error::Result<auth::UserInfoRef> {
+            assert_eq!(catalog, common_catalog::consts::DEFAULT_CATALOG_NAME);
+            if token == "valid" {
+                Ok(self.user.clone())
+            } else {
+                auth::error::UnsupportedAuthMethodSnafu {
+                    method: "invalid test token",
+                }
+                .fail()
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_admin_bearer_identity_and_privileges() {
+        for administrator in [false, true] {
+            let option = if administrator {
+                "static_user_provider:cmd:user:admin=secret"
+            } else {
+                "static_user_provider:cmd:user=secret"
+            };
+            let user = auth::user_provider_from_option(option)
+                .unwrap()
+                .authenticate(
+                    auth::Identity::UserId("user", None),
+                    auth::Password::PlainText("secret".to_string().into()),
+                )
+                .await
+                .unwrap();
+            for header in [http::header::AUTHORIZATION.as_str(), AUTHORIZATION_HEADER] {
+                for token in ["valid", "invalid"] {
+                    let req = Request::builder()
+                        .uri("/admin/maintenance/enable?db=untrusted")
+                        .header(header, format!("Bearer {token}"))
+                        .header(GreptimeDbName::name(), "untrusted")
+                        .body(())
+                        .unwrap();
+                    let provider: UserProviderRef =
+                        std::sync::Arc::new(AdminTokenProvider { user: user.clone() });
+                    let result = inner_admin_auth(Some(provider), req).await;
+                    if token != "valid" {
+                        assert_eq!(result.unwrap_err().status(), StatusCode::UNAUTHORIZED);
+                    } else if !administrator {
+                        assert_eq!(result.unwrap_err().status(), StatusCode::FORBIDDEN);
+                    } else {
+                        let req = result.unwrap();
+                        assert!(
+                            req.extensions()
+                                .get::<QueryContext>()
+                                .unwrap()
+                                .current_user()
+                                .is_admin()
+                        );
+                    }
+                }
+            }
         }
     }
 

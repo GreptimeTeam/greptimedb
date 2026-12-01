@@ -724,6 +724,7 @@ mod tests {
                 (PermissionMode::ReadOnly, access_mode == AccessMode::Read),
                 (PermissionMode::WriteOnly, access_mode == AccessMode::Write),
                 (PermissionMode::ReadWrite, true),
+                (PermissionMode::Admin, true),
             ] {
                 let user = DefaultUserInfo::with_name_and_permission("test_user", permission_mode);
                 let result = checker.check_permission(user, req.clone()).unwrap();

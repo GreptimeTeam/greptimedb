@@ -34,6 +34,8 @@ pub enum PermissionMode {
     ReadWrite,
     ReadOnly,
     WriteOnly,
+    /// Explicit cluster administrator with read and write access.
+    Admin,
 }
 
 impl PermissionMode {
@@ -42,6 +44,7 @@ impl PermissionMode {
     /// - "rw", "readwrite", "read_write" => ReadWrite
     /// - "ro", "readonly", "read_only" => ReadOnly
     /// - "wo", "writeonly", "write_only" => WriteOnly
+    /// - "admin" => Admin
     ///
     /// Returns `None` if the input string is not a valid permission mode.
     pub fn from_str(s: &str) -> Option<Self> {
@@ -49,6 +52,7 @@ impl PermissionMode {
             "readwrite" | "read_write" | "rw" => Some(PermissionMode::ReadWrite),
             "readonly" | "read_only" | "ro" => Some(PermissionMode::ReadOnly),
             "writeonly" | "write_only" | "wo" => Some(PermissionMode::WriteOnly),
+            "admin" => Some(PermissionMode::Admin),
             _ => None,
         }
     }
@@ -57,23 +61,31 @@ impl PermissionMode {
     /// - ReadWrite => "rw"
     /// - ReadOnly => "ro"
     /// - WriteOnly => "wo"
+    /// - Admin => "admin"
     ///     The returned string is a static string slice.
     pub fn as_str(&self) -> &'static str {
         match self {
             PermissionMode::ReadWrite => "rw",
             PermissionMode::ReadOnly => "ro",
             PermissionMode::WriteOnly => "wo",
+            PermissionMode::Admin => "admin",
         }
     }
 
     /// Returns true if the permission mode allows read operations.
     pub fn can_read(&self) -> bool {
-        matches!(self, PermissionMode::ReadWrite | PermissionMode::ReadOnly)
+        matches!(
+            self,
+            PermissionMode::ReadWrite | PermissionMode::ReadOnly | PermissionMode::Admin
+        )
     }
 
     /// Returns true if the permission mode allows write operations.
     pub fn can_write(&self) -> bool {
-        matches!(self, PermissionMode::ReadWrite | PermissionMode::WriteOnly)
+        matches!(
+            self,
+            PermissionMode::ReadWrite | PermissionMode::WriteOnly | PermissionMode::Admin
+        )
     }
 }
 
@@ -117,6 +129,10 @@ impl UserInfo for DefaultUserInfo {
 
     fn username(&self) -> &str {
         self.username.as_str()
+    }
+
+    fn is_admin(&self) -> bool {
+        self.permission_mode == PermissionMode::Admin
     }
 }
 #[cfg(test)]
@@ -214,6 +230,7 @@ mod tests {
             PermissionMode::ReadWrite,
             PermissionMode::ReadOnly,
             PermissionMode::WriteOnly,
+            PermissionMode::Admin,
         ];
 
         for mode in modes {
