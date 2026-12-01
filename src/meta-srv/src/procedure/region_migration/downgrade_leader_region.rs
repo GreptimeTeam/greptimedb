@@ -87,7 +87,7 @@ impl State for DowngradeLeaderRegion {
             }
             Err(err @ error::Error::LeaderHoldsSkipWalWrites { .. }) => {
                 warn!(err; "Rolling back the migration of regions {:?}", ctx.persistent_ctx.region_ids);
-                // The leader keeps the rows, since the candidate cannot recover them.
+                // The leader keeps the rows, since the candidate may not recover them.
                 ctx.volatile_ctx.rollback_reason = Some(err.to_string());
                 return Ok((Box::new(UpdateMetadata::Rollback), Status::executing(false)));
             }
@@ -1013,11 +1013,12 @@ mod tests {
                     error: error.clone(),
                     ..Default::default()
                 };
-                // A failed downgrade flush leaves the rows and reports its error with the flag.
+                // A follower reports the flag with its last entry id, a failed flush with its error.
                 let flagged = DowngradeRegionReply {
                     region_id: RegionId::new(1024, 2),
+                    last_entry_id: error.is_none().then_some(1),
                     exists: true,
-                    error: Some(InstructionError::legacy_internal_retryable("flush failed")),
+                    error: error.clone(),
                     has_skip_wal_writes: true,
                     ..Default::default()
                 };
@@ -1043,5 +1044,62 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    /// A last downgrade attempt that gets no reply until its mailbox expiry uses up the procedure's
+    /// time sends the migration through the slow path to the candidate upgrade, which then rolls
+    /// the migration back without sending the candidate anything.
+    #[tokio::test]
+    async fn test_downgrade_that_uses_up_the_deadline_rolls_back_without_upgrade() {
+        let mut state = Box::new(DowngradeLeaderRegion {
+            optimistic_retry: 3,
+            retry_initial_interval: Duration::from_millis(10),
+        });
+        let persistent_context = new_persistent_context();
+        let from_peer_id = persistent_context.from_peer.id;
+        let to_peer_id = persistent_context.to_peer.id;
+
+        let mut env = TestingEnv::new();
+        let mut ctx = env.context_factory().new_context(persistent_context);
+        prepare_table_metadata(&ctx, HashMap::default()).await;
+        let mailbox_ctx = env.mailbox_context();
+        let mailbox = mailbox_ctx.mailbox().clone();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        mailbox_ctx
+            .insert_heartbeat_response_receiver(Channel::Datanode(from_peer_id), tx)
+            .await;
+        let (candidate_tx, mut candidate_rx) = tokio::sync::mpsc::channel(4);
+        mailbox_ctx
+            .insert_heartbeat_response_receiver(Channel::Datanode(to_peer_id), candidate_tx)
+            .await;
+        // The first two attempts fail at once with a retryable error; the third gets no reply.
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_moved = attempts.clone();
+        common_runtime::spawn_global(async move {
+            while let Some(Ok(resp)) = rx.recv().await {
+                let id = resp.mailbox_message.unwrap().id;
+                if attempts_moved.fetch_add(1, Ordering::Relaxed) < 2 {
+                    let reply = new_downgrade_region_reply(id, None, true, Some("retry".into()));
+                    mailbox.on_recv(id, Ok(reply)).await.unwrap();
+                }
+            }
+        });
+        // The slow path waits for the leader's lease no longer than the procedure's time.
+        ctx.volatile_ctx
+            .set_leader_region_lease_deadline(ctx.persistent_ctx.timeout);
+
+        let procedure_ctx = new_procedure_context();
+        let (mut next, _) = state.next(&mut ctx, &procedure_ctx).await.unwrap();
+        assert_eq!(3, attempts.load(Ordering::Relaxed));
+        assert!(ctx.next_operation_timeout().is_none());
+        let _ = next
+            .as_any()
+            .downcast_ref::<UpgradeCandidateRegion>()
+            .unwrap();
+
+        let (next, _) = next.next(&mut ctx, &procedure_ctx).await.unwrap();
+        let update_metadata = next.as_any().downcast_ref::<UpdateMetadata>().unwrap();
+        assert_matches!(update_metadata, UpdateMetadata::Rollback);
+        assert!(candidate_rx.try_recv().is_err());
     }
 }

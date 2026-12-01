@@ -2592,3 +2592,38 @@ async fn test_downgrade_flushes_logged_rows_once_the_region_skips_the_wal() {
     assert_eq!(1, count_ssts(&store, &region_dir).await);
     assert!(!engine.has_skip_wal_writes(region_id));
 }
+
+/// A change to Follower whose reply nobody waits for any more stops waiting for its last entry to
+/// become durable and releases the region.
+#[tokio::test]
+async fn test_abandoned_follower_change_releases_the_region() {
+    let mut env = TestEnv::with_prefix("abandoned-follower-change").await;
+    let (engine, log_store) = env
+        .create_engine_with_object_store_wal(MitoConfig::default(), &held_wal_config())
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let (_, schema, _) = create_leased_region_on(&engine, region_id).await;
+    put_range(&engine, region_id, &schema, 0, 3).await;
+    let region = engine.get_region(region_id).unwrap();
+    let references = Arc::strong_count(&region);
+
+    let follower = tokio::spawn({
+        let engine = engine.clone();
+        async move {
+            engine
+                .set_region_role_state_gracefully(region_id, SettableRegionRoleState::Follower)
+                .await
+        }
+    });
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        log_store.wait_for_durability_waits(1),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    follower.abort();
+
+    wait_until(|| Arc::strong_count(&region) == references).await;
+    assert_eq!(Some(RegionRole::Follower), engine.role(region_id));
+}

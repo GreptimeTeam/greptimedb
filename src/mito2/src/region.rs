@@ -493,7 +493,7 @@ impl MitoRegion {
         !self.manifest_ctx.is_conditional_publication() || self.has_skip_wal_writes()
     }
 
-    /// Returns whether the next leader cannot recover some of the region's rows from the WAL:
+    /// Returns whether the region may hold rows the next leader cannot recover from the WAL:
     /// rows written with `skip_wal`, or any row while the region skips the WAL, whose handover
     /// records no tail of this node.
     pub(crate) fn has_skip_wal_writes(&self) -> bool {

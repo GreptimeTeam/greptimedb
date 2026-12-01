@@ -177,8 +177,9 @@ pub struct DowngradeRegionReply {
     pub error: Option<InstructionError>,
     /// Whether rows that a takeover may not recover from the WAL may remain on the region, so the
     /// migration rolls back instead; false from a datanode that sets the field means exactly that
-    /// none remain. A datanode that predates the field never sets it, so the rollback protects
-    /// such rows only once datanodes are upgraded. Omitted from the serialized form when false.
+    /// none remain. A datanode that predates the field never sets it, and a metasrv that predates
+    /// it ignores it, so the rollback protects such rows only once both are upgraded. Omitted from
+    /// the serialized form when false.
     #[serde(default, skip_serializing_if = "store_api::is_false")]
     pub has_skip_wal_writes: bool,
 }

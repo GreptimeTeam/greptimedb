@@ -757,8 +757,8 @@ mod tests {
         );
     }
 
-    /// A downgrade whose change to Follower waits for an upload past its timeout replies with a
-    /// retryable error, and the task that waited releases the region.
+    /// A downgrade whose change to Follower cannot finish before its timeout, since the upload of
+    /// its last entry never completes, replies with a retryable error and releases the region.
     #[tokio::test]
     async fn test_downgrade_timeout_releases_the_durability_wait() {
         let config = ObjectStoreWalConfig {
@@ -817,30 +817,18 @@ mod tests {
         let kv_backend = Arc::new(MemoryKvBackend::new());
         let handler_context = HandlerContext::new_for_test(region_server, kv_backend);
 
-        let downgrade = tokio::spawn(async move {
-            DowngradeRegionsHandler
-                .handle(
-                    &handler_context,
-                    vec![DowngradeRegion {
-                        region_id,
-                        flush_timeout: Some(Duration::from_secs(2)),
-                    }],
-                )
-                .await
-        });
-        // The change to Follower waits for the upload before the downgrade times out.
-        tokio::time::timeout(
+        let reply = tokio::time::timeout(
             Duration::from_secs(10),
-            log_store.wait_for_durability_waits(1),
+            DowngradeRegionsHandler.handle(
+                &handler_context,
+                vec![DowngradeRegion {
+                    region_id,
+                    flush_timeout: Some(Duration::from_millis(200)),
+                }],
+            ),
         )
         .await
-        .unwrap()
         .unwrap();
-        assert!(!downgrade.is_finished());
-        let reply = tokio::time::timeout(Duration::from_secs(10), downgrade)
-            .await
-            .unwrap()
-            .unwrap();
         let reply = &reply.unwrap().expect_downgrade_regions_reply()[0];
         let error = reply.error.as_ref().unwrap();
         assert_eq!(RetryHint::Retryable, error.retry_hint, "{error:?}");

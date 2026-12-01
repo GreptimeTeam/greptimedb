@@ -1936,8 +1936,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 {
                     Ok(()) => {
                         let last_entry_id = region.version_control.current().last_entry_id;
-                        // Read after writes are fenced, and reported only once it is durable.
                         let durable = match &durability_barrier {
+                            // A Follower reports its last entry id, read after writes are fenced,
+                            // only once it is durable.
                             Some(barrier) => tokio::select! {
                                 result = barrier.wait(last_entry_id) => Some(result),
                                 _ = sender.closed() => None,
