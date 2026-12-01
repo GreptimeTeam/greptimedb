@@ -110,12 +110,13 @@ use crate::parser::{
 };
 use crate::promql::error::{
     CatalogSnafu, ColumnNotFoundSnafu, DataFusionPlanningSnafu, ExpectRangeSelectorSnafu,
-    FunctionInvalidArgumentSnafu, InvalidDestinationLabelNameSnafu, InvalidRegularExpressionSnafu,
-    InvalidTimeRangeSnafu, MultiFieldsNotSupportedSnafu, MultipleMetricMatchersSnafu,
-    MultipleVectorSnafu, NoMetricMatcherSnafu, RangeVectorInRangeQuerySnafu, Result,
-    SubqueryTimestampOutOfRangeSnafu, TableNameNotFoundSnafu, TimeIndexNotFoundSnafu,
-    UnexpectedPlanExprSnafu, UnexpectedTokenSnafu, UnknownTableSnafu, UnsupportedExprSnafu,
-    UnsupportedMatcherOpSnafu, ValueNotFoundSnafu, ZeroRangeSelectorSnafu, ZeroSubqueryStepSnafu,
+    FunctionInvalidArgumentSnafu, InvalidDestinationLabelNameSnafu, InvalidLabelNameSnafu,
+    InvalidRegularExpressionSnafu, InvalidTimeRangeSnafu, MultiFieldsNotSupportedSnafu,
+    MultipleMetricMatchersSnafu, MultipleVectorSnafu, NoMetricMatcherSnafu,
+    RangeVectorInRangeQuerySnafu, Result, SubqueryTimestampOutOfRangeSnafu, TableNameNotFoundSnafu,
+    TimeIndexNotFoundSnafu, UnexpectedPlanExprSnafu, UnexpectedTokenSnafu, UnknownTableSnafu,
+    UnsupportedExprSnafu, UnsupportedMatcherOpSnafu, ValueNotFoundSnafu, ZeroRangeSelectorSnafu,
+    ZeroSubqueryStepSnafu,
 };
 use crate::promql::label_values::signed_millis_since_epoch;
 use crate::query_engine::QueryEngineState;
@@ -396,7 +397,7 @@ impl PromPlanner {
         // expression has already been split into the nodes those functions would have shared. A
         // shape it does not accept is planned by the existing path exactly as if it were not here.
         if let Some(plan) = planner
-            .try_plan_native_fused(&stmt.expr, query_engine_state)
+            .try_plan_native_statement(&stmt.expr, query_engine_state)
             .await?
         {
             return planner.strip_tsid_column(plan);
@@ -945,6 +946,10 @@ impl PromPlanner {
                 let builder = LogicalPlanBuilder::from(input);
                 let builder = if op.id() == token::T_COUNT_VALUES {
                     let label = Self::get_param_value_as_str(*op, param)?;
+                    ensure!(
+                        !label.is_empty(),
+                        InvalidLabelNameSnafu { label_name: label }
+                    );
                     // `count_values` must be grouped by fields,
                     // and project the fields to the new label.
                     //
