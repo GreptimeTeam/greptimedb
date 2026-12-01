@@ -1232,7 +1232,7 @@ impl EngineInner {
             let region_id = region.region_id;
             let result = async {
                 let version = version?;
-                // skip_wal only affects future writes. Earlier entries may still need replay.
+                // Entries written before ALTER enabled skip_wal may still need replay.
                 let bound = match bounds.get(&node_id) {
                     Some(bound) => bound.clone(),
                     None => {

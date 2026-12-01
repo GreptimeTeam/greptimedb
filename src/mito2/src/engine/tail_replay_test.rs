@@ -3402,7 +3402,11 @@ async fn test_migration_replays_pre_alter_skip_wal_rows(
         wait_until(|| dest.inner.workers.granted_leases().is_waiting(id)).await;
         dest.record_granted_lease(id, Instant::now(), Some(CANDIDATE_LEASE_ID));
     }
-    catchup.await.unwrap().pop().unwrap().1.unwrap();
+    let mut responses = tokio::time::timeout(TAKEOVER_TIMEOUT, catchup)
+        .await
+        .unwrap()
+        .unwrap();
+    responses.pop().unwrap().1.unwrap();
 
     let region = dest.get_region(id).unwrap();
     if rows == 0 {
@@ -4125,6 +4129,11 @@ async fn test_batch_prepares_each_takeover_on_its_own() {
             .set_region_role(region_id, RegionRole::Follower)
             .unwrap();
     }
+    region
+        .engine
+        .handle_request(b, set_skip_wal_request(true))
+        .await
+        .unwrap();
     let requested = region.engine.heartbeat_request();
     let requests = Arc::new(AtomicUsize::new(0));
     let counter = {
@@ -4386,6 +4395,9 @@ async fn test_takeover_after_skip_wal_changed(#[case] skip_wal: bool) {
             .unwrap()
             .is_writable()
     );
+    region.promote_with_lease();
+    region.wait_until_replayed().await;
+    assert_eq!(9, count_rows(&region.engine, region.region_id).await);
 }
 
 /// A takeover reopens a region whose manifest is behind the version the takeover began from, and
