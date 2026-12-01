@@ -419,6 +419,7 @@ impl ScanRegion {
         let input = self.scan_input().await?;
         let query_start = input.query_start.unwrap_or_else(Instant::now);
         let ranges = RangeMeta::unordered_scan_ranges(&input).await;
+        READ_SST_COUNT.observe(input.num_files() as f64);
         let stream_ctx = StreamContext::with_ranges(input, ranges, query_start);
         Ok(UnorderedScan::new(stream_ctx))
     }
@@ -2269,6 +2270,7 @@ impl StreamContext {
     pub(crate) fn seq_scan_ctx(input: ScanInput) -> Self {
         let query_start = input.query_start.unwrap_or_else(Instant::now);
         let ranges = RangeMeta::seq_scan_ranges(&input);
+        READ_SST_COUNT.observe(input.num_files() as f64);
         Self::with_ranges(input, ranges, query_start)
     }
 
@@ -2278,7 +2280,6 @@ impl StreamContext {
         ranges: Vec<RangeMeta>,
         query_start: Instant,
     ) -> Self {
-        READ_SST_COUNT.observe(input.num_files() as f64);
         Self {
             input,
             ranges,
