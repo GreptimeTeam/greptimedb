@@ -28,7 +28,7 @@ arrow-pg = "0.16"
 arrow-schema.workspace = true
 async-trait.workspace = true
 auth.workspace = true
-axum = { workspace = true, features = ["multipart"] }
+axum = { workspace = true, features = ["http2", "multipart"] }
 axum-extra = { workspace = true, features = ["typed-header"] }
 axum-macros.workspace = true
 base64.workspace = true
