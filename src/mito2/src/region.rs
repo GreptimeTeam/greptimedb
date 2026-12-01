@@ -364,18 +364,23 @@ impl MitoRegion {
         memtables_to_remove: &[MemtableId],
     ) {
         let ssts = self.version().ssts.clone();
-        let conflicts = |file: &FileMeta| {
+        // A slot is keyed by bare `FileId`, but a handle names one physical object, so a
+        // different creator under the same `FileId` is not a newer view of the current handle.
+        let states_another_object = |file: &FileMeta| {
             ssts.levels()
                 .iter()
                 .filter_map(|level| level.files.get(&file.file_id))
                 .any(|visible| {
-                    visible.file_id() == file.file_id()
-                        && visible.dedup_marker_trusted() != file.dedup_marker_trusted
+                    visible.file_id() != file.file_id()
+                        || visible.dedup_marker_trusted() != file.dedup_marker_trusted
+                        || visible.meta_ref().row_sequence_provenance
+                            != file.row_sequence_provenance
                 })
         };
-        // An edit can publish while an earlier writer is still firing its manifest hook.
-        // When their proof differs, install the current metadata under the manifest lock.
-        let manifest_guard = if edit.files_to_add.iter().any(&conflicts) {
+        // An edit can publish while an earlier writer, or a notification of another object, is
+        // still firing its manifest hook. Install what the manifest commits for the file ID
+        // instead, under the manifest lock.
+        let manifest_guard = if edit.files_to_add.iter().any(&states_another_object) {
             Some(self.manifest_ctx.manifest_manager.read().await)
         } else {
             None
@@ -383,13 +388,13 @@ impl MitoRegion {
         if let Some(manager) = &manifest_guard {
             let manifest = manager.manifest();
             edit.files_to_add.retain_mut(|file| {
-                if !conflicts(file) {
+                if !states_another_object(file) {
                     return true;
                 }
                 let Some(current) = manifest.files.get(&file.file_id) else {
                     return false;
                 };
-                if current.file_id() != file.file_id() || current.level != file.level {
+                if current.level != file.level {
                     return false;
                 }
                 *file = current.as_ref().clone();

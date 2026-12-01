@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::{Display, Formatter};
+use std::sync::Arc;
 
 use common_recordbatch::OrderOption;
 use datafusion_expr::expr::Expr;
@@ -43,6 +44,55 @@ pub enum TimeSeriesDistribution {
     /// Data are organized by time-series first. The scanner will return
     /// all data for one time-series before moving to the next one.
     PerSeries,
+}
+
+/// One slice of a sequence-domain cursor: the partition expression selecting a region's value
+/// domain, the last sequence consumed inside it, and — when the producer can state it — the
+/// last sequence the slice's delta covers.
+///
+/// The pair bounds the rows one read owes on the slice: `seq < number <= until`. The upper end
+/// matters because a row's number belongs to the domain of the region that allocated it, and a
+/// read of a file **another** region created compares the row against the creator's numbers:
+/// without the bound, every row the creator numbered above the delta is delivered as if it were
+/// part of it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CursorShard {
+    /// Identity (`PartitionExpr::as_json_str()`) of the expression selecting this slice's value
+    /// domain, or `None` for the creator region's complete value domain.
+    pub partition_expr: Option<String>,
+    /// Last sequence consumed in the domain `partition_expr` selects (exclusive lower bound).
+    pub seq: SequenceNumber,
+    /// Last sequence the delta of this slice covers (inclusive upper bound), when the producer
+    /// states one.
+    ///
+    /// `None` leaves the slice unbounded above: a row above `seq` is live until proven
+    /// otherwise. `Some(until)` says a row numbered above `until` belongs to a later delta and
+    /// must not be delivered by a read of this one.
+    pub until: Option<SequenceNumber>,
+}
+
+impl CursorShard {
+    /// Creates a slice whose delta is unbounded above.
+    pub fn new(partition_expr: Option<String>, seq: SequenceNumber) -> Self {
+        Self {
+            partition_expr,
+            seq,
+            until: None,
+        }
+    }
+
+    /// Creates the slice covering a region's complete value domain, which is what a
+    /// region-keyed cursor states.
+    pub fn whole_domain(seq: SequenceNumber) -> Self {
+        Self::new(None, seq)
+    }
+
+    /// Returns this slice with `until` as the inclusive upper bound of its delta
+    /// ([`CursorShard::until`]).
+    pub fn with_until(mut self, until: SequenceNumber) -> Self {
+        self.until = Some(until);
+        self
+    }
 }
 
 #[derive(Default, Clone, Debug, PartialEq)]
@@ -90,6 +140,57 @@ pub struct ScanRequest {
     ///
     /// Historical `memtable_only` reads must never set this flag.
     pub exact_sequence_range: bool,
+    /// Whether this scan reads the **physical** `__sequence` column of a file instead of
+    /// virtualizing every row to the handle's admission barrier.
+    ///
+    /// Only a file that proves its bytes carry the numbers its allocating region assigned is
+    /// compared. Every file the time range selects must state that proof, and a file whose column
+    /// is a uniform barrier, a folded version, or an unproved legacy encoding **fails closed**
+    /// with `SequenceRangeUnsupported` before it is pruned or a row of it is compared: the
+    /// barrier, the target-effective marker and the dedup markers state nothing about the encoded
+    /// numbers.
+    ///
+    /// A proved file of another region is filtered by [`Self::creator_cursor_shards`]: its
+    /// numbers belong to the domain of the region that allocated them, so neither this region's
+    /// own delta `(C, H]` — `C` its [`Self::memtable_min_sequence`], `H` its
+    /// [`Self::memtable_max_sequence`] — nor the file's barrier bounds them. A proved file of this
+    /// region is filtered by its own slices and, when it states none, by that delta. The read
+    /// neither cuts a file's numbers at its barrier nor reports what such a cut would leave: the
+    /// slices' `seq` and `until` — and, for this region's own rows, `(C, H]` — are the only bounds
+    /// it applies, and its output is just the rows. Every other reader, compaction included,
+    /// leaves this `false`.
+    ///
+    /// Such a read is a row-level form of an exact request, so it must also prove one and state
+    /// at least one cursor shard; an engine that cannot prove either **fails closed** with
+    /// `SequenceRangeUnsupported` instead of reading through the non-exact path.
+    pub read_row_sequence: bool,
+    /// Per-creator-region cursor slices a physical-sequence read filters with
+    /// ([`Self::read_row_sequence`]), keyed by the region that allocated the numbers.
+    ///
+    /// A scan of one region may hold files it adopted from others, and a row's number then
+    /// belongs to the creator's domain. The reader looks a file's
+    /// `FileMeta::region_id` up here and keeps the slices whose partition expression may hold
+    /// a row of the file, then compares every row against the cursor of the slice its own
+    /// partition expression selects. Only a file that proved its numbers belong to the region
+    /// this map keys it under is looked up at all: one without the proof of
+    /// [`Self::read_row_sequence`] fails closed before any slice of it applies.
+    ///
+    /// The slices bound rows only. The reader neither cuts a file's numbers at its barrier nor
+    /// reports which rows it delivered, so a caller must not read a new cursor out of the result:
+    /// what an adopted file's rows are compared against is exactly what this map states.
+    ///
+    /// Empty or absent means no cursor of the file's creator domain is known, and an adopted
+    /// file then **fails closed** with `SequenceRangeUnsupported`: comparing its numbers with a
+    /// bound of another domain drops live rows, and reading it unfiltered delivers every
+    /// already consumed row again. Every reader but a physical-sequence incremental delta
+    /// leaves it `None`.
+    ///
+    /// The shards of the scanned region itself describe this region's own numbering, so they are
+    /// bounded by the request's own snapshot upper bound and must not state a floor below the
+    /// request's `memtable_min_sequence`: that floor prunes files before any row is read, and a
+    /// shard consumed less than it still owes the rows in between. A shard of any region whose
+    /// upper bound sits below its own cursor owes no row at all and is an invalid request.
+    pub creator_cursor_shards: Option<Arc<BTreeMap<u64, Vec<CursorShard>>>>,
     /// Optional hint for the distribution of time-series data.
     pub distribution: Option<TimeSeriesDistribution>,
     /// Optional hint from query-driven JSON type concretization.
@@ -184,6 +285,9 @@ impl Display for ScanRequest {
         if self.exact_sequence_range {
             write!(f, "{}exact_sequence_range: true", delimiter.as_str())?;
         }
+        if self.read_row_sequence {
+            write!(f, "{}read_row_sequence: true", delimiter.as_str())?;
+        }
         if self.preserve_pk_dictionary_encoding {
             write!(
                 f,
@@ -221,6 +325,15 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(request.to_string(), "ScanRequest {  }");
+
+        let request = ScanRequest {
+            read_row_sequence: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            request.to_string(),
+            "ScanRequest { read_row_sequence: true }"
+        );
 
         let projection = Some(vec![1, 2]);
         let request = ScanRequest {

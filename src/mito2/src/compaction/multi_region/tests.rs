@@ -2203,6 +2203,30 @@ async fn test_zero_versions_follow_trust_and_legacy_override(#[case] trusted: bo
     assert!(fixture.layer.object_store().exists(&path).await.unwrap());
 }
 
+/// Neither a creator-local input whose own numbers are unproved nor a foreign input
+/// re-based at a target barrier lets an output state `Original`, even when every
+/// input is effective-target trusted.
+#[tokio::test]
+async fn test_unproved_inputs_never_state_original_row_sequences() {
+    let fixture = Fixture::new(PrimaryKeyEncoding::Dense, FormatType::Flat, 7).await;
+    let mut plan = fixture.plan(2);
+    for target in plan.targets.values_mut() {
+        for input in target.inputs.values_mut() {
+            input.preserve_row_sequence = true;
+        }
+    }
+    let output = fixture.compact(plan).await;
+    for (id, files) in &output.files {
+        for file in files {
+            assert_eq!(None, file.row_sequence_provenance);
+            assert!(
+                !file.has_original_row_sequences(),
+                "target {id} stated original row sequences without proof"
+            );
+        }
+    }
+}
+
 struct ObserveOnlineOutput {
     protection: Arc<Protection>,
     counters: Arc<SourceCounters>,
@@ -2884,6 +2908,7 @@ async fn test_target_writer_sizes_row_groups_from_source_size() {
         plan.max_output_file_size,
         (64, 256 << 20),
         Arc::default(),
+        false,
     );
     assert_eq!(32, writer.options().row_group_size);
 }
@@ -2937,6 +2962,7 @@ async fn test_limited_writer_fails_instead_of_returning_over_budget_output(
         plan.max_output_file_size,
         (0, 0),
         Arc::default(),
+        false,
     )
     .write(source)
     .await

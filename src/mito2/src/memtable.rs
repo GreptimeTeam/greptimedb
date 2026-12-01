@@ -28,6 +28,7 @@ use datatypes::arrow::record_batch::RecordBatch;
 use mito_codec::key_values::KeyValue;
 pub use mito_codec::key_values::KeyValues;
 use mito_codec::row_converter::{PrimaryKeyCodec, build_primary_key_codec};
+use partition::expr::PartitionExpr;
 use snafu::ensure;
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::{RegionMetadata, RegionMetadataRef};
@@ -95,6 +96,41 @@ pub(crate) fn group_by_sequence<T>(
 /// Should be unique under the same region.
 pub type MemtableId = u32;
 
+/// The cursor of one piece of a region's value domain: the expression selecting the piece
+/// together with the rows a read still owes on it.
+///
+/// A sequence number belongs to the domain of the region that allocated it, so a row is
+/// compared against the cursor of the piece its own tag values fall into rather than against
+/// one floor for the whole region: after two pieces advanced independently, that floor is the
+/// least advanced piece and re-delivers the rows a more advanced piece has already consumed.
+#[derive(Debug, Clone)]
+pub struct PieceCursor {
+    /// Expression selecting the piece, or `None` for the region's complete value domain.
+    ///
+    /// A whole-domain piece selects every row, which is what a cursor shard that names no
+    /// expression means: its range still bounds the rows, even though no expression can tell
+    /// which piece a row belongs to.
+    pub expr: Option<PartitionExpr>,
+    /// Last sequence consumed in the piece (exclusive lower bound).
+    pub seq: SequenceNumber,
+    /// Last sequence the piece's delta covers (inclusive upper bound), when stated.
+    pub until: Option<SequenceNumber>,
+}
+
+impl PieceCursor {
+    /// The rows this piece still owes: `seq < number <= until`, or `seq < number` when the
+    /// piece states no upper bound.
+    pub fn rows_owed(&self) -> SequenceRange {
+        match self.until {
+            Some(max) => SequenceRange::GtLtEq { min: self.seq, max },
+            None => SequenceRange::Gt { min: self.seq },
+        }
+    }
+}
+
+/// The cursor of every piece of one region's value domain.
+pub type RegionPieceCursors = Arc<Vec<PieceCursor>>;
+
 /// Options for querying ranges from a memtable.
 #[derive(Clone)]
 pub struct RangesOptions {
@@ -106,6 +142,16 @@ pub struct RangesOptions {
     pub predicate: PredicateGroup,
     /// Sequence range to filter the data.
     pub sequence: Option<SequenceRange>,
+    /// The cursor of each piece a row of this memtable may belong to.
+    ///
+    /// When present, a row is delivered only when its own sequence lies in the range of the
+    /// piece its tag values fall into: the cursor of that piece replaces the lower bound
+    /// [`Self::sequence`] states, which is the least advanced piece of the region and cannot
+    /// tell a row of a more advanced piece from a consumed one. The upper bound of
+    /// [`Self::sequence`] still bounds every row.
+    ///
+    /// `None` (or an empty set) keeps the region-level floor as the whole rule.
+    pub creator_slices: Option<RegionPieceCursors>,
     /// Maximum number of rows readers should produce in one batch.
     pub batch_size: usize,
 }
@@ -117,6 +163,7 @@ impl Default for RangesOptions {
             pre_filter_mode: PreFilterMode::All,
             predicate: PredicateGroup::default(),
             sequence: None,
+            creator_slices: None,
             batch_size: crate::sst::parquet::DEFAULT_READ_BATCH_SIZE,
         }
     }
@@ -130,6 +177,7 @@ impl RangesOptions {
             pre_filter_mode: PreFilterMode::All,
             predicate: PredicateGroup::default(),
             sequence: None,
+            creator_slices: None,
             batch_size: crate::sst::parquet::DEFAULT_READ_BATCH_SIZE,
         }
     }
@@ -152,6 +200,16 @@ impl RangesOptions {
     #[must_use]
     pub fn with_sequence(mut self, sequence: Option<SequenceRange>) -> Self {
         self.sequence = sequence;
+        self
+    }
+
+    /// Sets the cursor of each piece a row may belong to.
+    ///
+    /// See [`RangesOptions::creator_slices`]: the cursor of the piece a row belongs to
+    /// replaces the lower bound of [`RangesOptions::sequence`].
+    #[must_use]
+    pub fn with_creator_slices(mut self, creator_slices: Option<RegionPieceCursors>) -> Self {
+        self.creator_slices = creator_slices;
         self
     }
 
@@ -701,6 +759,9 @@ pub struct EncodedRange {
     pub data: Bytes,
     /// Metadata of the encoded range.
     pub sst_info: SstInfo,
+    /// Whether the encoded bytes keep the source rows' own `__sequence` values instead of
+    /// replacing them with one stamped number.
+    pub keeps_source_row_sequences: bool,
     /// Keeps the write buffer charged for `data`.
     pub(crate) _charges: Vec<Arc<MemoryCharge>>,
 }

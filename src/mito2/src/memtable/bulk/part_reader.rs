@@ -12,22 +12,30 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
+use std::ops::BitAnd;
+use std::sync::Arc;
 use std::time::Instant;
 
-use datatypes::arrow::array::BooleanArray;
+use common_telemetry::debug;
+use datafusion::physical_plan::PhysicalExpr;
+use datatypes::arrow::array::{Array as _, BooleanArray, BooleanBufferBuilder};
+use datatypes::arrow::datatypes::Schema;
 use datatypes::arrow::record_batch::RecordBatch;
 use mito_codec::row_converter::PrimaryKeyFilter;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReader;
-use snafu::ResultExt;
-use store_api::storage::SequenceRange;
+use snafu::{OptionExt, ResultExt};
+use store_api::storage::{SequenceNumber, SequenceRange};
 
-use crate::error::{self, ComputeArrowSnafu, DecodeArrowRowGroupSnafu};
+use crate::error::{
+    self, ComputeArrowSnafu, DecodeArrowRowGroupSnafu, EvalPartitionFilterSnafu,
+    SequenceRangeUnsupportedSnafu, UnexpectedSnafu,
+};
 use crate::memtable::bulk::context::{BulkIterContext, BulkIterContextRef};
 use crate::memtable::bulk::part::ParquetBulkPart;
 use crate::memtable::bulk::row_group_reader::MemtableRowGroupReaderBuilder;
-use crate::memtable::{MemScanMetrics, MemScanMetricsData};
+use crate::memtable::{MemScanMetrics, MemScanMetricsData, PieceCursor, RegionPieceCursors};
 use crate::metrics::{READ_ROWS_TOTAL, READ_STAGE_ELAPSED};
 use crate::sst::parquet::file_range::TagDecodeState;
 use crate::sst::parquet::flat_format::{primary_key_column_index, sequence_column_index};
@@ -43,6 +51,9 @@ pub struct ParquetBulkPartIter {
     builder: MemtableRowGroupReaderBuilder,
     /// Sequence number filter.
     sequence: Option<SequenceRange>,
+    /// The cursor of each piece a row may belong to
+    /// ([`RangesOptions::creator_slices`](crate::memtable::RangesOptions::creator_slices)).
+    creator_slices: Option<RegionPieceCursors>,
     /// Cached skip_fields for current row group.
     current_skip_fields: bool,
     /// Primary key filter for prefiltering before convert_batch.
@@ -94,6 +105,7 @@ impl ParquetBulkPartIter {
             current_reader: init_reader,
             builder,
             sequence,
+            creator_slices: None,
             current_skip_fields,
             pk_filter,
             metrics: MemScanMetricsData {
@@ -102,6 +114,15 @@ impl ParquetBulkPartIter {
             },
             mem_scan_metrics,
         })
+    }
+
+    /// Sets the cursor of each piece a row may belong to.
+    pub(crate) fn with_creator_slices(
+        mut self,
+        creator_slices: Option<RegionPieceCursors>,
+    ) -> Self {
+        self.creator_slices = creator_slices;
+        self
     }
 
     fn report_mem_scan_metrics(&mut self) {
@@ -125,6 +146,7 @@ impl ParquetBulkPartIter {
             if let Some(batch) = apply_combined_filters(
                 &self.context,
                 &self.sequence,
+                self.creator_slices.as_deref().map(Vec::as_slice),
                 batch,
                 self.current_skip_fields,
                 self.pk_filter
@@ -153,6 +175,7 @@ impl ParquetBulkPartIter {
                 if let Some(batch) = apply_combined_filters(
                     &self.context,
                     &self.sequence,
+                    self.creator_slices.as_deref().map(Vec::as_slice),
                     batch,
                     self.current_skip_fields,
                     self.pk_filter
@@ -224,6 +247,9 @@ pub struct BulkPartBatchIter {
     context: BulkIterContextRef,
     /// Sequence number filter.
     sequence: Option<SequenceRange>,
+    /// The cursor of each piece a row may belong to
+    /// ([`RangesOptions::creator_slices`](crate::memtable::RangesOptions::creator_slices)).
+    creator_slices: Option<RegionPieceCursors>,
     /// Primary key filter for prefiltering before convert_batch.
     pk_filter: Option<CachedPrimaryKeyFilter>,
     /// Metrics for this iterator.
@@ -247,6 +273,7 @@ impl BulkPartBatchIter {
             batches: VecDeque::from(batches),
             context,
             sequence,
+            creator_slices: None,
             pk_filter,
             metrics: MemScanMetricsData {
                 total_series: series_count,
@@ -271,6 +298,15 @@ impl BulkPartBatchIter {
             series_count,
             mem_scan_metrics,
         )
+    }
+
+    /// Sets the cursor of each piece a row may belong to.
+    pub(crate) fn with_creator_slices(
+        mut self,
+        creator_slices: Option<RegionPieceCursors>,
+    ) -> Self {
+        self.creator_slices = creator_slices;
+        self
     }
 
     fn report_mem_scan_metrics(&mut self) {
@@ -307,6 +343,7 @@ impl BulkPartBatchIter {
         let Some(filtered_batch) = apply_combined_filters(
             &self.context,
             &self.sequence,
+            self.creator_slices.as_deref().map(Vec::as_slice),
             projected_batch,
             skip_fields,
             self.pk_filter
@@ -375,14 +412,19 @@ impl Drop for BulkPartBatchIter {
     }
 }
 
-/// Applies both predicate filtering and sequence filtering in a single pass.
+/// Applies the predicate, sequence and piece filtering in a single pass.
 /// Returns None if the filtered batch is empty.
+///
+/// `sequence` bounds every row by the region-level sequence range and `creator_slices` bounds
+/// each row by the cursor of the piece it belongs to; the two are combined so the per-piece rule
+/// only replaces the lower bound the region-level range states.
 ///
 /// # Panics
 /// Panics if the format is not flat.
 fn apply_combined_filters(
     context: &BulkIterContext,
     sequence: &Option<SequenceRange>,
+    creator_slices: Option<&[PieceCursor]>,
     record_batch: RecordBatch,
     skip_fields: bool,
     pk_filter: Option<&mut dyn PrimaryKeyFilter>,
@@ -449,6 +491,17 @@ fn apply_combined_filters(
         };
     }
 
+    // Filters rows by the cursor of the piece each row belongs to.
+    if let Some(creator_mask) = creator_slice_mask(context, creator_slices, &record_batch)? {
+        combined_filter = Some(match combined_filter {
+            None => creator_mask,
+            Some(existing_filter) => {
+                datatypes::arrow::compute::and(&existing_filter, &creator_mask)
+                    .context(ComputeArrowSnafu)?
+            }
+        });
+    }
+
     // Apply the combined filter if any filters were applied
     let Some(filter_array) = combined_filter else {
         // No filters applied, return original batch
@@ -466,6 +519,289 @@ fn apply_combined_filters(
             .context(ComputeArrowSnafu)?;
 
     Ok(Some(filtered_batch))
+}
+
+/// The least and the greatest cursor value of a piece set, or `None` when it is empty.
+fn piece_cursor_bounds(slices: &[PieceCursor]) -> Option<(SequenceNumber, SequenceNumber)> {
+    let mut bounds: Option<(SequenceNumber, SequenceNumber)> = None;
+    for slice in slices {
+        bounds = Some(match bounds {
+            None => (slice.seq, slice.seq),
+            Some((min, max)) => (min.min(slice.seq), max.max(slice.seq)),
+        });
+    }
+    bounds
+}
+
+/// Computes the mask of rows of `record_batch` this read still owes, resolved per row by the
+/// piece the row belongs to.
+///
+/// A bulk part keeps the tag columns and the physical sequence of every row as real columns, so
+/// the piece a row belongs to is resolved per row: the candidate expressions are evaluated over
+/// the whole batch, and a row is kept when at least one selecting piece still owes it under that
+/// piece's own range. This is the bulk memtable counterpart of the per-row piece selection of an
+/// SST read, and a piece that names no expression ([`PieceCursor::expr`]) selects every row, so
+/// its range bounds the whole batch.
+///
+/// A row no piece selects has no piece to attribute it to. It takes the range every candidate
+/// carries, which exists only when they all carry the same one; otherwise the least advanced
+/// cursor would deliver the rows a more advanced piece has already consumed, so the read fails
+/// with [`SequenceRangeUnsupported`](crate::error::Error::SequenceRangeUnsupported).
+fn creator_slice_mask(
+    context: &BulkIterContext,
+    slices: Option<&[PieceCursor]>,
+    record_batch: &RecordBatch,
+) -> error::Result<Option<BooleanArray>> {
+    let Some(slices) = slices.filter(|slices| !slices.is_empty()) else {
+        return Ok(None);
+    };
+    let sequence_column = record_batch.column(sequence_column_index(record_batch.num_columns()));
+    let rows_owed = |slice: &PieceCursor| -> error::Result<BooleanArray> {
+        slice
+            .rows_owed()
+            .filter(sequence_column)
+            .context(ComputeArrowSnafu)
+    };
+
+    // What a row no candidate piece selects is bounded by: the rows every candidate owes, which
+    // exist only when they all owe the same ones.
+    let fallback = match slices.first() {
+        Some(first)
+            if slices
+                .iter()
+                .all(|slice| slice.rows_owed() == first.rows_owed()) =>
+        {
+            Some(rows_owed(first)?)
+        }
+        _ => None,
+    };
+    // One range for every piece is the region's floor: which piece a row belongs to cannot change
+    // the outcome, so the batch needs no evaluation of its own.
+    if let Some(fallback) = &fallback {
+        return Ok(Some(fallback.clone()));
+    }
+
+    let evaluable = slices.iter().any(|slice| slice.expr.is_some());
+    let probe = if evaluable {
+        match piece_probe(context, slices, record_batch) {
+            Ok(probe) => Some(probe),
+            Err(e) => return unresolved_creator_slices(context, slices, fallback, &format!("{e}")),
+        }
+    } else {
+        None
+    };
+
+    let mut owed = Vec::with_capacity(slices.len());
+    // `None` selects every row, which is what a whole-domain piece states.
+    let mut selected: Vec<Option<BooleanArray>> = Vec::with_capacity(slices.len());
+    for slice in slices {
+        owed.push(rows_owed(slice)?);
+        let Some(expr) = &slice.expr else {
+            selected.push(None);
+            continue;
+        };
+        let Some(probe) = &probe else {
+            return unresolved_creator_slices(
+                context,
+                slices,
+                fallback,
+                "the probe batch of the piece columns is missing",
+            );
+        };
+        let filter = match expr.try_as_physical_expr(probe.schema_ref()) {
+            Ok(filter) => filter,
+            Err(e) => {
+                return unresolved_creator_slices(
+                    context,
+                    slices,
+                    fallback,
+                    &format!("a piece expression cannot be planned: {e}"),
+                );
+            }
+        };
+        match evaluate_piece_filter(filter.as_ref(), probe) {
+            Ok(mask) => selected.push(Some(mask)),
+            Err(e) => {
+                return unresolved_creator_slices(
+                    context,
+                    slices,
+                    fallback,
+                    &format!("a piece expression cannot be evaluated: {e}"),
+                );
+            }
+        }
+    }
+
+    let num_rows = record_batch.num_rows();
+    let selects = |index: usize, row: usize| -> bool {
+        selected[index].as_ref().is_none_or(|mask| mask.value(row))
+    };
+    let mut kept = BooleanBufferBuilder::new(num_rows);
+    for row in 0..num_rows {
+        // At most one piece usually selects a row, but two pieces of one domain may overlap: the
+        // row is kept when any selecting piece still owes it, and one piece's interval never
+        // widens another's.
+        let keep = (0..slices.len()).any(|index| selects(index, row) && owed[index].value(row));
+        if keep {
+            kept.append(true);
+            continue;
+        }
+        if (0..slices.len()).any(|index| selects(index, row)) {
+            // A piece selects the row and no longer owes it, so the row is consumed.
+            kept.append(false);
+            continue;
+        }
+        let (min, max) = piece_cursor_bounds(slices).unwrap_or_default();
+        let region_id = context.region_id();
+        return SequenceRangeUnsupportedSnafu {
+            region_id,
+            min_seq: min,
+            max_seq: max,
+            reason: format!(
+                "the physical-sequence read of a bulk memtable of region {} cannot resolve a \
+                 per-piece cursor: row {} of {} matches no candidate piece while the candidates \
+                 disagree on the rows they owe (cursors {}..={}), so bounding it by the least \
+                 advanced cursor {} would deliver the rows a more advanced piece has already \
+                 consumed",
+                region_id,
+                row + 1,
+                num_rows,
+                min,
+                max,
+                min
+            ),
+        }
+        .fail();
+    }
+
+    Ok(Some(BooleanArray::from(kept.finish())))
+}
+
+/// Answers a batch whose pieces cannot be resolved: the range every candidate carries when they
+/// all carry the same one, and a failure when they do not.
+///
+/// One range for every piece is the region's floor, so bounding the batch by it delivers exactly
+/// the rows the per-piece rule delivers. Several values mean the least advanced one is not exact
+/// — it delivers the rows a more advanced piece has already consumed — so the read fails instead
+/// of degrading silently.
+fn unresolved_creator_slices(
+    context: &BulkIterContext,
+    slices: &[PieceCursor],
+    fallback: Option<BooleanArray>,
+    detail: &str,
+) -> error::Result<Option<BooleanArray>> {
+    if let Some(fallback) = fallback {
+        return Ok(Some(fallback));
+    }
+    let (min, max) = piece_cursor_bounds(slices).unwrap_or_default();
+    let region_id = context.region_id();
+    debug!(
+        "Cannot resolve the piece cursors of a bulk memtable batch of region {} (candidates {}..={}), detail: {}",
+        region_id, min, max, detail
+    );
+    SequenceRangeUnsupportedSnafu {
+        region_id,
+        min_seq: min,
+        max_seq: max,
+        reason: format!(
+            "the physical-sequence read of a bulk memtable of region {} cannot resolve a \
+             per-piece cursor while the candidates disagree on the rows they owe (cursors \
+             {}..={}): bounding the batch by the least advanced cursor {} would deliver the rows \
+             a more advanced piece has already consumed. {}",
+            region_id, min, max, min, detail
+        ),
+    }
+    .fail()
+}
+
+/// Evaluates one piece expression over the whole probe batch.
+fn evaluate_piece_filter(
+    filter: &dyn PhysicalExpr,
+    probe: &RecordBatch,
+) -> error::Result<BooleanArray> {
+    let columnar_value = filter.evaluate(probe).context(EvalPartitionFilterSnafu)?;
+    let array = columnar_value
+        .into_array(probe.num_rows())
+        .context(EvalPartitionFilterSnafu)?;
+    let boolean = array
+        .as_any()
+        .downcast_ref::<BooleanArray>()
+        .context(UnexpectedSnafu {
+            reason: format!(
+                "a partition expression must evaluate to a boolean array, got {:?}",
+                array.data_type()
+            ),
+        })?;
+    // A null result is "not selected", the same rule the region partition filter applies.
+    let mut mask = boolean.values().clone();
+    if let Some(nulls) = boolean.nulls() {
+        mask = mask.bitand(nulls.inner());
+    }
+
+    Ok(BooleanArray::from(mask))
+}
+
+/// Builds the probe batch of the columns the piece expressions reference, taken from
+/// `record_batch`.
+///
+/// The scan adds those columns to the read columns (a physical-sequence read resolves a row's
+/// piece from them), so they are expected to be present. A column that is not cannot decide a
+/// row's piece, and guessing would drop rows, so the read fails instead.
+fn piece_probe(
+    context: &BulkIterContext,
+    slices: &[PieceCursor],
+    record_batch: &RecordBatch,
+) -> error::Result<RecordBatch> {
+    let metadata = context.read_format().metadata();
+    let mut referenced = HashSet::new();
+    for slice in slices {
+        if let Some(expr) = &slice.expr {
+            expr.collect_column_names(&mut referenced);
+        }
+    }
+
+    let mut fields = Vec::with_capacity(referenced.len());
+    let mut columns = Vec::with_capacity(referenced.len());
+    for column_metadata in &metadata.column_metadatas {
+        let name = &column_metadata.column_schema.name;
+        if !referenced.remove(name) {
+            continue;
+        }
+        let Some(index) = context
+            .read_format()
+            .projected_index_by_id(column_metadata.column_id)
+        else {
+            return UnexpectedSnafu {
+                reason: format!(
+                    "a piece expression references column '{}' (id {}), which this bulk memtable read does not carry",
+                    name, column_metadata.column_id
+                ),
+            }
+            .fail();
+        };
+        let Some(field) = record_batch.schema_ref().fields().get(index).cloned() else {
+            return UnexpectedSnafu {
+                reason: format!(
+                    "the bulk memtable batch has no column at index {} for '{}'",
+                    index, name
+                ),
+            }
+            .fail();
+        };
+        fields.push(field);
+        columns.push(record_batch.column(index).clone());
+    }
+    if let Some(missing) = referenced.into_iter().next() {
+        return UnexpectedSnafu {
+            reason: format!(
+                "a piece expression references column '{}', which this region does not have",
+                missing
+            ),
+        }
+        .fail();
+    }
+
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).context(ComputeArrowSnafu)
 }
 
 #[cfg(test)]

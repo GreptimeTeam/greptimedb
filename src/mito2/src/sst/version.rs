@@ -117,6 +117,19 @@ impl SstVersion {
             let file = file.into();
             let level = file.level;
             let new_index_version = file.index_version;
+            // Slots are keyed by bare `FileId`, but a handle names one physical object. A file
+            // of another creator replaces that object in the region, so the stale handle leaves
+            // every slot instead of lending the new one its bounds, index, proof or lifetime.
+            // It is not marked deleted: a reader that still holds it keeps its object.
+            for level_meta in levels.iter_mut() {
+                if level_meta
+                    .files
+                    .get(&file.file_id)
+                    .is_some_and(|visible| visible.file_id() != file.file_id())
+                {
+                    level_meta.files.remove(&file.file_id);
+                }
+            }
             // A trusted L0 adoption changes classification, not the physical object.
             // Detach the old handle without marking it deleted (old readers may hold it).
             // Admission rejects an existing L1 reference; see `prepare_region_edit`.
@@ -144,10 +157,14 @@ impl SstVersion {
                         }
                         let current = f.meta_ref();
                         if current.file_id() == file.file_id()
-                            && current.dedup_marker_trusted != file.dedup_marker_trusted
+                            && (current.dedup_marker_trusted != file.dedup_marker_trusted
+                                || current.row_sequence_provenance
+                                    != file.row_sequence_provenance)
                         {
-                            // Adopt the committed provenance with its file bounds and partition
-                            // scope while keeping the current index generation.
+                            // Adopt the committed provenance with its file bounds, partition scope
+                            // and row-sequence proof while keeping the current index generation.
+                            // Keeping an older proof against the committed metadata would leave
+                            // this version stating what a reopen cannot rebuild.
                             let meta = FileMeta {
                                 available_indexes: current.available_indexes.clone(),
                                 indexes: current.indexes.clone(),
@@ -481,6 +498,99 @@ mod tests {
         assert_eq!(!trusted, current.dedup_marker_trusted());
         assert_eq!(3, current.num_rows());
         assert_eq!(current.index_id(), old_reader.index_id());
+    }
+
+    /// The committed metadata states whether the bytes are proved, so installing it adopts that
+    /// statement in both directions even when the current index generation is retained. Keeping
+    /// the older statement would leave the version claiming what a reopen cannot rebuild.
+    #[rstest::rstest]
+    fn test_file_meta_row_sequence_proof_update_retains_a_newer_index(
+        #[values(false, true)] proved: bool,
+    ) {
+        let purger = new_noop_file_purger();
+        let region_id = RegionId::new(1, 1);
+        let file_id = FileId::random();
+        let proof = |proved: bool| {
+            if proved {
+                Some(file::RowSequenceProvenance::original(region_id, file_id))
+            } else {
+                None
+            }
+        };
+        let indexed = FileMeta {
+            region_id,
+            file_id,
+            index_version: 2,
+            available_indexes: smallvec::smallvec![crate::sst::file::IndexType::InvertedIndex],
+            row_sequence_provenance: proof(proved),
+            ..Default::default()
+        };
+        let mut version = SstVersion::new(crate::test_util::memtable_util::metadata_for_test());
+        version.add_files(purger.clone(), [indexed.clone()].into_iter());
+        let old_reader = version.levels()[0].files[&file_id].clone();
+        version.add_files(
+            purger,
+            [FileMeta {
+                index_version: 1,
+                row_sequence_provenance: proof(!proved),
+                num_rows: 3,
+                ..indexed.clone()
+            }]
+            .into_iter(),
+        );
+
+        let current = &version.levels()[0].files[&file_id];
+        assert_eq!(proved, old_reader.meta_ref().has_original_row_sequences());
+        assert_eq!(!proved, current.meta_ref().has_original_row_sequences());
+        assert_eq!(3, current.num_rows());
+        assert_eq!(current.index_id(), old_reader.index_id());
+    }
+
+    /// A slot is keyed by bare `FileId`, but a handle names one physical object. Another
+    /// creator's file under the same `FileId` has its own bounds, index generation and proof, so
+    /// it replaces the handle instead of borrowing its view, and the previous object stays with
+    /// the readers that still hold it.
+    #[rstest::rstest]
+    fn test_file_meta_of_another_creator_replaces_the_handle(
+        #[values(1, 2)] incoming_index_version: u64,
+    ) {
+        let purger = new_noop_file_purger();
+        let region_id = RegionId::new(1, 1);
+        let other_region_id = RegionId::new(1, 2);
+        let file_id = FileId::random();
+        let current = FileMeta {
+            region_id,
+            file_id,
+            index_version: 2,
+            available_indexes: smallvec::smallvec![crate::sst::file::IndexType::InvertedIndex],
+            num_rows: 7,
+            ..Default::default()
+        };
+        let mut version = SstVersion::new(crate::test_util::memtable_util::metadata_for_test());
+        version.add_files(purger.clone(), [current.clone()].into_iter());
+        let old_reader = version.levels()[0].files[&file_id].clone();
+        let incoming = FileMeta {
+            region_id: other_region_id,
+            file_id,
+            index_version: incoming_index_version,
+            available_indexes: smallvec::smallvec![crate::sst::file::IndexType::BloomFilterIndex],
+            num_rows: 3,
+            time_range: (
+                Timestamp::new_millisecond(0),
+                Timestamp::new_millisecond(1_000),
+            ),
+            ..Default::default()
+        };
+        version.add_files(purger, [incoming.clone()].into_iter());
+
+        let installed = &version.levels()[0].files[&file_id];
+        assert_eq!(incoming.file_id(), installed.file_id());
+        assert_eq!(&incoming, installed.meta_ref());
+        assert_eq!(&current, old_reader.meta_ref());
+        assert!(
+            !old_reader.is_deleted(),
+            "a reader that still holds the replaced object keeps it"
+        );
     }
 
     #[test]

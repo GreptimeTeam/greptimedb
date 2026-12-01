@@ -1044,6 +1044,7 @@ fn prepare_region_edit(
     );
     edit.validate_shared_reclassification(region_id)?;
     let current = region.version_control.current();
+    let l0_files = &current.version.ssts.levels()[0].files;
     let shared = &current.version.ssts.levels()[file::SHARED_LEVEL_SLOT].files;
     // Shared adoption is L0-only. The manifest is keyed by FileId and would
     // replace an existing reference, but installing a shared handle detaches
@@ -1081,6 +1082,7 @@ fn prepare_region_edit(
             imported.sequence = existing.sequence;
             imported.preserve_row_sequence = false;
             imported.dedup_marker_trusted = existing.dedup_marker_trusted;
+            imported.row_sequence_provenance = existing.row_sequence_provenance;
             snafu::ensure!(
                 &imported == existing,
                 crate::error::InvalidRequestSnafu {
@@ -1123,6 +1125,32 @@ fn prepare_region_edit(
         let trusted = !external && file.dedup_marker_trusted;
         file.dedup_marker_trusted =
             existing_shared.map_or(trusted, |meta| meta.dedup_marker_trusted);
+        // A proof names the creator object whose allocator numbered the bytes, so only a
+        // reference that still points at that object carries one. A visible reference keeps
+        // what the object already states: a repeat admission of a shared reference, or a
+        // reclassification of an L0 file, which moves no bytes. Its time and primary key bounds
+        // and partition scope are part of that statement, so the reference cannot narrow them: a
+        // read prunes by the file's own `time_range` and key range before it checks the proof, so
+        // a caller-supplied window or key range would hide rows the proof says the read has seen.
+        // A fresh object states a proof only on a route that derived it from committed inventory;
+        // an external caller proves nothing.
+        let mut visible = shared.get(&file.file_id);
+        if visible.is_none() && file.level == file::LEVEL_SHARED {
+            visible = l0_files.get(&file.file_id);
+        }
+        let file_region_id = file.region_id;
+        let visible = visible
+            .filter(|handle| handle.region_id() == file_region_id)
+            .map(|handle| handle.meta_ref());
+        if let Some(visible) = visible {
+            file.time_range = visible.time_range;
+            file.partition_expr = visible.partition_expr.clone();
+            file.row_sequence_provenance = visible.row_sequence_provenance;
+            file.primary_key_min = visible.primary_key_min.clone();
+            file.primary_key_max = visible.primary_key_max.clone();
+        } else if external {
+            file.row_sequence_provenance = None;
+        }
     }
     Ok(())
 }
@@ -1334,6 +1362,103 @@ mod tests {
                 assert!(queue.is_empty());
             }
         }
+    }
+
+    /// A proof states whose allocator numbered a file's bytes, so admission keeps the proof of a
+    /// route that read it out of committed inventory and drops what an external caller states
+    /// about an object this region never saw.
+    #[tokio::test]
+    async fn test_region_edit_admission_of_row_sequence_proof() {
+        use crate::sst::file::RowSequenceProvenance;
+
+        let mut env = TestEnv::new().await;
+        let engine = env.create_engine(Default::default()).await;
+        let region_id = RegionId::new(1, 1);
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Create(CreateRequestBuilder::new().build()),
+            )
+            .await
+            .unwrap();
+        let region = engine.get_region(region_id).unwrap();
+        let file = || {
+            let file_id = FileId::random();
+            FileMeta {
+                region_id,
+                file_id,
+                row_sequence_provenance: Some(RowSequenceProvenance::original(region_id, file_id)),
+                ..Default::default()
+            }
+        };
+        let proved = |edit: &RegionEdit| edit.files_to_add[0].has_original_row_sequences();
+
+        let mut external = RegionEdit {
+            files_to_add: vec![file()],
+            ..Default::default()
+        };
+        prepare_region_edit(&region, &mut external, true).unwrap();
+        assert!(!proved(&external), "an external caller proves nothing");
+
+        let mut inventory = RegionEdit {
+            files_to_add: vec![file()],
+            ..Default::default()
+        };
+        prepare_region_edit(&region, &mut inventory, false).unwrap();
+        assert!(
+            proved(&inventory),
+            "a staging or copy route keeps the proof its inventory states"
+        );
+    }
+
+    /// A shared reference reclassifies a file this region already shows without moving its
+    /// bytes, so the reference keeps the proof the visible object states, not the caller's.
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn test_shared_reclassification_keeps_the_visible_row_sequence_proof() {
+        use crate::sst::file::RowSequenceProvenance;
+
+        let mut env = TestEnv::new().await;
+        let engine = env.create_engine(Default::default()).await;
+        let region_id = RegionId::new(1, 1);
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Create(CreateRequestBuilder::new().build()),
+            )
+            .await
+            .unwrap();
+        let region = engine.get_region(region_id).unwrap();
+        let file_id = FileId::random();
+        let produced = FileMeta {
+            region_id,
+            file_id,
+            row_sequence_provenance: Some(RowSequenceProvenance::original(region_id, file_id)),
+            ..Default::default()
+        };
+        region.version_control.apply_edit(
+            Some(RegionEdit {
+                files_to_add: vec![produced.clone()],
+                ..Default::default()
+            }),
+            &[],
+            region.file_purger.clone(),
+        );
+
+        let mut reclassified = RegionEdit {
+            files_to_add: vec![FileMeta {
+                level: LEVEL_SHARED,
+                row_sequence_provenance: None,
+                ..produced.clone()
+            }],
+            ..Default::default()
+        };
+        prepare_region_edit(&region, &mut reclassified, true).unwrap();
+        assert_eq!(
+            Some(RowSequenceProvenance::original(region_id, file_id)),
+            reclassified.files_to_add[0].row_sequence_provenance,
+            "the visible object keeps its proof; the caller states nothing"
+        );
     }
 
     #[rstest::rstest]

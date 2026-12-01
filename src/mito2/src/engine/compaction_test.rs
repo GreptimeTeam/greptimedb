@@ -426,6 +426,86 @@ async fn test_compaction_preserves_flush_sequences_across_generations(
     assert_eq!(expected, read_sequences(&engine, region_id).await);
 }
 
+/// A flush whose encoder keeps the memtable's own numbers proves them; one that
+/// stamps a uniform sequence does not, and a merge inherits only proved inputs.
+#[rstest::rstest]
+#[case(false)]
+#[case(true)]
+#[tokio::test]
+async fn test_flush_and_compaction_row_sequence_provenance(#[case] preserve_row_sequence: bool) {
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            min_compaction_interval: Duration::from_secs(3600),
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .insert_option("preserve_row_sequence", &preserve_row_sequence.to_string())
+        .insert_option("compaction.type", "twcs")
+        .insert_option("compaction.twcs.time_window", "1h")
+        .build();
+    let columns = crate::test_util::rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    for start in [0, 10] {
+        put_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema: columns.clone(),
+                rows: build_rows_for_key("a", start, start + 2, 0),
+            },
+        )
+        .await;
+        flush(&engine, region_id).await;
+    }
+
+    let version = engine.get_region(region_id).unwrap().version();
+    let flushed: Vec<_> = version.ssts.levels()[0].files().collect();
+    assert_eq!(2, flushed.len());
+    assert!(
+        flushed
+            .iter()
+            .all(|file| file.meta_ref().has_original_row_sequences() == preserve_row_sequence)
+    );
+
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Compact(RegionCompactRequest {
+                options: api::v1::region::compact_request::Options::StrictWindow(
+                    api::v1::region::StrictWindow {
+                        window_seconds: 3600,
+                    },
+                ),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    let version = engine.get_region(region_id).unwrap().version();
+    let merged: Vec<_> = version
+        .ssts
+        .levels()
+        .iter()
+        .flat_map(|level| level.files())
+        .collect();
+    assert_eq!(
+        1,
+        merged.len(),
+        "the strict window must merge both flushed files"
+    );
+    assert_eq!(
+        preserve_row_sequence,
+        merged[0].meta_ref().has_original_row_sequences()
+    );
+}
+
 #[tokio::test]
 async fn test_partial_compaction_preserves_delete_order_flat() {
     assert_partial_compaction_preserves_delete_order(true).await;

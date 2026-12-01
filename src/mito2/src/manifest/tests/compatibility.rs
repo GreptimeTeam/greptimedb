@@ -17,7 +17,7 @@ use serde_json::json;
 use crate::manifest::action::{
     RegionCheckpoint, RegionManifest, RegionMetaAction, RegionMetaActionList,
 };
-use crate::sst::file::FileMeta;
+use crate::sst::file::{FileMeta, RowSequenceProvenance};
 
 const EDIT: &str =
     include_str!("../../../../../tests/compatibility/manifest/table_compaction/legacy-edit.json");
@@ -117,6 +117,55 @@ fn test_file_meta_dedup_marker_trust_is_optional() {
     assert_eq!(
         trusted,
         serde_json::from_value::<FileMeta>(encoded).unwrap()
+    );
+}
+
+#[test]
+fn test_file_meta_row_sequence_provenance_is_optional() {
+    let actions = RegionMetaActionList::decode(EDIT.as_bytes()).unwrap();
+    let RegionMetaAction::Edit(edit) = &actions.actions[0] else {
+        panic!("expected edit");
+    };
+    // Files written before the statement read as unproved and stay byte-identical.
+    let legacy = &edit.files_to_add[0];
+    assert!(legacy.row_sequence_provenance.is_none());
+    assert!(!legacy.has_original_row_sequences());
+    assert!(
+        serde_json::to_value(legacy)
+            .unwrap()
+            .get("row_sequence_provenance")
+            .is_none()
+    );
+
+    let original = FileMeta {
+        row_sequence_provenance: Some(RowSequenceProvenance::original(
+            legacy.region_id,
+            legacy.file_id,
+        )),
+        ..legacy.clone()
+    };
+    assert!(original.has_original_row_sequences());
+    let encoded = serde_json::to_value(&original).unwrap();
+    assert_eq!(
+        json!(format!(
+            "original:{}/{}",
+            legacy.region_id.as_u64(),
+            legacy.file_id
+        )),
+        encoded["row_sequence_provenance"]
+    );
+    assert_eq!(
+        original,
+        serde_json::from_value::<FileMeta>(encoded).unwrap()
+    );
+
+    // An unrecognized fact from a newer producer is unproved rather than unreadable.
+    let mut unknown = serde_json::to_value(&original).unwrap();
+    unknown["row_sequence_provenance"] = json!("rewritten:1/2");
+    assert!(
+        !serde_json::from_value::<FileMeta>(unknown)
+            .unwrap()
+            .has_original_row_sequences()
     );
 }
 

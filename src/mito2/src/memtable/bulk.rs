@@ -62,7 +62,7 @@ use crate::memtable::{
     AllocTracker, BoxedBatchIterator, BoxedRecordBatchIterator, EncodedBulkPart, EncodedRange,
     IterBuilder, KeyValues, MemScanMetrics, MemoryCharge, Memtable, MemtableBuilder, MemtableId,
     MemtableRange, MemtableRangeContext, MemtableRanges, MemtableRef, MemtableStats, RangesOptions,
-    group_by_sequence,
+    RegionPieceCursors, group_by_sequence,
 };
 use crate::read::flat_dedup::{FlatDedupIterator, FlatLastNonNull, FlatLastRow};
 use crate::read::flat_merge::FlatMergeIterator;
@@ -561,6 +561,7 @@ impl Memtable for BulkMemtable {
     ) -> Result<MemtableRanges> {
         let predicate = options.predicate;
         let sequence = options.sequence;
+        let creator_slices = options.creator_slices;
         let mut ranges = BTreeMap::new();
         let mut range_id = 0;
 
@@ -591,6 +592,7 @@ impl Memtable for BulkMemtable {
                             part: unordered_bulk_part,
                             context: context.clone(),
                             sequence,
+                            creator_slices: creator_slices.clone(),
                             // The sorted part may share buffers with the buffered writes.
                             charges: bulk_parts.unordered_charges.clone(),
                         }),
@@ -616,12 +618,14 @@ impl Memtable for BulkMemtable {
                         part: part.clone(),
                         context: context.clone(),
                         sequence,
+                        creator_slices: creator_slices.clone(),
                         charges,
                     }),
                     PartToMerge::Multi { part, .. } => Box::new(MultiBulkRangeIterBuilder {
                         part: part.clone(),
                         context: context.clone(),
                         sequence,
+                        creator_slices: creator_slices.clone(),
                         charges,
                     }),
                     PartToMerge::Encoded { part, file_id } => {
@@ -630,6 +634,7 @@ impl Memtable for BulkMemtable {
                             part: part.clone(),
                             context: context.clone(),
                             sequence,
+                            creator_slices: creator_slices.clone(),
                             charges,
                         })
                     }
@@ -945,6 +950,9 @@ pub struct BulkRangeIterBuilder {
     pub part: BulkPart,
     pub context: Arc<BulkIterContext>,
     pub sequence: Option<SequenceRange>,
+    /// The cursor of each piece a row may belong to
+    /// ([`RangesOptions::creator_slices`](crate::memtable::RangesOptions::creator_slices)).
+    pub creator_slices: Option<RegionPieceCursors>,
     /// Keeps the write buffer charged for the part while the range or its iterators are alive.
     charges: Vec<Arc<MemoryCharge>>,
 }
@@ -954,6 +962,7 @@ struct MultiBulkRangeIterBuilder {
     part: MultiBulkPart,
     context: Arc<BulkIterContext>,
     sequence: Option<SequenceRange>,
+    creator_slices: Option<RegionPieceCursors>,
     /// Keeps the write buffer charged for the part while the range or its iterators are alive.
     charges: Vec<Arc<MemoryCharge>>,
 }
@@ -991,7 +1000,8 @@ impl IterBuilder for BulkRangeIterBuilder {
             self.sequence,
             series_count,
             metrics,
-        );
+        )
+        .with_creator_slices(self.creator_slices.clone());
 
         Ok(charged(Box::new(iter), &self.charges))
     }
@@ -1026,10 +1036,12 @@ impl IterBuilder for MultiBulkRangeIterBuilder {
         _time_range: Option<(Timestamp, Timestamp)>,
         metrics: Option<MemScanMetrics>,
     ) -> Result<BoxedRecordBatchIterator> {
-        match self
-            .part
-            .read(self.context.clone(), self.sequence, metrics)?
-        {
+        match self.part.read(
+            self.context.clone(),
+            self.sequence,
+            self.creator_slices.clone(),
+            metrics,
+        )? {
             Some(iter) => Ok(charged(iter, &self.charges)),
             // All batches were pruned by the predicate. Return an empty iterator.
             None => Ok(Box::new(std::iter::empty())),
@@ -1051,6 +1063,7 @@ struct EncodedBulkRangeIterBuilder {
     part: EncodedBulkPart,
     context: Arc<BulkIterContext>,
     sequence: Option<SequenceRange>,
+    creator_slices: Option<RegionPieceCursors>,
     /// Keeps the write buffer charged for the part while the range or its iterators are alive.
     charges: Vec<Arc<MemoryCharge>>,
 }
@@ -1076,10 +1089,12 @@ impl IterBuilder for EncodedBulkRangeIterBuilder {
         _time_range: Option<(Timestamp, Timestamp)>,
         metrics: Option<MemScanMetrics>,
     ) -> Result<BoxedRecordBatchIterator> {
-        if let Some(iter) = self
-            .part
-            .read(self.context.clone(), self.sequence, metrics)?
-        {
+        if let Some(iter) = self.part.read(
+            self.context.clone(),
+            self.sequence,
+            self.creator_slices.clone(),
+            metrics,
+        )? {
             Ok(charged(iter, &self.charges))
         } else {
             // Return an empty iterator if no data to read
@@ -1095,6 +1110,7 @@ impl IterBuilder for EncodedBulkRangeIterBuilder {
         Some(EncodedRange {
             data: self.part.data()?.clone(),
             sst_info: self.part.to_sst_info(self.file_id)?,
+            keeps_source_row_sequences: self.part.keeps_source_row_sequences(),
             _charges: self.charges.clone(),
         })
     }
@@ -1312,8 +1328,8 @@ impl PartToMerge {
                 );
                 Some(Box::new(iter) as BoxedRecordBatchIterator)
             }
-            PartToMerge::Multi { part, .. } => part.read(context, None, None)?,
-            PartToMerge::Encoded { part, .. } => part.read(context, None, None)?,
+            PartToMerge::Multi { part, .. } => part.read(context, None, None, None)?,
+            PartToMerge::Encoded { part, .. } => part.read(context, None, None, None)?,
         };
         if plans.is_empty() {
             Ok(iter)

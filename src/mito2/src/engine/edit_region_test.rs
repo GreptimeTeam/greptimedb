@@ -838,6 +838,444 @@ async fn test_region_edit_clears_preserve_row_sequence() {
     assert_eq!(Some(1), file.meta_ref().sequence.map(|s| s.get()));
 }
 
+#[tokio::test]
+async fn test_region_edit_clears_row_sequence_provenance() {
+    use crate::sst::file::RowSequenceProvenance;
+
+    let mut env = TestEnv::new().await;
+    let (engine, _) = create_engine_with_request_listener(&mut env).await;
+
+    let region_id = RegionId::new(1, 1);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(CreateRequestBuilder::new().build()),
+        )
+        .await
+        .unwrap();
+    let region = engine.get_region(region_id).unwrap();
+
+    let file_id = FileId::random();
+    let mut edit = test_region_edit(region.region_id, file_id);
+    // The caller claims the file carries this region's allocator numbers...
+    edit.files_to_add[0].row_sequence_provenance =
+        Some(RowSequenceProvenance::original(region_id, file_id));
+
+    engine.edit_region(region.region_id, edit).await.unwrap();
+
+    // ...but a generic region edit installs an object this region never saw, so the claim is
+    // dropped from the version and from the manifest a reopen rebuilds it from.
+    let version = region.version();
+    let file = version.ssts.levels()[0]
+        .files
+        .iter()
+        .find(|(id, _)| **id == file_id)
+        .unwrap()
+        .1;
+    assert_eq!(None, file.meta_ref().row_sequence_provenance);
+    assert!(!file.meta_ref().has_original_row_sequences());
+    let manifest = region.manifest_ctx.manifest().await;
+    assert_eq!(
+        None, manifest.files[&file_id].row_sequence_provenance,
+        "the persisted metadata must agree with the version"
+    );
+}
+
+/// A shared reference reclassifies a visible L0 file without moving its bytes, so it states what
+/// that object states: a caller-supplied window or key range cannot narrow it, because a read
+/// prunes a file by its own bounds before it checks the proof the reference inherited.
+#[cfg(feature = "enterprise")]
+#[tokio::test]
+async fn test_shared_reclassification_keeps_the_visible_row_bounds() {
+    use bytes::Bytes;
+    use common_recordbatch::RecordBatches;
+    use datafusion_common::ScalarValue;
+    use datafusion_expr::{col, lit};
+    use datatypes::value::Value;
+    use partition::expr::{PartitionExpr, RestrictedOp, col as partition_col};
+    use store_api::storage::{CursorShard, ScanRequest};
+
+    use crate::engine::scan_slice_test::{piece_scan, scan_row_sequences};
+    use crate::read::flat_projection::FlatProjectionMapper;
+    use crate::read::scan_region::{PredicateGroup, ScanInput};
+    use crate::sst::file::{FileHandle, LEVEL_SHARED, SHARED_LEVEL_SLOT};
+    use crate::test_util::sst_util::new_primary_key;
+    use crate::test_util::{
+        flush_region, new_noop_file_purger, put_rows, reopen_region, rows_schema,
+    };
+
+    /// Rows of the region inside the window `[0s, 3s)`, which only contains the flushed rows.
+    async fn rows_in_window(engine: &MitoEngine, region_id: RegionId) -> usize {
+        let request = ScanRequest {
+            filters: vec![
+                col("ts")
+                    .gt_eq(lit(ScalarValue::TimestampMillisecond(Some(0), None)))
+                    .and(col("ts").lt(lit(ScalarValue::TimestampMillisecond(Some(3_000), None)))),
+            ],
+            ..Default::default()
+        };
+        let stream = engine.scan_to_stream(region_id, request).await.unwrap();
+        RecordBatches::try_collect(stream)
+            .await
+            .unwrap()
+            .iter()
+            .map(|batch| batch.num_rows())
+            .sum()
+    }
+
+    /// The rows of tag `tag` and the sequence each carries, read through an exact scan that opts
+    /// into the files' own numbers.
+    async fn tag_rows(engine: &MitoEngine, region_id: RegionId, tag: &str) -> Vec<(i64, u64)> {
+        let snapshot = engine
+            .get_region(region_id)
+            .unwrap()
+            .version()
+            .last_sequence;
+        scan_row_sequences(
+            engine,
+            region_id,
+            ScanRequest {
+                filters: vec![col("tag_0").eq(lit(tag))],
+                ..piece_scan(region_id, vec![CursorShard::whole_domain(0)], 0, snapshot)
+            },
+        )
+        .await
+    }
+
+    /// Whether the scanner skips `file` by its manifest-level bounds for `tag_0 = tag`.
+    fn prunes(region: &MitoRegionRef, file: &FileHandle, tag: &str) -> bool {
+        let metadata = region.version().metadata.clone();
+        let mapper = FlatProjectionMapper::new(&metadata, [0, 1, 2]).unwrap();
+        let predicate = PredicateGroup::new(&metadata, &[col("tag_0").eq(lit(tag))]).unwrap();
+        ScanInput::builder(region.access_layer.clone(), mapper)
+            .with_predicate(predicate)
+            .build()
+            .can_manifest_prune_file(file)
+    }
+
+    let mut env = TestEnv::with_prefix("shared-reclassification-bounds").await;
+    let engine = env
+        .create_engine(MitoConfig {
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let create = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .insert_option("preserve_row_sequence", "true")
+        .build();
+    engine
+        .handle_request(region_id, RegionRequest::Create(create.clone()))
+        .await
+        .unwrap();
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: rows_schema(&create),
+            rows: build_rows(0, 3),
+        },
+    )
+    .await;
+    flush_region(&engine, region_id, None).await;
+    assert_eq!(3, rows_in_window(&engine, region_id).await);
+
+    let region = engine.get_region(region_id).unwrap();
+    let source = region.version().ssts.levels()[0]
+        .files()
+        .next()
+        .expect("the flush writes one file")
+        .meta_ref()
+        .clone();
+    assert!(
+        source.has_original_row_sequences(),
+        "the preserving flush proves its rows"
+    );
+    let source_min = source
+        .primary_key_min
+        .clone()
+        .expect("the flush records the object's key range");
+    let source_max = source
+        .primary_key_max
+        .clone()
+        .expect("the flush records the object's key range");
+    let row_of_tag_1 = vec![(1_000, 2)];
+    assert_eq!(
+        row_of_tag_1,
+        tag_rows(&engine, region_id, "1").await,
+        "the flushed row of tag `1` is visible before the move"
+    );
+    // Well-formed bounds of the same encoding, disjoint from every key the object holds: a file
+    // that stated them would be pruned from a read of the row they exclude.
+    let supplied = Bytes::from(new_primary_key(&["zz"]));
+    assert!(
+        source_max < supplied,
+        "the supplied key range excludes every key the object holds"
+    );
+    let supplied_meta = FileMeta {
+        primary_key_min: Some(supplied.clone()),
+        primary_key_max: Some(supplied),
+        ..source.clone()
+    };
+    assert!(
+        prunes(
+            &region,
+            &FileHandle::new(supplied_meta.clone(), new_noop_file_purger()),
+            "1"
+        ),
+        "the supplied key range would prune the file from the read of that row"
+    );
+    assert!(
+        !prunes(
+            &region,
+            &FileHandle::new(source.clone(), new_noop_file_purger()),
+            "1"
+        ),
+        "the object's own key range holds the row, so its file cannot be pruned"
+    );
+    let scope = PartitionExpr::new(
+        partition_col("tag_0"),
+        RestrictedOp::GtEq,
+        Value::UInt32(1).into(),
+    );
+    engine
+        .edit_region(
+            region_id,
+            RegionEdit {
+                files_to_add: vec![FileMeta {
+                    level: LEVEL_SHARED,
+                    // A falsely disjoint window and a scope this object never had.
+                    time_range: (
+                        Timestamp::new_millisecond(10_000),
+                        Timestamp::new_millisecond(10_000),
+                    ),
+                    partition_expr: Some(scope.into()),
+                    row_sequence_provenance: None,
+                    ..supplied_meta
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let region = engine.get_region(region_id).unwrap();
+    let version = region.version();
+    let shared_handle = &version.ssts.levels()[SHARED_LEVEL_SLOT].files[&source.file_id];
+    let shared = shared_handle.meta_ref().clone();
+    assert_eq!(
+        source.time_range, shared.time_range,
+        "the moved object keeps the bounds its rows have"
+    );
+    assert_eq!(
+        (Some(source_min), Some(source_max)),
+        (
+            shared.primary_key_min.clone(),
+            shared.primary_key_max.clone()
+        ),
+        "the moved object keeps the key range its rows have"
+    );
+    assert!(
+        !prunes(&region, shared_handle, "1"),
+        "the installed reference states the object's own key range"
+    );
+    assert_eq!(source.partition_expr, shared.partition_expr);
+    assert_eq!(
+        source.row_sequence_provenance,
+        shared.row_sequence_provenance
+    );
+    assert!(shared.has_original_row_sequences());
+    assert!(version.ssts.levels()[0].files.is_empty());
+    assert_eq!(
+        3,
+        rows_in_window(&engine, region_id).await,
+        "the original timestamps stay readable after the move"
+    );
+    assert_eq!(
+        row_of_tag_1,
+        tag_rows(&engine, region_id, "1").await,
+        "the row the supplied key range excluded is still served, with its own sequence"
+    );
+    let manifest = region.manifest_ctx.manifest().await;
+    assert_eq!(
+        source.time_range,
+        manifest.files[&source.file_id].time_range
+    );
+    assert_eq!(
+        source.primary_key_min, manifest.files[&source.file_id].primary_key_min,
+        "the manifest commits the object's own key range"
+    );
+
+    reopen_region(
+        &engine,
+        region_id,
+        region.table_dir().to_string(),
+        true,
+        create.options.clone(),
+    )
+    .await;
+    let reopened = engine.get_region(region_id).unwrap();
+    assert_eq!(
+        manifest.files[&source.file_id].as_ref(),
+        reopened.version().ssts.levels()[SHARED_LEVEL_SLOT].files[&source.file_id].meta_ref()
+    );
+    assert_eq!(
+        3,
+        rows_in_window(&engine, region_id).await,
+        "a reopen rebuilds the same bounds"
+    );
+    assert_eq!(
+        row_of_tag_1,
+        tag_rows(&engine, region_id, "1").await,
+        "a reopen rebuilds the same key range, so the row is still served"
+    );
+}
+
+/// A level slot and the manifest are keyed by bare `FileId`, while a handle names one physical
+/// object. Installing another creator's file under a live `FileId` must show that object's own
+/// bounds, index generation and proof, and a delayed notification must not switch the region back
+/// to the object the manifest replaced.
+#[tokio::test]
+async fn test_same_file_id_of_another_creator_installs_the_committed_handle() {
+    use crate::sst::file::{RegionFileId, RowSequenceProvenance};
+    use crate::test_util::reopen_region;
+
+    /// Installs `meta` the way a copy or repartition route does, keeping the stated inventory.
+    async fn install_reference(engine: &MitoEngine, region_id: RegionId, meta: FileMeta) {
+        let (tx, rx) = oneshot::channel();
+        let request = RegionEditRequest::new(
+            region_id,
+            RegionEdit {
+                files_to_add: vec![meta],
+                ..Default::default()
+            },
+            false,
+            tx,
+        )
+        .for_copy_region();
+        engine
+            .inner
+            .workers
+            .submit_to_worker(region_id, WorkerRequest::EditRegion(request))
+            .await
+            .unwrap();
+        rx.await.unwrap().unwrap();
+    }
+
+    let mut env = TestEnv::with_prefix("same-file-id-other-creator").await;
+    let engine = env
+        .create_engine(MitoConfig {
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let creator_id = RegionId::new(1, 0);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(CreateRequestBuilder::new().build()),
+        )
+        .await
+        .unwrap();
+    let file_id = FileId::random();
+    let creator = FileMeta {
+        region_id: creator_id,
+        file_id,
+        index_version: 2,
+        available_indexes: smallvec::smallvec![IndexType::InvertedIndex],
+        index_file_size: 100,
+        num_rows: 7,
+        time_range: (
+            Timestamp::new_millisecond(5_000),
+            Timestamp::new_millisecond(6_000),
+        ),
+        row_sequence_provenance: Some(RowSequenceProvenance::original(creator_id, file_id)),
+        ..Default::default()
+    };
+    install_reference(&engine, region_id, creator.clone()).await;
+    let region = engine.get_region(region_id).unwrap();
+    assert_eq!(
+        creator.row_sequence_provenance,
+        region.version().ssts.levels()[0].files[&file_id]
+            .meta_ref()
+            .row_sequence_provenance,
+        "the reference keeps the proof its inventory states"
+    );
+
+    // A physical copy of the same bytes reuses the file ID under this region with its own index
+    // generation of equal freshness and no proof of the numbers inside them.
+    let copy = FileMeta {
+        region_id,
+        file_id,
+        index_version: 2,
+        available_indexes: smallvec::smallvec![IndexType::BloomFilterIndex],
+        index_file_size: 200,
+        num_rows: 3,
+        time_range: (
+            Timestamp::new_millisecond(0),
+            Timestamp::new_millisecond(1_000),
+        ),
+        ..Default::default()
+    };
+    install_reference(&engine, region_id, copy.clone()).await;
+
+    let installed = region.version().ssts.levels()[0].files[&file_id]
+        .meta_ref()
+        .clone();
+    assert_eq!(RegionFileId::new(region_id, file_id), installed.file_id());
+    assert_eq!(copy.time_range, installed.time_range);
+    assert_eq!(copy.num_rows, installed.num_rows);
+    assert_eq!(copy.available_indexes, installed.available_indexes);
+    assert_eq!(copy.index_file_size, installed.index_file_size);
+    assert_eq!(
+        None, installed.row_sequence_provenance,
+        "another creator's proof is not carried across"
+    );
+    let manifest = region.manifest_ctx.manifest().await;
+    assert_eq!(
+        RegionFileId::new(region_id, file_id),
+        manifest.files[&file_id].file_id()
+    );
+
+    // A delayed notification of the replaced object states a newer index generation of its own;
+    // it must not switch the region back to an object the manifest no longer commits.
+    let mut stale = creator;
+    stale.index_version = 3;
+    region
+        .apply_published_edit(
+            RegionEdit {
+                files_to_add: vec![stale],
+                ..Default::default()
+            },
+            &[],
+        )
+        .await;
+    let after_late = region.version().ssts.levels()[0].files[&file_id]
+        .meta_ref()
+        .clone();
+    assert_eq!(RegionFileId::new(region_id, file_id), after_late.file_id());
+    assert_eq!(copy.time_range, after_late.time_range);
+    assert_eq!(copy.num_rows, after_late.num_rows);
+
+    reopen_region(
+        &engine,
+        region_id,
+        region.table_dir().to_string(),
+        true,
+        Default::default(),
+    )
+    .await;
+    let reopened = engine.get_region(region_id).unwrap();
+    let manifest = reopened.manifest_ctx.manifest().await;
+    let visible = reopened.version().ssts.levels()[0].files[&file_id]
+        .meta_ref()
+        .clone();
+    assert_eq!(RegionFileId::new(region_id, file_id), visible.file_id());
+    assert_eq!(manifest.files[&file_id].as_ref(), &visible);
+}
+
 async fn wait_until_region_is_in_editing(region: &MitoRegionRef) {
     tokio::time::timeout(Duration::from_secs(3), async {
         while region.state() != RegionRoleState::Leader(RegionLeaderState::Editing) {

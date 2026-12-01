@@ -252,6 +252,95 @@ async fn test_copy_shared_reference_contract(
     );
 }
 
+/// A physical copy relabels the bytes under a new creator, so the target inherits no proof of the
+/// numbers inside them: an exact physical read refuses the copied file instead of replaying the
+/// source's numbering as this region's.
+#[tokio::test]
+async fn test_copy_region_from_drops_the_row_sequence_proof() {
+    use store_api::storage::CursorShard;
+
+    use crate::engine::scan_slice_test::{piece_scan, scan_error};
+    use crate::test_util::{build_rows_for_key, flush_region};
+
+    let mut env = TestEnv::with_prefix("copy-region-row-sequence-proof").await;
+    let engine = env
+        .create_engine(MitoConfig {
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .await;
+    let source_id = RegionId::new(1, 1);
+    let target_id = RegionId::new(1, 2);
+    let request = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .insert_option("preserve_row_sequence", "true")
+        .build();
+    let schema = rows_schema(&request);
+    for id in [source_id, target_id] {
+        engine
+            .handle_request(id, RegionRequest::Create(request.clone()))
+            .await
+            .unwrap();
+    }
+    put_rows(
+        &engine,
+        source_id,
+        Rows {
+            schema,
+            rows: build_rows_for_key("0", 0, 3, 0),
+        },
+    )
+    .await;
+    flush_region(&engine, source_id, None).await;
+    let source_file = engine
+        .get_region(source_id)
+        .unwrap()
+        .version()
+        .ssts
+        .levels()[0]
+        .files()
+        .next()
+        .expect("the preserving flush writes one file")
+        .meta_ref()
+        .clone();
+    assert!(source_file.has_original_row_sequences());
+
+    let copied = engine
+        .copy_region_from(
+            target_id,
+            MitoCopyRegionFromRequest {
+                source_region_id: source_id,
+                parallelism: 1,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(vec![source_file.file_id], copied.copied_file_ids);
+
+    let target = engine.get_region(target_id).unwrap();
+    let installed = target.version();
+    let copy = installed.ssts.levels()[0].files[&source_file.file_id].meta_ref();
+    assert_eq!(target_id, copy.region_id);
+    assert_eq!(None, copy.row_sequence_provenance);
+    assert!(!copy.has_original_row_sequences());
+    let manifest = target.manifest_ctx.manifest().await;
+    assert_eq!(
+        None,
+        manifest.files[&source_file.file_id].row_sequence_provenance
+    );
+
+    let err = scan_error(
+        &engine,
+        target_id,
+        piece_scan(source_id, vec![CursorShard::whole_domain(0)], 0, 10),
+    )
+    .await;
+    assert!(
+        matches!(err, Error::SequenceRangeUnsupported { .. }),
+        "a copied file states nothing about its numbers, so the exact read must refuse it: {err}"
+    );
+}
+
 #[tokio::test]
 async fn test_engine_copy_region_from() {
     common_telemetry::init_default_ut_logging();

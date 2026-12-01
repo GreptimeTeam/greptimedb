@@ -15,7 +15,7 @@
 //! Dummy catalog for region server.
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
@@ -39,14 +39,19 @@ use session::context::{QueryContext, QueryContextRef};
 use snafu::ResultExt;
 use store_api::metadata::RegionMetadataRef;
 use store_api::region_engine::RegionEngineRef;
-use store_api::storage::{RegionId, ScanRequest, TimeSeriesDistribution, TimeSeriesRowSelector};
+use store_api::storage::{
+    CursorShard, RegionId, ScanRequest, TimeSeriesDistribution, TimeSeriesRowSelector,
+};
 use table::TableRef;
 use table::metadata::{TableId, TableInfoRef};
 use table::table::adapter::{dictionary_encode_string_columns, supports_pk_dictionary_encoding};
 use table::table::scan::RegionScanExec;
 
-use crate::error::{GetRegionMetadataSnafu, Result};
-use crate::options::{FlowIncrementalMode, FlowQueryExtensions};
+use crate::error::{GetRegionMetadataSnafu, InvalidQueryContextExtensionSnafu, Result};
+use crate::options::{
+    FLOW_INCREMENTAL_AFTER_SEQS, FLOW_INCREMENTAL_MODE, FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE,
+    FLOW_READ_ROW_SEQUENCE, FlowIncrementalMode, FlowQueryExtensions,
+};
 
 /// Resolve to the given region (specified by [RegionId]) unconditionally.
 #[derive(Clone, Debug)]
@@ -389,6 +394,13 @@ struct FlowScanDecision {
     skip_sst_files: bool,
     /// Whether this source scan must enforce the exact sequence range.
     exact_sequence_range: bool,
+    /// Whether the read bounds rows with cursor pieces instead of the handle's admission
+    /// barrier, so a file adopted from another region is split into consumed and unconsumed
+    /// rows.
+    read_row_sequence: bool,
+    /// The cursor pieces of every creator region, keyed by the region that allocated the
+    /// numbers. Only a physical row-sequence read carries them.
+    creator_cursor_shards: Option<Arc<BTreeMap<u64, Vec<CursorShard>>>>,
 }
 
 impl FlowScanDecision {
@@ -400,6 +412,8 @@ impl FlowScanDecision {
             memtable_max_sequence: None,
             skip_sst_files: false,
             exact_sequence_range: false,
+            read_row_sequence: false,
+            creator_cursor_shards: None,
         }
     }
 }
@@ -415,6 +429,8 @@ fn decide_flow_scan(query_ctx: &QueryContext, region_id: RegionId) -> Result<Flo
             memtable_max_sequence: query_ctx.get_snapshot(region_id.as_u64()),
             skip_sst_files: false,
             exact_sequence_range: false,
+            read_row_sequence: false,
+            creator_cursor_shards: None,
         });
     };
 
@@ -427,12 +443,10 @@ fn decide_flow_scan(query_ctx: &QueryContext, region_id: RegionId) -> Result<Flo
 
     let apply_incremental = flow_extensions.validate_for_scan(region_id)?;
 
+    // A region's own memtables and files carry numbers this region allocated, but a region-level
+    // bound cannot tell which piece a row belongs to, so it starts after the least advanced one.
     let memtable_min_sequence = if apply_incremental {
-        flow_extensions
-            .incremental_after_seqs
-            .as_ref()
-            .and_then(|seqs| seqs.get(&region_id.as_u64()))
-            .copied()
+        flow_extensions.region_cursor(region_id.as_u64())
     } else {
         None
     };
@@ -450,6 +464,29 @@ fn decide_flow_scan(query_ctx: &QueryContext, region_id: RegionId) -> Result<Flo
         && memtable_min_sequence.is_some()
         && flow_extensions.incremental_mode == Some(FlowIncrementalMode::MemtableOnly);
 
+    // Only an exact incremental delta can act on a piece cursor: a memtable-only read never
+    // carries row sequences, so it must not opt into a physical-sequence read.
+    let read_row_sequence = apply_incremental
+        && flow_extensions.read_row_sequence
+        && flow_extensions.incremental_mode == Some(FlowIncrementalMode::SequenceRange);
+
+    // A payload that states its cursors piece by piece states expressions and upper bounds a
+    // request built from region-level numbers cannot carry. Refuse it rather than read it
+    // without what it states.
+    if flow_extensions.states_piece_cursors() && !read_row_sequence {
+        return InvalidQueryContextExtensionSnafu {
+            reason: format!(
+                "{} states per-piece cursors, which only a physical piece read enforces: {}={} \
+                 and {}=true are required.",
+                FLOW_INCREMENTAL_AFTER_SEQS,
+                FLOW_INCREMENTAL_MODE,
+                FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE,
+                FLOW_READ_ROW_SEQUENCE
+            ),
+        }
+        .fail();
+    }
+
     Ok(FlowScanDecision {
         is_sink_scan: false,
         snapshot_on_scan: memtable_max_sequence.is_none()
@@ -459,6 +496,15 @@ fn decide_flow_scan(query_ctx: &QueryContext, region_id: RegionId) -> Result<Flo
         skip_sst_files,
         exact_sequence_range: apply_incremental
             && flow_extensions.incremental_mode == Some(FlowIncrementalMode::SequenceRange),
+        read_row_sequence,
+        // A physical-sequence read is the only read that compares a row of an adopted file
+        // against the domain its number came from, so it is the only one that needs the
+        // creator's pieces.
+        creator_cursor_shards: if read_row_sequence {
+            flow_extensions.creator_cursor_shards()
+        } else {
+            None
+        },
     })
 }
 
@@ -477,6 +523,8 @@ fn build_scan_request(
         skip_sst_files: decision.skip_sst_files,
         snapshot_on_scan: decision.snapshot_on_scan,
         exact_sequence_range: decision.exact_sequence_range,
+        read_row_sequence: decision.read_row_sequence,
+        creator_cursor_shards: decision.creator_cursor_shards.clone(),
         memtable_min_sequence: decision.memtable_min_sequence,
         memtable_max_sequence: decision.memtable_max_sequence,
         ..Default::default()
@@ -674,8 +722,10 @@ mod tests {
     use crate::error::Error;
     use crate::options::{
         FLOW_INCREMENTAL_AFTER_SEQS, FLOW_INCREMENTAL_MODE, FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE,
-        FLOW_RETURN_REGION_SEQ, FLOW_SINK_TABLE_ID,
+        FLOW_READ_ROW_SEQUENCE, FLOW_RETURN_REGION_SEQ, FLOW_SINK_TABLE_ID,
     };
+    use datatypes::value::Value;
+    use partition::expr::{Operand, col as partition_col};
 
     #[test]
     fn test_nullable_label_filter_pushdown() {
@@ -1163,5 +1213,434 @@ mod tests {
         let err = scan_request_from_query_context(region_id, &query_ctx).unwrap_err();
         assert!(matches!(err, Error::InvalidQueryContextExtension { .. }));
         assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+    }
+
+    /// The identity of one half-open expression slice `k0 >= lo AND k0 < hi`, in the form the
+    /// extension carries it.
+    fn slice_expr(lo: u64, hi: u64) -> String {
+        partition_col("k0")
+            .gt_eq(Operand::Value(Value::UInt64(lo)))
+            .and(partition_col("k0").lt(Operand::Value(Value::UInt64(hi))))
+            .as_json_str()
+            .unwrap()
+    }
+
+    /// A `sequence_range` query context that opts into a physical row-sequence read.
+    fn opted_in_sequence_range_context(
+        after_seqs: String,
+        snapshot_seqs: &[(RegionId, u64)],
+    ) -> QueryContext {
+        QueryContextBuilder::default()
+            .extensions(HashMap::from([
+                (
+                    FLOW_INCREMENTAL_MODE.to_string(),
+                    FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE.to_string(),
+                ),
+                (FLOW_INCREMENTAL_AFTER_SEQS.to_string(), after_seqs),
+                (FLOW_READ_ROW_SEQUENCE.to_string(), "true".to_string()),
+            ]))
+            .snapshot_seqs(Arc::new(RwLock::new(
+                snapshot_seqs
+                    .iter()
+                    .map(|(id, seq)| (id.as_u64(), *seq))
+                    .collect::<HashMap<u64, u64>>(),
+            )))
+            .build()
+    }
+
+    fn shards_of(request: &ScanRequest) -> BTreeMap<u64, Vec<CursorShard>> {
+        request
+            .creator_cursor_shards
+            .as_deref()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Two pieces of one creator reach the scan request with their own bounds: a single
+    /// region-level lower/upper bound would deliver the rows of the piece it dropped, or drop
+    /// those of the piece still owed.
+    #[test]
+    fn test_scan_request_from_sequence_range_context_carries_every_piece() {
+        let region_id = test_region_id();
+        let low = slice_expr(0, 50);
+        let high = slice_expr(50, 100);
+        let query_ctx = opted_in_sequence_range_context(
+            format!(
+                r#"{{"{}":{{"version":3,"shards":[{{"expr":{},"seq":10,"until":20}},{{"expr":{},"seq":30,"until":45}}]}}}}"#,
+                region_id.as_u64(),
+                serde_json::to_string(&low).unwrap(),
+                serde_json::to_string(&high).unwrap()
+            ),
+            &[(region_id, 60)],
+        );
+
+        let request = scan_request_from_query_context(region_id, &query_ctx).unwrap();
+
+        assert!(request.read_row_sequence);
+        assert!(request.exact_sequence_range);
+        assert_eq!(
+            shards_of(&request),
+            BTreeMap::from([(
+                region_id.as_u64(),
+                vec![
+                    CursorShard::new(Some(low), 10).with_until(20),
+                    CursorShard::new(Some(high), 30).with_until(45),
+                ]
+            )])
+        );
+        // The request envelope is the least advanced piece, not the cursor of any row.
+        assert_eq!(request.memtable_min_sequence, Some(10));
+        assert_eq!(request.memtable_max_sequence, Some(60));
+    }
+
+    /// A creator's bounds state the numbers that creator allocated, so neither the holding
+    /// region's snapshot nor its own floor may cap them.
+    #[test]
+    fn test_scan_request_from_sequence_range_context_keeps_a_foreign_creator_bounds() {
+        let region_id = test_region_id();
+        let foreign_region_id = RegionId::new(region_id.table_id(), 2);
+        let low = slice_expr(0, 50);
+        let query_ctx = opted_in_sequence_range_context(
+            format!(
+                r#"{{"{}":{{"version":3,"shards":[{{"expr":null,"seq":5,"until":50}}]}},"{}":{{"version":3,"shards":[{{"expr":{},"seq":2,"until":900}}]}}}}"#,
+                region_id.as_u64(),
+                foreign_region_id.as_u64(),
+                serde_json::to_string(&low).unwrap()
+            ),
+            &[(region_id, 100)],
+        );
+
+        let request = scan_request_from_query_context(region_id, &query_ctx).unwrap();
+
+        assert_eq!(
+            shards_of(&request),
+            BTreeMap::from([
+                (
+                    region_id.as_u64(),
+                    vec![CursorShard::whole_domain(5).with_until(50)]
+                ),
+                (
+                    foreign_region_id.as_u64(),
+                    vec![CursorShard::new(Some(low), 2).with_until(900)]
+                ),
+            ]),
+            "the holder's snapshot and floor bound only the rows the holder allocated"
+        );
+        assert_eq!(request.memtable_min_sequence, Some(5));
+        assert_eq!(request.memtable_max_sequence, Some(100));
+    }
+
+    /// A region stated as one number is its complete value domain, which is what the engine
+    /// reads as a whole-domain piece.
+    #[test]
+    fn test_scan_request_from_sequence_range_context_reads_a_scalar_as_whole_domain() {
+        let region_id = test_region_id();
+        let query_ctx = opted_in_sequence_range_context(
+            format!(r#"{{"{}":10}}"#, region_id.as_u64()),
+            &[(region_id, 42)],
+        );
+
+        let request = scan_request_from_query_context(region_id, &query_ctx).unwrap();
+
+        assert!(request.read_row_sequence);
+        assert_eq!(
+            shards_of(&request),
+            BTreeMap::from([(region_id.as_u64(), vec![CursorShard::whole_domain(10)])])
+        );
+        assert_eq!(request.memtable_min_sequence, Some(10));
+        assert_eq!(request.memtable_max_sequence, Some(42));
+        assert_eq!(request.sst_min_sequence, None);
+    }
+
+    /// The opt-in does not replace the holder's snapshot binding: without a cached bound the
+    /// scan still binds one on open, so a stale upper bound is still rejected by the engine.
+    #[test]
+    fn test_scan_request_from_sequence_range_context_still_binds_the_holder_snapshot() {
+        let region_id = test_region_id();
+        let query_ctx =
+            opted_in_sequence_range_context(format!(r#"{{"{}":10}}"#, region_id.as_u64()), &[]);
+
+        let request = scan_request_from_query_context(region_id, &query_ctx).unwrap();
+
+        assert!(request.read_row_sequence);
+        assert!(request.snapshot_on_scan);
+        assert_eq!(request.memtable_max_sequence, None);
+        assert_eq!(request.memtable_min_sequence, Some(10));
+        assert!(!request.skip_sst_files);
+    }
+
+    /// A region-level payload that does not opt in keeps the legacy sequence-range read: no
+    /// physical row sequences, no cursor pieces, and the same envelope it always carried. A
+    /// piece payload in the same mode is refused instead (see the refusal test below).
+    #[test]
+    fn test_scan_request_from_sequence_range_context_without_the_opt_in_stays_legacy() {
+        let region_id = test_region_id();
+        let query_ctx = QueryContextBuilder::default()
+            .extensions(HashMap::from([
+                (
+                    FLOW_INCREMENTAL_MODE.to_string(),
+                    FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE.to_string(),
+                ),
+                (
+                    FLOW_INCREMENTAL_AFTER_SEQS.to_string(),
+                    format!(r#"{{"{}":10}}"#, region_id.as_u64()),
+                ),
+            ]))
+            .build();
+
+        let request = scan_request_from_query_context(region_id, &query_ctx).unwrap();
+
+        assert!(!request.read_row_sequence);
+        assert_eq!(request.creator_cursor_shards, None);
+        assert!(request.exact_sequence_range);
+        assert_eq!(request.memtable_min_sequence, Some(10));
+        assert!(request.snapshot_on_scan);
+    }
+
+    /// Historical memtable-only reads never read physical row sequences, even when the query
+    /// states the opt-in.
+    #[test]
+    fn test_scan_request_from_memtable_only_context_never_reads_row_sequence() {
+        let region_id = test_region_id();
+        let query_ctx = QueryContextBuilder::default()
+            .extensions(HashMap::from([
+                (
+                    FLOW_INCREMENTAL_MODE.to_string(),
+                    "memtable_only".to_string(),
+                ),
+                (
+                    FLOW_INCREMENTAL_AFTER_SEQS.to_string(),
+                    format!(r#"{{"{}":55}}"#, region_id.as_u64()),
+                ),
+                (FLOW_READ_ROW_SEQUENCE.to_string(), "true".to_string()),
+            ]))
+            .build();
+
+        let request = scan_request_from_query_context(region_id, &query_ctx).unwrap();
+
+        assert!(!request.read_row_sequence);
+        assert_eq!(request.creator_cursor_shards, None);
+        assert!(request.skip_sst_files);
+        assert!(!request.exact_sequence_range);
+        assert_eq!(request.memtable_min_sequence, Some(55));
+    }
+
+    /// A sink scan keeps behaving like a plain read, piece cursors included, and a piece payload
+    /// neither reaches it nor refuses it.
+    #[test]
+    fn test_scan_request_from_sequence_range_context_keeps_sink_scans_plain() {
+        let region_id = test_region_id();
+        let pieces = format!(
+            r#"{{"{}":{{"version":3,"shards":[{{"expr":null,"seq":10,"until":20}}]}}}}"#,
+            region_id.as_u64()
+        );
+
+        let opted_in = opted_in_sequence_range_context(pieces.clone(), &[(region_id, 60)]);
+        let unopted = QueryContextBuilder::default()
+            .extensions(HashMap::from([
+                (FLOW_INCREMENTAL_AFTER_SEQS.to_string(), pieces),
+                (
+                    FLOW_SINK_TABLE_ID.to_string(),
+                    region_id.table_id().to_string(),
+                ),
+            ]))
+            .build();
+
+        for mut query_ctx in [opted_in, unopted] {
+            query_ctx.set_extension(
+                FLOW_SINK_TABLE_ID.to_string(),
+                region_id.table_id().to_string(),
+            );
+
+            let request = scan_request_from_query_context(region_id, &query_ctx).unwrap();
+
+            assert!(!request.read_row_sequence);
+            assert_eq!(request.creator_cursor_shards, None);
+            assert_eq!(request.memtable_min_sequence, None);
+            assert_eq!(request.memtable_max_sequence, None);
+            assert!(!request.exact_sequence_range);
+        }
+    }
+
+    /// A payload that states an inverted bound is refused where the read is lowered, so no
+    /// ScanRequest is built from it: reading it as unbounded would widen the delta.
+    #[test]
+    fn test_scan_request_from_sequence_range_context_refuses_an_inverted_bound() {
+        let region_id = test_region_id();
+        let query_ctx = opted_in_sequence_range_context(
+            format!(
+                r#"{{"{}":{{"version":3,"shards":[{{"expr":null,"seq":10,"until":9}}]}}}}"#,
+                region_id.as_u64()
+            ),
+            &[(region_id, 60)],
+        );
+
+        let err = scan_request_from_query_context(region_id, &query_ctx).unwrap_err();
+        assert!(matches!(err, Error::InvalidQueryContextExtension { .. }));
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        assert!(format!("{err}").contains("below its own cursor"));
+    }
+
+    /// A field the lowering does not read may state a bound, so it is refused instead of
+    /// dropped.
+    #[test]
+    fn test_scan_request_from_sequence_range_context_refuses_an_unread_field() {
+        let region_id = test_region_id();
+        let query_ctx = opted_in_sequence_range_context(
+            format!(
+                r#"{{"{}":{{"version":3,"shards":[{{"expr":null,"seq":10,"upper":20}}]}}}}"#,
+                region_id.as_u64()
+            ),
+            &[(region_id, 60)],
+        );
+
+        let err = scan_request_from_query_context(region_id, &query_ctx).unwrap_err();
+        assert!(matches!(err, Error::InvalidQueryContextExtension { .. }));
+        assert!(format!("{err}").contains("unknown field"));
+    }
+
+    /// Two pieces of one creator for the same value domain state two different cursors, and
+    /// nothing says which one bounds a row.
+    #[test]
+    fn test_scan_request_from_sequence_range_context_refuses_an_ambiguous_piece() {
+        let region_id = test_region_id();
+        let expr = slice_expr(0, 50);
+        let query_ctx = opted_in_sequence_range_context(
+            format!(
+                r#"{{"{}":{{"version":2,"shards":[{{"expr":{},"seq":10}},{{"expr":{},"seq":4}}]}}}}"#,
+                region_id.as_u64(),
+                serde_json::to_string(&expr).unwrap(),
+                serde_json::to_string(&expr).unwrap()
+            ),
+            &[(region_id, 60)],
+        );
+
+        let err = scan_request_from_query_context(region_id, &query_ctx).unwrap_err();
+        assert!(matches!(err, Error::InvalidQueryContextExtension { .. }));
+        assert!(format!("{err}").contains("more than one cursor"));
+    }
+
+    /// A piece payload states expressions and upper bounds that a request built from
+    /// region-level numbers cannot carry. Without the opt-in the lowering refuses it instead of
+    /// reading it as the region-level minimum.
+    #[test]
+    fn test_scan_request_from_sequence_range_context_refuses_pieces_without_the_opt_in() {
+        let region_id = test_region_id();
+        let query_ctx = QueryContextBuilder::default()
+            .extensions(HashMap::from([
+                (
+                    FLOW_INCREMENTAL_MODE.to_string(),
+                    FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE.to_string(),
+                ),
+                (
+                    FLOW_INCREMENTAL_AFTER_SEQS.to_string(),
+                    format!(
+                        r#"{{"{}":{{"version":3,"shards":[{{"expr":null,"seq":10,"until":20}}]}}}}"#,
+                        region_id.as_u64()
+                    ),
+                ),
+            ]))
+            .build();
+
+        let err = scan_request_from_query_context(region_id, &query_ctx).unwrap_err();
+        assert!(matches!(err, Error::InvalidQueryContextExtension { .. }));
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        let message = format!("{err}");
+        assert!(message.contains(FLOW_READ_ROW_SEQUENCE), "{message}");
+        assert!(message.contains(FLOW_INCREMENTAL_AFTER_SEQS), "{message}");
+    }
+
+    /// A mode that never reads row sequences cannot enforce a piece payload either, even when
+    /// the query states the opt-in.
+    #[test]
+    fn test_scan_request_from_memtable_only_context_refuses_pieces() {
+        let region_id = test_region_id();
+        let query_ctx = QueryContextBuilder::default()
+            .extensions(HashMap::from([
+                (
+                    FLOW_INCREMENTAL_MODE.to_string(),
+                    "memtable_only".to_string(),
+                ),
+                (
+                    FLOW_INCREMENTAL_AFTER_SEQS.to_string(),
+                    format!(
+                        r#"{{"{}":{{"version":3,"shards":[{{"expr":null,"seq":10,"until":20}}]}}}}"#,
+                        region_id.as_u64()
+                    ),
+                ),
+                (FLOW_READ_ROW_SEQUENCE.to_string(), "true".to_string()),
+            ]))
+            .build();
+
+        let err = scan_request_from_query_context(region_id, &query_ctx).unwrap_err();
+        assert!(matches!(err, Error::InvalidQueryContextExtension { .. }));
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+    }
+
+    /// A piece payload with no mode at all is refused too: it would otherwise become the
+    /// region-level read the piece form exists to replace.
+    #[test]
+    fn test_scan_request_from_incremental_context_refuses_pieces_without_a_mode() {
+        let region_id = test_region_id();
+        let query_ctx = QueryContextBuilder::default()
+            .extensions(HashMap::from([(
+                FLOW_INCREMENTAL_AFTER_SEQS.to_string(),
+                format!(
+                    r#"{{"{}":{{"version":2,"shards":[{{"expr":null,"seq":10}}]}}}}"#,
+                    region_id.as_u64()
+                ),
+            )]))
+            .build();
+
+        let err = scan_request_from_query_context(region_id, &query_ctx).unwrap_err();
+        assert!(matches!(err, Error::InvalidQueryContextExtension { .. }));
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+    }
+
+    /// A repeated field inside a piece is refused at the lowering: raw JSON is required to state
+    /// it, and a covering map would keep the last `until` and widen the read.
+    #[test]
+    fn test_scan_request_from_sequence_range_context_refuses_a_repeated_piece_field() {
+        let region_id = test_region_id();
+        let query_ctx = opted_in_sequence_range_context(
+            format!(
+                r#"{{"{}":{{"version":3,"shards":[{{"expr":null,"seq":10,"until":20,"until":60}}]}}}}"#,
+                region_id.as_u64()
+            ),
+            &[(region_id, 60)],
+        );
+
+        let err = scan_request_from_query_context(region_id, &query_ctx).unwrap_err();
+        assert!(matches!(err, Error::InvalidQueryContextExtension { .. }));
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        assert!(format!("{err}").contains("duplicate field"));
+    }
+
+    /// The lowering carries the pieces without the terminal-watermark (report) intent: no
+    /// `flow.return_region_seq` is stated, and nothing about the pieces depends on it.
+    #[test]
+    fn test_scan_request_from_sequence_range_context_carries_pieces_without_the_watermark_intent() {
+        let region_id = test_region_id();
+        let low = slice_expr(0, 50);
+        let query_ctx = opted_in_sequence_range_context(
+            format!(
+                r#"{{"{}":{{"version":3,"shards":[{{"expr":{},"seq":10,"until":20}}]}}}}"#,
+                region_id.as_u64(),
+                serde_json::to_string(&low).unwrap()
+            ),
+            &[(region_id, 60)],
+        );
+
+        let request = scan_request_from_query_context(region_id, &query_ctx).unwrap();
+
+        assert!(!query_ctx.extensions().contains_key(FLOW_RETURN_REGION_SEQ));
+        assert!(request.read_row_sequence);
+        assert_eq!(
+            shards_of(&request),
+            BTreeMap::from([(
+                region_id.as_u64(),
+                vec![CursorShard::new(Some(low), 10).with_until(20)]
+            )])
+        );
     }
 }

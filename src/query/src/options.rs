@@ -12,22 +12,29 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use common_base::memory_limit::MemoryLimit;
 use common_base::readable_size::ReadableSize;
 use datafusion::config::{ConfigEntry, ConfigExtension, ExtensionOptions};
+use partition::expr::PartitionExpr;
 use serde::{Deserialize, Serialize};
 use session::context::QueryContextRef;
-use store_api::storage::RegionId;
+use store_api::storage::{CursorShard, RegionId, SequenceNumber};
 use table::metadata::TableId;
 
 use crate::error::{Error, InvalidQueryContextExtensionSnafu, Result};
 
 pub const FLOW_INCREMENTAL_AFTER_SEQS: &str = "flow.incremental_after_seqs";
 pub const FLOW_INCREMENTAL_MODE: &str = "flow.incremental_mode";
+/// Opts an incremental read into comparing a row's physical sequence against the
+/// [`FlowQueryExtensions::incremental_after_shards`] cursors, which is what lets a scan split a
+/// file it adopted from another region into consumed and unconsumed rows. Only Flow's
+/// `sequence_range` delta sets it.
+pub const FLOW_READ_ROW_SEQUENCE: &str = "flow.read_row_sequence";
 pub const FLOW_RETURN_REGION_SEQ: &str = "flow.return_region_seq";
 pub const FLOW_SINK_TABLE_ID: &str = "flow.sink_table_id";
 /// Flow scheduler binding for the logical time of one scheduled attempt.
@@ -190,10 +197,26 @@ pub enum FlowIncrementalMode {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FlowQueryExtensions {
-    /// Maps region id -> lower exclusive sequence bound for incremental reads.
+    /// Maps region id -> the number the region-keyed form of [`FLOW_INCREMENTAL_AFTER_SEQS`]
+    /// states for it, the region's complete value domain.
+    ///
+    /// Set only for a payload that states every region as one number. A payload that states any
+    /// region piece by piece is carried in [`Self::incremental_after_shards`] instead, so a
+    /// region-level number is never derived from piece cursors and no stated bound is dropped.
     pub incremental_after_seqs: Option<HashMap<u64, u64>>,
+    /// Maps a creator region id -> every cursor piece the producer stated for it, keyed by
+    /// [`CursorShard::partition_expr`] (`None` for the creator's whole value domain).
+    ///
+    /// A piece bounds the rows of the value domain its expression selects with
+    /// `seq < row sequence <= until`. Set for a payload that states any region piece by piece;
+    /// a region that payload states as one number contributes its single whole-domain piece
+    /// ([`CursorShard::whole_domain`]). Only a physical piece read can enforce these bounds.
+    pub incremental_after_shards: Option<HashMap<u64, Vec<CursorShard>>>,
     /// Incremental read mode requested by the caller.
     pub incremental_mode: Option<FlowIncrementalMode>,
+    /// Whether the read bounds rows with [`Self::incremental_after_shards`] instead of the
+    /// handle's admission barrier ([`FLOW_READ_ROW_SEQUENCE`]).
+    pub read_row_sequence: bool,
     /// Whether the caller expects per-region watermark metadata in terminal metrics.
     pub return_region_seq: bool,
     /// Optional sink table id used to distinguish source scans from sink reads.
@@ -209,6 +232,7 @@ impl FlowQueryExtensions {
     pub fn parse_flow_extensions(extensions: &HashMap<String, String>) -> Result<Option<Self>> {
         let has_flow_context = extensions.contains_key(FLOW_INCREMENTAL_AFTER_SEQS)
             || extensions.contains_key(FLOW_INCREMENTAL_MODE)
+            || extensions.contains_key(FLOW_READ_ROW_SEQUENCE)
             || extensions.contains_key(FLOW_RETURN_REGION_SEQ)
             || extensions.contains_key(FLOW_SINK_TABLE_ID);
 
@@ -232,10 +256,21 @@ impl FlowQueryExtensions {
             })
             .transpose()?;
 
-        let incremental_after_seqs = extensions
+        let (incremental_after_seqs, incremental_after_shards) = match extensions
             .get(FLOW_INCREMENTAL_AFTER_SEQS)
             .map(|value| parse_incremental_after_seqs(value.as_str()))
-            .transpose()?;
+            .transpose()?
+        {
+            Some(ParsedCursors::Scalars(scalars)) => (Some(scalars), None),
+            Some(ParsedCursors::Pieces(pieces)) => (None, Some(pieces)),
+            None => (None, None),
+        };
+
+        let read_row_sequence = extensions
+            .get(FLOW_READ_ROW_SEQUENCE)
+            .map(|value| parse_bool(FLOW_READ_ROW_SEQUENCE, value.as_str()))
+            .transpose()?
+            .unwrap_or(false);
 
         let return_region_seq = extensions
             .get(FLOW_RETURN_REGION_SEQ)
@@ -264,13 +299,19 @@ impl FlowQueryExtensions {
             } else {
                 FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE
             };
-            let after_seqs = incremental_after_seqs.as_ref().ok_or_else(|| {
-                invalid_query_context_extension(format!(
+            if incremental_after_seqs.is_none() && incremental_after_shards.is_none() {
+                return Err(invalid_query_context_extension(format!(
                     "{} is required when {}={}.",
                     FLOW_INCREMENTAL_AFTER_SEQS, FLOW_INCREMENTAL_MODE, mode
-                ))
-            })?;
-            if after_seqs.is_empty() {
+                )));
+            }
+            let states_a_cursor = incremental_after_seqs
+                .as_ref()
+                .is_some_and(|cursors| !cursors.is_empty())
+                || incremental_after_shards
+                    .as_ref()
+                    .is_some_and(|pieces| !pieces.is_empty());
+            if !states_a_cursor {
                 return Err(invalid_query_context_extension(format!(
                     "{} must not be empty when {}={}.",
                     FLOW_INCREMENTAL_AFTER_SEQS, FLOW_INCREMENTAL_MODE, mode
@@ -280,7 +321,9 @@ impl FlowQueryExtensions {
 
         Ok(Some(Self {
             incremental_after_seqs,
+            incremental_after_shards,
             incremental_mode,
+            read_row_sequence,
             return_region_seq,
             sink_table_id,
         }))
@@ -300,14 +343,14 @@ impl FlowQueryExtensions {
             } else {
                 FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE
             };
-            let after_seqs = self.incremental_after_seqs.as_ref().ok_or_else(|| {
-                invalid_query_context_extension(format!(
+            if !self.states_cursors() {
+                return Err(invalid_query_context_extension(format!(
                     "{} is required when {}={}.",
                     FLOW_INCREMENTAL_AFTER_SEQS, FLOW_INCREMENTAL_MODE, mode
-                ))
-            })?;
+                )));
+            }
 
-            if !after_seqs.contains_key(&source_region_id.as_u64()) {
+            if !self.states_cursor_for(source_region_id.as_u64()) {
                 return Err(invalid_query_context_extension(format!(
                     "Missing region {} in {} when {}={}.",
                     source_region_id, FLOW_INCREMENTAL_AFTER_SEQS, FLOW_INCREMENTAL_MODE, mode
@@ -315,14 +358,78 @@ impl FlowQueryExtensions {
             }
         }
 
-        Ok(self.incremental_after_seqs.is_some())
+        Ok(self.states_cursors())
+    }
+
+    /// Whether the payload states a region's cursor piece by piece instead of as one
+    /// region-level number.
+    ///
+    /// Such a payload states the expressions and upper bounds a piece read filters rows with,
+    /// and none of them survive in a request built from region-level numbers alone.
+    pub fn states_piece_cursors(&self) -> bool {
+        self.incremental_after_shards.is_some()
+    }
+
+    /// Whether the payload states a cursor for any region, in either form.
+    fn states_cursors(&self) -> bool {
+        self.incremental_after_seqs.is_some() || self.incremental_after_shards.is_some()
+    }
+
+    /// Whether the payload states a cursor for `region_id`, in either form.
+    fn states_cursor_for(&self, region_id: u64) -> bool {
+        self.incremental_after_seqs
+            .as_ref()
+            .is_some_and(|cursors| cursors.contains_key(&region_id))
+            || self
+                .incremental_after_shards
+                .as_ref()
+                .is_some_and(|pieces| pieces.contains_key(&region_id))
     }
 
     pub fn should_collect_region_watermark(&self) -> bool {
-        should_collect_region_watermark(
-            self.return_region_seq,
-            self.incremental_after_seqs.is_some(),
-        )
+        should_collect_region_watermark(self.return_region_seq, self.states_cursors())
+    }
+
+    /// The cursor of the least advanced piece of `region_id`.
+    ///
+    /// A read of the region's own memtables and files cannot tell which piece a row belongs to,
+    /// so it has to start after the least advanced one: the highest bound would drop the rows of
+    /// a piece that has not been consumed yet. The result is a lower pruning bound for the whole
+    /// read, not the cursor of any row, and it is never written back as a cursor.
+    pub fn region_cursor(&self, region_id: u64) -> Option<SequenceNumber> {
+        match &self.incremental_after_shards {
+            Some(pieces) => pieces.get(&region_id)?.iter().map(|piece| piece.seq).min(),
+            None => self
+                .incremental_after_seqs
+                .as_ref()?
+                .get(&region_id)
+                .copied(),
+        }
+    }
+
+    /// The cursor pieces of every creator region, as a scan request carries them.
+    ///
+    /// Only a physical piece read of an adopted file needs them: it is the only read that
+    /// compares a row's number against the domain the number was allocated in. The pieces are
+    /// carried as stated: the snapshot upper bound of the scanned region says nothing about the
+    /// numbers another region allocated, so it must not cap their bounds. A region-keyed payload
+    /// contributes one whole-domain piece per region ([`CursorShard::whole_domain`]).
+    pub fn creator_cursor_shards(&self) -> Option<Arc<BTreeMap<u64, Vec<CursorShard>>>> {
+        if let Some(pieces) = &self.incremental_after_shards {
+            return Some(Arc::new(
+                pieces
+                    .iter()
+                    .map(|(region_id, pieces)| (*region_id, pieces.clone()))
+                    .collect(),
+            ));
+        }
+        let cursors = self.incremental_after_seqs.as_ref()?;
+        Some(Arc::new(
+            cursors
+                .iter()
+                .map(|(region_id, seq)| (*region_id, vec![CursorShard::whole_domain(*seq)]))
+                .collect(),
+        ))
     }
 }
 
@@ -364,47 +471,359 @@ fn should_collect_region_watermark(
     return_region_seq || has_incremental_after_seqs
 }
 
-fn parse_incremental_after_seqs(value: &str) -> Result<HashMap<u64, u64>> {
-    let raw = serde_json::from_str::<HashMap<String, serde_json::Value>>(value).map_err(|e| {
+/// Version marker of the expression-keyed cursor form. A reader refuses a version it does not
+/// know.
+const CURSOR_SHARD_VERSION: u64 = 2;
+/// The version that states an upper bound ([`CursorShard::until`]).
+///
+/// A reader that only knows [`CURSOR_SHARD_VERSION`] decodes by the marker and ignores the keys
+/// it does not know, so a bound stated under that version would be dropped without a word and
+/// the read would degrade into the unbounded one the bound exists to prevent. Only a version
+/// such a reader *refuses* can carry a bound, which is why [`CURSOR_SHARD_VERSION`] states none
+/// and is refused here when it tries.
+const CURSOR_SHARD_VERSION_BOUNDED: u64 = 3;
+
+/// The two shapes [`FLOW_INCREMENTAL_AFTER_SEQS`] has taken, kept apart so that a region-level
+/// number is never mistaken for a piece cursor (or the reverse).
+enum ParsedCursors {
+    /// Region-keyed: one number per region, the region's complete value domain.
+    Scalars(HashMap<u64, SequenceNumber>),
+    /// Expression-keyed: at least one region stated its cursors piece by piece.
+    Pieces(HashMap<u64, Vec<CursorShard>>),
+}
+
+/// Parses [`FLOW_INCREMENTAL_AFTER_SEQS`] in every shape it has taken.
+///
+/// * region-keyed: `{"<region_id>": seq}` — one cursor for the region's complete value domain
+///   ([`CursorShard::whole_domain`]). This is what a producer that only knows a region-level
+///   cursor states, and it means exactly what it always meant;
+/// * expression-keyed: `{"<region_id>": {"version": 2 | 3, "shards": [{"expr": "<partition expr
+///   json>" | null, "seq": seq, "until": seq?}, ...]}}` — one cursor piece per partition
+///   expression of that region, `null` selecting the region's complete value domain.
+///
+/// A payload that states any region piece by piece is read as piece cursors for all of them, so
+/// no stated expression or bound can be dropped on the way to a scan.
+///
+/// A missing or unknown `version`, an unknown or repeated field, a repeated region or piece, a
+/// non-expression `expr`, a bound below its own cursor, and a bound under
+/// [`CURSOR_SHARD_VERSION`] are refused: each would otherwise silently change which rows the
+/// read delivers.
+fn parse_incremental_after_seqs(value: &str) -> Result<ParsedCursors> {
+    let wire = serde_json::from_str::<UniqueRegions>(value).map_err(|e| {
         invalid_query_context_extension(format!(
             "Invalid JSON for {}: {} ({})",
             FLOW_INCREMENTAL_AFTER_SEQS, value, e
         ))
     })?;
 
-    raw.into_iter()
-        .map(|(region_id, raw_seq)| {
-            let region_id = region_id.parse::<u64>().map_err(|_| {
-                invalid_query_context_extension(format!(
-                    "Invalid region id in {}: {}",
-                    FLOW_INCREMENTAL_AFTER_SEQS, region_id
-                ))
-            })?;
+    let mut scalars = HashMap::with_capacity(wire.0.len());
+    let mut pieces = HashMap::with_capacity(wire.0.len());
+    let mut states_pieces = false;
 
-            let seq = match raw_seq {
-                serde_json::Value::Number(num) => num.as_u64().ok_or_else(|| {
-                    invalid_query_context_extension(format!(
-                        "Invalid sequence value in {} for region {}: {}",
-                        FLOW_INCREMENTAL_AFTER_SEQS, region_id, num
-                    ))
-                })?,
-                serde_json::Value::String(s) => s.parse::<u64>().map_err(|_| {
-                    invalid_query_context_extension(format!(
-                        "Invalid sequence string in {} for region {}: {}",
-                        FLOW_INCREMENTAL_AFTER_SEQS, region_id, s
-                    ))
-                })?,
-                _ => {
+    for (raw_region_id, cursor) in wire.0 {
+        let region_id = raw_region_id.parse::<u64>().map_err(|_| {
+            invalid_query_context_extension(format!(
+                "Invalid region id in {}: {}",
+                FLOW_INCREMENTAL_AFTER_SEQS, raw_region_id
+            ))
+        })?;
+
+        match cursor {
+            WireCursor::Seq(seq) => {
+                scalars.insert(region_id, seq);
+                pieces.insert(region_id, vec![CursorShard::whole_domain(seq)]);
+            }
+            WireCursor::Pieces(wire) => {
+                states_pieces = true;
+                pieces.insert(region_id, piece_cursors(region_id, wire)?);
+            }
+        }
+    }
+
+    Ok(if states_pieces {
+        ParsedCursors::Pieces(pieces)
+    } else {
+        ParsedCursors::Scalars(scalars)
+    })
+}
+
+/// `flow.incremental_after_seqs` as the entries it states.
+///
+/// A repeated region id has to be refused: a map keeps one of the two cursors without a word,
+/// and the rows the dropped one no longer bounds are delivered again.
+struct UniqueRegions(Vec<(String, WireCursor)>);
+
+impl<'de> serde::Deserialize<'de> for UniqueRegions {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct RegionsVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for RegionsVisitor {
+            type Value = UniqueRegions;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON object of region id to its incremental cursor")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                use serde::de::Error as _;
+
+                let mut regions: Vec<(String, WireCursor)> = Vec::new();
+                while let Some((region_id, cursor)) = map.next_entry::<String, WireCursor>()? {
+                    if regions.iter().any(|(seen, _)| *seen == region_id) {
+                        return Err(A::Error::custom(format!(
+                            "Duplicate region id {} in {}",
+                            region_id, FLOW_INCREMENTAL_AFTER_SEQS
+                        )));
+                    }
+                    regions.push((region_id, cursor));
+                }
+                Ok(UniqueRegions(regions))
+            }
+        }
+
+        deserializer.deserialize_map(RegionsVisitor)
+    }
+}
+
+/// One region's cursor as the extension states it: a single number for the region's complete
+/// value domain, or the versioned object that names each piece.
+enum WireCursor {
+    Seq(SequenceNumber),
+    Pieces(WirePieceCursors),
+}
+
+impl<'de> serde::Deserialize<'de> for WireCursor {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct CursorVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for CursorVisitor {
+            type Value = WireCursor;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a region cursor: a sequence number or a versioned cursor object")
+            }
+
+            fn visit_u64<E>(self, seq: u64) -> std::result::Result<WireCursor, E> {
+                Ok(WireCursor::Seq(seq))
+            }
+
+            fn visit_str<E>(self, seq: &str) -> std::result::Result<WireCursor, E>
+            where
+                E: serde::de::Error,
+            {
+                seq.parse::<SequenceNumber>()
+                    .map(WireCursor::Seq)
+                    .map_err(|_| E::custom(format!("Invalid sequence string: {seq}")))
+            }
+
+            fn visit_map<A>(self, map: A) -> std::result::Result<WireCursor, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                WirePieceCursors::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(WireCursor::Pieces)
+            }
+        }
+
+        deserializer.deserialize_any(CursorVisitor)
+    }
+}
+
+/// The versioned object form of one region's cursor pieces.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WirePieceCursors {
+    version: u64,
+    shards: Vec<WireCursorPiece>,
+}
+
+/// One cursor piece as the extension states it.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireCursorPiece {
+    /// Identity of the value domain this piece selects.
+    expr: WireExpr,
+    seq: WireSeq,
+    /// Inclusive upper bound of the piece's delta. An absent key and an explicit `null` both
+    /// state no bound.
+    until: Option<WireSeq>,
+}
+
+/// The identity of the value domain a piece selects, `null` for the region's complete value
+/// domain.
+///
+/// The key is required and its absence is refused: it is a different statement from an explicit
+/// whole-domain `null`, so it cannot be guessed.
+struct WireExpr(Option<String>);
+
+impl<'de> serde::Deserialize<'de> for WireExpr {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ExprVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ExprVisitor {
+            type Value = WireExpr;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a partition expression identity, or null for the whole value domain")
+            }
+
+            fn visit_unit<E>(self) -> std::result::Result<WireExpr, E> {
+                Ok(WireExpr(None))
+            }
+
+            fn visit_str<E>(self, expr: &str) -> std::result::Result<WireExpr, E> {
+                Ok(WireExpr(Some(expr.to_string())))
+            }
+
+            fn visit_string<E>(self, expr: String) -> std::result::Result<WireExpr, E> {
+                Ok(WireExpr(Some(expr)))
+            }
+        }
+
+        deserializer.deserialize_any(ExprVisitor)
+    }
+}
+
+/// A sequence number as the extension states it: a number or its decimal string.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum WireSeq {
+    Number(u64),
+    Text(String),
+}
+
+impl WireSeq {
+    fn value(&self, region_id: u64) -> Result<SequenceNumber> {
+        match self {
+            WireSeq::Number(seq) => Ok(*seq),
+            WireSeq::Text(text) => text.parse::<SequenceNumber>().map_err(|_| {
+                invalid_query_context_extension(format!(
+                    "Invalid sequence string in {} for region {}: {}",
+                    FLOW_INCREMENTAL_AFTER_SEQS, region_id, text
+                ))
+            }),
+        }
+    }
+}
+
+/// Checks the version of one region's value and turns its pieces into cursor pieces.
+fn piece_cursors(region_id: u64, wire: WirePieceCursors) -> Result<Vec<CursorShard>> {
+    match wire.version {
+        CURSOR_SHARD_VERSION | CURSOR_SHARD_VERSION_BOUNDED => {}
+        version => {
+            return Err(invalid_query_context_extension(format!(
+                "Unsupported cursor version {} in {} for region {}: this build reads versions {} \
+                 and {}",
+                version,
+                FLOW_INCREMENTAL_AFTER_SEQS,
+                region_id,
+                CURSOR_SHARD_VERSION,
+                CURSOR_SHARD_VERSION_BOUNDED
+            )));
+        }
+    }
+    if wire.shards.is_empty() {
+        return Err(invalid_query_context_extension(format!(
+            "Region {} states no cursor piece in {}",
+            region_id, FLOW_INCREMENTAL_AFTER_SEQS
+        )));
+    }
+
+    let mut pieces = Vec::with_capacity(wire.shards.len());
+    for piece in wire.shards {
+        let seq = piece.seq.value(region_id)?;
+        let until = match piece.until {
+            Some(until) => {
+                let until = until.value(region_id)?;
+                if wire.version == CURSOR_SHARD_VERSION {
                     return Err(invalid_query_context_extension(format!(
-                        "Invalid sequence value type in {} for region {}",
-                        FLOW_INCREMENTAL_AFTER_SEQS, region_id
+                        "Cursor version {} states no upper bound in {} for region {}: a reader \
+                         that knows only version {} ignores the bound, so state it under version \
+                         {}",
+                        CURSOR_SHARD_VERSION,
+                        FLOW_INCREMENTAL_AFTER_SEQS,
+                        region_id,
+                        CURSOR_SHARD_VERSION,
+                        CURSOR_SHARD_VERSION_BOUNDED
                     )));
                 }
-            };
+                if until < seq {
+                    return Err(invalid_query_context_extension(format!(
+                        "Invalid cursor piece in {} for region {}: upper bound {} sits below its \
+                         own cursor {}, which owes no row at all",
+                        FLOW_INCREMENTAL_AFTER_SEQS, region_id, until, seq
+                    )));
+                }
+                Some(until)
+            }
+            None => None,
+        };
+        let partition_expr = match piece.expr.0 {
+            Some(expr) => Some(validate_partition_expr(region_id, &expr)?),
+            None => None,
+        };
+        pieces.push(match until {
+            Some(until) => CursorShard::new(partition_expr, seq).with_until(until),
+            None => CursorShard::new(partition_expr, seq),
+        });
+    }
 
-            Ok((region_id, seq))
-        })
-        .collect()
+    reject_repeated_pieces(region_id, &pieces)?;
+    Ok(pieces)
+}
+
+/// Two pieces of one region with the same expression state two different cursors for the same
+/// value domain, and nothing in the payload says which of them bounds a row.
+fn reject_repeated_pieces(region_id: u64, pieces: &[CursorShard]) -> Result<()> {
+    let mut identities = pieces
+        .iter()
+        .map(|piece| piece.partition_expr.as_deref())
+        .collect::<Vec<_>>();
+    identities.sort_unstable();
+    if let Some(repeated) = identities.windows(2).find(|pair| pair[0] == pair[1]) {
+        return Err(invalid_query_context_extension(format!(
+            "Region {} states more than one cursor for the partition expression {} in {}: which \
+             of them bounds a row is ambiguous",
+            region_id,
+            repeated[0].unwrap_or("null"),
+            FLOW_INCREMENTAL_AFTER_SEQS
+        )));
+    }
+    Ok(())
+}
+
+/// Checks that `expr` is a partition expression this build can read back, and returns the
+/// identity to store. `store-api` cannot depend on `partition`, so this is the last place a
+/// malformed expression is rejected.
+fn validate_partition_expr(region_id: u64, expr: &str) -> Result<String> {
+    match PartitionExpr::from_json_str(expr) {
+        Ok(Some(parsed)) => Ok(parsed.as_json_str().map_err(|e| {
+            invalid_query_context_extension(format!(
+                "Cannot re-serialize the partition expression of region {} in {}: {}",
+                region_id, FLOW_INCREMENTAL_AFTER_SEQS, e
+            ))
+        })?),
+        Ok(None) => Err(invalid_query_context_extension(format!(
+            "Invalid partition expression of region {} in {}: {} is not a partition expression",
+            region_id, FLOW_INCREMENTAL_AFTER_SEQS, expr
+        ))),
+        Err(e) => Err(invalid_query_context_extension(format!(
+            "Invalid partition expression of region {} in {}: {} ({})",
+            region_id, FLOW_INCREMENTAL_AFTER_SEQS, expr, e
+        ))),
+    }
 }
 
 fn parse_bool(option_name: &str, value: &str) -> Result<bool> {
@@ -557,7 +976,36 @@ fn invalid_query_context_extension(reason: String) -> Error {
 
 #[cfg(test)]
 mod flow_extension_tests {
+    use datatypes::value::Value;
+    use partition::expr::{Operand, col as partition_col};
+
     use super::*;
+
+    /// The identity of one half-open expression slice `k0 >= lo AND k0 < hi`, in the form the
+    /// extension carries it.
+    fn slice_expr(lo: u64, hi: u64) -> String {
+        partition_col("k0")
+            .gt_eq(Operand::Value(Value::UInt64(lo)))
+            .and(partition_col("k0").lt(Operand::Value(Value::UInt64(hi))))
+            .as_json_str()
+            .unwrap()
+    }
+
+    fn parse_after_seqs(value: &str) -> Result<FlowQueryExtensions> {
+        let exts = HashMap::from([(FLOW_INCREMENTAL_AFTER_SEQS.to_string(), value.to_string())]);
+        Ok(FlowQueryExtensions::parse_flow_extensions(&exts)?
+            .expect("the extension alone states flow context"))
+    }
+
+    fn assert_refused(value: &str) -> String {
+        let err = parse_after_seqs(value).unwrap_err();
+        let message = format!("{err}");
+        assert!(
+            message.contains(FLOW_INCREMENTAL_AFTER_SEQS),
+            "{value}: {message}"
+        );
+        message
+    }
 
     #[test]
     fn test_parse_flow_extensions_returns_none_for_non_flow_query() {
@@ -742,6 +1190,285 @@ mod flow_extension_tests {
         assert!(format!("{err}").contains(FLOW_INCREMENTAL_AFTER_SEQS));
     }
 
+    /// The region-keyed form states a region's complete value domain, so it decodes as the
+    /// single whole-domain piece it always meant.
+    #[test]
+    fn test_parse_flow_extensions_after_seqs_region_form_is_the_whole_domain_piece() {
+        let parsed = parse_after_seqs(r#"{"7":10,"8":"20"}"#).unwrap();
+
+        assert_eq!(
+            parsed.incremental_after_seqs,
+            Some(HashMap::from([(7, 10), (8, 20)]))
+        );
+        assert_eq!(
+            parsed.incremental_after_shards, None,
+            "a region-level number is not a piece cursor"
+        );
+        assert!(!parsed.states_piece_cursors());
+        assert_eq!(
+            parsed.creator_cursor_shards(),
+            Some(Arc::new(BTreeMap::from([
+                (7, vec![CursorShard::whole_domain(10)]),
+                (8, vec![CursorShard::whole_domain(20)]),
+            ])))
+        );
+        assert_eq!(Some(10), parsed.region_cursor(7));
+        assert_eq!(None, parsed.region_cursor(9));
+        assert!(!parsed.read_row_sequence);
+    }
+
+    /// Every piece of a region keeps its own expression, cursor and bound: a scan that received
+    /// one bound for the region instead would deliver the rows of the pieces it dropped.
+    #[test]
+    fn test_parse_flow_extensions_after_seqs_keeps_every_piece() {
+        let low = slice_expr(0, 50);
+        let high = slice_expr(50, 100);
+        let value = format!(
+            r#"{{"7":{{"version":3,"shards":[{{"expr":{},"seq":10,"until":20}},{{"expr":{},"seq":30,"until":45}},{{"expr":null,"seq":4}}]}}}}"#,
+            serde_json::to_string(&low).unwrap(),
+            serde_json::to_string(&high).unwrap()
+        );
+
+        let parsed = parse_after_seqs(&value).unwrap();
+
+        assert_eq!(
+            parsed.incremental_after_shards,
+            Some(HashMap::from([(
+                7,
+                vec![
+                    CursorShard::new(Some(low), 10).with_until(20),
+                    CursorShard::new(Some(high), 30).with_until(45),
+                    CursorShard::whole_domain(4),
+                ]
+            )]))
+        );
+        assert!(parsed.states_piece_cursors());
+        // The region-level bound is the least advanced piece, a pruning bound only: it is not a
+        // cursor and is never stored as the region-keyed cursor.
+        assert_eq!(Some(4), parsed.region_cursor(7));
+        assert_eq!(parsed.incremental_after_seqs, None);
+        assert_eq!(
+            parsed.creator_cursor_shards(),
+            Some(Arc::new(BTreeMap::from([(
+                7,
+                vec![
+                    CursorShard::new(Some(slice_expr(0, 50)), 10).with_until(20),
+                    CursorShard::new(Some(slice_expr(50, 100)), 30).with_until(45),
+                    CursorShard::whole_domain(4),
+                ]
+            )])))
+        );
+    }
+
+    /// A payload written before the bound existed states no `until` and keeps decoding as the
+    /// unbounded pieces it always stated.
+    #[test]
+    fn test_parse_flow_extensions_after_seqs_v2_without_a_bound_still_reads() {
+        let low = slice_expr(0, 50);
+        let parsed = parse_after_seqs(&format!(
+            r#"{{"7":{{"version":2,"shards":[{{"expr":{},"seq":10}},{{"expr":null,"seq":4}}]}}}}"#,
+            serde_json::to_string(&low).unwrap()
+        ))
+        .unwrap();
+
+        assert_eq!(
+            parsed.incremental_after_shards,
+            Some(HashMap::from([(
+                7,
+                vec![
+                    CursorShard::new(Some(low), 10),
+                    CursorShard::whole_domain(4)
+                ]
+            )]))
+        );
+    }
+
+    /// Version 3 is the only version that may state an upper bound: a reader that knows only
+    /// version 2 ignores the key, so a number stated there would be read away. Version 2 must
+    /// therefore state none (an explicit `null` states no bound and stays readable), while
+    /// version 3 may state one or none.
+    #[test]
+    fn test_parse_flow_extensions_after_seqs_version_2_states_no_upper_bound() {
+        let message =
+            assert_refused(r#"{"7":{"version":2,"shards":[{"expr":null,"seq":10,"until":20}]}}"#);
+        assert!(message.contains("version 3"), "{message}");
+
+        let parsed = parse_after_seqs(
+            r#"{"7":{"version":2,"shards":[{"expr":null,"seq":10,"until":null}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.incremental_after_shards,
+            Some(HashMap::from([(7, vec![CursorShard::whole_domain(10)])])),
+            "an explicit null states no bound, which is all version 2 may state"
+        );
+
+        for value in [
+            r#"{"7":{"version":3,"shards":[{"expr":null,"seq":10,"until":20}]}}"#,
+            r#"{"7":{"version":3,"shards":[{"expr":null,"seq":10}]}}"#,
+        ] {
+            assert!(
+                parse_after_seqs(value).is_ok(),
+                "version 3 may state a bound or none: {value}"
+            );
+        }
+    }
+
+    /// A bound below its own cursor owes no row at all, so the payload is a mistake rather than
+    /// the empty delta it would otherwise be read as.
+    #[test]
+    fn test_parse_flow_extensions_after_seqs_rejects_a_bound_below_its_cursor() {
+        let message =
+            assert_refused(r#"{"7":{"version":3,"shards":[{"expr":null,"seq":10,"until":9}]}}"#);
+        assert!(message.contains("below its own cursor"), "{message}");
+
+        // An empty delta is not inverted.
+        assert!(
+            parse_after_seqs(r#"{"7":{"version":3,"shards":[{"expr":null,"seq":10,"until":10}]}}"#)
+                .is_ok()
+        );
+    }
+
+    /// Two pieces of one region with the same expression state two different cursors for the
+    /// same value domain; nothing in the payload says which one bounds a row.
+    #[test]
+    fn test_parse_flow_extensions_after_seqs_rejects_two_cursors_for_one_expression() {
+        let expr = slice_expr(0, 50);
+        let value = format!(
+            r#"{{"7":{{"version":2,"shards":[{{"expr":{},"seq":10}},{{"expr":{},"seq":4}}]}}}}"#,
+            serde_json::to_string(&expr).unwrap(),
+            serde_json::to_string(&expr).unwrap()
+        );
+        let message = assert_refused(&value);
+        assert!(message.contains("more than one cursor"), "{message}");
+
+        // A whole-domain piece and an expression piece are different keys.
+        assert!(
+            parse_after_seqs(&format!(
+                r#"{{"7":{{"version":2,"shards":[{{"expr":null,"seq":10}},{{"expr":{},"seq":4}}]}}}}"#,
+                serde_json::to_string(&slice_expr(0, 50)).unwrap()
+            ))
+            .is_ok()
+        );
+    }
+
+    /// A field this build does not read may state a bound, so dropping it is refused instead of
+    /// widening the read.
+    #[test]
+    fn test_parse_flow_extensions_after_seqs_rejects_a_field_this_build_does_not_read() {
+        for value in [
+            r#"{"7":{"version":3,"shards":[{"expr":null,"seq":10,"upper":20}]}}"#,
+            r#"{"7":{"version":3,"shards":[{"expr":null,"seq":10}],"until":20}}"#,
+        ] {
+            let message = assert_refused(value);
+            assert!(message.contains("unknown field"), "{value}: {message}");
+        }
+    }
+
+    /// A repeated region id would silently drop one of the two cursors.
+    #[test]
+    fn test_parse_flow_extensions_after_seqs_rejects_a_repeated_region() {
+        let message = assert_refused(r#"{"7":10,"7":20}"#);
+        assert!(message.contains("Duplicate region id"), "{message}");
+    }
+
+    /// A repeated field is the same hazard one level down, and a map that keeps the last value
+    /// would read the widest bound in the payload. Raw JSON is required to state it: an object
+    /// builder would normalize the duplicate away.
+    #[test]
+    fn test_parse_flow_extensions_after_seqs_rejects_a_repeated_field() {
+        for value in [
+            // The last `until` wins in a map: 60 would widen the read past 20.
+            r#"{"7":{"version":3,"shards":[{"expr":null,"seq":10,"until":20,"until":60}]}}"#,
+            r#"{"7":{"version":3,"shards":[{"expr":null,"seq":10,"seq":40}]}}"#,
+            r#"{"7":{"version":3,"shards":[{"expr":null,"expr":null,"seq":10}]}}"#,
+            r#"{"7":{"version":3,"version":2,"shards":[{"expr":null,"seq":10}]}}"#,
+            r#"{"7":{"version":3,"shards":[{"expr":null,"seq":10}],"shards":[]}}"#,
+        ] {
+            let message = assert_refused(value);
+            assert!(message.contains("duplicate field"), "{value}: {message}");
+        }
+    }
+
+    /// A payload that states any region piece by piece is read as piece cursors for all of
+    /// them, so no stated bound is dropped and the whole request needs a piece read.
+    #[test]
+    fn test_parse_flow_extensions_after_seqs_mixes_forms_as_pieces() {
+        let parsed = parse_after_seqs(
+            r#"{"7":10,"8":{"version":3,"shards":[{"expr":null,"seq":5,"until":6}]}}"#,
+        )
+        .unwrap();
+
+        assert!(parsed.states_piece_cursors());
+        assert_eq!(parsed.incremental_after_seqs, None);
+        assert_eq!(
+            parsed.creator_cursor_shards(),
+            Some(Arc::new(BTreeMap::from([
+                (7, vec![CursorShard::whole_domain(10)]),
+                (8, vec![CursorShard::whole_domain(5).with_until(6)]),
+            ])))
+        );
+        assert_eq!(Some(10), parsed.region_cursor(7));
+        assert_eq!(Some(5), parsed.region_cursor(8));
+    }
+
+    /// Old bytes must not be reinterpreted as new semantics: an unknown or missing version is
+    /// refused rather than read without whatever the payload states.
+    #[test]
+    fn test_parse_flow_extensions_after_seqs_rejects_unknown_versions_and_shapes() {
+        for value in [
+            r#"{"7":{"version":4,"shards":[{"expr":null,"seq":1}]}}"#,
+            r#"{"7":{"version":"2","shards":[{"expr":null,"seq":1}]}}"#,
+            r#"{"7":{"shards":[{"expr":null,"seq":1}]}}"#,
+            r#"{"7":{"version":2}}"#,
+            r#"{"7":{"version":2,"shards":[]}}"#,
+            r#"{"7":[10]}"#,
+            r#"{"7":{"version":2,"shards":[{"seq":1}]}}"#,
+            r#"{"7":{"version":2,"shards":[{"expr":null}]}}"#,
+            r#"{"7":{"version":2,"shards":[{"expr":7,"seq":1}]}}"#,
+            r#"{"7":{"version":2,"shards":["not-a-piece"]}}"#,
+            r#"{"7":{"version":2,"shards":[{"expr":"not-json","seq":1}]}}"#,
+            r#"{"7":{"version":2,"shards":[{"expr":"","seq":1}]}}"#,
+            r#"{"7":{"version":3,"shards":[{"expr":null,"seq":1,"until":"nope"}]}}"#,
+            r#"{"7":{"version":3,"shards":[{"expr":null,"seq":1,"until":-1}]}}"#,
+        ] {
+            assert_refused(value);
+        }
+    }
+
+    #[test]
+    fn test_parse_flow_extensions_read_row_sequence_is_off_unless_stated() {
+        assert!(!parse_after_seqs(r#"{"7":10}"#).unwrap().read_row_sequence);
+
+        let exts = HashMap::from([
+            (
+                FLOW_INCREMENTAL_AFTER_SEQS.to_string(),
+                r#"{"7":10}"#.to_string(),
+            ),
+            (FLOW_READ_ROW_SEQUENCE.to_string(), "TRUE".to_string()),
+        ]);
+        let parsed = FlowQueryExtensions::parse_flow_extensions(&exts)
+            .unwrap()
+            .unwrap();
+        assert!(parsed.read_row_sequence);
+        assert!(!parsed.states_piece_cursors());
+        assert_eq!(
+            parsed.creator_cursor_shards(),
+            Some(Arc::new(BTreeMap::from([(
+                7,
+                vec![CursorShard::whole_domain(10)]
+            )])))
+        );
+    }
+
+    #[test]
+    fn test_parse_flow_extensions_rejects_an_unreadable_read_row_sequence() {
+        let exts = HashMap::from([(FLOW_READ_ROW_SEQUENCE.to_string(), "maybe".to_string())]);
+
+        let err = FlowQueryExtensions::parse_flow_extensions(&exts).unwrap_err();
+        assert!(format!("{err}").contains(FLOW_READ_ROW_SEQUENCE));
+    }
+
     #[test]
     fn test_parse_flow_extensions_invalid_sink_table_id() {
         let exts = HashMap::from([(FLOW_SINK_TABLE_ID.to_string(), "x".to_string())]);
@@ -816,6 +1543,48 @@ mod flow_extension_tests {
             ..Default::default()
         };
         assert!(parsed.should_collect_region_watermark());
+    }
+
+    #[test]
+    fn test_should_collect_region_watermark_true_for_piece_cursors() {
+        let parsed = FlowQueryExtensions {
+            incremental_after_shards: Some(HashMap::from([(
+                1,
+                vec![CursorShard::whole_domain(10)],
+            )])),
+            ..Default::default()
+        };
+        assert!(parsed.should_collect_region_watermark());
+    }
+
+    /// The piece form states which regions it covers, and a scan of a region it does not name
+    /// is refused rather than read from nothing.
+    #[test]
+    fn test_validate_for_scan_reads_the_piece_form() {
+        let source_region_id = RegionId::new(100, 1);
+        let exts = HashMap::from([
+            (
+                FLOW_INCREMENTAL_MODE.to_string(),
+                FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE.to_string(),
+            ),
+            (
+                FLOW_INCREMENTAL_AFTER_SEQS.to_string(),
+                format!(
+                    r#"{{"{}":{{"version":3,"shards":[{{"expr":null,"seq":10,"until":20}}]}}}}"#,
+                    source_region_id.as_u64()
+                ),
+            ),
+        ]);
+        let parsed = FlowQueryExtensions::parse_flow_extensions(&exts)
+            .unwrap()
+            .unwrap();
+
+        assert!(parsed.states_piece_cursors());
+        assert_eq!(parsed.incremental_after_seqs, None);
+        assert!(parsed.validate_for_scan(source_region_id).unwrap());
+
+        let err = parsed.validate_for_scan(RegionId::new(100, 2)).unwrap_err();
+        assert!(format!("{err}").contains("Missing region"));
     }
 
     #[test]

@@ -39,7 +39,10 @@ use crate::error::Error;
 use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
 use crate::region::{MitoRegionRef, RegionLeaderState};
 use crate::request::{RegionEditRequest, WorkerRequest};
-use crate::sst::file::{ColumnIndexMetadata, FileMeta, IndexType, LEVEL_SHARED, SHARED_LEVEL_SLOT};
+use crate::sst::file::{
+    ColumnIndexMetadata, FileMeta, IndexType, LEVEL_SHARED, RowSequenceProvenance,
+    SHARED_LEVEL_SLOT,
+};
 use crate::sst::location;
 use crate::test_util::sst_util::new_sparse_primary_key;
 use crate::test_util::{
@@ -1532,4 +1535,449 @@ async fn test_publication_after_drop_field_and_option_changes() {
             .unwrap()
     );
     engine.stop().await.unwrap();
+}
+
+/// Publication keeps an unknown statement unknown: an unproved inventory still
+/// publishes without a claim, and no replay can turn that into one.
+#[tokio::test]
+async fn test_unknown_row_sequence_provenance_is_never_promoted() {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(config()).await;
+    let region_id = RegionId::new(1, 1);
+    let (snapshot, output) = seed(&engine, region_id).await;
+    assert_eq!(None, output.row_sequence_provenance);
+    assert!(!snapshot.inputs[0].has_original_row_sequences());
+
+    assert_eq!(
+        PublicationOutcome::Applied,
+        engine
+            .publish_table_compaction(region_id, snapshot.clone(), vec![output.clone()])
+            .await
+            .unwrap()
+    );
+    let region = engine.get_region(region_id).unwrap();
+    assert_eq!(
+        None,
+        region.manifest_ctx.manifest().await.files[&output.file_id].row_sequence_provenance
+    );
+    assert_eq!(
+        PublicationOutcome::Applied,
+        engine
+            .publish_table_compaction(region_id, snapshot.clone(), vec![output.clone()])
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        None,
+        region.manifest_ctx.manifest().await.files[&output.file_id].row_sequence_provenance
+    );
+
+    let forged = FileMeta {
+        row_sequence_provenance: Some(RowSequenceProvenance::original(region_id, output.file_id)),
+        ..output.clone()
+    };
+    assert_eq!(
+        PublicationOutcome::StaleInputs,
+        engine
+            .publish_table_compaction(region_id, snapshot, vec![forged])
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        None,
+        region.manifest_ctx.manifest().await.files[&output.file_id].row_sequence_provenance
+    );
+    assert_eq!(3, row_count(&engine, region_id).await);
+}
+
+#[cfg(feature = "enterprise")]
+mod multi_region_proof {
+    use std::collections::BTreeMap;
+    use std::num::NonZeroU64;
+
+    use datatypes::value::Value;
+    use partition::expr::col;
+    use partition::multi_dim::MultiDimPartitionRule;
+    use store_api::region_request::RegionCreateRequest;
+    use store_api::storage::{CursorShard, ScanRequest};
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+    use crate::cache::CacheManager;
+    use crate::compaction::multi_region::{
+        MultiRegionCompactionContext, MultiRegionCompactionPlan, MultiRegionTarget, compact_regions,
+    };
+    use crate::engine::scan_slice_test::scan_row_sequences;
+    use crate::region::options::RegionOptions;
+    use crate::sst::FormatType;
+    use crate::sst::file::UncommittedSsts;
+
+    fn tag_range(start: &str, end: &str) -> String {
+        col("tag_0")
+            .gt_eq(Value::String(start.into()))
+            .and(col("tag_0").lt(Value::String(end.into())))
+            .as_json_str()
+            .unwrap()
+    }
+
+    /// Creates an append-only region whose flushes prove the numbering they write.
+    async fn create_proving_region(
+        engine: &MitoEngine,
+        region_id: RegionId,
+    ) -> RegionCreateRequest {
+        let create = CreateRequestBuilder::new()
+            .insert_option("append_mode", "true")
+            .insert_option("preserve_row_sequence", "true")
+            .insert_option("sst_format", "primary_key")
+            .build();
+        engine
+            .handle_request(region_id, RegionRequest::Create(create.clone()))
+            .await
+            .unwrap();
+        create
+    }
+
+    /// Writes `rows` and flushes them, returning the file whose bytes state the
+    /// flush's own numbering.
+    async fn flush_proving_rows(
+        engine: &MitoEngine,
+        region_id: RegionId,
+        create: &RegionCreateRequest,
+        rows: (usize, usize),
+    ) -> FileMeta {
+        put_rows(
+            engine,
+            region_id,
+            Rows {
+                schema: rows_schema(create),
+                rows: build_rows(rows.0, rows.1),
+            },
+        )
+        .await;
+        flush_region(engine, region_id, None).await;
+        let file = engine
+            .get_region(region_id)
+            .unwrap()
+            .version()
+            .ssts
+            .levels()[0]
+            .files()
+            .next()
+            .unwrap()
+            .meta_ref()
+            .clone();
+        assert!(
+            file.has_original_row_sequences(),
+            "a preserving flush proves the numbering its bytes carry"
+        );
+        file
+    }
+
+    /// Moves `file` to the shared level without moving its bytes, so the handle
+    /// keeps the statement the flush wrote.
+    async fn share_file(engine: &MitoEngine, region_id: RegionId, file: FileMeta) {
+        engine
+            .edit_region(
+                region_id,
+                RegionEdit {
+                    files_to_add: vec![FileMeta {
+                        level: LEVEL_SHARED,
+                        ..file
+                    }],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    /// Adopts a shared reference to a foreign file, retaining its source's proof.
+    async fn adopt_foreign_file(engine: &MitoEngine, region_id: RegionId, file: FileMeta) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let request = RegionEditRequest::new(
+            region_id,
+            RegionEdit {
+                files_to_add: vec![FileMeta {
+                    level: LEVEL_SHARED,
+                    ..file
+                }],
+                ..Default::default()
+            },
+            false,
+            tx,
+        )
+        .for_copy_region();
+        engine
+            .inner
+            .workers
+            .submit_to_worker(region_id, WorkerRequest::EditRegion(request))
+            .await
+            .unwrap();
+        rx.await.unwrap().unwrap();
+    }
+
+    fn compaction_context(
+        engine: &MitoEngine,
+        region: &MitoRegionRef,
+    ) -> MultiRegionCompactionContext {
+        let access = region.access_layer.clone();
+        MultiRegionCompactionContext {
+            index_kind_provider: None,
+            access_layer: access.clone(),
+            cache: Arc::new(CacheManager::default()),
+            config: engine.inner.config.clone(),
+            protection: Arc::new(UncommittedSsts::new(region.region_id, access, None)),
+            cancellation: CancellationToken::new(),
+        }
+    }
+
+    /// Routes every selected source to `creator` and `foreign`, re-basing each
+    /// source at the target's own sequence domain.
+    fn routing_plan(
+        snapshot: &TableCompactionSnapshot,
+        creator: RegionId,
+        foreign: RegionId,
+        creator_expr: &str,
+        foreign_expr: &str,
+    ) -> MultiRegionCompactionPlan {
+        let mut targets = BTreeMap::new();
+        for (id, rebase) in [(creator, false), (foreign, true)] {
+            let mut metadata = (*snapshot.metadata).clone();
+            metadata.region_id = id;
+            let inputs = snapshot
+                .inputs
+                .iter()
+                .cloned()
+                .map(|mut input| {
+                    if rebase {
+                        input.sequence = NonZeroU64::new(100 + id.region_sequence() as u64);
+                    }
+                    (input.file_id(), input)
+                })
+                .collect();
+            targets.insert(
+                id,
+                MultiRegionTarget {
+                    metadata: Arc::new(metadata),
+                    options: RegionOptions {
+                        append_mode: true,
+                        preserve_row_sequence: true,
+                        sst_format: Some(FormatType::PrimaryKey),
+                        ..Default::default()
+                    },
+                    inputs,
+                },
+            );
+        }
+        let exprs = [creator_expr, foreign_expr]
+            .into_iter()
+            .map(|expr| {
+                crate::region::parse_partition_expr(Some(expr))
+                    .unwrap()
+                    .unwrap()
+            })
+            .collect();
+        let partition_rule = Arc::new(
+            MultiDimPartitionRule::try_new(
+                vec!["tag_0".into()],
+                vec![creator.region_sequence(), foreign.region_sequence()],
+                exprs,
+                false,
+            )
+            .unwrap(),
+        );
+        MultiRegionCompactionPlan {
+            partition_rule,
+            sources: snapshot.inputs.clone(),
+            targets,
+            memory_limit: 192 * 1024 * 1024,
+            max_output_file_size: 1024 * 1024,
+            window_start: 0,
+            window_seconds: 3600,
+        }
+    }
+
+    /// The writer keeps a positively proved flush's own numbers for the allocating
+    /// target, and publication hands that statement to the reopened region.
+    #[tokio::test]
+    async fn test_creator_output_publishes_original_row_sequences() {
+        let mut env = TestEnv::new().await;
+        let engine = env.create_engine(config()).await;
+        let creator = RegionId::new(1, 1);
+        let foreign = RegionId::new(1, 2);
+        let creator_expr = tag_range("0", "2");
+        let foreign_expr = tag_range("2", "9");
+        let create = create_proving_region(&engine, creator).await;
+        let flushed = flush_proving_rows(&engine, creator, &create, (0, 3)).await;
+        share_file(&engine, creator, flushed.clone()).await;
+
+        let snapshot = engine.table_compaction_snapshot(creator).unwrap();
+        assert_eq!(1, snapshot.inputs.len());
+        assert_eq!(flushed.file_id, snapshot.inputs[0].file_id);
+        assert!(snapshot.inputs[0].has_original_row_sequences());
+
+        let plan = routing_plan(&snapshot, creator, foreign, &creator_expr, &foreign_expr);
+        let region = engine.get_region(creator).unwrap();
+        let output = compact_regions(plan, compaction_context(&engine, &region))
+            .await
+            .unwrap();
+
+        let creator_files = &output.files[&creator];
+        assert_eq!(1, creator_files.len());
+        let proved = &creator_files[0];
+        assert_eq!(
+            Some(RowSequenceProvenance::original(creator, proved.file_id)),
+            proved.row_sequence_provenance
+        );
+        assert!(proved.has_original_row_sequences());
+        assert!(!output.files[&foreign].is_empty());
+        for file in &output.files[&foreign] {
+            assert_eq!(None, file.row_sequence_provenance);
+            assert!(!file.has_original_row_sequences());
+            assert_eq!(
+                NonZeroU64::new(100 + foreign.region_sequence() as u64),
+                file.sequence,
+                "the foreign target re-bases its rows at its own barrier"
+            );
+        }
+
+        assert_eq!(
+            PublicationOutcome::Applied,
+            engine
+                .publish_table_compaction(creator, snapshot, creator_files.clone())
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            Some(RowSequenceProvenance::original(creator, proved.file_id)),
+            region.manifest_ctx.manifest().await.files[&proved.file_id].row_sequence_provenance
+        );
+
+        reopen_region(
+            &engine,
+            creator,
+            "test".into(),
+            true,
+            create.options.clone(),
+        )
+        .await;
+        let reopened = engine.get_region(creator).unwrap();
+        assert!(
+            reopened.manifest_ctx.manifest().await.files[&proved.file_id]
+                .has_original_row_sequences()
+        );
+        let rows = scan_row_sequences(
+            &engine,
+            creator,
+            ScanRequest {
+                exact_sequence_range: true,
+                read_row_sequence: true,
+                memtable_min_sequence: Some(0),
+                memtable_max_sequence: Some(3),
+                creator_cursor_shards: Some(Arc::new(BTreeMap::from([(
+                    creator.as_u64(),
+                    vec![CursorShard::whole_domain(0)],
+                )]))),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(
+            vec![(0, 1), (1_000, 2)],
+            rows,
+            "the published output is bounded by the numbers its allocator assigned"
+        );
+    }
+
+    /// A foreign input's rows reach the creator target at its barrier, so its output
+    /// states no `Original` and publication rejects a claim that it does.
+    #[tokio::test]
+    async fn test_foreign_barrier_output_cannot_claim_original_row_sequences() {
+        let mut env = TestEnv::new().await;
+        let engine = env.create_engine(config()).await;
+        let creator = RegionId::new(1, 1);
+        let foreign = RegionId::new(1, 2);
+        let creator_expr = tag_range("0", "2");
+        let foreign_expr = tag_range("2", "9");
+        let creator_create = create_proving_region(&engine, creator).await;
+        let creator_file = flush_proving_rows(&engine, creator, &creator_create, (0, 3)).await;
+        share_file(&engine, creator, creator_file).await;
+        let foreign_create = create_proving_region(&engine, foreign).await;
+        let foreign_file = flush_proving_rows(&engine, foreign, &foreign_create, (0, 3)).await;
+        adopt_foreign_file(&engine, creator, foreign_file).await;
+
+        let snapshot = engine.table_compaction_snapshot(creator).unwrap();
+        assert_eq!(2, snapshot.inputs.len());
+        assert!(
+            snapshot
+                .inputs
+                .iter()
+                .all(FileMeta::has_original_row_sequences)
+        );
+        assert!(
+            snapshot
+                .inputs
+                .iter()
+                .any(|input| input.region_id == foreign)
+        );
+
+        let plan = routing_plan(&snapshot, creator, foreign, &creator_expr, &foreign_expr);
+        let region = engine.get_region(creator).unwrap();
+        let version = region.manifest_ctx.manifest_version().await;
+        let output = compact_regions(plan, compaction_context(&engine, &region))
+            .await
+            .unwrap();
+
+        let creator_files = &output.files[&creator];
+        assert!(!creator_files.is_empty());
+        for file in creator_files {
+            assert_eq!(None, file.row_sequence_provenance);
+            assert!(!file.has_original_row_sequences());
+        }
+
+        let forged = creator_files
+            .iter()
+            .map(|file| FileMeta {
+                row_sequence_provenance: Some(RowSequenceProvenance::original(
+                    creator,
+                    file.file_id,
+                )),
+                ..file.clone()
+            })
+            .collect::<Vec<_>>();
+        let error = engine
+            .publish_table_compaction(creator, snapshot.clone(), forged)
+            .await
+            .unwrap_err();
+        let source = match error {
+            crate::error::Error::EditRegion { source, .. } => source,
+            other => panic!("unexpected error: {other}"),
+        };
+        assert!(
+            matches!(source.as_ref(), crate::error::Error::InvalidRequest { reason, .. }
+                if reason == "Original row sequences are unprovable for this input inventory"),
+            "unexpected error: {source}"
+        );
+        assert_eq!(version, region.manifest_ctx.manifest_version().await);
+        assert_eq!(
+            snapshot.inputs,
+            engine.table_compaction_snapshot(creator).unwrap().inputs
+        );
+
+        assert_eq!(
+            PublicationOutcome::Applied,
+            engine
+                .publish_table_compaction(creator, snapshot, output.files[&creator].clone())
+                .await
+                .unwrap()
+        );
+        let manifest = region.manifest_ctx.manifest().await;
+        for file in &output.files[&creator] {
+            assert_eq!(
+                None, manifest.files[&file.file_id].row_sequence_provenance,
+                "publication installs the unproved statement as unknown"
+            );
+        }
+        assert_eq!(4, row_count(&engine, creator).await);
+    }
 }

@@ -14,6 +14,7 @@
 use std::collections::HashSet;
 
 use snafu::ensure;
+use store_api::storage::RegionId;
 
 use crate::engine::table_compaction::{
     PublicationContext, is_table_compaction_metadata_compatible, output,
@@ -203,6 +204,29 @@ fn validate_files(
         InvalidRequestSnafu {
             region_id,
             reason: "Invalid region-local compaction output"
+        }
+    );
+    validate_row_sequence_provenance(region_id, &edit.files_to_remove, &edit.files_to_add)
+}
+
+/// Rejects an output's original-row-sequence claim unless every pinned input
+/// proves it: a router decides per row which input feeds an output.
+fn validate_row_sequence_provenance(
+    region_id: RegionId,
+    inputs: &[FileMeta],
+    outputs: &[FileMeta],
+) -> Result<()> {
+    let claimed = outputs
+        .iter()
+        .any(|output| output.has_original_row_sequences());
+    ensure!(
+        !claimed
+            || inputs.iter().all(|input| {
+                input.region_id == region_id && input.has_original_row_sequences()
+            }),
+        InvalidRequestSnafu {
+            region_id,
+            reason: "Original row sequences are unprovable for this input inventory"
         }
     );
     Ok(())
