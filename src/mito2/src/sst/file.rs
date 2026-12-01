@@ -1342,9 +1342,6 @@ impl UncommittedSsts {
                     delete_index |= has_index;
                 }
                 UncommittedFile::Narthex => {
-                    if let Some(cache) = self.cache_manager.as_ref().and_then(|c| c.write_cache()) {
-                        cache.file_cache().remove_narthex(self.region_id, id).await;
-                    }
                     if let Err(error) = self
                         .access_layer
                         .delete_narthex_artifact(self.region_id, id)

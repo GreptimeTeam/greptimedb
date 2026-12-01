@@ -727,9 +727,8 @@ impl LocalGcWorker {
 
         for removed in removed_files {
             if let RemovedFile::Narthex(id) = removed {
-                if let Some(cache) = self.cache_manager.as_ref().and_then(|c| c.write_cache()) {
-                    cache.file_cache().remove_narthex(region_id, *id).await;
-                }
+                // A removed generation cannot be reused. Let its individually cached
+                // objects age out when GC has only the UUID and no part inventory.
                 self.access_layer
                     .delete_narthex_artifact(region_id, *id)
                     .await?;
