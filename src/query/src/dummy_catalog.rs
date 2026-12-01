@@ -1352,6 +1352,45 @@ mod tests {
         assert_eq!(request.sst_min_sequence, None);
     }
 
+    /// Two spellings of one creator id state that creator twice: the cursor bounded by 9 would
+    /// be replaced by the whole-domain scalar 2, so no request is built from the payload.
+    #[test]
+    fn test_scan_request_from_sequence_range_context_refuses_an_aliased_creator() {
+        let region_id = test_region_id();
+        let foreign_region_id = RegionId::new(region_id.table_id(), 2);
+        let bounded = r#"{"version":3,"shards":[{"expr":null,"seq":2,"until":9}]}"#;
+
+        for after_seqs in [
+            format!(
+                r#"{{"{}":5,"{}":{},"0{}":2}}"#,
+                region_id.as_u64(),
+                foreign_region_id.as_u64(),
+                bounded,
+                foreign_region_id.as_u64()
+            ),
+            format!(
+                r#"{{"{}":5,"0{}":2,"{}":{}}}"#,
+                region_id.as_u64(),
+                foreign_region_id.as_u64(),
+                foreign_region_id.as_u64(),
+                bounded
+            ),
+        ] {
+            let query_ctx =
+                opted_in_sequence_range_context(after_seqs.clone(), &[(region_id, 100)]);
+
+            let err = scan_request_from_query_context(region_id, &query_ctx).unwrap_err();
+
+            assert!(matches!(err, Error::InvalidQueryContextExtension { .. }));
+            assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+            let message = format!("{err}");
+            assert!(
+                message.contains("Duplicate region id"),
+                "{after_seqs}: {message}"
+            );
+        }
+    }
+
     /// The opt-in does not replace the holder's snapshot binding: without a cached bound the
     /// scan still binds one on open, so a stale upper bound is still rejected by the engine.
     #[test]

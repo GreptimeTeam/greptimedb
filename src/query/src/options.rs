@@ -507,7 +507,7 @@ enum ParsedCursors {
 /// A missing or unknown `version`, an unknown or repeated field, a repeated region or piece, a
 /// non-expression `expr`, a bound below its own cursor, and a bound under
 /// [`CURSOR_SHARD_VERSION`] are refused: each would otherwise silently change which rows the
-/// read delivers.
+/// read delivers. A key that spells an id already stated is a repeated region, not a new one.
 fn parse_incremental_after_seqs(value: &str) -> Result<ParsedCursors> {
     let wire = serde_json::from_str::<UniqueRegions>(value).map_err(|e| {
         invalid_query_context_extension(format!(
@@ -527,6 +527,14 @@ fn parse_incremental_after_seqs(value: &str) -> Result<ParsedCursors> {
                 FLOW_INCREMENTAL_AFTER_SEQS, raw_region_id
             ))
         })?;
+
+        // Both cursor forms land in `pieces`, so it remembers the ids already stated.
+        if pieces.contains_key(&region_id) {
+            return Err(invalid_query_context_extension(format!(
+                "Duplicate region id {} in {}",
+                raw_region_id, FLOW_INCREMENTAL_AFTER_SEQS
+            )));
+        }
 
         match cursor {
             WireCursor::Seq(seq) => {
@@ -1370,6 +1378,43 @@ mod flow_extension_tests {
     fn test_parse_flow_extensions_after_seqs_rejects_a_repeated_region() {
         let message = assert_refused(r#"{"7":10,"7":20}"#);
         assert!(message.contains("Duplicate region id"), "{message}");
+    }
+
+    /// Two spellings of one region id are two entries for one region, so the map keeps one of
+    /// the two cursors: a whole-domain scalar would replace a bounded piece and deliver the rows
+    /// the bound excludes.
+    #[test]
+    fn test_parse_flow_extensions_after_seqs_rejects_an_aliased_region() {
+        for value in [
+            r#"{"7":5,"8":{"version":3,"shards":[{"expr":null,"seq":2,"until":9}]},"08":2}"#,
+            r#"{"7":5,"08":2,"8":{"version":3,"shards":[{"expr":null,"seq":2,"until":9}]}}"#,
+            r#"{"7":5,"007":2}"#,
+            r#"{"7":{"version":3,"shards":[{"expr":null,"seq":2,"until":9}]},"07":5}"#,
+        ] {
+            let message = assert_refused(value);
+            assert!(
+                message.contains("Duplicate region id"),
+                "{value}: {message}"
+            );
+        }
+
+        // A padded spelling of an id no other key states stays a region of its own, and a
+        // well-formed piece cursor is still read as the bound it states.
+        assert_eq!(
+            parse_after_seqs(r#"{"7":5,"8":2,"09":3}"#)
+                .unwrap()
+                .incremental_after_seqs,
+            Some(HashMap::from([(7, 5), (8, 2), (9, 3)]))
+        );
+        assert_eq!(
+            parse_after_seqs(r#"{"8":{"version":3,"shards":[{"expr":null,"seq":2,"until":9}]}}"#)
+                .unwrap()
+                .creator_cursor_shards(),
+            Some(Arc::new(BTreeMap::from([(
+                8,
+                vec![CursorShard::whole_domain(2).with_until(9)],
+            )])))
+        );
     }
 
     /// A repeated field is the same hazard one level down, and a map that keeps the last value
