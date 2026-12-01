@@ -104,7 +104,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return;
         };
         let takeover = match takeover_source(&request, &region)
-            .map(|_| check_takeover(&region, takeover))
+            .map(|_| check_takeover(region_id, takeover))
             .transpose()
         {
             Ok(takeover) => takeover,
@@ -133,7 +133,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // its candidate lease arrives.
         let conditional = request.set_writable && region.manifest_ctx.is_conditional_publication();
         let handover = match (request.entry_id, takeover) {
-            (_, Some(prepared)) => Some((prepared.bound.unwrap_or_default(), Some(prepared))),
+            (_, Some(prepared)) => Some((prepared.bound, Some(prepared))),
             (Some(entry_id), None) if conditional => Some((entry_id, None)),
             _ => None,
         };
@@ -499,11 +499,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             });
             return;
         }
-        if let Some(edit) = edit {
-            region
-                .version_control
-                .apply_edit(Some(edit), &[], region.file_purger.clone());
-        }
+        region
+            .version_control
+            .apply_edit(Some(edit), &[], region.file_purger.clone());
         // The region takes writes under the node lease until its next Leader grant.
         self.node_lease.seed(&region.manifest_ctx.leader_deadline);
         let promoted = region.manifest_ctx.promote_after_catchup(region_id);
@@ -777,25 +775,17 @@ impl<S> RegionWorkerLoop<S> {
     }
 }
 
-/// Returns what the engine prepared for the takeover of `region`. `None` means the engine prepared
+/// Returns what the engine prepared for the takeover of `region_id`. `None` means the engine prepared
 /// nothing, as for a catchup sent to the worker directly, and fails with `InvalidRequest`;
-/// `Some(Err(e))` fails with the error of the preparation. Fails retryably with `RegionBusy` if the
-/// region's choice to skip the WAL changed since the preparation, as the takeover then listed the
-/// source's WAL or not by mistake.
+/// `Some(Err(e))` fails with the error of the preparation.
 fn check_takeover(
-    region: &MitoRegion,
+    region_id: RegionId,
     takeover: Option<Result<TakeoverPrepared>>,
 ) -> Result<TakeoverPrepared> {
-    let region_id = region.region_id;
-    let prepared = takeover.with_context(|| error::InvalidRequestSnafu {
+    takeover.with_context(|| error::InvalidRequestSnafu {
         region_id,
         reason: "a takeover must be prepared by the engine",
-    })??;
-    ensure!(
-        prepared.bound.is_none() == region.version().options.skip_wal,
-        error::RegionBusySnafu { region_id }
-    );
-    Ok(prepared)
+    })?
 }
 
 /// What ends a successful catchup: it finalizes the leadership of a promoted region, ends the

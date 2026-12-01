@@ -1232,24 +1232,21 @@ impl EngineInner {
             let region_id = region.region_id;
             let result = async {
                 let version = version?;
-                let bound = if region.version().options.skip_wal {
-                    None
-                } else {
-                    let bound = match bounds.get(&node_id) {
-                        Some(bound) => bound.clone(),
-                        None => {
-                            let bound = self
-                                .wal_raw_entry_reader()?
-                                .list_upper_bound(node_id, region_id)
-                                .await
-                                .map_err(Arc::new);
-                            bounds.insert(node_id, bound.clone());
-                            bound
-                        }
-                    };
-                    let bound = bound.context(ListNodeWalSnafu { region_id, node_id })?;
-                    Some(bound.context(RemoteWalUnsupportedSnafu { region_id, node_id })?)
+                // skip_wal only affects future writes. Earlier entries may still need replay.
+                let bound = match bounds.get(&node_id) {
+                    Some(bound) => bound.clone(),
+                    None => {
+                        let bound = self
+                            .wal_raw_entry_reader()?
+                            .list_upper_bound(node_id, region_id)
+                            .await
+                            .map_err(Arc::new);
+                        bounds.insert(node_id, bound.clone());
+                        bound
+                    }
                 };
+                let bound = bound.context(ListNodeWalSnafu { region_id, node_id })?;
+                let bound = bound.context(RemoteWalUnsupportedSnafu { region_id, node_id })?;
                 Ok(TakeoverPrepared {
                     version,
                     read_at,

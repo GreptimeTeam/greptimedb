@@ -1669,9 +1669,8 @@ pub(crate) struct CaughtUpAgain {
 pub(crate) struct HandedOver {
     /// The instance the catchup handed over.
     pub(crate) region: MitoRegionRef,
-    /// The committed edit, None for a region that skips the WAL, whose catchup committed an
-    /// empty one.
-    pub(crate) edit: Option<RegionEdit>,
+    /// The committed handover edit.
+    pub(crate) edit: RegionEdit,
     /// Receives the result of the catchup.
     pub(crate) sender: OptionOutputTx,
 }

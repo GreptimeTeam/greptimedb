@@ -57,8 +57,8 @@ pub(crate) struct TakeoverPrepared {
     /// When reading that version returned. Only a lease of a heartbeat sent later counts.
     pub(crate) read_at: Instant,
     /// The bound the listing of the source's WAL returned, at or above every entry in the listed
-    /// objects; None for a region that skips the WAL, which is not listed.
-    pub(crate) bound: Option<EntryId>,
+    /// objects.
+    pub(crate) bound: EntryId,
     /// The candidate lease id of the migration's registration of the region.
     pub(crate) candidate_lease_id: u64,
 }
@@ -149,9 +149,8 @@ pub(crate) fn takeover_source(request: &RegionCatchupRequest, region: &MitoRegio
 /// Returns the receipt of the manifest hook and the committed edit, which the region's worker
 /// applies to the region's version, in order with the edits of flushes and compactions.
 ///
-/// A region that skips the WAL commits an empty edit and returns no edit. Fails, before the log
-/// store hands anything over, if the source has such entries and the request names no source, or
-/// if the region has no sequences left for another handover.
+/// Fails before the log store handoff if there are entries to recover and the request names
+/// no source, or if the region has no sequences left for another handover.
 pub(crate) async fn hand_over<S: LogStore>(
     region: &MitoRegion,
     wal: &Wal<S>,
@@ -159,22 +158,8 @@ pub(crate) async fn hand_over<S: LogStore>(
     source_node_id: Option<u64>,
     upto: EntryId,
     candidate: Option<CandidateLease<'_>>,
-) -> Result<(PendingManifestHook, Option<RegionEdit>)> {
+) -> Result<(PendingManifestHook, RegionEdit)> {
     let region_id = region.region_id;
-    if region.version().options.skip_wal {
-        if let Some(candidate) = &candidate {
-            candidate.wait(region).await?;
-        }
-        let mut manager = region.manifest_ctx.manifest_manager.write().await;
-        if let Some(candidate) = &candidate {
-            candidate.check(region_id, &manager)?;
-        }
-        let pending = region
-            .manifest_ctx
-            .commit_catchup_locked(&mut manager, RegionEdit::default())
-            .await?;
-        return Ok((pending, None));
-    }
     let node_id = node_id.with_context(|| error::UnexpectedSnafu {
         reason: format!("No node id to hand region {region_id} over to"),
     })?;
@@ -230,7 +215,7 @@ pub(crate) async fn hand_over<S: LogStore>(
         .manifest_ctx
         .commit_catchup_locked(&mut manager, edit.clone())
         .await?;
-    Ok((pending, Some(edit)))
+    Ok((pending, edit))
 }
 
 pub struct RegionCatchupTask<S> {
