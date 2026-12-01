@@ -279,9 +279,9 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   `handle_caught_up_again`); the datanode upgrade handler sends that catchup unless
   `RegionEngine::is_confirmed_leader` is true, so an engine wrapping mito must implement that
   method from mito's answers (the metric engine requires both regions of the pair). Any other
-  catchup of a waiting region, as one of a migration after a rolled-back one or one without an id,
-  takes the path of a region that waits for none; after the takeover check, it asks the region's
-  tail replay to end. A Follower lease that carries a `candidate_lease_id` leaves a waiting region
+  catchup with `set_writable` of a waiting region, as one of a migration after a rolled-back one or
+  one without an id, takes the path of a region that waits for none; after the takeover check, it
+  asks the region's tail replay to end. A Follower lease that carries a `candidate_lease_id` leaves a waiting region
   alone (`ManifestContext::demote_candidate`); other Follower leases demote it.
 - The latest lease each region received (`GrantedLeases` in `lease.rs`) lives outside the
   region instance, so a reopen during catchup keeps it. Every path that removes a region from

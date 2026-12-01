@@ -2019,6 +2019,7 @@ async fn test_replayed_ssts_build_index_as_flushed(
 
     let catchup = RegionRequest::Catchup(RegionCatchupRequest {
         set_writable: true,
+        candidate_lease_id: Some(CANDIDATE_LEASE_ID),
         ..Default::default()
     });
     region
@@ -2126,6 +2127,7 @@ async fn test_missing_index_pass_stopped_by_role_change_stays_due(#[case] at_adm
     reopen_region(&region.engine, region_id, table_dir, false, wal_options()).await;
     let catchup = RegionRequest::Catchup(RegionCatchupRequest {
         set_writable: true,
+        candidate_lease_id: Some(CANDIDATE_LEASE_ID),
         ..Default::default()
     });
     region
@@ -4820,12 +4822,11 @@ async fn test_handover_of_region_awaiting_another_promotion(
     assert_eq!(source_writes, manifest.committed_sequence > committed);
     // This node's floor, or its flushed entry id where the floor is dropped, covers `upto`.
     assert!(manifest.wal_replay_start(Some(NODE_ID)) >= upto);
-    if repeat {
+    if !source_writes {
+        // The latest promotion recorded this catchup's id, so its retry is a repeat.
         let replacement = region.engine.get_region(region.region_id).unwrap();
-        region
-            .catchup_from(last, Some(REMOTE_NODE_ID))
-            .await
-            .unwrap();
+        let retry = region.spawn_catchup_of(last, Some(REMOTE_NODE_ID), candidate_lease_id);
+        retry.await.unwrap().unwrap();
         assert!(is_replaced(&region.engine, &replacement));
     }
     region.listener.hold_from(0);
@@ -4839,11 +4840,13 @@ async fn test_handover_of_region_awaiting_another_promotion(
 /// and that awaits its Leader lease: it takes the path of a region that awaits none, which
 /// replaces the region only if it must reopen it, here for rows written after the promotion,
 /// whose WAL it replays, instead of catching it up again. A repeat catches it up again into a
-/// replacement.
+/// replacement. Each promotion records its catchup's id, none included, so a later catchup is a
+/// repeat only if the latest promotion carried its id.
 #[rstest]
 #[case::repeat(Some(CANDIDATE_LEASE_ID), Some(CANDIDATE_LEASE_ID), false)]
 #[case::another_migration(Some(CANDIDATE_LEASE_ID), Some(CANDIDATE_LEASE_ID + 1), false)]
 #[case::without_id(None, None, false)]
+#[case::id_less_after_promotion(Some(CANDIDATE_LEASE_ID), None, false)]
 #[case::rows_written_while_awaiting(Some(CANDIDATE_LEASE_ID), Some(CANDIDATE_LEASE_ID + 1), true)]
 #[tokio::test]
 async fn test_catchup_of_unconditional_region_awaiting_another_promotion(
@@ -4881,6 +4884,43 @@ async fn test_catchup_of_unconditional_region_awaiting_another_promotion(
     assert!(current.is_writable());
     let rows = if write { 9 } else { 6 };
     assert_eq!(rows, count_rows(&region.engine, region.region_id).await);
+    if !write {
+        let catchup = RegionRequest::Catchup(RegionCatchupRequest {
+            set_writable: true,
+            candidate_lease_id: promoted_by,
+            ..Default::default()
+        });
+        let handled = region.engine.handle_request(region.region_id, catchup);
+        handled.await.unwrap();
+        assert_eq!(repeat, is_replaced(&region.engine, &current));
+    }
+}
+
+/// A catchup that does not make a region awaiting its Leader lease writable is caught up again
+/// whatever its id, so a replay that falls short keeps the region with its rows.
+#[tokio::test]
+async fn test_catchup_not_making_awaiting_region_writable_is_caught_up_again() {
+    let region = TestRegion::new("awaiting-not-writable", false, None).await;
+    region.flush_and_demote().await;
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+    let manifest_ctx = &mito_region.manifest_ctx;
+    manifest_ctx.start_leader_lease_wait_for_test(region.region_id, Some(CANDIDATE_LEASE_ID));
+    let schema = rows_schema(&CreateRequestBuilder::new().build());
+    put_range(&region.engine, region.region_id, &schema, 6, 9).await;
+
+    // An entry this node's WAL never reaches.
+    let catchup = RegionRequest::Catchup(RegionCatchupRequest {
+        entry_id: Some(u64::MAX >> 1),
+        ..Default::default()
+    });
+    let result = region
+        .engine
+        .handle_request(region.region_id, catchup)
+        .await;
+
+    assert!(result.is_err());
+    assert!(!is_replaced(&region.engine, &mito_region));
+    assert_eq!(9, count_rows(&region.engine, region.region_id).await);
 }
 
 /// The catchup of another migration asks the earlier promotion's tail replay to end. Here that

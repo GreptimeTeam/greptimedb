@@ -60,10 +60,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     /// repeat of that migration's catchup) is caught up again into a replacement instance, which
     /// replaces it only if the replay succeeds, see [Self::catch_up_again]. The replacement holds
     /// only the rows its WAL replays: unflushed rows written with `skip_wal`, and unflushed rows
-    /// under a local WAL, are dropped, while flushed rows stay in its SSTs. Any other catchup of a
-    /// region that awaits its Leader lease, as one of a migration after a rolled-back one, or one
-    /// without a candidate lease id, takes the path of a region that awaits none. Only a catchup
-    /// with `set_writable` promotes the region again. The replay of a remote WAL first waits until
+    /// under a local WAL, are dropped, while flushed rows stay in its SSTs. Any other catchup with
+    /// `set_writable` of a region that awaits its Leader lease, as one of a migration after a
+    /// rolled-back one, or one without a candidate lease id, takes the path of a region that awaits
+    /// none. Only a catchup with `set_writable` promotes the region again. The replay of a remote WAL first waits until
     /// the entries the region acknowledged are durable.
     ///
     /// A catchup that makes such a region writable and names its source but no reported entry is a
@@ -122,18 +122,21 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             }
         };
         match awaited {
+            AwaitedPromotion::NotAwaiting => {}
+            // A Follower replays no tail, so the replay of the earlier promotion's tails is asked
+            // to end; a handover or takeover is refused below until it has.
+            AwaitedPromotion::NotRepeat if request.set_writable => {
+                self.cancel_tail_replay(region_id)
+            }
             // A catchup of this migration promoted the region and no Leader lease followed, so the
             // region may lack what the leader has written since, also when a failed catchup again
-            // demoted it.
-            AwaitedPromotion::Repeat => {
+            // demoted it. A catchup that does not make the region writable is caught up again too,
+            // keeping the region if its replay fails.
+            AwaitedPromotion::Repeat | AwaitedPromotion::NotRepeat => {
                 self.catch_up_again(region, request, entry_receiver, takeover, sender)
                     .await;
                 return;
             }
-            // A Follower replays no tail, so the replay of the earlier promotion's tails is asked
-            // to end; a handover or takeover is refused below until it has.
-            AwaitedPromotion::NotRepeat => self.cancel_tail_replay(region_id),
-            AwaitedPromotion::NotAwaiting => {}
         }
 
         // A catchup that makes a region whose manifest is published conditionally writable, and
@@ -337,8 +340,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     RegionCatchupTask::new(replacement.clone(), wal, config.allow_stale_entries)
                         .with_entry_receiver(entry_receiver)
                         .with_node_id(node_id)
-                        // A repeat carries the entry the promoting catchup reached, by its replay
-                        // or by its handoff floor, where this replay starts, so it reaches it too.
+                        // The replay starts at or above this node's handoff floor, so a repeat that
+                        // carries the entry the promoting catchup reached reaches it again; the
+                        // entry this request carries is still checked.
                         .with_expected_last_entry_id(request.entry_id)
                         .with_set_writable(request.set_writable)
                         .with_replay_checkpoint_entry_id(request.checkpoint.map(|c| c.entry_id))
