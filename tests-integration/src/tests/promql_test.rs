@@ -3468,11 +3468,12 @@ async fn native_promql_non_millisecond_time_index_answers_like_legacy() {
     }
 }
 
-/// Two physical metric tables may store their time index in different units, and a nameless
-/// selector can discover logical metrics on both. A native input reads its timestamps in one unit,
-/// so such a selector is declined rather than answered with one source's ticks read in the other's.
+/// Discovery across physical tables whose time indexes differ in unit is deliberately unsupported:
+/// a native input carries one time unit, so answering would read one source's ticks in the other's.
+/// Fixing it needs a per-source rescale, and the planned one changes the `RawSeriesSource` wire
+/// format (#10767).
 #[tokio::test(flavor = "multi_thread")]
-async fn native_promql_discovery_over_mixed_time_units_is_declined() {
+async fn native_promql_discovery_over_mixed_time_units_is_unsupported() {
     let (standalone, _observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
         "native_promql_discovery_mixed_units",
     ))

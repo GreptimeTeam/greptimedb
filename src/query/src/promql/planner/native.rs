@@ -1394,7 +1394,8 @@ impl PromPlanner {
                         .context(DataFusionPlanningSnafu);
                     };
                     // Logical metrics on different physical tables may disagree on the unit, and
-                    // the union is one input read in one unit.
+                    // the union is one input read in one unit. Answering needs a per-source
+                    // rescale, which the planned fix puts on the wire (#10767).
                     let unit = self.scan_time_unit(table_scan)?;
                     if *union_unit.get_or_insert(unit) != unit {
                         return Ok(declined("discovered_metrics_disagree_on_time_unit"));
