@@ -1,6 +1,6 @@
 ---
 name: greptimedb-release
-description: Runbook for publishing a new GreptimeDB version (tag + GitHub release + docs release-note PR) on the upstream GreptimeTeam/greptimedb repo. Use when asked to "release" / "publish" a GreptimeDB version (e.g. v1.1.0, v1.0.3).
+description: Runbook for publishing a new GreptimeDB version (tag + GitHub release + docs release-note PR) on the upstream GreptimeTeam/greptimedb repo. Covers the whole cycle — preparation and backport reconciliation, freezing the release branch, the tag-time gate, post-publish artifact verification and wrap-up. Use when asked to "release" / "publish" a GreptimeDB version (e.g. v1.1.0, v1.0.3).
 ---
 
 # GreptimeDB Release Runbook
@@ -22,6 +22,63 @@ outward-facing step (creating the release, which creates the tag and triggers CI
   ```
   git remote -v | grep -i 'GreptimeTeam/greptimedb' | awk '{print $1}' | head -1
   ```
+
+## Prepare: inputs and the tracking record
+
+Publishing starts well before the tag. Collect these from the user and write them down in one
+place — a GitHub issue titled `Release vX.Y.Z` in `GreptimeTeam/greptimedb` works as that place,
+but any single record the user prefers is fine as long as it holds:
+
+- `VERSION` — the exact tag to publish (e.g. `v1.4.0-beta.1`).
+- `CODE_BRANCH` — the user-confirmed source branch: normally `main` for a pre-release published
+  before the release branch is cut, otherwise `release/vX.Y`. When a release branch exists,
+  record its merge-base with `main` (§0).
+- `BACKPORT_LABEL` — `backport-vX.Y`. The backport workflow skips a label whose target branch
+  does not exist yet, so a PR merged before the branch is cut never gets an automatic backport;
+  put the label on PRs that will merge after the cut, and handle earlier ones by hand.
+- The **must-include list**: every change that has to be in this version, each with its
+  original PR and the backport PR (or "manual backport pending"). Keep three states apart —
+  *candidate*, *backport PR opened*, *merged into `CODE_BRANCH`* — and only mark a row
+  *merged* when you can point at the merge commit or the merge comment on the PR.
+- The **release date**, and who verifies the artifacts after CI.
+
+Stop and report to the user when a must-include item has no backport PR and no plan; do not
+decide on your own to move it to the next version.
+
+## Freeze: confirm the source branch and the release SHA
+
+1. Confirm with the user whether this version is published directly from `main` (for example,
+   `v1.2.0-beta.1`) or from `release/vX.Y`, and set `CODE_BRANCH` accordingly. The version bump
+   must already be **merged** on that branch — this is the §1 precondition.
+2. If publishing from `main`, do not create a release branch just to satisfy the release
+   command; record the agreed release SHA. Otherwise confirm the exact cut commit with the user
+   and create the branch from it:
+   `git push <remote> <commit>:refs/heads/release/vX.Y`. The bump commit is a common cut point,
+   not a rule (§0).
+3. Record the commit in the tracking record. For version bumps on `release/vX.Y`, follow §1: do
+   not push the bump directly; do not merge `main` back into the release branch.
+
+Then reconcile backports (only when `CODE_BRANCH` is a release branch; repeat until every
+must-include row is *merged*):
+
+- For every merged PR carrying `BACKPORT_LABEL`, there must be a backport PR or a manual
+  backport plan. The workflow (`.github/workflows/backport.yml`) runs on the original PR's
+  **merge** event and cherry-picks with `-x` onto `backport/<target>/pr-<N>`, opening a PR titled
+  `<original title> [Backport release/vX.Y]`. A label added after merge triggers nothing.
+- A conflicted cherry-pick is aborted; the workflow *tries* to open
+  `Backport failure: PR #N to release/vX.Y`, but that issue creation can fail silently, so
+  search for the backport PR itself, not just for the failure issue.
+- Search what exists in two steps. The label query alone is not enough: it defaults to 30
+  results and lists the *original* PRs, while the generated backport PRs carry the plain `vX.Y`
+  label and are easy to miss.
+  ```
+  gh pr list --repo GreptimeTeam/greptimedb --state all \
+    --label backport-vX.Y --limit 1000 --json number
+  gh pr list --repo GreptimeTeam/greptimedb --state all \
+    --head backport/vX.Y/pr-<N> --json number,state,mergeCommit,baseRefName
+  ```
+  Run the second command for each original PR `<N>` to find its generated backport.
+- A backport PR is an ordinary PR: CI and review apply before it merges.
 
 ## 0. Inputs: version and branch
 
@@ -48,13 +105,13 @@ outward-facing step (creating the release, which creates the tag and triggers CI
 The workspace version on the branch **must** equal the version being released, or stop. Agree
 with the user on the exact commit to publish — **the release SHA** — before going further: the
 branch tip keeps moving as backports land, and everything below (the changelog range in §2, the
-`--target` in §3) must end at that same SHA. Fetch the branch, then read the agreed commit:
+`--target` in §3) must end at that same SHA. Fetch `CODE_BRANCH`, then read the agreed commit:
 ```
-git fetch <remote> release/vX.Y
+git fetch <remote> "$CODE_BRANCH"
 git show <release-sha>:Cargo.toml | grep -A30 '\[workspace.package\]' | grep -m1 version
 ```
-If the version differs, the bump has not landed yet: a version bump has to be merged on the
-branch first — either a standalone `chore: prepare vX.Y.Z` PR or the last commit of a release PR
+If the version differs, the bump has not landed yet: a version bump has to be merged on
+`CODE_BRANCH` first — either a standalone `chore: prepare vX.Y.Z` PR or the last commit of a release PR
 (the shape does not matter; #10264 carried hundreds of files and still ended with the `v1.3.1`
 bump). Do not assume the release SHA is a particular PR's merge commit, and do not push a
 version-bump commit directly to the release branch; wait for it to merge first.
@@ -66,6 +123,8 @@ and the docs-blog variant. **Review the highlights with the user and iterate** b
 publishing.
 
 ## 3. Create the GitHub release (creates the tag + triggers CI)
+
+Complete §7 first.
 
 **Do NOT pre-create the tag.** Creating the release creates the tag and fires the
 tag-push CI (`.github/workflows/release.yml`) that builds all binaries (**~hours**).
@@ -121,6 +180,8 @@ the tag is stable. Verify what was actually published:
 gh release view vX.Y.Z --repo GreptimeTeam/greptimedb --json isPrerelease,assets
 ```
 
+Then continue with §8.
+
 ## 6. Failure handling and rollback
 
 - **Runner-backed jobs need the whole run re-run.** The amd64/arm64 builds run on EC2 runners
@@ -141,6 +202,52 @@ gh release view vX.Y.Z --repo GreptimeTeam/greptimedb --json isPrerelease,assets
   gh release delete vX.Y.Z --repo GreptimeTeam/greptimedb   # remove the release
   git push <remote> :refs/tags/vX.Y.Z                        # remove the tag
   ```
+
+## 7. Pre-tag gate
+
+Before creating the release in §3, confirm with the user and check each item; stop on any miss:
+
+- The tracking record's must-include list is fully *merged* into `CODE_BRANCH`, with a merge
+  commit or merge comment for each row.
+- Every merged PR carrying `BACKPORT_LABEL` has a backport PR or an explicit, user-accepted
+  deferral.
+- The release SHA (§1) is on `CODE_BRANCH` (`main` or `release/vX.Y` as agreed), its
+  `Cargo.toml` version equals `VERSION`, and the changelog range ends at that same SHA.
+- The changelog's highlights, upgrade notes and breaking-change notes have been reviewed by the
+  user.
+- The docs release-note PR described in the `greptimedb-release-note` skill has been identified,
+  and the user has decided whether it merges before or after the tag.
+- The user has explicitly authorized creating the tag/release. An automated check or a summary
+  from an agent is not that authorization.
+
+## 8. Verify the published artifacts
+
+CI success means the workflow's jobs passed, not that the binaries behave. After §5:
+
+- Ask the user who should verify the published artifacts, and have that person check them
+  against the documentation — binary tarballs and checksums
+  (`gh release view vX.Y.Z --repo GreptimeTeam/greptimedb --json assets`), the Docker images, and
+  the CN mirrors if that job ran.
+- Record the result in the tracking record. Until verification succeeds, do not merge the docs
+  release-note PR into docs `main` or publish release communications; ask the user before either
+  outward-facing action.
+- If verification fails, stop and report; rolling back is §6 and requires the user's explicit
+  confirmation. Re-tagging means redoing §7 from scratch.
+
+## 9. Wrap-up
+
+- With the user's approval, merge the docs release-note PR (its CI checks the post against the
+  GitHub release body) and record the merge.
+- For a tag release, the three downstream bumps require both stable and latest
+  (`is-current-version-latest == 'true'`; §5). Check what each job actually opened; review and
+  merge any resulting PRs with the user's approval rather than assuming every job opened one.
+- When the release workflow invoked `update-compat-versions`, it updates only for a stable tag
+  and may open a `chore(ci): update compatibility versions` PR from `ci/update-compat-versions`
+  (`.github/workflows/update-compat-versions.yml`). Check for and handle that PR, not just the
+  job result.
+- Report to the user: tag, release URL, run URL, verification status, docs PR, and anything
+  skipped. If the tracking record is a GitHub issue, close it only when the user agrees the
+  release is complete.
 
 ## Conventions / gotchas
 
