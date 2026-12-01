@@ -537,7 +537,11 @@ async fn narthex_import_preloads_all_parts_from_the_physical_owner() {
     );
     let disk = engine.cache_manager().write_cache().unwrap().file_cache();
     for (key, object) in inventory {
-        let bytes = disk.read_ranges(key, &[0..object.file_size]).await.unwrap();
+        let range = 0..object.file_size;
+        let bytes = disk
+            .read_ranges(key, std::slice::from_ref(&range))
+            .await
+            .unwrap();
         assert_eq!(
             bytes[0].as_ref(),
             vec![object.file_size as u8; object.file_size as usize]

@@ -691,9 +691,9 @@ async fn test_narthex_index_counts_rows_across_flushes() -> WhateverResult<()> {
             handle.meta_ref(),
             &region.access_layer.build_region_dir(id),
         ) {
-            let ranges = [0..object.file_size];
+            let range = 0..object.file_size;
             let cached = disk
-                .read_ranges(key, &ranges)
+                .read_ranges(key, std::slice::from_ref(&range))
                 .await
                 .expect("Narthex write-through");
             assert_eq!(
