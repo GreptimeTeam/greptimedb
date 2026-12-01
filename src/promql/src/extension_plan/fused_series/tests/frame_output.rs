@@ -46,23 +46,6 @@ fn instant_tree(schema: Arc<SeriesSchema>, grid: Arc<EvalGrid>) -> NativeTree {
     .expect("instant selector tree is valid")
 }
 
-async fn frame_decode(
-    exec: Arc<dyn ExecutionPlan>,
-) -> Vec<(datatypes::series::samples::Series, bool)> {
-    let batches = collect(Arc::clone(&exec), SessionContext::default().task_ctx())
-        .await
-        .expect("frame output executes");
-    let stream = Box::pin(RecordBatchStreamAdapter::new(
-        exec.schema(),
-        futures::stream::iter(batches.into_iter().map(Ok)),
-    ));
-    unpack_evaluated_series(stream, None)
-        .expect("evaluated frame schema decodes")
-        .try_collect::<Vec<_>>()
-        .await
-        .expect("evaluated frame decodes")
-}
-
 fn compact_float_rows(
     decoded: &[(datatypes::series::samples::Series, bool)],
 ) -> Vec<(i64, Vec<Option<u64>>)> {
@@ -156,7 +139,7 @@ async fn sparse_instant_frame_preserves_positions_nulls_and_nan_across_formats()
         true,
     );
     let batches = vec![frame_of(&schema, &chunk)];
-    let binding = binding_of(&tree, Arc::clone(&schema), vec![HOST.into(), NAME.into()]);
+    let binding = binding_of(&tree, vec![HOST.into(), NAME.into()]);
     let make_node = |format| {
         FusedSeries::try_new_with_format(
             Arc::from("instant(x)"),
@@ -319,7 +302,7 @@ async fn rewritten_identical_labels_keep_disjoint_chains_in_one_encoder() {
         ),
     ];
     let batches = frames_of(&schema, &chunks);
-    let binding = binding_of(&tree, Arc::clone(&schema), vec![HOST.into(), NAME.into()]);
+    let binding = binding_of(&tree, vec![HOST.into(), NAME.into()]);
     let make_node = |format| {
         FusedSeries::try_new_with_format(
             Arc::from("rewritten instant"),
