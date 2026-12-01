@@ -28,7 +28,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use common_catalog::consts::{METRIC_ENGINE, MITO_ENGINE, MITO2_ENGINE};
+use common_catalog::consts::{FILE_ENGINE, METRIC_ENGINE, MITO_ENGINE, MITO2_ENGINE};
 use common_query::native_histogram::native_histogram_value_type;
 use common_query::series_frame::raw_series_frame_schema_with_ordering;
 use common_telemetry::debug;
@@ -49,7 +49,8 @@ use datatypes::series::time::EvalGrid;
 use futures::future::BoxFuture;
 use promql::extension_plan::{
     FieldKind, FusedOutputFormat, FusedSeries, FusedSeriesBinding, FusedSeriesExec, InputLocality,
-    RawSeriesSource, input_locality, keys_survive_metadata_drop, matching_operands_drop_key,
+    RawSeriesSource, RowSeriesSource, input_locality, keys_survive_metadata_drop,
+    matching_operands_drop_key,
 };
 use promql::native::plan::{
     AggregateKind, BoundAggregate, BoundInput, BoundVectorOp, NativeExpr, NativeNode, NativeTree,
@@ -342,20 +343,17 @@ impl PromPlanner {
                 input = LogicalPlan::TableScan(scan.clone());
                 scan
             }
-            None => {
-                // The existing plan reads a time index in another unit than milliseconds under a
-                // projection that casts or reorders it. The raw series scan reads the column as
-                // stored, so this route takes the scan below it.
-                if let LogicalPlan::Projection(projection) = &input
-                    && let LogicalPlan::TableScan(scan) = projection.input.as_ref()
-                {
-                    input = LogicalPlan::TableScan(scan.clone());
-                }
-                match &input {
+            None => match &input {
+                LogicalPlan::TableScan(scan) => scan.clone(),
+                // A time index in another unit than milliseconds is read through a projection that
+                // casts it. A row source reads that projection; the raw series scan reads the
+                // column as stored, so that route takes the scan below it once the engine is known.
+                LogicalPlan::Projection(projection) => match projection.input.as_ref() {
                     LogicalPlan::TableScan(scan) => scan.clone(),
                     _ => return Ok(declined("selector_plan_is_not_a_table_scan")),
-                }
-            }
+                },
+                _ => return Ok(declined("selector_plan_is_not_a_table_scan")),
+            },
         };
         let table = self.table_from_source(&scan.source)?;
         let table_meta = &table.table_info().meta;
@@ -370,12 +368,20 @@ impl PromPlanner {
                 .map(|index| &table_meta.schema.column_schemas()[*index]),
         );
         // Checked here because a physical-planning refusal is an error, not a fallback. A
-        // file-engine table has no raw-series scanner; a metric-engine selector needs its verified
-        // logical rewrite.
-        if !supports_native_raw_series(&table_meta.engine)
-            || (table_meta.engine == METRIC_ENGINE_NAME && !has_verified_metric_rewrite)
+        // file-engine table reads through a `RowSeriesSource`, which sorts its rows into series; a
+        // metric-engine selector needs its verified logical rewrite.
+        let reads_rows = table_meta.engine == FILE_ENGINE;
+        if !reads_rows
+            && (!supports_native_raw_series(&table_meta.engine)
+                || (table_meta.engine == METRIC_ENGINE_NAME && !has_verified_metric_rewrite))
         {
             return Ok(declined("engine_without_raw_series_scanner"));
+        }
+        // A row source names its series by its tag columns and the metric name by the table, so a tag
+        // column named `__name__` has no label to be read as, and dropping it would merge the series
+        // it tells apart.
+        if reads_rows && tags.iter().any(|tag| tag == METRIC_NAME) {
+            return Ok(declined("row_source_tag_named_metric_name"));
         }
         // The region's raw-series preflight refuses these, and the physical layer turns that
         // refusal into an error, so decline this route here instead.
@@ -387,19 +393,36 @@ impl PromPlanner {
         {
             return Ok(declined("append_mode_table"));
         }
-        let sub_millisecond_time_index = table_meta
+        let time_index_unit = table_meta
             .schema
             .timestamp_column()
-            .map(|column| column.data_type.as_arrow_type())
-            .is_some_and(|data_type| {
-                matches!(
-                    data_type,
-                    ArrowDataType::Timestamp(
-                        ArrowTimeUnit::Microsecond | ArrowTimeUnit::Nanosecond,
-                        _
-                    )
-                )
-            });
+            .map(|column| column.data_type.as_arrow_type());
+        // A row source reads milliseconds, and a second-precision time index as the milliseconds
+        // it is exactly.
+        if reads_rows
+            && !matches!(
+                time_index_unit,
+                Some(ArrowDataType::Timestamp(
+                    ArrowTimeUnit::Millisecond | ArrowTimeUnit::Second,
+                    _
+                ))
+            )
+        {
+            return Ok(declined("row_source_sub_millisecond_time_index"));
+        }
+        let sub_millisecond_time_index = matches!(
+            time_index_unit,
+            Some(ArrowDataType::Timestamp(
+                ArrowTimeUnit::Microsecond | ArrowTimeUnit::Nanosecond,
+                _
+            ))
+        );
+        if !reads_rows
+            && let LogicalPlan::Projection(projection) = &input
+            && let LogicalPlan::TableScan(scan) = projection.input.as_ref()
+        {
+            input = LogicalPlan::TableScan(scan.clone());
+        }
         // Admitted: such inputs are read through a raw source, which reconciles the fragments.
         let split_series = !table_meta
             .partition_column_names()
@@ -437,12 +460,32 @@ impl PromPlanner {
             eval_grid: None,
         });
         // The time filter is added after compiling, once the occurrence's window is known.
-        let mut filters = Self::matchers_to_expr(matchers, input.schema())?;
-        if let LogicalPlan::TableScan(table_scan) = &mut input {
-            table_scan.filters.append(&mut filters);
-        } else {
+        if !reads_rows && !matches!(input, LogicalPlan::TableScan(_)) {
             return Ok(declined("selector_plan_is_not_a_table_scan"));
         }
+        if reads_rows {
+            input = row_source_input(input, &tags, &time, &fields, matchers)?;
+            input = LogicalPlan::Extension(Extension {
+                node: Arc::new(
+                    RowSeriesSource::try_new(
+                        Arc::from(metric.as_str()),
+                        tags.clone(),
+                        time.clone(),
+                        fields.clone(),
+                        input,
+                    )
+                    .context(DataFusionPlanningSnafu)?,
+                ),
+            });
+        } else {
+            let mut filters = Self::matchers_to_expr(matchers, input.schema())?;
+            if let LogicalPlan::TableScan(table_scan) = &mut input {
+                table_scan.filters.append(&mut filters);
+            }
+        }
+        // A row source reads every key column as a label value with no null, so two rows that differ
+        // only by `NULL` against `''` are already one series there.
+        let keys_survive = keys_survive || reads_rows;
         Ok(Some((
             input,
             series_schema,
@@ -1410,6 +1453,15 @@ impl PromPlanner {
                 }
                 input_time_units
                     .push(union_unit.map_or(RawTimeUnit::Millisecond, RawTimeUnit::from));
+            } else if let LogicalPlan::Extension(extension) = scan
+                && let Some(source) = extension.node.as_any().downcast_ref::<RowSeriesSource>()
+            {
+                // A row source hands over milliseconds, whatever unit its file stores.
+                let filter =
+                    scan_time_filter(start, end, inclusive, time, ArrowTimeUnit::Millisecond);
+                *scan = bind_row_source_filters(source, filter, time)
+                    .context(DataFusionPlanningSnafu)?;
+                input_time_units.push(RawTimeUnit::Millisecond);
             } else if let LogicalPlan::TableScan(table_scan) = scan {
                 let unit = self.scan_time_unit(table_scan)?;
                 table_scan
@@ -1681,12 +1733,6 @@ impl PromPlanner {
                     time,
                     grid,
                 )));
-            }
-            // A segment reads assembled frames, and no single-input histogram fold runs over those.
-            // A tree over several inputs is segmented below its fold, which runs once above every
-            // operand's frames.
-            if !multi_input && binds_histogram_state_anywhere(root) {
-                return Ok(declined("histogram_state_above_a_segment_boundary"));
             }
         }
         let output_tags = match &tree.root().output {
@@ -1960,15 +2006,95 @@ fn reads_presence(expr: &PromExpr) -> bool {
     presence.0
 }
 
-/// Whether a prepared selector is already a discovered [`RawSeriesSource`] or a `Union` of them,
-/// which must not be wrapped in another source.
+/// Whether a prepared selector is already a discovered [`RawSeriesSource`], a `Union` of them, or
+/// a file-engine [`RowSeriesSource`], which must not be wrapped in another source.
 fn is_sourced_plan(plan: &LogicalPlan) -> bool {
     matches!(plan, LogicalPlan::Union(_))
         || matches!(
             plan,
             LogicalPlan::Extension(extension)
                 if extension.node.as_any().is::<RawSeriesSource>()
+                    || extension.node.as_any().is::<RowSeriesSource>()
         )
+}
+
+/// Reads every tag as its text with `NULL` as `''`, since Prometheus treats an empty label as
+/// absent, and applies the matchers above the scan: a file-engine scan uses filters only to prune.
+fn row_source_input(
+    scan: LogicalPlan,
+    tags: &[String],
+    time: &str,
+    fields: &[String],
+    matchers: Matchers,
+) -> Result<LogicalPlan> {
+    let column = |name: &str| DfExpr::Column(datafusion::common::Column::from_name(name));
+    let mut exprs = tags
+        .iter()
+        .map(|tag| {
+            datafusion::functions::core::expr_fn::coalesce(vec![
+                datafusion_expr::cast(column(tag), ArrowDataType::Utf8),
+                datafusion_expr::lit(""),
+            ])
+            .alias(tag)
+        })
+        .collect::<Vec<_>>();
+    exprs.push(column(time));
+    exprs.extend(fields.iter().map(|field| column(field)));
+    let projected = LogicalPlanBuilder::from(scan)
+        .project(exprs)
+        .context(DataFusionPlanningSnafu)?
+        .build()
+        .context(DataFusionPlanningSnafu)?;
+    let filters = PromPlanner::matchers_to_expr(matchers, projected.schema())?;
+    let Some(predicate) = datafusion_expr::utils::conjunction(filters) else {
+        return Ok(projected);
+    };
+    LogicalPlanBuilder::from(projected)
+        .filter(predicate)
+        .context(DataFusionPlanningSnafu)?
+        .build()
+        .context(DataFusionPlanningSnafu)
+}
+
+/// Filters a row source by the selector's time range, also pushed into a scan whose time index is
+/// in milliseconds so the file engine can prune files and row groups.
+fn bind_row_source_filters(
+    source: &RowSeriesSource,
+    time_filter: DfExpr,
+    time: &str,
+) -> std::result::Result<LogicalPlan, DataFusionError> {
+    use datafusion::common::tree_node::{Transformed, TreeNode};
+
+    let millis =
+        ArrowDataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Millisecond, None);
+    let input = source
+        .input()
+        .clone()
+        .transform_down(|plan| match plan {
+            LogicalPlan::TableScan(mut scan)
+                if scan
+                    .projected_schema
+                    .field_with_unqualified_name(time)
+                    .is_ok_and(|field| field.data_type() == &millis) =>
+            {
+                scan.filters.push(time_filter.clone());
+                Ok(Transformed::yes(LogicalPlan::TableScan(scan)))
+            }
+            other => Ok(Transformed::no(other)),
+        })?
+        .data;
+    let input = LogicalPlanBuilder::from(input)
+        .filter(time_filter)?
+        .build()?;
+    Ok(LogicalPlan::Extension(Extension {
+        node: Arc::new(
+            datafusion::logical_expr::UserDefinedLogicalNodeCore::with_exprs_and_inputs(
+                source,
+                vec![],
+                vec![input],
+            )?,
+        ),
+    }))
 }
 
 /// `millis` from the Unix epoch, negative included; `None` when [`SystemTime`] cannot represent it.
@@ -2275,18 +2401,6 @@ fn aggregate_reads_histogram(node: &NativeNode, input_kind: FieldKind) -> bool {
 /// table the compiler and the split bind from.
 fn binds_histogram_state(op: &BoundAggregate) -> bool {
     aggregate_state_binding(op.kind, op.field_kind).is_some_and(|(kind, _)| kind.is_histogram())
-}
-
-/// Whether any aggregate in `node` binds a state that carries a native histogram.
-///
-/// Only the aggregate split carries histogram state across a partition boundary.
-fn binds_histogram_state_anywhere(node: &NativeNode) -> bool {
-    node.any(&|node| {
-        matches!(
-            &node.expr,
-            NativeExpr::Aggregate { op, .. } if binds_histogram_state(op)
-        )
-    })
 }
 
 /// Whether the state a split tree exports is a native histogram's.
