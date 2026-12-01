@@ -56,8 +56,8 @@ git show <release-sha>:Cargo.toml | grep -A30 '\[workspace.package\]' | grep -m1
 If the version differs, the bump has not landed yet: a version bump has to be merged on the
 branch first — either a standalone `chore: prepare vX.Y.Z` PR or the last commit of a release PR
 (the shape does not matter; #10264 carried hundreds of files and still ended with the `v1.3.1`
-bump). Do not assume the release SHA is a particular PR's merge commit, and do not edit the
-version into the tag yourself.
+bump). Do not assume the release SHA is a particular PR's merge commit, and do not push a
+version-bump commit directly to the release branch; wait for it to merge first.
 
 ## 2. Generate and curate the changelog
 
@@ -69,12 +69,11 @@ publishing.
 
 **Do NOT pre-create the tag.** Creating the release creates the tag and fires the
 tag-push CI (`.github/workflows/release.yml`) that builds all binaries (**~hours**).
-Use the exact commit SHA verified for the changelog as `<verified-release-sha>`.
-Confirm with the user, then:
+Use the release SHA agreed in §1 as `<release-sha>`. Confirm with the user, then:
 ```
 gh release create vX.Y.Z \
   --repo GreptimeTeam/greptimedb \
-  --target <verified-release-sha> \
+  --target <release-sha> \
   --title "Release vX.Y.Z" \
   --notes-file CHANGELOG-vX.Y.Z.md \
   --prerelease
@@ -82,7 +81,7 @@ gh release create vX.Y.Z \
 - Title convention: `Release vX.Y.Z`.
 - Always create as **`--prerelease`**: prerelease here is just a "build in progress" marker.
   The CI clears it on success (see §5). (The user creating it on the web works too.)
-- Verify: `gh release view vX.Y.Z --repo GreptimeTeam/greptimedb --json name,tagName,isPrerelease,draft,targetCommitish`.
+- Verify: `gh release view vX.Y.Z --repo GreptimeTeam/greptimedb --json name,tagName,isPrerelease,isDraft,targetCommitish`.
 
 ## 4. Open the docs release-note PR (do not wait for CI)
 
@@ -131,8 +130,11 @@ gh release view vX.Y.Z --repo GreptimeTeam/greptimedb --json isPrerelease,assets
 - **Fixing the build image needs a new release SHA.** Release builds use the dev-builder image
   pinned by `DEV_BUILDER_IMAGE_TAG` in the `Makefile` and checked by
   `scripts/check-builder-rust-version.sh`; rebuilding `latest` changes nothing. Bump the pin on
-  the release branch, agree the new release SHA, and publish from it — re-running the old run
-  keeps building the old commit.
+  the release branch, agree the new release SHA, and restart from §1. If the tag/release already
+  exists for the version, ask for confirmation to ship a new version number instead, or perform
+  the full rollback below to remove the existing release and tag before §3 creates them again.
+  Re-running the old run keeps building the old commit, and publishing a new SHA under an
+  existing tag does not replace that tag.
 - **Full rollback** — only on failure, with double confirmation. Show the user exactly what will
   be removed first; never delete blindly:
   ```
