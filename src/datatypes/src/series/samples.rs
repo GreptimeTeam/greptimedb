@@ -444,14 +444,16 @@ impl<'a> RowCursor<'a> {
     /// If `row` is behind the previous read or at or past the field's end: the caller walked its
     /// axis out of order or the axis is longer than the field. Use [`RowCursor::try_at`] where
     /// that is an input error rather than a bug.
+    #[track_caller]
     pub fn at(&mut self, row: usize) -> SampleRef<'a> {
         let next = self.row;
-        self.try_at(row).unwrap_or_else(|| {
-            panic!(
+        match self.try_at(row) {
+            Some(sample) => sample,
+            None => panic!(
                 "row {row} is behind the cursor's next row {next} or past the field's end; rows \
                  must ascend within the field"
-            )
-        })
+            ),
+        }
     }
 
     /// [`RowCursor::at`], returning `None` instead of panicking.

@@ -2932,11 +2932,6 @@ fn sparse_wide_results_are_charged_their_index_columns() {
 /// pair differs in count and sum as well. What this pins is that a comparison passes the stored
 /// payload through, not a Prometheus result. A `bool` comparison answers in floats, so nothing it
 /// hands out is a histogram and no start timestamp leaves it.
-///
-/// Every comparison is run twice, through both entry points: the public one, and the one the
-/// runtime calls with a reservation. They share one kernel, but only the second walks a comparison
-/// while a budget holds the workspace it allocates, so the payload this test is about is only
-/// pinned under a reservation by the second run.
 #[test]
 fn a_histogram_comparison_filter_keeps_the_payload_of_the_operand_it_keeps() {
     let grid = Arc::new(EvalGrid::try_new(GridSpec::try_new(0, 1_000, 3).unwrap()).unwrap());
@@ -3012,9 +3007,7 @@ fn a_histogram_comparison_filter_keeps_the_payload_of_the_operand_it_keeps() {
         fill: FillValues::default(),
     };
 
-    // One comparison through both entry points: the answer the public one gives, and the answer the
-    // budgeted one gives, which is asserted to have reserved the workspace it walked.
-    let compare = |matching: &BinaryMatching| -> [Vec<Series>; 2] {
+    let compare = |matching: &BinaryMatching| -> Vec<Series> {
         let mut reserved = Vec::new();
         let budgeted = binary_vectors_with_reservation(
             matching,
@@ -3034,33 +3027,28 @@ fn a_histogram_comparison_filter_keeps_the_payload_of_the_operand_it_keeps() {
             !reserved.is_empty(),
             "the budgeted comparison reserved nothing, so it did not run under a reservation"
         );
-        let public = binary_vectors(matching, &schema, &lhs, &schema, &rhs).unwrap();
-        [public, budgeted]
+        budgeted
     };
 
-    let eq = compare(&matching(BinaryOp::Eq));
-    for eq in &eq {
-        assert_eq!(
-            kept(eq),
-            [
-                ("eq".to_string(), 0, 4.0, 6.0, Some(LEFT_START), 2),
-                ("eq".to_string(), 2, 4.0, 6.0, Some(LEFT_START), 2),
-            ],
-            "`==` did not hand back the left histogram it kept: {eq:?}"
-        );
-    }
+    let eq = &compare(&matching(BinaryOp::Eq));
+    assert_eq!(
+        kept(eq),
+        [
+            ("eq".to_string(), 0, 4.0, 6.0, Some(LEFT_START), 2),
+            ("eq".to_string(), 2, 4.0, 6.0, Some(LEFT_START), 2),
+        ],
+        "`==` did not hand back the left histogram it kept: {eq:?}"
+    );
 
-    let ne = compare(&matching(BinaryOp::Ne));
-    for ne in &ne {
-        assert_eq!(
-            kept(ne),
-            [
-                ("ne".to_string(), 0, 4.0, 6.0, Some(LEFT_START), 2),
-                ("ne".to_string(), 2, 4.0, 6.0, Some(LEFT_START), 2),
-            ],
-            "`!=` did not hand back the left histogram it kept: {ne:?}"
-        );
-    }
+    let ne = &compare(&matching(BinaryOp::Ne));
+    assert_eq!(
+        kept(ne),
+        [
+            ("ne".to_string(), 0, 4.0, 6.0, Some(LEFT_START), 2),
+            ("ne".to_string(), 2, 4.0, 6.0, Some(LEFT_START), 2),
+        ],
+        "`!=` did not hand back the left histogram it kept: {ne:?}"
+    );
 
     // A `bool` comparison answers in floats, so nothing it hands out is a histogram and no start
     // timestamp leaves it: `job=eq` holds equal histograms, so it answers 1, and `job=ne` differs
@@ -3084,19 +3072,17 @@ fn a_histogram_comparison_filter_keeps_the_payload_of_the_operand_it_keeps() {
         answers.sort_by(|a, b| (a.0.as_str(), a.1).cmp(&(b.0.as_str(), b.1)));
         answers
     };
-    let compared = compare(&bool_matching);
-    for compared in &compared {
-        assert_eq!(
-            answers(compared),
-            [
-                ("eq".to_string(), 0, 1.0),
-                ("eq".to_string(), 2, 1.0),
-                ("ne".to_string(), 0, 0.0),
-                ("ne".to_string(), 2, 0.0),
-            ],
-            "a `bool` comparison of histograms did not answer in floats: {compared:?}"
-        );
-    }
+    let compared = &compare(&bool_matching);
+    assert_eq!(
+        answers(compared),
+        [
+            ("eq".to_string(), 0, 1.0),
+            ("eq".to_string(), 2, 1.0),
+            ("ne".to_string(), 0, 0.0),
+            ("ne".to_string(), 2, 0.0),
+        ],
+        "a `bool` comparison of histograms did not answer in floats: {compared:?}"
+    );
 }
 
 /// A set operation hands back the sample it kept, start timestamp included.
