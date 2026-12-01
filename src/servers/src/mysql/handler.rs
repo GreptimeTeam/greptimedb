@@ -27,7 +27,7 @@ use common_frontend::metrics;
 use common_query::Output;
 use common_telemetry::{debug, error, tracing, warn};
 use common_time::Timezone;
-use datafusion_common::ParamValues;
+use datafusion_common::{ParamValues, ScalarValue};
 use datafusion_expr::LogicalPlan;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::Schema;
@@ -441,15 +441,7 @@ impl MysqlInstanceShim {
                         .await,
                 ]
             }
-            SqlPlan::Shortcut(query) => {
-                if let Some(output) =
-                    crate::mysql::federated::check(&query, query_ctx.clone(), self.session.clone())
-                {
-                    vec![Ok(output)]
-                } else {
-                    self.do_query(&query, query_ctx.clone()).await
-                }
-            }
+            SqlPlan::Shortcut(query) => self.do_query(&query, query_ctx.clone()).await,
             SqlPlan::Statement(stmt, query) => {
                 let param_strs = match params {
                     Params::ProtocolParams(params) => {
@@ -976,8 +968,6 @@ fn replace_params_with_values(
     params: &[ParamValue],
     timezone: &Timezone,
 ) -> Result<LogicalPlan> {
-    debug_assert_eq!(param_types.len(), params.len());
-
     debug!(
         "replace_params_with_values(param_types: {:#?}, params: {:#?}, plan: {:#?})",
         param_types,
@@ -987,20 +977,9 @@ fn replace_params_with_values(
             .join(", "),
         plan
     );
-
-    let mut values = Vec::with_capacity(params.len());
-
-    for (i, param) in params.iter().enumerate() {
-        if let Some(Some(t)) = param_types.get(&format_placeholder(i + 1)) {
-            let value = helper::convert_value(param, t, timezone)?;
-
-            values.push(value.into());
-        }
-    }
-
-    plan.clone()
-        .replace_params_with_values(&ParamValues::List(values.clone()))
-        .context(DataFrameSnafu)
+    replace_plan_params(plan, &param_types, params, |param, t| {
+        helper::convert_value(param, t, timezone)
+    })
 }
 
 fn replace_params_with_exprs(
@@ -1009,27 +988,34 @@ fn replace_params_with_exprs(
     params: &[sql::ast::Expr],
     timezone: &Timezone,
 ) -> Result<LogicalPlan> {
-    debug_assert_eq!(param_types.len(), params.len());
-
     debug!(
         "replace_params_with_exprs(param_types: {:#?}, params: {:#?}, plan: {:#?})",
         param_types,
         params.iter().map(|x| format!("({:?})", x)).join(", "),
         plan
     );
+    replace_plan_params(plan, &param_types, params, |param, t| {
+        helper::convert_expr_to_scalar_value(param, t, timezone)
+    })
+}
+
+fn replace_plan_params<P>(
+    plan: &LogicalPlan,
+    param_types: &HashMap<String, Option<ConcreteDataType>>,
+    params: &[P],
+    convert: impl Fn(&P, &ConcreteDataType) -> Result<ScalarValue>,
+) -> Result<LogicalPlan> {
+    debug_assert_eq!(param_types.len(), params.len());
 
     let mut values = Vec::with_capacity(params.len());
-
     for (i, param) in params.iter().enumerate() {
         if let Some(Some(t)) = param_types.get(&format_placeholder(i + 1)) {
-            let value = helper::convert_expr_to_scalar_value(param, t, timezone)?;
-
-            values.push(value.into());
+            values.push(convert(param, t)?.into());
         }
     }
 
     plan.clone()
-        .replace_params_with_values(&ParamValues::List(values.clone()))
+        .replace_params_with_values(&ParamValues::List(values))
         .context(DataFrameSnafu)
 }
 
