@@ -2515,7 +2515,6 @@ dependencies = [
  "axum 0.8.4",
  "bincode",
  "catalog",
- "chrono",
  "common-base",
  "common-catalog",
  "common-error",
@@ -6188,7 +6187,7 @@ dependencies = [
 [[package]]
 name = "greptime-proto"
 version = "0.1.0"
-source = "git+https://github.com/GreptimeTeam/greptime-proto.git?rev=20510e329eab1f836c66d57f929f37bf951de376#20510e329eab1f836c66d57f929f37bf951de376"
+source = "git+https://github.com/GreptimeTeam/greptime-proto.git?rev=b016688429535f828c04e3b0ae6fd55c4ef64ae4#b016688429535f828c04e3b0ae6fd55c4ef64ae4"
 dependencies = [
  "prost 0.14.1",
  "prost-types 0.14.1",

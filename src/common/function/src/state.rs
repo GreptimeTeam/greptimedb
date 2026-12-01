@@ -63,7 +63,7 @@ impl FunctionState {
         };
         use table::table_name::TableName;
 
-        use crate::flow_admin_args::AdminArgs;
+        use crate::flow_admin_args::AdminArg;
         use crate::handlers::{FlowServiceHandler, ProcedureServiceHandler, TableMutationHandler};
         struct MockProcedureServiceHandler {
             calls: Arc<AtomicUsize>,
@@ -256,14 +256,12 @@ impl FunctionState {
                 todo!()
             }
 
-            /// Answers without extensions, so a caller that needs a result
-            /// reports the missing extension instead of reading a made-up one.
             async fn admin(
                 &self,
                 _catalog: &str,
                 _flow: &str,
                 _function: &str,
-                _args: AdminArgs,
+                _args: Vec<AdminArg>,
                 _ctx: QueryContextRef,
             ) -> Result<api::v1::flow::FlowResponse> {
                 Ok(api::v1::flow::FlowResponse::default())

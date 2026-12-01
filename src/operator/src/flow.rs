@@ -16,10 +16,11 @@ use api::v1::flow::FlowRequestHeader;
 use async_trait::async_trait;
 use common_error::ext::{BoxedError, PlainError};
 use common_error::status_code::StatusCode;
-use common_function::flow_admin_args::{AdminArg, AdminArgs};
+use common_function::flow_admin_args::AdminArg;
 use common_function::handlers::FlowServiceHandler;
 use common_meta::key::flow::FlowMetadataManagerRef;
 use common_meta::node_manager::{FlownodeRef, NodeManagerRef};
+use common_meta::peer::Peer;
 use common_query::error::Result;
 use common_telemetry::tracing_context::TracingContext;
 use futures::StreamExt;
@@ -67,47 +68,46 @@ impl FlowServiceHandler for FlowServiceOperator {
         catalog: &str,
         flow: &str,
         function: &str,
-        args: AdminArgs,
+        args: Vec<AdminArg>,
         ctx: QueryContextRef,
     ) -> Result<api::v1::flow::FlowResponse> {
-        use api::v1::flow::{AdminFlow, flow_request};
+        use api::v1::flow::{AdminFlow, FlowRequest, flow_request};
 
         let id = self.resolve_flow_id(catalog, flow).await?;
-        let (args, args_v2) = into_wire_args(args);
-        let body = flow_request::Body::Admin(AdminFlow {
-            catalog: catalog.to_string(),
-            flow: flow.to_string(),
-            function: function.to_string(),
-            args,
-            flow_id: Some(api::v1::FlowId { id }),
-            args_v2,
-        });
+        // An answer can come from process-local state of the execution that owns
+        // the flow, so the call goes to that one owner instead of being broadcast.
+        let node = self.single_owner(id).await?;
+        let request = FlowRequest {
+            header: Some(FlowRequestHeader {
+                tracing_context: TracingContext::from_current_span().to_w3c(),
+                query_context: Some(to_meta_query_context(ctx).into()),
+            }),
+            body: Some(flow_request::Body::Admin(AdminFlow {
+                catalog: catalog.to_string(),
+                flow: flow.to_string(),
+                function: function.to_string(),
+                args: args.into_iter().map(to_wire_arg).collect(),
+                flow_id: Some(api::v1::FlowId { id }),
+            })),
+        };
 
-        self.handle_single_owner(id, ctx, body).await
+        node.handle(request)
+            .await
+            .map_err(BoxedError::new)
+            .context(common_query::error::ExecuteSnafu)
     }
 }
 
-/// Splits `args` into the two wire fields of a flow-admin call: the form the
-/// function asked for is set and the other one is left empty.
-fn into_wire_args(args: AdminArgs) -> (Vec<String>, Option<api::v1::flow::AdminArgsV2>) {
-    use api::v1::flow::{AdminArgV2, AdminArgsV2, NullArg, admin_arg_v2};
+/// The wire form of one argument: a position is always present, so choosing the
+/// oneof variant is the only decision here.
+fn to_wire_arg(arg: AdminArg) -> api::v1::flow::AdminArg {
+    use api::v1::flow::{NullArg, admin_arg};
 
-    match args {
-        AdminArgs::Legacy(args) => (args, None),
-        AdminArgs::Typed(args) => (
-            Vec::new(),
-            Some(AdminArgsV2 {
-                args: args
-                    .into_iter()
-                    .map(|arg| AdminArgV2 {
-                        value: Some(match arg {
-                            AdminArg::Value(text) => admin_arg_v2::Value::Text(text),
-                            AdminArg::Null => admin_arg_v2::Value::Null(NullArg {}),
-                        }),
-                    })
-                    .collect(),
-            }),
-        ),
+    api::v1::flow::AdminArg {
+        value: Some(match arg {
+            AdminArg::Value(text) => admin_arg::Value::Text(text),
+            AdminArg::Null => admin_arg::Value::Null(NullArg {}),
+        }),
     }
 }
 
@@ -149,47 +149,40 @@ impl FlowServiceOperator {
         .await)
     }
 
-    /// Sends `body` to the one flownode that owns the flow `id`.
+    /// Returns the flownode that owns the flow `id`.
     ///
-    /// A flow-admin call answers from process-local state of the execution that
-    /// owns the flow (a backfill attempt and its status are the current
-    /// functions). Broadcasting would create or read different attempts on
-    /// different nodes and then merge them under the same extension key, so a
-    /// multi-owner flow is refused before any RPC is sent.
-    async fn handle_single_owner(
-        &self,
-        id: u32,
-        ctx: QueryContextRef,
-        body: api::v1::flow::flow_request::Body,
-    ) -> Result<api::v1::flow::FlowResponse> {
-        use api::v1::flow::FlowRequest;
+    /// The partitions of one flow can be routed to the same flownode, and one
+    /// flownode answers for all of them, so owners are counted by distinct peer id
+    /// and not by route.
+    async fn single_owner(&self, id: u32) -> Result<FlownodeRef> {
+        let routes = self
+            .flow_metadata_manager
+            .flow_route_manager()
+            .routes(id)
+            .await
+            .map_err(BoxedError::new)
+            .context(common_query::error::ExecuteSnafu)?;
 
-        let nodes = self.owning_flownodes(id).await?;
-        if nodes.len() != 1 {
+        let mut owners: Vec<&Peer> = Vec::new();
+        for (_key, route) in &routes {
+            let peer = route.peer();
+            if !owners.iter().any(|owner| owner.id == peer.id) {
+                owners.push(peer);
+            }
+        }
+
+        if owners.len() != 1 {
             return Err(BoxedError::new(PlainError::new(
                 format!(
                     "flow {id} is owned by {} flownodes; a flow admin call requires exactly one",
-                    nodes.len()
+                    owners.len()
                 ),
                 StatusCode::InvalidArguments,
             )))
             .context(common_query::error::ExecuteSnafu);
         }
-        let node = nodes
-            .into_iter()
-            .next()
-            .context(common_query::error::FlownodeNotFoundSnafu)?;
-        let req = FlowRequest {
-            header: Some(FlowRequestHeader {
-                tracing_context: TracingContext::from_current_span().to_w3c(),
-                query_context: Some(to_meta_query_context(ctx).into()),
-            }),
-            body: Some(body),
-        };
-        node.handle(req)
-            .await
-            .map_err(BoxedError::new)
-            .context(common_query::error::ExecuteSnafu)
+
+        Ok(self.node_manager.flownode(owners[0]).await)
     }
 
     /// Flush the flownodes according to the flow id.
@@ -240,9 +233,7 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
-    use api::v1::flow::{
-        AdminArgV2, AdminFlow, FlowRequest, FlowResponse, NullArg, admin_arg_v2, flow_request,
-    };
+    use api::v1::flow::{AdminFlow, FlowRequest, FlowResponse, NullArg, flow_request};
     use async_trait::async_trait;
     use common_meta::key::flow::FlowMetadataManager;
     use common_meta::key::flow::flow_info::FlowInfoValue;
@@ -343,6 +334,13 @@ mod tests {
         new_operator_with_routes(handler, vec![(1, Peer::empty(1))]).await
     }
 
+    fn body_of(request: &FlowRequest) -> &AdminFlow {
+        let Some(flow_request::Body::Admin(body)) = request.body.as_ref() else {
+            panic!("unexpected request body: {:?}", request.body);
+        };
+        body
+    }
+
     #[tokio::test]
     async fn test_admin_routes_the_request_and_keeps_the_extensions() {
         let handler = RecordingFlownode::default();
@@ -353,8 +351,12 @@ mod tests {
             .admin(
                 "greptime",
                 "demo",
-                "flow_backfill",
-                AdminArgs::Legacy(vec!["-1000".to_string(), "1000".to_string()]),
+                "fn_a",
+                vec![
+                    AdminArg::value("-1000"),
+                    AdminArg::Null,
+                    AdminArg::value("1000"),
+                ],
                 QueryContext::arc(),
             )
             .await
@@ -367,35 +369,65 @@ mod tests {
 
         let requests = handler.take_requests();
         assert_eq!(1, requests.len());
+        let header = requests[0]
+            .header
+            .as_ref()
+            .expect("a routed call carries a header");
         assert!(
-            requests[0]
-                .header
-                .as_ref()
-                .and_then(|header| header.query_context.as_ref())
-                .is_some(),
+            header.query_context.is_some(),
             "the query context must be carried to the flownode"
         );
-        match requests[0].body.as_ref().unwrap() {
-            flow_request::Body::Admin(AdminFlow {
-                catalog,
-                flow,
-                function,
-                args,
-                flow_id,
-                args_v2,
-            }) => {
-                assert_eq!("greptime", catalog);
-                assert_eq!("demo", flow);
-                assert_eq!("flow_backfill", function);
-                assert_eq!(&vec!["-1000".to_string(), "1000".to_string()], args);
-                assert_eq!(Some(&api::v1::FlowId { id: FLOW_ID }), flow_id.as_ref());
-                assert!(
-                    args_v2.is_none(),
-                    "the string form must stay the whole message: {args_v2:?}"
-                );
-            }
-            other => panic!("unexpected request body: {other:?}"),
-        }
+        assert_eq!(
+            &AdminFlow {
+                catalog: "greptime".to_string(),
+                flow: "demo".to_string(),
+                function: "fn_a".to_string(),
+                args: vec![text("-1000"), null(), text("1000")],
+                flow_id: Some(api::v1::FlowId { id: FLOW_ID }),
+            },
+            body_of(&requests[0])
+        );
+
+        // `NULL` keeps its own position and its own variant; an omitted argument
+        // leaves no position at all.
+        operator
+            .admin("greptime", "demo", "fn_b", vec![], QueryContext::arc())
+            .await
+            .unwrap();
+        let requests = handler.take_requests();
+        assert_eq!(1, requests.len());
+        let body = body_of(&requests[0]);
+        assert_eq!("fn_b", body.function);
+        assert!(body.args.is_empty(), "{:?}", body.args);
+    }
+
+    #[tokio::test]
+    async fn test_admin_treats_partitions_of_one_flownode_as_one_owner() {
+        let handler = RecordingFlownode::default();
+        // Two partitions of the flow, both owned by flownode 1.
+        let operator = new_operator_with_routes(
+            handler.clone(),
+            vec![(1, Peer::empty(1)), (2, Peer::empty(1))],
+        )
+        .await;
+
+        operator
+            .admin(
+                "greptime",
+                "demo",
+                "fn_a",
+                vec![AdminArg::value("0")],
+                QueryContext::arc(),
+            )
+            .await
+            .unwrap();
+
+        let requests = handler.take_requests();
+        assert_eq!(1, requests.len());
+        assert_eq!(
+            Some(api::v1::FlowId { id: FLOW_ID }),
+            body_of(&requests[0]).flow_id
+        );
     }
 
     #[tokio::test]
@@ -411,123 +443,18 @@ mod tests {
             .admin(
                 "greptime",
                 "demo",
-                "flow_backfill",
-                AdminArgs::Legacy(vec!["0".to_string(), "1000".to_string()]),
+                "fn_a",
+                vec![AdminArg::value("0")],
                 QueryContext::arc(),
             )
             .await
             .unwrap_err();
         assert!(
-            err.to_string().contains("requires exactly one"),
-            "multi-owner admin call must be refused: {err}"
+            matches!(err, common_query::error::Error::Execute { .. }),
+            "{err}"
         );
-        assert!(
-            handler.take_requests().is_empty(),
-            "the refusal must happen before any flownode RPC"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_admin_status_carries_the_function_and_no_args() {
-        let handler = RecordingFlownode::default();
-        handler.answer_with("flow_admin_result", "null");
-        let operator = new_operator(handler.clone()).await;
-
-        let response = operator
-            .admin(
-                "greptime",
-                "demo",
-                "flow_backfill_status",
-                AdminArgs::Legacy(vec![]),
-                QueryContext::arc(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(
-            Some(&b"null".to_vec()),
-            response.extensions.get("flow_admin_result")
-        );
-
-        let requests = handler.take_requests();
-        assert_eq!(1, requests.len());
-        match requests[0].body.as_ref().unwrap() {
-            flow_request::Body::Admin(AdminFlow {
-                catalog,
-                flow,
-                function,
-                args,
-                flow_id,
-                args_v2,
-            }) => {
-                assert_eq!("greptime", catalog);
-                assert_eq!("demo", flow);
-                assert_eq!("flow_backfill_status", function);
-                assert!(args.is_empty(), "a status call carries no args: {args:?}");
-                assert_eq!(Some(&api::v1::FlowId { id: FLOW_ID }), flow_id.as_ref());
-                assert!(args_v2.is_none(), "{args_v2:?}");
-            }
-            other => panic!("unexpected request body: {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_admin_sends_the_typed_form_as_args_v2() {
-        let handler = RecordingFlownode::default();
-        handler.answer_with("flow_admin_result", "{\"status\":\"ok\"}");
-        let operator = new_operator(handler.clone()).await;
-
-        operator
-            .admin(
-                "greptime",
-                "demo",
-                "flow_audit",
-                AdminArgs::Typed(vec![
-                    AdminArg::value("0"),
-                    AdminArg::value("1000"),
-                    AdminArg::Null,
-                ]),
-                QueryContext::arc(),
-            )
-            .await
-            .unwrap();
-
-        let requests = handler.take_requests();
-        assert_eq!(1, requests.len());
-        match requests[0].body.as_ref().unwrap() {
-            flow_request::Body::Admin(AdminFlow {
-                function,
-                args,
-                flow_id,
-                args_v2,
-                ..
-            }) => {
-                assert_eq!("flow_audit", function);
-                assert!(
-                    args.is_empty(),
-                    "the typed form must not be repeated as strings: {args:?}"
-                );
-                assert_eq!(Some(&api::v1::FlowId { id: FLOW_ID }), flow_id.as_ref());
-                let args_v2 = args_v2
-                    .as_ref()
-                    .expect("an explicitly typed call travels in args_v2");
-                assert_eq!(
-                    vec![
-                        AdminArgV2 {
-                            value: Some(admin_arg_v2::Value::Text("0".to_string())),
-                        },
-                        AdminArgV2 {
-                            value: Some(admin_arg_v2::Value::Text("1000".to_string())),
-                        },
-                        AdminArgV2 {
-                            value: Some(admin_arg_v2::Value::Null(NullArg {})),
-                        },
-                    ],
-                    args_v2.args
-                );
-            }
-            other => panic!("unexpected request body: {other:?}"),
-        }
+        assert!(err.to_string().contains("requires exactly one"), "{err}");
+        assert!(handler.take_requests().is_empty());
     }
 
     #[tokio::test]
@@ -535,34 +462,28 @@ mod tests {
         let handler = RecordingFlownode::default();
         let operator = new_operator(handler.clone()).await;
 
-        for response in [
-            operator
-                .admin(
-                    "greptime",
-                    "missing",
-                    "flow_backfill",
-                    AdminArgs::Legacy(vec!["0".to_string(), "1".to_string()]),
-                    QueryContext::arc(),
-                )
+        for args in [vec![AdminArg::value("0")], vec![AdminArg::Null]] {
+            let err = operator
+                .admin("greptime", "missing", "fn_a", args, QueryContext::arc())
                 .await
-                .unwrap_err(),
-            operator
-                .admin(
-                    "greptime",
-                    "missing",
-                    "flow_backfill_status",
-                    AdminArgs::Legacy(vec![]),
-                    QueryContext::arc(),
-                )
-                .await
-                .unwrap_err(),
-        ] {
+                .unwrap_err();
             assert!(
-                matches!(response, common_query::error::Error::Execute { .. }),
-                "{response}"
+                matches!(err, common_query::error::Error::Execute { .. }),
+                "{err}"
             );
         }
-        // Nothing is routed for a flow that does not exist.
         assert!(handler.take_requests().is_empty());
+    }
+
+    fn text(value: &str) -> api::v1::flow::AdminArg {
+        api::v1::flow::AdminArg {
+            value: Some(api::v1::flow::admin_arg::Value::Text(value.to_string())),
+        }
+    }
+
+    fn null() -> api::v1::flow::AdminArg {
+        api::v1::flow::AdminArg {
+            value: Some(api::v1::flow::admin_arg::Value::Null(NullArg {})),
+        }
     }
 }

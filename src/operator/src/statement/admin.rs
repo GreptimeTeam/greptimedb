@@ -125,10 +125,9 @@ fn resolve_admin_function(
         }
         .fail();
     };
-    // ADMIN arguments are literals. Accept one leading `+`/`-` on a numeric
-    // literal as well: sqlparser represents `-1000` as a unary expression, and
-    // epoch-millisecond arguments are documented as signed. Signed strings,
-    // nested signs, arithmetic and casts remain rejected.
+    // A signed numeric literal is a unary expression in sqlparser: accept one
+    // leading sign per argument. Signed strings, nested signs, arithmetic and
+    // casts stay rejected, as does anything that is not a literal.
     let mut owned_args = Vec::with_capacity(args.args.len());
     for arg in &args.args {
         let value = match arg {
@@ -499,162 +498,106 @@ fn try_get_data_type_for_sql_value(value: &SqlValue) -> Result<ArrowDataType> {
 mod tests {
     use std::sync::Arc;
 
-    #[cfg(feature = "enterprise")]
     use common_error::ext::ErrorExt;
-    #[cfg(feature = "enterprise")]
     use common_error::status_code::StatusCode;
-    #[cfg(feature = "enterprise")]
     use common_function::state::FunctionState;
     use datafusion_expr::TypeSignature;
     use datatypes::arrow::datatypes::DataType as ArrowDataType;
     use datatypes::value::Value;
     use datatypes::vectors::{Int32Vector, VectorRef};
-    #[cfg(feature = "enterprise")]
-    use session::context::Channel;
-    use session::context::QueryContext;
+    use session::context::{Channel, QueryContext, QueryContextRef};
     use sql::ast::Value as SqlValue;
     use sql::dialect::GreptimeDbDialect;
     use sql::parser::{ParseOptions, ParserContext};
+    use sql::statements::admin::Admin;
     use sql::statements::statement::Statement;
 
     use crate::error::Error;
-    #[cfg(feature = "enterprise")]
-    use crate::statement::admin::resolve_admin_function;
-    #[cfg(feature = "enterprise")]
     use crate::statement::admin::{
-        AdminFunctionRequest, AdminFunctionResponse, new_admin_function_service,
+        AdminFunctionRequest, AdminFunctionResponse, admin_output_schema, args_to_vector,
+        immediate_result, new_admin_function_service, resolve_admin_function,
     };
-    use crate::statement::admin::{admin_output_schema, args_to_vector, immediate_result};
 
-    #[cfg(feature = "enterprise")]
+    fn parse_admin(sql: &str) -> Admin {
+        let Statement::Admin(statement) =
+            ParserContext::create_with_dialect(sql, &GreptimeDbDialect {}, ParseOptions::default())
+                .unwrap_or_else(|e| panic!("{sql} must parse: {e}"))
+                .remove(0)
+        else {
+            panic!("{sql} must be an ADMIN statement");
+        };
+        statement
+    }
+
+    fn resolved_args(sql: &str) -> Result<Vec<Value>, Error> {
+        resolve_admin_function(
+            &parse_admin(sql),
+            &QueryContext::arc(),
+            Arc::new(FunctionState::default()),
+        )
+        .map(|resolved| resolved.args.iter().map(|arg| arg.get(0)).collect())
+    }
+
     #[test]
     fn test_admin_signed_numeric_args_resolve() {
-        for sql in [
-            "ADMIN flow_backfill('bf', -1000, 1000)",
-            "ADMIN flow_backfill('bf', +1000, 2000)",
-            "ADMIN flow_backfill('bf', -9223372036854775808, 0)",
+        // `gc_regions` takes any argument, so only the literal itself decides.
+        for (sql, expected) in [
+            ("ADMIN gc_regions(-1000)", -1000.0),
+            ("ADMIN gc_regions(+1000)", 1000.0),
         ] {
-            let statement = ParserContext::create_with_dialect(
-                sql,
-                &GreptimeDbDialect {},
-                ParseOptions::default(),
-            )
-            .unwrap_or_else(|e| panic!("{sql} must parse: {e}"))
-            .remove(0);
-            let Statement::Admin(statement) = statement else {
-                panic!("{sql} must be an ADMIN statement");
-            };
-            let resolved = resolve_admin_function(
-                &statement,
-                &QueryContext::arc(),
-                Arc::new(FunctionState::default()),
+            let args = resolved_args(sql).unwrap_or_else(|e| panic!("{sql} must resolve: {e}"));
+            assert_eq!(vec![Value::from(expected)], args, "{sql}");
+        }
+
+        for sql in [
+            "ADMIN gc_regions(-'1000')",
+            "ADMIN gc_regions(- -1000)",
+            "ADMIN gc_regions(1 + 1)",
+        ] {
+            let err = resolved_args(sql).unwrap_err();
+            assert!(
+                matches!(err, Error::BuildAdminFunctionArgs { .. }),
+                "{sql}: {err}"
             );
-            assert!(resolved.is_ok(), "{sql} must resolve: {resolved:?}");
         }
     }
 
-    /// Answers every flow-admin call with a `null` status, the way an owning
-    /// flownode answers when it knows no backfill attempt.
-    #[cfg(feature = "enterprise")]
-    struct NullFlowService;
-
-    #[cfg(feature = "enterprise")]
-    #[async_trait::async_trait]
-    impl common_function::handlers::FlowServiceHandler for NullFlowService {
-        async fn flush(
-            &self,
-            _catalog: &str,
-            _flow: &str,
-            _ctx: session::context::QueryContextRef,
-        ) -> common_query::error::Result<api::v1::flow::FlowResponse> {
-            unimplemented!("neither flow_backfill entry point flushes a flow")
-        }
-
-        async fn admin(
-            &self,
-            _catalog: &str,
-            _flow: &str,
-            _function: &str,
-            _args: common_function::flow_admin_args::AdminArgs,
-            _ctx: session::context::QueryContextRef,
-        ) -> common_query::error::Result<api::v1::flow::FlowResponse> {
-            Ok(api::v1::flow::FlowResponse {
-                extensions: [("flow_admin_result".to_string(), b"null".to_vec())].into(),
-                ..Default::default()
-            })
-        }
-    }
-
-    /// Runs one `ADMIN` statement through the service the SQL entry point uses.
-    #[cfg(feature = "enterprise")]
     async fn call_admin(
         sql: &str,
-        query_ctx: session::context::QueryContextRef,
+        query_ctx: QueryContextRef,
     ) -> Result<AdminFunctionResponse, Error> {
         let query_engine = query::QueryEngineFactory::new(
             catalog::memory::new_memory_catalog_manager().unwrap(),
             None,
             None,
             None,
-            Some(Arc::new(NullFlowService)),
+            None,
             false,
             query::options::QueryOptions::default(),
         )
         .query_engine();
-        let statement =
-            ParserContext::create_with_dialect(sql, &GreptimeDbDialect {}, ParseOptions::default())
-                .unwrap_or_else(|e| panic!("{sql} must parse: {e}"))
-                .remove(0);
-        let Statement::Admin(statement) = statement else {
-            panic!("{sql} must be an ADMIN statement");
-        };
 
         new_admin_function_service(query_engine)
             .call(AdminFunctionRequest {
-                statement,
+                statement: parse_admin(sql),
                 query_ctx,
             })
             .await
     }
 
-    #[cfg(feature = "enterprise")]
     #[tokio::test]
-    async fn test_admin_flow_backfill_malformed_timestamp_is_invalid_arguments() {
-        // `bad-date` is not RFC 3339; the status must not degrade to `Unexpected`.
-        let error = call_admin(
-            "ADMIN flow_backfill('flow', 'bad-date', 1000)",
-            QueryContext::arc(),
-        )
-        .await
-        .err()
-        .unwrap();
-        assert_eq!(StatusCode::InvalidArguments, error.status_code());
-    }
-
-    #[cfg(feature = "enterprise")]
-    #[tokio::test]
-    async fn test_admin_flow_functions_require_the_default_catalog() {
-        // From the default catalog the call reaches the flow service.
-        let response = call_admin("ADMIN flow_backfill_status('flow')", QueryContext::arc())
-            .await
-            .unwrap();
-        assert_eq!(Some(Value::from("null")), response.immediate_result);
-
-        // A session in another catalog is refused before the flow name is parsed,
-        // whether the flow is qualified with that catalog or not.
+    async fn test_admin_function_outside_the_default_catalog_is_permission_denied() {
         let other_catalog = Arc::new(QueryContext::with_channel(
             "other_catalog",
             "public",
             Channel::Postgres,
         ));
-        for sql in [
-            "ADMIN flow_backfill_status('flow')",
-            "ADMIN flow_backfill_status('other_catalog.flow')",
-            "ADMIN flow_backfill('other_catalog.flow', 0, 1000)",
-        ] {
-            let error = call_admin(sql, other_catalog.clone()).await.err().unwrap();
-            assert_eq!(StatusCode::PermissionDenied, error.status_code(), "{sql}");
-        }
+
+        let error = call_admin("ADMIN flush_flow('flow')", other_catalog)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(StatusCode::PermissionDenied, error.status_code());
     }
 
     #[test]

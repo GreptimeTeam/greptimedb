@@ -18,8 +18,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use api::v1::flow::{
-    AdminArgsV2, AdminFlow, CreateRequest, DirtyWindowRequests, DropRequest, FlowRequest,
-    FlowResponse, FlushFlow, admin_arg_v2, flow_request,
+    AdminFlow, CreateRequest, DirtyWindowRequests, DropRequest, FlowRequest, FlowResponse,
+    FlushFlow, flow_request,
 };
 use api::v1::region::InsertRequests;
 use catalog::CatalogManager;
@@ -58,9 +58,8 @@ use crate::{Error, FlowId};
 /// Ref to [`FlowDualEngine`]
 pub type FlowDualEngineRef = Arc<FlowDualEngine>;
 
-/// Extension key every flow-admin call answers with. The one key carries the
-/// result of whichever function was called; the same key is read back by the
-/// `ADMIN flow_*` frontend functions.
+/// Extension key every flow-admin call answers with: the result of whichever
+/// function ran, read back by the admin function that routed the call.
 const FLOW_ADMIN_RESULT_KEY: &str = "flow_admin_result";
 
 /// Manage both streaming and batching mode engine
@@ -933,7 +932,6 @@ impl common_meta::node_manager::Flownode for FlowDualEngine {
                 function,
                 args,
                 flow_id,
-                args_v2,
             })) => {
                 let Some(flow_id) = flow_id else {
                     return InvalidQuerySnafu {
@@ -942,16 +940,15 @@ impl common_meta::node_manager::Flownode for FlowDualEngine {
                     .fail()
                     .map_err(to_meta_err(snafu::location!()));
                 };
-                // The one flow-admin route: this arm resolves no function name and
-                // reads no argument beyond its wire form. The registry this deployment
-                // installed decides which functions exist and who answers them, so a
-                // new admin function needs no change here. The frontend that routed the
-                // request already authorized the caller; the context travels along only
-                // for a handler that needs to know the request came through a frontend.
-                let args =
-                    decode_admin_args(args, args_v2).map_err(to_meta_err(snafu::location!()))?;
+                // The one flow-admin route: the registry this deployment installed
+                // decides which functions exist and who answers them, so a new admin
+                // function needs no change here. The forwarded context is passed
+                // through unchanged; it says nothing about who sent the request, and
+                // nothing on this path authenticates or authorizes it.
+                let args = decode_admin_args(args).map_err(to_meta_err(snafu::location!()))?;
                 let caller_ctx = query_ctx.map(Arc::new);
-                let result = dispatch_flow_admin(
+                let result = serve_flow_admin(
+                    &self.flow_metadata_manager,
                     &self.plugins,
                     &function,
                     FlowAdminRequest {
@@ -1011,13 +1008,64 @@ fn decode_internal_eval_schedule(
     }
 }
 
+/// Serves one flow-admin call whose `flow_id` the name it carries still covers.
+async fn serve_flow_admin(
+    flow_metadata_manager: &FlowMetadataManager,
+    plugins: &Plugins,
+    function: &str,
+    request: FlowAdminRequest<'_>,
+) -> Result<String, Error> {
+    fence_flow_identity(
+        flow_metadata_manager,
+        request.catalog,
+        request.flow,
+        request.flow_id,
+    )
+    .await?;
+
+    dispatch_flow_admin(plugins, function, request).await
+}
+
+/// Refuses a call that names a flow id `catalog.flow` does not resolve to now.
+///
+/// The request was routed with an id its sender resolved, so a name that was
+/// dropped and created again under the same name would otherwise let a call
+/// routed for the old flow reach the new one.
+async fn fence_flow_identity(
+    flow_metadata_manager: &FlowMetadataManager,
+    catalog: &str,
+    flow: &str,
+    flow_id: u32,
+) -> Result<(), Error> {
+    let current = flow_metadata_manager
+        .flow_name_manager()
+        .get(catalog, flow)
+        .await
+        .map_err(BoxedError::new)
+        .context(ExternalSnafu)?
+        .map(|resolved| resolved.flow_id());
+
+    ensure!(
+        current == Some(flow_id),
+        InvalidQuerySnafu {
+            reason: format!(
+                "flow admin request for `{catalog}.{flow}` states flow id {flow_id}, but that \
+                 name {}",
+                match current {
+                    Some(current) => format!("resolves to flow id {current}"),
+                    None => "resolves to no flow".to_string(),
+                }
+            ),
+        }
+    );
+
+    Ok(())
+}
+
 /// Serves one flow-admin call through the registry this deployment installed.
 ///
-/// The route itself owns no function: it resolves the requested name against the
-/// [`FlowAdminRegistryRef`] in `plugins` and hands the request to its handler. A
-/// deployment that installs no registry serves no flow-admin function — an OSS
-/// flownode, or an assembly that injected its own batching execution factory —
-/// and the call is refused as unsupported rather than guessed at.
+/// A deployment that installs no registry serves no flow-admin function, and the
+/// call is refused as unsupported rather than guessed at.
 async fn dispatch_flow_admin(
     plugins: &Plugins,
     function: &str,
@@ -1036,38 +1084,20 @@ async fn dispatch_flow_admin(
     registry.dispatch(function, request).await
 }
 
-/// Decodes the arguments of one flow-admin call.
-///
-/// A call carries exactly one of the two forms: the string form is each argument's
-/// own text, verbatim, and the typed form states every position as a value or an
-/// explicit `NULL`. A call that carries both forms, or a typed position that states
-/// neither, is refused instead of guessed at.
-fn decode_admin_args(
-    args: Vec<String>,
-    args_v2: Option<AdminArgsV2>,
-) -> Result<Vec<AdminArg>, Error> {
-    let Some(args_v2) = args_v2 else {
-        return Ok(args.into_iter().map(AdminArg::Value).collect());
-    };
-    if !args.is_empty() {
-        return InvalidQuerySnafu {
-            reason: "flow admin request carries both the string arguments and the typed ones",
-        }
-        .fail();
-    }
-    args_v2
-        .args
-        .into_iter()
+/// Decodes the arguments of one flow-admin call: each position states its own
+/// variant, and one that states none is refused.
+fn decode_admin_args(args: Vec<api::v1::flow::AdminArg>) -> Result<Vec<AdminArg>, Error> {
+    args.into_iter()
         .map(|arg| {
             let Some(value) = arg.value else {
                 return InvalidQuerySnafu {
-                    reason: "flow admin request carries a typed argument that states no value",
+                    reason: "flow admin request carries an argument that states no value",
                 }
                 .fail();
             };
             Ok(match value {
-                admin_arg_v2::Value::Text(text) => AdminArg::Value(text),
-                admin_arg_v2::Value::Null(_) => AdminArg::Null,
+                api::v1::flow::admin_arg::Value::Text(text) => AdminArg::Value(text),
+                api::v1::flow::admin_arg::Value::Null(_) => AdminArg::Null,
             })
         })
         .collect()
@@ -1138,11 +1168,17 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use api::v1::flow::{AdminArgV2, AdminArgsV2, NullArg, admin_arg_v2};
+    use api::v1::flow::{NullArg, admin_arg};
     use common_base::Plugins;
     use common_meta::ddl::create_flow::INTERNAL_EVAL_SCHEDULE_KEY;
+    use common_meta::key::flow::FlowMetadataManager;
+    use common_meta::key::flow::flow_info::FlowInfoValue;
+    use common_meta::kv_backend::memory::MemoryKvBackend;
+    use table::table_name::TableName;
 
-    use super::{decode_admin_args, decode_internal_eval_schedule, dispatch_flow_admin};
+    use super::{
+        decode_admin_args, decode_internal_eval_schedule, dispatch_flow_admin, serve_flow_admin,
+    };
     use crate::error::Error;
     use crate::flow_admin::{
         AdminArg, FlowAdminHandler, FlowAdminRegistry, FlowAdminRegistryRef, FlowAdminRequest,
@@ -1165,7 +1201,6 @@ mod tests {
         assert!(!flow_options.contains_key(INTERNAL_EVAL_SCHEDULE_KEY));
     }
 
-    /// A handler of one function that records how often it ran.
     struct RecordingHandler {
         name: &'static str,
         calls: Arc<AtomicUsize>,
@@ -1187,10 +1222,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_admin_without_a_registry_is_unsupported() {
-        // A flownode installed with no flow-admin registry serves no admin
-        // function: the call is refused by name instead of being answered for a
-        // deployment that has no such function.
+    async fn test_admin_refuses_a_function_this_flownode_does_not_serve() {
         let plugins = Plugins::new();
 
         let err = dispatch_flow_admin(
@@ -1210,11 +1242,22 @@ mod tests {
         assert!(matches!(err, Error::Unsupported { .. }), "{err}");
         assert!(err.to_string().contains("`flow_demo`"), "{err}");
         assert!(err.to_string().contains("no flow admin registry"), "{err}");
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let err = dispatch_flow_admin(
+            &plugin_serving_flow_demo(&calls),
+            "flow_other",
+            demo_admin_request(42),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, Error::Unsupported { .. }), "{err}");
+        assert!(err.to_string().contains("`flow_other`"), "{err}");
+        assert_eq!(0, calls.load(Ordering::SeqCst));
     }
 
-    #[tokio::test]
-    async fn test_admin_dispatches_through_the_installed_registry() {
-        let calls = Arc::new(AtomicUsize::new(0));
+    fn plugin_serving_flow_demo(calls: &Arc<AtomicUsize>) -> Plugins {
         let plugin = Plugins::new();
         plugin.insert::<FlowAdminRegistryRef>(Arc::new(
             FlowAdminRegistry::try_new(vec![Arc::new(RecordingHandler {
@@ -1223,109 +1266,144 @@ mod tests {
             })])
             .unwrap(),
         ));
-        let args = vec![AdminArg::value("a")];
+        plugin
+    }
 
-        let answer = dispatch_flow_admin(
+    fn demo_flow_info() -> FlowInfoValue {
+        FlowInfoValue {
+            source_table_ids: vec![],
+            all_source_table_names: vec![],
+            unresolved_source_table_names: vec![],
+            sink_table_name: TableName::new("greptime", "public", "demo_sink"),
+            flownode_ids: Default::default(),
+            catalog_name: "greptime".to_string(),
+            query_context: None,
+            flow_name: "demo".to_string(),
+            raw_sql: "SELECT 1".to_string(),
+            expire_after: None,
+            eval_interval_secs: None,
+            comment: String::new(),
+            options: Default::default(),
+            status: Default::default(),
+            created_time: Default::default(),
+            updated_time: Default::default(),
+            eval_schedule: None,
+            allow_sink_create: true,
+        }
+    }
+
+    fn demo_admin_request(flow_id: u32) -> FlowAdminRequest<'static> {
+        FlowAdminRequest {
+            flow_id,
+            catalog: "greptime",
+            flow: "demo",
+            args: &[],
+            ctx: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_admin_refuses_a_flow_name_that_resolves_to_no_flow() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let flow_metadata_manager = FlowMetadataManager::new(Arc::new(MemoryKvBackend::new()));
+
+        let err = serve_flow_admin(
+            &flow_metadata_manager,
+            &plugin_serving_flow_demo(&calls),
+            "flow_demo",
+            demo_admin_request(42),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, Error::InvalidQuery { .. }), "{err}");
+        assert!(err.to_string().contains("`greptime.demo`"), "{err}");
+        assert!(err.to_string().contains("resolves to no flow"), "{err}");
+        assert_eq!(0, calls.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn test_admin_refuses_a_flow_id_the_name_no_longer_resolves_to() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let plugin = plugin_serving_flow_demo(&calls);
+        let flow_metadata_manager = FlowMetadataManager::new(Arc::new(MemoryKvBackend::new()));
+        let info = demo_flow_info();
+        flow_metadata_manager
+            .create_flow_metadata(42, info.clone(), vec![])
+            .await
+            .unwrap();
+
+        let answer = serve_flow_admin(
+            &flow_metadata_manager,
             &plugin,
             "flow_demo",
-            FlowAdminRequest {
-                flow_id: 42,
-                catalog: "greptime",
-                flow: "demo",
-                args: &args,
-                ctx: None,
-            },
+            demo_admin_request(42),
         )
         .await
         .unwrap();
         assert_eq!("greptime.demo#42", answer);
 
-        // An unknown name reaches no handler, and is refused by name.
-        let err = dispatch_flow_admin(
+        // The name is dropped and created again as flow 43, so the call routed for
+        // the old flow must not reach the new one.
+        flow_metadata_manager
+            .destroy_flow_metadata(42, &info)
+            .await
+            .unwrap();
+        flow_metadata_manager
+            .create_flow_metadata(43, info, vec![])
+            .await
+            .unwrap();
+
+        let err = serve_flow_admin(
+            &flow_metadata_manager,
             &plugin,
-            "flow_other",
-            FlowAdminRequest {
-                flow_id: 42,
-                catalog: "greptime",
-                flow: "demo",
-                args: &args,
-                ctx: None,
-            },
+            "flow_demo",
+            demo_admin_request(42),
         )
         .await
         .unwrap_err();
-        assert!(matches!(err, Error::Unsupported { .. }), "{err}");
-        assert!(err.to_string().contains("`flow_other`"), "{err}");
+        assert!(matches!(err, Error::InvalidQuery { .. }), "{err}");
+        assert!(err.to_string().contains("flow id 43"), "{err}");
         assert_eq!(1, calls.load(Ordering::SeqCst));
     }
 
-    fn text(value: &str) -> AdminArgV2 {
-        AdminArgV2 {
-            value: Some(admin_arg_v2::Value::Text(value.to_string())),
+    fn text(value: &str) -> api::v1::flow::AdminArg {
+        api::v1::flow::AdminArg {
+            value: Some(admin_arg::Value::Text(value.to_string())),
         }
     }
 
-    fn null() -> AdminArgV2 {
-        AdminArgV2 {
-            value: Some(admin_arg_v2::Value::Null(NullArg {})),
+    fn null() -> api::v1::flow::AdminArg {
+        api::v1::flow::AdminArg {
+            value: Some(admin_arg::Value::Null(NullArg {})),
         }
     }
 
     #[test]
-    fn test_admin_args_of_the_string_form_are_their_own_text() {
-        // A string that reads like anything else is still that string.
-        let args = decode_admin_args(
-            vec!["n:".to_string(), "v:x".to_string(), "-1000".to_string()],
-            None,
-        )
-        .unwrap();
+    fn test_admin_args_keep_their_own_text_and_refuse_a_position_without_a_value() {
+        // A text that reads like anything else is still that text, `NULL` is a
+        // variant of its own, and an omitted argument leaves no position.
         assert_eq!(
             vec![
                 AdminArg::value("n:"),
                 AdminArg::value("v:x"),
                 AdminArg::value("-1000"),
+                AdminArg::value(""),
+                AdminArg::Null,
             ],
-            args
+            decode_admin_args(vec![
+                text("n:"),
+                text("v:x"),
+                text("-1000"),
+                text(""),
+                null(),
+            ])
+            .unwrap()
         );
-    }
+        assert!(decode_admin_args(vec![]).unwrap().is_empty());
 
-    #[test]
-    fn test_admin_args_of_the_typed_form_state_every_position() {
-        // An empty string is a value, `NULL` is a variant of its own, and an argument
-        // the caller omitted is absent instead of occupying a position.
-        let args = decode_admin_args(
-            vec![],
-            Some(AdminArgsV2 {
-                args: vec![text(""), null()],
-            }),
-        )
-        .unwrap();
-        assert_eq!(vec![AdminArg::value(""), AdminArg::Null], args);
-        assert!(
-            decode_admin_args(vec![], Some(AdminArgsV2 { args: vec![] }))
-                .unwrap()
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn test_admin_args_of_both_forms_or_no_value_are_refused() {
-        let err = decode_admin_args(
-            vec!["0".to_string()],
-            Some(AdminArgsV2 {
-                args: vec![text("0")],
-            }),
-        )
-        .unwrap_err();
-        assert!(matches!(err, Error::InvalidQuery { .. }), "{err}");
-
-        let err = decode_admin_args(
-            vec![],
-            Some(AdminArgsV2 {
-                args: vec![AdminArgV2 { value: None }],
-            }),
-        )
-        .unwrap_err();
+        let err = decode_admin_args(vec![text("0"), api::v1::flow::AdminArg { value: None }])
+            .unwrap_err();
         assert!(matches!(err, Error::InvalidQuery { .. }), "{err}");
     }
 }

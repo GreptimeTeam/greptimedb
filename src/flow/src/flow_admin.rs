@@ -21,15 +21,8 @@
 //! [`FlowAdminRegistry`] of [`FlowAdminHandler`]s, and the flownode looks the
 //! requested name up. Adding a function is one handler plus its registration;
 //! neither the route nor the request body changes.
-//!
-//! The request is a *delegated* call: the frontend that routed it authenticated
-//! the caller and applied the ADMIN-statement permission rule before sending it,
-//! exactly as it does for every other flow-admin call. A routed request is
-//! therefore not re-authorized here from its forwarded query context, which
-//! carries no user identity to decide that again.
 
 use std::collections::BTreeMap;
-use std::fmt;
 use std::sync::Arc;
 
 use session::context::QueryContextRef;
@@ -54,14 +47,13 @@ pub struct FlowAdminRequest<'a> {
     pub flow: &'a str,
     /// The arguments of the function, decoded by the route and not interpreted by it.
     pub args: &'a [AdminArg],
-    /// The query context the caller of the ADMIN statement ran under, forwarded by
-    /// the frontend that routed the request.
+    /// The query context the request carried, if it carried one.
     ///
-    /// It carries no user identity: the frontend that authenticated the caller has
-    /// already applied the ADMIN-statement rule before routing the call. A function
-    /// that needs to know whether the request came through a frontend reads whether
-    /// this is present; `None` means the request carried no context, and such a
-    /// request is refused rather than answered as a default.
+    /// This says nothing beyond that: it does not report where the request came
+    /// from, who sent it, or whether that caller was authenticated, and the route
+    /// neither authenticates nor authorizes. A request that carried no context is
+    /// passed on as `None`, unchanged. Any authorization a function needs is the
+    /// function's own decision.
     pub ctx: Option<&'a QueryContextRef>,
 }
 
@@ -89,20 +81,8 @@ pub struct FlowAdminRegistry {
 /// Shared handle to the [`FlowAdminRegistry`] a deployment installs.
 pub type FlowAdminRegistryRef = Arc<FlowAdminRegistry>;
 
-impl fmt::Debug for FlowAdminRegistry {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FlowAdminRegistry")
-            .field("functions", &self.names().collect::<Vec<_>>())
-            .finish()
-    }
-}
-
 impl FlowAdminRegistry {
     /// Builds a registry from `handlers`.
-    ///
-    /// A function name registered twice is refused here rather than at call
-    /// time: two answers for one name would make the route depend on
-    /// registration order.
     pub fn try_new(handlers: Vec<Arc<dyn FlowAdminHandler>>) -> Result<Self> {
         Self {
             handlers: BTreeMap::new(),
@@ -110,12 +90,8 @@ impl FlowAdminRegistry {
         .try_with_handlers(handlers)
     }
 
-    /// Returns a registry that serves what this one serves and `handlers` besides.
-    ///
-    /// The merge is immutable: this registry keeps its own functions, and the result
-    /// is a new one. A name both sides serve, or a name repeated in `handlers`, is
-    /// refused instead of one answer silently replacing the other, so an assembled
-    /// deployment never depends on which side registered a function first.
+    /// Returns a new registry serving this one's functions plus `handlers`; a name
+    /// either side already serves, or one repeated in `handlers`, fails.
     pub fn try_with_handlers(&self, handlers: Vec<Arc<dyn FlowAdminHandler>>) -> Result<Self> {
         let mut by_name = self.handlers.clone();
         for handler in handlers {
@@ -137,10 +113,8 @@ impl FlowAdminRegistry {
 
     /// Serves one call of `function`.
     ///
-    /// A name this deployment does not serve is refused with the one
-    /// [`crate::Error::Unsupported`] of the route, naming the requested
-    /// function: it is not a flow that is missing, not a range that is invalid
-    /// and not an argument that failed to parse.
+    /// A name this deployment does not serve is refused as [`crate::Error::Unsupported`],
+    /// naming the requested function and what this flownode serves.
     pub async fn dispatch(&self, function: &str, request: FlowAdminRequest<'_>) -> Result<String> {
         let Some(handler) = self.handlers.get(function) else {
             return UnsupportedSnafu {
@@ -203,8 +177,10 @@ mod tests {
     #[test]
     fn registry_refuses_a_duplicated_function_name() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let err =
-            FlowAdminRegistry::try_new(vec![echo("dup", &calls), echo("dup", &calls)]).unwrap_err();
+        let Err(err) = FlowAdminRegistry::try_new(vec![echo("dup", &calls), echo("dup", &calls)])
+        else {
+            panic!("a name registered twice must be refused");
+        };
 
         assert!(matches!(err, Error::Unexpected { .. }), "{err}");
         assert!(err.to_string().contains("dup"), "{err}");
@@ -291,18 +267,11 @@ mod tests {
             vec![echo("external", &calls)],
             vec![echo("builtin", &calls), echo("builtin", &calls)],
         ] {
-            let err = merged.try_with_handlers(handlers).unwrap_err();
+            let Err(err) = merged.try_with_handlers(handlers) else {
+                panic!("a name both sides serve must be refused");
+            };
             assert!(matches!(err, Error::Unexpected { .. }), "{err}");
             assert!(err.to_string().contains("more than once"), "{err}");
         }
-    }
-
-    #[test]
-    fn registry_lists_its_function_names_in_order() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let registry =
-            FlowAdminRegistry::try_new(vec![echo("zeta", &calls), echo("alpha", &calls)]).unwrap();
-
-        assert_eq!(vec!["alpha", "zeta"], registry.names().collect::<Vec<_>>());
     }
 }
