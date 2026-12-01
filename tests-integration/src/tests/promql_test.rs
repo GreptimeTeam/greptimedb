@@ -21,6 +21,7 @@ use api::v1::{
 };
 use common_base::Plugins;
 use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
+use common_error::ext::ErrorExt;
 use common_query::prelude::{GREPTIME_TEMPORALITY_DELTA, OTLP_AGGREGATION_TEMPORALITY_LABEL};
 use common_query::prometheus::PROMETHEUS_STALE_NAN_BITS;
 use common_query::{Output, OutputData};
@@ -3484,6 +3485,177 @@ async fn native_promql_otlp_delta_histogram_rates_match_legacy() {
     }
 }
 
+/// A time index in seconds, microseconds or nanoseconds is read natively with the existing route's
+/// semantics: windows and lookbacks are decided on the stored ticks, a kernel reads the time
+/// truncated to milliseconds, and samples less than a millisecond apart stay distinct samples.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_non_millisecond_time_index_answers_like_legacy() {
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_non_millisecond_time_index",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    execute_all(
+        &instance,
+        "CREATE TABLE native_us (ts TIMESTAMP(6) TIME INDEX, series STRING PRIMARY KEY, val DOUBLE); \
+         INSERT INTO native_us VALUES (0, 'window', 1), (1, 'window', 2), (2, 'window', 5), \
+         (1000000, 'window', 3), (1000001, 'window', 4), (999500, 'past', 7), \
+         (1000001, 'future', 9), (999999, 'counter', 1), (1000500, 'counter', 3), \
+         (1999700, 'counter', 8), (-1500, 'negative', 6); \
+         CREATE TABLE native_ns (ts TIMESTAMP(9) TIME INDEX, job STRING PRIMARY KEY, val DOUBLE); \
+         INSERT INTO native_ns VALUES (999999900, 'sub_ms', 999), (999999100, 'sub_ms', 10), \
+         (999999500, 'sub_ms', 13), (998000000, 'one_ms', 10), (999000000, 'one_ms', 13); \
+         CREATE TABLE native_sec (ts TIMESTAMP(0) TIME INDEX, host STRING PRIMARY KEY, val DOUBLE); \
+         INSERT INTO native_sec VALUES (0, 'a', 1), (1, 'a', 2), (2, 'a', 4), (3, 'a', 8)",
+        QueryContext::arc(),
+    )
+    .await;
+    let queries = [
+        (
+            "TQL EVAL (1, 2, '1s', '300s') native_us",
+            ReportedName::Metric("native_us"),
+        ),
+        (
+            "TQL EVAL (0, 0, '1s', '300s') native_us offset -1s",
+            ReportedName::Metric("native_us"),
+        ),
+        (
+            "TQL EVAL (1, 2, '1s', '300s') timestamp(native_us)",
+            ReportedName::Nothing,
+        ),
+        (
+            "TQL EVAL (1, 1, '1s', '0') native_us",
+            ReportedName::Metric("native_us"),
+        ),
+        (
+            "TQL EVAL (1, 1, '1s', '0') native_us @ 1",
+            ReportedName::Metric("native_us"),
+        ),
+        (
+            "TQL EVAL (1, 2, '1s') count_over_time(native_us[1s])",
+            ReportedName::Nothing,
+        ),
+        (
+            "TQL EVAL (1, 2, '1s') sum_over_time(native_us[1s] offset 1ms)",
+            ReportedName::Nothing,
+        ),
+        (
+            "TQL EVAL (1, 2, '1s') last_over_time(native_us[1s])",
+            ReportedName::Metric("native_us"),
+        ),
+        (
+            "TQL EVAL (2, 2, '1s') rate(native_us[2s])",
+            ReportedName::Nothing,
+        ),
+        (
+            "TQL EVAL (1, 1, '1s') irate(native_ns[5s])",
+            ReportedName::Nothing,
+        ),
+        (
+            "TQL EVAL (1, 1, '1s') idelta(native_ns[5s])",
+            ReportedName::Nothing,
+        ),
+        (
+            "TQL EVAL (1, 1, '1s') count_over_time(native_ns[5s])",
+            ReportedName::Nothing,
+        ),
+        (
+            "TQL EVAL (1, 1, '1s', '1s') native_sec offset 500ms",
+            ReportedName::Metric("native_sec"),
+        ),
+        (
+            "TQL EVAL (3, 3, '1s') rate(native_sec[3s])",
+            ReportedName::Nothing,
+        ),
+        // Two selectors over tables in different units, each read in its own.
+        (
+            "TQL EVAL (1, 2, '1s') sum(count_over_time(native_us[2s])) + sum(count_over_time(native_ns[2s]))",
+            ReportedName::Nothing,
+        ),
+        (
+            "TQL EVAL (2, 3, '1s') sum(rate(native_sec[3s])) - sum(rate(native_us[2s]))",
+            ReportedName::Nothing,
+        ),
+    ];
+    // Once from the memtables and once from the flushed files.
+    for flushed in [false, true] {
+        if flushed {
+            for table in ["native_us", "native_ns", "native_sec"] {
+                execute_all(
+                    &instance,
+                    &format!("ADMIN FLUSH_TABLE('{table}')"),
+                    QueryContext::arc(),
+                )
+                .await;
+            }
+        }
+        for (sql, reported) in queries {
+            observer.clear();
+            let native = eval_text_rows(
+                collected(native_tql_output(&instance, sql, true).await).await,
+                reported,
+            );
+            assert_native_rows_plan(&observer);
+            let legacy = eval_text(collected(native_tql_output(&instance, sql, false).await).await);
+            assert_text_rows_close(&legacy, &native, &format!("flushed={flushed}: {sql}"));
+        }
+    }
+}
+
+/// Discovery across physical tables whose time indexes differ in unit is deliberately unsupported:
+/// a native input carries one time unit, so answering would read one source's ticks in the other's.
+/// Fixing it needs a per-source rescale, and the planned one changes the `RawSeriesSource` wire
+/// format (#10767).
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_discovery_over_mixed_time_units_is_unsupported() {
+    let (standalone, _observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_discovery_mixed_units",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    execute_all(
+        &instance,
+        "CREATE TABLE mixed_phy_ms (ts TIMESTAMP TIME INDEX, v DOUBLE) \
+             ENGINE=metric WITH (\"physical_metric_table\" = \"\"); \
+         CREATE TABLE mixed_phy_us (ts TIMESTAMP(6) TIME INDEX, v DOUBLE) \
+             ENGINE=metric WITH (\"physical_metric_table\" = \"\"); \
+         CREATE TABLE mixed_a (host STRING NULL, ts TIMESTAMP NOT NULL, v DOUBLE NULL, \
+             TIME INDEX (ts), PRIMARY KEY (host)) \
+             ENGINE=metric WITH (on_physical_table = 'mixed_phy_ms'); \
+         CREATE TABLE mixed_b (host STRING NULL, ts TIMESTAMP(6) NOT NULL, v DOUBLE NULL, \
+             TIME INDEX (ts), PRIMARY KEY (host)) \
+             ENGINE=metric WITH (on_physical_table = 'mixed_phy_us'); \
+         INSERT INTO mixed_a (host, ts, v) VALUES ('a', 1000, 2); \
+         INSERT INTO mixed_b (host, ts, v) VALUES ('b', 1000000, 8)",
+        QueryContext::arc(),
+    )
+    .await;
+    let mut ctx = QueryContext::with_db_name(None);
+    ctx.set_extension(NATIVE_PROMQL_EXTENSION_KEY, "true".to_string());
+    let declined = || {
+        query::metrics::NATIVE_PROMQL_DECLINED_TOTAL
+            .with_label_values(&["discovered_metrics_disagree_on_time_unit"])
+            .get()
+    };
+    let declined_before = declined();
+    let result = instance
+        .do_query(
+            r#"TQL EVAL (2, 2, '1s') count_over_time({host=~"a|b"}[2s])"#,
+            Arc::new(ctx),
+        )
+        .await
+        .remove(0);
+    assert_eq!(
+        declined() - declined_before,
+        1,
+        "the native route must decline for the mixed units, not for another cause"
+    );
+    // The existing plan, which the statement keeps, refuses a nameless selector.
+    if let Ok(output) = result {
+        panic!("answered natively: {:?}", native_rows(output, None).await);
+    }
+}
+
 /// `output` with its stream read here: [`eval_text_rows`] blocks on the stream, which inside this
 /// runtime stops being woken once the test task has spent its cooperative budget.
 async fn collected(output: Output) -> Output {
@@ -3493,6 +3665,30 @@ async fn collected(output: Output) -> Output {
         }
         _ => output,
     }
+}
+
+/// Two [`eval_text`] answers that agree cell by cell, a float cell up to its last digits: the two
+/// routes sum the same terms in a different order.
+fn assert_text_rows_close(expected: &str, actual: &str, context: &str) {
+    let rows = |text: &str| {
+        text.lines()
+            .map(|line| line.split(" | ").map(str::to_string).collect::<Vec<_>>())
+            .collect::<Vec<_>>()
+    };
+    let (expected_rows, actual_rows) = (rows(expected), rows(actual));
+    let close = expected_rows.len() == actual_rows.len()
+        && expected_rows.iter().zip(&actual_rows).all(|(left, right)| {
+            left.len() == right.len()
+                && left.iter().zip(right).all(|(left, right)| {
+                    left == right
+                        || matches!(
+                            (left.parse::<f64>(), right.parse::<f64>()),
+                            (Ok(left), Ok(right))
+                                if (left - right).abs() <= 1e-12 * left.abs().max(right.abs())
+                        )
+                })
+        });
+    assert!(close, "{context}\nexpected: {expected}\nactual: {actual}");
 }
 
 /// The plan the last query ran is the native one, so a row assertion above is about this route.
@@ -14179,6 +14375,235 @@ async fn native_promql_casts_integer_samples_before_folding() {
         let native = native_rows(native_tql_output(&instance, &sql, true).await, None).await;
         assert!(observer.fused().is_some(), "`{query}` must be fused");
         assert_eq!(native, vec![(0, String::new(), expected)], "`{query}`");
+    }
+}
+
+/// A TQL `AS` alias is answered natively with the existing plan's columns: the value under the
+/// alias, the labels, then the time index, with no metric name column.
+///
+/// A flow that sinks a TQL answer into a table reads it by these column names, so the layout is
+/// compared column by column, while the rows are compared by value: native `count` answers floats
+/// where the existing plan answers integers.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_answers_an_aliased_statement_in_the_existing_layout() {
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) =
+        native_test_instance(GreptimeDbStandaloneBuilder::new("native_promql_alias")).await;
+    let instance = standalone.fe_instance().clone();
+    execute_all(
+        &instance,
+        "CREATE TABLE alias_metric (k STRING, l STRING, ts TIMESTAMP(3) TIME INDEX, i DOUBLE, PRIMARY KEY (k, l)); \
+         INSERT INTO alias_metric (k, l, ts, i) VALUES \
+         ('a', 'x', 0, 1), ('a', 'y', 0, 2), ('b', 'x', 0, 3), \
+         ('a', 'x', 5000, 4), ('a', 'y', 5000, 5), ('b', 'x', 5000, 6); \
+         CREATE TABLE sensor_readings (`value` DOUBLE, ts TIMESTAMP(3) TIME INDEX, sensor STRING, loc STRING, PRIMARY KEY (sensor, loc)); \
+         INSERT INTO sensor_readings VALUES (20, 0, 'test', 'A'), (30, 0, 'test', 'B'), (10, 0, 'other', 'A'); \
+         CREATE TABLE alias_two (k STRING PRIMARY KEY, ts TIMESTAMP(3) TIME INDEX, a DOUBLE, b DOUBLE); \
+         INSERT INTO alias_two VALUES ('a', 0, 1, 2); \
+         CREATE TABLE ts (ts TIMESTAMP(3) TIME INDEX, val DOUBLE); \
+         INSERT INTO ts VALUES (0, 1);",
+        QueryContext::arc(),
+    )
+    .await;
+
+    // An alias names one value column, so a statement with two fails on both routes alike.
+    let sql = "TQL EVAL (0, 10, '5s') alias_two AS v";
+    let mut errors = Vec::new();
+    for enabled in [true, false] {
+        let output = instance
+            .do_query(sql, native_query_context(enabled, 4))
+            .await
+            .remove(0);
+        errors.push(output.map(|_| ()).unwrap_err().output_msg());
+    }
+    let [native, legacy] = <[String; 2]>::try_from(errors).unwrap();
+    assert_eq!(native, legacy);
+    assert!(native.contains("alias on multi-value result"), "{native}");
+
+    // Native names a value after the expression, here the time index's name, so it leaves these to
+    // the existing plan, which names the value after its field.
+    for sql in ["TQL EVAL (0, 0, '1s') ts AS v", "TQL EVAL (0, 0, '1s') ts"] {
+        assert_eq!(
+            native_output_text(native_tql_output(&instance, sql, true).await).await,
+            native_output_text(native_tql_output(&instance, sql, false).await).await,
+            "{sql}"
+        );
+    }
+
+    for query in [
+        r#"{__name__="alias_metric"} AS test_series"#,
+        "count by (k) (alias_metric) AS c",
+        // `by` reports its labels in the order it names them.
+        "sum by (l, k) (alias_metric) AS s",
+        "2 * sum by (l, k) (alias_metric) AS s",
+        "alias_metric * 2 AS doubled",
+        // The existing order is not a property of the root alone: `topk by(...)` keeps its input's
+        // order, `count_values` appends its label after the sorted `without` set, and a wrapper
+        // keeps the order of the aggregate it wraps.
+        "topk by (l) (1, alias_metric) AS t",
+        r#"count_values without (l) ("a", alias_metric) AS c"#,
+        "abs(sum by (l, k) (alias_metric)) AS s",
+        // The two statements `flow_tql_avg` sinks into a table.
+        "avg by(sensor) (sensor_readings) AS value",
+        "(sum by(sensor) (sensor_readings) / count by(sensor) (sensor_readings)) AS value",
+    ] {
+        let sql = format!("TQL EVAL (0, 10, '5s') {query}");
+        observer.clear();
+        let (native_columns, native) =
+            native_columns_and_answer(native_tql_output(&instance, &sql, true).await).await;
+        assert_eq!(
+            Some("FusedSeriesExec".to_string()),
+            observer.answering_node(),
+            "`{query}` must answer from the fused node, not the existing plan"
+        );
+        let (legacy_columns, legacy) =
+            native_columns_and_answer(native_tql_output(&instance, &sql, false).await).await;
+        assert_eq!(native_columns, legacy_columns, "`{query}`: the columns");
+        let values = |answer: &Answer| {
+            answer
+                .rows
+                .iter()
+                .map(|(time, labels, values)| {
+                    let values = values
+                        .iter()
+                        .map(|value| value.parse::<f64>().unwrap())
+                        .collect::<Vec<_>>();
+                    (*time, labels.clone(), values)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(values(&native), values(&legacy), "`{query}`: the rows");
+    }
+}
+
+/// Reads a TQL answer's column names in order, beside the [`Answer`] it holds.
+async fn native_columns_and_answer(output: Output) -> (Vec<String>, Answer) {
+    let batches = match output.data {
+        OutputData::Stream(stream) => collect_batches(stream).await.unwrap(),
+        OutputData::RecordBatches(batches) => batches,
+        _ => unreachable!("TQL EVAL returns record batches"),
+    };
+    let columns = batches
+        .schema()
+        .column_schemas()
+        .iter()
+        .map(|column| column.name.clone())
+        .collect();
+    (
+        columns,
+        native_answer(Output::new_with_record_batches(batches)).await,
+    )
+}
+
+/// `timestamp()` over a multi-field table answers natively with the existing plan's one value
+/// column: a row is one sample, so the time is reported where any field holds a value.
+///
+/// A row whose fields are all `NULL` holds no sample and reports nothing, which is what keeps
+/// the `none` series out of every answer below.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_answers_timestamp_over_a_multi_field_table() {
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_timestamp_multi",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    execute_all(
+        &instance,
+        "CREATE TABLE timestamp_null (ts TIMESTAMP(3) TIME INDEX, host STRING PRIMARY KEY, a DOUBLE, b DOUBLE); \
+         INSERT INTO timestamp_null VALUES \
+         (0, 'none', NULL, NULL), (0, 'only_a', 1.0, NULL), (0, 'only_b', NULL, 2.0), \
+         (30000, 'only_a', 3.0, 4.0); \
+         CREATE TABLE timestamp_stale (ts TIMESTAMP(3) TIME INDEX, host STRING PRIMARY KEY, a DOUBLE, b DOUBLE);",
+        QueryContext::arc(),
+    )
+    .await;
+    let stale = f64::from_bits(PROMETHEUS_STALE_NAN_BITS);
+    let column = |name: &str, datatype: ColumnDataType, semantic_type: SemanticType| ColumnSchema {
+        column_name: name.into(),
+        datatype: datatype as i32,
+        semantic_type: semantic_type as i32,
+        ..Default::default()
+    };
+    instance
+        .handle_row_inserts(
+            RowInsertRequests {
+                inserts: vec![RowInsertRequest {
+                    table_name: "timestamp_stale".into(),
+                    rows: Some(Rows {
+                        schema: vec![
+                            column("host", ColumnDataType::String, SemanticType::Tag),
+                            column(
+                                "ts",
+                                ColumnDataType::TimestampMillisecond,
+                                SemanticType::Timestamp,
+                            ),
+                            column("a", ColumnDataType::Float64, SemanticType::Field),
+                            column("b", ColumnDataType::Float64, SemanticType::Field),
+                        ],
+                        rows: [("a_stale", stale, 1.0), ("b_stale", 1.0, stale)]
+                            .into_iter()
+                            .map(|(host, a, b)| Row {
+                                values: vec![
+                                    ValueData::StringValue(host.into()).into(),
+                                    ValueData::TimestampMillisecondValue(0).into(),
+                                    ValueData::F64Value(a).into(),
+                                    ValueData::F64Value(b).into(),
+                                ],
+                            })
+                            .collect(),
+                    }),
+                }],
+            },
+            QueryContext::arc(),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+
+    // The existing plan reads a stale marker from the first field only: `a_stale` is suppressed
+    // and `b_stale` is selected.
+    for query in ["timestamp(timestamp_stale)", "timestamp_stale"] {
+        let sql = format!("TQL EVAL (0, 0, '1s') {query}");
+        observer.clear();
+        let native = native_answer(native_tql_output(&instance, &sql, true).await).await;
+        assert_eq!(
+            Some("FusedSeriesExec".to_string()),
+            observer.answering_node(),
+            "`{query}` must answer from the fused node, not the existing plan"
+        );
+        let legacy = native_answer(native_tql_output(&instance, &sql, false).await).await;
+        assert_eq!(native, legacy, "`{query}`");
+        let hosts = native
+            .rows
+            .iter()
+            .map(|(_, labels, _)| labels["host"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(vec!["b_stale"], hosts, "`{query}`");
+    }
+
+    for query in [
+        "timestamp(timestamp_null)",
+        "timestamp(-timestamp_null)",
+        "timestamp(abs(timestamp_null))",
+        "timestamp(timestamp_null offset 30s)",
+    ] {
+        let sql = format!("TQL EVAL (0, 60, '30s') {query}");
+        observer.clear();
+        let native = native_answer(native_tql_output(&instance, &sql, true).await).await;
+        assert_eq!(
+            Some("FusedSeriesExec".to_string()),
+            observer.answering_node(),
+            "`{query}` must answer from the fused node, not the existing plan"
+        );
+        assert_eq!(
+            vec![DataType::Float64],
+            native.value_types,
+            "`{query}`: one value column, as the existing plan reports"
+        );
+        let legacy = native_answer(native_tql_output(&instance, &sql, false).await).await;
+        assert_eq!(native, legacy, "`{query}`");
     }
 }
 

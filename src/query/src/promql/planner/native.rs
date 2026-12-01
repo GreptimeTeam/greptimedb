@@ -28,15 +28,17 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use common_catalog::consts::{METRIC_ENGINE, MITO_ENGINE, MITO2_ENGINE};
+use common_catalog::consts::{FILE_ENGINE, METRIC_ENGINE, MITO_ENGINE, MITO2_ENGINE};
 use common_query::native_histogram::native_histogram_value_type;
 use common_query::series_frame::raw_series_frame_schema_with_ordering;
 use common_telemetry::debug;
-use datafusion::arrow::datatypes::DataType as ArrowDataType;
-use datafusion::common::{DFSchema, DFSchemaRef};
+use datafusion::arrow::datatypes::{DataType as ArrowDataType, TimeUnit as ArrowTimeUnit};
+use datafusion::common::{Column, DFSchema, DFSchemaRef};
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::UserDefinedLogicalNode;
-use datafusion::logical_expr::{EmptyRelation, Extension, LogicalPlan, TableScanBuilder, Union};
+use datafusion::logical_expr::{
+    EmptyRelation, Extension, LogicalPlan, LogicalPlanBuilder, TableScanBuilder, Union,
+};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::Expr as DfExpr;
 use datafusion_expr::Expr;
@@ -47,7 +49,8 @@ use datatypes::series::time::EvalGrid;
 use futures::future::BoxFuture;
 use promql::extension_plan::{
     FieldKind, FusedOutputFormat, FusedSeries, FusedSeriesBinding, FusedSeriesExec, InputLocality,
-    RawSeriesSource, input_locality, keys_survive_metadata_drop, matching_operands_drop_key,
+    RawSeriesSource, RowSeriesSource, input_locality, keys_survive_metadata_drop,
+    matching_operands_drop_key,
 };
 use promql::native::plan::{
     AggregateKind, BoundAggregate, BoundInput, NativeExpr, NativeNode, NativeTree, NativeType,
@@ -63,17 +66,21 @@ use promql::native::segment::{
 pub(crate) use promql::native::segment::{
     independent_scan_pair, is_empty_discovered_input, pointwise_operand,
 };
+use promql::raw_time::RawTimeUnit;
 use promql_parser::label::{METRIC_NAME, MatchOp, Matcher, Matchers};
 use promql_parser::parser::value::ValueType;
 use promql_parser::parser::{
     EvalStmt, Expr as PromExpr, MatrixSelector, ParenExpr, SubqueryExpr, VectorSelector,
 };
 use session::context::{MetricDiscoveryScope, QueryContextRef};
-use snafu::{ResultExt, ensure};
+use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metric_engine_consts::{DATA_SCHEMA_TABLE_ID_COLUMN_NAME, METRIC_ENGINE_NAME};
 use store_api::region_engine::RawLabelSource;
 
-use crate::promql::error::{DataFusionPlanningSnafu, DuplicateOutputColumnsSnafu, Result};
+use crate::parser::AliasExpr;
+use crate::promql::error::{
+    DataFusionPlanningSnafu, Result, TimeIndexNotFoundSnafu, UnsupportedExprSnafu,
+};
 use crate::promql::native_compile::{
     InfoInput, bind_evaluated_binary, compile_selectors_with_grid, compile_statement_with_grid,
     info_input, statement_grid, subquery_child_grid,
@@ -338,6 +345,13 @@ impl PromPlanner {
             }
             None => match &input {
                 LogicalPlan::TableScan(scan) => scan.clone(),
+                // A time index in another unit than milliseconds is read through a projection that
+                // casts it. A row source reads that projection; the raw series scan reads the
+                // column as stored, so that route takes the scan below it once the engine is known.
+                LogicalPlan::Projection(projection) => match projection.input.as_ref() {
+                    LogicalPlan::TableScan(scan) => scan.clone(),
+                    _ => return Ok(declined("selector_plan_is_not_a_table_scan")),
+                },
                 _ => return Ok(declined("selector_plan_is_not_a_table_scan")),
             },
         };
@@ -354,23 +368,50 @@ impl PromPlanner {
                 .map(|index| &table_meta.schema.column_schemas()[*index]),
         );
         // Checked here because a physical-planning refusal is an error, not a fallback. A
-        // file-engine table has no raw-series scanner; a metric-engine selector needs its verified
-        // logical rewrite.
-        if !supports_native_raw_series(&table_meta.engine)
-            || (table_meta.engine == METRIC_ENGINE_NAME && !has_verified_metric_rewrite)
+        // file-engine table reads through a `RowSeriesSource`, which sorts its rows into series; a
+        // metric-engine selector needs its verified logical rewrite.
+        let reads_rows = table_meta.engine == FILE_ENGINE;
+        if !reads_rows
+            && (!supports_native_raw_series(&table_meta.engine)
+                || (table_meta.engine == METRIC_ENGINE_NAME && !has_verified_metric_rewrite))
         {
             return Ok(declined("engine_without_raw_series_scanner"));
         }
-        // The region's raw-series preflight refuses a non-millisecond time index, and the physical
-        // layer turns that refusal into an error, so decline this route here instead.
-        let time_index_type = table_meta
+        // A row source names its series by its tag columns and the metric name by the table, so a tag
+        // column named `__name__` has no label to be read as, and dropping it would merge the series
+        // it tells apart.
+        if reads_rows && tags.iter().any(|tag| tag == METRIC_NAME) {
+            return Ok(declined("row_source_tag_named_metric_name"));
+        }
+        let time_index_unit = table_meta
             .schema
             .timestamp_column()
-            .map(|column| &column.data_type);
-        if time_index_type
-            != Some(&datatypes::prelude::ConcreteDataType::timestamp_millisecond_datatype())
+            .map(|column| column.data_type.as_arrow_type());
+        // A row source reads milliseconds, and a second-precision time index as the milliseconds
+        // it is exactly.
+        if reads_rows
+            && !matches!(
+                time_index_unit,
+                Some(ArrowDataType::Timestamp(
+                    ArrowTimeUnit::Millisecond | ArrowTimeUnit::Second,
+                    _
+                ))
+            )
         {
-            return Ok(declined("unsupported_time_index_type"));
+            return Ok(declined("row_source_sub_millisecond_time_index"));
+        }
+        let sub_millisecond_time_index = matches!(
+            time_index_unit,
+            Some(ArrowDataType::Timestamp(
+                ArrowTimeUnit::Microsecond | ArrowTimeUnit::Nanosecond,
+                _
+            ))
+        );
+        if !reads_rows
+            && let LogicalPlan::Projection(projection) = &input
+            && let LogicalPlan::TableScan(scan) = projection.input.as_ref()
+        {
+            input = LogicalPlan::TableScan(scan.clone());
         }
         // Admitted: such inputs are read through a raw source, which reconciles the fragments.
         let split_series = !table_meta
@@ -392,6 +433,11 @@ impl PromPlanner {
         if statement_kind.is_some_and(|kind| kind != field_kind) {
             return Ok(declined("selectors_disagree_on_field_kind"));
         }
+        // A histogram window keeps one time per sample, where a time index finer than milliseconds
+        // needs the window time beside the payload (`promql::raw_time`).
+        if field_kind == FieldKind::Histogram && sub_millisecond_time_index {
+            return Ok(declined("histogram_over_a_sub_millisecond_time_index"));
+        }
         *statement_kind = Some(field_kind);
         let series_schema = Arc::new(SeriesSchema {
             fields: fields
@@ -404,12 +450,32 @@ impl PromPlanner {
             eval_grid: None,
         });
         // The time filter is added after compiling, once the occurrence's window is known.
-        let mut filters = Self::matchers_to_expr(matchers, input.schema())?;
-        if let LogicalPlan::TableScan(table_scan) = &mut input {
-            table_scan.filters.append(&mut filters);
-        } else {
+        if !reads_rows && !matches!(input, LogicalPlan::TableScan(_)) {
             return Ok(declined("selector_plan_is_not_a_table_scan"));
         }
+        if reads_rows {
+            input = row_source_input(input, &tags, &time, &fields, matchers)?;
+            input = LogicalPlan::Extension(Extension {
+                node: Arc::new(
+                    RowSeriesSource::try_new(
+                        Arc::from(metric.as_str()),
+                        tags.clone(),
+                        time.clone(),
+                        fields.clone(),
+                        input,
+                    )
+                    .context(DataFusionPlanningSnafu)?,
+                ),
+            });
+        } else {
+            let mut filters = Self::matchers_to_expr(matchers, input.schema())?;
+            if let LogicalPlan::TableScan(table_scan) = &mut input {
+                table_scan.filters.append(&mut filters);
+            }
+        }
+        // A row source reads every key column as a label value with no null, so two rows that differ
+        // only by `NULL` against `''` are already one series there.
+        let keys_survive = keys_survive || reads_rows;
         Ok(Some((
             input,
             series_schema,
@@ -420,6 +486,96 @@ impl PromPlanner {
             split_series,
             keys_survive,
         )))
+    }
+
+    /// The unit of the time index `scan` reads.
+    fn scan_time_unit(&self, scan: &datafusion::logical_expr::TableScan) -> Result<ArrowTimeUnit> {
+        let table = self.table_from_source(&scan.source)?;
+        match table
+            .schema()
+            .timestamp_column()
+            .map(|column| column.data_type.as_arrow_type())
+        {
+            Some(ArrowDataType::Timestamp(unit, _)) => Ok(unit),
+            _ => TimeIndexNotFoundSnafu {
+                table: scan.table_name.to_string(),
+            }
+            .fail(),
+        }
+    }
+
+    /// Offers a statement root to the native route, including a TQL `AS` alias over the expression
+    /// it names.
+    ///
+    /// An alias is not a PromQL shape: it renames the answer's one value column. So the aliased
+    /// expression is offered, and its rows are laid out the way the existing planner's
+    /// `apply_alias` publishes them - the value under the alias, then the labels, then the time
+    /// index - which a flow sinking the answer into a table relies on.
+    pub(super) async fn try_plan_native_statement(
+        &mut self,
+        prom_expr: &PromExpr,
+        query_engine_state: &QueryEngineState,
+    ) -> Result<Option<LogicalPlan>> {
+        let alias = match prom_expr {
+            PromExpr::Extension(extension) => extension.expr.as_any().downcast_ref::<AliasExpr>(),
+            _ => None,
+        };
+        let Some(alias) = alias else {
+            return self
+                .try_plan_native_fused(prom_expr, query_engine_state)
+                .await;
+        };
+        let statement_ctx = self.ctx.clone();
+        let Some(plan) = self
+            .try_plan_native_fused(&alias.expr, query_engine_state)
+            .await?
+        else {
+            return Ok(None);
+        };
+        // The label order of the existing layout is a by-product of planning the whole expression
+        // (`ctx.tag_columns`), not a rule that can be read off its shape: `by(...)` keeps the order
+        // it names, `topk by(...)` keeps its input's, `count_values` appends its label, and a wrapper
+        // keeps whatever it wraps. So the existing planner is asked, with the native route off so
+        // that it does not answer itself.
+        let native_ctx = std::mem::replace(&mut self.ctx, statement_ctx.clone());
+        let native_fused = std::mem::replace(&mut self.native_fused, false);
+        let existing = self
+            .prom_expr_to_plan(&alias.expr, query_engine_state)
+            .await
+            .map(|_| {
+                (
+                    std::mem::take(&mut self.ctx.field_columns),
+                    std::mem::take(&mut self.ctx.tag_columns),
+                    self.ctx.time_index_column.take(),
+                )
+            });
+        self.native_fused = native_fused;
+        self.ctx = native_ctx;
+        let (fields, labels, time) = existing?;
+        ensure!(
+            fields.len() == 1,
+            UnsupportedExprSnafu {
+                name: "alias on multi-value result"
+            }
+        );
+        let time = time.context(TimeIndexNotFoundSnafu {
+            table: statement_ctx.table_name.clone().unwrap_or_default(),
+        })?;
+        match aliased_rows(plan, &alias.alias, &labels, &time)? {
+            Some(plan) => Ok(Some(plan)),
+            None => {
+                // The existing plan reports a different label set, so only it can answer in its own
+                // layout.
+                self.ctx = statement_ctx;
+                let reason = "alias_labels_differ_from_existing_plan";
+                crate::metrics::NATIVE_PROMQL_DECLINED_TOTAL
+                    .with_label_values(&[reason])
+                    .inc();
+                #[cfg(test)]
+                REPORTED_DECLINE.with(|reported| reported.set(Some(reason)));
+                Ok(None)
+            }
+        }
     }
 
     pub(super) async fn try_plan_native_fused(
@@ -572,6 +728,7 @@ impl PromPlanner {
                 source_index,
                 output: output.clone(),
                 ordering: SeriesOrdering::Contiguous,
+                time_unit: Default::default(),
             }),
             output: output.clone(),
         };
@@ -758,13 +915,19 @@ impl PromPlanner {
             };
             // A data-free tree reads no input, so every field it answers is a float.
             let output_schema = match format {
-                FusedOutputFormat::PlainRows => fused_output_schema(
-                    &expression,
-                    &values,
-                    &with_row_name_column(tree.root(), output_tags.clone()),
-                    &time_index,
-                    FieldKind::Float,
-                )?,
+                FusedOutputFormat::PlainRows => {
+                    let Some(schema) = fused_output_schema(
+                        &expression,
+                        &values,
+                        &with_row_name_column(tree.root(), output_tags.clone()),
+                        &time_index,
+                        FieldKind::Float,
+                    )?
+                    else {
+                        return Ok(declined("output_column_names_collide"));
+                    };
+                    schema
+                }
                 FusedOutputFormat::SeriesFrame => {
                     let frame =
                         FusedSeries::series_frame_schema(&tree).context(DataFusionPlanningSnafu)?;
@@ -1138,7 +1301,7 @@ impl PromPlanner {
         let bind_index = std::cell::Cell::new(0usize);
         let mut compile_stmt = stmt.clone();
         compile_stmt.expr = effective_expr.clone();
-        let compiled = match compile_selectors_with_grid(
+        let mut compiled = match compile_selectors_with_grid(
             &compile_stmt,
             &|req| {
                 let i = bind_index.get();
@@ -1181,6 +1344,8 @@ impl PromPlanner {
             ))
             .context(DataFusionPlanningSnafu);
         }
+        // The unit each input hands its timestamps over in, which its evaluation is bound to.
+        let mut input_time_units = Vec::with_capacity(prepared.len());
         for (index, (compiled_input, (scan, _, _, time, _, _, _, _))) in
             compiled.inputs.iter().zip(prepared.iter_mut()).enumerate()
         {
@@ -1191,7 +1356,6 @@ impl PromPlanner {
                 .requirement
                 .raw_scan_bounds()
                 .context(DataFusionPlanningSnafu)?;
-            let filter = scan_time_filter(start, end, inclusive, time);
             if let LogicalPlan::Extension(extension) = scan
                 && extension.node.as_any().is::<RawSeriesSource>()
             {
@@ -1207,7 +1371,11 @@ impl PromPlanner {
                     ))
                     .context(DataFusionPlanningSnafu);
                 };
-                table_scan.filters.push(filter);
+                let unit = self.scan_time_unit(table_scan)?;
+                table_scan
+                    .filters
+                    .push(scan_time_filter(start, end, inclusive, time, unit));
+                input_time_units.push(RawTimeUnit::from(unit));
                 let replacement = extension
                     .node
                     .with_exprs_and_inputs(vec![], inputs)
@@ -1216,6 +1384,7 @@ impl PromPlanner {
             } else if let LogicalPlan::Union(union) = scan {
                 // Discovered metrics may name their time columns differently, so each source is
                 // bounded on its own column.
+                let mut union_unit = None;
                 for child in &mut union.inputs {
                     let LogicalPlan::Extension(extension) = child.as_ref() else {
                         return Err(DataFusionError::Internal(format!(
@@ -1257,7 +1426,14 @@ impl PromPlanner {
                         )))
                         .context(DataFusionPlanningSnafu);
                     };
-                    let source_filter = scan_time_filter(start, end, inclusive, &source_time);
+                    // Logical metrics on different physical tables may disagree on the unit, and
+                    // the union is one input read in one unit. Answering needs a per-source
+                    // rescale, which the planned fix puts on the wire (#10767).
+                    let unit = self.scan_time_unit(table_scan)?;
+                    if *union_unit.get_or_insert(unit) != unit {
+                        return Ok(declined("discovered_metrics_disagree_on_time_unit"));
+                    }
+                    let source_filter = scan_time_filter(start, end, inclusive, &source_time, unit);
                     table_scan.filters.push(source_filter);
                     let replacement = extension
                         .node
@@ -1265,15 +1441,49 @@ impl PromPlanner {
                         .context(DataFusionPlanningSnafu)?;
                     *child = Arc::new(LogicalPlan::Extension(Extension { node: replacement }));
                 }
+                input_time_units
+                    .push(union_unit.map_or(RawTimeUnit::Millisecond, RawTimeUnit::from));
+            } else if let LogicalPlan::Extension(extension) = scan
+                && let Some(source) = extension.node.as_any().downcast_ref::<RowSeriesSource>()
+            {
+                // A row source hands over milliseconds, whatever unit its file stores.
+                let filter =
+                    scan_time_filter(start, end, inclusive, time, ArrowTimeUnit::Millisecond);
+                *scan = bind_row_source_filters(source, filter, time)
+                    .context(DataFusionPlanningSnafu)?;
+                input_time_units.push(RawTimeUnit::Millisecond);
             } else if let LogicalPlan::TableScan(table_scan) = scan {
-                table_scan.filters.push(filter);
+                let unit = self.scan_time_unit(table_scan)?;
+                table_scan
+                    .filters
+                    .push(scan_time_filter(start, end, inclusive, time, unit));
+                input_time_units.push(RawTimeUnit::from(unit));
             } else if let LogicalPlan::EmptyRelation(_) = scan {
+                // The typed empty input hands over no timestamps.
+                input_time_units.push(RawTimeUnit::Millisecond);
             } else {
                 return Err(DataFusionError::Internal(format!(
                     "the child at {index} is not the table scan this route prepared"
                 )))
                 .context(DataFusionPlanningSnafu);
             }
+        }
+        compiled.tree = NativeTree::try_new(
+            compiled
+                .tree
+                .root()
+                .with_input_time_units(&input_time_units),
+        )
+        .context(DataFusionPlanningSnafu)?;
+        // A range modifier reads the samples around its window, which this route only places on a
+        // millisecond timeline.
+        if compiled.tree.root().any(&|node| {
+            matches!(&node.expr, NativeExpr::Window { input, op }
+                if op.window.modifier.is_some()
+                    && matches!(&input.expr, NativeExpr::Input(input)
+                        if !input.time_unit.is_whole_millis()))
+        }) {
+            return Ok(declined("range_modifier_over_a_sub_millisecond_time_index"));
         }
         let multi_input = selectors.len() > 1;
         // The tags each input declares for the output layout. With several inputs, `__name__` is
@@ -1528,12 +1738,6 @@ impl PromPlanner {
                     grid,
                 )));
             }
-            // A segment reads assembled frames, and no single-input histogram fold runs over those.
-            // A tree over several inputs is segmented below its fold, which runs once above every
-            // operand's frames.
-            if !multi_input && binds_histogram_state_anywhere(root) {
-                return Ok(declined("histogram_state_above_a_segment_boundary"));
-            }
         }
         let output_tags = match &tree.root().output {
             NativeType::Scalar(_) => Vec::new(),
@@ -1604,7 +1808,12 @@ impl PromPlanner {
         }
         let output_schema = match format {
             FusedOutputFormat::PlainRows => {
-                fused_output_schema(&expression, &root_fields, &output_tags, &time, root_kind)?
+                let Some(schema) =
+                    fused_output_schema(&expression, &root_fields, &output_tags, &time, root_kind)?
+                else {
+                    return Ok(declined("output_column_names_collide"));
+                };
+                schema
             }
             FusedOutputFormat::SeriesFrame => {
                 let frame =
@@ -1649,8 +1858,8 @@ impl PromPlanner {
 
     /// The columns a [`FusedSeries`] node over `tree` produces.
     ///
-    /// `Ok(None)` when the root is not a value the node can publish or its tags cannot be derived.
-    /// Duplicate column names are an error, not a decline.
+    /// `Ok(None)` when the root is not a value the node can publish, its tags cannot be derived, or
+    /// two of its columns share a name.
     fn fused_root_schema(
         expression: &str,
         tree: &NativeTree,
@@ -1673,7 +1882,7 @@ impl PromPlanner {
         };
         // `root_kind` comes from the uncut tree: after segmentation an input leaf no longer shows
         // that `count_over_time(h[5m])` turned histograms into floats.
-        fused_output_schema(expression, &root_fields, &output_tags, time, root_kind).map(Some)
+        fused_output_schema(expression, &root_fields, &output_tags, time, root_kind)
     }
 
     /// The rows layout a segmented statement root publishes, under the segment builders' callback.
@@ -1801,15 +2010,95 @@ fn reads_presence(expr: &PromExpr) -> bool {
     presence.0
 }
 
-/// Whether a prepared selector is already a discovered [`RawSeriesSource`] or a `Union` of them,
-/// which must not be wrapped in another source.
+/// Whether a prepared selector is already a discovered [`RawSeriesSource`], a `Union` of them, or
+/// a file-engine [`RowSeriesSource`], which must not be wrapped in another source.
 fn is_sourced_plan(plan: &LogicalPlan) -> bool {
     matches!(plan, LogicalPlan::Union(_))
         || matches!(
             plan,
             LogicalPlan::Extension(extension)
                 if extension.node.as_any().is::<RawSeriesSource>()
+                    || extension.node.as_any().is::<RowSeriesSource>()
         )
+}
+
+/// Reads every tag as its text with `NULL` as `''`, since Prometheus treats an empty label as
+/// absent, and applies the matchers above the scan: a file-engine scan uses filters only to prune.
+fn row_source_input(
+    scan: LogicalPlan,
+    tags: &[String],
+    time: &str,
+    fields: &[String],
+    matchers: Matchers,
+) -> Result<LogicalPlan> {
+    let column = |name: &str| DfExpr::Column(datafusion::common::Column::from_name(name));
+    let mut exprs = tags
+        .iter()
+        .map(|tag| {
+            datafusion::functions::core::expr_fn::coalesce(vec![
+                datafusion_expr::cast(column(tag), ArrowDataType::Utf8),
+                datafusion_expr::lit(""),
+            ])
+            .alias(tag)
+        })
+        .collect::<Vec<_>>();
+    exprs.push(column(time));
+    exprs.extend(fields.iter().map(|field| column(field)));
+    let projected = LogicalPlanBuilder::from(scan)
+        .project(exprs)
+        .context(DataFusionPlanningSnafu)?
+        .build()
+        .context(DataFusionPlanningSnafu)?;
+    let filters = PromPlanner::matchers_to_expr(matchers, projected.schema())?;
+    let Some(predicate) = datafusion_expr::utils::conjunction(filters) else {
+        return Ok(projected);
+    };
+    LogicalPlanBuilder::from(projected)
+        .filter(predicate)
+        .context(DataFusionPlanningSnafu)?
+        .build()
+        .context(DataFusionPlanningSnafu)
+}
+
+/// Filters a row source by the selector's time range, also pushed into a scan whose time index is
+/// in milliseconds so the file engine can prune files and row groups.
+fn bind_row_source_filters(
+    source: &RowSeriesSource,
+    time_filter: DfExpr,
+    time: &str,
+) -> std::result::Result<LogicalPlan, DataFusionError> {
+    use datafusion::common::tree_node::{Transformed, TreeNode};
+
+    let millis =
+        ArrowDataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Millisecond, None);
+    let input = source
+        .input()
+        .clone()
+        .transform_down(|plan| match plan {
+            LogicalPlan::TableScan(mut scan)
+                if scan
+                    .projected_schema
+                    .field_with_unqualified_name(time)
+                    .is_ok_and(|field| field.data_type() == &millis) =>
+            {
+                scan.filters.push(time_filter.clone());
+                Ok(Transformed::yes(LogicalPlan::TableScan(scan)))
+            }
+            other => Ok(Transformed::no(other)),
+        })?
+        .data;
+    let input = LogicalPlanBuilder::from(input)
+        .filter(time_filter)?
+        .build()?;
+    Ok(LogicalPlan::Extension(Extension {
+        node: Arc::new(
+            datafusion::logical_expr::UserDefinedLogicalNodeCore::with_exprs_and_inputs(
+                source,
+                vec![],
+                vec![input],
+            )?,
+        ),
+    }))
 }
 
 /// `millis` from the Unix epoch, negative included; `None` when [`SystemTime`] cannot represent it.
@@ -1819,6 +2108,58 @@ fn epoch_millis(millis: i64) -> Option<SystemTime> {
     } else {
         UNIX_EPOCH.checked_add(Duration::from_millis(millis as u64))
     }
+}
+
+/// Projects a native rows answer into the layout of an aliased statement: the value column under
+/// `alias`, then `labels` in the order the existing planner reports them, then the time index under
+/// the existing planner's name `time`.
+///
+/// A rows layout is the time index, the value columns, the labels as strings and the metric name
+/// last; the existing planner publishes no metric name for an alias. `None` when the answer's labels
+/// are not exactly `labels`, as a layout with a label missing or added is not the existing one.
+fn aliased_rows(
+    plan: LogicalPlan,
+    alias: &str,
+    labels: &[String],
+    time: &str,
+) -> Result<Option<LogicalPlan>> {
+    let mut columns = plan
+        .schema()
+        .iter()
+        .filter(|(_, field)| field.name() != METRIC_NAME)
+        .map(|(qualifier, field)| Column::from((qualifier, field)));
+    let Some(native_time) = columns.next() else {
+        return Err(DataFusionError::Plan(
+            "a native rows answer has no time index".to_string(),
+        ))
+        .context(DataFusionPlanningSnafu);
+    };
+    let (label_columns, values): (Vec<_>, Vec<_>) =
+        columns.partition(|column| labels.contains(&column.name));
+    // An answer column that is not one of `labels` is a value or a label the existing plan lacks,
+    // so anything but one such column is a layout the existing plan does not report.
+    let [value] = values.as_slice() else {
+        return Ok(None);
+    };
+    let Some(label_columns) = labels
+        .iter()
+        .map(|label| label_columns.iter().find(|column| &column.name == label))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Ok(None);
+    };
+    let projection = std::iter::once(DfExpr::Column(value.clone()).alias(alias))
+        .chain(
+            label_columns
+                .into_iter()
+                .map(|column| DfExpr::Column(column.clone())),
+        )
+        .chain(std::iter::once(DfExpr::Column(native_time).alias(time)));
+    LogicalPlanBuilder::from(plan)
+        .project(projection)
+        .and_then(LogicalPlanBuilder::build)
+        .map(Some)
+        .context(DataFusionPlanningSnafu)
 }
 
 /// Finds a subquery at the statement root, treating parentheses as transparent.
@@ -1880,38 +2221,27 @@ fn free_time_index(time_index: &str, value_names: &[String], tags: &[String]) ->
 /// tags.
 ///
 /// Values are named by [`expression_field_names`]; the layout is
-/// [`segment::fused_output_schema`]'s. Errors with the colliding names when a column name repeats.
+/// [`segment::fused_output_schema`]'s. `None` when a column name repeats: a value is named after
+/// the expression, which can be the time index's or a tag's name, while the existing plan names
+/// its value after the field and answers such a statement.
 fn fused_output_schema(
     expression: &str,
     fields: &[String],
     tags: &[String],
     time_index: &str,
     field_kind: FieldKind,
-) -> Result<DFSchemaRef> {
+) -> Result<Option<DFSchemaRef>> {
     let value_names = expression_field_names(expression, fields);
-    // Detected here because `DFSchema`'s own error does not name the columns.
-    let mut names = Vec::with_capacity(value_names.len() + tags.len() + 1);
-    names.push(time_index.to_string());
-    names.extend(value_names.iter().cloned());
-    names.extend(tags.iter().cloned());
-    let mut occurrences: std::collections::HashMap<&str, usize> =
-        std::collections::HashMap::with_capacity(names.len());
-    for name in &names {
-        *occurrences.entry(name.as_str()).or_default() += 1;
+    let mut names = std::collections::HashSet::with_capacity(value_names.len() + tags.len() + 1);
+    let distinct = std::iter::once(time_index)
+        .chain(value_names.iter().map(String::as_str))
+        .chain(tags.iter().map(String::as_str))
+        .all(|name| names.insert(name));
+    if !distinct {
+        return Ok(None);
     }
-    let mut reported = std::collections::HashSet::new();
-    let duplicates = names
-        .iter()
-        .filter(|name| occurrences[name.as_str()] > 1 && reported.insert(name.as_str()))
-        .map(String::as_str)
-        .collect::<Vec<_>>();
-    ensure!(
-        duplicates.is_empty(),
-        DuplicateOutputColumnsSnafu {
-            names: duplicates.join(", ")
-        }
-    );
     segment::fused_output_schema(&value_names, tags, time_index, field_kind)
+        .map(Some)
         .context(DataFusionPlanningSnafu)
 }
 
@@ -1991,23 +2321,60 @@ fn plan_split_aggregate(
     .context(DataFusionPlanningSnafu)
 }
 
-/// The time-range filter a selector's scan reads, from the bounds its compiled requirement names.
-fn scan_time_filter(start: i64, end: i64, inclusive: bool, time_column: &str) -> DfExpr {
+/// The time-range filter a selector's scan reads, from the millisecond bounds its compiled
+/// requirement names, over a time index stored in `unit`.
+fn scan_time_filter(
+    start: i64,
+    end: i64,
+    inclusive: bool,
+    time_column: &str,
+    unit: ArrowTimeUnit,
+) -> DfExpr {
+    use datafusion::scalar::ScalarValue;
+
     let column = DfExpr::Column(datafusion::common::Column::from_name(time_column));
-    let lower = DfExpr::Literal(
-        datafusion::scalar::ScalarValue::TimestampMillisecond(Some(start), None),
-        None,
-    );
-    let upper = DfExpr::Literal(
-        datafusion::scalar::ScalarValue::TimestampMillisecond(Some(end), None),
-        None,
-    );
-    let lower = if inclusive {
-        column.clone().gt_eq(lower)
-    } else {
-        column.clone().gt(lower)
+    if unit == ArrowTimeUnit::Millisecond {
+        let lower = DfExpr::Literal(ScalarValue::TimestampMillisecond(Some(start), None), None);
+        let upper = DfExpr::Literal(ScalarValue::TimestampMillisecond(Some(end), None), None);
+        let lower = if inclusive {
+            column.clone().gt_eq(lower)
+        } else {
+            column.clone().gt(lower)
+        };
+        return lower.and(column.lt_eq(upper));
+    }
+    // The bounds are on the window time `ceil(s)` the evaluation places a sample at
+    // (`promql::raw_time`): `ceil(s) >= start` holds iff `s > start - 1ms`, `ceil(s) > start` iff
+    // `s > start`, and `ceil(s) <= end` iff `s <= end`. In ticks, `s > l` iff
+    // `tick > floor(l / tick)` and `s <= e` iff `tick <= floor(e / tick)`.
+    let nanos_per_tick: i128 = match unit {
+        ArrowTimeUnit::Second => 1_000_000_000,
+        ArrowTimeUnit::Millisecond => 1_000_000,
+        ArrowTimeUnit::Microsecond => 1_000,
+        ArrowTimeUnit::Nanosecond => 1,
     };
-    lower.and(column.lt_eq(upper))
+    let ticks = |millis: i128| (millis * 1_000_000).div_euclid(nanos_per_tick);
+    let literal = |tick: i64| {
+        let value = match unit {
+            ArrowTimeUnit::Second => ScalarValue::TimestampSecond(Some(tick), None),
+            ArrowTimeUnit::Millisecond => ScalarValue::TimestampMillisecond(Some(tick), None),
+            ArrowTimeUnit::Microsecond => ScalarValue::TimestampMicrosecond(Some(tick), None),
+            ArrowTimeUnit::Nanosecond => ScalarValue::TimestampNanosecond(Some(tick), None),
+        };
+        DfExpr::Literal(value, None)
+    };
+    let lower = ticks(i128::from(start) - i128::from(inclusive));
+    let upper = ticks(i128::from(end));
+    if lower >= i128::from(i64::MAX) || upper < i128::from(i64::MIN) {
+        return datafusion::prelude::lit(false);
+    }
+    let lower = (lower >= i128::from(i64::MIN)).then(|| column.clone().gt(literal(lower as i64)));
+    let upper = (upper <= i128::from(i64::MAX)).then(|| column.lt_eq(literal(upper as i64)));
+    match (lower, upper) {
+        (Some(lower), Some(upper)) => lower.and(upper),
+        (Some(bound), None) | (None, Some(bound)) => bound,
+        (None, None) => datafusion::prelude::lit(true),
+    }
 }
 
 /// Whether any aggregate in `node` consumes histogram samples, wherever it sits in the tree.
@@ -2038,18 +2405,6 @@ fn aggregate_reads_histogram(node: &NativeNode, input_kind: FieldKind) -> bool {
 /// table the compiler and the split bind from.
 fn binds_histogram_state(op: &BoundAggregate) -> bool {
     aggregate_state_binding(op.kind, op.field_kind).is_some_and(|(kind, _)| kind.is_histogram())
-}
-
-/// Whether any aggregate in `node` binds a state that carries a native histogram.
-///
-/// Only the aggregate split carries histogram state across a partition boundary.
-fn binds_histogram_state_anywhere(node: &NativeNode) -> bool {
-    node.any(&|node| {
-        matches!(
-            &node.expr,
-            NativeExpr::Aggregate { op, .. } if binds_histogram_state(op)
-        )
-    })
 }
 
 /// Whether the state a split tree exports is a native histogram's.
@@ -3019,10 +3374,9 @@ mod tests {
 
     /// The value columns are named after the expression, so a tree whose own field is named
     /// `__name__` still publishes that value under the expression's name - the name column is the
-    /// layout's own. A time index of that name collides with it, and the collision is reported
-    /// rather than published as a layout the reader cannot address.
+    /// layout's own. A time index of that name collides with it, which is no layout to publish.
     #[test]
-    fn a_time_index_named_after_the_metric_name_is_reported() {
+    fn a_time_index_named_after_the_metric_name_collides() {
         let sources = [vec!["host".to_string()]];
         // The field is renamed by the expression, so it no longer stands where the name column is.
         let tree = compiled_test_tree_with_fields("x", &[METRIC_NAME]);
@@ -3037,14 +3391,13 @@ mod tests {
                 .map(|field| field.name().as_str())
                 .collect::<Vec<_>>()
         );
-        // A time index of that name collides with the row-name column, and the error names it.
         let tree = compiled_test_tree("x");
-        let error =
+        assert!(
             PromPlanner::fused_root_schema("x", &tree, &sources, METRIC_NAME, FieldKind::Float)
-                .expect_err("a time index named after the metric collides with the name column");
-        let message = error.to_string().to_lowercase();
-        assert!(message.contains("duplicate"), "{message}");
-        assert!(message.contains(METRIC_NAME), "{message}");
+                .unwrap()
+                .is_none(),
+            "a time index named after the metric collides with the name column"
+        );
     }
 
     /// A `__name__` rewrite publishes a name column, canonicalizes the complete runtime label set,
@@ -3227,6 +3580,7 @@ mod tests {
             "ts",
             FieldKind::Float,
         )
+        .unwrap()
         .unwrap();
         assert_eq!(
             vec![
@@ -3281,16 +3635,18 @@ mod tests {
 
     #[test]
     fn millisecond_scan_bounds_preserve_open_closed_and_maximum_edges() {
-        let inclusive = scan_time_filter(0, 10, true, "ts").to_string();
+        let inclusive = scan_time_filter(0, 10, true, "ts", ArrowTimeUnit::Millisecond).to_string();
         assert!(inclusive.contains(">="), "{inclusive}");
         assert!(inclusive.contains("<="), "{inclusive}");
 
-        let exclusive = scan_time_filter(0, 10, false, "ts").to_string();
+        let exclusive =
+            scan_time_filter(0, 10, false, "ts", ArrowTimeUnit::Millisecond).to_string();
         assert!(exclusive.contains("> "), "{exclusive}");
         assert!(!exclusive.contains(">="), "{exclusive}");
         assert!(exclusive.contains("<="), "{exclusive}");
 
-        let maximum = scan_time_filter(i64::MAX, i64::MAX, false, "ts").to_string();
+        let maximum = scan_time_filter(i64::MAX, i64::MAX, false, "ts", ArrowTimeUnit::Millisecond)
+            .to_string();
         assert!(maximum.contains("> "), "{maximum}");
         assert!(!maximum.contains(">="), "{maximum}");
         assert!(maximum.contains("<="), "{maximum}");
