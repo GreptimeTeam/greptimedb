@@ -57,6 +57,12 @@ region statistic without pending tails decodes and encodes as before the flag ex
 cargo nextest run -p common-meta -E 'test(test_has_pending_tails_wire)'
 ```
 
+## Region option fixtures
+
+The [legacy TWCS options](meta/twcs_options/compaction.json) are checked by mito2's
+`test_legacy_twcs_options_default_to_one_group`: an absent per-window group limit
+keeps the previous one-group behavior and encoding.
+
 ## Object store WAL fixtures
 
 Frozen objects of the object store WAL are checked byte for byte by the format tests of

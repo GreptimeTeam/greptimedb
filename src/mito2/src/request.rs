@@ -1390,7 +1390,7 @@ pub(crate) struct IndexBuildStopped {
     pub(crate) file_id: FileId,
 }
 
-/// A local unit event carries only identity, never an input reservation lease.
+/// A batch unit event carries only identity, never an input reservation lease.
 #[derive(Debug)]
 pub(crate) enum CompactionUnitNotification {
     /// A persisted edit or error awaits worker apply or failure acknowledgement.

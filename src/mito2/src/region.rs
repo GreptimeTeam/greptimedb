@@ -1865,23 +1865,68 @@ impl ManifestContext {
         &self,
         action_list: RegionMetaActionList,
     ) -> Result<ManifestVersion> {
-        self.update_manifest_with_state_check(action_list, false, |current_state, region_id| {
-            ensure!(
-                matches!(
-                    current_state,
-                    RegionRoleState::Leader(RegionLeaderState::Writable)
-                        | RegionRoleState::Leader(RegionLeaderState::Editing)
-                        | RegionRoleState::Leader(RegionLeaderState::Downgrading)
-                ),
-                UpdateManifestSnafu {
-                    region_id,
-                    state: current_state,
-                }
-            );
+        self.update_manifest_with_state_check(action_list, false, Self::check_compaction_state)
+            .await
+    }
 
-            Ok(())
-        })
-        .await
+    /// Checks the proposal against the current manifest under the same write lock as
+    /// the ordinary edit checks and commit. Disjoint edits need not share a version.
+    pub(crate) async fn update_manifest_for_remote_compaction(
+        &self,
+        action_list: RegionMetaActionList,
+        check: impl FnOnce(&RegionManifest) -> Result<()>,
+    ) -> Result<ManifestVersion> {
+        let mut manager = self.manifest_manager.write().await;
+        let manifest = self.remote_compaction_manifest(&manager)?;
+        Self::validate_edit_actions(&manifest, &action_list)?;
+        check(&manifest)?;
+        let pending = match self.update_locked(&mut manager, action_list, false).await {
+            Ok(pending) => pending,
+            Err(err) => {
+                // Legacy storage allocates a version before saving the delta. If it
+                // landed but its reply was lost, the next writer could checkpoint a
+                // view missing this edit. A conditional conflict already fenced us.
+                if !manager.is_stopped() && err.may_have_persisted_manifest_update() {
+                    self.fence_for_reload(&mut manager, manifest.metadata.region_id)
+                        .await;
+                }
+                return Err(err);
+            }
+        };
+        Ok(self.unlock_and_fire(manager, pending).await)
+    }
+
+    /// Returns the manifest for a guarded remote publication. Also used to preflight
+    /// the SST hook: do not report files if publication is already known to be invalid.
+    pub(crate) fn remote_compaction_manifest(
+        &self,
+        manager: &RegionManifestManager,
+    ) -> Result<Arc<RegionManifest>> {
+        let manifest = manager.manifest();
+        let region_id = manifest.metadata.region_id;
+        Self::check_compaction_state(self.state.load(), region_id)?;
+        ensure!(
+            !manager.is_stopped() && !self.is_stopped(),
+            RegionStoppedSnafu { region_id }
+        );
+        self.ensure_leader_lease_or_downgrading(region_id)?;
+        self.ensure_commit_deadline(manager)?;
+        Ok(manifest)
+    }
+
+    fn check_compaction_state(state: RegionRoleState, region_id: RegionId) -> Result<()> {
+        ensure!(
+            matches!(
+                state,
+                RegionRoleState::Leader(
+                    RegionLeaderState::Writable
+                        | RegionLeaderState::Editing
+                        | RegionLeaderState::Downgrading
+                )
+            ),
+            UpdateManifestSnafu { region_id, state }
+        );
+        Ok(())
     }
 
     /// Publish against the same truncate boundary and the watermarks used to select inputs.
@@ -2354,15 +2399,19 @@ impl ManifestContext {
         is_staging: bool,
         check_state: impl FnOnce(RegionRoleState, RegionId) -> Result<()>,
     ) -> Result<ManifestVersion> {
-        // Acquires the write lock of the manifest manager.
         let manager = self.manifest_manager.write().await;
-        // Gets current manifest.
         let manifest = manager.manifest();
         // Checks state inside the lock. This is to ensure that we won't update the manifest
         // after `set_readonly_gracefully()` is called.
-        let current_state = self.state.load();
-        check_state(current_state, manifest.metadata.region_id)?;
+        check_state(self.state.load(), manifest.metadata.region_id)?;
+        Self::validate_edit_actions(&manifest, &action_list)?;
+        self.update_and_fire(manager, action_list, is_staging).await
+    }
 
+    fn validate_edit_actions(
+        manifest: &RegionManifest,
+        action_list: &RegionMetaActionList,
+    ) -> Result<()> {
         for action in &action_list.actions {
             // Checks whether the edit is still applicable.
             let RegionMetaAction::Edit(edit) = &action else {
@@ -2434,7 +2483,7 @@ impl ManifestContext {
             }
         }
 
-        self.update_and_fire(manager, action_list, is_staging).await
+        Ok(())
     }
 
     /// Raises the downgrade start time to now, then marks the region downgrading.
