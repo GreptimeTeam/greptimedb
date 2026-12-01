@@ -53,9 +53,9 @@ use common_procedure::{
     Context as ProcedureContext, EventContext, LockKey, Procedure, Status, StringKey,
 };
 use common_telemetry::{debug, error, info};
-use manager::RegionMigrationProcedureGuard;
 pub use manager::{
-    RegionMigrationManagerRef, RegionMigrationProcedureTask, RegionMigrationProcedureTracker,
+    RegionFollowerMigrationProcedureFactory, RegionMigrationManagerRef,
+    RegionMigrationProcedureGuard, RegionMigrationProcedureTask, RegionMigrationProcedureTracker,
     RegionMigrationTriggerReason,
 };
 use serde::{Deserialize, Deserializer, Serialize};

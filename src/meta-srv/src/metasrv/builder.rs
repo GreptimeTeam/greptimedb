@@ -414,19 +414,24 @@ impl MetasrvBuilder {
             (Arc::new(NoopRegionFailureDetectorControl) as _, None as _)
         };
 
+        let migration_plugins = plugins.clone().unwrap_or_default();
+
         // region migration manager
-        let region_migration_manager = Arc::new(RegionMigrationManager::new(
-            procedure_manager.clone(),
-            DefaultContextFactory::new(
-                in_memory.clone(),
-                table_metadata_manager.clone(),
-                memory_region_keeper.clone(),
-                region_failure_detector_controller.clone(),
-                mailbox.clone(),
-                options.grpc.server_addr.clone(),
-                cache_invalidator.clone(),
-            ),
-        ));
+        let region_migration_manager = Arc::new(
+            RegionMigrationManager::new(
+                procedure_manager.clone(),
+                DefaultContextFactory::new(
+                    in_memory.clone(),
+                    table_metadata_manager.clone(),
+                    memory_region_keeper.clone(),
+                    region_failure_detector_controller.clone(),
+                    mailbox.clone(),
+                    options.grpc.server_addr.clone(),
+                    cache_invalidator.clone(),
+                ),
+            )
+            .with_plugins(migration_plugins.clone()),
+        );
         region_migration_manager.try_start()?;
 
         let drain_datanode_manager = Arc::new(DrainDatanodeManager::new(
@@ -721,7 +726,7 @@ impl MetasrvBuilder {
                 enable_telemetry,
             )
             .await,
-            plugins: plugins.unwrap_or_else(Plugins::default),
+            plugins: migration_plugins,
             memory_region_keeper,
             region_migration_manager,
             drain_datanode_manager,
