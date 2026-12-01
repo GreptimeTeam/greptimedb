@@ -146,7 +146,6 @@ async fn test_disjoint_children_publish_from_one_snapshot(#[values(false, true)]
     let env = SchedulerEnv::new().await;
     let a = FileMeta {
         region_id: RegionId::new(1, 2),
-        dedup_marker_trusted: true,
         max_row_group_decoded_size: 4096,
         ..file(0)
     };
@@ -167,7 +166,6 @@ async fn test_disjoint_children_publish_from_one_snapshot(#[values(false, true)]
     // An older executor omits newer metadata, returns inputs in a different
     // order, and can roll one logical output over into several physical SSTs.
     let old_a = FileMeta {
-        dedup_marker_trusted: false,
         max_row_group_decoded_size: 0,
         ..a
     };
