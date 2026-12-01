@@ -63,6 +63,7 @@ use crate::memtable::MemtableId;
 use crate::memtable::bulk::part::BulkPart;
 use crate::metrics::COMPACTION_ELAPSED_TOTAL;
 use crate::region::MitoRegionRef;
+use crate::region::catchup::TakeoverPrepared;
 use crate::region::options::RegionOptions;
 use crate::sst::file::FileMeta;
 use crate::sst::index::{IndexBuildType, ResultMpscSender};
@@ -894,12 +895,13 @@ impl WorkerRequest {
         region_id: RegionId,
         request: RegionCatchupRequest,
         entry_receiver: Option<WalEntryReceiver>,
+        takeover: Option<Result<TakeoverPrepared>>,
     ) -> (WorkerRequest, Receiver<Result<AffectedRows>>) {
         let (sender, receiver) = oneshot::channel();
         let worker_request = WorkerRequest::Ddl(SenderDdlRequest {
             region_id,
             sender: sender.into(),
-            request: DdlRequest::Catchup((request, entry_receiver)),
+            request: DdlRequest::Catchup((request, entry_receiver, takeover)),
         });
         (worker_request, receiver)
     }
@@ -1006,7 +1008,7 @@ impl WorkerRequest {
             RegionRequest::Catchup(v) => WorkerRequest::Ddl(SenderDdlRequest {
                 region_id,
                 sender: sender.into(),
-                request: DdlRequest::Catchup((v, None)),
+                request: DdlRequest::Catchup((v, None, None)),
             }),
             RegionRequest::EnterStaging(v) => WorkerRequest::Ddl(SenderDdlRequest {
                 region_id,
@@ -1145,7 +1147,13 @@ pub(crate) enum DdlRequest {
     Compact(RegionCompactRequest),
     BuildIndex(RegionBuildIndexRequest),
     Truncate(RegionTruncateRequest),
-    Catchup((RegionCatchupRequest, Option<WalEntryReceiver>)),
+    Catchup(
+        (
+            RegionCatchupRequest,
+            Option<WalEntryReceiver>,
+            Option<Result<TakeoverPrepared>>,
+        ),
+    ),
     EnterStaging(EnterStagingRequest),
     ApplyStagingManifest(ApplyStagingManifestRequest),
 }
@@ -1618,6 +1626,8 @@ pub(crate) struct RegionEditResult {
     pub(crate) edit: RegionEdit,
     /// Result from the manifest manager.
     pub(crate) result: std::result::Result<RegionEditOutcome, Arc<Error>>,
+    /// Whether to preload Narthex SST files after applying the edit.
+    pub(crate) preload_sst_cache: bool,
     /// Whether region state need to be set to Writable after handling this request.
     pub(crate) update_region_state: bool,
     /// The region is in staging mode before handling this request.
@@ -1648,6 +1658,9 @@ pub(crate) struct CaughtUpAgain {
     pub(crate) result: Result<MitoRegionRef>,
     /// Whether the catchup promotes the region.
     pub(crate) set_writable: bool,
+    /// What the engine prepared for a takeover, which commits only after its version and while
+    /// the latest lease is its candidate's.
+    pub(crate) takeover: Option<TakeoverPrepared>,
     /// Receives the result of the catchup.
     pub(crate) sender: OptionOutputTx,
 }

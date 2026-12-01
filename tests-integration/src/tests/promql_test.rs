@@ -2318,6 +2318,140 @@ async fn native_result_rows(output: Output) -> Vec<(i64, String, f64)> {
     native_rows(output, Some("host")).await
 }
 
+/// An append-mode table writes one series and timestamp twice - `(a, 1000)` as both `1` and `5` -
+/// and both routes answer `5`: the merge order puts the row written last first, so the raw stream
+/// and the existing plan collapse the tie to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_append_mode_table_answers_like_legacy() {
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_append_mode_e2e",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    execute_all(
+        &instance,
+        "CREATE TABLE native_append (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY(host)) WITH (append_mode = 'true')",
+        QueryContext::arc(),
+    )
+    .await;
+    execute_all(
+        &instance,
+        "INSERT INTO native_append (host, ts, val) VALUES ('a', 1000, 1), ('a', 2000, 2), ('b', 1000, 10)",
+        QueryContext::arc(),
+    )
+    .await;
+    // The second write of `(a, 1000)`, which is the row both routes read there.
+    execute_all(
+        &instance,
+        "INSERT INTO native_append (host, ts, val) VALUES ('a', 1000, 5), ('a', 3000, 3)",
+        QueryContext::arc(),
+    )
+    .await;
+
+    observer.clear();
+    let native = instance
+        .do_query(
+            "TQL EVAL (0, 3, '1s') native_append",
+            native_query_context(true, 4),
+        )
+        .await
+        .remove(0)
+        .unwrap();
+    let native_rows = native_result_rows(native).await;
+    assert!(
+        observer.fused().is_some(),
+        "an append-mode table reaches the fused node"
+    );
+    let legacy_rows = native_result_rows(
+        instance
+            .do_query(
+                "TQL EVAL (0, 3, '1s') native_append",
+                native_query_context(false, 4),
+            )
+            .await
+            .remove(0)
+            .unwrap(),
+    )
+    .await;
+    let expected = vec![
+        // The repeated timestamp reads as the row written last.
+        (1000, "a".to_string(), 5.0),
+        (1000, "b".to_string(), 10.0),
+        (2000, "a".to_string(), 2.0),
+        (2000, "b".to_string(), 10.0),
+        (3000, "a".to_string(), 3.0),
+        (3000, "b".to_string(), 10.0),
+    ];
+    assert_eq!(expected, legacy_rows, "the existing plan's append answer");
+    assert_eq!(native_rows, legacy_rows, "the fused answer");
+
+    observer.clear();
+    let native_sum = native_scalar_rows(
+        instance
+            .do_query(
+                "TQL EVAL (0, 3, '1s') sum(native_append)",
+                native_query_context(true, 4),
+            )
+            .await
+            .remove(0)
+            .unwrap(),
+    )
+    .await;
+    assert!(
+        observer.fused().is_some(),
+        "the aggregate runs on the fused node"
+    );
+    let legacy_sum = native_scalar_rows(
+        instance
+            .do_query(
+                "TQL EVAL (0, 3, '1s') sum(native_append)",
+                native_query_context(false, 4),
+            )
+            .await
+            .remove(0)
+            .unwrap(),
+    )
+    .await;
+    // 5 + 10 at 1s, 2 + 10 at 2s, 3 + 10 at 3s: one sample per series and instant, the tie included.
+    assert_eq!(
+        vec![(1000, 15.0), (2000, 12.0), (3000, 13.0)],
+        legacy_sum,
+        "the existing plan's append sum"
+    );
+    assert_eq!(native_sum, legacy_sum, "the fused sum");
+
+    observer.clear();
+    let native_rate = native_result_rows(
+        instance
+            .do_query(
+                "TQL EVAL (0, 3, '1s') rate(native_append[5m])",
+                native_query_context(true, 4),
+            )
+            .await
+            .remove(0)
+            .unwrap(),
+    )
+    .await;
+    assert!(
+        observer.fused().is_some(),
+        "the range function runs on the fused node"
+    );
+    let legacy_rate = native_result_rows(
+        instance
+            .do_query(
+                "TQL EVAL (0, 3, '1s') rate(native_append[5m])",
+                native_query_context(false, 4),
+            )
+            .await
+            .remove(0)
+            .unwrap(),
+    )
+    .await;
+    assert!(!legacy_rate.is_empty(), "the range answers samples");
+    assert_eq!(native_rate, legacy_rate, "the fused rate");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn native_promql_clamp_aggregates_execute_on_native_segments() {
     common_telemetry::init_default_ut_logging();
@@ -13350,10 +13484,10 @@ async fn native_promql_ranks_a_value_field_grouping_as_one_group() {
 
 /// A selection answers natively, and the shape it cannot answer reports Prometheus's own error.
 ///
-/// `limitk` keeps the first `k` series of each group in input order, and Prometheus leaves which
-/// series those are to the engine: a query that selects some of a series set may keep any subset,
-/// so a route that hands its input over in a different order still answers correctly. What the
-/// native route must not do is keep the statement from being answered at all.
+/// `limitk` keeps the `k` series of each group that rank first by the hash of their labels, so a
+/// route that hands its input over in a different order keeps the same ones. Prometheus leaves
+/// which series those are to the engine, so any subset is a correct answer. What the native route
+/// must not do is keep the statement from being answered at all.
 ///
 /// That is what the earlier version of this test pinned, and it was wrong: the existing planner has
 /// no kernel for `limitk`, so "the plan this statement already had" was an error, and holding the
@@ -13363,11 +13497,11 @@ async fn native_promql_ranks_a_value_field_grouping_as_one_group() {
 /// Two shapes are checked. The wrapper case is the one that can be answered *incorrectly*: with
 /// `vector(scalar(...))` on the left, `on()` matches the right side's two series against one
 /// label set on the left, and Prometheus refuses that as many-to-many. The route must report that
-/// refusal, not pick a side silently. The plain case selects from a one-series input, so the
-/// first-k rule has one answer and the test can name it; a two-series input would leave the pick to
-/// the engine, which is exactly the freedom Prometheus grants.
+/// refusal, not pick a side silently. The plain case selects from a one-series input, so the k-th
+/// member has one answer and the test can name it; over a two-series input the label hash decides
+/// it instead.
 #[tokio::test(flavor = "multi_thread")]
-async fn native_promql_answers_a_selection_that_depends_on_input_order() {
+async fn native_promql_answers_a_ranked_selection() {
     common_telemetry::init_default_ut_logging();
     let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
         "native_promql_limitk_order",
@@ -13433,7 +13567,7 @@ async fn native_promql_answers_a_selection_that_depends_on_input_order() {
         "{query}: {error}"
     );
 
-    // One candidate, so the first-`k` rule keeps it and the answer is the series itself.
+    // One candidate, so the rule keeps it and the answer is the series itself.
     let query = "limitk(1, native_order_only)";
     let sql = format!("TQL EVAL (0, 0, '1s') {query}");
     observer.clear();
@@ -13444,6 +13578,74 @@ async fn native_promql_answers_a_selection_that_depends_on_input_order() {
         "{query}: the route answers it natively"
     );
     assert_eq!(rows, vec![(0, "a".to_string(), 8.0)], "{query}");
+}
+
+/// A `limitk` over more than one input answers natively, keeping `k` series the data holds.
+///
+/// A node over more than one input reads its inputs in the order the gather finishes them, and
+/// `limitk` picks its members by the hash of their labels, so that order does not change them.
+/// Which two of the three hosts the hash ranks first is not asserted, and the answer is not
+/// compared against the plan's: that choice is the engine's.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_answers_a_limitk_over_more_than_one_input() {
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_limitk_multi_input",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    execute_all(
+        &instance,
+        r#"CREATE TABLE native_limitk_phy (
+            ts TIMESTAMP TIME INDEX,
+            val DOUBLE
+        ) ENGINE=metric WITH ("physical_metric_table" = "true");
+        CREATE TABLE native_limitk_left (
+            host STRING,
+            ts TIMESTAMP TIME INDEX,
+            val DOUBLE,
+            PRIMARY KEY (host)
+        ) ENGINE=metric WITH ("on_physical_table" = 'native_limitk_phy');
+        CREATE TABLE native_limitk_right (
+            host STRING,
+            ts TIMESTAMP TIME INDEX,
+            val DOUBLE,
+            PRIMARY KEY (host)
+        ) ENGINE=metric WITH ("on_physical_table" = 'native_limitk_phy');
+        INSERT INTO native_limitk_left (host, ts, val) VALUES ('a', 0, 2), ('b', 0, 4), ('c', 0, 6);
+        INSERT INTO native_limitk_right (host, ts, val) VALUES ('a', 0, 8), ('b', 0, 8), ('c', 0, 8);"#,
+        QueryContext::arc(),
+    )
+    .await;
+
+    // The ranking reads the sum of two tables, so the tree holds two inputs and the `limitk` above
+    // them ranks the group they form. It answers natively: the existing planner has no kernel for
+    // `limitk`, so a refusal would be an error rather than a plan it already had.
+    let query = "limitk(2, native_limitk_left + on(host) native_limitk_right)";
+    let sql = format!("TQL EVAL (0, 0, '1s') {query}");
+    observer.clear();
+    // Reading the answer is the "no error" assertion: `native_tql_output` unwraps the output.
+    let rows = native_result_rows(native_tql_output(&instance, &sql, true).await).await;
+    assert_eq!(
+        observer.take().name(),
+        "FusedSeriesExec",
+        "{query}: the route answers it natively"
+    );
+    assert_eq!(
+        rows.len(),
+        2,
+        "{query}: `limitk` keeps `k` series, not the whole input: {rows:?}"
+    );
+    // Every series it answers is one the unranked sum holds, computed without the ranking over it.
+    let unranked = "TQL EVAL (0, 0, '1s') native_limitk_left + on(host) native_limitk_right";
+    let all = native_result_rows(native_tql_output(&instance, unranked, true).await).await;
+    assert_eq!(all.len(), 3, "`{unranked}`: every host holds a sample");
+    for row in &rows {
+        assert!(
+            all.contains(row),
+            "{query}: {row:?} is not a series the data holds: {all:?}"
+        );
+    }
 }
 
 /// A tree the native runtime cannot execute keeps the existing plan, rather than failing the

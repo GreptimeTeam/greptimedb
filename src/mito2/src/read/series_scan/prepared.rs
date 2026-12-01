@@ -200,6 +200,7 @@ fn series_read_request(schema: &Schema, conjuncts: &[&Expr]) -> (SeriesReadReque
         ..Default::default()
     };
     let mut accepted = Vec::with_capacity(conjuncts.len());
+    let mut predicates = Vec::new();
     for expr in conjuncts {
         let Some(filter) = SimpleFilterEvaluator::try_new_with_column_type(expr, &|name| {
             schema
@@ -225,9 +226,11 @@ fn series_read_request(schema: &Schema, conjuncts: &[&Expr]) -> (SeriesReadReque
             // Keep all equality filters, including contradictory ones, for exact evaluation.
             request.table_id = Some(table_id);
         }
+        predicates.push((*expr).clone());
         request.filters.push(filter);
         accepted.push(true);
     }
+    request.filter_exprs = predicates.into();
     (request, accepted)
 }
 
@@ -269,7 +272,7 @@ pub(crate) struct ColumnarPreparedSource {
     reservation: Arc<MemoryReservation>,
 }
 
-/// Only native index readers carry a coverage window. A failed index read can
+/// Only Narthex index readers carry a coverage window. A failed index read can
 /// schedule discovery from the corresponding pinned samples once per scan.
 #[derive(Default)]
 pub(crate) struct SeriesDiscovery {
@@ -852,6 +855,10 @@ impl PreparedSeriesSource for ColumnarPreparedSource {
             self.metrics.clone(),
             self.raw.predicates.clone(),
             SeriesOrdering::KeyThenTime,
+            // The narthex preparation already collapsed an append-mode tie, and a sidecar
+            // preparation is served without that step, so the raw stream repeats the collapse
+            // for whichever source answered.
+            self.context.input.append_mode,
         );
         if self.sample_schema.is_none() {
             return Ok(stream);

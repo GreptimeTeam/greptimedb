@@ -1449,8 +1449,7 @@ impl VectorRuntime {
                 return Err(error);
             }
         };
-        // `limitk` keeps series in input order, as Prometheus does; pieces of one label set are one
-        // series there, so they are merged first.
+        // Pieces of one label set are one series to `limitk`, so they are merged first.
         let assembled = if self.merge_input {
             let rows = assembled.iter().map(|series| series.time.len()).sum();
             buffer.grow(merge_workspace_bytes(
