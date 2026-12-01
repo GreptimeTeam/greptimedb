@@ -13941,14 +13941,15 @@ async fn native_promql_binary_inside_scalar_and_quantile() {
     );
 }
 
-/// Enabling query fallback — by the engine option or by the per-request `query_fallback` hint — must
-/// keep an otherwise fusible query on the existing plan without changing its answer.
+/// Enabling query fallback — by the engine option or by the per-request `query_fallback` hint —
+/// leaves an otherwise fusible query on the native route, and its answer unchanged.
 #[tokio::test(flavor = "multi_thread")]
 async fn native_promql_fallback_options_keep_expected_answer() {
     common_telemetry::init_default_ut_logging();
     const TABLE: &str = "native_fallback_control";
-    // One eligible selector, so only the fallback settings decide the route. `sum_over_time` is
-    // exact over the two samples in the window: 10 + 30 for `a`, 10 + 70 for `b`.
+    // One eligible selector, so the route this query takes is the one the request asks for.
+    // `sum_over_time` is exact over the two samples in the window: 10 + 30 for `a`, 10 + 70 for
+    // `b`.
     let query = format!("sum_over_time({TABLE}[2m])");
     let expected = vec![
         (120_000, "a".to_string(), 40.0),
@@ -13989,20 +13990,11 @@ async fn native_promql_fallback_options_keep_expected_answer() {
                 rows, expected,
                 "{tag} {route}: the answer must not depend on the fallback settings"
             );
-            if allow_query_fallback || route == "fallback-hint" {
-                // A fallback rewrites every table scan into `MergeScan`, which the fused node
-                // cannot read, so a query allowed to fall back keeps the existing plan.
-                assert!(
-                    observer.fused().is_none(),
-                    "{tag} {route}: enabling the fallback must keep the existing plan"
-                );
-            } else {
-                assert_eq!(
-                    observer.take().name(),
-                    "FusedSeriesExec",
-                    "{tag} {route}: with no fallback enabled this query must be fused"
-                );
-            }
+            assert_eq!(
+                observer.take().name(),
+                "FusedSeriesExec",
+                "{tag} {route}: the fallback option does not decide the route"
+            );
         }
     }
 }

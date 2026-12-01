@@ -5015,6 +5015,75 @@ async fn native_decline_reason(query: &str, table_provider: DfTableSourceProvide
     decline_reason(&error).to_string()
 }
 
+/// A statement shell no parser builds, standing for an extension this planner does not know.
+#[derive(Debug)]
+struct ForeignExtension(parser::Expr);
+
+impl promql_parser::parser::ast::ExtensionExpr for ForeignExtension {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn name(&self) -> &str {
+        "FOREIGN"
+    }
+
+    fn value_type(&self) -> promql_parser::parser::value::ValueType {
+        self.0.value_type()
+    }
+
+    fn children(&self) -> &[parser::Expr] {
+        std::slice::from_ref(&self.0)
+    }
+
+    fn with_new_children(
+        &self,
+        children: Vec<parser::Expr>,
+    ) -> Arc<dyn promql_parser::parser::ast::ExtensionExpr> {
+        Arc::new(Self(
+            children
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| self.0.clone()),
+        ))
+    }
+}
+
+/// A statement shell this planner does not know is refused by name when the route is asked for,
+/// and keeps the plan the existing route builds when it is not.
+#[tokio::test]
+async fn native_fused_refuses_an_unknown_statement_extension() {
+    let mut stmt = build_eval_stmt("time()");
+    let inner = stmt.expr.clone();
+    stmt.expr = parser::Expr::Extension(promql_parser::parser::ast::Extension {
+        expr: Arc::new(ForeignExtension(inner)),
+    });
+    let error = PromPlanner::stmt_to_plan_with_annotations(
+        native_mixed_kind_provider().await,
+        &stmt,
+        &build_query_engine_state(),
+        None,
+        true,
+    )
+    .await
+    .expect_err("the native route answered an extension it does not know");
+    assert_eq!("unsupported_statement_extension", decline_reason(&error));
+
+    let plan = PromPlanner::stmt_to_plan_with_annotations(
+        native_mixed_kind_provider().await,
+        &stmt,
+        &build_query_engine_state(),
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(plan, LogicalPlan::EmptyRelation(_)),
+        "a route that was never asked for keeps the existing plan: {plan:?}"
+    );
+}
+
 /// A value field the raw-series readers cannot serve is refused, whatever the shape.
 ///
 /// The route admits two kinds: a `Float64`, which every reader serves, and the canonical native

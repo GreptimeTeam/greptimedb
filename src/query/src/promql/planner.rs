@@ -2604,6 +2604,20 @@ impl PromPlanner {
         // let promql_parser::parser::ast::Extension { expr } = ext_expr;
         let expr = &ext_expr.expr;
         let children = expr.children();
+        if self.native_fused
+            && !matches!(
+                expr.name(),
+                ANALYZE_NODE_NAME
+                    | ANALYZE_VERBOSE_NODE_NAME
+                    | EXPLAIN_NODE_NAME
+                    | EXPLAIN_VERBOSE_NODE_NAME
+                    | ALIAS_NODE_NAME
+            )
+        {
+            return Err(native::declined_statement(
+                "unsupported_statement_extension",
+            ));
+        }
         let native_plan = match expr.name() {
             ANALYZE_NODE_NAME
             | ANALYZE_VERBOSE_NODE_NAME

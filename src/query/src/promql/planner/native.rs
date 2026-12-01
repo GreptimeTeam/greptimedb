@@ -54,7 +54,7 @@ use promql::extension_plan::{
     matching_operands_drop_key,
 };
 use promql::native::plan::{
-    AggregateKind, BoundAggregate, BoundInput, NativeExpr, NativeNode, NativeTree, NativeType,
+    BoundAggregate, BoundInput, NativeExpr, NativeNode, NativeTree, NativeType,
     aggregate_state_binding, binary_output_field_kind, fused_output_tags, native_tree_supported,
     uniform_field_kind,
 };
@@ -257,6 +257,20 @@ fn declined<T>(reason: &'static str) -> Option<T> {
 /// Takes the cause the last refusal recorded, if it recorded one.
 fn take_native_decline() -> Option<&'static str> {
     NATIVE_DECLINE.with(|record| record.replace(None))
+}
+
+/// The refusal of a statement the route was offered and cannot plan, reported with `reason`.
+pub(super) fn declined_statement(reason: &'static str) -> crate::promql::error::Error {
+    debug!("Native PromQL route declined this expression ({reason})");
+    crate::metrics::NATIVE_PROMQL_DECLINED_TOTAL
+        .with_label_values(&[reason])
+        .inc();
+    #[cfg(test)]
+    REPORTED_DECLINE.with(|reported| reported.set(Some(reason)));
+    NativeDeclinedSnafu {
+        reason: reason.to_string(),
+    }
+    .build()
 }
 
 /// Clears the attempt count and answers how many attempts this thread made since the last call.
@@ -1643,14 +1657,6 @@ impl PromPlanner {
         } else {
             None
         };
-        // A tree over several inputs folds every partition in one node above them, histograms
-        // included. The kind entering each aggregate decides, not the root's shape: `sum(h) * 2` has
-        // a binary root.
-        if let Some(kind @ FieldKind::Histogram) = statement_kind
-            && aggregate_reads_histogram(root, kind)
-        {
-            return Ok(declined("histogram_aggregate_needs_state_this_route_lacks"));
-        }
         // A tree over more than one input reads its inputs' partitions in the order they became
         // ready, which decides nothing: `limitk` picks its members by the hash of their labels, so
         // a group gathered in any order keeps the same ones. No other operation is left to that
@@ -2396,30 +2402,6 @@ fn scan_time_filter(
     }
 }
 
-/// Whether any aggregate in `node` consumes histogram samples, wherever it sits in the tree.
-///
-/// Only `sum` and `avg` fold a histogram payload; they are admitted when they bind histogram state.
-/// An input whose kind cannot be named (e.g. through a canonical merge or a set operation) counts
-/// as a histogram.
-fn aggregate_reads_histogram(node: &NativeNode, input_kind: FieldKind) -> bool {
-    // `count` and `group` count a histogram as one sample; `min`, `max`, `stddev`, `stdvar` and
-    // `quantile` skip it as Prometheus does (legacy: `create_native_histogram_aggregate_expr`).
-    // `sum` and `avg` fold the payload only when they bind histogram state. A kind the walk cannot
-    // name, such as a set operation whose sides disagree, is refused.
-    node.any(&|node| {
-        matches!(
-            &node.expr,
-            NativeExpr::Aggregate { input, op }
-                if matches!(op.kind, AggregateKind::Sum | AggregateKind::Avg)
-                    && !matches!(
-                        input.output_field_kind(Some(input_kind)),
-                        Some(FieldKind::Float)
-                    )
-                    && !binds_histogram_state(op)
-        )
-    })
-}
-
 /// Whether this aggregate's state carries a native histogram, per [`aggregate_state_binding`], the
 /// table the compiler and the split bind from.
 fn binds_histogram_state(op: &BoundAggregate) -> bool {
@@ -2730,9 +2712,9 @@ mod tests {
 
     use super::{
         ArrowDataType, FieldKind, METRIC_NAME, NATIVE_PROMQL_EXTENSION_KEY, NativeType,
-        PromPlanner, aggregate_reads_histogram, collect_selectors_with_set_operations,
-        fused_output_schema, independent_scan_pair, native_promql_requested,
-        native_promql_resolved, native_raw_plan_bounds_region_reads, scan_time_filter,
+        PromPlanner, collect_selectors_with_set_operations, fused_output_schema,
+        independent_scan_pair, native_promql_requested, native_promql_resolved,
+        native_raw_plan_bounds_region_reads, scan_time_filter,
     };
 
     /// The switch resolves from the two sources planning reads: what the query states (a request
@@ -2824,14 +2806,6 @@ mod tests {
         )
         .unwrap()
         .tree
-    }
-
-    #[test]
-    fn aggregate_histogram_walk_descends_through_scalar_vector_wrappers() {
-        let tree = compiled_test_tree("scalar(vector(scalar(sum(some_metric))))");
-        assert_eq!(input_sources(tree.root()), vec![0]);
-        assert!(aggregate_reads_histogram(tree.root(), FieldKind::Histogram));
-        assert!(!aggregate_reads_histogram(tree.root(), FieldKind::Float));
     }
 
     fn input_sources(root: &NativeNode) -> Vec<usize> {
