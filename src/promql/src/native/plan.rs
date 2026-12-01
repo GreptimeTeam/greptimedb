@@ -1579,11 +1579,6 @@ pub fn reads_across_series(node: &NativeNode) -> bool {
     }
 }
 
-/// The evaluated vector a [`NativeExpr::Merge`] child hands over, or `None` if it is not one.
-fn merge_shape_supported(node: &NativeNode) -> Option<(&Arc<SeriesSchema>, &Arc<EvalGrid>)> {
-    evaluated_vector(&node.output)
-}
-
 /// A validated bound evaluation tree. It carries no run-time state, so one tree serves every
 /// partition.
 #[derive(Clone, Debug, serde::Serialize, PartialEq, Eq, Hash)]
@@ -1921,12 +1916,7 @@ impl NativeNode {
             }
             NativeExpr::Merge { input } => {
                 input.validate()?;
-                let Some((_, input_grid)) = merge_shape_supported(input) else {
-                    return Err(invalid(&format!(
-                        "a merge consumes an evaluated vector, not {}",
-                        input.output.describe()
-                    )));
-                };
+                let (_, input_grid) = ensure_evaluated(&input.output, "a merge")?;
                 ensure_vector_of(self, input, input_grid, "a merge")?;
             }
             NativeExpr::Window { input, op } => {
@@ -2011,7 +2001,7 @@ impl NativeNode {
                     input_grid,
                     "a topk parameter",
                 )?;
-                ensure_vector_of(self, input, input_grid, "a vector operation")?;
+                ensure_vector_of(self, input, input_grid, "a parameterized topk")?;
             }
             NativeExpr::ParameterizedHistogram {
                 input,
@@ -2033,7 +2023,7 @@ impl NativeNode {
                 }
                 let (_, input_grid) = ensure_evaluated(&input.output, "a parameterized histogram")?;
                 ensure_scalar_parameters(parameters, input_grid, "a histogram parameter")?;
-                ensure_vector_of(self, input, input_grid, "a vector operation")?;
+                ensure_vector_of(self, input, input_grid, "a parameterized histogram")?;
             }
             NativeExpr::Vector { input, .. } => {
                 input.validate()?;
@@ -2119,7 +2109,8 @@ impl NativeNode {
                         "a parameterized aggregate at a stage other than `Complete`",
                     ));
                 }
-                let (_, input_grid) = ensure_evaluated(&input.output, "a complete aggregate")?;
+                let (_, input_grid) =
+                    ensure_evaluated(&input.output, "a parameterized complete aggregate")?;
                 ensure_scalar_parameters(
                     std::slice::from_ref(parameter.as_ref()),
                     input_grid,
