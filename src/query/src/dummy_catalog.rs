@@ -1266,7 +1266,7 @@ mod tests {
         let high = slice_expr(50, 100);
         let query_ctx = opted_in_sequence_range_context(
             format!(
-                r#"{{"{}":{{"version":3,"shards":[{{"expr":{},"seq":10,"until":20}},{{"expr":{},"seq":30,"until":45}}]}}}}"#,
+                r#"{{"{}":{{"version":2,"shards":[{{"expr":{},"seq":10,"until":20}},{{"expr":{},"seq":30,"until":45}}]}}}}"#,
                 region_id.as_u64(),
                 serde_json::to_string(&low).unwrap(),
                 serde_json::to_string(&high).unwrap()
@@ -1302,7 +1302,7 @@ mod tests {
         let low = slice_expr(0, 50);
         let query_ctx = opted_in_sequence_range_context(
             format!(
-                r#"{{"{}":{{"version":3,"shards":[{{"expr":null,"seq":5,"until":50}}]}},"{}":{{"version":3,"shards":[{{"expr":{},"seq":2,"until":900}}]}}}}"#,
+                r#"{{"{}":{{"version":2,"shards":[{{"expr":null,"seq":5,"until":50}}]}},"{}":{{"version":2,"shards":[{{"expr":{},"seq":2,"until":900}}]}}}}"#,
                 region_id.as_u64(),
                 foreign_region_id.as_u64(),
                 serde_json::to_string(&low).unwrap()
@@ -1358,7 +1358,7 @@ mod tests {
     fn test_scan_request_from_sequence_range_context_refuses_an_aliased_creator() {
         let region_id = test_region_id();
         let foreign_region_id = RegionId::new(region_id.table_id(), 2);
-        let bounded = r#"{"version":3,"shards":[{"expr":null,"seq":2,"until":9}]}"#;
+        let bounded = r#"{"version":2,"shards":[{"expr":null,"seq":2,"until":9}]}"#;
 
         for after_seqs in [
             format!(
@@ -1470,7 +1470,7 @@ mod tests {
     fn test_scan_request_from_sequence_range_context_keeps_sink_scans_plain() {
         let region_id = test_region_id();
         let pieces = format!(
-            r#"{{"{}":{{"version":3,"shards":[{{"expr":null,"seq":10,"until":20}}]}}}}"#,
+            r#"{{"{}":{{"version":2,"shards":[{{"expr":null,"seq":10,"until":20}}]}}}}"#,
             region_id.as_u64()
         );
 
@@ -1508,7 +1508,7 @@ mod tests {
         let region_id = test_region_id();
         let query_ctx = opted_in_sequence_range_context(
             format!(
-                r#"{{"{}":{{"version":3,"shards":[{{"expr":null,"seq":10,"until":9}}]}}}}"#,
+                r#"{{"{}":{{"version":2,"shards":[{{"expr":null,"seq":10,"until":9}}]}}}}"#,
                 region_id.as_u64()
             ),
             &[(region_id, 60)],
@@ -1527,7 +1527,7 @@ mod tests {
         let region_id = test_region_id();
         let query_ctx = opted_in_sequence_range_context(
             format!(
-                r#"{{"{}":{{"version":3,"shards":[{{"expr":null,"seq":10,"upper":20}}]}}}}"#,
+                r#"{{"{}":{{"version":2,"shards":[{{"expr":null,"seq":10,"upper":20}}]}}}}"#,
                 region_id.as_u64()
             ),
             &[(region_id, 60)],
@@ -1574,7 +1574,7 @@ mod tests {
                 (
                     FLOW_INCREMENTAL_AFTER_SEQS.to_string(),
                     format!(
-                        r#"{{"{}":{{"version":3,"shards":[{{"expr":null,"seq":10,"until":20}}]}}}}"#,
+                        r#"{{"{}":{{"version":2,"shards":[{{"expr":null,"seq":10,"until":20}}]}}}}"#,
                         region_id.as_u64()
                     ),
                 ),
@@ -1603,7 +1603,7 @@ mod tests {
                 (
                     FLOW_INCREMENTAL_AFTER_SEQS.to_string(),
                     format!(
-                        r#"{{"{}":{{"version":3,"shards":[{{"expr":null,"seq":10,"until":20}}]}}}}"#,
+                        r#"{{"{}":{{"version":2,"shards":[{{"expr":null,"seq":10,"until":20}}]}}}}"#,
                         region_id.as_u64()
                     ),
                 ),
@@ -1643,7 +1643,7 @@ mod tests {
         let region_id = test_region_id();
         let query_ctx = opted_in_sequence_range_context(
             format!(
-                r#"{{"{}":{{"version":3,"shards":[{{"expr":null,"seq":10,"until":20,"until":60}}]}}}}"#,
+                r#"{{"{}":{{"version":2,"shards":[{{"expr":null,"seq":10,"until":20,"until":60}}]}}}}"#,
                 region_id.as_u64()
             ),
             &[(region_id, 60)],
@@ -1663,7 +1663,7 @@ mod tests {
         let low = slice_expr(0, 50);
         let query_ctx = opted_in_sequence_range_context(
             format!(
-                r#"{{"{}":{{"version":3,"shards":[{{"expr":{},"seq":10,"until":20}}]}}}}"#,
+                r#"{{"{}":{{"version":2,"shards":[{{"expr":{},"seq":10,"until":20}}]}}}}"#,
                 region_id.as_u64(),
                 serde_json::to_string(&low).unwrap()
             ),

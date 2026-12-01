@@ -474,14 +474,6 @@ fn should_collect_region_watermark(
 /// Version marker of the expression-keyed cursor form. A reader refuses a version it does not
 /// know.
 const CURSOR_SHARD_VERSION: u64 = 2;
-/// The version that states an upper bound ([`CursorShard::until`]).
-///
-/// A reader that only knows [`CURSOR_SHARD_VERSION`] decodes by the marker and ignores the keys
-/// it does not know, so a bound stated under that version would be dropped without a word and
-/// the read would degrade into the unbounded one the bound exists to prevent. Only a version
-/// such a reader *refuses* can carry a bound, which is why [`CURSOR_SHARD_VERSION`] states none
-/// and is refused here when it tries.
-const CURSOR_SHARD_VERSION_BOUNDED: u64 = 3;
 
 /// The two shapes [`FLOW_INCREMENTAL_AFTER_SEQS`] has taken, kept apart so that a region-level
 /// number is never mistaken for a piece cursor (or the reverse).
@@ -497,17 +489,18 @@ enum ParsedCursors {
 /// * region-keyed: `{"<region_id>": seq}` — one cursor for the region's complete value domain
 ///   ([`CursorShard::whole_domain`]). This is what a producer that only knows a region-level
 ///   cursor states, and it means exactly what it always meant;
-/// * expression-keyed: `{"<region_id>": {"version": 2 | 3, "shards": [{"expr": "<partition expr
+/// * expression-keyed: `{"<region_id>": {"version": 2, "shards": [{"expr": "<partition expr
 ///   json>" | null, "seq": seq, "until": seq?}, ...]}}` — one cursor piece per partition
-///   expression of that region, `null` selecting the region's complete value domain.
+///   expression of that region, `null` selecting the region's complete value domain. `until` is
+///   optional, and an absent key and an explicit `null` both state no upper bound.
 ///
 /// A payload that states any region piece by piece is read as piece cursors for all of them, so
 /// no stated expression or bound can be dropped on the way to a scan.
 ///
 /// A missing or unknown `version`, an unknown or repeated field, a repeated region or piece, a
-/// non-expression `expr`, a bound below its own cursor, and a bound under
-/// [`CURSOR_SHARD_VERSION`] are refused: each would otherwise silently change which rows the
-/// read delivers. A key that spells an id already stated is a repeated region, not a new one.
+/// non-expression `expr`, and a bound below its own cursor are refused: each would otherwise
+/// silently change which rows the read delivers. A key that spells an id already stated is a
+/// repeated region, not a new one.
 fn parse_incremental_after_seqs(value: &str) -> Result<ParsedCursors> {
     let wire = serde_json::from_str::<UniqueRegions>(value).map_err(|e| {
         invalid_query_context_extension(format!(
@@ -663,6 +656,7 @@ struct WireCursorPiece {
     seq: WireSeq,
     /// Inclusive upper bound of the piece's delta. An absent key and an explicit `null` both
     /// state no bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     until: Option<WireSeq>,
 }
 
@@ -728,19 +722,11 @@ impl WireSeq {
 
 /// Checks the version of one region's value and turns its pieces into cursor pieces.
 fn piece_cursors(region_id: u64, wire: WirePieceCursors) -> Result<Vec<CursorShard>> {
-    match wire.version {
-        CURSOR_SHARD_VERSION | CURSOR_SHARD_VERSION_BOUNDED => {}
-        version => {
-            return Err(invalid_query_context_extension(format!(
-                "Unsupported cursor version {} in {} for region {}: this build reads versions {} \
-                 and {}",
-                version,
-                FLOW_INCREMENTAL_AFTER_SEQS,
-                region_id,
-                CURSOR_SHARD_VERSION,
-                CURSOR_SHARD_VERSION_BOUNDED
-            )));
-        }
+    if wire.version != CURSOR_SHARD_VERSION {
+        return Err(invalid_query_context_extension(format!(
+            "Unsupported cursor version {} in {} for region {}: this build reads version {}",
+            wire.version, FLOW_INCREMENTAL_AFTER_SEQS, region_id, CURSOR_SHARD_VERSION
+        )));
     }
     if wire.shards.is_empty() {
         return Err(invalid_query_context_extension(format!(
@@ -755,18 +741,6 @@ fn piece_cursors(region_id: u64, wire: WirePieceCursors) -> Result<Vec<CursorSha
         let until = match piece.until {
             Some(until) => {
                 let until = until.value(region_id)?;
-                if wire.version == CURSOR_SHARD_VERSION {
-                    return Err(invalid_query_context_extension(format!(
-                        "Cursor version {} states no upper bound in {} for region {}: a reader \
-                         that knows only version {} ignores the bound, so state it under version \
-                         {}",
-                        CURSOR_SHARD_VERSION,
-                        FLOW_INCREMENTAL_AFTER_SEQS,
-                        region_id,
-                        CURSOR_SHARD_VERSION,
-                        CURSOR_SHARD_VERSION_BOUNDED
-                    )));
-                }
                 if until < seq {
                     return Err(invalid_query_context_extension(format!(
                         "Invalid cursor piece in {} for region {}: upper bound {} sits below its \
@@ -1232,7 +1206,7 @@ mod flow_extension_tests {
         let low = slice_expr(0, 50);
         let high = slice_expr(50, 100);
         let value = format!(
-            r#"{{"7":{{"version":3,"shards":[{{"expr":{},"seq":10,"until":20}},{{"expr":{},"seq":30,"until":45}},{{"expr":null,"seq":4}}]}}}}"#,
+            r#"{{"7":{{"version":2,"shards":[{{"expr":{},"seq":10,"until":20}},{{"expr":{},"seq":30,"until":45}},{{"expr":null,"seq":4}}]}}}}"#,
             serde_json::to_string(&low).unwrap(),
             serde_json::to_string(&high).unwrap()
         );
@@ -1269,55 +1243,28 @@ mod flow_extension_tests {
     }
 
     /// A payload written before the bound existed states no `until` and keeps decoding as the
-    /// unbounded pieces it always stated.
+    /// unbounded pieces it always stated; an explicit `null` states the same.
     #[test]
     fn test_parse_flow_extensions_after_seqs_v2_without_a_bound_still_reads() {
         let low = slice_expr(0, 50);
-        let parsed = parse_after_seqs(&format!(
-            r#"{{"7":{{"version":2,"shards":[{{"expr":{},"seq":10}},{{"expr":null,"seq":4}}]}}}}"#,
-            serde_json::to_string(&low).unwrap()
-        ))
-        .unwrap();
+        let expected = Some(HashMap::from([(
+            7,
+            vec![
+                CursorShard::new(Some(low.clone()), 10),
+                CursorShard::whole_domain(4),
+            ],
+        )]));
 
-        assert_eq!(
-            parsed.incremental_after_shards,
-            Some(HashMap::from([(
-                7,
-                vec![
-                    CursorShard::new(Some(low), 10),
-                    CursorShard::whole_domain(4)
-                ]
-            )]))
-        );
-    }
+        for (case, until) in [("absent", ""), ("null", r#","until":null"#)] {
+            let value = format!(
+                r#"{{"7":{{"version":2,"shards":[{{"expr":{},"seq":10{until}}},{{"expr":null,"seq":4}}]}}}}"#,
+                serde_json::to_string(&low).unwrap()
+            );
 
-    /// Version 3 is the only version that may state an upper bound: a reader that knows only
-    /// version 2 ignores the key, so a number stated there would be read away. Version 2 must
-    /// therefore state none (an explicit `null` states no bound and stays readable), while
-    /// version 3 may state one or none.
-    #[test]
-    fn test_parse_flow_extensions_after_seqs_version_2_states_no_upper_bound() {
-        let message =
-            assert_refused(r#"{"7":{"version":2,"shards":[{"expr":null,"seq":10,"until":20}]}}"#);
-        assert!(message.contains("version 3"), "{message}");
-
-        let parsed = parse_after_seqs(
-            r#"{"7":{"version":2,"shards":[{"expr":null,"seq":10,"until":null}]}}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            parsed.incremental_after_shards,
-            Some(HashMap::from([(7, vec![CursorShard::whole_domain(10)])])),
-            "an explicit null states no bound, which is all version 2 may state"
-        );
-
-        for value in [
-            r#"{"7":{"version":3,"shards":[{"expr":null,"seq":10,"until":20}]}}"#,
-            r#"{"7":{"version":3,"shards":[{"expr":null,"seq":10}]}}"#,
-        ] {
-            assert!(
-                parse_after_seqs(value).is_ok(),
-                "version 3 may state a bound or none: {value}"
+            assert_eq!(
+                parse_after_seqs(&value).unwrap().incremental_after_shards,
+                expected,
+                "{case}: {value}"
             );
         }
     }
@@ -1327,12 +1274,12 @@ mod flow_extension_tests {
     #[test]
     fn test_parse_flow_extensions_after_seqs_rejects_a_bound_below_its_cursor() {
         let message =
-            assert_refused(r#"{"7":{"version":3,"shards":[{"expr":null,"seq":10,"until":9}]}}"#);
+            assert_refused(r#"{"7":{"version":2,"shards":[{"expr":null,"seq":10,"until":9}]}}"#);
         assert!(message.contains("below its own cursor"), "{message}");
 
         // An empty delta is not inverted.
         assert!(
-            parse_after_seqs(r#"{"7":{"version":3,"shards":[{"expr":null,"seq":10,"until":10}]}}"#)
+            parse_after_seqs(r#"{"7":{"version":2,"shards":[{"expr":null,"seq":10,"until":10}]}}"#)
                 .is_ok()
         );
     }
@@ -1365,8 +1312,8 @@ mod flow_extension_tests {
     #[test]
     fn test_parse_flow_extensions_after_seqs_rejects_a_field_this_build_does_not_read() {
         for value in [
-            r#"{"7":{"version":3,"shards":[{"expr":null,"seq":10,"upper":20}]}}"#,
-            r#"{"7":{"version":3,"shards":[{"expr":null,"seq":10}],"until":20}}"#,
+            r#"{"7":{"version":2,"shards":[{"expr":null,"seq":10,"upper":20}]}}"#,
+            r#"{"7":{"version":2,"shards":[{"expr":null,"seq":10}],"until":20}}"#,
         ] {
             let message = assert_refused(value);
             assert!(message.contains("unknown field"), "{value}: {message}");
@@ -1386,10 +1333,10 @@ mod flow_extension_tests {
     #[test]
     fn test_parse_flow_extensions_after_seqs_rejects_an_aliased_region() {
         for value in [
-            r#"{"7":5,"8":{"version":3,"shards":[{"expr":null,"seq":2,"until":9}]},"08":2}"#,
-            r#"{"7":5,"08":2,"8":{"version":3,"shards":[{"expr":null,"seq":2,"until":9}]}}"#,
+            r#"{"7":5,"8":{"version":2,"shards":[{"expr":null,"seq":2,"until":9}]},"08":2}"#,
+            r#"{"7":5,"08":2,"8":{"version":2,"shards":[{"expr":null,"seq":2,"until":9}]}}"#,
             r#"{"7":5,"007":2}"#,
-            r#"{"7":{"version":3,"shards":[{"expr":null,"seq":2,"until":9}]},"07":5}"#,
+            r#"{"7":{"version":2,"shards":[{"expr":null,"seq":2,"until":9}]},"07":5}"#,
         ] {
             let message = assert_refused(value);
             assert!(
@@ -1407,7 +1354,7 @@ mod flow_extension_tests {
             Some(HashMap::from([(7, 5), (8, 2), (9, 3)]))
         );
         assert_eq!(
-            parse_after_seqs(r#"{"8":{"version":3,"shards":[{"expr":null,"seq":2,"until":9}]}}"#)
+            parse_after_seqs(r#"{"8":{"version":2,"shards":[{"expr":null,"seq":2,"until":9}]}}"#)
                 .unwrap()
                 .creator_cursor_shards(),
             Some(Arc::new(BTreeMap::from([(
@@ -1424,11 +1371,11 @@ mod flow_extension_tests {
     fn test_parse_flow_extensions_after_seqs_rejects_a_repeated_field() {
         for value in [
             // The last `until` wins in a map: 60 would widen the read past 20.
-            r#"{"7":{"version":3,"shards":[{"expr":null,"seq":10,"until":20,"until":60}]}}"#,
-            r#"{"7":{"version":3,"shards":[{"expr":null,"seq":10,"seq":40}]}}"#,
-            r#"{"7":{"version":3,"shards":[{"expr":null,"expr":null,"seq":10}]}}"#,
-            r#"{"7":{"version":3,"version":2,"shards":[{"expr":null,"seq":10}]}}"#,
-            r#"{"7":{"version":3,"shards":[{"expr":null,"seq":10}],"shards":[]}}"#,
+            r#"{"7":{"version":2,"shards":[{"expr":null,"seq":10,"until":20,"until":60}]}}"#,
+            r#"{"7":{"version":2,"shards":[{"expr":null,"seq":10,"seq":40}]}}"#,
+            r#"{"7":{"version":2,"shards":[{"expr":null,"expr":null,"seq":10}]}}"#,
+            r#"{"7":{"version":2,"version":3,"shards":[{"expr":null,"seq":10}]}}"#,
+            r#"{"7":{"version":2,"shards":[{"expr":null,"seq":10}],"shards":[]}}"#,
         ] {
             let message = assert_refused(value);
             assert!(message.contains("duplicate field"), "{value}: {message}");
@@ -1440,7 +1387,7 @@ mod flow_extension_tests {
     #[test]
     fn test_parse_flow_extensions_after_seqs_mixes_forms_as_pieces() {
         let parsed = parse_after_seqs(
-            r#"{"7":10,"8":{"version":3,"shards":[{"expr":null,"seq":5,"until":6}]}}"#,
+            r#"{"7":10,"8":{"version":2,"shards":[{"expr":null,"seq":5,"until":6}]}}"#,
         )
         .unwrap();
 
@@ -1462,6 +1409,7 @@ mod flow_extension_tests {
     #[test]
     fn test_parse_flow_extensions_after_seqs_rejects_unknown_versions_and_shapes() {
         for value in [
+            r#"{"7":{"version":3,"shards":[{"expr":null,"seq":1}]}}"#,
             r#"{"7":{"version":4,"shards":[{"expr":null,"seq":1}]}}"#,
             r#"{"7":{"version":"2","shards":[{"expr":null,"seq":1}]}}"#,
             r#"{"7":{"shards":[{"expr":null,"seq":1}]}}"#,
@@ -1474,8 +1422,8 @@ mod flow_extension_tests {
             r#"{"7":{"version":2,"shards":["not-a-piece"]}}"#,
             r#"{"7":{"version":2,"shards":[{"expr":"not-json","seq":1}]}}"#,
             r#"{"7":{"version":2,"shards":[{"expr":"","seq":1}]}}"#,
-            r#"{"7":{"version":3,"shards":[{"expr":null,"seq":1,"until":"nope"}]}}"#,
-            r#"{"7":{"version":3,"shards":[{"expr":null,"seq":1,"until":-1}]}}"#,
+            r#"{"7":{"version":2,"shards":[{"expr":null,"seq":1,"until":"nope"}]}}"#,
+            r#"{"7":{"version":2,"shards":[{"expr":null,"seq":1,"until":-1}]}}"#,
         ] {
             assert_refused(value);
         }
@@ -1615,7 +1563,7 @@ mod flow_extension_tests {
             (
                 FLOW_INCREMENTAL_AFTER_SEQS.to_string(),
                 format!(
-                    r#"{{"{}":{{"version":3,"shards":[{{"expr":null,"seq":10,"until":20}}]}}}}"#,
+                    r#"{{"{}":{{"version":2,"shards":[{{"expr":null,"seq":10,"until":20}}]}}}}"#,
                     source_region_id.as_u64()
                 ),
             ),
