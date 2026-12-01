@@ -126,6 +126,22 @@ impl FileCacheInner {
         let (mut parquet_size, mut puffin_size) = (0i64, 0i64);
         while let Some(entry) = lister.try_next().await.context(OpenDalSnafu)? {
             let meta = entry.metadata();
+            // Older builds grouped native artifacts under a numeric region directory.
+            // Everything under that retired local-cache prefix can be fetched again.
+            if meta.is_dir()
+                && entry
+                    .path()
+                    .strip_prefix(FILE_DIR)
+                    .and_then(|p| p.strip_suffix('/'))
+                    .is_some_and(|name| name.parse::<u64>().is_ok())
+            {
+                self.local_store
+                    .delete_with(entry.path())
+                    .recursive(true)
+                    .await
+                    .context(OpenDalSnafu)?;
+                continue;
+            }
             if !meta.is_file() {
                 continue;
             }
@@ -1007,7 +1023,7 @@ async fn remove_empty_artifact_dir(store: &ObjectStore, key: IndexKey) {
 }
 
 fn narthex_cache_dir(root: &str, region_id: RegionId, file_id: FileId) -> String {
-    join_path(root, &format!("{}/{file_id}/", region_id.as_u64()))
+    join_path(root, &format!("{}.{file_id}/", region_id.as_u64()))
 }
 
 /// Keep the unique basename for recovery and cleanup in the shared atomic-write directory.
@@ -1256,6 +1272,9 @@ mod tests {
             .unwrap();
         let legacy = join_path(FILE_DIR, &native.to_string());
         local_store.write(&legacy, "obsolete").await.unwrap();
+        let old_region_dir = join_path(FILE_DIR, &format!("{}/", region_id.as_u64()));
+        let old_part = join_path(&old_region_dir, &format!("{}/{}", native.file_id, native));
+        local_store.write(&old_part, "obsolete").await.unwrap();
 
         // Recover the cache.
         let cache = FileCache::new(
@@ -1276,6 +1295,7 @@ mod tests {
 
         assert!(cache.contains_key(&native));
         assert!(!local_store.exists(&legacy).await.unwrap());
+        assert!(!local_store.exists(&old_region_dir).await.unwrap());
         cache.remove_narthex(region_id, native.file_id).await;
         assert!(!cache.contains_key(&native));
         assert!(
