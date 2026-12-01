@@ -24,7 +24,8 @@ use std::time::Instant;
 use api::greptime_proto::v1::meta::{GrantedRegion as PbGrantedRegion, RegionRole as PbRegionRole};
 use api::region::RegionResponse;
 use async_trait::async_trait;
-use common_error::ext::BoxedError;
+use common_error::ext::{BoxedError, PlainError};
+use common_error::status_code::StatusCode;
 use common_recordbatch::adapter::RegionQueryStatCounters;
 use common_recordbatch::{EmptyRecordBatchStream, QueryMemoryTracker, SendableRecordBatchStream};
 use common_time::Timestamp;
@@ -1698,6 +1699,36 @@ pub trait RegionEngine: Send + Sync {
         &self,
         request: RemapManifestsRequest,
     ) -> Result<RemapManifestsResponse, BoxedError>;
+
+    /// Returns the entry id through which this node may release the WAL of `region_id`:
+    /// `entry_id`, or less: the bound is below every entry of this node's WAL that the latest
+    /// persisted state of the region records as still needed. Returns `None` if no persisted
+    /// state exists where `request` locates it. `request` is the request that would open, on
+    /// this engine, the region whose WAL entries carry `region_id`; `region_id` need not be the
+    /// id `request` is opened under.
+    ///
+    /// The bound does not keep the entries this node would replay if it opened the region again.
+    /// The caller uses it only after this node has stopped writing the region and the caller knows
+    /// the new writer has recorded every entry still needed from this node in persisted state,
+    /// for example because its takeover completed. The caller bounds concurrency since each
+    /// call reads the persisted state.
+    ///
+    /// The implementor reads the latest persisted state rather than any opened or cached copy,
+    /// and changes no region state. The default reports that the engine has no such bound.
+    async fn wal_release_bound(
+        &self,
+        region_id: RegionId,
+        _request: RegionOpenRequest,
+        _entry_id: entry::Id,
+    ) -> Result<Option<entry::Id>, BoxedError> {
+        Err(BoxedError::new(PlainError::new(
+            format!(
+                "engine {} has no WAL release bound for region {region_id}",
+                self.name()
+            ),
+            StatusCode::Unsupported,
+        )))
+    }
 
     /// Sets region role state gracefully.
     ///
