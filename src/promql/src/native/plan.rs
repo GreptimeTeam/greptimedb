@@ -1638,7 +1638,7 @@ impl<'de> serde::Deserialize<'de> for NativeTree {
 /// Whether the native runtime builds `tree`.
 ///
 /// The native route asks this before committing a statement, because a refusal raised during
-/// physical planning cannot fall back. It mirrors what `RuntimeNode::build` and
+/// physical planning cannot fall back. It mirrors what `TreeBuilder::build` and
 /// `NativeExecutionState::try_new` refuse beyond [`NativeNode::validate`]:
 ///
 /// - a root of raw samples;
