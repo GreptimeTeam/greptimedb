@@ -444,6 +444,7 @@ fn parameterized_math_matches_prometheus() {
 
     let mut checked = 0;
     for case in crate::golden::blocks(include_str!("../scalar_parameter_cases.txt")) {
+        assert!(case.error.is_none(), "{}: expects no errors", case.header);
         let name = case.header;
         let grid = Arc::new(EvalGrid::try_new(case.grid).unwrap());
         let input_schema = Arc::new(SeriesSchema {

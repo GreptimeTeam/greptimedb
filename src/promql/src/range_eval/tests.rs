@@ -3391,6 +3391,7 @@ fn absent_over_time_is_absent_over_present_over_time() {
     let text = include_str!("absent_over_time_cases.txt");
     let mut checked = 0;
     for case in blocks(text) {
+        assert!(case.error.is_none(), "{}: expects no errors", case.header);
         let spec: Vec<&str> = case.header.split_whitespace().collect();
         let range_ms: i64 = spec[1].parse().unwrap();
         let matchers: Vec<LabelMatcher> = spec[2]

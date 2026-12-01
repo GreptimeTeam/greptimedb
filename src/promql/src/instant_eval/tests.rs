@@ -350,6 +350,7 @@ fn timestamp_matches_prometheus() {
     const LOOKBACK_MS: i64 = 25_000;
     let mut checked = 0;
     for case in blocks(include_str!("timestamp_cases.txt")) {
+        assert!(case.error.is_none(), "{}: expects no errors", case.header);
         let spec: Vec<&str> = case.header.split_whitespace().collect();
         let offset: i64 = spec[1].parse().unwrap();
         let (start, step, points) = (case.grid.start_ms, case.grid.step_ms, case.grid.len);
