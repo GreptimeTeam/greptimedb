@@ -520,9 +520,12 @@ impl<S> RegionWorkerLoop<S> {
 
         let manager = region.manifest_ctx.manifest_manager.read().await;
         let manifest = manager.manifest();
-        let is_current =
-            manifest.files.get(&file_meta.file_id).map(AsRef::as_ref) == Some(&file_meta);
-        if is_current {
+        let current_file = manifest
+            .files
+            .get(&file_meta.file_id)
+            .filter(|&meta| meta.as_ref() == &file_meta)
+            .cloned();
+        if current_file.is_some() {
             region.version_control.apply_edit(
                 Some(RegionEdit {
                     files_to_add: vec![file_meta.clone()],
@@ -540,13 +543,10 @@ impl<S> RegionWorkerLoop<S> {
         }
         drop(manager);
 
-        let outcome = if is_current {
+        let outcome = if let Some(file) = current_file {
             self.listener.on_index_build_finish(region_file_id).await;
             match request.verified_request {
-                Some(request_id) => IndexBuildOutcome::Verified {
-                    request_id,
-                    file: file_meta.into(),
-                },
+                Some(request_id) => IndexBuildOutcome::Verified { request_id, file },
                 None => IndexBuildOutcome::Finished,
             }
         } else {
@@ -645,7 +645,10 @@ async fn published_indexes_are_current(
     verified: Option<&FileMetaRef>,
     build_type: &IndexBuildType,
 ) -> Result<bool> {
-    if verified.is_some_and(|checked| checked.as_ref() == file) {
+    if verified.is_some_and(|checked| {
+        let checked = checked.as_ref();
+        std::ptr::eq(checked, file) || checked == file
+    }) {
         return Ok(true);
     }
     if !file.is_index_consistent_with_region(
