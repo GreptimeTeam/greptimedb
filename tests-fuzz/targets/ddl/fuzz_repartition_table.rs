@@ -397,6 +397,9 @@ async fn execute_repartition_table(ctx: FuzzContext, input: FuzzInput) -> Result
     shared_state.lock().unwrap().running = false;
     writer_task.await.unwrap().unwrap();
     let count_sql = format!("SELECT COUNT(1) AS count FROM {}", table_ctx.name);
+    // Runs before the count assertions: a duplicate is the interesting failure, and its
+    // diagnostic names the offending key, while a count mismatch would panic first and hide it.
+    assert_no_duplicate_rows(&ctx, &table_ctx).await?;
     let count = count_values(&ctx.greptime, &count_sql).await?;
     assert_eq!(
         count.count as usize,
@@ -413,7 +416,6 @@ async fn execute_repartition_table(ctx: FuzzContext, input: FuzzInput) -> Result
         distinct_count.count as usize,
         shared_state.lock().unwrap().inserted_rows as usize
     );
-    assert_no_duplicate_rows(&ctx, &table_ctx).await?;
 
     // Cleans up
     let table_name = table_ctx.name.clone();
