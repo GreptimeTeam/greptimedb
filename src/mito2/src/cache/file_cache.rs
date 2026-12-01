@@ -16,6 +16,7 @@
 
 use std::fmt;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -430,6 +431,9 @@ impl FileCache {
                     match store.delete(&file_path).await {
                         Ok(()) => {
                             CACHE_BYTES.with_label_values(&[label]).sub(value.file_size.into());
+                            if cause.was_evicted() && key.file_type.is_narthex() {
+                                remove_empty_artifact_dir(&store, *key).await;
+                            }
                         }
                         Err(e) => {
                             warn!(e; "Failed to delete cached file {} for region {}", file_path, key.region_id);
@@ -983,6 +987,25 @@ pub(crate) struct IndexValue {
     pub(crate) file_size: u32,
 }
 
+/// Remove the UUID directory only if no sibling or newly written object occupies it.
+async fn remove_empty_artifact_dir(store: &ObjectStore, key: IndexKey) {
+    let info = store.info();
+    if info.scheme() != "fs" {
+        return;
+    }
+    let dir =
+        PathBuf::from(info.root()).join(narthex_cache_dir(FILE_DIR, key.region_id, key.file_id));
+    // The filesystem distinguishes a nonempty directory from an unexpected I/O failure.
+    if let Err(e) = tokio::fs::remove_dir(&dir).await
+        && !matches!(
+            e.kind(),
+            std::io::ErrorKind::DirectoryNotEmpty | std::io::ErrorKind::NotFound
+        )
+    {
+        warn!(e; "Failed to remove empty cached artifact directory {}", dir.display());
+    }
+}
+
 fn narthex_cache_dir(root: &str, region_id: RegionId, file_id: FileId) -> String {
     join_path(root, &format!("{}/{file_id}/", region_id.as_u64()))
 }
@@ -1064,6 +1087,36 @@ mod tests {
         cache.inner.parquet_index.run_pending_tasks().await;
         let non = cache.reader(key).await;
         assert!(non.is_none());
+    }
+
+    #[tokio::test]
+    async fn capacity_eviction_removes_only_empty_artifact_directories() {
+        let root = create_temp_dir("");
+        let store = new_fs_store(root.path().to_str().unwrap());
+        // One byte of capacity for samples, one for series indexes.
+        let cache = FileCache::new(store.clone(), ReadableSize(2), None, None, false);
+        let region = RegionId::new(2000, 0);
+        let id = FileId::random();
+        let dir = narthex_cache_dir(FILE_DIR, region, id);
+        let manifest = IndexKey::new(region, id, FileType::Samples(None));
+        let part = IndexKey::new(region, id, FileType::Samples(Some(7)));
+        let other = IndexKey::new(region, FileId::random(), FileType::Samples(None));
+
+        for key in [manifest, part, other] {
+            store.write(&cache.cache_file_path(key), "x").await.unwrap();
+            cache.put(key, IndexValue { file_size: 1 }).await;
+            if key == part {
+                assert!(
+                    !store
+                        .exists(&cache.cache_file_path(manifest))
+                        .await
+                        .unwrap()
+                );
+                assert!(store.exists(&cache.cache_file_path(part)).await.unwrap());
+            }
+        }
+        assert!(!root.path().join(dir).exists());
+        assert!(store.exists(&cache.cache_file_path(other)).await.unwrap());
     }
 
     #[tokio::test]
