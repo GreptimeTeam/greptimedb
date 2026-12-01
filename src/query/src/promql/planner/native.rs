@@ -1303,7 +1303,7 @@ impl PromPlanner {
             Err(e) => return Err(e).context(DataFusionPlanningSnafu),
         };
         if sample_window.is_some() {
-            compiled.tree = stored_rows(&compiled.tree).context(DataFusionPlanningSnafu)?;
+            compiled.tree = matrix_rows(&compiled.tree).context(DataFusionPlanningSnafu)?;
         }
         if compiled.inputs.len() != prepared.len() {
             return Err(DataFusionError::Internal(
@@ -1943,16 +1943,16 @@ fn epoch_millis(millis: i64) -> Option<SystemTime> {
     }
 }
 
-/// `tree`, a range selector root's instant selection, reporting the window's rows as stored: the
-/// existing planner returns a row whose fields are all null, which a selection of samples drops.
-fn stored_rows(tree: &NativeTree) -> std::result::Result<NativeTree, DataFusionError> {
+/// `tree`, a range selector root's instant selection, reporting the window's rows as the existing
+/// planner does; see [`InstantValue::MatrixRows`].
+fn matrix_rows(tree: &NativeTree) -> std::result::Result<NativeTree, DataFusionError> {
     let mut root = tree.root().clone();
     let NativeExpr::Instant { op, .. } = &mut root.expr else {
         return Err(DataFusionError::Internal(
             "a range selector root compiles to an instant selection".to_string(),
         ));
     };
-    op.value = InstantValue::Row;
+    op.value = InstantValue::MatrixRows;
     NativeTree::try_new(root)
 }
 

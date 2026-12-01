@@ -728,10 +728,9 @@ impl InstantRuntime {
         let metric = first.metric.clone().ok_or_else(no_labels)?;
         let time = buffered_time(&self.chunks)?;
         let fields = buffered_fields(&self.chunks, self.schema.fields.len())?;
-        // The existing planner's `InstantManipulate` reads a stale marker from the first field
-        // only, so a marker in another field does not suppress the row. A range selector's window
-        // is filtered by `SeriesNormalize` instead, which drops a row stale in any field.
-        let staleness = if self.selection.value == InstantValue::Row {
+        // Matrix rows follow `SeriesNormalize`, which drops a row stale in any field; every other
+        // selection follows `InstantManipulate`, which reads the marker from the first field only.
+        let staleness = if self.selection.value == InstantValue::MatrixRows {
             fields.clone()
         } else {
             fields
@@ -842,9 +841,9 @@ impl InstantRuntime {
     }
 
     /// Pushes the selected `row` at grid `position`. A selection of samples drops a row whose
-    /// fields are all empty; a selection of stored rows keeps it as a row of nulls.
+    /// fields are all empty; matrix rows keep it as a row of nulls.
     fn push_row(&mut self, position: usize, row: &[Option<GridSample>]) -> Result<()> {
-        if self.selection.value == InstantValue::Row {
+        if self.selection.value == InstantValue::MatrixRows {
             self.output.push_stored_row(position, row)
         } else {
             self.output.push_samples(position, row)
@@ -855,7 +854,7 @@ impl InstantRuntime {
     fn output_metric(&self, metric: &SeriesLabels) -> Result<SeriesLabels> {
         match self.selection.value {
             InstantValue::Timestamp => drop_metric_name(metric),
-            InstantValue::Sample | InstantValue::Row | InstantValue::InfoTimestamp => {
+            InstantValue::Sample | InstantValue::MatrixRows | InstantValue::InfoTimestamp => {
                 Ok(metric.clone())
             }
         }
@@ -877,7 +876,7 @@ impl InstantRuntime {
             InstantValue::InfoTimestamp => {
                 info_sample_times(&self.answer, metric, time, fields, indices, timestamps)?
             }
-            InstantValue::Sample | InstantValue::Row => {
+            InstantValue::Sample | InstantValue::MatrixRows => {
                 return Err(DataFusionError::Internal(
                     "an instant selection of samples has no sample times to project".to_string(),
                 ));
