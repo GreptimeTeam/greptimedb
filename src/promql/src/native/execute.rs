@@ -18,7 +18,7 @@
 //! one tree builds independent executions. A caller registers the tree's per-node metric handles
 //! into its own metrics set once, before the execution starts.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use common_query::promql_annotations::PromqlAnnotationCollector;
@@ -65,6 +65,7 @@ use crate::native::plan::{
 };
 use crate::native::state::{StateChunk, state_bytes};
 use crate::range_eval::RangeEvaluator;
+use crate::raw_time::RawTimeUnit;
 use crate::select::{self, SortOrder};
 use crate::vector_match::{
     BinaryKind, BinaryMatching, Cardinality, DuplicateEvidence, FillValues, MatchingLabels,
@@ -199,86 +200,62 @@ fn sample_slice_bytes(fields: &SeriesFields) -> usize {
         .fold(0usize, usize::saturating_add)
 }
 
-/// The Arrow allocations (values and validity bitmaps) `series`' samples live in that neither
-/// `billed` nor this chunk has already listed, with their bytes: full capacity plus one identity
-/// slot each. A retained slice keeps its whole allocation resident, so it is billed in full, once.
+/// Every Arrow allocation (values and validity bitmaps) `series`' samples live in, once, with its
+/// bytes: full capacity plus one identity slot. A retained slice keeps its whole allocation
+/// resident, so it is billed in full.
 ///
 /// The identity is [`Buffer::data_ptr`], shared by every slice of one allocation; it stays unique
-/// while remembered because the retained chunk keeps the allocation alive. The caller adds the
-/// returned identities to `billed` after retaining the chunk.
-pub(crate) fn unbilled_sample_buffers(
-    series: &Series,
-    billed: &HashSet<usize>,
-) -> (Vec<usize>, usize) {
-    let mut fresh: Vec<usize> = Vec::new();
-    let mut bytes = 0usize;
+/// while remembered because the retained chunk keeps the allocation alive.
+fn sample_allocations(series: &Series) -> Vec<(usize, usize)> {
+    let mut allocations = Vec::new();
     for field in series.fields.iter() {
         for segment in field.segments() {
             match segment.dense() {
-                Some(DenseSamplesRef::Float(values)) => {
-                    unbilled_array_buffers(values, &mut fresh, billed, &mut bytes)
-                }
+                Some(DenseSamplesRef::Float(values)) => array_allocations(values, &mut allocations),
                 Some(DenseSamplesRef::Histogram(histograms)) => {
-                    unbilled_array_buffers(histograms.indices(), &mut fresh, billed, &mut bytes)
+                    array_allocations(histograms.indices(), &mut allocations)
                 }
                 Some(DenseSamplesRef::Mixed(mixed)) => {
-                    unbilled_array_buffers(mixed.floats(), &mut fresh, billed, &mut bytes);
-                    unbilled_array_buffers(
-                        mixed.histograms().indices(),
-                        &mut fresh,
-                        billed,
-                        &mut bytes,
-                    );
+                    array_allocations(mixed.floats(), &mut allocations);
+                    array_allocations(mixed.histograms().indices(), &mut allocations);
                 }
                 // `segments` hands out dense segments only, so a nested chunk never reaches here.
                 None => {}
             }
         }
     }
-    (fresh, bytes)
+    allocations
 }
 
-/// [`unbilled_buffer`] for a sample array's values and validity bitmap.
-fn unbilled_array_buffers<T: ArrowPrimitiveType>(
+/// [`sample_allocations`] for a sample array's values and validity bitmap.
+fn array_allocations<T: ArrowPrimitiveType>(
     values: &PrimitiveArray<T>,
-    fresh: &mut Vec<usize>,
-    billed: &HashSet<usize>,
-    bytes: &mut usize,
+    allocations: &mut Vec<(usize, usize)>,
 ) {
-    unbilled_buffer(values.values().inner(), fresh, billed, bytes);
+    buffer_allocation(values.values().inner(), allocations);
     if let Some(nulls) = values.nulls() {
-        unbilled_buffer(nulls.buffer(), fresh, billed, bytes);
+        buffer_allocation(nulls.buffer(), allocations);
     }
 }
 
-/// Adds the allocation `buffer` is a slice of to `fresh` and `bytes`, once.
-fn unbilled_buffer(
-    buffer: &Buffer,
-    fresh: &mut Vec<usize>,
-    billed: &HashSet<usize>,
-    bytes: &mut usize,
-) {
+/// Adds the allocation `buffer` is a slice of to `allocations`, once.
+fn buffer_allocation(buffer: &Buffer, allocations: &mut Vec<(usize, usize)>) {
     let held = buffer_bytes(buffer);
     if held == 0 {
         return;
     }
     let identity = buffer.data_ptr().as_ptr() as usize;
-    if billed.contains(&identity) || fresh.contains(&identity) {
+    if allocations.iter().any(|(seen, _)| *seen == identity) {
         return;
     }
-    fresh.push(identity);
-    *bytes = bytes
-        .saturating_add(held)
-        .saturating_add(std::mem::size_of::<usize>());
+    allocations.push((identity, held.saturating_add(std::mem::size_of::<usize>())));
 }
 
-/// The histogram tables `series` references that neither `billed` nor this chunk has already
-/// listed, with their [`table_bytes`] plus one identity slot each. The identity is the `Arc`'s
-/// address, unique while the retained chunk keeps the table alive. The caller adds the identities
-/// to `billed` after retaining the chunk.
-pub(crate) fn unbilled_tables(series: &Series, billed: &HashSet<usize>) -> (Vec<usize>, usize) {
-    let mut fresh: Vec<usize> = Vec::new();
-    let mut bytes = 0usize;
+/// Every histogram table `series` references, once, with its [`table_bytes`] plus one identity
+/// slot. The identity is the `Arc`'s address, unique while the retained chunk keeps the table
+/// alive.
+fn table_allocations(series: &Series) -> Vec<(usize, usize)> {
+    let mut tables: Vec<(usize, usize)> = Vec::new();
     for field in series.fields.iter() {
         for segment in field.segments() {
             let table = match segment.dense() {
@@ -287,16 +264,45 @@ pub(crate) fn unbilled_tables(series: &Series, billed: &HashSet<usize>) -> (Vec<
                 _ => continue,
             };
             let identity = Arc::as_ptr(table) as usize;
-            if billed.contains(&identity) || fresh.contains(&identity) {
+            if tables.iter().any(|(seen, _)| *seen == identity) {
                 continue;
             }
-            fresh.push(identity);
-            bytes = bytes
-                .saturating_add(table_bytes(table))
-                .saturating_add(std::mem::size_of::<usize>());
+            tables.push((
+                identity,
+                table_bytes(table).saturating_add(std::mem::size_of::<usize>()),
+            ));
         }
     }
+    tables
+}
+
+/// The entries of `allocations` not in `billed`, with their total bytes.
+fn unbilled(allocations: Vec<(usize, usize)>, billed: &HashSet<usize>) -> (Vec<usize>, usize) {
+    let mut bytes = 0usize;
+    let fresh = allocations
+        .into_iter()
+        .filter(|(identity, _)| !billed.contains(identity))
+        .map(|(identity, held)| {
+            bytes = bytes.saturating_add(held);
+            identity
+        })
+        .collect();
     (fresh, bytes)
+}
+
+/// The [`sample_allocations`] of `series` that `billed` does not list, with their bytes. The
+/// caller adds the returned identities to `billed` after retaining the chunk.
+pub(crate) fn unbilled_sample_buffers(
+    series: &Series,
+    billed: &HashSet<usize>,
+) -> (Vec<usize>, usize) {
+    unbilled(sample_allocations(series), billed)
+}
+
+/// The [`table_allocations`] of `series` that `billed` does not list, with their bytes. The caller
+/// adds the returned identities to `billed` after retaining the chunk.
+pub(crate) fn unbilled_tables(series: &Series, billed: &HashSet<usize>) -> (Vec<usize>, usize) {
+    unbilled(table_allocations(series), billed)
 }
 
 /// A rough workspace estimate for merging fragments that hold `rows` rows between them. Values
@@ -557,25 +563,40 @@ struct InstantRuntime {
     selection: BoundInstant,
     /// The input's fields on the selection's output grid.
     schema: Arc<SeriesSchema>,
+    /// The node's own fields on the output grid; `timestamp` over a multi-field input answers one.
+    answer: Arc<SeriesSchema>,
     output: GridSeriesBuilder,
     /// The chunks of the open series; empty while none is open.
     chunks: Vec<RawSeriesChunk>,
     /// The bytes `chunks` hold.
     held: usize,
+    /// The unit of the input's timestamps.
+    time_unit: RawTimeUnit,
 }
 
 impl InstantRuntime {
-    fn try_new(input: &SeriesSchema, op: &BoundInstant) -> Result<Self> {
+    fn try_new(
+        input: &SeriesSchema,
+        output: &SeriesSchema,
+        op: &BoundInstant,
+        time_unit: RawTimeUnit,
+    ) -> Result<Self> {
         let schema = Arc::new(SeriesSchema {
             fields: Arc::clone(&input.fields),
+            eval_grid: Some(Arc::clone(&op.output_grid)),
+        });
+        let answer = Arc::new(SeriesSchema {
+            fields: Arc::clone(&output.fields),
             eval_grid: Some(Arc::clone(&op.output_grid)),
         });
         Ok(Self {
             selection: op.clone(),
             output: GridSeriesBuilder::try_new(Arc::clone(&schema))?,
             schema,
+            answer,
             chunks: Vec::new(),
             held: 0,
+            time_unit,
         })
     }
 
@@ -605,7 +626,14 @@ impl InstantRuntime {
             .flat_map(|chunk| chunk.fields.as_slice())
             .map(|field| field.segments().len())
             .fold(0usize, usize::saturating_add);
-        let axis = rows.saturating_mul(std::mem::size_of::<i64>());
+        // An input finer or coarser than milliseconds is also read as its window times and its
+        // payloads, one millisecond axis each.
+        let axes = if self.time_unit == RawTimeUnit::Millisecond {
+            1
+        } else {
+            3
+        };
+        let axis = rows.saturating_mul(axes * std::mem::size_of::<i64>());
         let layout = chunks
             .saturating_mul(fields)
             .saturating_mul(descriptor)
@@ -646,12 +674,15 @@ impl InstantRuntime {
             return 0;
         }
         let series = || self.chunks.iter().chain(std::iter::once(closing));
+        let window_ms = |tick| self.time_unit.window_ms(tick, 0).ok();
         let endpoints = series()
             .find_map(|chunk| chunk.time.as_buffer().first().copied())
+            .and_then(window_ms)
             .zip(
                 series()
                     .rev()
-                    .find_map(|chunk| chunk.time.as_buffer().last().copied()),
+                    .find_map(|chunk| chunk.time.as_buffer().last().copied())
+                    .and_then(window_ms),
             );
         let span = instant_candidate_span(
             endpoints,
@@ -711,8 +742,36 @@ impl InstantRuntime {
             ));
         };
         let metric = first.metric.clone().ok_or_else(no_labels)?;
-        let time = buffered_time(&self.chunks)?;
+        let ticks = buffered_time(&self.chunks)?;
         let fields = buffered_fields(&self.chunks, self.schema.fields.len())?;
+        // The selection compares window times, and `timestamp()` reports payloads; on a millisecond
+        // input both are the stored ticks.
+        let (mut payloads, mut windows) = (Vec::new(), Vec::new());
+        let (time, window_time): (&[i64], &[i64]) = if self.time_unit == RawTimeUnit::Millisecond {
+            (ticks.as_ref(), ticks.as_ref())
+        } else {
+            self.time_unit
+                .convert(ticks.as_ref(), 0, &mut payloads, &mut windows)?;
+            if self.time_unit.is_whole_millis() {
+                (payloads.as_slice(), payloads.as_slice())
+            } else {
+                (payloads.as_slice(), windows.as_slice())
+            }
+        };
+        // A zero lookback selects only a sample exactly at the instant, and the window time of a
+        // sample less than a millisecond before it is the instant too. The selection's candidate is
+        // the latest sample at or before the instant, so it is the exact one if there is one.
+        let exact_only = |lookback_ms: i64| lookback_ms == 0 && !self.time_unit.is_whole_millis();
+        let at_instant = |index: u64, instant_ms: i128| {
+            self.time_unit
+                .is_at(ticks.as_ref()[index as usize], instant_ms)
+        };
+        // The existing planner's `InstantManipulate` reads a stale marker from the first field
+        // only, so a marker in another field does not suppress the row.
+        let staleness = fields
+            .get(0)
+            .cloned()
+            .map_or_else(|| fields.clone(), SeriesFields::one);
         let grid = Arc::clone(&self.selection.output_grid);
         let spec = grid.spec();
         if let Some(at_ms) = self.selection.at_ms {
@@ -736,21 +795,28 @@ impl InstantRuntime {
             };
             let Some((selection_at, selection_lookback)) = timestamp_window else {
                 let metric = drop_metric_name(&metric)?;
-                return no_row_chunk(&self.schema, metric);
+                return no_row_chunk(&self.answer, metric);
+            };
+            let selection_offset = if self.selection.value == InstantValue::Timestamp {
+                0
+            } else {
+                self.selection.offset_ms
             };
             let Some(index) = select_instant_at(
-                &time,
-                &fields,
+                window_time,
+                &staleness,
                 selection_at,
                 selection_lookback,
-                if self.selection.value == InstantValue::Timestamp {
-                    0
-                } else {
-                    self.selection.offset_ms
-                },
+                selection_offset,
             )?
-            else {
-                return no_row_chunk(&self.schema, self.output_metric(&metric)?);
+            .filter(|&index| {
+                !exact_only(selection_lookback)
+                    || at_instant(
+                        index,
+                        i128::from(selection_at) - i128::from(selection_offset),
+                    )
+            }) else {
+                return no_row_chunk(&self.answer, self.output_metric(&metric)?);
             };
             let grid_len = usize::try_from(spec.len).unwrap_or(usize::MAX);
             if self.selection.value != InstantValue::Sample {
@@ -759,7 +825,7 @@ impl InstantRuntime {
                     .timestamps()
                     .map_err(crate::grid_series::external)?
                     .to_vec();
-                return self.project(&metric, &time, &fields, &indices, &timestamps);
+                return self.project(&metric, time, &fields, &indices, &timestamps);
             }
             self.output.begin_series();
             let mut cursors: Vec<RowCursor<'_>> = fields.iter().map(Samples::cursor).collect();
@@ -776,19 +842,27 @@ impl InstantRuntime {
             }
             return match self.output.finish(metric.clone())? {
                 Some(series) => EvaluatedChunk::try_new(series, true),
-                None => no_row_chunk(&self.schema, metric),
+                None => no_row_chunk(&self.answer, metric),
             };
         }
-        let (indices, timestamps) = select_instants(
-            &time,
-            &fields,
+        let (mut indices, mut timestamps) = select_instants(
+            window_time,
+            &staleness,
             spec.start_ms..=grid_end_ms(spec),
             spec.step_ms,
             self.selection.lookback_ms,
             self.selection.offset_ms,
         )?;
+        if exact_only(self.selection.lookback_ms) {
+            let offset_ms = i128::from(self.selection.offset_ms);
+            (indices, timestamps) = indices
+                .into_iter()
+                .zip(timestamps)
+                .filter(|&(index, timestamp)| at_instant(index, i128::from(timestamp) - offset_ms))
+                .unzip();
+        }
         if self.selection.value != InstantValue::Sample {
-            return self.project(&metric, &time, &fields, &indices, &timestamps);
+            return self.project(&metric, time, &fields, &indices, &timestamps);
         }
         self.output.begin_series();
         let mut cursors: Vec<RowCursor<'_>> = fields.iter().map(Samples::cursor).collect();
@@ -812,7 +886,7 @@ impl InstantRuntime {
         }
         match self.output.finish(metric.clone())? {
             Some(series) => EvaluatedChunk::try_new(series, true),
-            None => no_row_chunk(&self.schema, metric),
+            None => no_row_chunk(&self.answer, metric),
         }
     }
 
@@ -828,17 +902,17 @@ impl InstantRuntime {
     fn project(
         &self,
         metric: &SeriesLabels,
-        time: &RawTimestamps,
+        time: &[i64],
         fields: &SeriesFields,
         indices: &[u64],
         timestamps: &[i64],
     ) -> Result<EvaluatedChunk> {
         let projected = match self.selection.value {
             InstantValue::Timestamp => {
-                timestamp_of_selection(&self.schema, metric, time, fields, indices, timestamps)?
+                timestamp_of_selection(&self.answer, metric, time, fields, indices, timestamps)?
             }
             InstantValue::InfoTimestamp => {
-                info_sample_times(&self.schema, metric, time, fields, indices, timestamps)?
+                info_sample_times(&self.answer, metric, time, fields, indices, timestamps)?
             }
             InstantValue::Sample => {
                 return Err(DataFusionError::Internal(
@@ -848,8 +922,100 @@ impl InstantRuntime {
         };
         match projected {
             Some(series) => EvaluatedChunk::try_new(series, true),
-            None => no_row_chunk(&self.schema, self.output_metric(metric)?),
+            None => no_row_chunk(&self.answer, self.output_metric(metric)?),
         }
+    }
+}
+
+/// The chunks a streaming node pulls while a dynamic scalar it needs is still pending. Queued at
+/// the source, every slice would be billed its whole allocation; here each allocation is billed
+/// once, and released when the last held chunk referencing it is handed on.
+#[derive(Default)]
+struct HeldInput {
+    /// In arrival order.
+    chunks: VecDeque<HeldChunk>,
+    /// Per sample allocation and histogram table: its bytes and how many held chunks reference it.
+    allocations: HashMap<usize, (usize, usize)>,
+    /// The deque's slots plus what each held chunk and each referenced allocation is billed.
+    bytes: usize,
+}
+
+struct HeldChunk {
+    chunk: EvaluatedChunk,
+    /// The allocations and tables the chunk references.
+    references: Vec<usize>,
+    /// [`chunk_bytes_beside_samples`] plus the `references` list.
+    beside: usize,
+}
+
+impl HeldInput {
+    /// Holds `chunk`, growing `buffer` first so a refused chunk leaves nothing behind.
+    fn hold(&mut self, chunk: EvaluatedChunk, buffer: &mut NodeBuffer) -> Result<()> {
+        let mut allocations = sample_allocations(&chunk.series);
+        allocations.extend(table_allocations(&chunk.series));
+        let beside = chunk_bytes_beside_samples(&chunk.series).saturating_add(
+            allocations
+                .len()
+                .saturating_mul(std::mem::size_of::<usize>()),
+        );
+        let fresh = allocations
+            .iter()
+            .filter(|(identity, _)| !self.allocations.contains_key(identity))
+            .fold(0usize, |total, (_, held)| total.saturating_add(*held));
+        let capacity = self.chunks.capacity();
+        let target = if self.chunks.len() == capacity {
+            capacity.saturating_mul(2).max(4)
+        } else {
+            capacity
+        };
+        let bytes = beside.saturating_add(fresh).saturating_add(
+            target
+                .saturating_sub(capacity)
+                .saturating_mul(std::mem::size_of::<HeldChunk>()),
+        );
+        buffer.grow(bytes)?;
+        self.chunks
+            .try_reserve_exact(target.saturating_sub(self.chunks.len()))
+            .map_err(|error| {
+                DataFusionError::Execution(format!("cannot hold a pending input chunk: {error}"))
+            })?;
+        let mut references = Vec::with_capacity(allocations.len());
+        for (identity, held) in allocations {
+            self.allocations.entry(identity).or_insert((held, 0)).1 += 1;
+            references.push(identity);
+        }
+        self.chunks.push_back(HeldChunk {
+            chunk,
+            references,
+            beside,
+        });
+        self.bytes = self.bytes.saturating_add(bytes);
+        Ok(())
+    }
+
+    /// Hands out the oldest held chunk and stops billing it, and every allocation no other held
+    /// chunk references. Once the last one is out, [`Self::bytes`] is zero.
+    fn pop(&mut self) -> Option<EvaluatedChunk> {
+        let held = self.chunks.pop_front()?;
+        let mut released = held.beside;
+        for identity in held.references {
+            if let Some((bytes, count)) = self.allocations.get_mut(&identity) {
+                *count -= 1;
+                if *count == 0 {
+                    released = released.saturating_add(*bytes);
+                    self.allocations.remove(&identity);
+                }
+            }
+        }
+        self.bytes = self.bytes.saturating_sub(released);
+        if self.chunks.is_empty() {
+            *self = Self::default();
+        }
+        Some(held.chunk)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
     }
 }
 
@@ -1380,8 +1546,7 @@ impl VectorRuntime {
                 return Err(error);
             }
         };
-        // `limitk` keeps series in input order, as Prometheus does; pieces of one label set are one
-        // series there, so they are merged first.
+        // Pieces of one label set are one series to `limitk`, so they are merged first.
         let assembled = if self.merge_input {
             let rows = assembled.iter().map(|series| series.time.len()).sum();
             buffer.grow(merge_workspace_bytes(
@@ -1680,6 +1845,8 @@ struct BroadcastRuntime {
     sample_schema: Arc<SeriesSchema>,
     /// The bytes charged for a [`BroadcastScalar::Dynamic`] value.
     scalar_bytes: usize,
+    /// Vector chunks pulled before the dynamic value arrived.
+    held: HeldInput,
     annotations: Option<PromqlAnnotationCollector>,
 }
 
@@ -1698,6 +1865,8 @@ struct ParameterizedMapRuntime {
     values: Vec<Option<Series>>,
     /// The bytes charged for `values` and for the constant input's chunk.
     parameter_bytes: usize,
+    /// Input chunks pulled before every parameter arrived.
+    held: HeldInput,
 }
 
 impl ParameterizedMapRuntime {
@@ -2146,6 +2315,15 @@ fn window_workspace_bytes(
              space"
         ))
     })
+}
+
+/// The unit of the timestamps `node` hands over: an input leaf's own; every other node answers on a
+/// millisecond grid.
+fn input_time_unit(node: &NativeNode) -> RawTimeUnit {
+    match &node.expr {
+        NativeExpr::Input(input) => input.time_unit,
+        _ => RawTimeUnit::Millisecond,
+    }
 }
 
 /// The time of the last sample a chunk carries, on its own timeline.
@@ -2610,9 +2788,19 @@ impl RuntimeNode {
                         "instant selection consumes non-sample input".to_string(),
                     )
                 })?;
+                let output_schema = node.output.samples().cloned().ok_or_else(|| {
+                    DataFusionError::Execution(
+                        "instant selection does not produce samples".to_string(),
+                    )
+                })?;
                 RuntimeOp::Instant {
                     input: Box::new(child),
-                    instant: InstantRuntime::try_new(&input_schema, op)?,
+                    instant: InstantRuntime::try_new(
+                        &input_schema,
+                        &output_schema,
+                        op,
+                        input_time_unit(input),
+                    )?,
                     state: {
                         NodeState::new(
                             format!("native.instant at {location}"),
@@ -2672,12 +2860,15 @@ impl RuntimeNode {
                 );
                 RuntimeOp::Window {
                     input: Box::new(child),
-                    window: Some(RangeEvaluator::try_new(
-                        &input_schema,
-                        Arc::clone(&op.output_grid),
-                        op.window,
-                        op.function,
-                    )?),
+                    window: Some(
+                        RangeEvaluator::try_new(
+                            &input_schema,
+                            Arc::clone(&op.output_grid),
+                            op.window,
+                            op.function,
+                        )?
+                        .with_raw_time_unit(input_time_unit(input)),
+                    ),
                     merge,
                     state,
                 }
@@ -2775,6 +2966,7 @@ impl RuntimeNode {
                         literals,
                         values: vec![None; parameters.len()],
                         parameter_bytes: 0,
+                        held: HeldInput::default(),
                     },
                     state,
                 }
@@ -3687,6 +3879,13 @@ impl RuntimeNode {
                     }
                 }
                 if !operation.ready() {
+                    while let Some(chunk) = input.pull(inputs, inputs_finished)? {
+                        let chunk = expect_evaluated(chunk, "the map node reads")?;
+                        operation
+                            .held
+                            .hold(chunk, &mut state.buffer)
+                            .map_err(|error| state.context(error))?;
+                    }
                     // A parameter like `scalar(selector)` answers only after its input ends.
                     if !inputs_finished
                         || !parameters.iter().all(|parameter| parameter.settled(inputs))
@@ -3717,6 +3916,14 @@ impl RuntimeNode {
                         .parameterized_map(operation, chunk)
                         .map_err(|error| state.context(error))
                         .map(|output| output.map(NativeChunk::Evaluated));
+                }
+                while let Some(chunk) = operation.held.pop() {
+                    if let Some(output) = state
+                        .parameterized_map(operation, chunk)
+                        .map_err(|error| state.context(error))?
+                    {
+                        return Ok(Some(NativeChunk::Evaluated(output)));
+                    }
                 }
                 loop {
                     let chunk = match input.pull(inputs, inputs_finished)? {
@@ -3815,12 +4022,27 @@ impl RuntimeNode {
                     }
                 }
                 if operation.awaits_scalar() {
+                    while let Some(chunk) = vector.pull(inputs, inputs_finished)? {
+                        let chunk = expect_evaluated(chunk, "the binary node broadcasts over")?;
+                        operation
+                            .held
+                            .hold(chunk, &mut state.buffer)
+                            .map_err(|error| state.context(error))?;
+                    }
                     if !inputs_finished || !scalar.settled(inputs) {
                         return Ok(None);
                     }
                     return Err(DataFusionError::Execution(
                         "a broadcast scalar did not hand over its value".to_string(),
                     ));
+                }
+                while let Some(chunk) = operation.held.pop() {
+                    if let Some(output) = state
+                        .broadcast(operation, NativeChunk::Evaluated(chunk))
+                        .map_err(|error| state.context(error))?
+                    {
+                        return Ok(Some(NativeChunk::Evaluated(output)));
+                    }
                 }
                 // A chunk the operation empties entirely yields nothing; keep pulling.
                 loop {
@@ -3927,7 +4149,14 @@ impl RuntimeNode {
                             .map_err(|error| state.context(error))?;
                     }
                     let series = {
+                        // While the parameter is pending, retain the input anyway: queued at the
+                        // source, each slice is billed its whole allocation.
                         if !parameter_node.settled(inputs) {
+                            while let Some(chunk) = input.pull(inputs, inputs_finished)? {
+                                state
+                                    .retain_vector(operation, chunk)
+                                    .map_err(|error| state.context(error))?;
+                            }
                             return Ok(None);
                         }
                         slot.ok_or_else(|| {
@@ -3996,6 +4225,7 @@ impl RuntimeNode {
                 state,
             } => {
                 let operation = vector;
+                let mut pending = false;
                 for index in 0..parameters.len() {
                     if values[index].is_none() {
                         let mut slot = None;
@@ -4019,7 +4249,8 @@ impl RuntimeNode {
                                 state.hold_scalar(&mut parameter_bytes[index], &mut slot, chunk)?;
                             }
                             if !parameter.settled(inputs) {
-                                return Ok(None);
+                                pending = true;
+                                continue;
                             }
                         }
                         let series = slot.ok_or_else(|| {
@@ -4066,10 +4297,17 @@ impl RuntimeNode {
                         parameters[index] = None;
                     }
                 }
+                // A pending parameter's bytes are already reserved; `retain_vector` settles on
+                // `parameter_bytes`, so it must count them.
+                operation.parameter_bytes = parameter_bytes
+                    .iter()
+                    .copied()
+                    .fold(0usize, usize::saturating_add);
+                // While a parameter is pending, retain the input anyway, as `ParameterizedTopK` does.
                 while let Some(chunk) = input.pull(inputs, inputs_finished)? {
                     state.retain_vector(operation, chunk)?;
                 }
-                if !inputs_finished || !input.settled(inputs) {
+                if pending || !inputs_finished || !input.settled(inputs) {
                     return Ok(None);
                 }
                 let collected = values
@@ -4147,11 +4385,15 @@ impl RuntimeNode {
             }
             // What one side of a vector match answers at a point depends on the other side.
             RuntimeOp::Binary { binary, state, .. } => state.queued.is_empty() && binary.computed,
+            RuntimeOp::ParameterizedMap { map, state, .. } => {
+                state.queued.is_empty() && map.held.is_empty()
+            }
+            RuntimeOp::Broadcast {
+                broadcast, state, ..
+            } => state.queued.is_empty() && broadcast.held.is_empty(),
             RuntimeOp::Instant { state, .. }
             | RuntimeOp::Map { state, .. }
-            | RuntimeOp::ParameterizedMap { state, .. }
-            | RuntimeOp::Timestamp { state, .. }
-            | RuntimeOp::Broadcast { state, .. } => state.queued.is_empty(),
+            | RuntimeOp::Timestamp { state, .. } => state.queued.is_empty(),
         };
         own && self.children().all(|(_, child)| child.settled(inputs))
     }
@@ -4528,7 +4770,8 @@ impl NodeState {
         let outcome = match outcome {
             Ok(outcome) => outcome,
             Err(error) => {
-                self.buffer.resize(map.parameter_bytes)?;
+                self.buffer
+                    .resize(map.parameter_bytes.saturating_add(map.held.bytes))?;
                 return Err(error);
             }
         };
@@ -4546,7 +4789,8 @@ impl NodeState {
             metrics.record_grid_points(output.series.time.len());
             metrics.record_output(1, valid_values(output));
         }
-        self.buffer.resize(map.parameter_bytes)?;
+        self.buffer
+            .resize(map.parameter_bytes.saturating_add(map.held.bytes))?;
         Ok(output)
     }
 
@@ -4629,7 +4873,8 @@ impl NodeState {
         let output = match outcome {
             Ok(output) => output,
             Err(error) => {
-                self.buffer.resize(broadcast.scalar_bytes)?;
+                self.buffer
+                    .resize(broadcast.scalar_bytes.saturating_add(broadcast.held.bytes))?;
                 return Err(error);
             }
         };
@@ -4641,7 +4886,8 @@ impl NodeState {
             metrics.record_grid_points(output.series.time.len());
             metrics.record_output(1, valid_values(output));
         }
-        self.buffer.resize(broadcast.scalar_bytes)?;
+        self.buffer
+            .resize(broadcast.scalar_bytes.saturating_add(broadcast.held.bytes))?;
         Ok(output)
     }
 
@@ -5597,6 +5843,17 @@ fn no_live_execution() -> DataFusionError {
     DataFusionError::Internal("the running native execution has no state".to_string())
 }
 
+/// The evaluated chunk a streaming node reads; `reader` names the node in the error.
+fn expect_evaluated(chunk: NativeChunk, reader: &str) -> Result<EvaluatedChunk> {
+    match chunk {
+        NativeChunk::Evaluated(chunk) => Ok(chunk),
+        other => Err(DataFusionError::Execution(format!(
+            "{reader} evaluated chunks, not {}",
+            other.describe()
+        ))),
+    }
+}
+
 /// The error for a node asked to evaluate a window without its evaluator.
 fn no_window() -> DataFusionError {
     DataFusionError::Execution("the node holds no window evaluator".to_string())
@@ -5681,6 +5938,7 @@ fn broadcast_runtime(
         op: broadcast_op(matching)?,
         sample_schema,
         scalar_bytes: 0,
+        held: HeldInput::default(),
         annotations: None,
     })
 }

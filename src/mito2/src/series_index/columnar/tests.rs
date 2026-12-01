@@ -857,8 +857,6 @@ async fn two_levels_rollover_and_corrupt_framing() {
         for depth in [0u32, 3] {
             let mut tail = bytes[bytes.len() - 96..].to_vec();
             tail[56..60].copy_from_slice(&depth.to_le_bytes());
-            let sum = codec::checksum(&tail[..88]);
-            tail[88..].copy_from_slice(&sum.to_le_bytes());
             assert!(Trailer::decode(&tail, bytes.len() as u64).is_err());
         }
         for length in 0..96 {
@@ -997,10 +995,8 @@ async fn selective_io_and_pinned_stream_retirement() {
         }))
         .build()
         .unwrap();
-    let reader = format
-        .reader(store.layer(layer), handle.clone())
-        .await
-        .unwrap();
+    let store = store.layer(layer);
+    let reader = format.reader(store.clone(), handle.clone()).await.unwrap();
     let all = reader
         .read(request(&[
             TABLE_ID_COLUMN,
@@ -1050,6 +1046,31 @@ async fn selective_io_and_pinned_stream_retirement() {
         "é"
     );
     assert_eq!(all[0].column(4).null_count(), 0);
+    let strategy = crate::cache::CacheStrategy::EnableAll(Arc::new(
+        crate::cache::CacheManager::builder()
+            .page_cache_size(1024 * 1024)
+            .sst_meta_cache_size(1024 * 1024)
+            .build(),
+    ));
+    for warm in [false, true] {
+        reads.lock().unwrap().clear();
+        let cached = super::reader::ColumnarReader::open_cached(
+            store.clone(),
+            handle.clone(),
+            &region_dir(),
+            strategy.columnar_metadata(),
+        )
+        .await
+        .unwrap();
+        let batches = cached
+            .read(request(&["tag_0"]))
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(batches.len(), all.len());
+        assert_eq!(reads.lock().unwrap().is_empty(), warm);
+    }
     reads.lock().unwrap().clear();
     let mut req = request(&["tag_0"]);
     req.table_id = Some(9);
@@ -1216,14 +1237,11 @@ async fn unknown_column_codec_can_only_be_skipped() {
     let path = manifest.part_path(0);
     let mut bytes = store.read(&path).await.unwrap().to_vec();
     let trailer_start = bytes.len() - 96;
-    let mut trailer = Trailer::decode(&bytes[trailer_start..], bytes.len() as u64).unwrap();
+    let trailer = Trailer::decode(&bytes[trailer_start..], bytes.len() as u64).unwrap();
     assert_eq!(trailer.depth, 1);
     // Leaf prefix + block prefix + TSID name + encoding's offset in PayloadReference.
     let encoding = trailer.root.payload.offset as usize + 12 + 28 + 8 + TSID_COLUMN.len() + 24;
     bytes[encoding..encoding + 2].copy_from_slice(&99u16.to_le_bytes());
-    trailer.root.payload.checksum =
-        codec::checksum(&bytes[trailer.root.payload.offset as usize..trailer_start]);
-    bytes[trailer_start..].copy_from_slice(&trailer.encode());
     store.write(&path, bytes).await.unwrap();
     let reader = format.reader(store, handle).await.unwrap();
     assert!(
@@ -1396,7 +1414,6 @@ async fn opendal_reads_sparse_part_beyond_four_gib() {
     }
     let leaf = Page::Leaf(blocks).encode();
     trailer.root.payload.offset += shift;
-    trailer.root.payload.checksum = codec::checksum(&leaf);
     let old_payload_end = trailer.payload_end as usize;
     trailer.payload_end += shift;
     trailer.file_length += shift;

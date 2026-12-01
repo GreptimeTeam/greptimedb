@@ -58,15 +58,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display(
-        "duplicate native PromQL output column name(s): {names}; time index, value and tag columns must have distinct names"
-    ))]
-    DuplicateOutputColumns {
-        names: String,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[snafu(display("Unexpected plan or expression: {}", desc))]
     UnexpectedPlanExpr {
         desc: String,
@@ -298,8 +289,7 @@ impl ErrorExt for Error {
             | AtModifierTimestampOutOfRange { .. }
             | InvalidRegularExpression { .. }
             | InvalidDestinationLabelName { .. }
-            | InvalidLabelName { .. }
-            | DuplicateOutputColumns { .. } => StatusCode::InvalidArguments,
+            | InvalidLabelName { .. } => StatusCode::InvalidArguments,
 
             UnknownTable { .. } => StatusCode::Internal,
 

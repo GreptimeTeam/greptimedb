@@ -179,10 +179,10 @@ pub fn topk_at(
 
 /// `limitk(k, ...)` with a constant `k`.
 ///
-/// At every point each group keeps the first `k` series in input order that hold a sample there,
-/// float or histogram. Prometheus uses storage order: label order across several queriers,
-/// creation order when the TSDB head alone answers. Callers pass series in label order to match
-/// Prometheus over persisted data.
+/// At every point each group keeps the `k` series that hold a sample there, float or histogram, and
+/// come first by the hash of their labels, ties broken by the label sets themselves. Prometheus
+/// leaves the choice to storage order; deriving it from the labels alone keeps the members the same
+/// however the input was gathered.
 pub fn limitk(
     k: f64,
     grouping: &Grouping,
@@ -194,10 +194,17 @@ pub fn limitk(
     let Some(k) = k_param(k, series.len())? else {
         return Ok(Vec::new());
     };
+    let hashes: Vec<u64> = series.iter().map(|item| label_hash(&item.metric)).collect();
+    let mut order: Vec<usize> = (0..series.len()).collect();
+    order.sort_unstable_by(|&a, &b| {
+        hashes[a]
+            .cmp(&hashes[b])
+            .then_with(|| compare_labels(&series[a].metric, &series[b].metric))
+    });
     let mut groups: HashMap<GroupKey, Vec<usize>> = HashMap::new();
-    for (index, item) in series.iter().enumerate() {
+    for &index in &order {
         groups
-            .entry(group_key(&item.metric, grouping))
+            .entry(group_key(&series[index].metric, grouping))
             .or_default()
             .push(index);
     }
@@ -231,13 +238,14 @@ pub fn limitk(
 
     let mut builder = GridSeriesBuilder::try_new(Arc::new(schema.clone()))?;
     let mut result = Vec::new();
-    for (index, points) in selected.into_iter().enumerate() {
+    for &index in &order {
+        let points = &selected[index];
         if points.is_empty() {
             continue;
         }
         builder.begin_series();
         let mut cursor = series[index].fields.as_slice()[0].cursor();
-        for (point, row) in points {
+        for &(point, row) in points {
             let sample = cursor.at(row).expect("the axis and the fields are aligned");
             builder.push_refs(point, &[sample])?;
         }
@@ -291,9 +299,9 @@ pub fn limit_ratio(ratio: f64, schema: &SeriesSchema, series: &[Series]) -> Resu
     Ok(result)
 }
 
-/// Prometheus `HashRatioSampler.SampleOffset`: the xxHash64 of the labels as `stringlabels`
-/// encodes them, each name and value prefixed by its length, over `u64::MAX`.
-fn sample_offset(metric: &SeriesLabels) -> f64 {
+/// Prometheus `HashRatioSampler`: the xxHash64 of the labels as `stringlabels` encodes them, each
+/// name and value prefixed by its length. `limit_ratio` and `limitk` both select by it.
+fn label_hash(metric: &SeriesLabels) -> u64 {
     let mut data = Vec::new();
     for (name, value) in labels_with_name(metric) {
         // Prometheus label sets hold no empty value.
@@ -310,7 +318,12 @@ fn sample_offset(metric: &SeriesLabels) -> f64 {
             data.extend_from_slice(text.as_bytes());
         }
     }
-    twox_hash::XxHash64::oneshot(0, &data) as f64 / u64::MAX as f64
+    twox_hash::XxHash64::oneshot(0, &data)
+}
+
+/// Prometheus `HashRatioSampler.SampleOffset`: `label_hash` over `u64::MAX`.
+fn sample_offset(metric: &SeriesLabels) -> f64 {
+    label_hash(metric) as f64 / u64::MAX as f64
 }
 
 /// `scalar(v)`: the value of the only float sample present at each point, NaN otherwise.
