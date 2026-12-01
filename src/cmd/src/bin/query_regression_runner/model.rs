@@ -265,8 +265,7 @@ pub(super) struct Query {
     pub(super) require_native: bool,
 }
 
-impl Query {
-}
+impl Query {}
 
 const fn one() -> usize {
     1
