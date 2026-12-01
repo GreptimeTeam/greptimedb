@@ -290,7 +290,7 @@
 | `rollup_cache.enable` | Bool | `false` | Whether range queries may be served from the cache. |
 | `rollup_cache.max_bytes` | String | `256MiB` | The total memory budget for cached chunks and their annotations. |
 | `rollup_cache.chunk` | String | `5m` | The target chunk duration. It is global while the step belongs to the query, so planning<br/>aligns it down to a whole number of the query's steps, at least one: any step is<br/>cacheable, and the actual chunk stays fixed for that step. |
-| `rollup_cache.tail` | String | `5m` | Output points this close to wall-clock now may still be receiving data, so they are executed directly and never cached.<br/>Default is `5m`: the most recent 5 minutes of a range query bypass the cache and are read from storage. |
+| `rollup_cache.tail` | String | `5m` | Output points this close to wall-clock now may still be receiving data, so they are executed directly and never cached.<br/>Default is `5m`: the cutoff is wall-clock relative, so points at or after `now - 5m` are read from storage directly, wherever the query window ends. |
 | `rollup_cache.ttl` | String | `30m` | How long a cached chunk is served, counted from the read that produced it. Nothing probes<br/>the source, so this age is the cache's whole freshness rule: a write reaches a served chunk<br/>within it, and a late write can stay invisible for that long.<br/>Default is `30m`, which bounds how long a cached chunk is served, and therefore how stale a served answer may be. |
 
 
@@ -462,7 +462,7 @@
 | `rollup_cache.enable` | Bool | `false` | Whether range queries may be served from the cache. |
 | `rollup_cache.max_bytes` | String | `256MiB` | The total memory budget for cached chunks and their annotations. |
 | `rollup_cache.chunk` | String | `5m` | The target chunk duration. It is global while the step belongs to the query, so planning<br/>aligns it down to a whole number of the query's steps, at least one: any step is<br/>cacheable, and the actual chunk stays fixed for that step. |
-| `rollup_cache.tail` | String | `5m` | Output points this close to wall-clock now may still be receiving data, so they are executed directly and never cached.<br/>Default is `5m`: the most recent 5 minutes of a range query bypass the cache and are read from storage. |
+| `rollup_cache.tail` | String | `5m` | Output points this close to wall-clock now may still be receiving data, so they are executed directly and never cached.<br/>Default is `5m`: the cutoff is wall-clock relative, so points at or after `now - 5m` are read from storage directly, wherever the query window ends. |
 | `rollup_cache.ttl` | String | `30m` | How long a cached chunk is served, counted from the read that produced it. Nothing probes<br/>the source, so this age is the cache's whole freshness rule: a write reaches a served chunk<br/>within it, and a late write can stay invisible for that long.<br/>Default is `30m`, which bounds how long a cached chunk is served, and therefore how stale a served answer may be. |
 
 
