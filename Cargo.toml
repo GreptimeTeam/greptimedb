@@ -232,6 +232,7 @@ protoc-rust = "2.28"
 raft-engine = { version = "0.4.1", default-features = false }
 rand = "0.9"
 ratelimit = "0.10"
+rcgen = "0.13.2"
 regex = "1.12"
 regex-automata = "0.4"
 reqwest = { version = "0.13", default-features = false, features = [

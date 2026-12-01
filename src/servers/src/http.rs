@@ -56,10 +56,9 @@ use self::result::table_result::TableResponse;
 use crate::batcher::BatchingProtocol;
 use crate::batcher::logical_table::LogicalTablePendingRowsBatcher;
 use crate::elasticsearch;
-use crate::error::{
-    AddressBindSnafu, AlreadyStartedSnafu, Error, InternalIoSnafu, InvalidHeaderValueSnafu, Result,
-};
+use crate::error::{AlreadyStartedSnafu, Error, InternalIoSnafu, InvalidHeaderValueSnafu, Result};
 use crate::http::influxdb::{influxdb_health, influxdb_ping, influxdb_write_v1, influxdb_write_v2};
+use crate::http::listener::HttpListener;
 use crate::http::otlp::OtlpState;
 use crate::http::prom_store::PromStoreState;
 use crate::http::prometheus::{
@@ -85,6 +84,7 @@ use crate::query_handler::{
 };
 use crate::request_memory_limiter::ServerMemoryLimiter;
 use crate::server::Server;
+use crate::tls::TlsOption;
 
 pub mod authorize;
 #[cfg(feature = "dashboard")]
@@ -97,6 +97,7 @@ pub mod handler;
 pub mod header;
 pub mod influxdb;
 pub mod jaeger;
+mod listener;
 pub mod logs;
 pub mod loki;
 pub mod mem_prof;
@@ -279,6 +280,9 @@ impl HttpServer {
 pub struct HttpOptions {
     pub addr: String,
 
+    /// TLS options, using the same mode semantics as gRPC.
+    pub tls: TlsOption,
+
     /// Request timeout; zero disables it. Frontend raises a nonzero timeout to at least
     /// the largest active synchronous Prom or shared table batch flush interval plus one second.
     #[serde(with = "humantime_serde")]
@@ -307,6 +311,7 @@ impl Default for HttpOptions {
     fn default() -> Self {
         Self {
             addr: "127.0.0.1:4000".to_string(),
+            tls: TlsOption::default(),
             timeout: Duration::from_secs(0),
             disable_dashboard: false,
             body_limit: DEFAULT_BODY_LIMIT,
@@ -1690,14 +1695,10 @@ impl Server for HttpServer {
             );
 
             let app = self.build(self.make_app())?;
-            let listener = tokio::net::TcpListener::bind(listening)
-                .await
-                .context(AddressBindSnafu { addr: listening })?
-                .tap_io(|tcp_stream| {
-                    if let Err(e) = tcp_stream.set_nodelay(true) {
-                        error!(e; "Failed to set TCP_NODELAY on incoming connection");
-                    }
-                });
+            let listener = HttpListener::bind(listening, &self.options.tls)
+                .await?
+                // TapIo preserves SocketAddr connect-info for a custom listener.
+                .tap_io(|_| {});
             let serve = axum::serve(
                 listener,
                 app.into_make_service_with_connect_info::<SocketAddr>(),

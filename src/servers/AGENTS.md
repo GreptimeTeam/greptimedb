@@ -31,6 +31,8 @@ provided through handler traits, mostly implemented by `frontend`.
   `UserProvider::authorize` for the new scope before mutating the context. The
   HTTP middleware authorizes only the scope it extracts itself
   (`extract_catalog_and_schema` in `http/authorize.rs`).
+- HTTP TLS lives in `http/listener.rs`, uses the shared `TlsOption` and gRPC
+  enablement semantics, and applies to both frontend HTTP listeners.
 - Internal frontend gRPC listeners set `Channel::Internal` in server-owned request
   extensions. Handlers preserve it through query execution and metering; client
   flow metadata does not grant an internal channel.
