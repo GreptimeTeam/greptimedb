@@ -21,8 +21,8 @@ use datatypes::series::time::TimeAxis;
 
 use crate::grid_series::GridSeriesBuilder;
 use crate::map::{
-    ArithmeticOp, Comparison, MathOp, drop_metric_name, float_sample, validate_float_series,
-    validate_grid_series,
+    ArithmeticOp, Comparison, MathOp, drop_metric_name, float_sample, go_max, go_min,
+    validate_float_series, validate_grid_series,
 };
 
 /// A time-varying, unlabelled single-field scalar, with explicit operand direction.
@@ -93,27 +93,10 @@ pub(crate) enum ScalarFunction {
 }
 
 impl ScalarFunction {
-    /// Go's `math.Max` / `math.Min`: an infinity of the function's own sign wins over NaN, NaN
-    /// over any other value, and `+0` is greater than `-0`. Symmetric in its arguments.
     pub(crate) fn apply(self, a: f64, b: f64) -> f64 {
-        let (wins, signed_zero_wins) = match self {
-            Self::MaxOf => (f64::INFINITY, false),
-            Self::MinOf => (f64::NEG_INFINITY, true),
-        };
-        if a == wins || b == wins {
-            wins
-        } else if a.is_nan() || b.is_nan() {
-            f64::NAN
-        } else if a == 0.0 && a == b {
-            if a.is_sign_negative() == signed_zero_wins {
-                a
-            } else {
-                b
-            }
-        } else if (a > b) == (self == Self::MaxOf) {
-            a
-        } else {
-            b
+        match self {
+            Self::MaxOf => go_max(a, b),
+            Self::MinOf => go_min(a, b),
         }
     }
 }

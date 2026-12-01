@@ -69,6 +69,12 @@ impl MetaRegionEngine {
 
         Self { metadatas, name }
     }
+
+    /// Sets the engine name exposed to scan-hint capability checks.
+    pub(crate) fn with_engine_name(mut self, name: &'static str) -> Self {
+        self.name = name;
+        self
+    }
 }
 
 #[async_trait]

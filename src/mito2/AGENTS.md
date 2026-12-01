@@ -28,7 +28,7 @@ snapshot isolation). It implements the `RegionEngine` trait from `store-api`.
 | `engine/table_compaction` | `src/mito2/src/engine/table_compaction.rs` | Enterprise conditional publication of table-compaction results: shared-input snapshot, verified-output checks, and the manifest-locked swap of shared inputs for L0 outputs |
 | `access_layer` | `src/mito2/src/access_layer.rs` | SST read/write over the object store |
 | `sst` | `src/mito2/src/sst/` | Parquet format, file metadata, index layout |
-| `series_index` | `src/mito2/src/series_index/` | Format interfaces (`format.rs`), index writer/searcher, sample artifacts and source coverage (`artifact.rs`), bucket planning, catalogs, reconciliation (`maintenance.rs`), and deferred purge |
+| `series_index` | `src/mito2/src/series_index/` | Native series and samples codecs, exact-key discovery and manifest-backed series index maintenance |
 | `read` | `src/mito2/src/read/` | `ScanRegion`, merge, dedup, projection, streaming |
 | `manifest` | `src/mito2/src/manifest/` | `RegionManifestManager`, manifest actions/edits |
 | `cache` | `src/mito2/src/cache.rs` | Write/file/page caches |
@@ -95,25 +95,29 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
   `tests/compatibility/manifest/table_compaction/` and
   `tests/compatibility/manifest/pending_tails/`.
 - **SST/Parquet layout** (`sst/`): readers must stay compatible with existing files.
+  Metadata COUNT (`read/scan_region/aggr.rs`) uses the footer for both file-local
+  uniqueness and all-Put evidence. Only writers that fold versions may add
+  `greptimedb.deduped`. LastNonNull can retain delete barriers, so it requires
+  all-Put output before adding the marker. In non-append regions, a multi-row
+  SST also needs `FileMeta::dedup_marker_trusted`. Old manifests default this
+  field to false. External imports cannot establish trust, and internal file
+  transfers preserve it.
 - **Index extensions**: shared contracts and provider validation live in `sst/index/registry.rs`;
   typed sketch options are enterprise-gated. Lifecycle and failure tests live in
   `engine/index_build_test.rs` and `compaction/`. A background rebuild must not replace a file
   that carries extension indexes (`worker/handle_rebuild_index.rs::needs_background_indexes`).
-- **Series-index disk limit**: tasks estimate usage from entry sizes in open-region snapshots
-  and defer new builds when the shared estimate is full. Cleanup still prunes obsolete
-  range entries and expires series indexes to reclaim published usage. Concurrent builds may
-  overshoot; closed-region files are not counted. Series handles and the SST purger own file deletion.
-- **Series format PoC**: samples are rebuildable local SST sidecars. Optional writer interfaces (`format.rs`) integrate with reconciliation, catalog publication, and deferred purge. Defaults retain the original Parquet writer and disable samples. The opt-in columnar backend (`series_index/columnar.rs`) implements streaming OpenDAL writes and pinned format reads; its wire contract is in `docs/formats/mito-series.md`. Artifact objects record paths and sizes, including the manifest, so reads need no stat. Codecs currently run inline pending scheduling benchmarks. Sample payload reads coalesce nearby selected ranges in bounded, memory-accounted windows; boundary blocks keep timestamp-first pruning. Aligned native payload blocks share the page-cache budget with Parquet, with generation/namespace isolation and no shared lock held across I/O. Columnar stage timings and read counters are exported through Mito metrics. Columnar `SeriesScan` raw reads use scanner-wide preparation in `read/series_scan/prepared.rs`; ordinary record-batch scans retain their SST path. Native reader metadata shares the decoded SST cache reservation; maintenance readers bypass this cache. The paired `experimental_series_index_format` setting selects legacy or columnar artifacts.
-- **Series-index coverage** (`series_index/catalog.rs`): `SeriesIndexEntry` stores
-  compaction-window width and SST summaries keyed by aligned start in both catalogs and Parquet footers.
-- **Local index cache**: startup checks a root layout version before workers start; missing or incompatible versions reset the whole rebuildable cache, including catalogs and range indexes. Samples use one generation directory; source SST identity stays in metadata.
-- **Columnar samples**: `series_index/samples.rs` implements opt-in sample artifacts,
-  including nullable Float64 and native histogram fields and preserved sequence/delete rows. Its wire
-  contract is `docs/formats/mito-samples.md`; time/ID bounds may overlap across
-  leaves and parts. Both columnar backends share cancellation-safe output ownership
-  in `series_index/artifact_writer.rs`. Format readers do not apply query visibility; the prepared-source adapter applies visibility and the existing merge/dedup pipeline. Eligible sample merges use identity-only keys and omit tag columns; candidates retain memory-accounted series batch/row labels, and the raw adapter attaches explicit labels to exact-key identities that are not region-qualified, so fragments of one series from different regions share an identity. Scanner preflight declares that representation so lazy streams and planned frames agree. Non-separable tag/sample residuals retain the full flat schema. Manual reconciliation covers all snapshot SSTs regardless of maintenance eligibility, but retains the soft disk limit. Manual builds validate columnar sample and tag schemas before reuse. Columnar reconciliation consolidates snapshot SSTs into UTC-day sample generations; catalogs record all source IDs. Grouped reads require complete daily coverage and all sources still visible, open each artifact once, and fall back for source-sequence-pruned scans. SST replacement invalidates a whole affected generation; catalog publication and reader handles govern retirement.
+- **Narthex series maintenance** (`series_index/task.rs`) streams exact keys from pinned
+  Narthex files and publishes index replacements through a region manifest edit. Expiry respects the certified window. Reader handles pin retired files until the last reader releases them.
+- **Series discovery** (`read/series_scan/prepared/narthex.rs`) checks the sequence domain,
+  schema and required artifacts before skipping sample keys. Samples and live memtables
+  determine visibility. The series and sample wire formats are documented in
+  `docs/formats/mito-series.md` and `docs/formats/mito-samples.md`.
+  Partition rules on non-tag columns apply to sample rows. Tag-only rules apply during series discovery.
 - **Request types** (`request.rs`): usually tied to proto definitions consumed by `datanode`.
 - **WAL/memtable encoding** (`wal/`, `memtable/`): breaks replay if changed incompatibly.
+
+The grouped Narthex samples layout, including logical key references and physical
+key frames, is specified in [mito-samples.md](../../docs/formats/mito-samples.md).
 
 ## Testing
 
@@ -131,7 +135,7 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   publication. Readers and compaction select storage from region options, not
   by inspecting individual files. Parquet flat/primary-key layouts may coexist.
 
-- Native series-index maintenance and scans share fixed-window sequence watermarks over manifest-tracked index files. The coverage contract lives in `docs/formats/mito-series.md`. Keep the samples and series format specs focused on persisted layout, field semantics, and compatibility. Native index selection and scheduling policy lives in `series_index/task.rs`.
+- Narthex series-index maintenance and scans share fixed-window sequence watermarks over manifest-tracked index files. The coverage contract lives in `docs/formats/mito-series.md`. Keep the samples and series format specs focused on persisted layout, field semantics, and compatibility. Narthex index selection and scheduling policy lives in `series_index/task.rs`.
 
 - Parquet row groups have uniform row counts except for the final group
   (`sst/parquet/row_selection.rs`). Memory-pressure flushing must not create
@@ -152,6 +156,10 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   each manifest version has one fixed object name, created conditionally. A late
   create can succeed again once checkpoint cleanup frees the name, so a commit
   checks its result (`ensure_version_not_checkpointed` in `manifest/storage.rs`).
+  A conditional open lists checkpoints, fetches deltas, then lists checkpoints again. It
+  fails retryably if a checkpoint now covers the replay start. A gap triggers the same check
+  before fetching deltas, allowing recovery of legacy histories with gaps when no checkpoint
+  covers the replay start. Cleanup may only delete deltas below a checkpoint.
 - In those regions a commit after the region's Leader deadline sends nothing, and a version
   conflict fences the region (`ManifestContext::fence_for_reload`): no lease or catchup promotes
   it until the worker swaps in an instance reloaded from the new manifest
@@ -165,7 +173,8 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   to recover; the flushed entry id never prunes them. Opening a region replays its
   WAL after `RegionManifest::wal_replay_start`, and so does a catchup's replay. The WAL
   releases at open, after a flush, on close, after a catchup's replay and after a handover
-  stay below this node's tails (`cap_wal_release`); truncate, drop and offline cleanup
+  stay below this node's tails (`cap_wal_release`), and so does the bound
+  `wal_release_bound` returns; truncate, drop and offline cleanup
   release without that cap. Handoff floors are dropped once the flushed entry id reaches them, in
   `RegionManifestBuilder::try_build`. While a
   region has pending tails, scans and memtable/SST stats fail with
@@ -177,11 +186,16 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
 - A catchup with `set_writable` and the source's last entry, of a region whose manifest is
   published conditionally and that does not await its Leader lease, hands the region over
   without replaying: see `hand_over` and `HANDOVER_SEQUENCE_GAP` in `region/catchup.rs`. It
-  refuses a region with rows in its memtable or a tail replay that has not reported its end;
+  refuses a region with rows in its memtable or a tail replay of the same instance that has not
+  reported its end;
   the worker applies the committed edit (`handle_handed_over`). A manifest sync and a
   follower's skip-WAL change are refused while the instance is in a catchup, or is fenced while
   the worker holds a catchup or reload registration for the region (`is_catching_up_or_reloading`);
   a follower opened after a close is not refused for its predecessor's catchup.
+  A takeover (no reported entry) is prepared by `prepare_takeovers` in `engine.rs` (manifest
+  version, one heartbeat request, one WAL listing per source, even after ALTER enables skip_wal)
+  and waits for its candidate lease (`GrantedLeases::wait_for_candidate_lease`) before it
+  commits after that version.
 - A leader that is writable, altering or editing replays its pending tails in one
   background task (`tail_replay.rs`), started by the worker when a lease, catchup or
   role change makes the region writable, or when it registers a region created or opened

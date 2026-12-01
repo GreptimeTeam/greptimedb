@@ -69,4 +69,54 @@ WHERE table_id IN (
 )
 ORDER BY region_number;
 
+-- 'b' and the omitted-key route share one region. The SQL predicate still rejects NULL.
+-- SQLNESS REPLACE (?s)^.*?(MergeScanExec:\speers=\[[^\]]*\]).*$ $1
+-- SQLNESS REPLACE \d+\(\d+,\s+(\d+)\) r$1
+EXPLAIN SELECT "host-name", v FROM hash_function_rules WHERE 'b' = "host-name";
+
+SELECT "host-name", v FROM hash_function_rules WHERE 'b' = "host-name";
+
 DROP TABLE hash_function_rules;
+
+-- The same hash bucket is needed on each side of the timestamp boundary.
+CREATE TABLE hash_equality_time_ranges (
+  host STRING,
+  ts TIMESTAMP TIME INDEX,
+  PRIMARY KEY (host)
+)
+PARTITION ON COLUMNS (ts, host) (
+  ts < '2024-01-02 00:00:00' AND iceberg_hash(host) < 0,
+  ts < '2024-01-02 00:00:00' AND iceberg_hash(host) >= 0,
+  ts >= '2024-01-02 00:00:00' AND iceberg_hash(host) < 0,
+  ts >= '2024-01-02 00:00:00' AND iceberg_hash(host) >= 0
+);
+
+INSERT INTO hash_equality_time_ranges VALUES
+  ('b', '2024-01-01 00:00:00'), ('b', '2024-01-02 00:00:00'), ('a', '2024-01-02 00:00:00');
+
+-- SQLNESS REPLACE (?s)^.*?(MergeScanExec:\speers=\[[^\]]*\]).*$ $1
+-- SQLNESS REPLACE \d+\(\d+,\s+\d+\) REGION
+EXPLAIN SELECT ts FROM hash_equality_time_ranges WHERE host = 'b';
+
+SELECT ts FROM hash_equality_time_ranges WHERE host = 'b' ORDER BY ts;
+
+DROP TABLE hash_equality_time_ranges;
+
+-- Check visibility after DROP DEFAULT for a write that omitted host. The NULL route is
+-- region 1 and 'a' routes to region 2; no input needs the region 0 fallback here.
+CREATE TABLE hash_equality_default (
+  host STRING DEFAULT 'a',
+  ts TIMESTAMP TIME INDEX,
+  PRIMARY KEY (host)
+)
+PARTITION ON COLUMNS (host) (
+  iceberg_hash(host) >= 1073741824,
+  iceberg_hash(host) < 0,
+  iceberg_hash(host) >= 0 AND iceberg_hash(host) < 1073741824
+);
+
+INSERT INTO hash_equality_default (ts) VALUES (1);
+ALTER TABLE hash_equality_default MODIFY COLUMN host DROP DEFAULT;
+SELECT host FROM hash_equality_default WHERE host = 'a';
+
+DROP TABLE hash_equality_default;

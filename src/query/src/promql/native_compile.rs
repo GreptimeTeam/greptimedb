@@ -249,7 +249,8 @@ fn data_free_value_field(stmt: &EvalStmt) -> Arc<str> {
 
 /// Compiles a statement that reads no data (a constant, `time()`, `vector(time())`, `hour()`) on
 /// the statement's grid. A statement with a selector is refused.
-pub fn compile_statement(stmt: &EvalStmt) -> Result<NativeTree> {
+#[cfg(test)]
+pub(crate) fn compile_statement(stmt: &EvalStmt) -> Result<NativeTree> {
     let output_field = data_free_value_field(stmt);
     let compiled = compile_selectors_with_value_field(
         stmt,
@@ -914,18 +915,30 @@ fn timestamp_call(context: &Context, args: &[Box<PromExpr>]) -> Result<NativeNod
     let NativeType::Samples(schema) = &input.output else {
         return Err(not_implemented("timestamp argument is not a vector"));
     };
-    if schema.fields.len() != 1 {
-        return Err(not_implemented(
-            "timestamp() over a multi-value input is not supported natively",
-        ));
-    }
-    let output = input.output.clone();
+    let output = NativeType::Samples(Arc::new(SeriesSchema {
+        fields: timestamp_fields(context, &schema.fields),
+        eval_grid: schema.eval_grid.clone(),
+    }));
     Ok(NativeNode {
         expr: NativeExpr::Timestamp {
             input: Box::new(input),
         },
         output,
     })
+}
+
+/// The fields `timestamp` answers over `fields`.
+///
+/// A row of a multi-field table is one sample, so `timestamp` over one answers a single value, the
+/// row's time, as the existing planner does.
+fn timestamp_fields(context: &Context, fields: &Arc<[FieldSpec]>) -> Arc<[FieldSpec]> {
+    if fields.len() > 1 {
+        Arc::from([FieldSpec {
+            name: Arc::clone(&context.value_field),
+        }])
+    } else {
+        Arc::clone(fields)
+    }
 }
 
 /// Compiles `info(v[, {selector}])` as its base `v` and the instant selection of the info series it
@@ -1747,6 +1760,7 @@ fn window_selection(
                     output: raw.clone(),
                     source_index,
                     ordering: context.ordering,
+                    time_unit: Default::default(),
                 }),
                 output: raw,
             }),
@@ -1913,13 +1927,13 @@ fn instant_selection_of(
             timing: SelectorTiming::Instant { lookback_ms },
         },
     )?;
-    if value == InstantValue::Timestamp && schema.fields.len() != 1 {
-        return Err(not_implemented(
-            "timestamp() over a multi-value input is not supported natively",
-        ));
-    }
+    let fields = if value == InstantValue::Timestamp {
+        timestamp_fields(context, &schema.fields)
+    } else {
+        Arc::clone(&schema.fields)
+    };
     let output = NativeType::Samples(Arc::new(SeriesSchema {
-        fields: Arc::clone(&schema.fields),
+        fields,
         eval_grid: Some(Arc::clone(&output_grid)),
     }));
     let raw = NativeType::Samples(Arc::clone(&schema));
@@ -1930,6 +1944,7 @@ fn instant_selection_of(
                     output: raw.clone(),
                     source_index,
                     ordering: context.ordering,
+                    time_unit: Default::default(),
                 }),
                 output: raw,
             }),
@@ -2118,7 +2133,7 @@ impl RangeSignature {
 }
 
 /// The signature of the range function `name`, or `None` when there is no range kernel for it.
-/// Functions with constants are listed here; the rest come from [`range_function`].
+/// Functions with constants are listed here; the rest come from [`RangeFunction::without_arguments`].
 fn range_signature(name: &str) -> Option<RangeSignature> {
     match name {
         "quantile_over_time" => Some(RangeSignature::ConstantBeforeSelector(
@@ -2130,7 +2145,7 @@ fn range_signature(name: &str) -> Option<RangeSignature> {
         "double_exponential_smoothing" => Some(RangeSignature::TwoConstantsAfterSelector(
             |smoothing, trend| RangeFunction::DoubleExponentialSmoothing { smoothing, trend },
         )),
-        _ => range_function(name).map(RangeSignature::Selector),
+        _ => RangeFunction::without_arguments(name).map(RangeSignature::Selector),
     }
 }
 
@@ -2391,36 +2406,6 @@ pub(crate) fn constant_value(expr: &PromExpr) -> Option<f64> {
         PromExpr::Call(call) if call.func.name == "pi" && call.args.args.is_empty() => {
             Some(std::f64::consts::PI)
         }
-        _ => None,
-    }
-}
-
-/// The range function a PromQL name denotes, or `None` when this compiler has no kernel for it.
-fn range_function(name: &str) -> Option<RangeFunction> {
-    match name {
-        "rate" => Some(RangeFunction::Rate),
-        "increase" => Some(RangeFunction::Increase),
-        "delta" => Some(RangeFunction::Delta),
-        "irate" => Some(RangeFunction::Irate),
-        "idelta" => Some(RangeFunction::Idelta),
-        "avg_over_time" => Some(RangeFunction::AvgOverTime),
-        "min_over_time" => Some(RangeFunction::MinOverTime),
-        "max_over_time" => Some(RangeFunction::MaxOverTime),
-        "sum_over_time" => Some(RangeFunction::SumOverTime),
-        "count_over_time" => Some(RangeFunction::CountOverTime),
-        "last_over_time" => Some(RangeFunction::LastOverTime),
-        "present_over_time" => Some(RangeFunction::PresentOverTime),
-        "stddev_over_time" => Some(RangeFunction::StddevOverTime),
-        "stdvar_over_time" => Some(RangeFunction::StdvarOverTime),
-        "resets" => Some(RangeFunction::Resets),
-        "changes" => Some(RangeFunction::Changes),
-        "deriv" => Some(RangeFunction::Deriv),
-        "first_over_time" => Some(RangeFunction::FirstOverTime),
-        "mad_over_time" => Some(RangeFunction::MadOverTime),
-        "ts_of_first_over_time" => Some(RangeFunction::TsOfFirstOverTime),
-        "ts_of_last_over_time" => Some(RangeFunction::TsOfLastOverTime),
-        "ts_of_min_over_time" => Some(RangeFunction::TsOfMinOverTime),
-        "ts_of_max_over_time" => Some(RangeFunction::TsOfMaxOverTime),
         _ => None,
     }
 }

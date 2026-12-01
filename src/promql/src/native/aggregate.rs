@@ -35,7 +35,7 @@ use datatypes::series::samples::{FieldSpec, Series, SeriesSchema};
 use datatypes::series::time::{EvalGrid, GridRange, TimeAxis, union_positions};
 
 use crate::aggregate::{
-    AggregateOp, FloatAggregator, FloatMerger, Grouping, HistogramEvidence, HistogramSamples,
+    AggregateOp, FloatAggregator, FloatMerger, HistogramEvidence, HistogramSamples,
     aggregate_quantile, histogram_samples, validate_aggregate_series,
 };
 use crate::evaluated::EvaluatedChunk;
@@ -46,8 +46,7 @@ use crate::native::execute::{
     unbilled_tables,
 };
 use crate::native::plan::{
-    AggregateKind, AggregateStage, AggregateStateSchema, BoundAggregate, Grouping as BoundGrouping,
-    aggregate_state_binding,
+    AggregateKind, AggregateStage, AggregateStateSchema, BoundAggregate, aggregate_state_binding,
 };
 use crate::native::state::{
     StateChunk, state_bytes, state_chunk_from_partial, state_row_from_frame_row,
@@ -201,21 +200,14 @@ impl AggregateRuntime {
                 computed: false,
             });
         }
-        let name_count = match &op.group {
-            BoundGrouping::By(labels) | BoundGrouping::Without(labels) => labels.len(),
-        };
-        let name_bytes = name_count.saturating_mul(std::mem::size_of::<&str>());
+        let name_bytes = op
+            .group
+            .labels()
+            .len()
+            .saturating_mul(std::mem::size_of::<&str>());
         buffer.grow(name_bytes)?;
-        let names: Vec<&str> = match &op.group {
-            BoundGrouping::By(labels) | BoundGrouping::Without(labels) => {
-                labels.iter().map(|label| label.as_ref()).collect()
-            }
-        };
-        let grouping = match &op.group {
-            BoundGrouping::By(_) => Grouping::By(&names),
-            BoundGrouping::Without(_) => Grouping::Without(&names),
-        };
-        let name_bytes = names.len().saturating_mul(std::mem::size_of::<&str>());
+        let names = op.group.names();
+        let grouping = op.group.kernel(&names);
         let initial = FloatAggregator::try_new_budgeted(&schema, kind, grouping, |bytes| {
             buffer.resize(bytes.saturating_add(name_bytes))
         })?;
@@ -634,15 +626,8 @@ impl AggregateRuntime {
             })
             .saturating_add(workspace);
         buffer.resize(held.saturating_add(queue_bytes))?;
-        let names: Vec<&str> = match &self.op.group {
-            BoundGrouping::By(labels) | BoundGrouping::Without(labels) => {
-                labels.iter().map(|label| label.as_ref()).collect()
-            }
-        };
-        let grouping = match &self.op.group {
-            BoundGrouping::By(_) => Grouping::By(&names),
-            BoundGrouping::Without(_) => Grouping::Without(&names),
-        };
+        let names = self.op.group.names();
+        let grouping = self.op.group.kernel(&names);
         let output = aggregate_quantile(&self.schema, &input.series, parameter, grouping)
             .map_err(|error| folded_chunk(&self.describe(), error))?;
         drop(names);
@@ -783,6 +768,7 @@ mod tests {
     use datatypes::series::time::{EvalGrid, GridSpec};
 
     use super::*;
+    use crate::native::plan::Grouping as BoundGrouping;
 
     fn schema() -> Arc<SeriesSchema> {
         Arc::new(SeriesSchema {

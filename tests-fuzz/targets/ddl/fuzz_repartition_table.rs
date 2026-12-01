@@ -14,6 +14,7 @@
 
 #![no_main]
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -24,7 +25,7 @@ use common_time::Timestamp;
 use libfuzzer_sys::fuzz_target;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaChaRng;
-use snafu::ResultExt;
+use snafu::{ResultExt, ensure};
 use sqlx::{Executor, MySql, Pool};
 use tests_fuzz::context::{TableContext, TableContextRef};
 use tests_fuzz::error::{self, Result};
@@ -48,8 +49,8 @@ use tests_fuzz::translator::mysql::create_expr::CreateTableExprTranslator;
 use tests_fuzz::translator::mysql::insert_expr::InsertIntoExprTranslator;
 use tests_fuzz::translator::mysql::repartition_expr::RepartitionExprTranslator;
 use tests_fuzz::utils::{
-    Connections, get_fuzz_override, get_gt_fuzz_input_max_alter_actions,
-    init_greptime_connections_via_env,
+    Connections, compact_table_strict_window, get_fuzz_override,
+    get_gt_fuzz_input_max_alter_actions, init_greptime_connections_via_env,
 };
 use tests_fuzz::validator;
 use tests_fuzz::validator::row::count_values;
@@ -107,6 +108,10 @@ fn generate_create_expr<R: Rng + 'static>(
         .partition(input.partitions)
         .partition_column(input.partitions <= 1)
         .engine("mito")
+        .with_clause(HashMap::from([(
+            "append_mode".to_string(),
+            "true".to_string(),
+        )]))
         .ts_column_type_generator(Box::new(MySQLTsColumnTypeGenerator))
         .build()
         .unwrap();
@@ -243,6 +248,36 @@ async fn write_loop<R: Rng + 'static>(
     Ok(())
 }
 
+/// Fails on any (primary key, time index) row that occurs more than once.
+///
+/// The table is created in append mode so that the scan does not apply last-row dedup: under
+/// dedup two copies of one row collapse before a `COUNT(1)` can see them.
+async fn assert_no_duplicate_rows(ctx: &FuzzContext, table_ctx: &TableContextRef) -> Result<()> {
+    let key_columns = table_ctx
+        .columns
+        .iter()
+        .filter(|column| column.is_primary_key() || column.is_time_index())
+        .map(|column| column.name.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT {key_columns}, COUNT(1) AS count FROM {} GROUP BY {key_columns} HAVING COUNT(1) > 1",
+        table_ctx.name
+    );
+    let duplicates = validator::row::fetch_values(&ctx.greptime, &sql).await?;
+    info!("Validate no duplicated rows: sql={sql}, duplicates={duplicates:?}");
+    ensure!(
+        duplicates.is_empty(),
+        error::AssertSnafu {
+            reason: format!(
+                "found duplicated (primary key, time index) rows: sql={sql}, duplicates={duplicates:?}"
+            )
+        }
+    );
+
+    Ok(())
+}
+
 async fn execute_repartition_table(ctx: FuzzContext, input: FuzzInput) -> Result<()> {
     info!("input: {input:?}");
     let mut rng = ChaChaRng::seed_from_u64(input.seed);
@@ -305,6 +340,10 @@ async fn execute_repartition_table(ctx: FuzzContext, input: FuzzInput) -> Result
         let expr = repartition_operation(&table_ctx, &mut rng)?;
         let translator = RepartitionExprTranslator;
         let sql = translator.translate(&expr)?;
+        // A split hands the parent's SSTs to its children unchanged, and a merge refuses those.
+        if matches!(expr, RepartitionExpr::Merge(_)) {
+            compact_table_strict_window(&ctx.greptime, &table_ctx.name).await?;
+        }
         info!("Repartition sql: {sql}");
         let result = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .execute(&ctx.greptime)
@@ -358,6 +397,9 @@ async fn execute_repartition_table(ctx: FuzzContext, input: FuzzInput) -> Result
     shared_state.lock().unwrap().running = false;
     writer_task.await.unwrap().unwrap();
     let count_sql = format!("SELECT COUNT(1) AS count FROM {}", table_ctx.name);
+    // Runs before the count assertions: a duplicate is the interesting failure, and its
+    // diagnostic names the offending key, while a count mismatch would panic first and hide it.
+    assert_no_duplicate_rows(&ctx, &table_ctx).await?;
     let count = count_values(&ctx.greptime, &count_sql).await?;
     assert_eq!(
         count.count as usize,

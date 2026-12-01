@@ -12,37 +12,36 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Columnar samples sidecars. Wire contract: `docs/formats/mito-samples.md`.
+//! Narthex samples files. Wire contract: `docs/formats/mito-samples.md`.
 
 pub(crate) mod bulk;
 mod codec;
 mod histogram;
+mod key_pages;
 mod metadata;
 #[cfg(test)]
 pub(crate) use histogram::tests::{TestHistogram, histogram_array};
+pub(crate) use metadata::{Group, Page, PageReference};
 pub(crate) mod reader;
 #[cfg(test)]
 mod tests;
-mod writer;
+pub(crate) mod writer;
 
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use common_query::native_histogram::{is_native_histogram_value_type, native_histogram_value_type};
 use datatypes::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use datatypes::data_type::DataType as _;
-use object_store::ObjectStore;
 use serde::{Deserialize, Serialize};
-use store_api::metadata::RegionMetadataRef;
 use store_api::storage::FileId;
 
 use crate::error::Result;
-use crate::series_index::artifact::{ArtifactFormat, SamplesFileHandle};
+use crate::series_index::artifact::ArtifactFormat;
 use crate::series_index::columnar::{invalid, require, unsupported};
-use crate::series_index::format::{FormatWriter, SamplesFormat, SamplesFormatReader};
 use crate::series_index::identity::IdentityEncoding;
 use crate::series_index::{MetricSeriesId, TABLE_ID_COLUMN, TSID_COLUMN};
+use crate::sst::location;
 
 /// Reject unsupported narthex schemas before accepting mutations that cannot flush.
 pub(crate) fn validate_narthex_metadata(
@@ -141,40 +140,10 @@ impl Default for ColumnarSamplesFormat {
         Self {
             block_rows: MAX_ROWS,
             part_bytes: 512 * 1024 * 1024,
-            metadata_bytes: 8 * 1024 * 1024,
+            metadata_bytes: 4 * 1024 * 1024,
             page_bytes: metadata::PAGE_LIMIT,
             root_capacity: metadata::ROOT_CAPACITY,
         }
-    }
-}
-#[async_trait]
-impl SamplesFormat for ColumnarSamplesFormat {
-    fn format(&self) -> ArtifactFormat {
-        ArtifactFormat::ColumnarSamples
-    }
-    async fn writer(
-        &self,
-        metadata: RegionMetadataRef,
-        store: ObjectStore,
-        prefix: &str,
-        source_file_id: FileId,
-        generation: FileId,
-    ) -> Result<Box<dyn FormatWriter>> {
-        Ok(Box::new(writer::SamplesWriter::new(
-            self.clone(),
-            metadata,
-            store,
-            prefix,
-            source_file_id,
-            generation,
-        )?))
-    }
-    async fn reader(
-        &self,
-        store: ObjectStore,
-        handle: SamplesFileHandle,
-    ) -> Result<Box<dyn SamplesFormatReader>> {
-        Ok(Box::new(reader::SamplesReader::open(store, handle).await?))
     }
 }
 
@@ -263,9 +232,10 @@ impl ValueColumn {
         }
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Part {
     part_id: u32,
+    directory_bytes: u64,
     file_size: u64,
     num_rows: u64,
     num_blocks: u64,
@@ -274,11 +244,42 @@ struct Part {
     min_timestamp: i64,
     max_timestamp: i64,
 }
+impl Part {
+    fn from_groups(part_id: u32, file_size: u64, groups: &[metadata::Group]) -> Result<Self> {
+        let mut bounds = groups
+            .first()
+            .ok_or_else(|| invalid("empty sample part"))?
+            .root
+            .bounds;
+        let mut rows = 0u64;
+        let mut blocks = 0u64;
+        for group in groups {
+            bounds.extend(group.root.bounds);
+            rows = rows
+                .checked_add(group.rows)
+                .ok_or_else(|| invalid("sample part row count overflow"))?;
+            blocks = blocks
+                .checked_add(group.blocks)
+                .ok_or_else(|| invalid("sample part block count overflow"))?;
+        }
+        Ok(Self {
+            part_id,
+            file_size,
+            directory_bytes: (groups.len() * metadata::GROUP_BYTES) as u64,
+            num_rows: rows,
+            num_blocks: blocks,
+            first: bounds.first,
+            last: bounds.last,
+            min_timestamp: bounds.min,
+            max_timestamp: bounds.max,
+        })
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Manifest {
     /// Resolved from the owning file, not persisted in the codec manifest.
     #[serde(skip)]
-    prefix: Option<String>,
+    prefix: String,
     format: ArtifactFormat,
     version: u32,
     /// Mandatory discriminator; see [`IdentityEncoding`]. Never defaulted on read.
@@ -293,7 +294,7 @@ struct Manifest {
 impl Manifest {
     fn retained_size(&self) -> usize {
         std::mem::size_of::<Self>()
-            + self.prefix.as_ref().map_or(0, String::capacity)
+            + self.prefix.capacity()
             + self.timestamp.name.capacity()
             + self.files.capacity() * std::mem::size_of::<Part>()
             + self.fields.capacity() * std::mem::size_of::<ValueColumn>()
@@ -304,16 +305,11 @@ impl Manifest {
                 .sum::<usize>()
     }
 
-    fn prefix(&self) -> String {
-        self.prefix
-            .clone()
-            .unwrap_or_else(|| samples_prefix(self.region_id, self.generation))
-    }
     fn path(&self) -> String {
-        format!("{}manifest.json", self.prefix())
+        location::narthex_manifest_path(&self.prefix)
     }
     fn part_path(&self, id: u32) -> String {
-        format!("{}part-{id}.samples", self.prefix())
+        format!("{}part-{id}.samples", self.prefix)
     }
     fn validate_schema(&self) -> Result<()> {
         require(
@@ -379,9 +375,4 @@ fn valid_rows(rows: usize, fields: usize) -> bool {
     (1..=MAX_ROWS).contains(&rows)
         && (1..=MAX_FIELDS).contains(&fields)
         && rows * (17 + 8 * fields) + fields * rows.div_ceil(8) <= BLOCK_BYTES
-}
-
-/// Immutable samples output directory, independent of the source SST identity.
-pub(crate) fn samples_prefix(region_id: u64, generation: FileId) -> String {
-    format!("{region_id}/samples/{generation}/")
 }
