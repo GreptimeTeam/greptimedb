@@ -929,8 +929,8 @@ async fn test_shared_reclassification_keeps_the_visible_row_bounds() {
         let snapshot = engine
             .get_region(region_id)
             .unwrap()
-            .version()
-            .last_sequence;
+            .version_control
+            .committed_sequence();
         scan_row_sequences(
             engine,
             region_id,
