@@ -1113,7 +1113,10 @@ impl RegionWatermarkStream {
             .region_watermarks
             .push(common_recordbatch::adapter::RegionWatermarkEntry {
                 region_id: self.region_id,
+                // This stream proves a region-wide sequence bound, not a partition expression.
+                partition_expr: None,
                 watermark: Some(self.snapshot_seq),
+                // It says nothing about which files the region had visible.
             });
         metrics
     }
@@ -2637,6 +2640,7 @@ mod tests {
             metrics.region_watermarks,
             vec![RegionWatermarkEntry {
                 region_id: region_id.as_u64(),
+                partition_expr: None,
                 watermark: Some(99),
             }]
         );
@@ -2660,6 +2664,7 @@ mod tests {
         let metrics = RecordBatchMetrics {
             region_watermarks: vec![RegionWatermarkEntry {
                 region_id: region_id.as_u64(),
+                partition_expr: None,
                 watermark: None,
             }],
             ..Default::default()
@@ -2670,6 +2675,7 @@ mod tests {
             merged.region_watermarks,
             vec![RegionWatermarkEntry {
                 region_id: region_id.as_u64(),
+                partition_expr: None,
                 watermark: None,
             }]
         );
@@ -2698,6 +2704,7 @@ mod tests {
             metrics.region_watermarks,
             vec![RegionWatermarkEntry {
                 region_id: region_id.as_u64(),
+                partition_expr: None,
                 watermark: Some(99),
             }]
         );

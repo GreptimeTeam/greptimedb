@@ -703,6 +703,11 @@ pub struct RecordBatchMetrics {
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RegionWatermarkEntry {
     pub region_id: u64,
+    /// Identity (`PartitionExpr::as_json_str()`) of the partition expression this entry speaks
+    /// about, or `None` when it speaks about the region's complete value domain. A slice is
+    /// merged under its own key, never with the region's whole-domain entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition_expr: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watermark: Option<u64>,
 }
@@ -1850,10 +1855,12 @@ mod test {
             region_watermarks: vec![
                 RegionWatermarkEntry {
                     region_id: 1,
+                    partition_expr: None,
                     watermark: Some(100),
                 },
                 RegionWatermarkEntry {
                     region_id: 2,
+                    partition_expr: None,
                     watermark: None,
                 },
             ],

@@ -35,6 +35,14 @@ pub const FLOW_INCREMENTAL_MODE: &str = "flow.incremental_mode";
 /// file it adopted from another region into consumed and unconsumed rows. Only Flow's
 /// `sequence_range` delta sets it.
 pub const FLOW_READ_ROW_SEQUENCE: &str = "flow.read_row_sequence";
+/// Marks a Flow repair read: it only discovers or overwrites time windows, so it must never be
+/// refused for holding an old cursor - it is the read that repairs the state a stale cursor can
+/// no longer explain. Ordinary incremental deltas must not set it.
+pub const FLOW_REPAIR_MODE: &str = "flow.repair_mode";
+/// `flow.repair_mode` value: recovery dirty-window discovery.
+pub const FLOW_REPAIR_MODE_DISCOVERY: &str = "discovery";
+/// `flow.repair_mode` value: the fenced repair DML.
+pub const FLOW_REPAIR_MODE_FENCED: &str = "fenced";
 pub const FLOW_RETURN_REGION_SEQ: &str = "flow.return_region_seq";
 pub const FLOW_SINK_TABLE_ID: &str = "flow.sink_table_id";
 /// Flow scheduler binding for the logical time of one scheduled attempt.
@@ -47,6 +55,28 @@ pub const QUERY_ENABLE_REMOTE_DYNAMIC_FILTER_PUSHDOWN: &str =
 
 pub const FLOW_INCREMENTAL_MODE_MEMTABLE_ONLY: &str = "memtable_only";
 pub const FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE: &str = "sequence_range";
+
+/// The kind of Flow repair read requested through [`FLOW_REPAIR_MODE`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlowRepairMode {
+    /// Dirty-window discovery.
+    Discovery,
+    /// The fenced repair DML.
+    Fenced,
+}
+
+impl FlowRepairMode {
+    fn parse(value: &str) -> Result<Self> {
+        match value {
+            v if v.eq_ignore_ascii_case(FLOW_REPAIR_MODE_DISCOVERY) => Ok(Self::Discovery),
+            v if v.eq_ignore_ascii_case(FLOW_REPAIR_MODE_FENCED) => Ok(Self::Fenced),
+            _ => Err(invalid_query_context_extension(format!(
+                "Invalid value for {}: {}, expected {} or {}",
+                FLOW_REPAIR_MODE, value, FLOW_REPAIR_MODE_DISCOVERY, FLOW_REPAIR_MODE_FENCED
+            ))),
+        }
+    }
+}
 
 /// Query spill mode controlling disk manager behavior.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -217,6 +247,8 @@ pub struct FlowQueryExtensions {
     /// Whether the read bounds rows with [`Self::incremental_after_shards`] instead of the
     /// handle's admission barrier ([`FLOW_READ_ROW_SEQUENCE`]).
     pub read_row_sequence: bool,
+    /// Which kind of Flow repair read this is, if any (see [`FLOW_REPAIR_MODE`]).
+    pub repair_mode: Option<FlowRepairMode>,
     /// Whether the caller expects per-region watermark metadata in terminal metrics.
     pub return_region_seq: bool,
     /// Optional sink table id used to distinguish source scans from sink reads.
@@ -233,6 +265,7 @@ impl FlowQueryExtensions {
         let has_flow_context = extensions.contains_key(FLOW_INCREMENTAL_AFTER_SEQS)
             || extensions.contains_key(FLOW_INCREMENTAL_MODE)
             || extensions.contains_key(FLOW_READ_ROW_SEQUENCE)
+            || extensions.contains_key(FLOW_REPAIR_MODE)
             || extensions.contains_key(FLOW_RETURN_REGION_SEQ)
             || extensions.contains_key(FLOW_SINK_TABLE_ID);
 
@@ -271,6 +304,11 @@ impl FlowQueryExtensions {
             .map(|value| parse_bool(FLOW_READ_ROW_SEQUENCE, value.as_str()))
             .transpose()?
             .unwrap_or(false);
+
+        let repair_mode = extensions
+            .get(FLOW_REPAIR_MODE)
+            .map(|value| FlowRepairMode::parse(value.as_str()))
+            .transpose()?;
 
         let return_region_seq = extensions
             .get(FLOW_RETURN_REGION_SEQ)
@@ -323,6 +361,7 @@ impl FlowQueryExtensions {
             incremental_after_seqs,
             incremental_after_shards,
             incremental_mode,
+            repair_mode,
             read_row_sequence,
             return_region_seq,
             sink_table_id,
@@ -474,6 +513,11 @@ fn should_collect_region_watermark(
 /// Version marker of the expression-keyed cursor form. A reader refuses a version it does not
 /// know.
 const CURSOR_SHARD_VERSION: u64 = 2;
+const CURSOR_SHARD_VERSION_KEY: &str = "version";
+const CURSOR_SHARD_SHARDS_KEY: &str = "shards";
+const CURSOR_SHARD_EXPR_KEY: &str = "expr";
+const CURSOR_SHARD_SEQ_KEY: &str = "seq";
+const CURSOR_SHARD_UNTIL_KEY: &str = "until";
 
 /// The two shapes [`FLOW_INCREMENTAL_AFTER_SEQS`] has taken, kept apart so that a region-level
 /// number is never mistaken for a piece cursor (or the reverse).
@@ -806,6 +850,46 @@ fn validate_partition_expr(region_id: u64, expr: &str) -> Result<String> {
             region_id, FLOW_INCREMENTAL_AFTER_SEQS, expr, e
         ))),
     }
+}
+
+/// Encodes [`FLOW_INCREMENTAL_AFTER_SEQS`] as the expression-keyed cursors of every region.
+///
+/// The keys are the ones [`WirePieceCursors`] and [`WireCursorPiece`] read, so a producer cannot
+/// state a cursor the reader does not understand.
+pub fn encode_incremental_after_seqs(cursors: &BTreeMap<u64, Vec<CursorShard>>) -> Result<String> {
+    let encoded = cursors
+        .iter()
+        .map(|(region_id, shards)| {
+            let version = CURSOR_SHARD_VERSION;
+            let shards = shards
+                .iter()
+                .map(|shard| {
+                    let mut encoded = serde_json::json!({
+                        CURSOR_SHARD_EXPR_KEY: shard.partition_expr,
+                        CURSOR_SHARD_SEQ_KEY: shard.seq,
+                    });
+                    // A slice with no upper bound writes no `until`: the field states a bound,
+                    // and its absence is exactly the unbounded slice an older reader already
+                    // understands.
+                    if let Some(until) = shard.until {
+                        encoded[CURSOR_SHARD_UNTIL_KEY] = serde_json::json!(until);
+                    }
+                    encoded
+                })
+                .collect::<Vec<_>>();
+            let value = serde_json::json!({
+                CURSOR_SHARD_VERSION_KEY: version,
+                CURSOR_SHARD_SHARDS_KEY: shards,
+            });
+            (region_id.to_string(), value)
+        })
+        .collect::<BTreeMap<_, _>>();
+    serde_json::to_string(&encoded).map_err(|e| {
+        invalid_query_context_extension(format!(
+            "Failed to serialize {}: {}",
+            FLOW_INCREMENTAL_AFTER_SEQS, e
+        ))
+    })
 }
 
 fn parse_bool(option_name: &str, value: &str) -> Result<bool> {
@@ -1402,6 +1486,72 @@ mod flow_extension_tests {
         );
         assert_eq!(Some(10), parsed.region_cursor(7));
         assert_eq!(Some(5), parsed.region_cursor(8));
+    }
+
+    /// What the encoder states is what the reader reads back, piece by piece and bound by bound.
+    #[test]
+    fn test_encode_incremental_after_seqs_round_trips() {
+        let low = slice_expr(0, 50);
+        let high = slice_expr(50, 100);
+        let cursors = BTreeMap::from([
+            (1, vec![CursorShard::whole_domain(10)]),
+            (
+                2,
+                vec![
+                    CursorShard::new(Some(low.clone()), 10).with_until(15),
+                    CursorShard::new(Some(high.clone()), 3),
+                ],
+            ),
+        ]);
+
+        let json = encode_incremental_after_seqs(&cursors).unwrap();
+        // One version carries both shapes: a bound is an optional field of version 2, so a
+        // region that states one and a region that states none share the same marker.
+        assert_eq!(
+            serde_json::json!({
+                "1": {"version": 2, "shards": [{"expr": null, "seq": 10}]},
+                "2": {
+                    "version": 2,
+                    "shards": [
+                        {"expr": low, "seq": 10, "until": 15},
+                        {"expr": high, "seq": 3},
+                    ]
+                },
+            }),
+            serde_json::from_str::<serde_json::Value>(&json).unwrap()
+        );
+        assert_eq!(
+            Some(Arc::new(cursors)),
+            parse_after_seqs(&json).unwrap().creator_cursor_shards()
+        );
+    }
+
+    /// A cursor that states no upper bound writes exactly the bytes the earlier builds wrote: the
+    /// same keys, the same values and the same version marker, so a request that needs no bound
+    /// does not change at all.
+    #[test]
+    fn test_encode_incremental_after_seqs_is_byte_identical_without_a_bound() {
+        let low = slice_expr(0, 50);
+        let cursors = BTreeMap::from([
+            (1, vec![CursorShard::whole_domain(10)]),
+            (
+                2,
+                vec![
+                    CursorShard::new(Some(low.clone()), 10),
+                    CursorShard::whole_domain(3),
+                ],
+            ),
+        ]);
+
+        // `serde_json` keeps object keys sorted, so "shards" precedes "version"; the bytes are
+        // pinned as they are, because "the same bytes" is the claim.
+        assert_eq!(
+            format!(
+                r#"{{"1":{{"shards":[{{"expr":null,"seq":10}}],"version":2}},"2":{{"shards":[{{"expr":{},"seq":10}},{{"expr":null,"seq":3}}],"version":2}}}}"#,
+                serde_json::to_string(&low).unwrap()
+            ),
+            encode_incremental_after_seqs(&cursors).unwrap()
+        );
     }
 
     /// Old bytes must not be reinterpreted as new semantics: an unknown or missing version is

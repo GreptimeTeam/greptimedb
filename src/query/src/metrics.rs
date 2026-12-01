@@ -48,6 +48,17 @@ enum MergeState {
     },
 }
 
+/// A watermark's identity: the creator region and the partition expression it speaks about,
+/// `None` being the region's complete value domain.
+type WatermarkKey = (u64, Option<String>);
+
+/// One slice's merged state: the proof of its sequence bound.
+#[derive(Default)]
+struct MergedWatermarkSlice {
+    /// Proof state of the slice's bound; `None` until a report states one.
+    proof: Option<MergeState>,
+}
+
 lazy_static! {
     /// Timer of different stages in query.
     pub static ref QUERY_STAGE_ELAPSED: HistogramVec = register_histogram_vec!(
@@ -309,7 +320,7 @@ pub fn terminal_recordbatch_metrics_from_plan_if_requested(
 }
 
 fn collect_region_watermarks(plan: Arc<dyn ExecutionPlan>) -> Vec<RegionWatermarkEntry> {
-    let mut merged = BTreeMap::<u64, MergeState>::new();
+    let mut merged = BTreeMap::<WatermarkKey, MergedWatermarkSlice>::new();
     let mut stack = vec![plan];
 
     while let Some(plan) = stack.pop() {
@@ -331,7 +342,12 @@ fn collect_region_watermarks(plan: Arc<dyn ExecutionPlan>) -> Vec<RegionWatermar
     finalize_region_watermarks(merged)
 }
 
-/// Merge a batch of per-region watermark entries into the global merged state.
+/// Merge a batch of watermark entries into the global merged state.
+///
+/// Entries are merged per `(region, partition expression)`: an entry about one expression slice
+/// of a region is a statement about that slice only, and letting it share a key with the
+/// region's whole-domain entry would either advance a slice the round never read or forget that
+/// the region was opened.
 ///
 /// # Merge strategy: correctness over maximum
 ///
@@ -349,13 +365,24 @@ fn collect_region_watermarks(plan: Arc<dyn ExecutionPlan>) -> Vec<RegionWatermar
 /// checkpoint past rows that a competing MergeScan sub-stage has not yet
 /// scanned, causing Flow to skip data.
 fn merge_region_watermark_entries(
-    merged: &mut BTreeMap<u64, MergeState>,
+    merged: &mut BTreeMap<WatermarkKey, MergedWatermarkSlice>,
     entries: impl IntoIterator<Item = RegionWatermarkEntry>,
 ) {
     for entry in entries {
-        merged
-            .entry(entry.region_id)
-            .and_modify(|existing| match entry.watermark {
+        let RegionWatermarkEntry {
+            region_id,
+            partition_expr,
+            watermark,
+        } = entry;
+        let slice = merged.entry((region_id, partition_expr)).or_default();
+        match &mut slice.proof {
+            None => {
+                slice.proof = Some(match watermark {
+                    Some(seq) => MergeState::Proved(seq),
+                    None => MergeState::Unproved,
+                });
+            }
+            Some(existing) => match watermark {
                 None => match existing {
                     MergeState::Proved(_) => {
                         *existing = MergeState::Unproved;
@@ -377,16 +404,13 @@ fn merge_region_watermark_entries(
                         }
                     }
                 },
-            })
-            .or_insert(match entry.watermark {
-                Some(seq) => MergeState::Proved(seq),
-                None => MergeState::Unproved,
-            });
+            },
+        }
     }
 }
 
 fn merge_merge_scan_region_watermarks(
-    merged: &mut BTreeMap<u64, MergeState>,
+    merged: &mut BTreeMap<WatermarkKey, MergedWatermarkSlice>,
     regions: impl IntoIterator<Item = u64>,
     sub_stage_metrics: impl IntoIterator<Item = RecordBatchMetrics>,
 ) {
@@ -405,7 +429,8 @@ fn merge_merge_scan_region_watermarks(
     // Regions listed by a MergeScanExec participated even when no sub-stage can
     // prove a watermark. Merge missing per-scan region entries as explicit
     // `None` entries so an unproved participating branch vetoes any proof from
-    // another branch for the same region.
+    // another branch for the same region. No sub-stage said anything about one
+    // expression of it, so the missing entry is the region-wide one.
     merge_region_watermark_entries(
         merged,
         regions
@@ -413,28 +438,34 @@ fn merge_merge_scan_region_watermarks(
             .filter(|region_id| !proved_or_unproved_regions.contains(region_id))
             .map(|region_id| RegionWatermarkEntry {
                 region_id,
+                partition_expr: None,
                 watermark: None,
             }),
     );
 }
 
-fn finalize_region_watermarks(merged: BTreeMap<u64, MergeState>) -> Vec<RegionWatermarkEntry> {
+fn finalize_region_watermarks(
+    merged: BTreeMap<WatermarkKey, MergedWatermarkSlice>,
+) -> Vec<RegionWatermarkEntry> {
     merged
         .into_iter()
-        .map(|(region_id, state)| RegionWatermarkEntry {
-            region_id,
-            watermark: match state {
-                MergeState::Unproved => None,
-                MergeState::Proved(seq) => Some(seq),
-                MergeState::Conflict { watermarks } => {
-                    warn!(
-                        "Conflicting proved watermarks for region {}: {:?}; degrading to unproved",
-                        region_id, watermarks
-                    );
-                    None
-                }
+        .map(
+            |((region_id, partition_expr), slice)| RegionWatermarkEntry {
+                region_id,
+                watermark: match slice.proof.unwrap_or(MergeState::Unproved) {
+                    MergeState::Unproved => None,
+                    MergeState::Proved(seq) => Some(seq),
+                    MergeState::Conflict { watermarks } => {
+                        warn!(
+                            "Conflicting proved watermarks for region {} expression {:?}: {:?}; degrading to unproved",
+                            region_id, partition_expr, watermarks
+                        );
+                        None
+                    }
+                },
+                partition_expr,
             },
-        })
+        )
         .collect()
 }
 
@@ -504,6 +535,7 @@ mod tests {
                 .iter()
                 .map(|(region_id, watermark)| RegionWatermarkEntry {
                     region_id: *region_id,
+                    partition_expr: None,
                     watermark: *watermark,
                 })
                 .collect(),
@@ -567,6 +599,7 @@ mod tests {
                 .region_watermarks,
             vec![RegionWatermarkEntry {
                 region_id: RegionId::new(43, 0).as_u64(),
+                partition_expr: None,
                 watermark: None,
             }]
         );
@@ -583,10 +616,12 @@ mod tests {
             vec![
                 RegionWatermarkEntry {
                     region_id: 1,
+                    partition_expr: None,
                     watermark: None,
                 },
                 RegionWatermarkEntry {
                     region_id: 2,
+                    partition_expr: None,
                     watermark: None,
                 },
             ]
@@ -610,6 +645,7 @@ mod tests {
             finalize_region_watermarks(merged),
             vec![RegionWatermarkEntry {
                 region_id: 42,
+                partition_expr: None,
                 watermark: Some(7),
             }]
         );
@@ -632,6 +668,7 @@ mod tests {
             finalize_region_watermarks(merged),
             vec![RegionWatermarkEntry {
                 region_id: 7,
+                partition_expr: None,
                 watermark: None,
             }]
         );
@@ -654,6 +691,7 @@ mod tests {
             finalize_region_watermarks(merged),
             vec![RegionWatermarkEntry {
                 region_id: 9,
+                partition_expr: None,
                 watermark: None,
             }]
         );
@@ -676,6 +714,7 @@ mod tests {
             finalize_region_watermarks(merged),
             vec![RegionWatermarkEntry {
                 region_id: 9,
+                partition_expr: None,
                 watermark: None,
             }]
         );
@@ -696,6 +735,7 @@ mod tests {
             finalize_region_watermarks(merged),
             vec![RegionWatermarkEntry {
                 region_id: 9,
+                partition_expr: None,
                 watermark: None,
             }]
         );
@@ -716,6 +756,7 @@ mod tests {
             finalize_region_watermarks(merged),
             vec![RegionWatermarkEntry {
                 region_id: 9,
+                partition_expr: None,
                 watermark: None,
             }]
         );

@@ -22,8 +22,8 @@ use catalog::kvbackend::KvBackendCatalogManager;
 use client::OutputWithMetrics;
 use common_error::ext::BoxedError;
 use common_meta::key::schema_name::SchemaNameKey;
-use common_query::OutputData;
 use common_query::logical_plan::breakup_insert_plan;
+use common_query::OutputData;
 use common_telemetry::tracing::warn;
 use common_telemetry::{debug, info};
 use common_time::{TimeToLive, Timestamp};
@@ -39,7 +39,7 @@ use futures::TryStreamExt;
 use query::QueryEngineRef;
 use query::options::{
     FLOW_INCREMENTAL_AFTER_SEQS, FLOW_INCREMENTAL_MODE, FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE,
-    FLOW_RETURN_REGION_SEQ,
+    FLOW_REPAIR_MODE, FLOW_REPAIR_MODE_DISCOVERY, FLOW_RETURN_REGION_SEQ,
 };
 use query::query_engine::DefaultSerializer;
 use session::context::QueryContextRef;
@@ -869,6 +869,9 @@ impl BatchingTask {
             (FLOW_RETURN_REGION_SEQ, "true"),
             (FLOW_INCREMENTAL_MODE, FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE),
             (FLOW_INCREMENTAL_AFTER_SEQS, lower_json.as_str()),
+            // This query only discovers the windows a stale cursor can no longer explain; it
+            // does not need row-level sequence exactness.
+            (FLOW_REPAIR_MODE, FLOW_REPAIR_MODE_DISCOVERY),
         ];
         let mut peer_desc = None;
         let result = frontend_client

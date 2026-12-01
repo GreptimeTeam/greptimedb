@@ -39,7 +39,8 @@ use pretty_assertions::assert_eq;
 use prost::Message;
 use query::options::{
     FLOW_INCREMENTAL_AFTER_SEQS, FLOW_INCREMENTAL_MODE, FLOW_INCREMENTAL_MODE_MEMTABLE_ONLY,
-    FLOW_SCHEDULED_TIME_MILLIS, FLOW_SINK_TABLE_ID, QueryOptions,
+    FLOW_READ_ROW_SEQUENCE, FLOW_REPAIR_MODE, FLOW_REPAIR_MODE_FENCED, FLOW_SCHEDULED_TIME_MILLIS,
+    FLOW_SINK_TABLE_ID, QueryOptions,
 };
 use session::context::QueryContext;
 use snafu::ResultExt;
@@ -1449,7 +1450,10 @@ fn recovery_stream_output(
                 .into_iter()
                 .map(|(region_id, watermark)| RegionWatermarkEntry {
                     region_id,
+                    partition_expr: None,
                     watermark,
+                    // The fixture states a region-wide watermark and says nothing about
+                    // which files were visible, which is "unknown" rather than "none".
                 })
                 .collect(),
             ..Default::default()
@@ -1835,6 +1839,7 @@ fn output_with_region_watermarks(
             .into_iter()
             .map(|(region_id, watermark)| RegionWatermarkEntry {
                 region_id,
+                partition_expr: None,
                 watermark,
             })
             .collect(),
@@ -2982,6 +2987,11 @@ async fn test_sequence_range_producer_emits_capable_source_extensions() {
                 FLOW_INCREMENTAL_AFTER_SEQS,
                 serde_json::json!({"1024": 10, "2048": 20}).to_string(),
             ),
+            // A capable `sequence_range` delta is also the read that splits an adopted
+            // file into consumed and unconsumed rows, so the producer asks the scan for
+            // the physical `__sequence` column and for the substituted cut to hide the
+            // rows whose number a compaction substituted.
+            (FLOW_READ_ROW_SEQUENCE, "true".to_string()),
         ]
     );
 }
@@ -4706,4 +4716,44 @@ async fn test_fenced_incremental_delta_default_wrapper_rejects_before_dispatch()
     let state = task.state.read().unwrap();
     assert_eq!(state.checkpoints(), &BTreeMap::from([(1_u64, 10_u64)]));
     assert_eq!(state.checkpoint_mode(), CheckpointMode::Incremental);
+}
+
+/// Regression: the fenced repair DML is not an incremental delta, but it must still
+/// carry `flow.repair_mode=fenced`, otherwise mito2 rejects it with `C < B` and the
+/// repair loop never terminates.
+#[tokio::test]
+async fn test_build_flow_query_extensions_marks_fenced_repair_dml() {
+    let (task, _) = new_test_task_engine_and_plan_with_query(
+        "SELECT number, ts FROM numbers_with_ts",
+        "numbers_with_ts",
+    )
+    .await
+    .into_task_and_plan();
+
+    task.state
+        .write()
+        .unwrap()
+        .advance_checkpoints(HashMap::from([(1_u64, 10_u64)]));
+    task.state.write().unwrap().start_fenced_repair_windows(
+        BTreeMap::from([(1_u64, 10_u64)]),
+        vec![(Timestamp::new_second(0), Timestamp::new_second(10))],
+    );
+
+    // `can_advance_checkpoints == false`: exactly what a fenced repair DML gets.
+    let extensions = task
+        .build_flow_query_extensions(false, false)
+        .await
+        .unwrap();
+    assert!(
+        extensions.contains(&(FLOW_REPAIR_MODE, FLOW_REPAIR_MODE_FENCED.to_string())),
+        "fenced repair DML must mark the repair mode, got: {extensions:?}"
+    );
+
+    // An ordinary delta (no pending repair) must not mark it.
+    task.state.write().unwrap().abandon_fenced_repair();
+    let extensions = task.build_flow_query_extensions(true, true).await.unwrap();
+    assert!(
+        !extensions.iter().any(|(key, _)| *key == FLOW_REPAIR_MODE),
+        "ordinary deltas must not mark the repair mode, got: {extensions:?}"
+    );
 }

@@ -30,7 +30,6 @@ use common_time::Timezone;
 use futures::stream::{FuturesUnordered, StreamExt};
 use meta_client::client::MetaClient;
 use query::datafusion::QUERY_PARALLELISM_HINT;
-use query::metrics::terminal_recordbatch_metrics_from_plan;
 use query::options::{FlowQueryExtensions, QueryOptions};
 use rand::rng;
 use rand::seq::SliceRandom;
@@ -506,7 +505,9 @@ impl FrontendClient {
         snapshot_seqs: &HashMap<u64, u64>,
         peer_desc: &mut Option<PeerDesc>,
     ) -> Result<OutputWithMetrics, Error> {
-        let flow_extensions = build_flow_extensions(extensions)?;
+        // Validated before dispatch; a standalone statement reports its terminal metrics through
+        // its own output stream, so nothing here reads them off the output.
+        build_flow_extensions(extensions)?;
         match self {
             FrontendClient::Distributed {
                 query, batch_opts, ..
@@ -577,9 +578,7 @@ impl FrontendClient {
                 database_client
                     .do_query(Request::Query(request), ctx.clone())
                     .await
-                    .map(|output| {
-                        wrap_standalone_output_with_terminal_metrics(output, &flow_extensions)
-                    })
+                    .map(OutputWithMetrics::from_output)
                     .map_err(BoxedError::new)
                     .context(ExternalSnafu)
             }
@@ -769,28 +768,6 @@ fn build_flow_extensions(extensions: &[(&str, &str)]) -> Result<FlowQueryExtensi
         .map(|extensions| extensions.unwrap_or_default())
 }
 
-fn wrap_standalone_output_with_terminal_metrics(
-    output: Output,
-    flow_extensions: &FlowQueryExtensions,
-) -> OutputWithMetrics {
-    let should_collect_region_watermark = flow_extensions.should_collect_region_watermark();
-    let terminal_metrics =
-        if should_collect_region_watermark && !matches!(&output.data, OutputData::Stream(_)) {
-            output
-                .meta
-                .plan
-                .clone()
-                .and_then(terminal_recordbatch_metrics_from_plan)
-        } else {
-            None
-        };
-    let result = OutputWithMetrics::from_output(output);
-    if let Some(metrics) = terminal_metrics {
-        result.metrics.update(Some(metrics));
-    }
-    result
-}
-
 /// Describe a peer of frontend
 #[derive(Debug, Default, Clone)]
 pub enum PeerDesc {
@@ -905,6 +882,9 @@ mod tests {
     struct SnapshotBindingHandler;
 
     #[derive(Debug)]
+    struct TerminalReportHandler;
+
+    #[derive(Debug)]
     struct RejectUnauthenticatedFlight;
 
     #[derive(Debug)]
@@ -969,6 +949,7 @@ mod tests {
                 metrics: RecordBatchMetrics {
                     region_watermarks: vec![common_recordbatch::adapter::RegionWatermarkEntry {
                         region_id: 42,
+                        partition_expr: None,
                         watermark: Some(99),
                     }],
                     ..Default::default()
@@ -988,6 +969,34 @@ mod tests {
             assert_eq!(ctx.extension("flow.return_region_seq"), Some("true"));
             assert_eq!(ctx.channel(), Channel::Internal);
             Ok(Output::new_with_affected_rows(1))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl GrpcQueryHandlerWithBoxedError for TerminalReportHandler {
+        async fn do_query(
+            &self,
+            _query: Request,
+            _ctx: QueryContextRef,
+        ) -> std::result::Result<Output, BoxedError> {
+            let schema = Arc::new(Schema::new(vec![ColumnSchema::new(
+                "v",
+                ConcreteDataType::int32_datatype(),
+                false,
+            )]));
+            Ok(Output::new_with_stream(Box::pin(MockMetricsStream {
+                schema,
+                batch: None,
+                metrics: RecordBatchMetrics {
+                    region_watermarks: vec![common_recordbatch::adapter::RegionWatermarkEntry {
+                        region_id: 42,
+                        partition_expr: None,
+                        watermark: Some(99),
+                    }],
+                    ..Default::default()
+                },
+                terminal_metrics_only: true,
+            })))
         }
     }
 
@@ -1282,6 +1291,46 @@ mod tests {
 
         assert!(result.metrics.is_ready());
         assert!(result.region_watermark_map().is_none());
+    }
+
+    /// A statement that returns affected rows forwards the report its input stream stated — the
+    /// snapshot the statement took when it drained the read, not something derived from the plan.
+    #[tokio::test]
+    async fn test_query_with_terminal_metrics_forwards_the_statement_snapshot() {
+        let handler: Arc<dyn GrpcQueryHandlerWithBoxedError> = Arc::new(TerminalReportHandler);
+        let client =
+            FrontendClient::from_grpc_handler(Arc::downgrade(&handler), QueryOptions::default());
+        let mut peer_desc = None;
+
+        let result = client
+            .query_with_terminal_metrics(
+                "greptime",
+                "public",
+                QueryRequest {
+                    query: Some(Query::Sql("insert into t select * from src".to_string())),
+                },
+                &[("flow.return_region_seq", "true")],
+                &HashMap::new(),
+                &mut peer_desc,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(peer_desc, Some(PeerDesc::Standalone)));
+
+        let metrics = result.metrics.clone();
+        let OutputData::Stream(stream) = result.output.data else {
+            panic!("a standalone statement reports its metrics through its stream");
+        };
+        common_recordbatch::util::collect(stream).await.unwrap();
+        assert!(metrics.is_ready());
+        assert!(
+            metrics.get().is_some(),
+            "the statement's terminal metrics must reach the caller"
+        );
+        assert_eq!(
+            metrics.region_watermark_map(),
+            Some(HashMap::from([(42_u64, 99_u64)]))
+        );
     }
 
     #[tokio::test]

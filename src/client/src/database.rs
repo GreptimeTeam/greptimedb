@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,7 +46,7 @@ use common_grpc::flight::{
     FLOW_EXTENSIONS_METADATA_KEY, FlightDecoder, FlightMessage, SNAPSHOT_SEQS_METADATA_KEY,
 };
 use common_query::Output;
-use common_recordbatch::adapter::RecordBatchMetrics;
+use common_recordbatch::adapter::{RecordBatchMetrics, RegionWatermarkEntry};
 use common_recordbatch::error::ExternalSnafu;
 use common_recordbatch::{OrderOption, RecordBatch, RecordBatchStream, RecordBatchStreamWrapper};
 use common_telemetry::tracing::Span;
@@ -179,18 +180,53 @@ impl OutputMetrics {
         self.inner.metrics.read().unwrap().clone()
     }
 
+    /// Returns the terminal metrics' `(region, partition expression, watermark)` statements.
+    ///
+    /// `partition_expr` is the identity a `(region, slice)` cursor is keyed by (`None` = the
+    /// region's complete value domain) and `watermark` is the sequence the read proved for that
+    /// slice, or `None` when the slice participated without a proof. A slice is never projected
+    /// onto its region here, and an unproved slice stays in place instead of disappearing.
+    ///
+    /// Statements about the same slice are merged: equal proofs converge, and a differing proof
+    /// is a conflict that degrades the slice to unproved. Nothing takes the `min`/`max` of two
+    /// proofs.
+    pub fn region_watermark_entries(&self) -> Option<Vec<RegionWatermarkEntry>> {
+        let mut slices = BTreeMap::<(u64, Option<String>), RegionWatermarkEntry>::new();
+        for entry in self.get()?.region_watermarks {
+            match slices.entry((entry.region_id, entry.partition_expr.clone())) {
+                Entry::Occupied(mut occupied) => {
+                    let merged = occupied.get_mut();
+                    merged.watermark = merge_watermark_proof(merged.watermark, entry.watermark);
+                }
+                Entry::Vacant(vacant) => {
+                    vacant.insert(entry);
+                }
+            }
+        }
+        Some(slices.into_values().collect())
+    }
+
     /// Returns proved per-region watermarks.
     ///
-    /// Entries whose watermark is `None` are intentionally omitted because they
-    /// represent participating regions whose terminal sequence bound was not
-    /// provable.
+    /// A region is omitted when **any** of its slices is unproved, and otherwise reports the
+    /// minimum over its slices: a region-keyed consumer cannot claim a sequence that one of the
+    /// region's expressions has not reached. This is a convenience projection of
+    /// [`Self::region_watermark_entries`]; a consumer that owns per-slice cursors reads the
+    /// triples instead of losing the expression dimension here.
     pub fn region_watermark_map(&self) -> Option<std::collections::HashMap<u64, u64>> {
+        let mut regions: std::collections::HashMap<u64, Option<u64>> = Default::default();
+        for entry in self.region_watermark_entries()? {
+            let slot = regions.entry(entry.region_id).or_insert(entry.watermark);
+            *slot = match (*slot, entry.watermark) {
+                (Some(current), Some(seq)) => Some(current.min(seq)),
+                _ => None,
+            };
+        }
         Some(
-            self.get()?
-                .region_watermarks
+            regions
                 .into_iter()
-                .filter_map(|entry| entry.watermark.map(|seq| (entry.region_id, seq)))
-                .collect::<std::collections::HashMap<_, _>>(),
+                .filter_map(|(region_id, watermark)| watermark.map(|seq| (region_id, seq)))
+                .collect(),
         )
     }
 
@@ -238,6 +274,13 @@ impl OutputWithMetrics {
         self.metrics.region_watermark_map()
     }
 
+    /// Returns the terminal metrics' `(region, partition expression, watermark)` statements.
+    ///
+    /// See [`OutputMetrics::region_watermark_entries`].
+    pub fn region_watermark_entries(&self) -> Option<Vec<RegionWatermarkEntry>> {
+        self.metrics.region_watermark_entries()
+    }
+
     /// Returns all regions participating in terminal metric collection.
     pub fn participating_regions(&self) -> Option<std::collections::BTreeSet<u64>> {
         self.metrics.participating_regions()
@@ -246,6 +289,18 @@ impl OutputWithMetrics {
     /// Drops the terminal metrics handle and returns the original output.
     pub fn into_output(self) -> Output {
         self.output
+    }
+}
+
+/// Merges two proofs of the same `(region, partition expression)` slice.
+///
+/// Equal proofs converge; anything else is a slice whose bound is not provable, so the result is
+/// `None`. Not `min`/`max`: taking either would advance a cursor past a sequence one of the
+/// statements never proved.
+fn merge_watermark_proof(current: Option<u64>, incoming: Option<u64>) -> Option<u64> {
+    match (current, incoming) {
+        (Some(current), Some(incoming)) if current == incoming => Some(current),
+        _ => None,
     }
 }
 
@@ -1136,6 +1191,7 @@ mod tests {
         serde_json::to_string(&RecordBatchMetrics {
             region_watermarks: vec![common_recordbatch::adapter::RegionWatermarkEntry {
                 region_id: 7,
+                partition_expr: None,
                 watermark: Some(seq),
             }],
             ..Default::default()
@@ -1367,6 +1423,7 @@ mod tests {
             metrics: RecordBatchMetrics {
                 region_watermarks: vec![common_recordbatch::adapter::RegionWatermarkEntry {
                     region_id: 7,
+                    partition_expr: None,
                     watermark: Some(42),
                 }],
                 ..Default::default()
