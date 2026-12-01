@@ -193,7 +193,7 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   the worker holds a catchup or reload registration for the region (`is_catching_up_or_reloading`);
   a follower opened after a close is not refused for its predecessor's catchup.
   A takeover (no reported entry) is prepared by `prepare_takeovers` in `engine.rs` (manifest
-  version, one heartbeat request, one WAL listing per source of a region that writes the WAL)
+  version, one heartbeat request, one WAL listing per source, even after ALTER enables skip_wal)
   and waits for its candidate lease (`GrantedLeases::wait_for_candidate_lease`) before it
   commits after that version.
 - A leader that is writable, altering or editing replays its pending tails in one
