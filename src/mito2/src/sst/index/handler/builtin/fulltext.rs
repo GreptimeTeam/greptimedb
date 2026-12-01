@@ -63,8 +63,7 @@ impl FulltextPlan {
         let mut entries = Vec::new();
         for column in &context.metadata.column_metadatas {
             for (target, options) in
-                FulltextIndexer::targets(column, &context.build_type, context.rebuild_source)
-                    .map_err(BoxedError::new)?
+                FulltextIndexer::targets(column, &context.build_type).map_err(BoxedError::new)?
             {
                 entries.push(PlanEntry {
                     column_id: target_column_id(&target),
@@ -101,10 +100,25 @@ impl PlannedIndex for FulltextPlan {
         &self.entries
     }
 
+    fn has_json_path_targets(&self) -> bool {
+        self.targets
+            .iter()
+            .any(|(_, _, target, _)| matches!(target, IndexTarget::JsonPath(_)))
+    }
+
     async fn build(
         &self,
         context: &BuildContext<'_>,
     ) -> Result<Option<Box<dyn IndexCreator>>, BoxedError> {
+        let targets: Vec<_> = self
+            .targets
+            .iter()
+            .filter(|(_, _, target, _)| context.can_build_target(target))
+            .cloned()
+            .collect();
+        if targets.is_empty() {
+            return Ok(None);
+        }
         FulltextIndexer::new_with_targets(
             &context.metadata.region_id,
             &context.output.file_id(),
@@ -112,7 +126,7 @@ impl PlannedIndex for FulltextPlan {
             context.metadata,
             self.config.compress,
             self.config.mem_threshold_on_create(),
-            self.targets.clone(),
+            targets,
         )
         .await
         .map(|creator| creator.map(|c| Box::new(c) as Box<dyn IndexCreator>))

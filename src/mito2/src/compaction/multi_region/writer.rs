@@ -198,6 +198,7 @@ impl<'a> TargetWriter<'a> {
             file_size: info.file_size,
             max_row_group_uncompressed_size: info.max_row_group_uncompressed_size,
             max_row_group_decoded_size: info.max_row_group_decoded_size,
+            json_path_index_skips: Vec::new(),
             available_indexes: info.index_metadata.build_available_indexes(),
             indexes: info.index_metadata.build_indexes()?,
             index_file_size: info.index_metadata.file_size,

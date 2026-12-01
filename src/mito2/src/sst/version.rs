@@ -132,6 +132,13 @@ impl SstVersion {
                 .files
                 .entry(file.file_id)
                 .and_modify(|f| {
+                    // A skip-only publication keeps the same Puffin file.
+                    if f.meta_ref().index_version == new_index_version
+                        && f.meta_ref().json_path_index_skips != file.json_path_index_skips
+                    {
+                        *f = f.with_updated_index(file.clone());
+                        return;
+                    }
                     if f.meta_ref() == file.as_ref() || f.meta_ref().is_index_up_to_date(&file) {
                         // same file meta or current file handle's index is up-to-date, skip adding
                         if f.index_id().version > new_index_version {

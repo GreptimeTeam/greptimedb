@@ -114,10 +114,25 @@ impl PlannedIndex for InvertedPlan {
         &self.entries
     }
 
+    fn has_json_path_targets(&self) -> bool {
+        self.targets
+            .iter()
+            .any(|target| matches!(target, IndexTarget::JsonPath(_)))
+    }
+
     async fn build(
         &self,
         context: &BuildContext<'_>,
     ) -> Result<Option<Box<dyn IndexCreator>>, BoxedError> {
+        let targets: Vec<_> = self
+            .targets
+            .iter()
+            .filter(|target| context.can_build_target(target))
+            .cloned()
+            .collect();
+        if targets.is_empty() {
+            return Ok(None);
+        }
         // Segments may span row groups; readers split them at row group boundaries.
         Ok(Some(Box::new(InvertedIndexer::new(
             context.output.file_id(),
@@ -125,7 +140,7 @@ impl PlannedIndex for InvertedPlan {
             context.intermediate_manager.clone(),
             self.config.mem_threshold_on_create(),
             self.segment_row_count,
-            self.targets.clone(),
+            targets,
         ))))
     }
 
@@ -142,13 +157,8 @@ impl PlannedIndex for InvertedPlan {
 fn json_inverted_targets(context: &PlanContext<'_>) -> Result<Vec<IndexTarget>, BoxedError> {
     let mut targets = Vec::new();
     for column in &context.metadata.column_metadatas {
-        for hint in json_index_hints(
-            column,
-            &context.build_type,
-            context.rebuild_source,
-            IndexKind::Inverted,
-        )
-        .map_err(BoxedError::new)?
+        for hint in json_index_hints(column, &context.build_type, IndexKind::Inverted)
+            .map_err(BoxedError::new)?
         {
             if !hint.inverted_index
                 || !(hint.data_type.is_numeric()
@@ -249,14 +259,13 @@ mod tests {
         for (build_type, expected_columns) in [
             (IndexBuildType::Flush, vec![0, 2]),
             (IndexBuildType::Compact, vec![0, 2]),
-            (IndexBuildType::Manual, vec![0]),
-            (IndexBuildType::SchemaChange, vec![0]),
+            (IndexBuildType::Manual, vec![0, 2]),
+            (IndexBuildType::SchemaChange, vec![0, 2]),
         ] {
             let context = PlanContext {
                 metadata: &metadata,
                 index_options: &options,
                 build_type: build_type.clone(),
-                rebuild_source: None,
                 existing_indexes: &[],
             };
             let plan = InvertedPlan::plan(&config, &context).unwrap().unwrap();

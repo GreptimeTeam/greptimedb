@@ -127,6 +127,24 @@ impl PredicateKey {
         Self::Fulltext(FulltextIndexKey::new(predicates))
     }
 
+    /// Rebuilt JSON fulltext blobs may use settings different from the original SST.
+    pub(crate) fn fulltext_for_sst(
+        predicates: Arc<BTreeMap<IndexTarget, FulltextRequest>>,
+        region_id: store_api::storage::RegionId,
+        schema_version: u64,
+        index_version: u64,
+    ) -> Self {
+        let mut key = FulltextIndexKey::new(predicates);
+        if key
+            .predicates
+            .keys()
+            .any(|target| matches!(target, IndexTarget::JsonPath(_)))
+        {
+            key.generation = Some((region_id, schema_version, index_version));
+        }
+        Self::Fulltext(key)
+    }
+
     /// Creates a new bloom filter key.
     pub fn new_bloom(predicates: Arc<BTreeMap<IndexTarget, Vec<InListPredicate>>>) -> Self {
         Self::Bloom(BloomFilterKey::new(predicates))
@@ -156,6 +174,7 @@ impl PredicateKey {
 /// Key for fulltext index queries.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct FulltextIndexKey {
+    generation: Option<(store_api::storage::RegionId, u64, u64)>,
     predicates: Arc<BTreeMap<IndexTarget, FulltextRequest>>,
     mem_usage: usize,
 }
@@ -187,6 +206,7 @@ impl FulltextIndexKey {
             })
             .sum();
         Self {
+            generation: None,
             predicates,
             mem_usage,
         }

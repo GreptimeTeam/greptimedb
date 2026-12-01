@@ -21,12 +21,11 @@ use common_telemetry::warn;
 use datatypes::arrow::array::{Array, LargeStringArray, StringArray};
 use datatypes::arrow::datatypes::DataType;
 use datatypes::arrow::record_batch::RecordBatch;
-use datatypes::schema::{FulltextAnalyzer, FulltextBackend};
+use datatypes::schema::FulltextBackend;
 use datatypes::vectors::VectorRef;
 use index::fulltext_index::create::{
     BloomFilterFulltextIndexCreator, FulltextIndexCreator, TantivyFulltextIndexCreator,
 };
-use index::fulltext_index::{Analyzer, Config};
 use index::target::IndexTarget;
 use puffin::blob_metadata::CompressionCodec;
 use puffin::puffin_manager::PutOptions;
@@ -42,7 +41,7 @@ use crate::error::{
 use crate::read::Batch;
 use crate::sst::index::column::{extract_json_type_hint_values, json_index_hints};
 use crate::sst::index::fulltext_index::{INDEX_BLOB_TYPE_BLOOM, INDEX_BLOB_TYPE_TANTIVY};
-use crate::sst::index::handler::JsonIndexRebuildSource;
+
 use crate::sst::index::intermediate::{
     IntermediateLocation, IntermediateManager, TempFileProvider,
 };
@@ -83,7 +82,7 @@ impl FulltextIndexer {
     ) -> Result<Option<Self>> {
         let mut targets = Vec::new();
         for column in &metadata.column_metadatas {
-            for (target, options) in Self::targets(column, &build_type, None)? {
+            for (target, options) in Self::targets(column, &build_type)? {
                 targets.push((
                     column.column_id,
                     column.column_schema.name.clone(),
@@ -122,14 +121,7 @@ impl FulltextIndexer {
             // in the same column use separate intermediate directories.
             let intm_path = intermediate_manager.fulltext_path(region_id, sst_file_id, column_id);
 
-            let config = Config {
-                analyzer: match options.analyzer {
-                    FulltextAnalyzer::English => Analyzer::English,
-                    FulltextAnalyzer::Chinese => Analyzer::Chinese,
-                },
-                case_sensitive: options.case_sensitive,
-            };
-
+            let config = super::fulltext_config(&options);
             let inner = match options.backend {
                 FulltextBackend::Tantivy => {
                     let creator = TantivyFulltextIndexCreator::new(&intm_path, config, mem_limit)
@@ -175,7 +167,6 @@ impl FulltextIndexer {
     pub(crate) fn targets(
         column: &store_api::metadata::ColumnMetadata,
         build_type: &IndexBuildType,
-        source: Option<JsonIndexRebuildSource<'_>>,
     ) -> Result<Vec<(IndexTarget, datatypes::schema::FulltextOptions)>> {
         // Tag columns don't support fulltext index now.
         // If we need to support fulltext index for tag columns, we also need to parse
@@ -199,7 +190,7 @@ impl FulltextIndexer {
         if let Some(options) = options.filter(|options| options.enable) {
             targets.push((IndexTarget::ColumnId(column.column_id), options));
         }
-        for hint in json_index_hints(column, build_type, source, IndexKind::Fulltext)? {
+        for hint in json_index_hints(column, build_type, IndexKind::Fulltext)? {
             let Some(options) = hint.fulltext_index.filter(|o| o.enable) else {
                 continue;
             };
@@ -664,7 +655,7 @@ mod tests {
                         )
                         .await
                         .unwrap()
-                        .is_none()
+                        .is_some()
                     );
                 }
                 let mut creator = FulltextIndexer::new(
@@ -806,7 +797,7 @@ mod tests {
                         &metadata,
                     )
                     .with_bloom_filter_cache(Some(cache.clone()));
-                    let requests = applier.compatible_requests_for_sst(&metadata).unwrap();
+                    let requests = applier.compatible_requests_for_sst(&metadata, &[]).unwrap();
                     assert_eq!(requests.len(), 1);
                     for change in 0..3 {
                         let mut changed_hints = hints.to_vec();
@@ -832,13 +823,16 @@ mod tests {
                                 ),
                             )));
                         assert_eq!(
-                            applier.compatible_requests_for_sst(&changed).is_some(),
+                            applier.compatible_requests_for_sst(&changed, &[]).is_some(),
                             change == 0 && backend == FulltextBackend::Bloom,
                         );
                     }
                     assert!(
                         applier
-                            .compatible_requests_for_sst(&mock_region_metadata(backend.clone()))
+                            .compatible_requests_for_sst(
+                                &mock_region_metadata(backend.clone()),
+                                &[]
+                            )
                             .is_none()
                     );
                     for _ in 0..2 {
@@ -1119,7 +1113,7 @@ mod tests {
             );
 
             let requests = applier
-                .compatible_requests_for_sst(&region_metadata)
+                .compatible_requests_for_sst(&region_metadata, &[])
                 .unwrap();
             let backend = backend.clone();
             async move {

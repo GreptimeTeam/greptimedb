@@ -282,7 +282,11 @@ impl IndexRegistry {
         err: BoxedError,
         failure: &mut Option<Arc<Error>>,
     ) {
-        if handler.kinds().iter().all(|kind| kind.is_builtin()) && cfg!(any(test, feature = "test"))
+        if matches!(
+            context.build_type,
+            IndexBuildType::Flush | IndexBuildType::Compact
+        ) && handler.kinds().iter().all(|kind| kind.is_builtin())
+            && cfg!(any(test, feature = "test"))
         {
             panic!(
                 "Failed to prepare built-in index, region_id: {}, err: {err}",
@@ -585,7 +589,6 @@ mod tests {
             metadata: &metadata,
             index_options: &options,
             build_type: crate::sst::index::IndexBuildType::Compact,
-            rebuild_source: None,
             existing_indexes: &[],
         };
         for (kinds, entry_kind, invalid) in [

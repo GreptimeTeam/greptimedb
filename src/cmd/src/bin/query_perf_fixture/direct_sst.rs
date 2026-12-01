@@ -303,6 +303,7 @@ fn file_meta_from_sst_info(
         file_size: info.file_size,
         max_row_group_uncompressed_size: info.max_row_group_uncompressed_size,
         max_row_group_decoded_size: info.max_row_group_decoded_size,
+        json_path_index_skips: Vec::new(),
         available_indexes: Default::default(),
         indexes: Default::default(),
         index_file_size: 0,

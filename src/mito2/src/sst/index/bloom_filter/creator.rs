@@ -42,7 +42,7 @@ use crate::sst::index::bloom_filter::INDEX_BLOB_TYPE;
 use crate::sst::index::column::{
     column_index_rows, extract_json_type_hint_values, json_index_hints,
 };
-use crate::sst::index::handler::JsonIndexRebuildSource;
+
 use crate::sst::index::intermediate::{
     IntermediateLocation, IntermediateManager, TempFileProvider,
 };
@@ -96,7 +96,7 @@ impl BloomFilterIndexer {
     ) -> Result<Option<Self>> {
         let mut targets = Vec::new();
         for column in &metadata.column_metadatas {
-            targets.extend(Self::targets(column, &build_type, None)?);
+            targets.extend(Self::targets(column, &build_type)?);
         }
         Self::new_with_targets(
             sst_file_id,
@@ -160,7 +160,6 @@ impl BloomFilterIndexer {
     pub(crate) fn targets(
         column: &store_api::metadata::ColumnMetadata,
         build_type: &IndexBuildType,
-        source: Option<JsonIndexRebuildSource<'_>>,
     ) -> Result<Vec<(IndexTarget, datatypes::schema::SkippingIndexOptions)>> {
         let options = column
             .column_schema
@@ -173,7 +172,7 @@ impl BloomFilterIndexer {
         if let Some(options) = options {
             targets.push((IndexTarget::ColumnId(column.column_id), options));
         }
-        for hint in json_index_hints(column, build_type, source, IndexKind::Bloom)? {
+        for hint in json_index_hints(column, build_type, IndexKind::Bloom)? {
             let Some(options) = hint.skipping_index else {
                 continue;
             };

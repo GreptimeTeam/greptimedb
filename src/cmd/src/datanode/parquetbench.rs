@@ -346,6 +346,7 @@ impl ParquetbenchCommand {
                 file_size,
                 max_row_group_uncompressed_size: 0,
                 max_row_group_decoded_size: 0,
+                json_path_index_skips: Vec::new(),
                 available_indexes: Default::default(),
                 indexes: Default::default(),
                 index_file_size: 0,

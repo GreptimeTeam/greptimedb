@@ -1334,8 +1334,6 @@ impl FlushFailed {
 
 #[derive(Debug)]
 pub(crate) struct IndexBuildFinished {
-    /// Manual request whose physical SST plan was checked against `file_meta`.
-    pub(crate) verified_request: Option<uuid::Uuid>,
     pub(crate) manifest_version: ManifestVersion,
     pub(crate) file_meta: FileMeta,
     /// Waiters of the build, notified after the worker applies the edit.

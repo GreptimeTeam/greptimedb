@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
-
 use api::v1::SemanticType;
 use arrow_schema::extension::ExtensionType;
 use common_function::scalars::json::json_get::{JsonGetWithType, json_object_path};
@@ -25,57 +23,28 @@ use datatypes::extension::json::Json2ExtensionType;
 use datatypes::json::JsonTypeHint;
 use datatypes::schema::{FulltextBackend, FulltextOptions};
 use datatypes::vectors::{Helper, VectorRef};
-use index::target::IndexTarget;
+use index::target::{IndexTarget, JsonPathTarget};
 use snafu::{OptionExt, ResultExt};
 use store_api::metadata::{ColumnMetadata, RegionMetadata};
 use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
 
 use crate::error::{ConvertVectorSnafu, IndexOptionsSnafu, InvalidRecordBatchSnafu, Result};
+use crate::sst::file::{JsonPathIndexSkip, JsonPathIndexSkipReason};
 use crate::sst::index::IndexBuildType;
-use crate::sst::index::handler::JsonIndexRebuildSource;
 use crate::sst::index::kind::IndexKind;
 use crate::sst::parquet::format::PrimaryKeyArray;
 
-/// Whether a rebuild needs the physical schema before it can plan path indexes.
-pub(crate) fn has_json_path_indexes(metadata: &RegionMetadata) -> Result<bool> {
-    for column in &metadata.column_metadatas {
-        if !column.column_schema.data_type.is_json2() {
-            continue;
-        }
-        if json_extension(column)?.is_some_and(|ext| {
-            ext.metadata()
-                .json_settings()
-                .type_hints()
-                .iter()
-                .any(|hint| {
-                    hint.inverted_index
-                        || hint.skipping_index.is_some()
-                        || hint
-                            .fulltext_index
-                            .as_ref()
-                            .is_some_and(|options| options.enable)
-                })
-        }) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Selects JSON hints whose values and index semantics are available in the build input.
+/// Returns the JSON paths requested by the target region.
 pub(crate) fn json_index_hints(
     column: &ColumnMetadata,
     build_type: &IndexBuildType,
-    source: Option<JsonIndexRebuildSource<'_>>,
     kind: IndexKind,
 ) -> Result<Vec<JsonTypeHint>> {
     let rebuilding = matches!(
         build_type,
         IndexBuildType::Manual | IndexBuildType::SchemaChange
     );
-    // Manual candidate selection sees current hints; per-file planning narrows them to
-    // the paths materialized in the source SST before creating any indexes.
-    if !column.column_schema.data_type.is_json2() || (rebuilding && source.is_none()) {
+    if !column.column_schema.data_type.is_json2() {
         return Ok(Vec::new());
     }
     let current = match json_extension(column) {
@@ -87,70 +56,87 @@ pub(crate) fn json_index_hints(
         }
         Err(err) => return Err(err),
     };
-    let hints = current.metadata().json_settings().type_hints();
-    let Some(JsonIndexRebuildSource::Sst(metadata, schema)) = source else {
-        return Ok(hints.to_vec());
-    };
-    let Some(original) = metadata.column_by_id(column.column_id) else {
-        return Ok(Vec::new());
-    };
-    if original.column_schema.name != column.column_schema.name
-        || !original.column_schema.data_type.is_json2()
-    {
-        return Ok(Vec::new());
+    Ok(current.metadata().json_settings().type_hints().to_vec())
+}
+
+/// Determines physical limitations from the schema of a batch read without nested projection.
+pub(super) fn json_path_index_skips(
+    metadata: &RegionMetadata,
+    schema: &arrow_schema::Schema,
+) -> Result<Vec<JsonPathIndexSkip>> {
+    let mut skips = Vec::new();
+    for column in &metadata.column_metadatas {
+        if !column.column_schema.data_type.is_json2() {
+            continue;
+        }
+        let Some(extension) = json_extension(column)? else {
+            continue;
+        };
+        for hint in extension.metadata().json_settings().type_hints() {
+            if !hint.inverted_index
+                && hint.skipping_index.is_none()
+                && !hint
+                    .fulltext_index
+                    .as_ref()
+                    .is_some_and(|options| options.enable)
+            {
+                continue;
+            }
+            let root = schema.field_with_name(&column.column_schema.name).ok();
+            let leaf = root.and_then(|field| {
+                hint.path.iter().try_fold(field.data_type(), |ty, key| {
+                    let arrow_schema::DataType::Struct(fields) = ty else {
+                        return None;
+                    };
+                    fields.find(key).map(|(_, field)| field.data_type())
+                })
+            });
+            let reason = match leaf {
+                None => JsonPathIndexSkipReason::MissingField,
+                Some(ty)
+                    if *ty == hint.data_type.as_arrow_type()
+                        || (ty.is_string() && hint.data_type.is_string()) =>
+                {
+                    continue;
+                }
+                Some(_) => JsonPathIndexSkipReason::TypeMismatch {
+                    expected: hint.data_type.clone(),
+                },
+            };
+            skips.push(JsonPathIndexSkip {
+                column_id: column.column_id,
+                path: hint.path.clone(),
+                reason,
+            });
+        }
     }
-    let Some(original) = json_extension(original)? else {
-        return Ok(Vec::new());
+    Ok(skips)
+}
+
+/// A type mismatch is evidence only for the type requested when the SST was scanned.
+pub(super) fn skip_applies(
+    skip: &JsonPathIndexSkip,
+    path: &JsonPathTarget,
+    metadata: &RegionMetadata,
+) -> bool {
+    if skip.column_id != path.column_id() || skip.path != path.path() {
+        return false;
+    }
+    let JsonPathIndexSkipReason::TypeMismatch { expected } = &skip.reason else {
+        return true;
     };
-    let Ok(root) = schema.field_with_name(&column.column_schema.name) else {
-        return Ok(Vec::new());
+    let Some(column) = metadata.column_by_id(skip.column_id) else {
+        return false;
     };
-    let originals: HashMap<_, _> = original
+    let Ok(Some(extension)) = json_extension(column) else {
+        return false;
+    };
+    extension
         .metadata()
         .json_settings()
         .type_hints()
         .iter()
-        .map(|hint| (hint.path.as_slice(), hint))
-        .collect();
-    Ok(hints
-        .iter()
-        .filter(|hint| {
-            let Some(previous) = originals.get(hint.path.as_slice()) else {
-                return false;
-            };
-            if previous.data_type != hint.data_type {
-                return false;
-            }
-            if !materialized_leaf_matches(root.data_type(), hint) {
-                return false;
-            }
-            match kind {
-                IndexKind::Inverted => previous.inverted_index,
-                IndexKind::Bloom => previous.skipping_index.is_some(),
-                IndexKind::Fulltext => hint
-                    .fulltext_index
-                    .as_ref()
-                    .zip(previous.fulltext_index.as_ref())
-                    .is_some_and(|(expected, actual)| {
-                        actual.enable && compatible_fulltext_options(expected, actual)
-                    }),
-                IndexKind::Extension(_) => false,
-            }
-        })
-        .cloned()
-        .collect())
-}
-
-fn materialized_leaf_matches(root: &arrow_schema::DataType, hint: &JsonTypeHint) -> bool {
-    let leaf = hint.path.iter().try_fold(root, |ty, key| {
-        let arrow_schema::DataType::Struct(fields) = ty else {
-            return None;
-        };
-        fields.find(key).map(|(_, field)| field.data_type())
-    });
-    leaf.is_some_and(|ty| {
-        *ty == hint.data_type.as_arrow_type() || (ty.is_string() && hint.data_type.is_string())
-    })
+        .any(|hint| hint.path == skip.path && &hint.data_type == expected)
 }
 
 fn json_extension(column: &ColumnMetadata) -> Result<Option<Json2ExtensionType>> {
@@ -431,14 +417,13 @@ mod tests {
             .into(),
         );
         let schema = Schema::new(vec![Field::new(&column.column_schema.name, root, true)]);
-        let selected = json_index_hints(
-            &metadata.column_metadatas[2],
-            &IndexBuildType::Manual,
-            Some(JsonIndexRebuildSource::Sst(&metadata, &schema)),
-            IndexKind::Inverted,
-        )
-        .unwrap();
-        assert_eq!(selected, [path_hint("valid")]);
+        let skips = json_path_index_skips(&metadata, &schema).unwrap();
+        assert_eq!(skips.len(), 3);
+        assert!(skips.iter().any(|s| s.path == path_hint("wrong_type").path
+            && matches!(
+                s.reason,
+                crate::sst::file::JsonPathIndexSkipReason::TypeMismatch { .. }
+            )));
     }
 
     #[test]

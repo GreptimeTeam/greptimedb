@@ -1024,10 +1024,13 @@ impl ParquetReaderBuilder {
         };
         for index_applier in appliers.iter().flatten() {
             // Filter out index requests incompatible with this SST.
-            let Some(requests) = index_applier.compatible_requests_for_sst(sst_metadata) else {
+            let Some(requests) = index_applier
+                .compatible_requests_for_sst(sst_metadata, &self.file_handle.meta_ref().indexes)
+            else {
                 continue;
             };
-            let predicate_key = PredicateKey::new_fulltext(requests.clone());
+            let predicate_key = index_applier
+                .result_cache_key(requests.clone(), self.file_handle.meta_ref().index_version);
             // Fast path: return early if the result is in the cache.
             let cached = self
                 .cache_strategy
@@ -1291,10 +1294,13 @@ impl ParquetReaderBuilder {
         };
         for index_applier in appliers.iter().flatten() {
             // Filter out index requests incompatible with this SST.
-            let Some(requests) = index_applier.compatible_requests_for_sst(sst_metadata) else {
+            let Some(requests) = index_applier
+                .compatible_requests_for_sst(sst_metadata, &self.file_handle.meta_ref().indexes)
+            else {
                 continue;
             };
-            let predicate_key = PredicateKey::new_fulltext(requests.clone());
+            let predicate_key = index_applier
+                .result_cache_key(requests.clone(), self.file_handle.meta_ref().index_version);
             // Fast path: return early if the result is in the cache.
             let cached = self
                 .cache_strategy
@@ -2564,10 +2570,6 @@ impl ParquetReader {
     /// Returns the metadata of the SST.
     pub fn metadata(&self) -> &RegionMetadataRef {
         self.context.read_format().metadata()
-    }
-
-    pub(crate) fn output_schema(&self) -> &SchemaRef {
-        &self.context.reader_builder().output_schema
     }
 
     pub fn parquet_metadata(&self) -> Arc<ParquetMetaData> {

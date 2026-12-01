@@ -62,8 +62,7 @@ impl BloomPlan {
         let mut entries = Vec::new();
         for column in &context.metadata.column_metadatas {
             for (target, options) in
-                BloomFilterIndexer::targets(column, &context.build_type, context.rebuild_source)
-                    .map_err(BoxedError::new)?
+                BloomFilterIndexer::targets(column, &context.build_type).map_err(BoxedError::new)?
             {
                 entries.push(PlanEntry {
                     column_id: target_column_id(&target),
@@ -95,16 +94,31 @@ impl PlannedIndex for BloomPlan {
         &self.entries
     }
 
+    fn has_json_path_targets(&self) -> bool {
+        self.targets
+            .iter()
+            .any(|(target, _)| matches!(target, IndexTarget::JsonPath(_)))
+    }
+
     async fn build(
         &self,
         context: &BuildContext<'_>,
     ) -> Result<Option<Box<dyn IndexCreator>>, BoxedError> {
+        let targets: Vec<_> = self
+            .targets
+            .iter()
+            .filter(|(target, _)| context.can_build_target(target))
+            .cloned()
+            .collect();
+        if targets.is_empty() {
+            return Ok(None);
+        }
         BloomFilterIndexer::new_with_targets(
             context.output.file_id(),
             context.metadata,
             context.intermediate_manager.clone(),
             self.config.mem_threshold_on_create(),
-            self.targets.clone(),
+            targets,
         )
         .map(|creator| creator.map(|c| Box::new(c) as Box<dyn IndexCreator>))
         .map_err(BoxedError::new)

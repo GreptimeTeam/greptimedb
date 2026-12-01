@@ -1008,7 +1008,12 @@ async fn test_rebuild_preserves_materialized_json_indexes(
     };
     let mut original_hints = vec![hint("message")];
     if !missing_path_index {
-        original_hints.extend([hint("changed_type"), hint("changed_options")]);
+        // All paths are materialized, including one without any historical indexes.
+        let mut changed_options = hint("changed_options");
+        changed_options.inverted_index = false;
+        changed_options.skipping_index = None;
+        changed_options.fulltext_index = None;
+        original_hints.extend([hint("changed_type"), changed_options]);
     }
     request.column_metadatas[1]
         .column_schema
@@ -1157,7 +1162,7 @@ async fn test_rebuild_preserves_materialized_json_indexes(
         ("message", true, true),
         ("extra", false, false),
         ("changed_type", false, false),
-        ("changed_options", !missing_path_index, false),
+        ("changed_options", !missing_path_index, !missing_path_index),
     ] {
         let key = IndexTarget::new_json_path(column_id, vec![name.into()])
             .unwrap()
@@ -1202,6 +1207,150 @@ async fn test_rebuild_preserves_materialized_json_indexes(
         assert_eq!(footer_reads.load(Ordering::Relaxed), 1);
         let repeated = current_file_metas(&engine, region_id).await.remove(0);
         assert_eq!(repeated.index_version, after.index_version);
+        assert_eq!(repeated.json_path_index_skips.len(), 3);
+        footer_reads.store(0, Ordering::Relaxed);
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::BuildIndex(RegionBuildIndexRequest::default()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(footer_reads.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[tokio::test]
+async fn test_json_path_flush_retry_publishes_skips_without_a_puffin_file() {
+    use crate::sst::file::JsonPathIndexSkipReason;
+    use api::helper::encode_json_value;
+    use api::v1::{helper::row, value::ValueData};
+    use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
+    use datatypes::json::{JsonSettings, JsonTypeHint, value::JsonValue};
+    use datatypes::types::json_type::JsonNativeType;
+
+    let mut env = TestEnv::new().await;
+    let gate = Arc::new(IndexPublicationGate::new(
+        IndexPublicationPhase::BeforeManifestCommit,
+    ));
+    let engine = env
+        .create_engine_with(
+            async_build_mode_config(true),
+            None,
+            Some(gate.clone()),
+            None,
+        )
+        .await;
+    let region_id = RegionId::new(1, 1);
+    env.get_schema_metadata_manager()
+        .register_region_table_info(
+            region_id.table_id(),
+            "test_table",
+            "test_catalog",
+            "test_schema",
+            None,
+            env.get_kv_backend(),
+        )
+        .await;
+
+    let mut request = CreateRequestBuilder::new()
+        .field_datatype(ConcreteDataType::json2(JsonNativeType::object()))
+        .insert_option("append_mode", "true")
+        .insert_option("memtable.type", "bulk")
+        .build();
+    let extension = |data_type| {
+        let settings = JsonSettings::try_new(
+            vec![JsonTypeHint {
+                path: vec!["value".into()],
+                data_type,
+                inverted_index: true,
+                skipping_index: None,
+                fulltext_index: None,
+            }],
+            Some(0),
+        )
+        .unwrap();
+        Json2ExtensionType::new(Arc::new(JsonMetadata::new(settings)))
+    };
+    request.column_metadatas[1]
+        .column_schema
+        .with_extension_type(&extension(ConcreteDataType::string_datatype()));
+    let schema = rows_schema(&request);
+    let mut columns = request.column_metadatas.clone();
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    let rows = vec![row(vec![
+        ValueData::StringValue("tag".into()),
+        ValueData::JsonValue(encode_json_value(JsonValue::from(
+            serde_json::json!({"value":"hello"}),
+        ))),
+        ValueData::TimestampMillisecondValue(1),
+    ])];
+    put_rows(&engine, region_id, Rows { schema, rows }).await;
+    flush_region(&engine, region_id, None).await;
+    tokio::time::timeout(Duration::from_secs(10), gate.wait_entered(1))
+        .await
+        .unwrap();
+    let initial = current_file_metas(&engine, region_id).await.remove(0);
+    assert!(!initial.exists_index());
+    for expected in [
+        ConcreteDataType::int64_datatype(),
+        ConcreteDataType::string_datatype(),
+    ] {
+        columns[1]
+            .column_schema
+            .with_extension_type(&extension(expected.clone()));
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Alter(RegionAlterRequest {
+                    kind: AlterKind::SyncColumns {
+                        column_metadatas: columns.clone(),
+                    },
+                }),
+            )
+            .await
+            .unwrap();
+        if expected == ConcreteDataType::int64_datatype() {
+            // Let the original flush observe the stale generation, then let its retry publish.
+            gate.release(2);
+            tokio::time::timeout(Duration::from_secs(10), gate.wait_finished(1))
+                .await
+                .unwrap();
+            assert_eq!(gate.abort_count.load(Ordering::Relaxed), 1);
+        } else {
+            gate.release(1);
+            engine
+                .handle_request(
+                    region_id,
+                    RegionRequest::BuildIndex(RegionBuildIndexRequest::default()),
+                )
+                .await
+                .unwrap();
+        }
+        let published = current_file_metas(&engine, region_id).await.remove(0);
+        if expected == ConcreteDataType::int64_datatype() {
+            assert!(!published.exists_index());
+            assert_eq!(initial.index_version, published.index_version);
+            assert_eq!(published.json_path_index_skips.len(), 1);
+            assert_eq!(
+                published.json_path_index_skips[0].reason,
+                JsonPathIndexSkipReason::TypeMismatch { expected }
+            );
+        } else {
+            assert!(published.json_path_index_skips.is_empty());
+            assert!(
+                published
+                    .indexes
+                    .iter()
+                    .any(
+                        |entry| entry.json_path.as_deref() == Some(&["value".into()])
+                            && entry.created_indexes.contains(&IndexType::InvertedIndex)
+                    )
+            );
+        }
     }
 }
 
@@ -1325,20 +1474,14 @@ async fn test_rebuilt_indexes_distinguish_nested_and_dotted_json_keys() {
         )
         .unwrap();
     let json_get = create_udf(Arc::new(JsonGetWithType::default()));
-    for (path, expression, expected_ts, has_fulltext) in [
-        (&paths[0], "$.a.b", 1, false),
-        (&paths[1], r#"$."a.b""#, 2, true),
-    ] {
+    for (path, expression, expected_ts) in [(&paths[0], "$.a.b", 1), (&paths[1], r#"$."a.b""#, 2)] {
         let entry = after
             .indexes
             .iter()
             .find(|idx| idx.json_path.as_ref() == Some(path))
             .unwrap();
         assert!(entry.created_indexes.contains(&IndexType::InvertedIndex));
-        assert_eq!(
-            entry.created_indexes.contains(&IndexType::FulltextIndex),
-            has_fulltext
-        );
+        assert!(entry.created_indexes.contains(&IndexType::FulltextIndex));
         let filter = json_get
             .call(vec![col("field_0"), lit(expression)])
             .eq(lit("hit"));

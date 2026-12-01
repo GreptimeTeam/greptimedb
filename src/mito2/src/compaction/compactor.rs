@@ -168,7 +168,6 @@ impl TryFrom<&CompactionRegion> for CompactionContext {
             metadata: &region.region_metadata,
             index_options: &region.current_version.options.index_options,
             build_type: IndexBuildType::Compact,
-            rebuild_source: None,
             existing_indexes: &[],
         }));
         Ok(Self {
@@ -906,6 +905,7 @@ impl DefaultSstMerger {
                     file_size: sst_info.file_size,
                     max_row_group_uncompressed_size: sst_info.max_row_group_uncompressed_size,
                     max_row_group_decoded_size: sst_info.max_row_group_decoded_size,
+                    json_path_index_skips: Vec::new(),
                     available_indexes: sst_info.index_metadata.build_available_indexes(),
                     indexes: sst_info.index_metadata.build_indexes()?,
                     index_file_size: sst_info.index_metadata.file_size,
@@ -1590,7 +1590,6 @@ mod tests {
             metadata: &context.region_metadata,
             index_options: &context.version_options.index_options,
             build_type: IndexBuildType::Compact,
-            rebuild_source: None,
             existing_indexes: &[],
         }));
         let present = new_file_handle(dummy_file_meta());

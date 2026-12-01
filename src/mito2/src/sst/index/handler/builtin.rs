@@ -94,9 +94,6 @@ fn builtin_is_current<'a>(
     {
         return false;
     }
-    if context.build_type != crate::sst::index::IndexBuildType::Manual {
-        return true;
-    }
     let mut paths = targets
         .filter_map(|(target, version)| match target {
             IndexTarget::JsonPath(path) => Some((path, version)),
@@ -118,6 +115,10 @@ fn builtin_is_current<'a>(
                 index.created_indexes.contains(&kind.index_type())
                     && index.fulltext_bloom_version >= version
             })
+            || file
+                .json_path_index_skips
+                .iter()
+                .any(|skip| crate::sst::index::column::skip_applies(skip, path, context.metadata))
     })
 }
 
@@ -154,7 +155,6 @@ mod tests {
                 metadata: &metadata,
                 index_options: &options,
                 build_type,
-                rebuild_source: None,
                 existing_indexes: &[],
             };
             for (handler, column_id) in [
@@ -203,7 +203,6 @@ mod tests {
                 metadata: &metadata,
                 index_options: &options,
                 build_type: IndexBuildType::Flush,
-                rebuild_source: None,
                 existing_indexes: &[],
             };
             assert!(handler.validate(&context).is_ok());
@@ -243,7 +242,6 @@ mod tests {
                 metadata: &metadata,
                 index_options: &options,
                 build_type: IndexBuildType::Flush,
-                rebuild_source: None,
                 existing_indexes: &[],
             };
             assert!(handler.plan(&context).is_err());

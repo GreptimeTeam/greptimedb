@@ -327,6 +327,9 @@ pub struct FileMeta {
     /// Therefore, defaulting this `indexes` field to an empty list during deserialization is a
     /// reasonable and necessary step to ensure column information consistency.
     pub indexes: Vec<ColumnIndexMetadata>,
+    /// Physical constraints observed while rebuilding JSON path indexes on this SST.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub json_path_index_skips: Vec<JsonPathIndexSkip>,
     /// Size of the index file.
     pub index_file_size: u64,
     /// Version of the index file.
@@ -452,6 +455,9 @@ impl Debug for FileMeta {
                 "max_row_group_decoded_size",
                 &ReadableSize(self.max_row_group_decoded_size),
             );
+        if !self.json_path_index_skips.is_empty() {
+            debug_struct.field("json_path_index_skips", &self.json_path_index_skips);
+        }
         if self.exists_index() {
             debug_struct
                 .field("available_indexes", &self.available_indexes)
@@ -506,6 +512,23 @@ pub enum IndexType {
     KllIndex,
     /// Misra–Gries frequency estimate.
     MgIndex,
+}
+
+/// A JSON path that could not be indexed from the physical fields in this SST.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JsonPathIndexSkip {
+    pub column_id: ColumnId,
+    pub path: Vec<String>,
+    pub reason: JsonPathIndexSkipReason,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum JsonPathIndexSkipReason {
+    MissingField,
+    TypeMismatch {
+        expected: datatypes::data_type::ConcreteDataType,
+    },
 }
 
 /// Metadata of indexes created for a specific column in an SST file.
@@ -1777,6 +1800,29 @@ mod tests {
             FileId::from_str("bc5896ec-e4d8-4017-a80d-f2de73188d55").unwrap()
         );
         assert!(!deserialized_file_meta.preserve_row_sequence);
+    }
+
+    #[test]
+    fn test_json_path_index_skips_manifest_compatibility() {
+        let legacy: FileMeta = serde_json::from_str("{}").unwrap();
+        assert!(legacy.json_path_index_skips.is_empty());
+        assert!(
+            serde_json::to_value(legacy)
+                .unwrap()
+                .get("json_path_index_skips")
+                .is_none()
+        );
+
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../tests/compatibility/manifest/json_path_indexes/skips.json"
+        ))
+        .unwrap();
+        let file: FileMeta = serde_json::from_value(fixture.clone()).unwrap();
+        assert_eq!(file.json_path_index_skips.len(), 2);
+        assert_eq!(
+            serde_json::to_value(file).unwrap()["json_path_index_skips"],
+            fixture["json_path_index_skips"]
+        );
     }
 
     #[test]

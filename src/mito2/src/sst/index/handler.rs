@@ -47,18 +47,6 @@ pub struct PlanEntry {
     pub format_version: u32,
 }
 
-/// Source of JSON path hints when planning an index rebuild.
-#[derive(Clone, Copy)]
-pub enum JsonIndexRebuildSource<'a> {
-    /// Region hints used to select candidate SSTs before reading their physical schema.
-    RegionHints,
-    /// Materialized input used to decide which paths a single SST can rebuild.
-    Sst(
-        &'a store_api::metadata::RegionMetadata,
-        &'a arrow_schema::Schema,
-    ),
-}
-
 /// Schema and options used to prepare work without reading input files.
 pub struct PlanContext<'a> {
     /// Shared region schema.
@@ -67,8 +55,6 @@ pub struct PlanContext<'a> {
     pub index_options: &'a IndexOptions,
     /// Lifecycle event requesting the build.
     pub build_type: IndexBuildType,
-    /// Available JSON path information for this stage of rebuild planning.
-    pub rebuild_source: Option<JsonIndexRebuildSource<'a>>,
     /// Existing column descriptors of the target SST during rebuild.
     /// Empty for new outputs, including compaction; input descriptors are available
     /// through [`BuildContext::inputs`] when constructing a creator.
@@ -77,6 +63,8 @@ pub struct PlanContext<'a> {
 
 /// Inputs for constructing all of one handler's indexes in a single output file.
 pub struct BuildContext<'a> {
+    /// JSON paths known to be unavailable in the batch scanned for this rebuild.
+    pub json_path_index_skips: &'a [crate::sst::file::JsonPathIndexSkip],
     /// Shared output schema.
     pub metadata: &'a RegionMetadataRef,
     /// Physical output index identity.
@@ -101,6 +89,18 @@ pub struct BuildContext<'a> {
     pub row_group_size: Option<usize>,
     /// Exact row count when rebuilding an existing SST; unknown for compaction outputs.
     pub output_rows: Option<u64>,
+}
+
+impl BuildContext<'_> {
+    pub(super) fn can_build_target(&self, target: &IndexTarget) -> bool {
+        let IndexTarget::JsonPath(path) = target else {
+            return true;
+        };
+        !self
+            .json_path_index_skips
+            .iter()
+            .any(|skip| skip.column_id == path.column_id() && skip.path == path.path())
+    }
 }
 
 /// Shared plugin installed by the embedding application.
@@ -136,6 +136,11 @@ pub trait PlannedIndex: Send + Sync + Debug {
 
     /// Requested column formats. Every entry kind must belong to this plan.
     fn entries(&self) -> &[PlanEntry];
+
+    /// Whether this plan needs materialized JSON fields when rebuilding an existing SST.
+    fn has_json_path_targets(&self) -> bool {
+        false
+    }
 
     /// Prepares input reuse before any output batch is consumed.
     async fn build(
