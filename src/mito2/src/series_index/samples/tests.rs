@@ -34,7 +34,9 @@ use store_api::storage::FileId;
 use super::metadata::{Bounds, FOOTER_SIZE, Group, HEADER_SIZE, Page, PayloadReference};
 use super::*;
 use crate::series_index::columnar::codec as columnar_codec;
-use crate::series_index::format::{SamplesBatch, SamplesFormatReader, SamplesReadRequest};
+use crate::series_index::format::{
+    FormatWriter, SamplesBatch, SamplesFormatReader, SamplesReadRequest,
+};
 use crate::series_index::identity::ExactSeriesKey;
 use crate::sst::file::{
     FileFormat, FileHandle, FileMeta, NarthexPartMeta, NarthexSamplesMeta, RegionFileId,
@@ -197,6 +199,24 @@ fn sample_batch(
 const REGION_DIR: &str = "table/region/";
 
 impl ColumnarSamplesFormat {
+    pub(crate) fn writer(
+        &self,
+        metadata: RegionMetadataRef,
+        store: ObjectStore,
+        prefix: &str,
+        source_file_id: FileId,
+        generation: FileId,
+    ) -> Result<Box<dyn FormatWriter>> {
+        Ok(Box::new(writer::SamplesWriter::new(
+            self.clone(),
+            metadata,
+            store,
+            prefix,
+            source_file_id,
+            generation,
+        )?))
+    }
+
     async fn reader(
         &self,
         store: ObjectStore,
@@ -1046,6 +1066,131 @@ async fn group_pruning_preserves_colliding_keys_and_skips_unselected_ranges() {
             })
             .collect();
         assert_eq!(touched, [false, true, true, false]);
+    }
+
+    // Each group starts at relative offset zero in its cache extent. Reopening
+    // the reader must retrieve the correct key and payload for every group.
+    let env = crate::test_util::TestEnv::new().await;
+    let write_cache = env
+        .create_write_cache(
+            super::tests::store(),
+            common_base::readable_size::ReadableSize::mb(8),
+        )
+        .await;
+    let strategy = crate::cache::CacheStrategy::EnableAll(Arc::new(
+        crate::cache::CacheManager::builder()
+            .write_cache(Some(write_cache.clone()))
+            .page_cache_size(1024 * 1024)
+            .sst_meta_cache_size(1024 * 1024)
+            .build(),
+    ));
+    let cold = reader::SamplesReader::open_cached(
+        store.clone(),
+        handle.clone(),
+        REGION_DIR,
+        strategy.columnar_metadata(),
+    )
+    .await
+    .unwrap();
+    let mut pruned = full_request();
+    pruned.start = Some(20);
+    pruned.end = Some(30);
+    assert!(
+        cold.read(pruned)
+            .unwrap()
+            .try_next()
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Queue a manifest download behind any part refill. Once the FIFO worker reaches
+    // the manifest, a part refill triggered by the pruned read would already be visible.
+    use crate::cache::file_cache::{FileType, IndexKey};
+    let disk = write_cache.file_cache();
+    let manifest_key = IndexKey::new(
+        handle.region_id(),
+        FileId::random(),
+        FileType::Samples(None),
+    );
+    let FileFormat::NarthexSamples(meta) = &handle.meta_ref().format else {
+        unreachable!()
+    };
+    disk.queue_download(
+        manifest_key,
+        manifest.path(),
+        store.clone(),
+        meta.manifest_size,
+        Some(handle.clone()),
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !disk.contains_key(&manifest_key) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!disk.contains_key(&IndexKey::new(
+        handle.region_id(),
+        manifest.generation,
+        FileType::Samples(Some(0))
+    )));
+
+    let mut conflict = handle.meta_ref().clone();
+    conflict.file_size += 1;
+    let bad_size = FileHandle::new(conflict, new_noop_file_purger());
+    assert!(
+        reader::SamplesReader::open_cached(
+            store.clone(),
+            bad_size,
+            REGION_DIR,
+            strategy.columnar_metadata()
+        )
+        .await
+        .is_err()
+    );
+    let mut conflict = handle.meta_ref().clone();
+    conflict.region_id = store_api::storage::RegionId::from_u64(conflict.region_id.as_u64() + 1);
+    let bad_owner = FileHandle::new(conflict, new_noop_file_purger());
+    assert!(
+        reader::SamplesReader::open_cached(
+            store.clone(),
+            bad_owner,
+            REGION_DIR,
+            strategy.columnar_metadata()
+        )
+        .await
+        .is_err()
+    );
+    let expected = format
+        .reader(store.clone(), handle.clone())
+        .await
+        .unwrap()
+        .read(full_request())
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let reader = reader::SamplesReader::open_cached(
+            store.clone(),
+            handle.clone(),
+            REGION_DIR,
+            strategy.columnar_metadata(),
+        )
+        .await
+        .unwrap();
+        let actual = reader
+            .read(full_request())
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(collect_rows(&actual), collect_rows(&expected));
+        assert_eq!(
+            actual.iter().map(|b| &b.key).collect::<Vec<_>>(),
+            expected.iter().map(|b| &b.key).collect::<Vec<_>>()
+        );
     }
 
     // A key area cannot start in the previous group.
@@ -2162,6 +2307,7 @@ async fn exact_key_output_reservation_covers_the_retained_array() {
 #[case(64 * 1024)]
 #[tokio::test]
 async fn sparse_cached_reads_fit_the_scan_pool(#[case] capacity: usize) {
+    use crate::cache::{CacheManager, CacheStrategy};
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
     let store = store();
     let m = metadata();
@@ -2187,9 +2333,13 @@ async fn sparse_cached_reads_fit_the_scan_pool(#[case] capacity: usize) {
         &[batch(&m, &input, false)],
     )
     .await;
-    let reader = reader::SamplesReader::open(store, handle, REGION_DIR)
-        .await
-        .unwrap();
+    let strategy = CacheStrategy::EnableAll(Arc::new(
+        CacheManager::builder().page_cache_size(1024 * 1024).build(),
+    ));
+    let reader =
+        reader::SamplesReader::open_cached(store, handle, REGION_DIR, strategy.columnar_metadata())
+            .await
+            .unwrap();
     let pool = Arc::new(GreedyMemoryPool::new(capacity));
     let mut request = full_request();
     request.memory_pool = Some(pool.clone());
@@ -2214,6 +2364,97 @@ async fn sparse_cached_reads_fit_the_scan_pool(#[case] capacity: usize) {
             .collect::<Vec<_>>()
     );
     assert_eq!(pool.reserved(), 0);
+}
+
+#[tokio::test]
+async fn aligned_payload_cache_reuses_gap_bytes_across_readers() {
+    use crate::cache::{CacheManager, CacheStrategy};
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    let store = store();
+    let m = metadata();
+    let input = (1..=2)
+        .flat_map(|id| (0..3).map(move |t| (1, id, t, 1, 1, Some(t as u64))))
+        .collect::<Vec<_>>();
+    let handle = build(
+        &ColumnarSamplesFormat::default(),
+        &store,
+        m.clone(),
+        &[batch(&m, &input, false)],
+    )
+    .await;
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let observed = reads.clone();
+    let store = store.layer(
+        MockLayerBuilder::default()
+            .reader_factory(Arc::new(move |path, _, inner| {
+                Box::new(RecordingRead {
+                    inner,
+                    path: path.into(),
+                    reads: observed.clone(),
+                })
+            }))
+            .build()
+            .unwrap(),
+    );
+    let strategy = CacheStrategy::EnableAll(Arc::new(
+        CacheManager::builder()
+            .page_cache_size(1024 * 1024)
+            .sst_meta_cache_size(1024 * 1024)
+            .build(),
+    ));
+    for id in [1, 2] {
+        reads.lock().unwrap().clear();
+        let reader = reader::SamplesReader::open_cached(
+            store.clone(),
+            handle.clone(),
+            REGION_DIR,
+            strategy.columnar_metadata(),
+        )
+        .await
+        .unwrap();
+        let mut request = full_request();
+        request.keys = Some([exact(&m, &["a", "b"], 1, id)].into());
+        request.start = Some(1);
+        request.end = Some(3);
+        let rows = reader
+            .read(request)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(
+            input
+                .iter()
+                .copied()
+                .filter(|r| r.1 == id && r.2 >= 1)
+                .collect::<Vec<_>>(),
+            collect_rows(&rows)
+        );
+        if id == 2 {
+            assert!(
+                reads.lock().unwrap().is_empty(),
+                "a different series must reuse the aligned over-read, including boundary values"
+            );
+        }
+    }
+    let reader =
+        reader::SamplesReader::open_cached(store, handle, REGION_DIR, strategy.columnar_metadata())
+            .await
+            .unwrap();
+    let pool = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+    let mut request = full_request();
+    request.memory_pool = Some(pool.clone());
+    let mut stream = reader.read(request).unwrap();
+    assert!(stream.try_next().await.unwrap().is_some());
+    assert!(pool.reserved() > 0);
+    drop(stream);
+    assert_eq!(0, pool.reserved());
+    let pool = Arc::new(GreedyMemoryPool::new(1));
+    let mut request = full_request();
+    request.memory_pool = Some(pool.clone());
+    assert!(reader.read(request).unwrap().try_next().await.is_err());
+    assert_eq!(0, pool.reserved());
 }
 
 mod keys;
