@@ -433,6 +433,11 @@ impl QueryParser for DefaultQueryParser {
             if statements.is_empty() {
                 return Ok(None);
             }
+            if statements.len() > 1 {
+                return Err(PgWireError::UserError(Box::new(ErrorInfo::from(
+                    PgErrorCode::Ec42P14,
+                ))));
+            }
             let first_stmt = statements.remove(0);
             let format = check_copy_to_stdout(&first_stmt);
             (first_stmt.to_string(), format)

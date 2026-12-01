@@ -24,7 +24,7 @@ use arrow_pg::encoder::{Encoder, encode_value};
 use arrow_pg::list_encoder::encode_list;
 use arrow_schema::{DataType, TimeUnit};
 use bytes::BufMut;
-use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime};
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, Utc};
 use common_recordbatch::error::Result as RecordBatchResult;
 use common_recordbatch::{RecordBatch, map_dictionary_to_values_data_type};
 use common_time::{IntervalDayTime, IntervalMonthDayNano, IntervalYearMonth};
@@ -548,6 +548,79 @@ fn numeric_out_of_range_error(value: impl std::fmt::Display) -> PgWireError {
     )
 }
 
+/// Converts a timestamp parameter to the unit of its server column, or to milliseconds when the
+/// column type is unknown.
+fn timestamp_parameter(
+    ts: Option<DateTime<Utc>>,
+    server_type: Option<&ConcreteDataType>,
+    client_type: &Type,
+) -> PgWireResult<ScalarValue> {
+    match server_type {
+        Some(ConcreteDataType::Timestamp(unit)) => timestamp_scalar(ts, arrow_time_unit(*unit)),
+        Some(server_type) => Err(invalid_parameter_error(
+            "invalid_parameter_type",
+            Some(format!("Expected: {}, found: {}", server_type, client_type)),
+        )),
+        None => timestamp_scalar(ts, TimeUnit::Millisecond),
+    }
+}
+
+fn timestamp_array_parameter(
+    values: impl Iterator<Item = Option<DateTime<Utc>>>,
+    server_type: Option<&ConcreteDataType>,
+    client_type: &Type,
+) -> PgWireResult<ScalarValue> {
+    let unit = match server_type {
+        Some(ConcreteDataType::List(list_type)) => match list_type.item_type() {
+            ConcreteDataType::Timestamp(unit) => arrow_time_unit(*unit),
+            item_type => {
+                return Err(invalid_parameter_error(
+                    "invalid_parameter_type",
+                    Some(format!("Expected: {}, found: {}", item_type, client_type)),
+                ));
+            }
+        },
+        _ => TimeUnit::Millisecond,
+    };
+    let values = values
+        .map(|ts| timestamp_scalar(ts, unit))
+        .collect::<PgWireResult<Vec<_>>>()?;
+    Ok(ScalarValue::List(ScalarValue::new_list(
+        &values,
+        &ArrowDataType::Timestamp(unit, None),
+        true,
+    )))
+}
+
+fn timestamp_scalar(ts: Option<DateTime<Utc>>, unit: TimeUnit) -> PgWireResult<ScalarValue> {
+    Ok(match unit {
+        TimeUnit::Second => ScalarValue::TimestampSecond(ts.map(|ts| ts.timestamp()), None),
+        TimeUnit::Millisecond => {
+            ScalarValue::TimestampMillisecond(ts.map(|ts| ts.timestamp_millis()), None)
+        }
+        TimeUnit::Microsecond => {
+            ScalarValue::TimestampMicrosecond(ts.map(|ts| ts.timestamp_micros()), None)
+        }
+        TimeUnit::Nanosecond => ScalarValue::TimestampNanosecond(
+            ts.map(|ts| {
+                ts.timestamp_nanos_opt()
+                    .ok_or_else(|| numeric_out_of_range_error(ts.naive_utc()))
+            })
+            .transpose()?,
+            None,
+        ),
+    })
+}
+
+fn arrow_time_unit(unit: TimestampType) -> TimeUnit {
+    match unit {
+        TimestampType::Second(_) => TimeUnit::Second,
+        TimestampType::Millisecond(_) => TimeUnit::Millisecond,
+        TimestampType::Microsecond(_) => TimeUnit::Microsecond,
+        TimestampType::Nanosecond(_) => TimeUnit::Nanosecond,
+    }
+}
+
 fn string_parameter_to_scalar_value(
     data: Option<String>,
     data_type: &ConcreteDataType,
@@ -891,71 +964,11 @@ pub(super) fn parameters_to_scalar_values(
             }
             &Type::TIMESTAMP => {
                 let data = portal.parameter::<NaiveDateTime>(idx, &client_type)?;
-                if let Some(server_type) = &server_type {
-                    match server_type {
-                        ConcreteDataType::Timestamp(unit) => match *unit {
-                            TimestampType::Second(_) => ScalarValue::TimestampSecond(
-                                data.map(|ts| ts.and_utc().timestamp()),
-                                None,
-                            ),
-                            TimestampType::Millisecond(_) => ScalarValue::TimestampMillisecond(
-                                data.map(|ts| ts.and_utc().timestamp_millis()),
-                                None,
-                            ),
-                            TimestampType::Microsecond(_) => ScalarValue::TimestampMicrosecond(
-                                data.map(|ts| ts.and_utc().timestamp_micros()),
-                                None,
-                            ),
-                            TimestampType::Nanosecond(_) => ScalarValue::TimestampNanosecond(
-                                data.and_then(|ts| ts.and_utc().timestamp_nanos_opt()),
-                                None,
-                            ),
-                        },
-                        _ => {
-                            return Err(invalid_parameter_error(
-                                "invalid_parameter_type",
-                                Some(format!("Expected: {}, found: {}", server_type, client_type)),
-                            ));
-                        }
-                    }
-                } else {
-                    ScalarValue::TimestampMillisecond(
-                        data.map(|ts| ts.and_utc().timestamp_millis()),
-                        None,
-                    )
-                }
+                timestamp_parameter(data.map(|ts| ts.and_utc()), server_type, &client_type)?
             }
             &Type::TIMESTAMPTZ => {
                 let data = portal.parameter::<DateTime<FixedOffset>>(idx, &client_type)?;
-                if let Some(server_type) = &server_type {
-                    match server_type {
-                        ConcreteDataType::Timestamp(unit) => match *unit {
-                            TimestampType::Second(_) => {
-                                ScalarValue::TimestampSecond(data.map(|ts| ts.timestamp()), None)
-                            }
-                            TimestampType::Millisecond(_) => ScalarValue::TimestampMillisecond(
-                                data.map(|ts| ts.timestamp_millis()),
-                                None,
-                            ),
-                            TimestampType::Microsecond(_) => ScalarValue::TimestampMicrosecond(
-                                data.map(|ts| ts.timestamp_micros()),
-                                None,
-                            ),
-                            TimestampType::Nanosecond(_) => ScalarValue::TimestampNanosecond(
-                                data.and_then(|ts| ts.timestamp_nanos_opt()),
-                                None,
-                            ),
-                        },
-                        _ => {
-                            return Err(invalid_parameter_error(
-                                "invalid_parameter_type",
-                                Some(format!("Expected: {}, found: {}", server_type, client_type)),
-                            ));
-                        }
-                    }
-                } else {
-                    ScalarValue::TimestampMillisecond(data.map(|ts| ts.timestamp_millis()), None)
-                }
+                timestamp_parameter(data.map(|ts| ts.to_utc()), server_type, &client_type)?
             }
             &Type::DATE => {
                 let data = portal.parameter::<NaiveDate>(idx, &client_type)?;
@@ -1192,216 +1205,25 @@ pub(super) fn parameters_to_scalar_values(
             }
             &Type::TIMESTAMP_ARRAY => {
                 let data = portal.parameter::<Vec<Option<NaiveDateTime>>>(idx, &client_type)?;
-                if let Some(data) = data {
-                    if let Some(ConcreteDataType::List(list_type)) = &server_type {
-                        match list_type.item_type() {
-                            ConcreteDataType::Timestamp(unit) => match *unit {
-                                TimestampType::Second(_) => {
-                                    let values = data
-                                        .into_iter()
-                                        .map(|ts| {
-                                            ScalarValue::TimestampSecond(
-                                                ts.map(|ts| ts.and_utc().timestamp()),
-                                                None,
-                                            )
-                                        })
-                                        .collect::<Vec<_>>();
-                                    ScalarValue::List(ScalarValue::new_list(
-                                        &values,
-                                        &ArrowDataType::Timestamp(TimeUnit::Second, None),
-                                        true,
-                                    ))
-                                }
-                                TimestampType::Millisecond(_) => {
-                                    let values = data
-                                        .into_iter()
-                                        .map(|ts| {
-                                            ScalarValue::TimestampMillisecond(
-                                                ts.map(|ts| ts.and_utc().timestamp_millis()),
-                                                None,
-                                            )
-                                        })
-                                        .collect::<Vec<_>>();
-                                    ScalarValue::List(ScalarValue::new_list(
-                                        &values,
-                                        &ArrowDataType::Timestamp(TimeUnit::Millisecond, None),
-                                        true,
-                                    ))
-                                }
-                                TimestampType::Microsecond(_) => {
-                                    let values = data
-                                        .into_iter()
-                                        .map(|ts| {
-                                            ScalarValue::TimestampMicrosecond(
-                                                ts.map(|ts| ts.and_utc().timestamp_micros()),
-                                                None,
-                                            )
-                                        })
-                                        .collect::<Vec<_>>();
-                                    ScalarValue::List(ScalarValue::new_list(
-                                        &values,
-                                        &ArrowDataType::Timestamp(TimeUnit::Microsecond, None),
-                                        true,
-                                    ))
-                                }
-                                TimestampType::Nanosecond(_) => {
-                                    let values = data
-                                        .into_iter()
-                                        .map(|ts| match ts {
-                                            None => {
-                                                Ok(ScalarValue::TimestampNanosecond(None, None))
-                                            }
-                                            Some(ts) => ts
-                                                .and_utc()
-                                                .timestamp_nanos_opt()
-                                                .map(|nanos| {
-                                                    ScalarValue::TimestampNanosecond(
-                                                        Some(nanos),
-                                                        None,
-                                                    )
-                                                })
-                                                .ok_or_else(|| numeric_out_of_range_error(ts)),
-                                        })
-                                        .collect::<PgWireResult<Vec<_>>>()?;
-                                    ScalarValue::List(ScalarValue::new_list(
-                                        &values,
-                                        &ArrowDataType::Timestamp(TimeUnit::Nanosecond, None),
-                                        true,
-                                    ))
-                                }
-                            },
-                            _ => {
-                                return Err(invalid_parameter_error(
-                                    "invalid_parameter_type",
-                                    Some(format!(
-                                        "Expected: {}, found: {}",
-                                        list_type.item_type(),
-                                        client_type
-                                    )),
-                                ));
-                            }
-                        }
-                    } else {
-                        let values = data
-                            .into_iter()
-                            .map(|ts| {
-                                ScalarValue::TimestampMillisecond(
-                                    ts.map(|ts| ts.and_utc().timestamp_millis()),
-                                    None,
-                                )
-                            })
-                            .collect::<Vec<_>>();
-                        ScalarValue::List(ScalarValue::new_list(
-                            &values,
-                            &ArrowDataType::Timestamp(TimeUnit::Millisecond, None),
-                            true,
-                        ))
-                    }
-                } else {
-                    ScalarValue::Null
+                match data {
+                    Some(data) => timestamp_array_parameter(
+                        data.into_iter().map(|ts| ts.map(|ts| ts.and_utc())),
+                        server_type,
+                        &client_type,
+                    )?,
+                    None => ScalarValue::Null,
                 }
             }
             &Type::TIMESTAMPTZ_ARRAY => {
                 let data =
                     portal.parameter::<Vec<Option<DateTime<FixedOffset>>>>(idx, &client_type)?;
-                if let Some(data) = data {
-                    if let Some(ConcreteDataType::List(list_type)) = &server_type {
-                        match list_type.item_type() {
-                            ConcreteDataType::Timestamp(unit) => match *unit {
-                                TimestampType::Second(_) => {
-                                    let values = data
-                                        .into_iter()
-                                        .map(|ts| {
-                                            ScalarValue::TimestampSecond(
-                                                ts.map(|ts| ts.timestamp()),
-                                                None,
-                                            )
-                                        })
-                                        .collect::<Vec<_>>();
-                                    ScalarValue::List(ScalarValue::new_list(
-                                        &values,
-                                        &ArrowDataType::Timestamp(TimeUnit::Second, None),
-                                        true,
-                                    ))
-                                }
-                                TimestampType::Millisecond(_) => {
-                                    let values = data
-                                        .into_iter()
-                                        .map(|ts| {
-                                            ScalarValue::TimestampMillisecond(
-                                                ts.map(|ts| ts.timestamp_millis()),
-                                                None,
-                                            )
-                                        })
-                                        .collect::<Vec<_>>();
-                                    ScalarValue::List(ScalarValue::new_list(
-                                        &values,
-                                        &ArrowDataType::Timestamp(TimeUnit::Millisecond, None),
-                                        true,
-                                    ))
-                                }
-                                TimestampType::Microsecond(_) => {
-                                    let values = data
-                                        .into_iter()
-                                        .map(|ts| {
-                                            ScalarValue::TimestampMicrosecond(
-                                                ts.map(|ts| ts.timestamp_micros()),
-                                                None,
-                                            )
-                                        })
-                                        .collect::<Vec<_>>();
-                                    ScalarValue::List(ScalarValue::new_list(
-                                        &values,
-                                        &ArrowDataType::Timestamp(TimeUnit::Microsecond, None),
-                                        true,
-                                    ))
-                                }
-                                TimestampType::Nanosecond(_) => {
-                                    let values = data
-                                        .into_iter()
-                                        .map(|ts| {
-                                            ScalarValue::TimestampNanosecond(
-                                                ts.and_then(|ts| ts.timestamp_nanos_opt()),
-                                                None,
-                                            )
-                                        })
-                                        .collect::<Vec<_>>();
-                                    ScalarValue::List(ScalarValue::new_list(
-                                        &values,
-                                        &ArrowDataType::Timestamp(TimeUnit::Nanosecond, None),
-                                        true,
-                                    ))
-                                }
-                            },
-                            _ => {
-                                return Err(invalid_parameter_error(
-                                    "invalid_parameter_type",
-                                    Some(format!(
-                                        "Expected: {}, found: {}",
-                                        list_type.item_type(),
-                                        client_type
-                                    )),
-                                ));
-                            }
-                        }
-                    } else {
-                        let values = data
-                            .into_iter()
-                            .map(|ts| {
-                                ScalarValue::TimestampMillisecond(
-                                    ts.map(|ts| ts.timestamp_millis()),
-                                    None,
-                                )
-                            })
-                            .collect::<Vec<_>>();
-                        ScalarValue::List(ScalarValue::new_list(
-                            &values,
-                            &ArrowDataType::Timestamp(TimeUnit::Millisecond, None),
-                            true,
-                        ))
-                    }
-                } else {
-                    ScalarValue::Null
+                match data {
+                    Some(data) => timestamp_array_parameter(
+                        data.into_iter().map(|ts| ts.map(|ts| ts.to_utc())),
+                        server_type,
+                        &client_type,
+                    )?,
+                    None => ScalarValue::Null,
                 }
             }
             _ => Err(invalid_parameter_error(
@@ -2856,16 +2678,47 @@ mod test {
     }
 
     #[test]
-    fn test_qbs_pg_timestamp_nanosecond_array_out_of_range_rejected() {
+    fn test_timestamptz_parameter_converts_offset_to_utc() {
+        let plan = build_plan_with_params(vec![(
+            "$1",
+            DataType::Timestamp(TimeUnit::Nanosecond, None),
+        )]);
         let portal = make_portal(
-            vec![Some(Type::TIMESTAMP_ARRAY)],
-            vec![s(r#"{"3000-01-01 00:00:00"}"#)],
+            vec![Some(Type::TIMESTAMPTZ)],
+            vec![s("2024-01-01 08:00:00+08")],
         );
 
-        assert_numeric_out_of_range(parameters_to_scalar_values(
-            &qbs_timestamp_nanosecond_array_plan(),
-            &portal,
-        ));
+        let values = parameters_to_scalar_values(&plan, &portal).unwrap();
+        assert_eq!(
+            ScalarValue::TimestampNanosecond(Some(1_704_067_200_000_000_000), None),
+            values[0]
+        );
+    }
+
+    #[test]
+    fn test_qbs_pg_timestamp_nanosecond_out_of_range_rejected() {
+        let scalar_plan = build_plan_with_params(vec![(
+            "$1",
+            DataType::Timestamp(TimeUnit::Nanosecond, None),
+        )]);
+        let array_plan = qbs_timestamp_nanosecond_array_plan();
+        for (client_type, value, plan) in [
+            (Type::TIMESTAMP, "3000-01-01 00:00:00", &scalar_plan),
+            (Type::TIMESTAMPTZ, "3000-01-01 00:00:00+00", &scalar_plan),
+            (
+                Type::TIMESTAMP_ARRAY,
+                r#"{"3000-01-01 00:00:00"}"#,
+                &array_plan,
+            ),
+            (
+                Type::TIMESTAMPTZ_ARRAY,
+                r#"{"3000-01-01 00:00:00+00"}"#,
+                &array_plan,
+            ),
+        ] {
+            let portal = make_portal(vec![Some(client_type)], vec![s(value)]);
+            assert_numeric_out_of_range(parameters_to_scalar_values(plan, &portal));
+        }
     }
 
     #[test]

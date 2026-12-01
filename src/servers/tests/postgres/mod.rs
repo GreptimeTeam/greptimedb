@@ -968,6 +968,18 @@ impl<'a> FromSql<'a> for RegprocOid {
 }
 
 #[tokio::test]
+async fn test_extended_query_rejects_multiple_statements() -> Result<()> {
+    let server_port = start_test_server(TlsOption::default()).await?;
+    let client = create_connection_with_given_db(server_port, DEFAULT_SCHEMA_NAME)
+        .await
+        .unwrap();
+    let error = client.prepare("SELECT 1; SELECT 2").await.unwrap_err();
+    assert_eq!(error.code().map(|code| code.code()), Some("42P14"));
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_extended_query_regproc_response() -> Result<()> {
     let server_port = start_test_server(TlsOption::default()).await?;
     let client = create_connection_with_given_db(server_port, DEFAULT_SCHEMA_NAME)
