@@ -1237,7 +1237,7 @@ mod tests {
         let session = new_query_engine_state().session_state();
         let partial =
             metadata_aggr_aggregate(metadata_aggr_scan(), AggregateMode::Partial, count_udaf());
-        let mut config = session.config().options().clone();
+        let mut config = session.config().options().as_ref().clone();
         config.execution.target_partitions = 2;
         let rule = PartialAggrRule::with_count_state(is_builtin_count_or_state);
         let wrapped = rule.optimize(partial.clone(), &config).unwrap();
