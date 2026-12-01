@@ -80,6 +80,8 @@ mod scan_test;
 #[cfg(test)]
 mod sequence_test;
 #[cfg(test)]
+mod series_sample_test;
+#[cfg(test)]
 mod set_role_state_test;
 #[cfg(test)]
 mod shared_file_test;

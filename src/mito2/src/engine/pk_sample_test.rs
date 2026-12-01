@@ -76,23 +76,24 @@ const STAT_KINDS: [&str; 7] = [
 /// The lock costs nothing under a runner that gives each test its own process
 /// (nextest), and it keeps these tests honest under a runner that shares one
 /// process across threads (`cargo test`), where the differences would otherwise
-/// count the reads of a concurrent test.
+/// count the reads of a concurrent test. The flat series sample tests record the
+/// same counters and therefore share this lock.
 static PK_SAMPLE_STATS_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-async fn lock_pk_sample_stats() -> tokio::sync::MutexGuard<'static, ()> {
+pub(super) async fn lock_pk_sample_stats() -> tokio::sync::MutexGuard<'static, ()> {
     PK_SAMPLE_STATS_TEST_LOCK.lock().await
 }
 
-type Counters = BTreeMap<&'static str, u64>;
+pub(super) type Counters = BTreeMap<&'static str, u64>;
 
-fn counters() -> Counters {
+pub(super) fn counters() -> Counters {
     STAT_KINDS
         .into_iter()
         .map(|kind| (kind, PK_SAMPLE_STATS.with_label_values(&[kind]).get()))
         .collect()
 }
 
-fn delta(before: &Counters, after: &Counters, kind: &str) -> u64 {
+pub(super) fn delta(before: &Counters, after: &Counters, kind: &str) -> u64 {
     after[kind] - before[kind]
 }
 

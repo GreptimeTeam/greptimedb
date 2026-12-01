@@ -32,20 +32,25 @@ use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::physical_plan::expressions::DynamicFilterPhysicalExpr;
 use datafusion_common::pruning::PruningStatistics;
 use datafusion_common::{Column, ScalarValue, ToDFSchema};
-use datafusion_expr::Expr;
 use datafusion_expr::simplify::SimplifyContext;
-use datafusion_expr::utils::expr_to_columns;
+use datafusion_expr::utils::{expr_to_columns, split_conjunction};
+use datafusion_expr::{Expr, Operator, col, lit};
 use datatypes::arrow::array::{ArrayRef, BooleanArray, UInt64Array};
 use datatypes::extension::json::is_json2_extension_type;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::types::json_type::JsonNativeType;
 use datatypes::value::timestamp_to_scalar_value;
 use futures::StreamExt;
-use mito_codec::row_converter::{SortField, build_primary_key_codec_with_fields};
+use mito_codec::row_converter::{
+    SortField, SparsePrimaryKeyCodec, build_primary_key_codec_with_fields,
+};
 use partition::expr::PartitionExpr;
 use smallvec::SmallVec;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataRef};
+use store_api::metric_engine_consts::{
+    DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME,
+};
 use store_api::region_engine::{PartitionRange, RegionScannerRef};
 use store_api::storage::{
     ColumnId, RegionId, ScanRequest, SequenceNumber, SequenceRange, SeriesSample,
@@ -59,7 +64,7 @@ use crate::access_layer::AccessLayerRef;
 use crate::cache::CacheStrategy;
 use crate::config::DEFAULT_MAX_CONCURRENT_SCAN_FILES;
 use crate::error::{
-    EvalPartitionFilterSnafu, InvalidPartitionExprSnafu, InvalidRequestSnafu,
+    EncodeSnafu, EvalPartitionFilterSnafu, InvalidPartitionExprSnafu, InvalidRequestSnafu,
     RegionSequenceDomainBrokenSnafu, Result, SequenceRangeUnsupportedSnafu,
 };
 #[cfg(feature = "enterprise")]
@@ -68,7 +73,9 @@ use crate::memtable::{MemtableRange, RangesOptions};
 use crate::metrics::READ_SST_COUNT;
 use crate::read::compat::{self, FlatCompatBatch};
 use crate::read::flat_projection::FlatProjectionMapper;
-use crate::read::pk_sample::{PkSampleFileStat, PkSampleInterval, PkSampleStats};
+use crate::read::pk_sample::{
+    PkSampleFileStat, PkSampleInterval, PkSampleStats, SeriesSampleInterval,
+};
 use crate::read::range::{FileRangeBuilder, MemRangeBuilder, RangeMeta, RowGroupIndex};
 use crate::read::range_cache::{ScanRequestFingerprint, implied_time_range_from_exprs};
 use crate::read::read_columns::ReadColumns;
@@ -441,10 +448,11 @@ impl ScanRegion {
 
     /// Rejects a series sample this scan cannot honor.
     ///
-    /// Sampling prunes whole series by their `tsid`, so it is only sound on a
-    /// per-series scan of a sparse metric region, where the candidate scan
-    /// enumerates series before any row is read. Rejecting the request keeps a
-    /// caller from silently receiving every series.
+    /// Sampling prunes whole series by their `tsid`, which only a sparse metric
+    /// region orders its rows by. A Narthex region enumerates series before any row
+    /// is read, and a flat region turns the sample into a `tsid` bound over its
+    /// encoded primary keys (see [Self::consume_series_sample]). Rejecting every
+    /// other region keeps a caller from silently receiving every series.
     fn validate_sample(&self) -> Result<()> {
         let Some(sample) = self.request.sample else {
             return Ok(());
@@ -457,20 +465,110 @@ impl ScanRegion {
                 reason: format!("invalid series sample {sample}: need num < den and den > 0"),
             }
         );
+        let sst_format = self.version.options.sst_format;
+        let narthex = sst_format == Some(crate::sst::FormatType::Narthex);
         ensure!(
             self.request.distribution == Some(TimeSeriesDistribution::PerSeries)
-                && self.version.options.sst_format == Some(crate::sst::FormatType::Narthex)
+                && (narthex || sst_format == Some(crate::sst::FormatType::Flat))
                 && is_sparse_metric_metadata(&self.version.metadata),
             InvalidRequestSnafu {
                 region_id,
                 reason: format!(
                     "series sample {sample} requires a per-series ({}) scan of a sparse metric \
-                     region with __table_id/__tsid primary keys and a Narthex-formatted region",
+                     region with __table_id/__tsid primary keys and a Narthex- or flat-formatted \
+                     region (got {sst_format:?})",
                     TimeSeriesDistribution::PerSeries
                 ),
             }
         );
         Ok(())
+    }
+
+    /// Turns the series sample of a flat metric region into the exact `tsid`
+    /// predicate of the scan, plus the encoded-key interval it prunes with.
+    ///
+    /// The rows of a kept series must stay complete: the sample drops a series
+    /// everywhere or nowhere, so it is applied to the physical `__tsid` column of
+    /// every row instead of to a per-file or per-row-group decision. The interval
+    /// only skips files and row groups whose encoded key range cannot hold a kept
+    /// row, and it needs the scan to read one logical table: `(__table_id, __tsid)`
+    /// orders the key, so `tsid < tsid_max` is a contiguous key interval only inside
+    /// a single `__table_id`. Without that restriction the sample still filters
+    /// exactly, it only prunes nothing.
+    ///
+    /// A Narthex region keeps its sample for the prepared series scan, and a request
+    /// without a sample is not touched.
+    fn consume_series_sample(&mut self) -> Result<Option<SeriesSampleInterval>> {
+        let Some(sample) = self.request.sample else {
+            return Ok(None);
+        };
+        if self.version.options.sst_format == Some(crate::sst::FormatType::Narthex) {
+            return Ok(None);
+        }
+        // A negative `tsid` does not exist, so the predicate keeps `num/den` of the
+        // hash space, and the interval below states the same bound on the key order.
+        let tsid_max = sample.tsid_max();
+        self.request
+            .filters
+            .push(col(DATA_SCHEMA_TSID_COLUMN_NAME).lt(lit(tsid_max)));
+        // Every row source of this scan now filters by the same predicate, so the
+        // sample itself must not reach a scanner that would sample again.
+        self.request.sample = None;
+
+        let Some(table_id) = self.sampled_table_id() else {
+            debug!(
+                "Series sample {sample} of region {} reads more than one __table_id, so it keeps \
+                 the tsid predicate and prunes no file",
+                self.version.metadata.region_id
+            );
+            return Ok(None);
+        };
+        let codec = SparsePrimaryKeyCodec::schemaless();
+        let mut lo = Vec::with_capacity(22);
+        codec
+            .encode_internal(table_id, 0, &mut lo)
+            .context(EncodeSnafu)?;
+        let mut hi = Vec::with_capacity(22);
+        codec
+            .encode_internal(table_id, tsid_max, &mut hi)
+            .context(EncodeSnafu)?;
+        debug!(
+            "Series sample {sample} of region {} keeps __table_id {table_id} with __tsid < \
+             {tsid_max}",
+            self.version.metadata.region_id
+        );
+        Ok(Some(SeriesSampleInterval {
+            lo: lo.into(),
+            hi: hi.into(),
+        }))
+    }
+
+    /// Returns the `__table_id` the request restricts the scan to, if it has one.
+    fn sampled_table_id(&self) -> Option<u32> {
+        self.request
+            .filters
+            .iter()
+            .flat_map(split_conjunction)
+            .find_map(|expr| {
+                let Expr::BinaryExpr(binary) = expr else {
+                    return None;
+                };
+                if binary.op != Operator::Eq {
+                    return None;
+                }
+                let (column, value) = match (binary.left.as_ref(), binary.right.as_ref()) {
+                    (Expr::Column(column), Expr::Literal(value, _)) => (column, value),
+                    (Expr::Literal(value, _), Expr::Column(column)) => (column, value),
+                    _ => return None,
+                };
+                if column.name != DATA_SCHEMA_TABLE_ID_COLUMN_NAME {
+                    return None;
+                }
+                match value {
+                    ScalarValue::UInt32(Some(table_id)) => Some(*table_id),
+                    _ => None,
+                }
+            })
     }
 
     /// Rejects a classic-table primary-key sample this scan cannot honor.
@@ -693,9 +791,13 @@ impl ScanRegion {
     /// Creates a scan input.
     #[tracing::instrument(skip_all, fields(region_id = %self.region_id()))]
     async fn scan_input(mut self) -> Result<ScanInput> {
-        let metadata = &self.version.metadata;
         self.validate_sample()?;
         self.validate_pk_sample()?;
+        // A flat metric region consumes the series sample here, before the predicate is
+        // built: the sample becomes a `tsid` bound the scan filters every row by, plus an
+        // interval the file and row-group pruning may skip.
+        let series_sample = self.consume_series_sample()?;
+        let metadata = &self.version.metadata;
         let sst_min_sequence = self.request.sst_min_sequence.and_then(NonZeroU64::new);
         let time_range = self.build_time_range_predicate();
         let predicate = PredicateGroup::new(metadata, &self.request.filters)?;
@@ -845,6 +947,7 @@ impl ScanRegion {
             .with_sample(self.request.sample)
             .with_pk_sample(pk_sample)
             .with_pk_sample_stats(pk_sample_stats)
+            .with_series_sample(series_sample)
             .with_explain_flat_format(
                 self.version.options.sst_format == Some(crate::sst::FormatType::Flat),
             )
@@ -1228,6 +1331,13 @@ pub struct ScanInput {
     /// What the resolved interval covers, in rows, as the scan node reports it.
     /// `None` when the scan is unsampled, so an unsampled scan has no sample metric.
     pub(crate) pk_sample_stats: Option<PkSampleStats>,
+    /// Interval of encoded primary keys a flat metric series sample keeps.
+    ///
+    /// The sample's exactness comes from the `tsid` predicate it added to the request;
+    /// this interval only lets the file and row-group pruning skip the ranges that
+    /// cannot hold a kept row. `None` when no such sample is active, or when the scan
+    /// reads more than one `__table_id` and the bound is not a key interval.
+    pub(crate) series_sample: Option<SeriesSampleInterval>,
     /// Whether the region's configured SST format is flat.
     explain_flat_format: bool,
     /// Snapshot upper bound bound at scan open and propagated back to the caller.
@@ -1309,6 +1419,7 @@ impl ScanInput {
                 sample: None,
                 pk_sample: None,
                 pk_sample_stats: None,
+                series_sample: None,
                 explain_flat_format: false,
                 snapshot_sequence: None,
                 sequence_range: None,
@@ -1446,7 +1557,11 @@ impl ScanInputBuilder {
         // We only cache requests that have tag filters to avoid caching all series.
         // A sampled scan is not cacheable yet: the fingerprint cannot tell two sample
         // intervals apart, so reusing a range result would return another interval's rows.
-        let fingerprint = if eligible && has_tag_filter && input.pk_sample.is_none() {
+        let fingerprint = if eligible
+            && has_tag_filter
+            && input.pk_sample.is_none()
+            && input.series_sample.is_none()
+        {
             let mut time_filters: Vec<String> =
                 time_only_exprs.iter().map(|e| e.to_string()).collect();
 
@@ -1658,6 +1773,16 @@ impl ScanInputBuilder {
         self
     }
 
+    /// Sets the interval a flat metric series sample prunes with.
+    #[must_use]
+    pub(crate) fn with_series_sample(
+        mut self,
+        series_sample: Option<SeriesSampleInterval>,
+    ) -> Self {
+        self.input.series_sample = series_sample;
+        self
+    }
+
     /// Sets whether the region's configured SST format is flat for explain output.
     #[must_use]
     pub(crate) fn with_explain_flat_format(mut self, explain_flat_format: bool) -> Self {
@@ -1804,10 +1929,29 @@ impl ScanInput {
         true
     }
 
+    /// Returns `true` if the file's manifest primary-key range misses the interval a
+    /// flat metric series sample keeps, so the sample prunes the whole file.
+    ///
+    /// Only a definite miss prunes: a file without statistics, or with bounds this
+    /// schema cannot compare, keeps every row for the `tsid` predicate to filter.
+    fn series_sample_prunes_file(&self, file: &FileHandle) -> bool {
+        let Some(sample) = &self.series_sample else {
+            return false;
+        };
+        let Some((min, max)) = file.primary_key_range(self.primary_key_mapper()) else {
+            return false;
+        };
+        if sample.overlaps(&min, &max) {
+            return false;
+        }
+        crate::read::pk_sample::inc("files_pruned", 1);
+        true
+    }
+
     fn manifest_prunes_file(&self, file: &FileHandle, predicate: Option<&Predicate>) -> bool {
-        // The sample interval is a range predicate on the encoded key, so it reuses
+        // Both sample intervals are range predicates on the encoded key, so they reuse
         // this manifest-level check and its pruner-wide result cache.
-        if self.pk_sample_prunes_file(file) {
+        if self.pk_sample_prunes_file(file) || self.series_sample_prunes_file(file) {
             return true;
         }
         let Some(pred) = predicate.filter(|pred| !pred.is_empty()) else {
@@ -2547,6 +2691,13 @@ impl StreamContext {
                 f,
                 ", \"pk_sample\":\"{:?}..{:?}\"",
                 pk_sample.lo, pk_sample.hi
+            )?;
+        }
+        if let Some(series_sample) = &self.input.series_sample {
+            write!(
+                f,
+                ", \"series_sample\":\"{:?}..{:?}\"",
+                series_sample.lo, series_sample.hi
             )?;
         }
 

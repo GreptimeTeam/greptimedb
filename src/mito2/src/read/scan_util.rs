@@ -44,10 +44,10 @@ use crate::metrics::{
 use crate::read::dedup::{DedupMetrics, DedupMetricsReport};
 use crate::read::flat_merge::{MergeMetrics, MergeMetricsReport};
 use crate::read::last_row::FlatLastTimestampSelector;
-use crate::read::pk_sample::{self, PkSampleInterval};
+use crate::read::pk_sample;
 use crate::read::pruner::PartitionPruner;
 use crate::read::range::{RangeMeta, RowGroupIndex};
-use crate::read::scan_region::StreamContext;
+use crate::read::scan_region::{ScanInput, StreamContext};
 use crate::read::{BoxedRecordBatchStream, ScannerMetrics};
 use crate::sst::file::{FileTimeRange, RegionFileId};
 use crate::sst::index::bloom_filter::applier::BloomFilterIndexApplyMetrics;
@@ -1483,27 +1483,37 @@ pub(crate) fn new_filter_metrics(explain_verbose: bool) -> ReaderFilterMetrics {
     }
 }
 
-/// Drops the row groups whose encoded key statistics miss the sample interval.
+/// Drops the row groups whose encoded key statistics miss a sample interval.
 ///
-/// This is the row-group half of the primary-key sample: the row groups of a file
-/// record the encoded key range of their rows, so a group entirely outside the
-/// interval never builds a reader. A group without statistics is kept (the sample
-/// over-shoots) because dropping it could lose rows.
-fn prune_file_ranges_by_pk_sample(
-    sample: Option<&PkSampleInterval>,
+/// This is the row-group half of both samples: the row groups of a file record the
+/// encoded key range of their rows, so a group entirely outside the interval never
+/// builds a reader. A group without statistics is kept (the sample over-shoots)
+/// because dropping it could lose rows.
+fn prune_file_ranges_by_sample(
+    input: &ScanInput,
     ranges: SmallVec<[FileRange; 2]>,
 ) -> SmallVec<[FileRange; 2]> {
-    let Some(sample) = sample else {
+    let pk_sample = input.pk_sample.as_ref();
+    let series_sample = input.series_sample.as_ref();
+    if pk_sample.is_none() && series_sample.is_none() {
         return ranges;
-    };
+    }
     let mut kept = SmallVec::with_capacity(ranges.len());
     let mut pruned = 0u64;
     let mut checked = 0u64;
     for range in ranges {
         checked += 1;
-        match range.primary_key_range() {
-            Some((min, max)) if !sample.overlaps(&min, &max) => pruned += 1,
-            _ => kept.push(range),
+        let misses = match range.primary_key_range() {
+            Some((min, max)) => {
+                pk_sample.is_some_and(|sample| !sample.overlaps(&min, &max))
+                    || series_sample.is_some_and(|sample| !sample.overlaps(&min, &max))
+            }
+            None => false,
+        };
+        if misses {
+            pruned += 1;
+        } else {
+            kept.push(range);
         }
     }
     pk_sample::inc("row_groups_checked", checked);
@@ -1534,7 +1544,7 @@ pub(crate) async fn scan_flat_file_ranges(
     let ranges = partition_pruner
         .build_file_ranges(index, &part_metrics, &mut reader_metrics)
         .await?;
-    let ranges = prune_file_ranges_by_pk_sample(stream_ctx.input.pk_sample.as_ref(), ranges);
+    let ranges = prune_file_ranges_by_sample(&stream_ctx.input, ranges);
     part_metrics.inc_num_file_ranges(ranges.len());
     part_metrics.merge_reader_metrics(&reader_metrics, None);
 

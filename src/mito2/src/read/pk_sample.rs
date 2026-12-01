@@ -77,6 +77,33 @@ impl PkSampleInterval {
     }
 }
 
+/// The half-open interval `[lo, hi)` of encoded primary keys a flat series sample
+/// keeps.
+///
+/// A sparse metric region orders its rows by `(__table_id, __tsid, tags)`, and the
+/// series sample keeps `tsid < tsid_max`. Inside one table that is the key interval
+/// from `(__table_id, 0)` up to (excluding) `(__table_id, tsid_max)`, which the file
+/// and row-group statistics can prune against. The upper bound stays half-open
+/// because a key at `hi` still has a `tsid` the sample drops; no tag bytes are
+/// needed to state it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SeriesSampleInterval {
+    /// First kept encoded primary key.
+    pub lo: Bytes,
+    /// Encoded primary key the sample drops, and everything after it.
+    pub hi: Bytes,
+}
+
+impl SeriesSampleInterval {
+    /// Returns whether the key bounds `[min, max]` intersect the interval.
+    ///
+    /// Unknown or truncated bounds must not be passed here: they are included
+    /// instead, and the exact `tsid` predicate filters their rows.
+    pub(crate) fn overlaps(&self, min: &[u8], max: &[u8]) -> bool {
+        !(max < self.lo.as_ref() || self.hi.as_ref() <= min)
+    }
+}
+
 /// Result of planning a sample over the files a scan would read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PkSamplePlan {
@@ -508,5 +535,21 @@ mod tests {
         assert!(interval.overlaps(b"d", b"z"));
         assert!(!interval.overlaps(b"a", b"az"));
         assert!(!interval.overlaps(b"e", b"z"));
+    }
+
+    #[test]
+    fn test_series_sample_interval_is_half_open() {
+        let interval = SeriesSampleInterval {
+            lo: Bytes::from_static(b"b"),
+            hi: Bytes::from_static(b"d"),
+        };
+        assert!(interval.overlaps(b"a", b"b"));
+        assert!(interval.overlaps(b"c", b"c"));
+        assert!(interval.overlaps(b"c", b"z"));
+        assert!(!interval.overlaps(b"a", b"az"));
+        // `hi` itself is outside: a key at the bound already carries a dropped `tsid`,
+        // and so does every key above it.
+        assert!(!interval.overlaps(b"d", b"d"));
+        assert!(!interval.overlaps(b"d", b"z"));
     }
 }
