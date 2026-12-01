@@ -67,7 +67,7 @@ pub fn info(
     info: &[Series],
     selector: &InfoSelector,
 ) -> Result<Vec<Series>> {
-    info_inner(schema, base, info, selector, None)
+    info_with_reservation(schema, base, info, selector, &mut |_| Ok(()))
 }
 
 /// [`info()`], reserving its workspace through `reserve` before allocating it. A refused
@@ -79,17 +79,7 @@ pub(crate) fn info_with_reservation(
     selector: &InfoSelector,
     reserve: &mut dyn FnMut(usize) -> Result<()>,
 ) -> Result<Vec<Series>> {
-    let mut budget = Budget::new(reserve);
-    info_inner(schema, base, info, selector, Some(&mut budget))
-}
-
-fn info_inner(
-    schema: &Arc<SeriesSchema>,
-    base: &[Series],
-    info: &[Series],
-    selector: &InfoSelector,
-    mut budget: Option<&mut Budget<'_>>,
-) -> Result<Vec<Series>> {
+    let budget = &mut Budget::new(reserve);
     let grid = schema
         .eval_grid
         .as_ref()
@@ -119,9 +109,7 @@ fn info_inner(
 
     // The presence of the base at each point and the identifying values of every base series
     // stay live until the operation returns.
-    if let Some(budget) = budget.as_deref_mut() {
-        budget.hold(points.saturating_add(base.len().saturating_mul(PATTERN_BYTES)))?;
-    }
+    budget.hold(points.saturating_add(base.len().saturating_mul(PATTERN_BYTES)))?;
     let mut base_present = vec![false; points];
     let mut sampled = vec![false; base.len()];
     for (series, sampled) in base.iter().zip(&mut sampled) {
@@ -172,15 +160,13 @@ fn info_inner(
         if !fetched {
             continue;
         }
-        if let Some(budget) = budget.as_deref_mut() {
-            budget.hold(
-                series
-                    .time
-                    .len()
-                    .saturating_mul(KEPT_POINT_BYTES)
-                    .saturating_add(SIGNATURE_BYTES),
-            )?;
-        }
+        budget.hold(
+            series
+                .time
+                .len()
+                .saturating_mul(KEPT_POINT_BYTES)
+                .saturating_add(SIGNATURE_BYTES),
+        )?;
         let name: Arc<str> = Arc::from(series.metric.name().unwrap_or(""));
         info_names.insert(name.clone());
         let kept = by_signature.entry((name, values)).or_default();
@@ -237,16 +223,13 @@ fn info_inner(
         };
         // The result of the previous point, reused while the same info series are kept.
         let mut previous: Option<Choice> = None;
-        if let Some(budget) = budget.as_deref_mut() {
-            budget.hold(series.time.len().saturating_mul(row_bytes(width)))?;
-        }
+        budget.hold(series.time.len().saturating_mul(row_bytes(width)))?;
         let mut cursors: Vec<_> = series.fields.iter().map(|field| field.cursor()).collect();
         for (point, row) in series.time.positions() {
             let mut values = Vec::with_capacity(width);
             for cursor in &mut cursors {
                 let sample = cursor.at(row).expect("the axis and the fields are aligned");
-                if let (Some(budget), SampleRef::Histogram(view)) = (budget.as_deref_mut(), &sample)
-                {
+                if let SampleRef::Histogram(view) = &sample {
                     budget.hold(owned_histogram_bytes(view))?;
                 }
                 values.push(owned(sample)?);
@@ -284,9 +267,7 @@ fn info_inner(
                     Some(match result_index.entry(label_set(&metric)) {
                         std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
                         std::collections::hash_map::Entry::Vacant(entry) => {
-                            if let Some(budget) = budget.as_deref_mut() {
-                                budget.hold(result_set_bytes(&metric))?;
-                            }
+                            budget.hold(result_set_bytes(&metric))?;
                             results.push((metric, Vec::new()));
                             *entry.insert(results.len() - 1)
                         }
@@ -312,9 +293,7 @@ fn info_inner(
     // point is a collision.
     for (metric, rows) in &mut results {
         // The sort's buffer and the merged rows, while the rows they replace are still alive.
-        if let Some(budget) = budget.as_deref_mut() {
-            budget.phase(rows.len().saturating_mul(2 * std::mem::size_of::<Row>()))?;
-        }
+        budget.phase(rows.len().saturating_mul(2 * std::mem::size_of::<Row>()))?;
         rows.sort_by_key(|(point, _)| *point);
         let mut merged: Vec<Row> = Vec::with_capacity(rows.len());
         for (point, values) in rows.drain(..) {
@@ -346,15 +325,11 @@ fn info_inner(
 
     let mut builder = GridSeriesBuilder::try_new(schema.clone())?;
     let mut output = Vec::with_capacity(results.len());
-    if let Some(budget) = budget.as_deref_mut() {
-        budget.phase(0)?;
-    }
+    budget.phase(0)?;
     for (metric, rows) in results {
         builder.begin_series();
         // The columns stay live in the finished series, so they grow the phase.
-        if let Some(budget) = budget.as_deref_mut() {
-            budget.grow(column_bytes(&rows, width))?;
-        }
+        budget.grow(column_bytes(&rows, width))?;
         builder.reserve_rows(rows.len())?;
         for (point, row) in rows {
             builder.push_samples(point, &row)?;

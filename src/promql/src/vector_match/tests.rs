@@ -3358,7 +3358,7 @@ fn binary_field_publishes_presence_and_records_excluded_duplicate() {
     let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
     let evidence = super::DuplicateEvidence::new(&pool, 1);
 
-    let result = super::binary_vectors_inner(
+    let result = binary_vectors_with_reservation(
         &budget_matching(BinaryOp::Add, MatchingLabels::Ignoring(Vec::new())),
         &schema,
         &lhs,
@@ -3369,7 +3369,7 @@ fn binary_field_publishes_presence_and_records_excluded_duplicate() {
             evidence: &evidence,
         }),
         None,
-        None,
+        &mut |_| Ok(()),
     );
     assert!(
         result.is_ok(),
