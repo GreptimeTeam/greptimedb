@@ -312,8 +312,8 @@ impl MergedRows {
     /// Appends one span's rows, reporting whether they joined the result.
     ///
     /// A span whose schema differs from the result's cannot be concatenated with the
-    /// spans around it, so the caller bypasses the cache for the whole request
-    /// instead of reporting an answer no plan produced.
+    /// spans around it, so the caller fails the request instead of reporting an answer
+    /// no plan produced.
     fn push(&mut self, rows: RecordBatches) -> bool {
         let schema = rows.schema();
         match &self.schema {
