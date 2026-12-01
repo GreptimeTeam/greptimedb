@@ -148,7 +148,7 @@ pub(crate) fn has_peer_conflict(region_route: &RegionRoute, to_peer_id: u64) -> 
         .contains(&to_peer_id)
 }
 
-pub(crate) fn hosts_replica(route: &RegionRoute, node_id: u64) -> bool {
+pub(crate) fn has_region_peer(route: &RegionRoute, node_id: u64) -> bool {
     route
         .leader_peer
         .as_ref()
@@ -222,7 +222,7 @@ pub async fn analyze_region_migration_task(
     .await
 }
 
-/// Uses the same route traversal for follower validation and leader validation.
+/// Checks that the source is a follower and the destination is free for each region.
 pub(crate) async fn analyze_region_follower_migration_task(
     task: &RegionMigrationTaskBatch,
     metadata: &TableMetadataManagerRef,
@@ -234,7 +234,7 @@ pub(crate) async fn analyze_region_follower_migration_task(
             .any(|peer| peer.id == task.from_peer.id)
         {
             result.leader_changed.push(route.region.id);
-        } else if hosts_replica(route, task.to_peer.id) {
+        } else if has_region_peer(route, task.to_peer.id) {
             result.peer_conflict.push(route.region.id);
         } else {
             result.pending.push(route.region.id);

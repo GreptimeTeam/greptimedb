@@ -174,7 +174,11 @@ impl Dispatch {
                 Ok(batches) => {
                     for batch in batches {
                         let result = batch.analysis;
-                        if !result.peer_conflict.is_empty() {
+                        // The selected datanode may have become a leader or follower.
+                        // Leave those regions for the cursor to place on its next scan.
+                        if ctx.persistent_ctx.target_node_id.is_some()
+                            && !result.peer_conflict.is_empty()
+                        {
                             let err = error::DrainDatanodeAbortSnafu {
                                 node_id,
                                 failed_regions: result.peer_conflict.clone(),
@@ -201,6 +205,7 @@ impl Dispatch {
                         }
                     }
                 }
+                Err(error::Error::MigrationRunning { .. }) => continue,
                 Err(e) => {
                     if ctx.persistent_ctx.strategy == DrainDatanodeStrategy::FailFast {
                         return Err(e);
@@ -570,6 +575,30 @@ mod tests {
         // The next step observes the exceeded deadline.
         let error = next.next(&mut ctx, &procedure_ctx).await.unwrap_err();
         assert!(matches!(error, error::Error::ExceededDeadline { .. }));
+    }
+
+    #[tokio::test]
+    async fn test_dispatch_reselects_occupied_automatic_target() {
+        let env = TestEnv::new().await.with_follower_migration();
+        let id = RegionId::new(1024, 1);
+        env.create_table(vec![follower_region(id, 2, 1)]).await;
+        let mut ctx = env.context(new_persistent_context(
+            None,
+            DrainDatanodeStrategy::FailFast,
+        ));
+        let mut dispatch = Dispatch::new(vec![RegionMigrationTaskBatch {
+            region_ids: vec![id],
+            from_peer: Peer::empty(1),
+            to_peer: Peer::empty(2),
+            timeout: Duration::from_secs(10),
+            trigger_reason: RegionMigrationTriggerReason::Manual,
+        }]);
+        let procedure_ctx = TestingEnv::procedure_context();
+        let (mut cursor, _) = dispatch.next(&mut ctx, &procedure_ctx).await.unwrap();
+        let (next, _) = cursor.next(&mut ctx, &procedure_ctx).await.unwrap();
+        let dispatch = next.as_any().downcast_ref::<Dispatch>().unwrap();
+        assert_eq!(vec![id], dispatch.batches[0].region_ids);
+        assert_eq!(3, dispatch.batches[0].to_peer.id);
     }
 
     #[tokio::test]

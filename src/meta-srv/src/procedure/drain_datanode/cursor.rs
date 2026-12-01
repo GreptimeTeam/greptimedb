@@ -97,7 +97,11 @@ impl DrainDatanodeCursor {
                         _ => {}
                     }
                     ctx.volatile_ctx.failed_regions.contains(&region_id)
-                        || ctx.region_migration_manager.tracker().contains(region_id)
+                        || ctx
+                            .region_migration_manager
+                            .tracker()
+                            .source_node_id(region_id)
+                            == Some(ctx.persistent_ctx.node_id)
                 },
                 max_regions,
             )
@@ -155,10 +159,21 @@ impl DrainDatanodeCursor {
         let regions = self.region_group.clone();
         let mut tasks = Vec::new();
         for region_id in regions {
-            if ctx.volatile_ctx.failed_regions.contains(&region_id)
-                || ctx.region_migration_manager.tracker().contains(region_id)
-            {
+            if ctx.volatile_ctx.failed_regions.contains(&region_id) {
                 continue;
+            }
+            if let Some(source) = ctx
+                .region_migration_manager
+                .tracker()
+                .source_node_id(region_id)
+            {
+                if source == ctx.persistent_ctx.node_id {
+                    continue;
+                }
+                return error::RetryLaterSnafu {
+                    reason: format!("Region {region_id} is migrating from datanode {source}"),
+                }
+                .fail();
             }
             match self.prepare_migration_task(ctx, region_id).await {
                 Ok(Some(task)) => tasks.push(task),
@@ -220,15 +235,11 @@ impl DrainDatanodeCursor {
         {
             return Ok(None);
         }
-        let mut replicas = region_route.follower_peers.clone();
-        replicas.extend(region_route.leader_peer.clone());
-
         let to_peer = utils::select_migration_target(
             &ctx.selector_ctx,
             node_id,
             ctx.persistent_ctx.target_node_id,
-            region_id,
-            &replicas,
+            region_route,
         )
         .await?;
 
@@ -443,7 +454,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_cursor_rejects_follower_destination_with_existing_replica() {
+    async fn test_cursor_rejects_existing_region_peer() {
         for target in [2, 3] {
             let env = TestEnv::new().await.with_follower_migration();
             let region = RegionId::new(1024, 1);
@@ -538,6 +549,40 @@ mod tests {
         assert!(matches!(error, error::Error::ExceededDeadline { .. }));
         assert_eq!(1, ctx.volatile_ctx.rescan_round);
         assert!(ctx.volatile_ctx.failed_regions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_cursor_waits_for_migration_from_another_node() {
+        let env = TestEnv::new().await.with_follower_migration();
+        let id = RegionId::new(1024, 1);
+        env.create_table(vec![follower_region(id, 2, 1)]).await;
+        let guard = env
+            .region_migration_manager
+            .tracker()
+            .insert_running_procedure(&RegionMigrationProcedureTask::new(
+                id,
+                Peer::empty(2),
+                Peer::empty(3),
+                Duration::from_secs(10),
+                RegionMigrationTriggerReason::Manual,
+            ))
+            .unwrap();
+        let mut ctx = env.context(new_persistent_context(
+            None,
+            DrainDatanodeStrategy::FailFast,
+        ));
+        let procedure_ctx = TestingEnv::procedure_context();
+        let mut cursor = DrainDatanodeCursor::default();
+        assert!(
+            cursor
+                .next(&mut ctx, &procedure_ctx)
+                .await
+                .unwrap_err()
+                .is_retryable()
+        );
+        drop(guard);
+        let (next, _) = cursor.next(&mut ctx, &procedure_ctx).await.unwrap();
+        assert_eq!(vec![id], dispatch_regions(next.as_ref()));
     }
 
     #[tokio::test]

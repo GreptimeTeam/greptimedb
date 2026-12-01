@@ -99,8 +99,8 @@ pub struct SubprocedureMeta {
 /// The in-memory data of [`DrainDatanodeProcedure`].
 ///
 /// It is not persisted: a restart begins a fresh scan. Scans are bounded by
-/// [`MAX_RESCAN_ROUNDS`] per run and rediscover regions that are still led by
-/// the drained datanode and have no running migration. Recovered migrations own their
+/// [`MAX_RESCAN_ROUNDS`] per run and rediscover regions still hosted by
+/// the drained datanode. Recovered migrations own their
 /// lifecycle and may finish after this drain procedure ends.
 #[derive(Debug, Default)]
 pub struct VolatileContext {
@@ -223,14 +223,8 @@ pub(crate) trait State: Sync + Send + Debug {
     fn as_any(&self) -> &dyn Any;
 }
 
-/// The procedure draining a datanode.
-///
-/// It fences the datanode, migrates every leader region off it through
-/// [`RegionMigrationProcedure`](crate::procedure::region_migration::RegionMigrationProcedure)
-/// sub-procedures, and rescans for regions that still need a new migration. Migrations
-/// already registered in the tracker continue independently and may outlive this
-/// procedure. When a follower migration plugin is installed, followers migrate as
-/// individual sub-procedures; otherwise they are only counted.
+/// Fences the datanode and drains leader regions, plus followers when a factory is installed.
+/// Each scan selects the next batch from current table routes.
 pub(crate) struct DrainDatanodeProcedure {
     state: Box<dyn State>,
     context: Context,
@@ -373,7 +367,7 @@ mod tests {
     };
     use crate::procedure::drain_datanode::{
         DEFAULT_PARALLELISM, DrainDatanodeProcedure, DrainDatanodeProcedureTask,
-        DrainDatanodeStrategy, State,
+        DrainDatanodeStrategy, State, utils,
     };
     use crate::procedure::region_migration::test_util::TestingEnv;
     use crate::service::mailbox::Channel;
@@ -712,13 +706,9 @@ mod tests {
         );
         for &region_id in &region_ids {
             assert!(
-                !crate::procedure::drain_datanode::utils::hosts_region(
-                    &env.table_metadata_manager,
-                    1,
-                    region_id,
-                )
-                .await
-                .unwrap()
+                !utils::hosts_region(&env.table_metadata_manager, 1, region_id,)
+                    .await
+                    .unwrap()
             );
         }
         // Completion must release the recovered guard and clean its own checkpoints.

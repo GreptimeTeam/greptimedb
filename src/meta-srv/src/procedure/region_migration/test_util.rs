@@ -62,7 +62,7 @@ use crate::procedure::region_migration::open_candidate_region::OpenCandidateRegi
 use crate::procedure::region_migration::update_metadata::UpdateMetadata;
 use crate::procedure::region_migration::upgrade_candidate_region::UpgradeCandidateRegion;
 use crate::procedure::region_migration::{
-    Context, ContextFactory, DefaultContextFactory, PersistentContext,
+    Context, ContextFactory, DefaultContextFactory, PersistentContext, RegionMigrationTaskBatch,
     RegionMigrationTriggerReason, State, VolatileContext,
 };
 use crate::procedure::test_util::{MailboxContext, MockHeartbeatReceiver, send_mock_reply};
@@ -755,18 +755,16 @@ impl Procedure for TestFollowerMigration {
     }
 }
 
-pub(crate) struct TestRegionFollowerMigrationProcedureFactory {
-    pub(crate) tracker: RegionMigrationProcedureTracker,
-}
+pub(crate) struct TestRegionFollowerMigrationProcedureFactory;
 
 #[async_trait::async_trait]
 impl RegionFollowerMigrationProcedureFactory for TestRegionFollowerMigrationProcedureFactory {
     async fn build(
         &self,
         context: common_procedure::ProcedureContext,
-        task: crate::procedure::region_migration::utils::RegionMigrationTaskBatch,
+        _task: RegionMigrationTaskBatch,
+        guards: Vec<RegionMigrationProcedureGuard>,
     ) -> Result<ProcedureWithId> {
-        let guards = self.tracker.insert_running_batch(&task)?;
         Ok(
             ProcedureWithId::with_random_id(Box::new(TestFollowerMigration { _guards: guards }))
                 .with_context(context),

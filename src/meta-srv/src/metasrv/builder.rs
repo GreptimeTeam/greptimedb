@@ -821,6 +821,7 @@ impl Default for MetasrvBuilder {
 
 /// Configures migration extensions before their procedure loaders are started.
 pub trait RegionMigrationManagerConfigurator: Send + Sync {
+    /// Installs migration factories and their recovery loaders before startup.
     fn configure(
         &self,
         manager: RegionMigrationManager,
@@ -831,7 +832,6 @@ pub trait RegionMigrationManagerConfigurator: Send + Sync {
 pub type RegionMigrationManagerConfiguratorRef = Arc<dyn RegionMigrationManagerConfigurator>;
 
 /// Shared runtime dependencies available while assembling migration extensions.
-/// This context is constructed once; it does not expose the plugin registry.
 pub struct RegionMigrationManagerConfigureContext {
     pub procedure_manager: ProcedureManagerRef,
     pub table_metadata_manager: TableMetadataManagerRef,
@@ -862,9 +862,7 @@ mod tests {
                 manager: RegionMigrationManager,
                 _context: RegionMigrationManagerConfigureContext,
             ) -> Result<RegionMigrationManager> {
-                let factory = Arc::new(TestRegionFollowerMigrationProcedureFactory {
-                    tracker: manager.tracker().clone(),
-                });
+                let factory = Arc::new(TestRegionFollowerMigrationProcedureFactory);
                 Ok(manager.with_follower_migration_factory(factory))
             }
         }

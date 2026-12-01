@@ -58,7 +58,7 @@ abstraction, election, key encoding, and the DDL manager live in `common-meta`;
 - **Region migration**: `procedure/region_migration/manager.rs` plus per-step
   files; triggered by failover or an explicit command. Single-region submissions
   dispatch source followers through the optional `RegionFollowerMigrationProcedureFactory` trait; without
-  a factory they return no procedure. Drain batches both roles and excludes existing replicas
+  a factory they return no procedure. Drain batches both roles and excludes the current leader and followers
   when choosing destinations. The builder resolves migration configurators; managers
   hold typed factory references, not the plugin registry. Recovery loaders are
   registered during construction, before startup.

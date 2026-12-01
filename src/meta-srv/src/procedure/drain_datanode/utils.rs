@@ -19,6 +19,7 @@ use common_meta::DatanodeId;
 use common_meta::key::TableMetadataManagerRef;
 use common_meta::key::table_route::TableRouteValue;
 use common_meta::peer::Peer;
+use common_meta::rpc::router::RegionRoute;
 use common_time::util::current_time_millis;
 use snafu::ResultExt;
 use store_api::storage::RegionId;
@@ -26,6 +27,7 @@ use store_api::storage::RegionId;
 use crate::error::{self, Result};
 use crate::metasrv::SelectorContext;
 use crate::procedure::drain_datanode::Context;
+use crate::procedure::region_migration::utils as migration_utils;
 use crate::selector::common;
 
 /// Returns true if `node_id` still hosts `region_id`.
@@ -57,10 +59,7 @@ pub(crate) async fn hosts_region(
         return Ok(false);
     };
 
-    Ok(crate::procedure::region_migration::utils::hosts_replica(
-        region_route,
-        node_id,
-    ))
+    Ok(migration_utils::has_region_peer(region_route, node_id))
 }
 
 /// Returns an error if the drain exceeded its deadline.
@@ -78,18 +77,12 @@ pub(crate) fn ensure_drain_deadline(ctx: &Context) -> Result<()> {
     .fail()
 }
 
-/// Selects the migration destination of `region_id` off the drained datanode.
-///
-/// Returns the pinned target when the procedure has one, otherwise the schedulable
-/// datanode with the smallest peer id. Candidates come from the
-/// peer discovery, so the returned peer carries its address and was not marked
-/// unschedulable; the drained datanode and the existing replicas are excluded.
+/// Selects the pinned or lowest-ID schedulable datanode that does not host the region.
 pub(crate) async fn select_migration_target(
     selector_ctx: &SelectorContext,
     node_id: DatanodeId,
     target_node_id: Option<DatanodeId>,
-    region_id: RegionId,
-    replica_peers: &[Peer],
+    route: &RegionRoute,
 ) -> Result<Peer> {
     let target = common::active_schedulable_datanodes(selector_ctx, None)
         .await?
@@ -97,14 +90,14 @@ pub(crate) async fn select_migration_target(
         .map(|datanode| datanode.peer)
         .filter(|peer| peer.id != node_id)
         .filter(|peer| target_node_id.is_none_or(|target| peer.id == target))
-        .filter(|peer| !replica_peers.iter().any(|replica| replica.id == peer.id))
+        .filter(|peer| !migration_utils::has_region_peer(route, peer.id))
         .min_by_key(|peer| peer.id);
 
     match target {
         Some(peer) => Ok(peer),
         None => error::DrainDatanodeAbortSnafu {
             node_id,
-            failed_regions: vec![region_id],
+            failed_regions: vec![route.region.id],
         }
         .fail(),
     }
@@ -112,12 +105,13 @@ pub(crate) async fn select_migration_target(
 
 #[cfg(test)]
 mod tests {
-    use common_meta::peer::Peer;
     use store_api::storage::RegionId;
 
     use crate::error;
     use crate::key::NodeSchedulingRole;
-    use crate::procedure::drain_datanode::test_util::{TestEnv, new_persistent_context};
+    use crate::procedure::drain_datanode::test_util::{
+        TestEnv, follower_region, leader_region, new_persistent_context,
+    };
     use crate::procedure::drain_datanode::{DrainDatanodeStrategy, utils};
 
     #[tokio::test]
@@ -133,8 +127,7 @@ mod tests {
             &ctx.selector_ctx,
             ctx.persistent_ctx.node_id,
             ctx.persistent_ctx.target_node_id,
-            region_id,
-            &[],
+            &leader_region(region_id, 1),
         )
         .await
         .unwrap();
@@ -145,8 +138,7 @@ mod tests {
             &ctx.selector_ctx,
             ctx.persistent_ctx.node_id,
             ctx.persistent_ctx.target_node_id,
-            region_id,
-            &[Peer::empty(2)],
+            &follower_region(region_id, 1, 2),
         )
         .await
         .unwrap();
@@ -159,8 +151,7 @@ mod tests {
             &ctx.selector_ctx,
             ctx.persistent_ctx.node_id,
             ctx.persistent_ctx.target_node_id,
-            region_id,
-            &[],
+            &leader_region(region_id, 1),
         )
         .await
         .unwrap();
@@ -174,8 +165,7 @@ mod tests {
             &ctx.selector_ctx,
             ctx.persistent_ctx.node_id,
             ctx.persistent_ctx.target_node_id,
-            region_id,
-            &[Peer::empty(2)],
+            &follower_region(region_id, 1, 2),
         )
         .await
         .unwrap_err();
@@ -186,8 +176,7 @@ mod tests {
             &ctx.selector_ctx,
             ctx.persistent_ctx.node_id,
             ctx.persistent_ctx.target_node_id,
-            region_id,
-            &[],
+            &leader_region(region_id, 1),
         )
         .await
         .unwrap_err();
@@ -202,8 +191,7 @@ mod tests {
             &ctx.selector_ctx,
             ctx.persistent_ctx.node_id,
             ctx.persistent_ctx.target_node_id,
-            region_id,
-            &[],
+            &leader_region(region_id, 1),
         )
         .await
         .unwrap_err();

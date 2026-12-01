@@ -93,7 +93,7 @@ impl RegionScan {
     }
 
     /// Returns at most `max_regions` regions that can share a migration procedure.
-    /// Applies `should_skip` to source replicas before buffering them.
+    /// Applies `should_skip` to leaders and followers on the source datanode before buffering them.
     /// Retains the rest of the group for the next call. A zero limit behaves as one.
     /// Returns `None` only after the metadata stream and buffered groups are exhausted.
     pub(crate) async fn next_group(

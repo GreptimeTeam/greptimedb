@@ -39,7 +39,6 @@ impl State for DrainDatanodeEnd {
     ) -> Result<(Box<dyn State>, Status)> {
         let node_id = ctx.persistent_ctx.node_id;
         let migrated = ctx.volatile_ctx.migrated;
-        let follower_regions = ctx.volatile_ctx.follower_count;
         let failed_regions = ctx.volatile_ctx.failed_regions.clone();
 
         if !failed_regions.is_empty() {
@@ -57,8 +56,8 @@ impl State for DrainDatanodeEnd {
         }
 
         info!(
-            "Drained datanode {}, migrated regions: {}, follower regions left: {}",
-            node_id, migrated, follower_regions
+            "Drained datanode {}, migrated regions: {}",
+            node_id, migrated
         );
 
         Ok((Box::new(DrainDatanodeEnd), Status::done()))
