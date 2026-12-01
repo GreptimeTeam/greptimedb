@@ -558,6 +558,8 @@ struct InstantRuntime {
     selection: BoundInstant,
     /// The input's fields on the selection's output grid.
     schema: Arc<SeriesSchema>,
+    /// The node's own fields on the output grid; `timestamp` over a multi-field input answers one.
+    answer: Arc<SeriesSchema>,
     output: GridSeriesBuilder,
     /// The chunks of the open series; empty while none is open.
     chunks: Vec<RawSeriesChunk>,
@@ -568,15 +570,25 @@ struct InstantRuntime {
 }
 
 impl InstantRuntime {
-    fn try_new(input: &SeriesSchema, op: &BoundInstant, time_unit: RawTimeUnit) -> Result<Self> {
+    fn try_new(
+        input: &SeriesSchema,
+        output: &SeriesSchema,
+        op: &BoundInstant,
+        time_unit: RawTimeUnit,
+    ) -> Result<Self> {
         let schema = Arc::new(SeriesSchema {
             fields: Arc::clone(&input.fields),
+            eval_grid: Some(Arc::clone(&op.output_grid)),
+        });
+        let answer = Arc::new(SeriesSchema {
+            fields: Arc::clone(&output.fields),
             eval_grid: Some(Arc::clone(&op.output_grid)),
         });
         Ok(Self {
             selection: op.clone(),
             output: GridSeriesBuilder::try_new(Arc::clone(&schema))?,
             schema,
+            answer,
             chunks: Vec::new(),
             held: 0,
             time_unit,
@@ -749,6 +761,12 @@ impl InstantRuntime {
             self.time_unit
                 .is_at(ticks.as_ref()[index as usize], instant_ms)
         };
+        // The existing planner's `InstantManipulate` reads a stale marker from the first field
+        // only, so a marker in another field does not suppress the row.
+        let staleness = fields
+            .get(0)
+            .cloned()
+            .map_or_else(|| fields.clone(), SeriesFields::one);
         let grid = Arc::clone(&self.selection.output_grid);
         let spec = grid.spec();
         if let Some(at_ms) = self.selection.at_ms {
@@ -772,7 +790,7 @@ impl InstantRuntime {
             };
             let Some((selection_at, selection_lookback)) = timestamp_window else {
                 let metric = drop_metric_name(&metric)?;
-                return no_row_chunk(&self.schema, metric);
+                return no_row_chunk(&self.answer, metric);
             };
             let selection_offset = if self.selection.value == InstantValue::Timestamp {
                 0
@@ -781,7 +799,7 @@ impl InstantRuntime {
             };
             let Some(index) = select_instant_at(
                 window_time,
-                &fields,
+                &staleness,
                 selection_at,
                 selection_lookback,
                 selection_offset,
@@ -793,7 +811,7 @@ impl InstantRuntime {
                         i128::from(selection_at) - i128::from(selection_offset),
                     )
             }) else {
-                return no_row_chunk(&self.schema, self.output_metric(&metric)?);
+                return no_row_chunk(&self.answer, self.output_metric(&metric)?);
             };
             let grid_len = usize::try_from(spec.len).unwrap_or(usize::MAX);
             if self.selection.value != InstantValue::Sample {
@@ -819,12 +837,12 @@ impl InstantRuntime {
             }
             return match self.output.finish(metric.clone())? {
                 Some(series) => EvaluatedChunk::try_new(series, true),
-                None => no_row_chunk(&self.schema, metric),
+                None => no_row_chunk(&self.answer, metric),
             };
         }
         let (mut indices, mut timestamps) = select_instants(
             window_time,
-            &fields,
+            &staleness,
             spec.start_ms..=grid_end_ms(spec),
             spec.step_ms,
             self.selection.lookback_ms,
@@ -863,7 +881,7 @@ impl InstantRuntime {
         }
         match self.output.finish(metric.clone())? {
             Some(series) => EvaluatedChunk::try_new(series, true),
-            None => no_row_chunk(&self.schema, metric),
+            None => no_row_chunk(&self.answer, metric),
         }
     }
 
@@ -886,10 +904,10 @@ impl InstantRuntime {
     ) -> Result<EvaluatedChunk> {
         let projected = match self.selection.value {
             InstantValue::Timestamp => {
-                timestamp_of_selection(&self.schema, metric, time, fields, indices, timestamps)?
+                timestamp_of_selection(&self.answer, metric, time, fields, indices, timestamps)?
             }
             InstantValue::InfoTimestamp => {
-                info_sample_times(&self.schema, metric, time, fields, indices, timestamps)?
+                info_sample_times(&self.answer, metric, time, fields, indices, timestamps)?
             }
             InstantValue::Sample => {
                 return Err(DataFusionError::Internal(
@@ -899,7 +917,7 @@ impl InstantRuntime {
         };
         match projected {
             Some(series) => EvaluatedChunk::try_new(series, true),
-            None => no_row_chunk(&self.schema, self.output_metric(metric)?),
+            None => no_row_chunk(&self.answer, self.output_metric(metric)?),
         }
     }
 }
@@ -2670,9 +2688,19 @@ impl RuntimeNode {
                         "instant selection consumes non-sample input".to_string(),
                     )
                 })?;
+                let output_schema = node.output.samples().cloned().ok_or_else(|| {
+                    DataFusionError::Execution(
+                        "instant selection does not produce samples".to_string(),
+                    )
+                })?;
                 RuntimeOp::Instant {
                     input: Box::new(child),
-                    instant: InstantRuntime::try_new(&input_schema, op, input_time_unit(input))?,
+                    instant: InstantRuntime::try_new(
+                        &input_schema,
+                        &output_schema,
+                        op,
+                        input_time_unit(input),
+                    )?,
                     state: {
                         NodeState::new(
                             format!("native.instant at {location}"),

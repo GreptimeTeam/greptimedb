@@ -6313,6 +6313,7 @@ fn instant_candidate_span_covers_native_selection_at_boundaries() {
         };
         let mut runtime = InstantRuntime::try_new(
             &schema,
+            &schema,
             &selection,
             crate::raw_time::RawTimeUnit::Millisecond,
         )

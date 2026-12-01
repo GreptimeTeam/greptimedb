@@ -8977,56 +8977,218 @@ fn histogram_split_declines_only_rewrites_that_change_the_routing_key() {
 }
 
 #[test]
-fn histogram_split_allows_single_owner_routing_label_rewrites() {
-    for (group, accepted) in [
-        (Grouping::By(Arc::from([Arc::from("le")])), true),
-        (
-            Grouping::By(Arc::from([Arc::from("le"), Arc::from("__type__")])),
-            true,
-        ),
-        (
-            Grouping::By(Arc::from([Arc::from("le"), Arc::from(JOB)])),
-            false,
-        ),
-        (Grouping::Without(Arc::from([Arc::from(HOST)])), false),
+fn histogram_split_refuses_a_routing_rewrite_only_below_the_histogram() {
+    for group in [
+        Grouping::By(Arc::from([Arc::from("le")])),
+        Grouping::By(Arc::from([Arc::from("le"), Arc::from("__type__")])),
+        Grouping::By(Arc::from([Arc::from("le"), Arc::from(JOB)])),
+        Grouping::Without(Arc::from([Arc::from(HOST)])),
     ] {
         let base = histogram_over_sum_tree(group.clone(), HistogramFunction::Quantile(0.99));
         let NativeExpr::Vector { input, op } = &base.root().expr else {
             unreachable!()
         };
-        for before_histogram in [true, false] {
-            // Rewriting the routing label from `le` can assign different keys to sibling buckets.
-            let map = |input: NativeNode| NativeNode {
-                output: input.output.clone(),
-                expr: NativeExpr::Map {
-                    input: Box::new(input),
-                    op: BoundMap {
-                        ops: vec![MapOp::Label(Arc::new(
-                            LabelRewrite::join(JOB, "", &["le"]).unwrap(),
-                        ))]
-                        .into(),
-                    },
+        let map = |input: NativeNode| NativeNode {
+            output: input.output.clone(),
+            expr: NativeExpr::Map {
+                input: Box::new(input),
+                op: BoundMap {
+                    ops: vec![MapOp::Label(Arc::new(
+                        LabelRewrite::join(JOB, "", &["le"]).unwrap(),
+                    ))]
+                    .into(),
                 },
-            };
-            let root = if before_histogram {
-                NativeNode {
-                    expr: NativeExpr::Vector {
-                        input: Box::new(map((**input).clone())),
-                        op: op.clone(),
-                    },
-                    output: base.root().output.clone(),
-                }
-            } else {
-                map(base.root().clone())
-            };
-            let tree = NativeTree::try_new(root).unwrap();
-            assert_eq!(
-                FusedSeries::split_aggregate(&tree, TIME).unwrap().is_some(),
-                accepted,
-                "group {group:?}, before histogram: {before_histogram}"
-            );
-        }
+            },
+        };
+        let below = NativeTree::try_new(NativeNode {
+            expr: NativeExpr::Vector {
+                input: Box::new(map((**input).clone())),
+                op: op.clone(),
+            },
+            output: base.root().output.clone(),
+        })
+        .unwrap();
+        assert_eq!(
+            FusedSeries::split_aggregate(&below, TIME)
+                .unwrap()
+                .is_some(),
+            crate::native::split::histogram_group_is_single(&group),
+            "below the histogram, group {group:?}"
+        );
+        let above = NativeTree::try_new(map(base.root().clone())).unwrap();
+        let (_, final_tree) = FusedSeries::split_aggregate(&above, TIME)
+            .unwrap()
+            .unwrap_or_else(|| panic!("above the histogram, group {group:?}: {above}"));
+        let NativeExpr::Map { input, .. } = &final_tree.root().expr else {
+            panic!("the rewrite must run above the folded answer, group {group:?}: {final_tree}");
+        };
+        let NativeExpr::Vector {
+            input: folded,
+            op: BoundVectorOp::Histogram(_),
+        } = &input.expr
+        else {
+            panic!("the rewrite must read the histogram function, group {group:?}: {final_tree}");
+        };
+        assert!(
+            matches!(
+                &folded.expr,
+                NativeExpr::Aggregate { op, .. } if op.stage == AggregateStage::Final
+            ),
+            "the function must fold the Final's state, group {group:?}: {final_tree}"
+        );
     }
+}
+
+#[tokio::test]
+async fn histogram_split_carries_a_rewrite_above_the_histogram() {
+    let base = histogram_over_sum_tree(
+        Grouping::By(Arc::from([Arc::from("le"), Arc::from(JOB)])),
+        HistogramFunction::Quantile(0.5),
+    );
+    let tree = NativeTree::try_new(NativeNode {
+        output: base.root().output.clone(),
+        expr: NativeExpr::Map {
+            input: Box::new(base.root().clone()),
+            op: BoundMap {
+                ops: vec![MapOp::Label(Arc::new(
+                    LabelRewrite::replace(JOB, "$1-x", JOB, "(.*)").unwrap(),
+                ))]
+                .into(),
+            },
+        },
+    })
+    .unwrap();
+    let (partial, final_tree) = FusedSeries::split_aggregate(&tree, TIME)
+        .unwrap()
+        .expect("a rewrite above the fold must split");
+    let partitions = vec![
+        frames(&[
+            labelled_chunk(
+                "a-1",
+                &[("le", "1"), (JOB, "api")],
+                &series_samples(1.0),
+                true,
+            ),
+            labelled_chunk(
+                "a-inf",
+                &[("le", "+Inf"), (JOB, "api")],
+                &series_samples(4.0),
+                true,
+            ),
+        ]),
+        frames(&[
+            labelled_chunk(
+                "b-1",
+                &[("le", "1"), (JOB, "api")],
+                &series_samples(2.0),
+                true,
+            ),
+            labelled_chunk(
+                "b-inf",
+                &[("le", "+Inf"), (JOB, "api")],
+                &series_samples(4.0),
+                true,
+            ),
+        ]),
+    ];
+    let reference_frames = [partitions[0].clone(), partitions[1].clone()].concat();
+    let partial_node = FusedSeries::try_new_state_export(
+        Arc::from("partial"),
+        partial.clone(),
+        binding(&partial),
+        vec![input_plan(frame_schema())],
+    )
+    .unwrap();
+    let producer = partial_node
+        .to_execution_plan(vec![(
+            memory_exec_partitioned(partitions),
+            RawLabelSource::Explicit,
+            SeriesOrdering::Contiguous,
+        )])
+        .unwrap();
+    let final_node = FusedSeries::try_new_with_format(
+        Arc::from("final"),
+        final_tree.clone(),
+        binding(&final_tree),
+        vec![input_plan(
+            canonical_state_frame_schema(&partial).inner().clone(),
+        )],
+        canonical_frame_schema(&final_tree),
+        FusedOutputFormat::SeriesFrame,
+    )
+    .unwrap();
+    let split = plan_of(final_node, producer).unwrap();
+    let reference_node = FusedSeries::try_new_with_format(
+        Arc::from("reference"),
+        tree.clone(),
+        binding(&tree),
+        vec![input_plan(frame_schema())],
+        canonical_frame_schema(&tree),
+        FusedOutputFormat::SeriesFrame,
+    )
+    .unwrap();
+    let reference = plan_of(reference_node, memory_exec(reference_frames)).unwrap();
+    let decode = |batches: Vec<RecordBatch>| async move {
+        let schema = batches[0].schema();
+        unpack_evaluated_series(
+            Box::pin(RecordBatchStreamAdapter::new(
+                schema,
+                futures::stream::iter(batches.into_iter().map(Ok)),
+            )),
+            None,
+        )
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap()
+    };
+    let answers = |decoded: &[(Series, bool)]| {
+        let mut rows = decoded
+            .iter()
+            .map(|(series, _)| {
+                let values = series
+                    .fields
+                    .get(0)
+                    .unwrap()
+                    .iter()
+                    .filter_map(|sample| match sample {
+                        SampleRef::Float(value) => Some(value),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                (
+                    series.metric.get("le").map(str::to_owned),
+                    series.metric.get(JOB).unwrap_or_default().to_string(),
+                    values,
+                )
+            })
+            .collect::<Vec<_>>();
+        rows.sort_by(|left, right| left.1.cmp(&right.1));
+        rows
+    };
+    let got = answers(
+        &decode(
+            collect(split, SessionContext::default().task_ctx())
+                .await
+                .unwrap(),
+        )
+        .await,
+    );
+    let expected = answers(
+        &decode(
+            collect(reference, SessionContext::default().task_ctx())
+                .await
+                .unwrap(),
+        )
+        .await,
+    );
+    assert_eq!(got, expected, "the split answers the rewrite over one node");
+    // The buckets summed to 3 and 8, so the median lies in the infinite one and answers its highest
+    // finite bound.
+    assert_eq!(
+        got,
+        vec![(None, "api-x".to_string(), vec![1.0; GRID_LEN as usize])]
+    );
 }
 
 #[test]
@@ -9252,6 +9414,63 @@ fn a_fold_across_groups_gathers_the_state_it_reads() {
         Some((super::StateGroup::Single, SeriesRouting::CanonicalLabels)),
         super::state_routing(&through_parameter),
         "the Final under the fold's parameter is the state this tree reads"
+    );
+}
+
+#[test]
+fn a_ranking_above_the_final_gathers_the_state_it_ranks() {
+    let out = grid();
+    let samples = NativeType::Samples(Arc::new(SeriesSchema {
+        fields: raw_schema().fields.clone(),
+        eval_grid: Some(Arc::clone(&out)),
+    }));
+    let state = Arc::new(AggregateStateSchema {
+        group: Grouping::By(Arc::new([Arc::from(JOB)])),
+        kind: AggregateStateKind::Sum,
+        components: Arc::from([StateComponent::Value, StateComponent::Compensation]),
+        accumulators: raw_schema().fields.clone(),
+        grid: Arc::clone(&out),
+    });
+    let final_over_state = NativeNode {
+        expr: NativeExpr::Aggregate {
+            input: Box::new(NativeNode {
+                expr: NativeExpr::Input(BoundInput {
+                    output: NativeType::AggregateState(Arc::clone(&state)),
+                    source_index: 0,
+                    ordering: SeriesOrdering::Contiguous,
+                }),
+                output: NativeType::AggregateState(Arc::clone(&state)),
+            }),
+            op: BoundAggregate {
+                kind: AggregateKind::Sum,
+                group: Grouping::By(Arc::new([Arc::from(JOB)])),
+                stage: AggregateStage::Final,
+                field_kind: FieldKind::Float,
+            },
+        },
+        output: samples.clone(),
+    };
+    assert_eq!(
+        Some((super::StateGroup::Grouped, SeriesRouting::CanonicalLabels)),
+        super::state_routing(&final_over_state),
+        "a fold nothing above reads across groups keeps its groups apart"
+    );
+    let ranking = NativeTree::try_new(NativeNode {
+        expr: NativeExpr::Vector {
+            input: Box::new(final_over_state),
+            op: BoundVectorOp::TopK {
+                k: 10.0,
+                top: true,
+                group: Grouping::By(Arc::from([])),
+            },
+        },
+        output: samples,
+    })
+    .expect("a ranking over the fold of a state is a legal tree");
+    assert_eq!(
+        Some((super::StateGroup::Single, SeriesRouting::CanonicalLabels)),
+        super::state_routing(ranking.root()),
+        "a ranking above the Final must read every group on one owner"
     );
 }
 
