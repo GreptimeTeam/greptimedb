@@ -366,9 +366,9 @@ impl<S> RegionWorkerLoop<S> {
             return;
         }
 
-        let files = build_tasks
+        let file_ids = build_tasks
             .iter()
-            .map(|(file, _)| file.clone())
+            .map(|(_, meta)| meta.file_id)
             .collect::<Vec<_>>();
         let build_type = request.build_type.clone();
         // Each task holds a sender and reports at most once, so sends never block.
@@ -434,27 +434,22 @@ impl<S> RegionWorkerLoop<S> {
             // replacement is indexed according to the compaction index options,
             // as any later compaction would be.
             let manifest = region.manifest_ctx.manifest().await;
-            let (present, removed): (Vec<_>, Vec<_>) = files
+            let (present, removed): (Vec<_>, Vec<_>) = file_ids
                 .into_iter()
-                .partition(|file| manifest.files.contains_key(&file.meta_ref().file_id));
+                .partition(|id| manifest.files.contains_key(id));
             if !removed.is_empty() && build_type == IndexBuildType::Manual {
                 warn!(
                     "Files were removed during the manual index build, their replacements follow the compaction index options, region: {}, files: {:?}",
-                    region_id,
-                    removed
-                        .iter()
-                        .map(|file| file.meta_ref().file_id)
-                        .collect::<Vec<_>>()
+                    region_id, removed
                 );
             }
             let mut incomplete = Vec::new();
-            for handle in present {
-                let file = &manifest.files[&handle.meta_ref().file_id];
+            for id in present {
+                let file = &manifest.files[&id];
                 match published_indexes_are_current(
                     &registry,
                     &snapshot,
                     &region,
-                    &handle,
                     file,
                     &build_type,
                 )
@@ -630,7 +625,6 @@ async fn published_indexes_are_current(
     registry: &IndexRegistry,
     snapshot: &IndexBuildSnapshot,
     region: &MitoRegionRef,
-    handle: &FileHandle,
     file: &FileMeta,
     build_type: &IndexBuildType,
 ) -> Result<bool> {
@@ -646,9 +640,22 @@ async fn published_indexes_are_current(
     if *build_type != IndexBuildType::Manual || !has_json_path_indexes(&snapshot.metadata)? {
         return Ok(false);
     }
+    // Pin only this SST while checking its physical schema.
+    let handle = region
+        .version()
+        .ssts
+        .levels()
+        .iter()
+        .find_map(|level| level.files.get(&file.file_id))
+        .cloned();
+    let Some(handle) = handle else {
+        // Compaction may have removed the file since we took the manifest snapshot.
+        let manifest = region.manifest_ctx.manifest().await;
+        return Ok(!manifest.files.contains_key(&file.file_id));
+    };
     let reader = region
         .access_layer
-        .read_sst(handle.clone())
+        .read_sst(handle)
         .expected_metadata(Some(snapshot.metadata.clone()))
         .build()
         .await?;
@@ -749,6 +756,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_completion_check_preserves_latest_purge_version() {
+        use std::time::Duration;
+
         use api::v1::SemanticType;
         use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
         use datatypes::json::{JsonSettings, JsonTypeHint};
@@ -757,20 +766,11 @@ mod tests {
         use datatypes::types::json_type::JsonNativeType;
         use store_api::metadata::ColumnMetadata;
         use store_api::region_engine::RegionEngine;
-        use store_api::region_request::RegionRequest;
+        use store_api::region_request::{RegionRequest, RegionTruncateRequest};
 
         use crate::engine::compaction_test::put_and_flush;
-        use crate::sst::file_purger::FilePurger;
+        use crate::sst::location::index_file_path;
         use crate::test_util::{TestEnv, rows_schema};
-
-        #[derive(Debug)]
-        struct Purger(std::sync::mpsc::Sender<u64>);
-
-        impl FilePurger for Purger {
-            fn purge_file(&self, file: FileMeta) {
-                self.0.send(file.index_version).unwrap();
-            }
-        }
 
         let mut env = TestEnv::new().await;
         let engine = env.create_engine(Default::default()).await;
@@ -818,10 +818,18 @@ mod tests {
         // The check captured v1 before a concurrent publication installed v2.
         file.index_version = 1;
         let stale = FileMetaRef::from(file.clone());
-        let (tx, rx) = std::sync::mpsc::channel();
-        let handle = FileHandle::new(stale.clone(), Arc::new(Purger(tx)));
         file.index_version = 2;
-        let current = handle.with_updated_index(file);
+        let layer = &region.access_layer;
+        let path = index_file_path(layer.table_dir(), file.index_id(), layer.path_type());
+        layer.object_store().write(&path, "v2").await.unwrap();
+        region.version_control.apply_edit(
+            Some(RegionEdit {
+                files_to_add: vec![file],
+                ..Default::default()
+            }),
+            &[],
+            region.file_purger.clone(),
+        );
         assert!(index_needs_rebuild(
             &registry,
             &snapshot,
@@ -833,7 +841,6 @@ mod tests {
                 &registry,
                 &snapshot,
                 &region,
-                &handle,
                 &stale,
                 &IndexBuildType::Manual
             )
@@ -841,10 +848,20 @@ mod tests {
             .unwrap()
         );
 
-        current.mark_deleted();
-        drop(current);
-        drop(handle);
-        assert_eq!(rx.try_recv().unwrap(), 2);
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Truncate(RegionTruncateRequest::All),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while layer.object_store().exists(&path).await.unwrap() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("purger must delete the latest index version");
     }
 
     #[derive(Debug)]

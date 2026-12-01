@@ -2390,6 +2390,7 @@ async fn test_manual_build_treats_compacted_files_as_done() {
     // The builds of both SSTs must block at the gate together; the default
     // limit depends on the CPU count and can be 1.
     config.max_background_index_builds = 2;
+    config.gc.enable = false;
     let engine = Arc::new(
         env.create_engine_with(config, None, Some(gate.clone()), None)
             .await,
@@ -2435,7 +2436,22 @@ async fn test_manual_build_treats_compacted_files_as_done() {
         .await
         .unwrap();
 
-    // Compaction replaces both SSTs while their manual builds are blocked.
+    // Complete one build and keep the other at the gate.
+    gate.release_begin();
+    tokio::time::timeout(Duration::from_secs(5), gate.wait_finish(1))
+        .await
+        .unwrap();
+    let finished = current_file_metas(&engine, region_id)
+        .await
+        .into_iter()
+        .find(FileMeta::exists_index)
+        .unwrap();
+    let region = engine.get_region(region_id).unwrap();
+    let layer = &region.access_layer;
+    let path = location::sst_file_path(layer.table_dir(), finished.file_id(), layer.path_type());
+    assert!(layer.object_store().exists(&path).await.unwrap());
+
+    // Compaction can reclaim the finished input while the manual request is pending.
     engine
         .handle_request(
             region_id,
@@ -2449,9 +2465,16 @@ async fn test_manual_build_treats_compacted_files_as_done() {
         )
         .await
         .unwrap();
-    for _ in 0..3 {
-        gate.release_begin();
-    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while layer.object_store().exists(&path).await.unwrap() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("finished SST was pinned by the other manual build");
+    assert!(!manual_build.is_finished());
+    gate.release_begin();
+    gate.release_begin();
 
     // The build covers the SSTs that existed when it was requested, so the
     // unindexed compaction output does not fail it.
