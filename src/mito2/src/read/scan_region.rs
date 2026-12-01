@@ -1824,11 +1824,13 @@ impl ScanInput {
     pub(crate) fn allows_exact_row_count(&self) -> bool {
         // A reference's `owned_range` can hide physical rows of the file from this
         // region, so the physical row counts no longer equal the rows visible here.
-        if self
-            .files
-            .iter()
-            .any(|file| file.meta_ref().owned_range.is_some())
-        {
+        // A range that is exactly the region's own domain hides nothing: every row
+        // outside it is excluded from this region already.
+        if self.files.iter().any(|file| {
+            file.meta_ref().owned_range.as_deref().is_some_and(|range| {
+                !PartitionExpr::same_exact(self.region_partition_expr.as_ref(), Some(range))
+            })
+        }) {
             return false;
         }
         #[cfg(feature = "enterprise")]
