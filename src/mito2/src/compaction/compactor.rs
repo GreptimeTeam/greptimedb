@@ -57,6 +57,7 @@ use crate::schedule::scheduler::LocalScheduler;
 use crate::sst::FormatType;
 use crate::sst::file::{
     self, FileHandle, FileMeta, RegionFileId, RowSequenceProvenance, UncommittedSsts,
+    fold_input_bound, input_substitution_bound,
 };
 use crate::sst::file_metadata::{FileMetadataInterner, FileMetadataInternerRef};
 use crate::sst::file_purger::LocalFilePurger;
@@ -705,22 +706,45 @@ fn output_sequence_metadata(
 
 /// Physical row-sequence proof for one output file of merging `inputs`.
 ///
-/// Affirmative only when every contributing input states that its own encoded
-/// numbers belong to this region's allocator and the writer keeps them instead of
-/// stamping a uniform sequence. A target barrier, a foreign input, or an unproved
-/// input cannot make the output prove itself.
+/// A substituted input bounds the whole merge: the writer either keeps every number its inputs
+/// carry or replaces a whole file's column with that file's admission barrier, and a merge cannot
+/// attribute the rows it wrote to the input they came from. Every object of the merge therefore
+/// states the widest substituted bound among its inputs, and an exact read refuses it rather than
+/// guessing which of its rows a cursor already consumed.
+///
+/// With no such input the statement stays A's rule: affirmative only when every contributing input
+/// states that its own encoded numbers belong to this region's allocator and the writer keeps them
+/// instead of stamping a uniform sequence. A target barrier or an unproved input cannot make the
+/// output prove itself.
 fn output_row_sequence_provenance(
     region_id: RegionId,
     inputs: &[FileHandle],
     keeps_source_row_sequences: bool,
     file_id: FileId,
 ) -> Option<RowSequenceProvenance> {
-    (keeps_source_row_sequences
-        && inputs.iter().all(|input| {
+    if !keeps_source_row_sequences {
+        return None;
+    }
+
+    let mut bound = None;
+    for input in inputs {
+        if let Some(at) = input_substitution_bound(input.meta_ref(), region_id) {
+            bound = Some(fold_input_bound(bound, at));
+        }
+    }
+    if let Some(cut) = bound {
+        return Some(RowSequenceProvenance::substituted_up_to(
+            region_id, file_id, cut,
+        ));
+    }
+
+    inputs
+        .iter()
+        .all(|input| {
             let meta = input.meta_ref();
             meta.region_id == region_id && meta.has_original_row_sequences()
-        }))
-    .then(|| RowSequenceProvenance::original(region_id, file_id))
+        })
+        .then(|| RowSequenceProvenance::original(region_id, file_id))
 }
 
 /// Computes the maximum target-domain sequence bound of the output of merging
@@ -820,6 +844,17 @@ impl DefaultSstMerger {
             .sst_format
             .map(|format| format == FormatType::Flat)
             .unwrap_or(context.engine_config.default_flat_format);
+        let sst_write_format = if context.region_options.sst_format == Some(FormatType::Narthex) {
+            FormatType::Narthex
+        } else if flat_format {
+            FormatType::Flat
+        } else {
+            FormatType::PrimaryKey
+        };
+        // Compaction passes no `max_sequence`, so a Parquet write keeps the source rows' own
+        // numbers and may state them; a Narthex write bypasses the Parquet writer and has no
+        // `__sequence` column to describe.
+        let keeps_source_row_sequences = sst_write_format != FormatType::Narthex;
 
         let index_config = context.engine_config.index.clone();
         let inverted_index_config = context.engine_config.inverted_index.clone();
@@ -903,13 +938,7 @@ impl DefaultSstMerger {
             // their effective sequences here could promote old rows above
             // versions in SSTs that were not part of this merge.
             max_sequence: None,
-            sst_write_format: if context.region_options.sst_format == Some(FormatType::Narthex) {
-                FormatType::Narthex
-            } else if flat_format {
-                FormatType::Flat
-            } else {
-                FormatType::PrimaryKey
-            },
+            sst_write_format,
             preserve_row_sequence: sequence_metadata.exact_sequence_trusted,
             index_options,
             index_config,
@@ -917,7 +946,6 @@ impl DefaultSstMerger {
             fulltext_index_config,
             bloom_filter_index_config,
         };
-        let keeps_source_row_sequences = write_request.keeps_source_row_sequences();
         let sst_infos = context
             .access_layer
             .write_sst_with_context(
@@ -943,6 +971,12 @@ impl DefaultSstMerger {
                     None => (None, None),
                 };
 
+                let row_sequence_provenance = output_row_sequence_provenance(
+                    region_id,
+                    &output.inputs,
+                    keeps_source_row_sequences,
+                    sst_info.file_id,
+                );
                 Ok(FileMeta {
                     region_id,
                     file_id: sst_info.file_id,
@@ -967,12 +1001,7 @@ impl DefaultSstMerger {
                         .file_metadata
                         .as_deref()
                         .is_some_and(has_deduped_sst_marker),
-                    row_sequence_provenance: output_row_sequence_provenance(
-                        region_id,
-                        &output.inputs,
-                        keeps_source_row_sequences,
-                        sst_info.file_id,
-                    ),
+                    row_sequence_provenance,
                     format: sst_info.format.clone(),
                 })
             })
@@ -1730,11 +1759,12 @@ mod tests {
         assert_eq!(None, known_max_input_sequence(&[]));
     }
 
-    /// An output states original row sequences only when every contributing input
-    /// does and the writer keeps them; a mixed, foreign, or unproved merge proves
-    /// nothing even though the encoder retains the input numbers.
+    /// A substituted input bounds every output of the merge, and with none of them A's rule holds:
+    /// an output states original row sequences only when every contributing input does and the
+    /// writer keeps them. A mixed, foreign, or unproved merge proves nothing even though the
+    /// encoder retains the input numbers.
     #[test]
-    fn test_output_row_sequence_provenance_requires_every_input() {
+    fn test_output_row_sequence_provenance_needs_every_input_or_states_a_bound() {
         let region_id = RegionId::new(1, 1);
         let output_file_id = FileId::random();
         let proved_input = |region_id: RegionId| {
@@ -1746,6 +1776,17 @@ mod tests {
                 ..dummy_file_meta()
             })
         };
+        let substituted_input = |cut: u64| {
+            let file_id = FileId::random();
+            new_file_handle(FileMeta {
+                region_id,
+                file_id,
+                row_sequence_provenance: Some(RowSequenceProvenance::substituted_up_to(
+                    region_id, file_id, cut,
+                )),
+                ..dummy_file_meta()
+            })
+        };
         let unproved_input = new_file_handle(FileMeta {
             region_id,
             file_id: FileId::random(),
@@ -1753,24 +1794,24 @@ mod tests {
             ..dummy_file_meta()
         });
 
-        let proved = output_row_sequence_provenance(
-            region_id,
-            &[proved_input(region_id), proved_input(region_id)],
-            true,
-            output_file_id,
-        );
         assert_eq!(
             Some(RowSequenceProvenance::original(region_id, output_file_id)),
-            proved
+            output_row_sequence_provenance(
+                region_id,
+                &[proved_input(region_id), proved_input(region_id)],
+                true,
+                output_file_id,
+            )
         );
         assert_eq!(
             None,
             output_row_sequence_provenance(
                 region_id,
-                &[proved_input(region_id), unproved_input],
+                &[proved_input(region_id), unproved_input.clone()],
                 true,
                 output_file_id
-            )
+            ),
+            "an unproved input cannot make the output prove itself"
         );
         assert_eq!(
             None,
@@ -1779,7 +1820,8 @@ mod tests {
                 &[proved_input(region_id), proved_input(RegionId::new(1, 2))],
                 true,
                 output_file_id
-            )
+            ),
+            "a foreign input cannot make the output prove itself"
         );
         assert_eq!(
             None,
@@ -1788,7 +1830,52 @@ mod tests {
                 &[proved_input(region_id)],
                 false,
                 output_file_id
+            ),
+            "a write that replaces the numbers proves nothing about the source ones"
+        );
+
+        // One substituted input bounds every object of the merge, whatever rows the branch
+        // passed on: a merge cannot attribute an object's rows to the input they came from.
+        assert_eq!(
+            Some(RowSequenceProvenance::substituted_up_to(
+                region_id,
+                output_file_id,
+                9
+            )),
+            output_row_sequence_provenance(
+                region_id,
+                &[proved_input(region_id), substituted_input(9)],
+                true,
+                output_file_id
             )
+        );
+        assert_eq!(
+            Some(RowSequenceProvenance::substituted_up_to(
+                region_id,
+                output_file_id,
+                7
+            )),
+            output_row_sequence_provenance(
+                region_id,
+                &[substituted_input(3), substituted_input(7)],
+                true,
+                output_file_id
+            ),
+            "the widest input bound is the one the output states"
+        );
+        assert_eq!(
+            Some(RowSequenceProvenance::substituted_up_to(
+                region_id,
+                output_file_id,
+                0
+            )),
+            output_row_sequence_provenance(
+                region_id,
+                &[substituted_input(7), substituted_input(0)],
+                true,
+                output_file_id
+            ),
+            "a zero bound is the widest and absorbs every other bound"
         );
     }
 
@@ -2097,6 +2184,26 @@ mod tests {
         assert_eq!(9, inputs.len());
         inputs.sort_unstable_by_key(|file| file.meta_ref().sequence);
         let missing = inputs[4].clone();
+        // An earlier merge left a bound on every input, the gone one higher than the rest: the
+        // merge states the widest of them, which can over-refuse but never serves a number it
+        // cannot vouch for.
+        let inputs = inputs
+            .into_iter()
+            .map(|input| {
+                let mut meta = input.meta_ref().clone();
+                let cut = if input.file_id() == missing.file_id() {
+                    100
+                } else {
+                    7
+                };
+                meta.row_sequence_provenance = Some(RowSequenceProvenance::substituted_up_to(
+                    meta.region_id,
+                    meta.file_id,
+                    cut,
+                ));
+                new_file_handle(meta)
+            })
+            .collect::<Vec<_>>();
         let output = CompactionOutput {
             output_level: 1,
             inputs,
@@ -2146,6 +2253,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(1, files.len());
+        assert_eq!(
+            Some(RowSequenceProvenance::substituted_up_to(
+                region_id,
+                files[0].file_id,
+                100
+            )),
+            files[0].row_sequence_provenance,
+            "the selected inputs bound the merge, and a bound that over-reaches only refuses an \
+             exact read of the output"
+        );
         let outputs: Vec<_> = files.into_iter().map(new_file_handle).collect();
         let mut reader = CompactionSstReaderBuilder {
             narthex_format: false,

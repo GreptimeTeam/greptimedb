@@ -54,7 +54,7 @@ use crate::access_layer::{AccessLayer, Metrics, OperationType, SstWriteRequest, 
 use crate::cache::{CacheManager, CacheStrategy};
 use crate::error::InvalidMultiRegionCompactionSnafu;
 use crate::read::FlatSource;
-use crate::sst::file::{FileHandle, RegionFileId};
+use crate::sst::file::{FileHandle, RegionFileId, RowSequenceProvenance};
 use crate::sst::file_purger::NoopFilePurger;
 use crate::sst::index::CompletedEntry;
 use crate::sst::index::handler::{
@@ -69,6 +69,7 @@ use crate::sst::parquet::WriteOptions;
 use crate::sst::parquet::flat_format::{
     primary_key_column_index, sequence_column_index, time_index_column_index,
 };
+
 use crate::sst::{FlatSchemaOptions, FormatType, to_flat_sst_arrow_schema};
 use crate::test_util::scheduler_util::SchedulerEnv;
 use crate::test_util::sst_util::{
@@ -227,6 +228,20 @@ impl Fixture {
         file_meta(info, self.metadata.region_id)
     }
 
+    /// Writes a source into `region_id`'s own path, so its bytes live where its metadata says.
+    async fn write_source_in_region(
+        &self,
+        region_id: RegionId,
+        batches: Vec<RecordBatch>,
+    ) -> FileMeta {
+        let mut metadata = (*self.metadata).clone();
+        metadata.region_id = region_id;
+        let info = self
+            .write_source(Arc::new(metadata), batches, FormatType::Flat)
+            .await;
+        file_meta(info, region_id)
+    }
+
     fn plan(&self, regions: u32) -> MultiRegionCompactionPlan {
         self.plan_with_sources(regions, vec![self.source.clone()])
     }
@@ -324,6 +339,24 @@ impl Fixture {
 
     async fn compact(&self, plan: MultiRegionCompactionPlan) -> MultiRegionCompactionOutput {
         compact_regions(plan, self.context(None).0).await.unwrap()
+    }
+
+    /// Builds the shared source exactly as `compact_regions` does, so a test can drive one
+    /// target writer directly.
+    async fn shared_source(
+        &self,
+        plan: &MultiRegionCompactionPlan,
+        context: &MultiRegionCompactionContext,
+    ) -> Arc<source::SharedSource> {
+        let metadata = plan
+            .targets
+            .values()
+            .next()
+            .map(|target| target.metadata.clone())
+            .unwrap();
+        source::SharedSource::build(plan, context, metadata, Arc::new(SourceCounters::default()))
+            .await
+            .unwrap()
     }
 
     /// Reads an output exactly as the owning region will once the returned
@@ -1339,10 +1372,15 @@ async fn test_wide_version_group_routes_lazily_without_retaining_fragment_dictio
     )
     .await
     .unwrap();
+    let routed_columns = source.schema().fields().len();
+    assert_eq!(
+        39, routed_columns,
+        "the batch is the flat data schema it routes"
+    );
     let mut stream = source.batches();
     let mut next_row = 0;
     while let Some(source::SourceEvent { region_id, batch }) = stream.try_next().await.unwrap() {
-        assert_eq!(39, batch.num_columns());
+        assert_eq!(routed_columns, batch.num_columns());
         let keys = batch
             .column(primary_key_column_index(batch.num_columns()))
             .as_any()
@@ -2127,6 +2165,271 @@ async fn test_private_routing_annotations_do_not_shadow_user_columns() {
     }
 }
 
+/// The bound a multi-region compaction computes is written into the published `FileMeta` of
+/// every target, which is what makes a later exact read of the output fail closed. It comes from
+/// the target's selected inputs, not from the object's own rows: routing cannot attribute an
+/// object's rows to the input they came from.
+#[tokio::test]
+async fn test_multiregion_compaction_writes_the_substituted_cut_into_file_meta() {
+    let fixture = Fixture::with_source(PrimaryKeyEncoding::Dense, FormatType::Flat, |_| {
+        vec![
+            new_record_batch_with_custom_sequence(&["000", "series"], 0, 1, 5),
+            new_record_batch_with_custom_sequence(&["020", "series"], 0, 1, 5),
+        ]
+    })
+    .await;
+    let mut plan = fixture.plan(2);
+    // Every input already carries a bound, the way an earlier merge that substituted rows
+    // left it. A merge must never lose one: the rows it stands for stay substituted.
+    for target in plan.targets.values_mut() {
+        for input in target.inputs.values_mut() {
+            input.row_sequence_provenance = Some(RowSequenceProvenance::substituted_up_to(
+                input.region_id,
+                input.file_id,
+                42,
+            ));
+        }
+    }
+
+    let output = fixture.compact(plan).await;
+
+    assert_eq!(2, output.files.len(), "both targets route a row");
+    for (region_id, files) in &output.files {
+        assert!(!files.is_empty(), "region {region_id:?} produced no file");
+        // The input's own region inherits the bound its bytes state; a target of another region
+        // writes its rows with the barrier it was admitted at, which is what covers them there.
+        let expected = if *region_id == fixture.source.region_id {
+            42
+        } else {
+            101
+        };
+        for file in files {
+            assert_eq!(
+                Some(RowSequenceProvenance::SubstitutedUpTo {
+                    region_id: *region_id,
+                    file_id: file.file_id,
+                    cut: expected,
+                }),
+                file.physical_row_sequence_proof(),
+                "the written file meta of {region_id:?} states the bound of its selected inputs"
+            );
+        }
+    }
+}
+
+/// An input that states no bound and carries no admission bound leaves every target it was
+/// selected for unknown: the routing substituted nothing it can name, and neither can the object.
+#[tokio::test]
+async fn test_multiregion_compaction_leaves_an_unbounded_input_unknown() {
+    let fixture = Fixture::with_source(PrimaryKeyEncoding::Dense, FormatType::Flat, |_| {
+        vec![
+            new_record_batch_with_custom_sequence(&["000", "series"], 0, 1, 5),
+            new_record_batch_with_custom_sequence(&["020", "series"], 0, 1, 5),
+        ]
+    })
+    .await;
+    let mut plan = fixture.plan(2);
+    for target in plan.targets.values_mut() {
+        for input in target.inputs.values_mut() {
+            input.sequence = None;
+            input.row_sequence_provenance = None;
+        }
+    }
+
+    let output = fixture.compact(plan).await;
+
+    for (region_id, files) in &output.files {
+        assert!(!files.is_empty(), "region {region_id:?} produced no file");
+        // An input with neither a statement nor an admission bound cannot say what its rows
+        // carry, so neither can an object of a target it was selected for.
+        for file in files {
+            assert_eq!(
+                None,
+                file.physical_row_sequence_proof(),
+                "region {region_id:?} states nothing about numbers no input can bound"
+            );
+        }
+    }
+}
+
+/// A selected foreign source bounds every target it was selected for, even the one that keeps
+/// none of its rows: routing cannot attribute an object's rows to the input they came from, and a
+/// bound that over-reaches only refuses an exact read of the object.
+#[tokio::test]
+async fn test_a_noncontributing_foreign_source_still_bounds_a_target() {
+    let fixture = Fixture::with_source(PrimaryKeyEncoding::Dense, FormatType::Flat, |_| {
+        vec![
+            new_record_batch_with_custom_sequence(&["000", "series"], 0, 1, 1),
+            new_record_batch_with_custom_sequence(&["001", "series"], 0, 1, 2),
+        ]
+    })
+    .await;
+    let creator = fixture.source.region_id;
+    let mut local = fixture.source.clone();
+    local.preserve_row_sequence = true;
+    local.row_sequence_provenance = Some(RowSequenceProvenance::original(
+        local.region_id,
+        local.file_id,
+    ));
+    let foreign_region = RegionId::new(creator.table_id(), 9);
+    let foreign = fixture
+        .write_source_in_region(
+            foreign_region,
+            vec![
+                new_record_batch_with_custom_sequence(&["020", "series"], 0, 1, 1),
+                new_record_batch_with_custom_sequence(&["025", "series"], 0, 1, 2),
+                new_record_batch_with_custom_sequence(&["030", "series"], 0, 1, 3),
+            ],
+        )
+        .await;
+    assert_eq!(foreign_region, foreign.region_id);
+
+    let plan = fixture.plan_with_sources(2, vec![local, foreign]);
+    let other = RegionId::new(creator.table_id(), 1);
+    let creator_metadata = plan.targets[&creator].metadata.clone();
+    let other_metadata = plan.targets[&other].metadata.clone();
+    let output = fixture.compact(plan).await;
+
+    assert_eq!(1, output.files[&creator].len());
+    let file = &output.files[&creator][0];
+    assert_eq!(
+        Some(RowSequenceProvenance::substituted_up_to(
+            creator,
+            file.file_id,
+            100
+        )),
+        file.physical_row_sequence_proof(),
+        "the foreign source was selected here, so its bound covers the object the target wrote"
+    );
+    assert!(!file.has_original_row_sequences());
+    assert_eq!(
+        NonZeroU64::new(100),
+        file.sequence,
+        "the bound the foreign source carries in this target exceeds every row below"
+    );
+    let rows = fixture
+        .read_output_rows(output.files[&creator][0].clone(), creator_metadata)
+        .await;
+    assert_eq!(
+        vec![(0, 1), (1, 2)],
+        rows.iter().map(|row| (row.0, row.2)).collect::<Vec<_>>(),
+        "the kept rows carry the numbers their allocator assigned"
+    );
+
+    assert!(!output.files[&other].is_empty());
+    for file in &output.files[&other] {
+        assert_eq!(
+            Some(RowSequenceProvenance::SubstitutedUpTo {
+                region_id: other,
+                file_id: file.file_id,
+                cut: 101,
+            }),
+            file.physical_row_sequence_proof(),
+            "the target that did receive the foreign rows states its bound"
+        );
+    }
+    let rows = fixture
+        .read_output_rows(output.files[&other][0].clone(), other_metadata)
+        .await;
+    assert_eq!(3, rows.len());
+}
+
+/// The shared input states a bound of 9: its covered row at 3 routes away and its row at 12 stays
+/// in the local target beside an unrelated `Original` row at 4. The local object still states the
+/// bound of its inputs, because routing cannot attribute an object's rows to the input they came
+/// from: over-refusing the row at 4 is the price of never serving a number it cannot vouch for.
+#[tokio::test]
+async fn test_an_inherited_cut_bounds_every_target_its_input_was_selected_for() {
+    let fixture = Fixture::with_source(PrimaryKeyEncoding::Dense, FormatType::Flat, |_| {
+        vec![
+            new_record_batch_with_custom_sequence(&["000", "series"], 0, 1, 12),
+            new_record_batch_with_custom_sequence(&["020", "series"], 2, 3, 3),
+        ]
+    })
+    .await;
+    let local = fixture.source.region_id;
+    let other = RegionId::new(local.table_id(), 1);
+    let mut shared = fixture.source.clone();
+    shared.row_sequence_provenance = Some(RowSequenceProvenance::substituted_up_to(
+        shared.region_id,
+        shared.file_id,
+        9,
+    ));
+    let mut kept = fixture
+        .write_additional_source(vec![new_record_batch_with_custom_sequence(
+            &["000", "series"],
+            3,
+            4,
+            4,
+        )])
+        .await;
+    kept.row_sequence_provenance = Some(RowSequenceProvenance::original(
+        kept.region_id,
+        kept.file_id,
+    ));
+    let physical: Vec<TestRow> = fixture
+        .read_output_rows(shared.clone(), fixture.metadata.clone())
+        .await;
+    assert_eq!(
+        vec![
+            (0, 0, 12, OpType::Put as u8, Some(0)),
+            (20, 2, 3, OpType::Put as u8, Some(2)),
+        ],
+        physical,
+        "the shared input carries the number its bound covers and the one above it"
+    );
+
+    let plan = fixture.plan_with_sources(2, vec![shared, kept]);
+    let local_metadata = plan.targets[&local].metadata.clone();
+    let other_metadata = plan.targets[&other].metadata.clone();
+    let output = fixture.compact(plan).await;
+
+    // The covered row left this target, so only the row above the bound and the row of the
+    // unrelated input remain.
+    assert_eq!(1, output.files[&local].len());
+    let object = &output.files[&local][0];
+    let rows: Vec<TestRow> = fixture
+        .read_output_rows(object.clone(), local_metadata)
+        .await;
+    assert_eq!(
+        vec![
+            (0, 0, 12, OpType::Put as u8, Some(0)),
+            (0, 3, 4, OpType::Put as u8, Some(3)),
+        ],
+        rows,
+        "the local object keeps the numbers both of its rows were given"
+    );
+    assert_eq!(
+        Some(RowSequenceProvenance::substituted_up_to(
+            local,
+            object.file_id,
+            9
+        )),
+        object.physical_row_sequence_proof(),
+        "the local object of {local:?} states the bound of the input it was selected with"
+    );
+
+    assert_eq!(1, output.files[&other].len());
+    let moved = &output.files[&other][0];
+    assert_eq!(
+        Some(RowSequenceProvenance::substituted_up_to(
+            other,
+            moved.file_id,
+            101
+        )),
+        moved.physical_row_sequence_proof(),
+        "the target that received the covered row states the constant it replaced it with"
+    );
+    let moved_rows: Vec<TestRow> = fixture
+        .read_output_rows(moved.clone(), other_metadata)
+        .await;
+    assert_eq!(
+        vec![(20, 2, 101, OpType::Put as u8, Some(2))],
+        moved_rows,
+        "the moved row keeps the number its own target base assigns"
+    );
+}
+
 #[rstest::rstest]
 #[case::trusted_zero(true)]
 #[case::legacy_override(false)]
@@ -2205,7 +2508,8 @@ async fn test_zero_versions_follow_trust_and_legacy_override(#[case] trusted: bo
 
 /// Neither a creator-local input whose own numbers are unproved nor a foreign input
 /// re-based at a target barrier lets an output state `Original`, even when every
-/// input is effective-target trusted.
+/// input is effective-target trusted. The unproved local target states nothing, while the
+/// target that substituted the source's bound states that bound.
 #[tokio::test]
 async fn test_unproved_inputs_never_state_original_row_sequences() {
     let fixture = Fixture::new(PrimaryKeyEncoding::Dense, FormatType::Flat, 7).await;
@@ -2218,7 +2522,14 @@ async fn test_unproved_inputs_never_state_original_row_sequences() {
     let output = fixture.compact(plan).await;
     for (id, files) in &output.files {
         for file in files {
-            assert_eq!(None, file.row_sequence_provenance);
+            let expected = (*id != fixture.source.region_id).then_some(
+                RowSequenceProvenance::SubstitutedUpTo {
+                    region_id: *id,
+                    file_id: file.file_id,
+                    cut: 101,
+                },
+            );
+            assert_eq!(expected, file.physical_row_sequence_proof());
             assert!(
                 !file.has_original_row_sequences(),
                 "target {id} stated original row sequences without proof"
@@ -2295,6 +2606,25 @@ async fn test_invalid_target_options_are_rejected_before_creating_outputs() {
     let error = compact_regions(plan, context).await.err().unwrap();
     assert!(
         matches!(error, crate::error::Error::InvalidRegionOptions { .. }),
+        "{error:?}"
+    );
+    assert!(protection.files.lock().unwrap().is_empty());
+}
+
+/// Routing never writes Narthex: a plan that asks for it is rejected before any batch reaches a
+/// writer, so the private per-row evidence can only ever meet a Parquet writer.
+#[tokio::test]
+async fn test_narthex_target_is_rejected_before_any_writer() {
+    let fixture = Fixture::new(PrimaryKeyEncoding::Dense, FormatType::Flat, 0).await;
+    let mut plan = fixture.plan(1);
+    for target in plan.targets.values_mut() {
+        target.options.sst_format = Some(FormatType::Narthex);
+    }
+    let (context, protection) = fixture.context(None);
+    let error = compact_regions(plan, context).await.err().unwrap();
+    assert!(
+        matches!(&error, crate::error::Error::InvalidMultiRegionCompaction { reason, .. }
+            if reason == "Table compaction does not support Narthex storage"),
         "{error:?}"
     );
     assert!(protection.files.lock().unwrap().is_empty());
@@ -2899,6 +3229,7 @@ async fn test_target_writer_sizes_row_groups_from_source_size() {
     let source = new_flat_source_from_record_batches(vec![source_batch(&fixture.metadata, 0, 100)]);
     let upload = memory::UploadBudget::new(&plan, context.access_layer.object_store()).unwrap();
     let limits = memory::MemoryLimits::new(&plan, source.schema(), upload).unwrap();
+    let shared = fixture.shared_source(&plan, &context).await;
     // 64 decoded rows of 4 MiB: 32 rows fill the 128 MiB target. The target's `FileMeta` inputs
     // describe the narrow fixture rows, which would allow the full cap.
     let writer = writer::TargetWriter::new(
@@ -2909,6 +3240,7 @@ async fn test_target_writer_sizes_row_groups_from_source_size() {
         (64, 256 << 20),
         Arc::default(),
         false,
+        shared.substituted_cut(RegionId::new(1, 0)),
     );
     assert_eq!(32, writer.options().row_group_size);
 }
@@ -2955,6 +3287,7 @@ async fn test_limited_writer_fails_instead_of_returning_over_budget_output(
         "upload" => limits.writer.upload_limits.max_object_bytes = 1,
         _ => unreachable!(),
     }
+    let shared = fixture.shared_source(&plan, &context).await;
     let error = writer::TargetWriter::new(
         &plan.targets[&RegionId::new(1, 0)],
         &context,
@@ -2963,6 +3296,7 @@ async fn test_limited_writer_fails_instead_of_returning_over_budget_output(
         (0, 0),
         Arc::default(),
         false,
+        shared.substituted_cut(RegionId::new(1, 0)),
     )
     .write(source)
     .await
@@ -3337,7 +3671,8 @@ async fn test_sparse_routing_with_wide_target_schema(#[case] target_tag_count: u
             .schema()
             .fields()
             .iter()
-            .all(|field| !field.name().starts_with("tag_"))
+            .all(|field| !field.name().starts_with("tag_")),
+        "the encoded key replaces the raw tag columns"
     );
     drop(source);
     let output = compact_regions(plan, context).await.unwrap();

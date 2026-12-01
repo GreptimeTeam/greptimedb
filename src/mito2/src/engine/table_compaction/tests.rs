@@ -1559,7 +1559,7 @@ async fn test_unknown_row_sequence_provenance_is_never_promoted() {
     let engine = env.create_engine(config()).await;
     let region_id = RegionId::new(1, 1);
     let (snapshot, output) = seed(&engine, region_id).await;
-    assert_eq!(None, output.row_sequence_provenance);
+    assert_eq!(None, output.physical_row_sequence_proof());
     assert!(!snapshot.inputs[0].has_original_row_sequences());
 
     assert_eq!(
@@ -1572,7 +1572,7 @@ async fn test_unknown_row_sequence_provenance_is_never_promoted() {
     let region = engine.get_region(region_id).unwrap();
     assert_eq!(
         None,
-        region.manifest_ctx.manifest().await.files[&output.file_id].row_sequence_provenance
+        region.manifest_ctx.manifest().await.files[&output.file_id].physical_row_sequence_proof()
     );
     assert_eq!(
         PublicationOutcome::Applied,
@@ -1583,7 +1583,7 @@ async fn test_unknown_row_sequence_provenance_is_never_promoted() {
     );
     assert_eq!(
         None,
-        region.manifest_ctx.manifest().await.files[&output.file_id].row_sequence_provenance
+        region.manifest_ctx.manifest().await.files[&output.file_id].physical_row_sequence_proof()
     );
 
     let forged = FileMeta {
@@ -1599,16 +1599,17 @@ async fn test_unknown_row_sequence_provenance_is_never_promoted() {
     );
     assert_eq!(
         None,
-        region.manifest_ctx.manifest().await.files[&output.file_id].row_sequence_provenance
+        region.manifest_ctx.manifest().await.files[&output.file_id].physical_row_sequence_proof()
     );
     assert_eq!(3, row_count(&engine, region_id).await);
 }
 
 #[cfg(feature = "enterprise")]
 mod multi_region_proof {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, HashSet};
     use std::num::NonZeroU64;
 
+    use datatypes::arrow::array::UInt64Array;
     use datatypes::value::Value;
     use partition::expr::col;
     use partition::multi_dim::MultiDimPartitionRule;
@@ -1621,10 +1622,11 @@ mod multi_region_proof {
     use crate::compaction::multi_region::{
         MultiRegionCompactionContext, MultiRegionCompactionPlan, MultiRegionTarget, compact_regions,
     };
-    use crate::engine::scan_slice_test::scan_row_sequences;
+    use crate::engine::scan_slice_test::{scan_error, scan_row_sequences};
     use crate::region::options::RegionOptions;
     use crate::sst::FormatType;
-    use crate::sst::file::UncommittedSsts;
+    use crate::sst::file::{FileHandle, UncommittedSsts};
+    use crate::sst::file_purger::NoopFilePurger;
 
     fn tag_range(start: &str, end: &str) -> String {
         col("tag_0")
@@ -1659,12 +1661,22 @@ mod multi_region_proof {
         create: &RegionCreateRequest,
         rows: (usize, usize),
     ) -> FileMeta {
+        flush_rows(engine, region_id, create, build_rows(rows.0, rows.1)).await
+    }
+
+    /// Writes exactly `rows` and flushes them, returning the file that carries them.
+    async fn flush_rows(
+        engine: &MitoEngine,
+        region_id: RegionId,
+        create: &RegionCreateRequest,
+        rows: Vec<api::v1::Row>,
+    ) -> FileMeta {
         put_rows(
             engine,
             region_id,
             Rows {
                 schema: rows_schema(create),
-                rows: build_rows(rows.0, rows.1),
+                rows,
             },
         )
         .await;
@@ -1846,8 +1858,16 @@ mod multi_region_proof {
         assert!(proved.has_original_row_sequences());
         assert!(!output.files[&foreign].is_empty());
         for file in &output.files[&foreign] {
-            assert_eq!(None, file.row_sequence_provenance);
             assert!(!file.has_original_row_sequences());
+            assert_eq!(
+                Some(RowSequenceProvenance::substituted_up_to(
+                    foreign,
+                    file.file_id,
+                    100 + foreign.region_sequence() as u64,
+                )),
+                file.physical_row_sequence_proof(),
+                "the foreign target replaces every row at its own barrier"
+            );
             assert_eq!(
                 NonZeroU64::new(100 + foreign.region_sequence() as u64),
                 file.sequence,
@@ -1903,8 +1923,9 @@ mod multi_region_proof {
         );
     }
 
-    /// A foreign input's rows reach the creator target at its barrier, so its output
-    /// states no `Original` and publication rejects a claim that it does.
+    /// A foreign input's rows reach the creator target at its barrier, so its output states
+    /// the cut those rows were replaced at, never `Original`, and publication rejects an
+    /// `Original` claim.
     #[tokio::test]
     async fn test_foreign_barrier_output_cannot_claim_original_row_sequences() {
         let mut env = TestEnv::new().await;
@@ -1942,11 +1963,27 @@ mod multi_region_proof {
             .await
             .unwrap();
 
+        // The foreign input's own bound is the constant the routing replaced its rows with.
+        let replaced_at = snapshot
+            .inputs
+            .iter()
+            .find(|input| input.region_id == foreign)
+            .and_then(|input| input.sequence)
+            .unwrap()
+            .get();
         let creator_files = &output.files[&creator];
         assert!(!creator_files.is_empty());
         for file in creator_files {
-            assert_eq!(None, file.row_sequence_provenance);
             assert!(!file.has_original_row_sequences());
+            assert_eq!(
+                Some(RowSequenceProvenance::substituted_up_to(
+                    creator,
+                    file.file_id,
+                    replaced_at,
+                )),
+                file.physical_row_sequence_proof(),
+                "the foreign rows reach this target at the input's own bound"
+            );
         }
 
         let forged = creator_files
@@ -1988,10 +2025,426 @@ mod multi_region_proof {
         let manifest = region.manifest_ctx.manifest().await;
         for file in &output.files[&creator] {
             assert_eq!(
-                None, manifest.files[&file.file_id].row_sequence_provenance,
-                "publication installs the unproved statement as unknown"
+                Some(RowSequenceProvenance::substituted_up_to(
+                    creator,
+                    file.file_id,
+                    replaced_at,
+                )),
+                manifest.files[&file.file_id].physical_row_sequence_proof(),
+                "publication installs the cut the inventory accounts for"
             );
         }
         assert_eq!(4, row_count(&engine, creator).await);
+    }
+
+    /// A target's selected inputs bound it whether or not they contribute a row: a selected
+    /// foreign file writes its rows for the other target, and routing cannot attribute an object's
+    /// rows to the input they came from. The creator's objects therefore state the bound their
+    /// inputs carry, and the exact read refuses them instead of guessing.
+    #[tokio::test]
+    async fn test_a_selected_foreign_input_bounds_the_creator_target() {
+        let mut env = TestEnv::new().await;
+        let engine = env.create_engine(config()).await;
+        let creator = RegionId::new(1, 1);
+        let foreign = RegionId::new(1, 2);
+        let creator_expr = tag_range("0", "2");
+        let foreign_expr = tag_range("2", "9");
+        let creator_create = create_proving_region(&engine, creator).await;
+        let creator_file = flush_proving_rows(&engine, creator, &creator_create, (0, 3)).await;
+        share_file(&engine, creator, creator_file).await;
+        let foreign_create = create_proving_region(&engine, foreign).await;
+        // Only tags 2, 3 and 4, all of which the foreign target admits.
+        let foreign_file = flush_proving_rows(&engine, foreign, &foreign_create, (2, 5)).await;
+        adopt_foreign_file(&engine, creator, foreign_file).await;
+
+        let snapshot = engine.table_compaction_snapshot(creator).unwrap();
+        assert_eq!(2, snapshot.inputs.len());
+        let barrier = snapshot
+            .inputs
+            .iter()
+            .find(|file| file.region_id == foreign)
+            .and_then(|file| file.sequence)
+            .expect("an adopted file states the barrier it was admitted at")
+            .get();
+        let plan = routing_plan(&snapshot, creator, foreign, &creator_expr, &foreign_expr);
+        let region = engine.get_region(creator).unwrap();
+        let output = compact_regions(plan, compaction_context(&engine, &region))
+            .await
+            .unwrap();
+
+        let creator_files = &output.files[&creator];
+        assert_eq!(
+            2,
+            creator_files.iter().map(|file| file.num_rows).sum::<u64>()
+        );
+        for file in creator_files {
+            assert_eq!(
+                Some(RowSequenceProvenance::substituted_up_to(
+                    creator,
+                    file.file_id,
+                    barrier
+                )),
+                file.physical_row_sequence_proof(),
+                "a selected foreign input bounds every object of the target it was selected for"
+            );
+            assert!(!file.has_original_row_sequences());
+        }
+
+        assert_eq!(
+            PublicationOutcome::Applied,
+            engine
+                .publish_table_compaction(creator, snapshot, creator_files.clone())
+                .await
+                .unwrap()
+        );
+        let manifest = region.manifest_ctx.manifest().await;
+        for file in creator_files {
+            assert_eq!(
+                Some(RowSequenceProvenance::substituted_up_to(
+                    creator,
+                    file.file_id,
+                    barrier
+                )),
+                manifest.files[&file.file_id].physical_row_sequence_proof(),
+                "publication installs the statement the object carries"
+            );
+        }
+        assert_eq!(2, row_count(&engine, creator).await);
+
+        let error = scan_error(
+            &engine,
+            creator,
+            ScanRequest {
+                exact_sequence_range: true,
+                read_row_sequence: true,
+                memtable_min_sequence: Some(0),
+                memtable_max_sequence: Some(3),
+                creator_cursor_shards: Some(Arc::new(BTreeMap::from([(
+                    creator.as_u64(),
+                    vec![CursorShard::whole_domain(0)],
+                )]))),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(
+            matches!(&error, crate::error::Error::SequenceRangeUnsupported { .. }),
+            "a bounded output must fail the physical-sequence read: {error}"
+        );
+    }
+
+    /// The cut the objects state comes from the target's selected inputs, and a hand-made claim
+    /// publishes the statement it carries: a wrong one only over-refuses an exact read of the
+    /// object, so publication has nothing to reject it against.
+    #[tokio::test]
+    async fn test_published_cut_comes_from_the_selected_inputs() {
+        let mut env = TestEnv::new().await;
+        let engine = env.create_engine(config()).await;
+        let creator = RegionId::new(1, 1);
+        let foreign = RegionId::new(1, 2);
+        let creator_create = create_proving_region(&engine, creator).await;
+        let creator_file = flush_proving_rows(&engine, creator, &creator_create, (0, 3)).await;
+        share_file(&engine, creator, creator_file).await;
+        let foreign_create = create_proving_region(&engine, foreign).await;
+        let foreign_file = flush_proving_rows(&engine, foreign, &foreign_create, (0, 3)).await;
+        adopt_foreign_file(&engine, creator, foreign_file).await;
+
+        let snapshot = engine.table_compaction_snapshot(creator).unwrap();
+        let plan = routing_plan(
+            &snapshot,
+            creator,
+            foreign,
+            &tag_range("0", "2"),
+            &tag_range("2", "9"),
+        );
+        let region = engine.get_region(creator).unwrap();
+        let output = compact_regions(plan, compaction_context(&engine, &region))
+            .await
+            .unwrap();
+
+        let creator_files = &output.files[&creator];
+        assert_eq!(1, creator_files.len());
+        let cut = match creator_files[0].physical_row_sequence_proof() {
+            Some(RowSequenceProvenance::SubstitutedUpTo { cut, .. }) => cut,
+            proof => panic!("the replaced foreign rows must bound the creator object: {proof:?}"),
+        };
+        assert!(cut > 0, "a lowered cut stays representable: {cut}");
+        assert_eq!(
+            PublicationOutcome::Applied,
+            engine
+                .publish_table_compaction(creator, snapshot, creator_files.clone())
+                .await
+                .unwrap()
+        );
+        let manifest = region.manifest_ctx.manifest().await;
+        for file in creator_files {
+            assert_eq!(
+                Some(RowSequenceProvenance::substituted_up_to(
+                    creator,
+                    file.file_id,
+                    cut
+                )),
+                manifest.files[&file.file_id].physical_row_sequence_proof(),
+                "publication installs the cut the object states"
+            );
+        }
+    }
+
+    /// The published cut is what the exact read refuses: the file states that its own rows may
+    /// carry substituted numbers, so no cursor can say which of them a read already consumed, and
+    /// the refusal names that file and the window it covers. The ordinary scan still sees every
+    /// row. The replaced row sits at 1, below the creator's own 2 and 3.
+    #[tokio::test]
+    async fn test_published_cut_refuses_the_exact_read() {
+        let mut env = TestEnv::new().await;
+        let engine = env.create_engine(config()).await;
+        let creator = RegionId::new(1, 1);
+        let foreign = RegionId::new(1, 2);
+        let creator_create = create_proving_region(&engine, creator).await;
+        let foreign_create = create_proving_region(&engine, foreign).await;
+        // The foreign region numbers its single row at 1 in its own domain.
+        let foreign_file = flush_proving_rows(&engine, foreign, &foreign_create, (0, 1)).await;
+        // Taking the file in is the creator's first admission, so the creator stamps its own
+        // barrier 1 on it. That barrier, not the foreign flush's own bound, is the number the
+        // routing writes for the foreign row.
+        adopt_foreign_file(&engine, creator, foreign_file).await;
+        // The creator's own rows are numbered above that barrier: 2 and 3.
+        let creator_file = flush_proving_rows(&engine, creator, &creator_create, (1, 3)).await;
+        share_file(&engine, creator, creator_file).await;
+
+        let snapshot = engine.table_compaction_snapshot(creator).unwrap();
+        let barrier = snapshot
+            .inputs
+            .iter()
+            .find(|file| file.region_id == foreign)
+            .and_then(|file| file.sequence)
+            .expect("an adopted file states the barrier it was admitted at")
+            .get();
+        assert_eq!(
+            1, barrier,
+            "the creator's first admission numbers the adopted row at 1"
+        );
+        // The creator keeps its own 2 and 3 and replaces the foreign row at 1.
+        let plan = routing_plan(
+            &snapshot,
+            creator,
+            foreign,
+            &tag_range("0", "3"),
+            &tag_range("3", "9"),
+        );
+        let region = engine.get_region(creator).unwrap();
+        let output = compact_regions(plan, compaction_context(&engine, &region))
+            .await
+            .unwrap();
+        let creator_files = &output.files[&creator];
+        assert_eq!(1, creator_files.len());
+        assert_eq!(
+            Some(RowSequenceProvenance::substituted_up_to(
+                creator,
+                creator_files[0].file_id,
+                barrier
+            )),
+            creator_files[0].physical_row_sequence_proof()
+        );
+        // The object's own bytes, not its statement, say which rows a cut may cover: the
+        // replaced row carries the barrier and the creator's own rows carry 2 and 3.
+        let mut stamped = raw_output_sequences(&region, creator_files[0].clone()).await;
+        stamped.sort_unstable();
+        assert_eq!(
+            vec![(0, barrier), (1_000, 2), (2_000, 3)],
+            stamped,
+            "only the replaced row sits at the barrier; the creator's own rows sit above it"
+        );
+        assert_eq!(
+            PublicationOutcome::Applied,
+            engine
+                .publish_table_compaction(creator, snapshot, creator_files.clone())
+                .await
+                .unwrap()
+        );
+
+        let err = scan_error(&engine, creator, exact_request(creator)).await;
+        let Error::SequenceRangeUnsupported { reason, .. } = &err else {
+            panic!("an exact read of the published output must be refused, got {err}");
+        };
+        assert!(
+            reason.contains(&creator_files[0].file_id.to_string()),
+            "the refusal names the published file: {reason}"
+        );
+        assert!(
+            reason.contains(&format!(
+                "[{:?}, {:?}]",
+                creator_files[0].time_range.0, creator_files[0].time_range.1
+            )),
+            "the refusal names the window the published file covers: {reason}"
+        );
+        assert_eq!(
+            3,
+            row_count(&engine, creator).await,
+            "an ordinary scan still sees every row"
+        );
+    }
+
+    /// A rollover splits one target into several objects, and every object states the bound of the
+    /// target's inputs: routing cannot attribute an object's rows to the input they came from, so
+    /// one replaced row bounds them all and only over-refuses an exact read of a sibling.
+    #[tokio::test]
+    async fn test_rollover_objects_all_state_the_bound_of_their_inputs() {
+        let mut env = TestEnv::new().await;
+        let engine = env.create_engine(config()).await;
+        let creator = RegionId::new(1, 1);
+        let foreign = RegionId::new(1, 2);
+        let creator_create = create_proving_region(&engine, creator).await;
+        let foreign_create = create_proving_region(&engine, foreign).await;
+        let foreign_file = flush_proving_rows(&engine, foreign, &foreign_create, (0, 1)).await;
+        // Taking the file in is the creator's first admission, so the creator stamps its own
+        // barrier 1 on the row it replaces.
+        adopt_foreign_file(&engine, creator, foreign_file).await;
+        // Two series. The first holds more rows than the largest row group the target writer can
+        // buffer (`MAX_ROW_GROUP_SIZE`), so it always completes one and flushes its bytes before
+        // the series boundary arrives, which is where the target rolls over.
+        let rows = crate::test_util::build_rows_for_key("0", 0, 1200, 0)
+            .into_iter()
+            .chain(crate::test_util::build_rows_for_key("1", 0, 1, 0))
+            .collect::<Vec<_>>();
+        let creator_file = flush_rows(&engine, creator, &creator_create, rows).await;
+        share_file(&engine, creator, creator_file).await;
+
+        let snapshot = engine.table_compaction_snapshot(creator).unwrap();
+        let barrier = snapshot
+            .inputs
+            .iter()
+            .find(|file| file.region_id == foreign)
+            .and_then(|file| file.sequence)
+            .expect("an adopted file states the barrier it was admitted at")
+            .get();
+        assert_eq!(
+            1, barrier,
+            "the creator's first admission numbers the adopted row at 1"
+        );
+        let mut plan = routing_plan(
+            &snapshot,
+            creator,
+            foreign,
+            &tag_range("0", "2"),
+            &tag_range("2", "9"),
+        );
+        // Keep row groups far below the first series, whichever of the two limits the writer
+        // settles on, so the bytes it has flushed exceed the 1-byte limit before the boundary.
+        for target in plan.targets.values_mut() {
+            target.options.max_row_group_row_count = Some(16);
+        }
+        plan.max_output_file_size = 1;
+        let region = engine.get_region(creator).unwrap();
+        let output = compact_regions(plan, compaction_context(&engine, &region))
+            .await
+            .unwrap();
+
+        let creator_files = &output.files[&creator];
+        assert!(
+            creator_files.len() > 1,
+            "the target physically rolls into several SSTs: {}",
+            creator_files.len()
+        );
+        assert_eq!(
+            creator_files.len(),
+            output.sst_infos[&creator].len(),
+            "every object was finalized into its own SST"
+        );
+        assert_eq!(
+            1202,
+            creator_files.iter().map(|file| file.num_rows).sum::<u64>(),
+            "every routed row is written exactly once"
+        );
+        let input_ids = snapshot
+            .inputs
+            .iter()
+            .map(|file| file.file_id)
+            .collect::<HashSet<_>>();
+        assert!(
+            creator_files
+                .iter()
+                .all(|file| !input_ids.contains(&file.file_id)),
+            "the writer wrote new objects instead of passing its inputs through"
+        );
+        for file in creator_files {
+            assert_eq!(
+                Some(RowSequenceProvenance::substituted_up_to(
+                    creator,
+                    file.file_id,
+                    barrier
+                )),
+                file.physical_row_sequence_proof(),
+                "the replaced row of the target's inputs bounds every object it wrote"
+            );
+        }
+
+        assert_eq!(
+            PublicationOutcome::Applied,
+            engine
+                .publish_table_compaction(creator, snapshot, creator_files.clone())
+                .await
+                .unwrap()
+        );
+        let manifest = region.manifest_ctx.manifest().await;
+        for file in creator_files {
+            assert_eq!(
+                Some(RowSequenceProvenance::substituted_up_to(
+                    creator,
+                    file.file_id,
+                    barrier
+                )),
+                manifest.files[&file.file_id].physical_row_sequence_proof(),
+                "publication installs the statement the object carries"
+            );
+        }
+    }
+
+    /// Reads one output object's bytes with no admission barrier and no statement applied: the
+    /// timestamps the rows were written with, paired with the `__sequence` values they carry.
+    async fn raw_output_sequences(region: &MitoRegionRef, mut file: FileMeta) -> Vec<(i64, u64)> {
+        file.sequence = None;
+        file.preserve_row_sequence = true;
+        let mut reader = region
+            .access_layer
+            .read_sst(FileHandle::new(file, Arc::new(NoopFilePurger)))
+            .expected_metadata(Some(region.metadata()))
+            .build()
+            .await
+            .unwrap()
+            .unwrap();
+        let mut rows = Vec::new();
+        while let Some(batch) = reader.next_record_batch().await.unwrap() {
+            let sequences = batch
+                .column(batch.num_columns() - 2)
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .expect("the sequence column");
+            let timestamps = crate::read::timestamp_array_to_i64_slice(
+                batch.column_by_name("ts").expect("the time index column"),
+            );
+            rows.extend(
+                timestamps
+                    .iter()
+                    .zip(sequences.values().iter())
+                    .map(|(timestamp, sequence)| (*timestamp, *sequence)),
+            );
+        }
+        rows
+    }
+
+    /// The exact-sequence request the creator regression uses: nothing consumed, every row owed.
+    fn exact_request(region: RegionId) -> ScanRequest {
+        ScanRequest {
+            exact_sequence_range: true,
+            read_row_sequence: true,
+            memtable_min_sequence: Some(0),
+            memtable_max_sequence: Some(100),
+            creator_cursor_shards: Some(Arc::new(BTreeMap::from([(
+                region.as_u64(),
+                vec![CursorShard::whole_domain(0)],
+            )]))),
+            ..Default::default()
+        }
     }
 }

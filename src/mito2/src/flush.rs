@@ -29,7 +29,7 @@ use smallvec::{SmallVec, smallvec};
 use snafu::{ResultExt, ensure};
 use store_api::metadata::RegionMetadataRef;
 use store_api::region_request::RegionFlushReason;
-use store_api::storage::{RegionId, SequenceNumber};
+use store_api::storage::{FileId, RegionId, SequenceNumber};
 use strum::IntoStaticStr;
 use tokio::sync::{Semaphore, mpsc, watch};
 
@@ -67,7 +67,7 @@ use crate::request::{
 };
 use crate::schedule::CancellableTaskState;
 use crate::schedule::scheduler::{Job, SchedulerRef};
-use crate::sst::file::{FileMeta, RowSequenceProvenance, UncommittedSsts};
+use crate::sst::file::{FileFormat, FileMeta, RowSequenceProvenance, UncommittedSsts};
 use crate::sst::parquet::metadata::{extract_primary_key_range, has_deduped_sst_marker};
 use crate::sst::parquet::{
     DEFAULT_READ_BATCH_SIZE, DEFAULT_ROW_GROUP_SIZE, SstInfo, WriteOptions, flat_format,
@@ -823,7 +823,7 @@ impl MemtableSstWriter {
                 .await?;
             encoded_part_count += num_encoded;
             for (source_idx, result) in results.into_iter().enumerate() {
-                let (max_sequence, ssts_written, metrics, original_row_sequences) = result?;
+                let (max_sequence, ssts_written, metrics, flushed_row_sequences) = result?;
                 if ssts_written.is_empty() {
                     // No data written.
                     continue;
@@ -860,9 +860,11 @@ impl MemtableSstWriter {
                         version.options.preserve_row_sequence
                             || version.options.sst_format == Some(FormatType::Narthex),
                         dedup_marker_trusted,
-                        original_row_sequences.then(|| {
-                            RowSequenceProvenance::original(self.region_id, sst_info.file_id)
-                        }),
+                        flushed_row_sequences.provenance(
+                            self.region_id,
+                            sst_info.file_id,
+                            &sst_info.format,
+                        ),
                     )?);
                 }
                 if self.hook.is_some() {
@@ -924,9 +926,9 @@ impl MemtableSstWriter {
             let write_request =
                 self.new_write_request(version, max_sequence, source.with_dedup_mode(dedup_mode));
             // Flush sources are this region's own memtable rows, so their `__sequence`
-            // values are the numbers its allocator assigned. The writer keeps them only
-            // when it does not stamp a uniform sequence.
-            let original_row_sequences = write_request.keeps_source_row_sequences();
+            // values are the numbers its allocator assigned, unless the writer stamps a
+            // uniform sequence over them.
+            let flushed_row_sequences = FlushedRowSequences::of(&write_request);
             let access_layer = self.access_layer.clone();
             let write_opts = write_opts.clone();
             let semaphore = self.write_semaphore.clone();
@@ -940,7 +942,7 @@ impl MemtableSstWriter {
                     .await?;
                 uncommitted.track(&ssts);
                 file_total.inc_by(ssts.len() as u64);
-                Ok((max_sequence, ssts, metrics, original_row_sequences))
+                Ok((max_sequence, ssts, metrics, flushed_row_sequences))
             });
             tasks.push(task);
         }
@@ -960,8 +962,8 @@ impl MemtableSstWriter {
                 fulltext_index_config: self.engine_config.fulltext_index.clone(),
                 bloom_filter_index_config: self.engine_config.bloom_filter_index.clone(),
             });
-            // The part is uploaded byte-for-byte, so the file keeps the numbers the memtable's
-            // encoder wrote: the memtable's own rows, carrying this region's allocator numbers.
+            // The part is uploaded byte-for-byte, so the file keeps whatever numbers the
+            // memtable's encoder wrote; the part reports whether those are its source rows' own.
             let original_row_sequences = encoded.keeps_source_row_sequences;
             // Index creation runs after the SST is uploaded, so cancellation can land after the
             // upload. Own the files before uploading them.
@@ -986,7 +988,11 @@ impl MemtableSstWriter {
                     max_sequence,
                     smallvec![encoded.sst_info],
                     metrics,
-                    original_row_sequences,
+                    if original_row_sequences {
+                        FlushedRowSequences::Kept
+                    } else {
+                        FlushedRowSequences::Unproved
+                    },
                 ))
             });
             tasks.push(task);
@@ -1132,9 +1138,55 @@ impl MemtableSstWriter {
 struct FlushFlatMemResult {
     num_encoded: usize,
     num_sources: usize,
-    /// Maximum input sequence, outputs, metrics, and whether the outputs keep the
-    /// source rows' own sequence numbers.
-    results: Vec<Result<(SequenceNumber, SstInfoArray, Metrics, bool)>>,
+    /// Maximum input sequence, outputs, metrics, and what the writer did to the
+    /// outputs' physical `__sequence` column.
+    results: Vec<Result<(SequenceNumber, SstInfoArray, Metrics, FlushedRowSequences)>>,
+}
+
+/// How the writer left the physical `__sequence` column of the files it wrote.
+#[derive(Clone, Copy, Debug)]
+enum FlushedRowSequences {
+    /// Every row keeps the number its source row carried.
+    Kept,
+    /// Every row carries this uniform number, which the encoder stamped over it.
+    Stamped(SequenceNumber),
+    /// The bytes were written outside the Parquet writer, or in a format without that
+    /// column, so the flush proves nothing about it.
+    Unproved,
+}
+
+impl FlushedRowSequences {
+    /// Reads what `write_request` makes the encoder do to the column.
+    fn of(write_request: &SstWriteRequest) -> Self {
+        match (
+            write_request.keeps_source_row_sequences(),
+            write_request.override_sequence(),
+        ) {
+            (true, _) => Self::Kept,
+            (false, Some(stamped)) => Self::Stamped(stamped),
+            // A Narthex write bypasses the Parquet writer, which handles `__sequence`.
+            (false, None) => Self::Unproved,
+        }
+    }
+
+    /// Returns the statement the flushed file `file_id` of `region_id` proves, if any.
+    fn provenance(
+        self,
+        region_id: RegionId,
+        file_id: FileId,
+        format: &FileFormat,
+    ) -> Option<RowSequenceProvenance> {
+        if !format.is_parquet() {
+            return None;
+        }
+        match self {
+            Self::Kept => Some(RowSequenceProvenance::original(region_id, file_id)),
+            Self::Stamped(cut) => Some(RowSequenceProvenance::substituted_up_to(
+                region_id, file_id, cut,
+            )),
+            Self::Unproved => None,
+        }
+    }
 }
 
 struct DoFlushMemtablesResult {

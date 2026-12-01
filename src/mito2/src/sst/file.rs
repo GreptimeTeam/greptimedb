@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use store_api::metadata::ColumnMetadata;
 use store_api::region_request::PathType;
-use store_api::storage::{ColumnId, FileId, IndexVersion, RegionId};
+use store_api::storage::{ColumnId, FileId, IndexVersion, RegionId, SequenceNumber};
 
 use crate::access_layer::AccessLayerRef;
 use crate::cache::CacheManagerRef;
@@ -253,7 +253,7 @@ pub enum FileFormat {
 }
 
 impl FileFormat {
-    fn is_parquet(&self) -> bool {
+    pub(crate) fn is_parquet(&self) -> bool {
         matches!(self, Self::Parquet)
     }
 }
@@ -339,8 +339,10 @@ pub struct NarthexSeriesIndexMeta {
 ///
 /// A statement about the encoded bytes, not a read guarantee. Absence means
 /// unproved, never "not original": a missing, legacy, or unrecognized value states
-/// nothing. `FileMeta::has_original_row_sequences` is the predicate, and
-/// [`FileMeta::preserve_row_sequence`] is the unrelated target-effective marker.
+/// nothing. `FileMeta::physical_row_sequence_proof` returns the statement that names
+/// the file, `FileMeta::has_original_row_sequences` is the predicate for
+/// [`Self::Original`], and [`FileMeta::preserve_row_sequence`] is the unrelated
+/// target-effective marker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RowSequenceProvenance {
     /// Every encoded row keeps the sequence number that its region's allocator
@@ -355,9 +357,34 @@ pub enum RowSequenceProvenance {
         /// File whose bytes carry those numbers.
         file_id: FileId,
     },
+    /// Every encoded number strictly above `cut` is original in this file's allocator
+    /// domain; a number at or below it may be a substitution the writer made for rows
+    /// whose own numbers it could not keep.
+    ///
+    /// A positive `cut` is a bound, not a verdict: rows at or below it may still carry a
+    /// number their allocating region assigned, so a reader must not treat it as an
+    /// equality. `cut == 0` is the widest bound and states that the column carries no
+    /// trustworthy per-row number at all; it is not the least numerical cut, so it absorbs
+    /// every other bound of a merge.
+    ///
+    /// An exact read of the individual numbers cannot use such a file: it refuses it with
+    /// `SequenceRangeUnsupported` instead of serving a look-alike (see
+    /// `read::scan_region::exact_sequence_range`).
+    ///
+    /// The identity names the file the producer proved, exactly as [`Self::Original`]
+    /// does.
+    SubstitutedUpTo {
+        /// Region whose allocator assigned the original numbers.
+        region_id: RegionId,
+        /// File whose bytes carry the numbers.
+        file_id: FileId,
+        /// Highest physical number a writer may have substituted.
+        cut: SequenceNumber,
+    },
 }
 
 const ORIGINAL_ROW_SEQUENCE_TOKEN: &str = "original:";
+const SUBSTITUTED_ROW_SEQUENCE_TOKEN: &str = "substituted:";
 
 impl RowSequenceProvenance {
     /// States that `file_id`'s bytes in `region_id` carry its allocator's numbers.
@@ -365,26 +392,54 @@ impl RowSequenceProvenance {
         Self::Original { region_id, file_id }
     }
 
+    /// States that `file_id`'s bytes in `region_id` substitute no number above `cut`.
+    pub(crate) fn substituted_up_to(
+        region_id: RegionId,
+        file_id: FileId,
+        cut: SequenceNumber,
+    ) -> Self {
+        Self::SubstitutedUpTo {
+            region_id,
+            file_id,
+            cut,
+        }
+    }
+
     /// Returns whether the statement names exactly this `(region_id, file_id)`.
-    fn proves(&self, region_id: RegionId, file_id: FileId) -> bool {
-        matches!(
-            self,
-            Self::Original {
-                region_id: proved_region,
-                file_id: proved_file
-            } if *proved_region == region_id && *proved_file == file_id
-        )
+    pub(crate) fn proves(&self, region_id: RegionId, file_id: FileId) -> bool {
+        let (proved_region, proved_file) = match self {
+            Self::Original { region_id, file_id }
+            | Self::SubstitutedUpTo {
+                region_id, file_id, ..
+            } => (region_id, file_id),
+        };
+        *proved_region == region_id && *proved_file == file_id
     }
 
     /// Reads the persisted token. An unrecognized token is unproved rather than
     /// malformed, so a value written by a newer producer cannot fail a reader.
-    fn parse(token: &str) -> Option<Self> {
-        let identity = token.strip_prefix(ORIGINAL_ROW_SEQUENCE_TOKEN)?;
-        let (region_id, file_id) = identity.split_once('/')?;
-        Some(Self::original(
-            RegionId::from_u64(region_id.parse().ok()?),
-            file_id.parse().ok()?,
-        ))
+    ///
+    /// Each kind keeps its own prefix, so a producer that only knows the `original:`
+    /// spelling reads a [`Self::SubstitutedUpTo`] token as unproved instead of as an
+    /// [`Self::Original`] statement.
+    pub(crate) fn parse(token: &str) -> Option<Self> {
+        if let Some(identity) = token.strip_prefix(ORIGINAL_ROW_SEQUENCE_TOKEN) {
+            let (region_id, file_id) = identity.split_once('/')?;
+            return Some(Self::original(
+                RegionId::from_u64(region_id.parse().ok()?),
+                file_id.parse().ok()?,
+            ));
+        }
+        let mut parts = token
+            .strip_prefix(SUBSTITUTED_ROW_SEQUENCE_TOKEN)?
+            .split('/');
+        let region_id = RegionId::from_u64(parts.next()?.parse().ok()?);
+        let file_id = parts.next()?.parse().ok()?;
+        let cut = parts.next()?.parse().ok()?;
+        parts
+            .next()
+            .is_none()
+            .then(|| Self::substituted_up_to(region_id, file_id, cut))
     }
 }
 
@@ -394,6 +449,16 @@ impl fmt::Display for RowSequenceProvenance {
             Self::Original { region_id, file_id } => write!(
                 f,
                 "{ORIGINAL_ROW_SEQUENCE_TOKEN}{}/{}",
+                region_id.as_u64(),
+                file_id
+            ),
+            Self::SubstitutedUpTo {
+                region_id,
+                file_id,
+                cut,
+            } => write!(
+                f,
+                "{SUBSTITUTED_ROW_SEQUENCE_TOKEN}{}/{}/{cut}",
                 region_id.as_u64(),
                 file_id
             ),
@@ -758,18 +823,34 @@ impl FileMeta {
         }
     }
 
+    /// Returns the row-sequence statement this file proves about its own encoded bytes.
+    ///
+    /// `None` unless the producer stated one, the statement names exactly this
+    /// `(region_id, file_id)` - so a copy, an adoption, or a re-labeled file cannot
+    /// inherit it - and the encoding has a `__sequence` column to describe. It is not
+    /// [`Self::preserve_row_sequence`] and must not be derived from the target barrier,
+    /// dedup markers, or footer statistics.
+    pub(crate) fn physical_row_sequence_proof(&self) -> Option<RowSequenceProvenance> {
+        if !self.format.is_parquet() {
+            return None;
+        }
+        self.row_sequence_provenance
+            .filter(|provenance| provenance.proves(self.region_id, self.file_id))
+    }
+
     /// Returns whether this file's encoded rows carry the sequence numbers its own
     /// region's allocator assigned to them.
     ///
-    /// True only for an affirmative producer statement that names exactly this file,
-    /// so a copy, an adoption, or a re-labeled file cannot inherit it. It is not
-    /// [`Self::preserve_row_sequence`] and must not be derived from the target
-    /// barrier, dedup markers, or footer statistics.
+    /// True only for [`RowSequenceProvenance::Original`] naming exactly this file, so a
+    /// copy, an adoption, or a re-labeled file cannot inherit it, and a substitution bound
+    /// never passes for one. It is not [`Self::preserve_row_sequence`] and must not be
+    /// derived from the target barrier, dedup markers, or footer statistics. A reader that
+    /// can use a substitution bound asks [`Self::physical_row_sequence_proof`] instead.
     pub(crate) fn has_original_row_sequences(&self) -> bool {
-        matches!(self.format, FileFormat::Parquet)
-            && self
-                .row_sequence_provenance
-                .is_some_and(|provenance| provenance.proves(self.region_id, self.file_id))
+        matches!(
+            self.physical_row_sequence_proof(),
+            Some(RowSequenceProvenance::Original { .. })
+        )
     }
 
     /// Returns the primary key range if both min and max are present.
@@ -940,6 +1021,46 @@ pub(crate) fn known_max_input_sequence<'a>(
         max = Some(max.map_or(sequence, |current| current.max(sequence)));
     }
     max
+}
+
+/// The bound at or below which a row of `input` may carry a number a substitution produced, when
+/// the rows are written into `target_region_id`'s sequence domain; `None` when no row of it can.
+///
+/// The statement is per input file, not per row: a merge either keeps every number an input
+/// carries or replaces a whole file's column with that file's admission barrier, so one bound
+/// covers every row the input contributes. A writer stamps it on every object it writes, which is
+/// what lets a later exact read refuse the object instead of guessing which of its rows a cursor
+/// already consumed.
+pub(crate) fn input_substitution_bound(
+    input: &FileMeta,
+    target_region_id: RegionId,
+) -> Option<SequenceNumber> {
+    // A row of another region is written with the barrier the file was admitted at, whatever
+    // numbers its own bytes carry, so the barrier is the bound that covers it.
+    if input.region_id != target_region_id {
+        return input.sequence.map(|sequence| sequence.get());
+    }
+    match input.physical_row_sequence_proof() {
+        // Numbers at or below the cut the file inherited may be substitution values.
+        Some(RowSequenceProvenance::SubstitutedUpTo { cut, .. }) => Some(cut),
+        // A proven or unproved local file adds no substituted number of its own: an unproved one
+        // leaves the whole output unproved under A's rule, and a proven one keeps its numbers.
+        _ => None,
+    }
+}
+
+/// Folds one input's bound into the bound the object already carries.
+///
+/// `0` is the widest bound and not the least one, so it absorbs every other bound whatever the
+/// order of the inputs.
+pub(crate) fn fold_input_bound(
+    bound: Option<SequenceNumber>,
+    at: SequenceNumber,
+) -> SequenceNumber {
+    if at == 0 || bound == Some(0) {
+        return 0;
+    }
+    bound.map_or(at, |current| current.max(at))
 }
 
 impl FileHandle {
@@ -2348,5 +2469,78 @@ mod tests {
         // Tantivy indexes carry no bloom version.
         let tantivy = fulltext_column(FulltextBackend::Tantivy);
         assert!(file_meta(0).is_index_consistent_with_region(&tantivy, &IndexOptions::default()));
+    }
+
+    /// The substitution bound is a fact about one file's bytes: it names them, it survives
+    /// the wire form including the zero sentinel, and no re-labeling inherits it.
+    #[test]
+    fn test_file_meta_substituted_up_to_names_the_file_and_cut() {
+        let region_id = RegionId::from_u64(4294967297);
+        let file_id = FileId::from_str("4b220a70-2b03-4641-9687-b65d94641208").unwrap();
+        for cut in [0, 7] {
+            let substituted = FileMeta {
+                region_id,
+                file_id,
+                row_sequence_provenance: Some(RowSequenceProvenance::substituted_up_to(
+                    region_id, file_id, cut,
+                )),
+                ..Default::default()
+            };
+            // A bound never passes for the affirmative statement, whatever its cut is.
+            assert!(!substituted.has_original_row_sequences());
+            assert_eq!(
+                Some(RowSequenceProvenance::SubstitutedUpTo {
+                    region_id,
+                    file_id,
+                    cut
+                }),
+                substituted.physical_row_sequence_proof()
+            );
+
+            let value = serde_json::to_value(&substituted).unwrap();
+            assert_eq!(
+                serde_json::json!(format!(
+                    "substituted:4294967297/4b220a70-2b03-4641-9687-b65d94641208/{cut}"
+                )),
+                value["row_sequence_provenance"]
+            );
+            assert_eq!(
+                substituted,
+                serde_json::from_value::<FileMeta>(value).unwrap()
+            );
+
+            // A reader that only knows the `original:` spelling reads this as unproved.
+            let token = substituted.row_sequence_provenance.unwrap().to_string();
+            assert!(!token.starts_with("original:"), "{token}");
+
+            let renamed_file = FileMeta {
+                file_id: FileId::random(),
+                ..substituted.clone()
+            };
+            assert_eq!(None, renamed_file.physical_row_sequence_proof());
+            let rehomed_file = FileMeta {
+                region_id: RegionId::from_u64(4294967298),
+                ..substituted.clone()
+            };
+            assert_eq!(None, rehomed_file.physical_row_sequence_proof());
+            let non_parquet = FileMeta {
+                format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
+                    manifest_size: 0,
+                    parts: Default::default(),
+                })),
+                ..substituted.clone()
+            };
+            assert_eq!(None, non_parquet.physical_row_sequence_proof());
+            assert!(!non_parquet.has_original_row_sequences());
+        }
+
+        // A malformed bound is unproved rather than unreadable.
+        for token in [
+            "substituted:1/2",
+            "substituted:1/2/3/4",
+            "substituted:1/not-a-file/3",
+        ] {
+            assert_eq!(None, RowSequenceProvenance::parse(token), "{token}");
+        }
     }
 }

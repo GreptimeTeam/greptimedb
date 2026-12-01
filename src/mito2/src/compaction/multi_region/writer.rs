@@ -15,6 +15,7 @@ use std::sync::Arc;
 use common_base::readable_size::ReadableSize;
 use partition::expr::PartitionExpr;
 use snafu::ensure;
+use store_api::storage::SequenceNumber;
 use tokio_util::sync::CancellationToken;
 
 use crate::access_layer::{Metrics, OperationType, SstWriteRequest, WriteType};
@@ -44,6 +45,9 @@ pub(crate) struct TargetWriter<'a> {
     /// Every possible contributor proves its own numbers are this target's and
     /// routing keeps them.
     proved_row_sequences: bool,
+    /// Widest bound at or below which a row routed into this target may carry a number a
+    /// substitution produced, if any selected input states one.
+    substituted_cut: Option<SequenceNumber>,
 }
 
 impl<'a> TargetWriter<'a> {
@@ -55,6 +59,7 @@ impl<'a> TargetWriter<'a> {
         input_size: (u64, u64),
         index_plan: Arc<IndexBuildPlan>,
         proved_row_sequences: bool,
+        substituted_cut: Option<SequenceNumber>,
     ) -> Self {
         let sequence = crate::sst::file::known_max_input_sequence(target.inputs.values());
         let preserve_row_sequence = target.options.preserve_row_sequence
@@ -72,6 +77,7 @@ impl<'a> TargetWriter<'a> {
             sequence,
             preserve_row_sequence,
             proved_row_sequences,
+            substituted_cut,
         }
     }
 
@@ -215,13 +221,33 @@ impl<'a> TargetWriter<'a> {
             primary_key_max: range.map(|(_, max)| max),
             preserve_row_sequence: self.preserve_row_sequence,
             dedup_marker_trusted: false,
-            // The statement names this output object only, so a copy or an adoption
-            // of the bytes cannot inherit it.
-            row_sequence_provenance: (self.proved_row_sequences
-                && matches!(&info.format, FileFormat::Parquet))
-            .then(|| RowSequenceProvenance::original(self.target.metadata.region_id, info.file_id)),
+            row_sequence_provenance: self.row_sequence_provenance(info),
             format: info.format.clone(),
         })
+    }
+
+    /// States the row sequence of exactly this object.
+    ///
+    /// The statement names this file only, so a copy or an adoption of the bytes cannot inherit
+    /// it. A substituted input of the target bounds every object it writes, whatever rows of the
+    /// target this one holds: routing cannot attribute an object's rows to the input they came
+    /// from, and a bound that over-reaches only refuses an exact read of the object instead of
+    /// serving numbers it cannot vouch for. Without one, A's rule stands: `Original` only when
+    /// every selected input proves and keeps its own numbers.
+    fn row_sequence_provenance(&self, info: &SstInfo) -> Option<RowSequenceProvenance> {
+        if !matches!(&info.format, FileFormat::Parquet) {
+            return None;
+        }
+        let region_id = self.target.metadata.region_id;
+        if let Some(cut) = self.substituted_cut {
+            return Some(RowSequenceProvenance::substituted_up_to(
+                region_id,
+                info.file_id,
+                cut,
+            ));
+        }
+        self.proved_row_sequences
+            .then(|| RowSequenceProvenance::original(region_id, info.file_id))
     }
 }
 

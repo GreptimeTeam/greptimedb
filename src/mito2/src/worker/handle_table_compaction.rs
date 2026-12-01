@@ -209,8 +209,11 @@ fn validate_files(
     validate_row_sequence_provenance(region_id, &edit.files_to_remove, &edit.files_to_add)
 }
 
-/// Rejects an output's original-row-sequence claim unless every pinned input
-/// proves it: a router decides per row which input feeds an output.
+/// Rejects an output's original-row-sequence claim unless every pinned input proves it: a router
+/// decides per row which input feeds an output.
+///
+/// A substituted bound needs no inventory argument: it is the statement of the inputs the output
+/// was planned from, and a bound that over-reaches only refuses an exact read of the output.
 fn validate_row_sequence_provenance(
     region_id: RegionId,
     inputs: &[FileMeta],
