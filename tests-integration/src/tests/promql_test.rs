@@ -3497,15 +3497,6 @@ async fn native_promql_discovery_over_mixed_time_units_is_declined() {
     .await;
     let mut ctx = QueryContext::with_db_name(None);
     ctx.set_extension(NATIVE_PROMQL_EXTENSION_KEY, "true".to_string());
-    ctx.set_metric_discovery_scope(MetricDiscoveryScope::allowed(["mixed_a", "mixed_b"].map(
-        |table| {
-            (
-                DEFAULT_CATALOG_NAME.to_string(),
-                DEFAULT_SCHEMA_NAME.to_string(),
-                table.to_string(),
-            )
-        },
-    )));
     let declined = || {
         query::metrics::NATIVE_PROMQL_DECLINED_TOTAL
             .with_label_values(&["discovered_metrics_disagree_on_time_unit"])

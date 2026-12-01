@@ -9438,6 +9438,7 @@ fn a_ranking_above_the_final_gathers_the_state_it_ranks() {
                     output: NativeType::AggregateState(Arc::clone(&state)),
                     source_index: 0,
                     ordering: SeriesOrdering::Contiguous,
+                    time_unit: Default::default(),
                 }),
                 output: NativeType::AggregateState(Arc::clone(&state)),
             }),

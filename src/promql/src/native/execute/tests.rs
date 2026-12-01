@@ -6421,6 +6421,7 @@ fn zero_lookback_does_not_select_a_sub_millisecond_sample_before_the_instant() {
                 };
                 let mut runtime = InstantRuntime::try_new(
                     &schema,
+                    &schema,
                     &selection,
                     crate::raw_time::RawTimeUnit::Microsecond,
                 )
