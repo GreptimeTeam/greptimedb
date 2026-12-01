@@ -651,7 +651,21 @@ fn check_cases(
             .map(|series| (labels_of(&series.metric), series))
             .collect();
         if arbitrary_selection(&spec) {
-            assert_same_membership(case, &spec, &inputs, &expected, &actual);
+            let actual: BTreeMap<String, Series> = actual
+                .into_values()
+                .map(|series| (render(&series.metric), series))
+                .collect();
+            let expected: BTreeMap<String, Dense> = expected
+                .iter()
+                .map(|(labels, points)| {
+                    let mut dense = vec![vec![None]; case.grid.spec().len as usize];
+                    for (&point, &bits) in points {
+                        dense[point][0] = Some(f64::from_bits(bits));
+                    }
+                    (render(&metric_of(labels)), dense)
+                })
+                .collect();
+            assert_same_membership(&case_name, &spec, &case.inputs, &expected, &actual);
             checked += expected.len();
             continue;
         }
@@ -678,7 +692,7 @@ fn check_cases(
 fn assert_same_membership(
     case: &str,
     spec: &[&str],
-    inputs: &[(SeriesLabels, Dense)],
+    inputs: &[(Labels, Points)],
     expected: &BTreeMap<String, Dense>,
     actual: &BTreeMap<String, Series>,
 ) {
@@ -704,9 +718,15 @@ fn assert_same_membership(
     }
     assert_eq!(actual_counts, expected_counts, "{case}");
 
-    let inputs: BTreeMap<String, &Dense> = inputs
+    let inputs: BTreeMap<String, Dense> = inputs
         .iter()
-        .map(|(metric, dense)| (render(metric), dense))
+        .map(|(labels, points)| {
+            let mut dense = vec![vec![None]; points.keys().max().map_or(0, |max| max + 1)];
+            for (&point, &bits) in points {
+                dense[point][0] = Some(f64::from_bits(bits));
+            }
+            (render(&metric_of(labels)), dense)
+        })
         .collect();
     for (labels, series) in actual {
         let input = inputs
