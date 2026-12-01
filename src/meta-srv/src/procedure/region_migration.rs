@@ -53,15 +53,16 @@ use common_procedure::{
     Context as ProcedureContext, EventContext, LockKey, Procedure, Status, StringKey,
 };
 use common_telemetry::{debug, error, info};
-use manager::RegionMigrationProcedureGuard;
 pub use manager::{
-    RegionMigrationManagerRef, RegionMigrationProcedureTask, RegionMigrationProcedureTracker,
-    RegionMigrationTriggerReason,
+    RegionFollowerMigrationProcedureFactory, RegionFollowerMigrationProcedureFactoryRef,
+    RegionMigrationManager, RegionMigrationManagerRef, RegionMigrationProcedureGuard,
+    RegionMigrationProcedureTask, RegionMigrationProcedureTracker, RegionMigrationTriggerReason,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use snafu::{OptionExt, ResultExt};
 use store_api::storage::{RegionId, TableId};
 use tokio::time::Instant;
+pub use utils::RegionMigrationTaskBatch;
 
 use self::migration_start::RegionMigrationStart;
 use crate::error::{self, Result};
