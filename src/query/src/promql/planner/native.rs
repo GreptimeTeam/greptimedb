@@ -1525,6 +1525,11 @@ impl PromPlanner {
         }) {
             return Ok(declined("range_modifier_over_a_sub_millisecond_time_index"));
         }
+        // A range selector root reads its window on a one-millisecond grid with no lookback, which
+        // selects only the samples exactly on a grid point and would drop those between two.
+        if sample_window.is_some() && input_time_units.iter().any(|unit| !unit.is_whole_millis()) {
+            return Ok(declined("range_selector_root_over_a_sub_millisecond_time_index"));
+        }
         let multi_input = selectors.len() > 1;
         // The tags each input declares for the output layout. With several inputs, `__name__` is
         // declared so a grouping keeps two metrics apart; a single input only gets it appended by

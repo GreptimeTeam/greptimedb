@@ -3397,7 +3397,9 @@ async fn native_promql_range_selector_root_answers_like_legacy() {
          INSERT INTO range_root VALUES (0, 1.0, 'a'), (10000, 2.0, 'a'), (20000, 3.0, 'a'), \
          (30000, 4.0, 'a'), (0, 10.0, 'b'), (20000, 30.0, 'b'); \
          CREATE TABLE range_root_null (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY); \
-         INSERT INTO range_root_null VALUES (20000, NULL, 'a'), (30000, 4.0, 'a'), (20000, NULL, 'b')",
+         INSERT INTO range_root_null VALUES (20000, NULL, 'a'), (30000, 4.0, 'a'), (20000, NULL, 'b'); \
+         CREATE TABLE range_root_us (ts TIMESTAMP(6) TIME INDEX, val DOUBLE, host STRING PRIMARY KEY); \
+         INSERT INTO range_root_us VALUES (20000000, 2.5, 'a'), (29999500, 3.5, 'a')",
         QueryContext::arc(),
     )
     .await;
@@ -3437,6 +3439,15 @@ async fn native_promql_range_selector_root_answers_like_legacy() {
     let legacy = eval_text(collected(native_tql_output(&instance, sql, false).await).await);
     assert_eq!(legacy, native, "{sql}");
     assert!(native.contains("4.0"), "{native}");
+    // The one-millisecond grid with no lookback selects only samples on a millisecond, so a window
+    // over a microsecond table, here with a sample at 29.9995s, stays on the existing route.
+    let sql = "TQL EVAL (30, 30, '1s') range_root_us[15s]";
+    observer.clear();
+    let native = eval_text(collected(native_tql_output(&instance, sql, true).await).await);
+    assert!(observer.answering_node().is_none(), "{sql}");
+    let legacy = eval_text(collected(native_tql_output(&instance, sql, false).await).await);
+    assert_eq!(legacy, native, "{sql}");
+    assert!(native.contains("3.5"), "{native}");
 
     // A range query of a range vector is refused by both routes, as Prometheus refuses it.
     let sql = "TQL EVAL (0, 30, '10s') range_root[20s]";
