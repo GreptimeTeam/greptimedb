@@ -188,6 +188,31 @@ pub(super) async fn http_post_sql_with_hints(
     sample
 }
 
+/// Posts several statements of one request. A request that carries several statements is
+/// answered with the default `greptimedb_v1` format, whose response holds one output per
+/// statement; the `json` format used for single statements rejects multi-statement results. The
+/// response of a failing statement is an error response, so a failed prefix statement still
+/// fails the sample.
+pub(super) async fn http_post_multi_statement_sql(
+    client: &Client,
+    port: u16,
+    sql: &str,
+    db: &str,
+) -> Value {
+    let mut sample = post_form(
+        client,
+        format!("http://127.0.0.1:{port}/v1/sql"),
+        &[("sql", sql), ("db", db)],
+        None,
+    )
+    .await;
+    sample
+        .as_object_mut()
+        .expect("HTTP samples are objects")
+        .insert("sql".to_string(), Value::String(sql.to_string()));
+    sample
+}
+
 /// Posts the Prometheus HTTP API range query (`/v1/prometheus/api/v1/query_range`)
 /// one configured query declares, and measures the full request-to-body latency.
 /// This exercises the Prometheus JSON response building path
@@ -345,6 +370,10 @@ mod tests {
             start: None,
             end: None,
             step: None,
+            candidate_session_sql: Vec::new(),
+            base_session_sql: Vec::new(),
+            require_region_statistics: false,
+            candidate_remote_operator: None,
             warmup: 0,
             iterations: 1,
             thresholds: serde_json::Map::new(),
