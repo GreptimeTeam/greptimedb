@@ -204,6 +204,7 @@ pub(super) async fn http_post_multi_statement_sql(
         client,
         format!("http://127.0.0.1:{port}/v1/sql"),
         &[("sql", sql), ("db", db)],
+        None,
     )
     .await;
     sample
