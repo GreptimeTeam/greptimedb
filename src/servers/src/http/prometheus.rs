@@ -398,10 +398,7 @@ pub async fn metadata_query(
         match retrieve_metric_metadata(&query_ctx, handler.catalog_manager(), &params).await {
             Ok(metadata) => metadata,
             Err(err) => {
-                return PrometheusJsonResponse::error(
-                    StatusCode::InvalidArguments,
-                    err.output_msg(),
-                );
+                return PrometheusJsonResponse::error(err.status_code(), err.output_msg());
             }
         };
     let allowed_metric_names = match handler
