@@ -298,7 +298,7 @@ fn check_remap_owned_range(
 /// The comparison is on exact serialized keys, so `TIME 1 second` and
 /// `TIME 1000 milliseconds` stay distinct. A shape that cannot be expanded within
 /// [MAX_INSTALL_RANGE_DISJUNCTS] is not proven, so the caller fails closed.
-fn implies(narrower: &PartitionExpr, broader: &PartitionExpr) -> bool {
+pub(crate) fn implies(narrower: &PartitionExpr, broader: &PartitionExpr) -> bool {
     // Two identical ranges need no proof at all: a remap can publish a union wide
     // enough that expanding it would exceed the budget below.
     if narrower.exact_key() == broader.exact_key() {

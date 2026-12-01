@@ -74,6 +74,7 @@ use crate::sst::file::{self, FileMeta};
 use crate::sst::file_purger::FilePurgerRef;
 use crate::sst::location::index_file_path;
 use crate::time_provider::TimeProviderRef;
+use crate::worker::handle_apply_staging::implies;
 
 /// This is the approximate factor to estimate the size of wal.
 const ESTIMATED_WAL_FACTOR: f32 = 0.42825;
@@ -2404,13 +2405,14 @@ impl ManifestContext {
                 }
             );
 
-            // Every level, not only the shared slot: the row authorization belongs to
-            // one reference, so no ordinary edit may move it. A replay of an import
-            // captured before a remap carries the wider range (`Some(range) -> None`)
-            // and would restore rows the region already gave up; a respelled predicate
-            // is equal as a value while admitting different rows, so the comparison is
-            // the exact identity rather than predicate equality. An index-only update
-            // keeps the range and passes.
+            // Every level, not only the shared slot: an ordinary edit may keep or
+            // narrow a reference's row authorization but never move it outward. A
+            // replay of an import captured before a remap carries the wider range
+            // (`Some(range) -> None`) and would restore rows the region already gave
+            // up, so `None` never replaces a present range; a respelled predicate is
+            // equal as a value while admitting different rows, so containment is
+            // proved on exact keys rather than predicate equality. An index-only
+            // update keeps the range and passes.
             //
             // The staging apply is the path that installs the ranges a remap computed
             // from both domains, and its admission restamps what it adds (`sequence`,
@@ -2420,8 +2422,16 @@ impl ManifestContext {
             ensure!(
                 edit.files_to_add.iter().all(|file| {
                     manifest.files.get(&file.file_id).is_none_or(|current| {
-                        current.same_owned_range(file)
-                            || (is_staging && current.is_same_physical_object(file))
+                        // `None` admits every physical row, so anything is narrower.
+                        let keeps_or_narrows =
+                            match (current.owned_range.as_deref(), file.owned_range.as_deref()) {
+                                (None, _) => true,
+                                (Some(_), None) => false,
+                                (Some(current_range), Some(new_range)) => {
+                                    implies(new_range, current_range)
+                                }
+                            };
+                        keeps_or_narrows || (is_staging && current.is_same_physical_object(file))
                     })
                 }),
                 InvalidRequestSnafu {
