@@ -34,6 +34,7 @@ use datatypes::arrow::datatypes::TimestampMillisecondType;
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::{ColumnSchema, FulltextOptions, SkippingIndexOptions, SkippingIndexType};
+use object_store::layers::mock;
 use puffin::puffin_manager::{PuffinManager, PuffinReader, PuffinWriter};
 use store_api::metadata::ColumnMetadata;
 use store_api::region_engine::{RegionEngine, SetRegionRoleStateResponse, SettableRegionRoleState};
@@ -905,6 +906,31 @@ async fn test_index_build_type_compact() {
     assert_eq!(num_of_index_files(&engine, &scanner, region_id).await, 1);
 }
 
+/// This fixture fits in one Parquet footer prefetch. Column chunks begin after PAR1.
+struct FooterCountingReader {
+    inner: mock::oio::Reader,
+    reads: Arc<AtomicUsize>,
+}
+
+impl mock::oio::Read for FooterCountingReader {
+    async fn open(
+        &self,
+        range: mock::BytesRange,
+    ) -> mock::Result<(mock::RpRead, Box<dyn mock::oio::ReadStreamDyn>)> {
+        if range.offset() == 0 {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+        }
+        self.inner.open(range).await
+    }
+
+    async fn read(&self, range: mock::BytesRange) -> mock::Result<(mock::RpRead, mock::Buffer)> {
+        if range.offset() == 0 {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+        }
+        self.inner.read(range).await
+    }
+}
+
 #[rstest::rstest]
 #[case::manual(true, false)]
 #[case::schema_change(false, false)]
@@ -923,7 +949,21 @@ async fn test_rebuild_preserves_materialized_json_indexes(
     use index::inverted_index::format::reader::{InvertedIndexBlobReader, InvertedIndexReader};
     use index::target::IndexTarget;
 
-    let mut env = TestEnv::new().await;
+    let footer_reads = Arc::new(AtomicUsize::new(0));
+    let reads = footer_reads.clone();
+    let mock = mock::MockLayerBuilder::default()
+        .reader_factory(Arc::new(move |path, _, reader| {
+            if path.ends_with(".parquet") {
+                return Box::new(FooterCountingReader {
+                    inner: reader,
+                    reads: reads.clone(),
+                });
+            }
+            reader
+        }))
+        .build()
+        .unwrap();
+    let mut env = TestEnv::new().await.with_mock_layer(mock);
     let listener = Arc::new(IndexBuildListener::default());
     let mut config = async_build_mode_config(true);
     if missing_path_index {
@@ -1048,6 +1088,7 @@ async fn test_rebuild_preserves_materialized_json_indexes(
             .await
             .unwrap();
     }
+    footer_reads.store(0, Ordering::Relaxed);
     if manual {
         engine
             .handle_request(
@@ -1074,6 +1115,9 @@ async fn test_rebuild_preserves_materialized_json_indexes(
     tokio::time::timeout(Duration::from_secs(10), listener.wait_finish(2))
         .await
         .unwrap();
+    if manual {
+        assert_eq!(footer_reads.load(Ordering::Relaxed), 1);
+    }
     let after = current_file_metas(&engine, region_id).await.remove(0);
     assert_eq!(before.file_id, after.file_id);
     assert!(after.index_version > before.index_version);
@@ -1147,6 +1191,7 @@ async fn test_rebuild_preserves_materialized_json_indexes(
             .unwrap();
         // The remaining hints cannot be built from this SST. Repeating the
         // request must succeed without publishing another Puffin generation.
+        footer_reads.store(0, Ordering::Relaxed);
         engine
             .handle_request(
                 region_id,
@@ -1154,6 +1199,7 @@ async fn test_rebuild_preserves_materialized_json_indexes(
             )
             .await
             .unwrap();
+        assert_eq!(footer_reads.load(Ordering::Relaxed), 1);
         let repeated = current_file_metas(&engine, region_id).await.remove(0);
         assert_eq!(repeated.index_version, after.index_version);
     }

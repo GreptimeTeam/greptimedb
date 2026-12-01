@@ -55,6 +55,7 @@ use store_api::metadata::RegionMetadataRef;
 use store_api::storage::{FileId, RegionId};
 use strum::IntoStaticStr;
 use tokio::sync::mpsc::Sender;
+use uuid::Uuid;
 
 use crate::access_layer::{AccessLayerRef, FilePathProvider, OperationType, RegionFilePathFactory};
 use crate::batch_size::{estimate_batch_size, widest_row_group_statistic};
@@ -83,7 +84,8 @@ use crate::request::{
 };
 use crate::schedule::scheduler::{Job, SchedulerRef};
 use crate::sst::file::{
-    ColumnIndexMetadata, FileHandle, IndexType, IndexTypes, RegionFileId, RegionIndexId,
+    ColumnIndexMetadata, FileHandle, FileMeta, FileMetaRef, IndexType, IndexTypes, RegionFileId,
+    RegionIndexId,
 };
 use crate::sst::file_purger::FilePurgerRef;
 #[cfg(feature = "testing")]
@@ -773,6 +775,11 @@ impl From<OperationType> for IndexBuildType {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum IndexBuildOutcome {
     Finished,
+    /// The manual request's physical SST plan was satisfied by this exact descriptor.
+    Verified {
+        request_id: Uuid,
+        file: FileMetaRef,
+    },
     Aborted(String),
 }
 
@@ -790,6 +797,9 @@ pub type ResultMpscSender = Sender<Result<IndexBuildOutcome>>;
 
 #[derive(Clone)]
 pub struct IndexBuildTask {
+    /// Binds physical-schema verification to the request that supplied the plan.
+    /// Coalesced waiters and retries may have different schemas or options.
+    pub(crate) manual_request_id: Option<Uuid>,
     /// The logical region whose manifest and in-memory version this task updates.
     pub region_id: RegionId,
     /// The SST file handle to build index for.
@@ -992,6 +1002,9 @@ impl IndexBuildTask {
         } else {
             0
         };
+        let source_schema = parquet_reader
+            .as_ref()
+            .map(|reader| (reader.metadata().clone(), reader.output_schema().clone()));
         let (mut indexer, index_output) = match self
             .create_index(region_file_id, new_index_version, parquet_reader)
             .await?
@@ -1009,8 +1022,13 @@ impl IndexBuildTask {
                 .await);
         }
 
-        self.publish(region_file_id, index_output, new_index_version)
-            .await
+        self.publish(
+            region_file_id,
+            index_output,
+            new_index_version,
+            source_schema,
+        )
+        .await
     }
 
     /// Checks that the SST still exists and moves the build source to the
@@ -1100,6 +1118,17 @@ impl IndexBuildTask {
             )
             && plan.is_current(&current_file_meta, &context)
         {
+            if let Some(request_id) = self.manual_request_id
+                && reader.is_some()
+            {
+                self.listener.on_index_build_abort(region_file_id).await;
+                return Ok(ControlFlow::Break(IndexBuildReport::Done(
+                    IndexBuildOutcome::Verified {
+                        request_id,
+                        file: current_file_meta,
+                    },
+                )));
+            }
             return Ok(ControlFlow::Break(
                 self.abort_and_notify(region_file_id, "Index is already up to date")
                     .await,
@@ -1283,6 +1312,7 @@ impl IndexBuildTask {
         region_file_id: RegionFileId,
         index_output: IndexOutput,
         new_index_version: u64,
+        source_schema: Option<(RegionMetadataRef, arrow_schema::SchemaRef)>,
     ) -> Result<IndexBuildReport> {
         // Use the same file_id but with new version for index file.
         self.maybe_upload_index_file(
@@ -1309,7 +1339,9 @@ impl IndexBuildTask {
                 self.listener
                     .on_index_build_manifest_committed(region_file_id)
                     .await;
+                let verified_request = self.verified_request(&file_meta, source_schema);
                 self.notify_worker(BackgroundNotify::IndexBuildFinished(IndexBuildFinished {
+                    verified_request,
                     manifest_version,
                     file_meta,
                     result_senders: self.result_senders.clone(),
@@ -1321,6 +1353,36 @@ impl IndexBuildTask {
                 .handle_stale_publication(region_file_id, stale, new_index_version)
                 .await),
         }
+    }
+
+    /// Verify the published output with the schema already read for this SST.
+    fn verified_request(
+        &self,
+        file: &FileMeta,
+        source_schema: Option<(RegionMetadataRef, arrow_schema::SchemaRef)>,
+    ) -> Option<Uuid> {
+        let request_id = self.manual_request_id?;
+        let (metadata, schema) = source_schema?;
+        if !file.is_index_consistent_with_region(
+            &self.target_region_metadata.column_metadatas,
+            &self.index_options,
+        ) {
+            return None;
+        }
+        // A creator may have skipped indexes, and an extension's plan can
+        // depend on the published descriptors. Plan against the actual output.
+        let context = handler::PlanContext {
+            metadata: &self.target_region_metadata,
+            index_options: &self.index_options,
+            build_type: self.reason.clone(),
+            rebuild_source: Some(handler::JsonIndexRebuildSource::Sst(&metadata, &schema)),
+            existing_indexes: &file.indexes,
+        };
+        self.indexer_builder
+            .registry
+            .plan(&context)
+            .is_current(file, &context)
+            .then_some(request_id)
     }
 
     async fn handle_stale_publication(
@@ -3440,6 +3502,7 @@ mod tests {
 
         // Create mock task.
         let task = IndexBuildTask {
+            manual_request_id: None,
             region_id,
             file,
             target_region_metadata: version_control.current().version.metadata.clone(),
@@ -3529,6 +3592,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(4);
         let (result_tx, _result_rx) = mpsc::channel::<Result<IndexBuildOutcome>>(4);
         let task = IndexBuildTask {
+            manual_request_id: None,
             region_id,
             file,
             target_region_metadata: version_control.current().version.metadata.clone(),
@@ -3644,6 +3708,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(4);
         let (result_tx, _result_rx) = mpsc::channel::<Result<IndexBuildOutcome>>(4);
         let task = IndexBuildTask {
+            manual_request_id: None,
             region_id,
             file,
             target_region_metadata: version_control.current().version.metadata.clone(),
@@ -3755,6 +3820,7 @@ mod tests {
         let builder = mock_indexer_builder(metadata.clone(), &env).await;
         let (tx, _rx) = mpsc::channel(4);
         let mut task = IndexBuildTask {
+            manual_request_id: None,
             region_id: metadata.region_id,
             file: original.clone(),
             target_region_metadata: metadata.clone(),
@@ -3864,6 +3930,7 @@ mod tests {
         Arc::make_mut(&mut builder).build_type = reason.clone();
         let (tx, _rx) = mpsc::channel(4);
         let mut task = IndexBuildTask {
+            manual_request_id: None,
             region_id: target.region_id,
             file: FileHandle::new(original.clone(), file_purger.clone()),
             source: IndexBuildSource::new(original.clone(), target.schema_version),
@@ -3960,6 +4027,7 @@ mod tests {
                 .unwrap();
             let (tx, _rx) = mpsc::channel(4);
             let mut task = IndexBuildTask {
+                manual_request_id: None,
                 region_id: metadata.region_id,
                 file: FileHandle::new(file_meta.clone(), file_purger.clone()),
                 target_region_metadata: metadata.clone(),
@@ -4093,6 +4161,7 @@ mod tests {
             }
             let (tx, _rx) = mpsc::channel(4);
             let mut task = IndexBuildTask {
+                manual_request_id: None,
                 region_id,
                 file: FileHandle::new(initial.clone(), file_purger.clone()),
                 target_region_metadata: metadata.clone(),
@@ -4385,6 +4454,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(4);
         let (result_tx, mut result_rx) = mpsc::channel::<Result<IndexBuildOutcome>>(4);
         let task = IndexBuildTask {
+            manual_request_id: None,
             region_id,
             file,
             target_region_metadata: version_control.current().version.metadata.clone(),
@@ -4558,6 +4628,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(4);
         let (result_tx, _result_rx) = mpsc::channel::<Result<IndexBuildOutcome>>(4);
         let task = IndexBuildTask {
+            manual_request_id: None,
             region_id,
             file,
             target_region_metadata: version_control.current().version.metadata.clone(),
@@ -4628,6 +4699,7 @@ mod tests {
         let file = FileHandle::new(file_meta.clone(), file_purger.clone());
 
         let task = IndexBuildTask {
+            manual_request_id: None,
             region_id,
             file,
             target_region_metadata: metadata,

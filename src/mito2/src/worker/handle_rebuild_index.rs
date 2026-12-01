@@ -128,6 +128,7 @@ impl<S> RegionWorkerLoop<S> {
         });
 
         IndexBuildTask {
+            manual_request_id: None,
             region_id: region.region_id,
             file: file.clone(),
             target_region_metadata: snapshot.metadata.clone(),
@@ -371,6 +372,7 @@ impl<S> RegionWorkerLoop<S> {
             .map(|(_, meta)| meta.file_id)
             .collect::<Vec<_>>();
         let build_type = request.build_type.clone();
+        let manual_request_id = (build_type == IndexBuildType::Manual).then(uuid::Uuid::new_v4);
         // Each task holds a sender and reports at most once, so sends never block.
         let (tx, mut rx) = mpsc::channel::<Result<IndexBuildOutcome>>(build_tasks.len());
         for (file_handle, file_meta) in build_tasks {
@@ -393,7 +395,7 @@ impl<S> RegionWorkerLoop<S> {
 
             let mut result_senders = request.result_senders.clone();
             result_senders.push(tx.clone());
-            let task = self.new_index_build_task(
+            let mut task = self.new_index_build_task(
                 &region,
                 &snapshot,
                 registry.clone(),
@@ -401,6 +403,7 @@ impl<S> RegionWorkerLoop<S> {
                 request.build_type.clone(),
                 result_senders,
             );
+            task.manual_request_id = manual_request_id;
             if is_retry {
                 self.index_build_scheduler
                     .schedule_retry(&region.version_control, task)
@@ -416,10 +419,16 @@ impl<S> RegionWorkerLoop<S> {
         // Wait for all index build tasks to finish and notify the caller.
         common_runtime::spawn_global(async move {
             let mut abort_reasons = Vec::new();
+            let mut verified_files = HashMap::new();
             // The channel closes once every task has reported or been dropped.
             while let Some(result) = rx.recv().await {
                 match result {
                     Ok(IndexBuildOutcome::Finished) => {}
+                    Ok(IndexBuildOutcome::Verified { request_id, file }) => {
+                        if Some(request_id) == manual_request_id {
+                            verified_files.insert(file.file_id, file);
+                        }
+                    }
                     Ok(IndexBuildOutcome::Aborted(reason)) => abort_reasons.push(reason),
                     Err(e) => {
                         warn!(e; "Index build task failed for region: {}", region_id);
@@ -451,6 +460,7 @@ impl<S> RegionWorkerLoop<S> {
                     &snapshot,
                     &region,
                     file,
+                    verified_files.get(&id),
                     &build_type,
                 )
                 .await
@@ -532,7 +542,13 @@ impl<S> RegionWorkerLoop<S> {
 
         let outcome = if is_current {
             self.listener.on_index_build_finish(region_file_id).await;
-            IndexBuildOutcome::Finished
+            match request.verified_request {
+                Some(request_id) => IndexBuildOutcome::Verified {
+                    request_id,
+                    file: file_meta.into(),
+                },
+                None => IndexBuildOutcome::Finished,
+            }
         } else {
             INDEX_PUBLICATION_STALE_TOTAL
                 .with_label_values(&["worker_apply"])
@@ -626,8 +642,12 @@ async fn published_indexes_are_current(
     snapshot: &IndexBuildSnapshot,
     region: &MitoRegionRef,
     file: &FileMeta,
+    verified: Option<&FileMetaRef>,
     build_type: &IndexBuildType,
 ) -> Result<bool> {
+    if verified.is_some_and(|checked| checked.as_ref() == file) {
+        return Ok(true);
+    }
     if !file.is_index_consistent_with_region(
         &snapshot.metadata.column_metadatas,
         &snapshot.index_options,
@@ -842,6 +862,24 @@ mod tests {
                 &snapshot,
                 &region,
                 &stale,
+                None,
+                &IndexBuildType::Manual
+            )
+            .await
+            .unwrap()
+        );
+
+        // A replacement generation lost a required index after the earlier check.
+        let mut replacement = stale.as_ref().clone();
+        replacement.index_version += 1;
+        replacement.indexes.clear();
+        assert!(
+            !published_indexes_are_current(
+                &registry,
+                &snapshot,
+                &region,
+                &replacement,
+                Some(&stale),
                 &IndexBuildType::Manual
             )
             .await
