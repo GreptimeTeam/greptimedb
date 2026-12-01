@@ -346,26 +346,6 @@ impl RegionMigrationManager {
         Ok(())
     }
 
-    /// Returns true if the region has been migrated.
-    fn has_migrated(
-        &self,
-        region_route: &RegionRoute,
-        task: &RegionMigrationProcedureTask,
-    ) -> Result<bool> {
-        if region_route.is_leader_downgrading() {
-            return Ok(false);
-        }
-
-        let leader_peer = region_route
-            .leader_peer
-            .as_ref()
-            .context(error::UnexpectedSnafu {
-                violated: "Region route leader peer is not found",
-            })?;
-
-        Ok(leader_peer.id == task.to_peer.id)
-    }
-
     /// Throws an error if `leader_peer` is not the `from_peer`.
     ///
     /// If `from_peer` is unknown, use the leader peer as the `from_peer`.
@@ -686,11 +666,7 @@ impl RegionMigrationManager {
                 return Ok(None);
             };
             ensure!(
-                region_route.leader_peer.as_ref().map(|peer| peer.id) != Some(task.to_peer.id)
-                    && !region_route
-                        .follower_peers
-                        .iter()
-                        .any(|peer| peer.id == task.to_peer.id),
+                !utils::hosts_replica(&region_route, task.to_peer.id),
                 error::InvalidArgumentsSnafu {
                     err_msg: "The destination already hosts a replica of the region",
                 }
@@ -721,7 +697,7 @@ impl RegionMigrationManager {
         };
 
         let region_id = task.region_id;
-        if self.has_migrated(region_route, &task)? {
+        if utils::has_migrated(region_route, task.to_peer.id)? {
             info!("Skipping region migration task: {task}");
             return error::RegionMigratedSnafu {
                 region_id,

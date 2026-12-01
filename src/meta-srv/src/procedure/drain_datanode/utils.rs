@@ -57,13 +57,10 @@ pub(crate) async fn hosts_region(
         return Ok(false);
     };
 
-    Ok(
-        region_route.leader_peer.as_ref().map(|peer| peer.id) == Some(node_id)
-            || region_route
-                .follower_peers
-                .iter()
-                .any(|peer| peer.id == node_id),
-    )
+    Ok(crate::procedure::region_migration::utils::hosts_replica(
+        region_route,
+        node_id,
+    ))
 }
 
 /// Returns an error if the drain exceeded its deadline.

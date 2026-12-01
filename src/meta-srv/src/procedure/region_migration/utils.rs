@@ -148,6 +148,14 @@ pub(crate) fn has_peer_conflict(region_route: &RegionRoute, to_peer_id: u64) -> 
         .contains(&to_peer_id)
 }
 
+pub(crate) fn hosts_replica(route: &RegionRoute, node_id: u64) -> bool {
+    route
+        .leader_peer
+        .as_ref()
+        .is_some_and(|peer| peer.id == node_id)
+        || has_peer_conflict(route, node_id)
+}
+
 fn leader_peer(region_route: &RegionRoute) -> Result<&Peer> {
     region_route
         .leader_peer
@@ -161,7 +169,7 @@ fn leader_peer(region_route: &RegionRoute) -> Result<&Peer> {
 }
 
 /// Returns true if the region has already been migrated to `to_peer`.
-fn has_migrated(region_route: &RegionRoute, to_peer_id: u64) -> Result<bool> {
+pub(crate) fn has_migrated(region_route: &RegionRoute, to_peer_id: u64) -> Result<bool> {
     if region_route.is_leader_downgrading() {
         return Ok(false);
     }
@@ -226,12 +234,7 @@ pub(crate) async fn analyze_region_follower_migration_task(
             .any(|peer| peer.id == task.from_peer.id)
         {
             result.leader_changed.push(route.region.id);
-        } else if route
-            .leader_peer
-            .as_ref()
-            .is_some_and(|peer| peer.id == task.to_peer.id)
-            || has_peer_conflict(route, task.to_peer.id)
-        {
+        } else if hosts_replica(route, task.to_peer.id) {
             result.peer_conflict.push(route.region.id);
         } else {
             result.pending.push(route.region.id);

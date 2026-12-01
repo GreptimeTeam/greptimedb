@@ -20,6 +20,7 @@ use common_procedure::{Context as ProcedureContext, Status};
 use common_telemetry::info;
 use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
+use store_api::region_engine::RegionRole;
 use store_api::storage::RegionId;
 
 use crate::error::{self, Result};
@@ -63,15 +64,12 @@ impl DrainDatanodeCursor {
         }
 
         ctx.volatile_ctx.rescan_round += 1;
-        ctx.volatile_ctx.scan = Some(
-            utils::scan::RegionScan::new(
-                &ctx.table_metadata_manager,
-                node_id,
-                ctx.persistent_ctx.parallelism,
-                ctx.persistent_ctx.parallelism * SCAN_BUFFER_FACTOR,
-            )
-            .with_followers(ctx.region_migration_manager.supports_follower_migration()),
-        );
+        ctx.volatile_ctx.scan = Some(utils::scan::RegionScan::new(
+            &ctx.table_metadata_manager,
+            node_id,
+            ctx.persistent_ctx.parallelism,
+            ctx.persistent_ctx.parallelism * SCAN_BUFFER_FACTOR,
+        ));
         ctx.volatile_ctx.follower_count = 0;
 
         Ok(())
@@ -89,7 +87,15 @@ impl DrainDatanodeCursor {
         };
         let mut next = scan
             .next_group(
-                |region_id| {
+                |region_id, role| {
+                    match role {
+                        RegionRole::Follower
+                            if !ctx.region_migration_manager.supports_follower_migration() =>
+                        {
+                            return true;
+                        }
+                        _ => {}
+                    }
                     ctx.volatile_ctx.failed_regions.contains(&region_id)
                         || ctx.region_migration_manager.tracker().contains(region_id)
                 },
