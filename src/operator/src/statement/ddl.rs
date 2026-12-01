@@ -1998,6 +1998,14 @@ impl StatementExecutor {
                         reason: format!("table {} already has partition columns", table_ref)
                     }
                 );
+                if let Some(time_index) =
+                    column_schemas.iter().find(|column| column.is_time_index())
+                {
+                    ensure_partition_columns_exclude_time_index(
+                        partition_columns,
+                        &time_index.name,
+                    )?;
+                }
                 partition_columns
                     .iter()
                     .map(|column_name| {
@@ -2663,6 +2671,7 @@ pub fn parse_partitions(
     // If partitions are not defined by user, use the timestamp column (which has to be existed) as
     // the partition column, and create only one partition.
     let partition_columns = find_partition_columns(&partitions)?;
+    ensure_partition_columns_exclude_time_index(&partition_columns, &create_table.time_index)?;
     let partition_exprs =
         find_partition_entries(create_table, &partitions, &partition_columns, query_ctx)?;
 
@@ -2684,6 +2693,7 @@ fn parse_partitions_for_logical_validation(
         .iter()
         .map(|ident| ident.value.clone())
         .collect::<Vec<_>>();
+    ensure_partition_columns_exclude_time_index(&partition_columns, &create_table.time_index)?;
 
     let column_name_and_type = partition_columns
         .iter()
@@ -2943,6 +2953,27 @@ fn validate_and_normalize_annotations(
         .map_err(handle_error)
 }
 
+/// Rejects a partition column that is the table's time index column.
+///
+/// Existing tables keep their partition rules; only new DDL is rejected.
+fn ensure_partition_columns_exclude_time_index(
+    partition_columns: &[String],
+    time_index: &str,
+) -> Result<()> {
+    for column in partition_columns {
+        ensure!(
+            column.as_str() != time_index,
+            InvalidPartitionRuleSnafu {
+                reason: format!(
+                    "partition column '{column}' is the time index column; time index cannot be used as a partition column"
+                )
+            }
+        );
+    }
+
+    Ok(())
+}
+
 fn find_partition_columns(partitions: &Option<Partitions>) -> Result<Vec<String>> {
     let columns = if let Some(partitions) = partitions {
         partitions
@@ -3012,6 +3043,9 @@ fn validate_and_collect_partition_columns<'a>(
     column_names: &[String],
     column_schemas: &'a [ColumnSchema],
 ) -> Result<Vec<&'a ColumnSchema>> {
+    if let Some(time_index) = column_schemas.iter().find(|column| column.is_time_index()) {
+        ensure_partition_columns_exclude_time_index(column_names, &time_index.name)?;
+    }
     let mut seen = HashSet::with_capacity(column_names.len());
     column_names
         .iter()
@@ -4146,17 +4180,149 @@ SELECT max(c1), min(c2) FROM schema_2.table_2;";
         assert!(err.to_string().contains("device_id"));
     }
 
+    #[test]
+    fn test_repartition_rejects_time_index_partition_column() {
+        let host = ColumnSchema::new("host", ConcreteDataType::string_datatype(), true);
+        let ts = ColumnSchema::new(
+            "ts",
+            ConcreteDataType::timestamp_millisecond_datatype(),
+            false,
+        )
+        .with_time_index(true);
+        let column_schemas = vec![host, ts];
+
+        let err = validate_and_collect_partition_columns(
+            &["host".to_string(), "ts".to_string()],
+            &column_schemas,
+        )
+        .unwrap_err();
+
+        assert_partition_on_time_index_error(&err);
+
+        let collected =
+            validate_and_collect_partition_columns(&["host".to_string()], &column_schemas).unwrap();
+        assert_eq!(collected.len(), 1);
+    }
+
     fn create_expr_from_sql(sql: &str) -> CreateTableExpr {
+        create_expr_and_partitions_from_sql(sql).0
+    }
+
+    fn create_expr_and_partitions_from_sql(sql: &str) -> (CreateTableExpr, Option<Partitions>) {
         let result =
             ParserContext::create_with_dialect(sql, &GreptimeDbDialect {}, ParseOptions::default())
                 .unwrap();
 
         match &result[0] {
-            Statement::CreateTable(create) => {
-                expr_helper::create_to_expr(create, &QueryContext::arc()).unwrap()
-            }
+            Statement::CreateTable(create) => (
+                expr_helper::create_to_expr(create, &QueryContext::arc()).unwrap(),
+                create.partitions.clone(),
+            ),
             _ => unreachable!(),
         }
+    }
+
+    fn assert_partition_on_time_index_error(err: &error::Error) {
+        assert_eq!(
+            common_error::ext::ErrorExt::status_code(err),
+            common_error::status_code::StatusCode::InvalidArguments
+        );
+        assert_eq!(
+            err.to_string(),
+            "Invalid partition rule: partition column 'ts' is the time index column; \
+             time index cannot be used as a partition column"
+        );
+    }
+
+    #[test]
+    fn test_create_table_rejects_time_index_partition_column() {
+        let (expr, partitions) = create_expr_and_partitions_from_sql(
+            r"
+CREATE TABLE metrics (
+  host STRING,
+  ts TIMESTAMP TIME INDEX,
+  cpu DOUBLE,
+  PRIMARY KEY(host)
+)
+PARTITION ON COLUMNS (ts) (
+  ts < '2024-01-01 00:00:00'
+)",
+        );
+
+        let err = parse_partitions(&expr, partitions, &QueryContext::arc()).unwrap_err();
+
+        assert_partition_on_time_index_error(&err);
+    }
+
+    #[test]
+    fn test_create_table_rejects_time_index_in_partition_columns() {
+        let (expr, partitions) = create_expr_and_partitions_from_sql(
+            r"
+CREATE TABLE metrics (
+  host STRING,
+  ts TIMESTAMP TIME INDEX,
+  cpu DOUBLE,
+  PRIMARY KEY(host)
+)
+PARTITION ON COLUMNS (host, ts) (
+  host < 'b' AND ts < '2024-01-01 00:00:00',
+  host < 'b' AND ts >= '2024-01-01 00:00:00',
+  host >= 'b'
+)",
+        );
+
+        let err = parse_partitions(&expr, partitions, &QueryContext::arc()).unwrap_err();
+
+        assert_partition_on_time_index_error(&err);
+    }
+
+    #[test]
+    fn test_create_table_allows_non_time_index_partition_column() {
+        let (expr, partitions) = create_expr_and_partitions_from_sql(
+            r"
+CREATE TABLE metrics (
+  host STRING,
+  ts TIMESTAMP TIME INDEX,
+  cpu DOUBLE,
+  PRIMARY KEY(host)
+)
+PARTITION ON COLUMNS (host) (
+  host < 'b',
+  host >= 'b'
+)",
+        );
+
+        let (_, partition_columns) =
+            parse_partitions(&expr, partitions, &QueryContext::arc()).unwrap();
+
+        assert_eq!(partition_columns, vec!["host".to_string()]);
+    }
+
+    #[test]
+    fn test_create_logical_table_rejects_time_index_partition_column() {
+        let (expr, partitions) = create_expr_and_partitions_from_sql(
+            r"
+CREATE TABLE logical_metrics (
+  host STRING,
+  ts TIMESTAMP TIME INDEX,
+  cpu DOUBLE,
+  PRIMARY KEY(host)
+)
+PARTITION ON COLUMNS (ts) (
+  ts < '2024-01-01 00:00:00'
+)
+ENGINE = metric
+WITH ('on_physical_table' = 'physical_metrics')",
+        );
+
+        let err = parse_partitions_for_logical_validation(
+            &expr,
+            partitions.as_ref().unwrap(),
+            &QueryContext::arc(),
+        )
+        .unwrap_err();
+
+        assert_partition_on_time_index_error(&err);
     }
 
     #[test]
