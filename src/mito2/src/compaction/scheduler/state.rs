@@ -33,7 +33,7 @@ use crate::compaction::compactor::{CompactionRegion, CompactionVersion};
 use crate::compaction::picker::PickerOutput;
 use crate::compaction::scheduler::CancelCompactionResult;
 use crate::compaction::scheduler::history::PickHistory;
-use crate::compaction::scheduler::local::{LocalCompaction, LocalCompactionState};
+use crate::compaction::scheduler::local::{CompactionBatch, CompactionBatchState};
 use crate::compaction::scheduler::planning::CompactionRequest;
 use crate::config::MitoConfig;
 use crate::error::{
@@ -96,13 +96,14 @@ pub(crate) enum CompactionPhase {
     Remote {
         execution: CompactionExecution,
     },
-    RemoteBatch {
-        remaining: HashMap<u64, CompactionExecution>,
-        total: usize,
-        error: Option<Arc<Error>>,
-        made_progress: bool,
-    },
-    Units(LocalCompaction),
+    Units(CompactionBatch),
+}
+
+impl CompactionPhase {
+    fn is_remote(&self) -> bool {
+        matches!(self, Self::Remote { .. })
+            || matches!(self, Self::Units(batch) if batch.has_remote_jobs())
+    }
 }
 
 /// Describes how the current compaction cycle was triggered.
@@ -213,9 +214,6 @@ impl ActiveCompaction {
             CompactionPhase::Idle | CompactionPhase::Picking { .. } => None,
             #[cfg(test)]
             CompactionPhase::Local { execution, .. } => Some(execution),
-            CompactionPhase::RemoteBatch { remaining, .. } => {
-                return remaining.contains_key(&execution.plan_id());
-            }
             CompactionPhase::Units(_) => None,
             CompactionPhase::Remote { execution } => Some(execution),
         }
@@ -223,6 +221,11 @@ impl ActiveCompaction {
     }
 
     pub(super) fn request_cancel(&mut self) -> RequestCancelResult {
+        // Remote executors have no cancellation RPC. DDL drains the whole batch;
+        // dropping a region still invalidates publication for its outstanding jobs.
+        if self.phase.is_remote() {
+            return RequestCancelResult::TooLateToCancel;
+        }
         match &mut self.phase {
             CompactionPhase::Idle => RequestCancelResult::TooLateToCancel,
             CompactionPhase::Picking { cancelled, .. } => {
@@ -236,9 +239,7 @@ impl ActiveCompaction {
             #[cfg(test)]
             CompactionPhase::Local { state, .. } => state.request_cancel(),
             CompactionPhase::Units(units) => units.request_cancel(),
-            CompactionPhase::Remote { .. } | CompactionPhase::RemoteBatch { .. } => {
-                RequestCancelResult::TooLateToCancel
-            }
+            CompactionPhase::Remote { .. } => RequestCancelResult::TooLateToCancel,
         }
     }
 
@@ -262,18 +263,11 @@ impl ActiveCompaction {
                 .into();
                 entry.phase = compaction_task::PHASE_PLANNING.into();
             }
-            CompactionPhase::Remote { .. } | CompactionPhase::RemoteBatch { .. } => {
-                if let CompactionPhase::RemoteBatch {
-                    total, remaining, ..
-                } = &self.phase
-                {
-                    entry.total_units = Some(*total as u64);
-                    entry.completed_units = Some((total - remaining.len()) as u64);
-                }
+            CompactionPhase::Remote { .. } => {
                 entry.state = compaction_task::STATE_RUNNING.into();
                 entry.phase = compaction_task::PHASE_REMOTE.into();
             }
-            CompactionPhase::Units(local) => task.local_state = Some(local.current_state()),
+            CompactionPhase::Units(batch) => task.batch_state = Some(batch.current_state()),
             #[cfg(test)]
             CompactionPhase::Local { .. } => {
                 entry.state = compaction_task::STATE_RUNNING.into();
@@ -297,16 +291,6 @@ struct CompactingFile {
 }
 
 impl CompactingFiles {
-    pub(super) fn len(&self) -> usize {
-        self.files.len()
-    }
-
-    pub(super) fn input_bytes(&self) -> u64 {
-        self.files
-            .values()
-            .fold(0u64, |bytes, lease| bytes.saturating_add(lease.file.size()))
-    }
-
     /// Reserves both merge inputs and expired files from an accepted picker result.
     pub(super) fn try_new(output: &PickerOutput) -> Option<Self> {
         Self::try_reserve(
@@ -497,10 +481,7 @@ impl CompactionStatus {
         {
             return CancelCompactionResult::NotFound;
         }
-        if matches!(
-            self.active.phase,
-            CompactionPhase::Remote { .. } | CompactionPhase::RemoteBatch { .. }
-        ) {
+        if self.active.phase.is_remote() {
             return CancelCompactionResult::Unsupported;
         }
         if self.active.task_cancel_requested {
@@ -819,7 +800,7 @@ impl CompactionState {
 pub(crate) struct CompactionTaskState {
     pub(crate) entry: CompactionTaskEntry,
     pub(crate) submitted: Instant,
-    local_state: Option<LocalCompactionState>,
+    batch_state: Option<CompactionBatchState>,
 }
 
 impl CompactionTaskState {
@@ -846,7 +827,7 @@ impl CompactionTaskState {
         .to_string();
         Self {
             submitted: Instant::now(),
-            local_state: None,
+            batch_state: None,
             entry: CompactionTaskEntry {
                 task_id: uuid::Uuid::new_v4().to_string().into(),
                 region_id,
@@ -955,8 +936,8 @@ impl CompactionTaskState {
     /// Copies cycle metadata with the reporting node and current monotonic elapsed time.
     pub(crate) fn snapshot(&self, node_id: Option<u64>) -> CompactionTaskEntry {
         let mut entry = self.entry.clone();
-        if let Some(local) = &self.local_state {
-            local.inspect(&mut entry);
+        if let Some(batch) = &self.batch_state {
+            batch.inspect(&mut entry);
         }
         entry.node_id = node_id;
         entry.elapsed_millis = self.submitted.elapsed().as_millis().min(u64::MAX as u128) as u64;

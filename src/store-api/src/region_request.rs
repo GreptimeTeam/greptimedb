@@ -63,9 +63,9 @@ use crate::mito_engine_options::{
     APPEND_MODE_KEY, AUTO_FLUSH_INTERVAL_KEY, COMPACTION_EXPERIMENTAL_OUTPUT_PARALLELISM,
     MAX_ROW_GROUP_ROW_COUNT, MAX_ROW_GROUP_ROW_COUNT_LIMIT, PRESERVE_ROW_SEQUENCE, SKIP_WAL_KEY,
     SST_FORMAT_KEY, TTL_KEY, TWCS_ACTIVE_WINDOW_L1_MERGE_TRIGGER,
-    TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM, TWCS_INACTIVE_WINDOW_L1_MERGE_TRIGGER,
-    TWCS_INACTIVE_WINDOW_TRIGGER_FILE_NUM, TWCS_MAX_OUTPUT_FILE_SIZE, TWCS_TIME_WINDOW,
-    TWCS_TRIGGER_FILE_NUM, WRITE_BUFFER_SIZE_KEY,
+    TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM, TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW,
+    TWCS_INACTIVE_WINDOW_L1_MERGE_TRIGGER, TWCS_INACTIVE_WINDOW_TRIGGER_FILE_NUM,
+    TWCS_MAX_OUTPUT_FILE_SIZE, TWCS_TIME_WINDOW, TWCS_TRIGGER_FILE_NUM, WRITE_BUFFER_SIZE_KEY,
 };
 use crate::path_utils::table_dir;
 use crate::storage::{ColumnId, RegionId};
@@ -1788,6 +1788,7 @@ impl TryFrom<&PbOption> for SetRegionOption {
             | TWCS_ACTIVE_WINDOW_L1_MERGE_TRIGGER
             | TWCS_INACTIVE_WINDOW_TRIGGER_FILE_NUM
             | TWCS_INACTIVE_WINDOW_L1_MERGE_TRIGGER
+            | TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW
             | TWCS_MAX_OUTPUT_FILE_SIZE
             | TWCS_TIME_WINDOW => Ok(Self::Twsc(key.clone(), value.clone())),
             SST_FORMAT_KEY => Ok(Self::Format(value.clone())),
@@ -1870,7 +1871,8 @@ impl From<&UnsetRegionOption> for SetRegionOption {
             UnsetRegionOption::TwcsInactiveWindowL1MergeTrigger => {
                 SetRegionOption::Twsc(unset_option.to_string(), String::new())
             }
-            UnsetRegionOption::TwcsMaxOutputFileSize => {
+            UnsetRegionOption::TwcsExperimentalMaxGroupsPerWindow
+            | UnsetRegionOption::TwcsMaxOutputFileSize => {
                 SetRegionOption::Twsc(unset_option.to_string(), String::new())
             }
             UnsetRegionOption::TwcsTimeWindow => {
@@ -1899,6 +1901,7 @@ impl TryFrom<&str> for UnsetRegionOption {
             TWCS_ACTIVE_WINDOW_L1_MERGE_TRIGGER => Ok(Self::TwcsActiveWindowL1MergeTrigger),
             TWCS_INACTIVE_WINDOW_TRIGGER_FILE_NUM => Ok(Self::TwcsInactiveWindowTriggerFileNum),
             TWCS_INACTIVE_WINDOW_L1_MERGE_TRIGGER => Ok(Self::TwcsInactiveWindowL1MergeTrigger),
+            TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW => Ok(Self::TwcsExperimentalMaxGroupsPerWindow),
             TWCS_MAX_OUTPUT_FILE_SIZE => Ok(Self::TwcsMaxOutputFileSize),
             TWCS_TIME_WINDOW => Ok(Self::TwcsTimeWindow),
             MAX_ROW_GROUP_ROW_COUNT => Ok(Self::MaxRowGroupRowCount),
@@ -1923,6 +1926,7 @@ pub enum UnsetRegionOption {
     PreserveRowSequence,
     TwcsActiveWindowL1MergeTrigger,
     CompactionOutputParallelism,
+    TwcsExperimentalMaxGroupsPerWindow,
 }
 
 impl UnsetRegionOption {
@@ -1935,6 +1939,7 @@ impl UnsetRegionOption {
             Self::TwcsActiveWindowL1MergeTrigger => TWCS_ACTIVE_WINDOW_L1_MERGE_TRIGGER,
             Self::TwcsInactiveWindowTriggerFileNum => TWCS_INACTIVE_WINDOW_TRIGGER_FILE_NUM,
             Self::TwcsInactiveWindowL1MergeTrigger => TWCS_INACTIVE_WINDOW_L1_MERGE_TRIGGER,
+            Self::TwcsExperimentalMaxGroupsPerWindow => TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW,
             Self::TwcsMaxOutputFileSize => TWCS_MAX_OUTPUT_FILE_SIZE,
             Self::TwcsTimeWindow => TWCS_TIME_WINDOW,
             Self::MaxRowGroupRowCount => MAX_ROW_GROUP_ROW_COUNT,
@@ -2603,6 +2608,7 @@ mod tests {
             "compaction.twcs.active_window.l1_merge_trigger",
             "compaction.twcs.inactive_window.trigger_file_num",
             "compaction.twcs.inactive_window.l1_merge_trigger",
+            TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW,
         ] {
             let option = PbOption {
                 key: key.to_string(),
@@ -2630,6 +2636,10 @@ mod tests {
             (
                 "compaction.twcs.inactive_window.trigger_file_num",
                 UnsetRegionOption::TwcsInactiveWindowTriggerFileNum,
+            ),
+            (
+                TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW,
+                UnsetRegionOption::TwcsExperimentalMaxGroupsPerWindow,
             ),
         ] {
             assert_eq!(expected, UnsetRegionOption::try_from(key).unwrap());

@@ -1591,6 +1591,89 @@ async fn test_compaction_unit_manifest_failure_preserves_outputs(
     );
 }
 
+#[rstest::rstest]
+#[case::rejected(ManifestWriteFailure::BeforeWrite)]
+#[case::possibly_published(ManifestWriteFailure::AfterWrite)]
+#[tokio::test]
+async fn test_remote_manifest_failure_fences_only_ambiguous_writes(
+    #[case] failure: ManifestWriteFailure,
+) {
+    use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
+
+    let armed = Arc::new(AtomicBool::new(false));
+    let inject = armed.clone();
+    let layer = object_store::layers::mock::MockLayerBuilder::default()
+        .writer_factory(Arc::new(move |path, _, inner| {
+            if path.contains("/manifest/")
+                && path.contains(".json")
+                && inject.swap(false, Ordering::SeqCst)
+            {
+                Box::new(FailingManifestWriter { inner, failure })
+            } else {
+                inner
+            }
+        }))
+        .build()
+        .unwrap();
+    let mut env = TestEnv::new().await.with_mock_layer(layer);
+    let engine = env.create_engine(Default::default()).await;
+    let region_id = RegionId::new(44, 2);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(CreateRequestBuilder::new().build()),
+        )
+        .await
+        .unwrap();
+    let region = engine.get_region(region_id).unwrap();
+    let manifest = &region.manifest_ctx;
+    let edit = || {
+        RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
+            compaction_time_window: Some(Duration::from_secs(3600)),
+            ..Default::default()
+        }))
+    };
+    let before = manifest.manifest_version().await;
+    // A stale precondition is terminal for the remote unit, not for the region.
+    // Its error would be classified as ambiguous if it came from the commit.
+    let stale = manifest
+        .update_manifest_for_remote_compaction(edit(), |_| {
+            crate::error::StaleCompactionExecutionSnafu { region_id }.fail()
+        })
+        .await
+        .unwrap_err();
+    assert!(stale.may_have_persisted_manifest_update());
+    assert!(!manifest.is_reload_pending());
+
+    armed.store(true, Ordering::SeqCst);
+    let error = manifest
+        .update_manifest_for_remote_compaction(edit(), |_| Ok(()))
+        .await
+        .unwrap_err();
+    let ambiguous = matches!(failure, ManifestWriteFailure::AfterWrite);
+    assert_eq!(ambiguous, error.may_have_persisted_manifest_update());
+    assert_eq!(ambiguous, manifest.is_reload_pending());
+    let store = {
+        let manager = manifest.manifest_manager.read().await;
+        assert!(!manager.is_conditional_publication());
+        assert_eq!(before, manager.manifest().manifest_version);
+        assert_eq!(before + 1, manager.last_version());
+        assert_eq!(ambiguous, manager.is_stopped());
+        manager.store()
+    };
+    let deltas = store.fetch_manifests(before + 1, before + 2).await.unwrap();
+    assert_eq!(usize::from(ambiguous), deltas.len());
+    if let Some((version, bytes)) = deltas.first() {
+        assert_eq!(before + 1, *version);
+        assert_eq!(edit(), RegionMetaActionList::decode(bytes).unwrap());
+    }
+    let sibling = manifest
+        .update_manifest_for_remote_compaction(edit(), |_| Ok(()))
+        .await;
+    assert_eq!(ambiguous, sibling.is_err());
+    engine.stop().await.unwrap();
+}
+
 impl Drop for UnitVisibilityGuard {
     fn drop(&mut self) {
         self.0.resume.add_permits(1);
@@ -2032,6 +2115,7 @@ async fn preview_regular_compaction(
         current_version: version.into(),
         file_purger: None,
         ttl: None,
+        remote_publication: None,
         max_parallelism: 1,
         plugins: common_base::Plugins::new(),
     };
@@ -4264,171 +4348,183 @@ async fn test_automatic_units_share_engine_capacity_and_wait_for_batch_exit(
     engine.stop().await.unwrap();
 }
 
-/// Local transport for exercising the remote scheduler API with real Parquet
-/// inputs, manifest writes and worker callbacks. Tests control callback order.
-struct RemoteMergeQueue(tokio::sync::mpsc::UnboundedSender<QueuedRemoteMerge>);
-
-struct QueuedRemoteMerge {
-    id: crate::schedule::remote_job_scheduler::JobId,
-    job: crate::schedule::remote_job_scheduler::CompactionJob,
-    notifier: Box<dyn crate::schedule::remote_job_scheduler::Notifier>,
-}
-
-#[async_trait]
-impl crate::schedule::remote_job_scheduler::RemoteJobScheduler for RemoteMergeQueue {
-    async fn schedule(
-        &self,
-        job: crate::schedule::remote_job_scheduler::RemoteJob,
-        notifier: Box<dyn crate::schedule::remote_job_scheduler::Notifier>,
-    ) -> Result<
-        crate::schedule::remote_job_scheduler::JobId,
-        crate::schedule::remote_job_scheduler::RemoteJobSchedulerError,
-    > {
-        use crate::schedule::remote_job_scheduler::{JobId, RemoteJob};
-        let RemoteJob::CompactionJob(job) = job;
-        let id = JobId::parse_str(&uuid::Uuid::new_v4().to_string()).unwrap();
-        assert!(self.0.send(QueuedRemoteMerge { id, job, notifier }).is_ok());
-        Ok(id)
-    }
-}
-
-impl QueuedRemoteMerge {
-    async fn finish(self, fail: bool) {
-        use crate::compaction::compactor::{Compactor, DefaultCompactor};
-        use crate::schedule::remote_job_scheduler::{CompactionJobResult, RemoteJobResult};
-        let job = self.job;
-        let compactor = DefaultCompactor::new_with_cancel_token(Default::default());
-        let region = &job.compaction_region;
-        let edit = if fail {
-            Err(crate::error::InvalidSchedulerStateSnafu.build())
-        } else {
-            let merged = compactor
-                .merge_ssts(region, job.picker_output)
-                .await
-                .unwrap();
-            compactor
-                .update_manifest(region, merged)
-                .await
-                .map(|(edit, _)| edit)
-        };
-        self.notifier
-            .notify(
-                RemoteJobResult::CompactionJobResult(CompactionJobResult {
-                    job_id: self.id,
-                    start_time: job.start_time,
-                    region_id: region.region_id,
-                    region_edit: edit,
-                }),
-                job.waiters,
-            )
-            .await;
-    }
-}
-
 #[tokio::test]
-async fn remote_compaction_one_hot_window() {
-    let limit = std::env::var("GREPTIMEDB_EXPERIMENTAL_REMOTE_COMPACTION_MAX_JOBS_PER_REGION")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(1)
-        .clamp(1, 4);
-    let plugins = common_base::Plugins::new();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    plugins.insert::<crate::schedule::remote_job_scheduler::RemoteJobSchedulerRef>(Arc::new(
-        RemoteMergeQueue(tx),
-    ));
-    let mut env = TestEnv::new().await;
-    let config = MitoConfig {
-        max_background_compactions: 4,
-        ..Default::default()
+async fn test_remote_twcs_publishes_second_group_before_first_fails() {
+    use common_base::Plugins;
+    use store_api::compaction_task;
+    use store_api::storage::FileId;
+    use tokio::sync::mpsc;
+    use tokio::time::timeout;
+
+    use crate::compaction::compactor::{Compactor, DefaultCompactor};
+    use crate::manifest::action::RegionEdit;
+    use crate::schedule::remote_job_scheduler::{
+        CompactionJob, CompactionJobResult, JobId, Notifier, RemoteJob, RemoteJobResult,
+        RemoteJobScheduler, RemoteJobSchedulerError, RemoteJobSchedulerRef,
     };
+
+    struct SubmittedJob {
+        id: JobId,
+        job: CompactionJob,
+        notifier: Box<dyn Notifier>,
+    }
+
+    impl SubmittedJob {
+        fn inputs(&self) -> HashSet<FileId> {
+            let [output] = self.job.picker_output.outputs.as_slice() else {
+                panic!("expected one merge group per remote job");
+            };
+            assert!(output.inputs.len() >= 2);
+            output.inputs.iter().map(|f| f.meta_ref().file_id).collect()
+        }
+
+        async fn finish(self, region_edit: crate::error::Result<RegionEdit>) {
+            let result = CompactionJobResult {
+                job_id: self.id,
+                region_id: self.job.compaction_region.region_id,
+                start_time: self.job.start_time,
+                region_edit,
+            };
+            self.notifier
+                .notify(
+                    RemoteJobResult::CompactionJobResult(result),
+                    self.job.waiters,
+                )
+                .await;
+        }
+    }
+
+    struct HoldingScheduler(mpsc::UnboundedSender<SubmittedJob>);
+
+    #[async_trait]
+    impl RemoteJobScheduler for HoldingScheduler {
+        async fn schedule(
+            &self,
+            job: RemoteJob,
+            notifier: Box<dyn Notifier>,
+        ) -> Result<JobId, RemoteJobSchedulerError> {
+            let RemoteJob::CompactionJob(job) = job;
+            let id = JobId::parse_str(&uuid::Uuid::new_v4().to_string()).unwrap();
+            self.0.send(SubmittedJob { id, job, notifier }).unwrap();
+            Ok(id)
+        }
+    }
+
+    const WAIT: Duration = Duration::from_secs(10);
+    const FAILURE: &str = "injected held job failure";
+    let (tx, mut jobs) = mpsc::unbounded_channel();
+    let plugins = Plugins::new();
+    plugins.insert::<RemoteJobSchedulerRef>(Arc::new(HoldingScheduler(tx)));
+    let mut env = TestEnv::new().await;
     let engine = env
-        .create_engine_with_plugins(config.clone(), plugins)
+        .create_engine_with_plugins(
+            MitoConfig {
+                max_background_compactions: 2,
+                min_compaction_interval: Duration::from_secs(3600),
+                ..Default::default()
+            },
+            plugins,
+        )
         .await;
-    let region_id = RegionId::new(710, 1);
+    let region_id = RegionId::new(1, 1);
     let create = CreateRequestBuilder::new()
         .insert_option("compaction.type", "twcs")
-        .insert_option("compaction.twcs.remote_compaction", "true")
         .insert_option("compaction.twcs.time_window", "1h")
-        .insert_option("compaction.twcs.active_window.trigger_file_num", "4")
-        .insert_option("compaction.twcs.active_window.l1_merge_trigger", "1000")
+        .insert_option("compaction.twcs.experimental_max_groups_per_window", "2")
+        .insert_option("compaction.twcs.remote_compaction", "true")
+        .insert_option("ttl", "forever")
         .build();
     let columns = crate::test_util::rows_schema(&create);
-    let fixture = CompactionTestRegion {
-        region_id,
-        table_dir: create.table_dir.clone(),
-        path_type: create.path_type,
-    };
     engine
         .handle_request(region_id, RegionRequest::Create(create))
         .await
         .unwrap();
-    for i in 0..4 {
-        put_and_flush(&engine, region_id, &columns, 0..i + 4).await;
+    // The default 16-input cap leaves enough L0 peers for another group in this window.
+    for ts in 0..20 {
+        put_and_flush(&engine, region_id, &columns, ts..ts + 1).await;
     }
-    let deadline = Duration::from_secs(15);
-    let first = tokio::time::timeout(deadline, rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    for i in 0..64 {
-        put_and_flush(&engine, region_id, &columns, 0..i + 8).await;
-    }
-    assert!(
-        rx.try_recv().is_err(),
-        "a second pick ran while the first was reserved"
-    );
-    first.finish(false).await;
-    let start = std::time::Instant::now();
-    let mut consumed = HashSet::new();
-    let mut peak = 0;
-    while consumed.len() < 64 {
-        let expected = limit.min((64 - consumed.len()).div_ceil(16usize));
-        let mut jobs = Vec::new();
-        for _ in 0..expected {
-            let job = tokio::time::timeout(deadline, rx.recv())
-                .await
-                .expect("insufficient remote dispatch for the single active window")
-                .unwrap();
-            for output in &job.job.picker_output.outputs {
-                assert!(
-                    !output.filter_deleted,
-                    "overlapping sibling inputs require tombstone retention"
-                );
-                for f in &output.inputs {
-                    assert!(consumed.insert(f.file_id()), "an SST was dispatched twice");
-                }
-            }
-            jobs.push(job);
-        }
-        peak = peak.max(jobs.len());
-        jobs.reverse();
-        futures::future::join_all(jobs.into_iter().map(|job| job.finish(false))).await;
-    }
-    assert_eq!(peak, limit);
-    tokio::time::timeout(deadline, async {
-        while !engine
-            .get_region(region_id)
-            .unwrap()
+    let region = engine.get_region(region_id).unwrap();
+    let live_ids = || {
+        region
             .version()
             .ssts
-            .levels()[0]
-            .files
-            .is_empty()
-        {
+            .levels()
+            .iter()
+            .flat_map(|level| level.files.keys().copied())
+            .collect::<HashSet<_>>()
+    };
+    let original = live_ids();
+    assert_eq!(20, region.version().ssts.levels()[0].files.len());
+    let request = || {
+        engine.handle_request(
+            region_id,
+            RegionRequest::Compact(RegionCompactRequest {
+                parallelism: Some(2),
+                ..Default::default()
+            }),
+        )
+    };
+    let mut caller = request();
+    let both = async { (jobs.recv().await.unwrap(), jobs.recv().await.unwrap()) };
+    let (held, mut second) = tokio::select! {
+        result = &mut caller => panic!("request returned before both jobs were submitted: {result:?}"),
+        jobs = timeout(WAIT, both) => jobs.expect("one regular pick must submit both remote jobs"),
+    };
+    let removed = second.inputs();
+    let held_inputs = held.inputs();
+    assert!(held_inputs.is_subset(&original) && held_inputs.is_disjoint(&removed));
+    let compactor = DefaultCompactor::new_with_cancel_token(Default::default());
+    let plan = std::mem::take(&mut second.job.picker_output);
+    let target = &second.job.compaction_region;
+    let merged = compactor.merge_ssts(target, plan).await.unwrap();
+    let (edit, _) = compactor.update_manifest(target, merged).await.unwrap();
+    assert!(!edit.files_to_add.is_empty());
+    let mut expected = &original - &removed;
+    expected.extend(edit.files_to_add.iter().map(|f| f.file_id));
+    second.finish(Ok(edit)).await;
+
+    // The notifier delivers a result, not an apply acknowledgement. Once the committing
+    // unit is released, only the held remote job contributes to the live phase.
+    timeout(WAIT, async {
+        loop {
+            let tasks = engine.inspect_compaction_tasks(&[]).await.unwrap();
+            if let [task] = tasks.as_slice()
+                && task.completed_units == Some(1)
+                && task.phase.as_ref() == compaction_task::PHASE_REMOTE
+            {
+                assert_eq!(Some(2), task.total_units);
+                break;
+            }
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("worker did not apply all successful remote edits");
-    eprintln!(
-        "remote hot-window limit={limit} peak={peak} inputs={} elapsed_ms={}",
-        consumed.len(),
-        start.elapsed().as_millis()
+    .expect("worker did not release the published unit independently");
+    let assert_files = || async {
+        let manifest = region.manifest_ctx.manifest().await;
+        assert_eq!(expected, manifest.files.keys().copied().collect());
+        assert_eq!(expected, live_ids());
+    };
+    assert_files().await;
+    // A separate manual caller still sees the active request, not a follow-up cycle.
+    let busy = timeout(WAIT, request()).await.unwrap().unwrap_err();
+    assert_eq!(StatusCode::RegionBusy, busy.status_code());
+    assert!(futures::poll!(&mut caller).is_pending());
+    assert!(jobs.try_recv().is_err());
+
+    let failure = crate::error::RemoteCompactionSnafu {
+        region_id,
+        job_id: Some(held.id),
+        reason: FAILURE,
+    }
+    .fail();
+    held.finish(failure).await;
+    let err = timeout(WAIT, caller).await.unwrap().unwrap_err();
+    assert!(err.output_msg().contains(FAILURE), "{err:?}");
+    assert_files().await;
+    assert_eq!(
+        (0..20).map(|ts| ts * 1000).collect::<Vec<_>>(),
+        sorted_scan_timestamps(&engine, region_id).await
     );
-    let expected = (0..71).map(|i| i * 1000).collect::<Vec<i64>>();
-    assert_eq!(sorted_scan_timestamps(&engine, region_id).await, expected);
-    let engine = env.reopen_engine(engine, config).await;
-    fixture.reopen(&engine).await;
-    assert_eq!(sorted_scan_timestamps(&engine, region_id).await, expected);
+    engine.stop().await.unwrap();
 }
