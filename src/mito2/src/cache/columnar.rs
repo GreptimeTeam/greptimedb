@@ -14,7 +14,7 @@
 
 //! Immutable Narthex reader metadata shares the decoded SST reservation.
 
-use std::any::{Any, TypeId};
+use datatypes::arrow::datatypes::SchemaRef;
 use std::sync::Arc;
 
 use snafu::IntoError;
@@ -42,7 +42,7 @@ pub(crate) struct MetadataPart {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum MetadataIdentity {
     SeriesManifest(FileId),
-    SamplesManifest(FileId),
+    SamplesManifest(crate::sst::file::RegionFileId, Arc<str>, u64),
     SeriesTrailer(MetadataPart),
     SamplesDirectory(MetadataPart),
     SeriesPage {
@@ -59,16 +59,46 @@ pub(crate) enum MetadataIdentity {
 
 pub(crate) const COLUMNAR_META: &str = "columnar_metadata";
 
-/// Identity of one immutable Narthex reader structure.
-#[derive(Debug, Clone, Hash, PartialEq, Eq)]
-pub(crate) struct DecodedKey {
-    identity: MetadataIdentity,
-    representation: TypeId,
+#[derive(Clone)]
+pub(crate) enum NarthexMetadata {
+    SeriesManifest(Arc<(Arc<series::Manifest>, SchemaRef)>),
+    SamplesManifest(Arc<samples::reader::SamplesDescriptor>),
+    SeriesTrailer(Arc<series::Trailer>),
+    SamplesDirectory(Arc<Vec<samples::Group>>),
+    SeriesPage(Arc<series::Page>),
+    SamplesPage(Arc<samples::Page>),
 }
+
+pub(crate) trait MetadataValue: Sized {
+    fn wrap(value: Arc<Self>) -> NarthexMetadata;
+    fn extract(value: NarthexMetadata) -> Arc<Self>;
+}
+
+macro_rules! metadata_value {
+    ($ty:ty, $variant:ident) => {
+        impl MetadataValue for $ty {
+            fn wrap(value: Arc<Self>) -> NarthexMetadata {
+                NarthexMetadata::$variant(value)
+            }
+            fn extract(value: NarthexMetadata) -> Arc<Self> {
+                let NarthexMetadata::$variant(value) = value else {
+                    unreachable!("metadata identity selects its value kind")
+                };
+                value
+            }
+        }
+    };
+}
+metadata_value!((Arc<series::Manifest>, SchemaRef), SeriesManifest);
+metadata_value!(samples::reader::SamplesDescriptor, SamplesManifest);
+metadata_value!(series::Trailer, SeriesTrailer);
+metadata_value!(Vec<samples::Group>, SamplesDirectory);
+metadata_value!(series::Page, SeriesPage);
+metadata_value!(samples::Page, SamplesPage);
 
 #[derive(Clone)]
 pub(crate) struct DecodedValue {
-    value: Arc<dyn Any + Send + Sync>,
+    value: NarthexMetadata,
     pub(crate) weight: u32,
 }
 /// Cache context for immutable Narthex objects.
@@ -119,6 +149,7 @@ impl MetadataCache {
 #[derive(Clone)]
 pub(crate) struct ObjectReader {
     remote: object_store::Reader,
+    refill_on_read: bool,
     refill: Option<Arc<NarthexRefill>>,
     local: Option<(FileCacheRef, IndexKey)>,
 }
@@ -172,6 +203,7 @@ impl ObjectReader {
             .context(crate::error::OpenDalSnafu)?;
         Ok(Self {
             remote,
+            refill_on_read: false,
             local,
             refill,
         })
@@ -202,7 +234,9 @@ impl ObjectReader {
         {
             return Ok(bytes);
         }
-        self.queue_refill();
+        if self.refill_on_read {
+            self.queue_refill();
+        }
         self.remote
             .fetch(ranges)
             .await
@@ -218,7 +252,9 @@ impl ObjectReader {
         {
             return Ok(bytes.pop().unwrap());
         }
-        self.queue_refill();
+        if self.refill_on_read {
+            self.queue_refill();
+        }
         self.remote.read(range).await.map(|b| b.to_bytes())
     }
 }
@@ -235,12 +271,13 @@ pub(crate) struct PartArea {
 
 impl PartArea {
     pub(crate) fn new(
-        reader: ObjectReader,
+        mut reader: ObjectReader,
         cache: Option<MetadataCache>,
         generation: FileId,
         part_id: u32,
         bounds: std::ops::Range<u64>,
     ) -> Self {
+        reader.refill_on_read = true;
         Self {
             reader,
             cache,
@@ -253,15 +290,16 @@ impl PartArea {
     pub(crate) fn prefilter(
         &self,
         block_offset: u64,
-        exprs: &smallvec::SmallVec<[String; 1]>,
+        exprs: &Arc<[datafusion::logical_expr::Expr]>,
     ) -> Option<(&CacheManagerRef, PrefilterKey)> {
         let context = self.cache.as_ref()?;
         let manager = context.memory.as_ref()?;
         manager.prefilter_result_cache.as_ref()?;
-        let mut key = PrefilterKey::new(self.generation, 0, None, 0, exprs.clone());
+        let mut key = PrefilterKey::new(self.generation, 0, None, 0, Default::default());
         key.narthex_block = Some(NarthexPrefilterBlock {
             part_id: self.part_id,
             offset: block_offset,
+            predicates: exprs.clone(),
         });
         Some((manager, key))
     }
@@ -384,7 +422,7 @@ pub(crate) async fn load<T, F>(
     loader: impl FnOnce() -> F + Clone + Send + 'static,
 ) -> Result<Arc<T>>
 where
-    T: Send + Sync + 'static,
+    T: MetadataValue + Send + Sync + 'static,
     F: Future<Output = Result<T>> + Send + 'static,
 {
     let Some(manager) = cache.and_then(|c| c.memory.as_ref()) else {
@@ -396,13 +434,10 @@ where
     ) else {
         return loader().await.map(Arc::new);
     };
-    let key = SstDecodedMetaKey::Narthex(DecodedKey {
-        identity,
-        representation: TypeId::of::<T>(),
-    });
+    let key = SstDecodedMetaKey::Narthex(identity);
     if let Some(MetaValue::Narthex(hit)) = decoded.get(&key).await {
         CACHE_HIT.with_label_values(&[COLUMNAR_META]).inc();
-        return Ok(hit.value.downcast::<T>().expect("type is part of the key"));
+        return Ok(T::extract(hit.value));
     }
     CACHE_MISS.with_label_values(&[COLUMNAR_META]).inc();
     let overhead = size_of::<SstDecodedMetaKey>() + size_of::<MetaValue>() + 2 * size_of::<usize>();
@@ -423,17 +458,17 @@ where
                 if let Ok(weight) = u32::try_from(retained)
                     && u64::from(weight) <= cache.capacity()
                 {
-                    Ok(MetaValue::Narthex(DecodedValue { value, weight }))
+                    Ok(MetaValue::Narthex(DecodedValue {
+                        value: T::wrap(value),
+                        weight,
+                    }))
                 } else {
                     Err(Uncached::Value(value))
                 }
             })
             .await;
         match result {
-            Ok(MetaValue::Narthex(entry)) => Ok(entry
-                .value
-                .downcast::<T>()
-                .expect("type is part of the key")),
+            Ok(MetaValue::Narthex(entry)) => Ok(T::extract(entry.value)),
             Ok(MetaValue::Parquet(_)) => unreachable!("Narthex key contains Parquet metadata"),
             Err(result) => match result.as_ref() {
                 Uncached::Value(value) => Ok(value.clone()),
@@ -464,13 +499,16 @@ mod tests {
         for expected in [1, 2] {
             let value = load(
                 Some(&cache),
-                MetadataIdentity::SeriesManifest(generation),
+                MetadataIdentity::SamplesDirectory(MetadataPart {
+                    generation,
+                    part_id: 0,
+                }),
                 |_| usize::MAX,
-                move || async move { Ok(expected) },
+                move || async move { Ok(Vec::<samples::Group>::with_capacity(expected)) },
             )
             .await
             .unwrap();
-            assert_eq!(*value, expected);
+            assert_eq!(value.capacity(), expected);
         }
     }
 
@@ -490,20 +528,23 @@ mod tests {
             move || async move {
                 let attempt = calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 assert_ne!(attempt, 0, "worker lost during metadata read");
-                Ok(attempt)
+                Ok(Vec::<samples::Group>::with_capacity(attempt))
             }
         };
         let read = || {
             load(
                 Some(&cache),
-                MetadataIdentity::SeriesManifest(generation),
+                MetadataIdentity::SamplesDirectory(MetadataPart {
+                    generation,
+                    part_id: 0,
+                }),
                 |_| 1,
                 loader.clone(),
             )
         };
-        assert_eq!(*read().await.unwrap(), 1);
-        assert_eq!(*read().await.unwrap(), 2);
-        assert_eq!(*read().await.unwrap(), 2);
+        assert_eq!(read().await.unwrap().capacity(), 1);
+        assert_eq!(read().await.unwrap().capacity(), 2);
+        assert_eq!(read().await.unwrap().capacity(), 2);
     }
 
     #[tokio::test]
@@ -521,12 +562,15 @@ mod tests {
             move || async move {
                 started.notify_one();
                 release.notified().await;
-                Ok(vec![1u8])
+                Ok(Vec::<samples::Group>::new())
             }
         };
         let mut first = Box::pin(load(
             Some(&cache),
-            MetadataIdentity::SeriesManifest(generation),
+            MetadataIdentity::SamplesDirectory(MetadataPart {
+                generation,
+                part_id: 0,
+            }),
             |_| 1,
             loader,
         ));
@@ -534,10 +578,13 @@ mod tests {
         started.notified().await;
         let mut second = Box::pin(load(
             Some(&cache),
-            MetadataIdentity::SeriesManifest(generation),
+            MetadataIdentity::SamplesDirectory(MetadataPart {
+                generation,
+                part_id: 0,
+            }),
             |_| 1,
             || async {
-                Err::<Vec<u8>, _>(crate::series_index::columnar::invalid(
+                Err::<Vec<samples::Group>, _>(crate::series_index::columnar::invalid(
                     "duplicate storage load",
                 ))
             },

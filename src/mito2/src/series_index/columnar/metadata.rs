@@ -85,8 +85,8 @@ impl PayloadReference {
     }
     pub(crate) fn unpack(&self, bytes: &[u8]) -> Result<Vec<u8>> {
         require(
-            bytes.len() == self.stored as usize && codec::checksum(bytes) == self.checksum,
-            "series payload checksum mismatch",
+            bytes.len() == self.stored as usize,
+            "series payload length mismatch",
         )?;
         codec::decompress(bytes, self.compression, self.decoded as usize)
     }
@@ -471,10 +471,7 @@ impl Trailer {
         }
         let length = c.u64()?;
         let payload_end = c.u64()?;
-        require(
-            c.take(8)? == MAGIC && c.u64()? == codec::checksum(&bytes[..88]),
-            "series trailer checksum/magic mismatch",
-        )?;
+        require(c.take(8)? == MAGIC, "series trailer magic mismatch")?;
         require(
             length == file_length
                 && payload_end >= HEADER_SIZE

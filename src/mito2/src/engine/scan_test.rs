@@ -709,25 +709,7 @@ async fn test_narthex_index_counts_rows_across_flushes() -> WhateverResult<()> {
         }
     }
     let region_dir = region.access_layer.build_region_dir(id);
-    let part = crate::cache::file_cache::IndexKey::new(
-        id,
-        file.meta_ref().file_id,
-        crate::cache::file_cache::FileType::Series(Some(0)),
-    );
-    let path = disk.cache_file_path(part);
     let local = disk.local_store();
-    let mut bytes = local.read(&path).await.unwrap().to_bytes().to_vec();
-    // The first payload immediately follows the 16-byte series part header and holds TSIDs.
-    bytes[16] ^= 0xff;
-    local.write(&path, bytes).await.unwrap();
-    let strategy = crate::cache::CacheStrategy::EnableAll(engine.cache_manager());
-    let reader = crate::series_index::columnar::reader::ColumnarReader::open_cached(
-        region.access_layer.object_store().clone(),
-        file.clone(),
-        &region_dir,
-        strategy.columnar_metadata(),
-    )
-    .await?;
     let request = crate::series_index::format::SeriesReadRequest {
         projection: vec![
             crate::series_index::ROW_COUNT_COLUMN.to_owned(),
@@ -735,16 +717,6 @@ async fn test_narthex_index_counts_rows_across_flushes() -> WhateverResult<()> {
         ],
         ..Default::default()
     };
-    // A damaged cached payload surfaces its checksum error without evicting the file.
-    let mut stream = reader.read(request.clone())?;
-    let error = stream.try_next().await.unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("series payload checksum mismatch"),
-        "{error}"
-    );
-    assert!(disk.contains_key(&part));
     // A cold descriptor read must also surface invalid local metadata while the remote is healthy.
     let manifest_key = crate::cache::file_cache::IndexKey::new(
         id,

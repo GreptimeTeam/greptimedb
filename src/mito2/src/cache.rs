@@ -59,7 +59,7 @@ use store_api::storage::{ColumnId, ConcreteDataType, FileId, RegionId, TimeSerie
 pub use write_cache::{WriteCacheUploadStoreWrapper, WriteCacheUploadStoreWrapperRef};
 
 use crate::cache::cache_size::parquet_meta_size;
-use crate::cache::columnar::{COLUMNAR_META, DecodedKey, DecodedValue};
+use crate::cache::columnar::{COLUMNAR_META, DecodedValue, MetadataIdentity};
 use crate::cache::file_cache::{FileType, IndexKey};
 use crate::cache::index::inverted_index::{InvertedIndexCache, InvertedIndexCacheRef};
 use crate::cache::parquet_page::ParquetPageCache;
@@ -615,6 +615,7 @@ impl From<&RowSelector> for PrefilterRowSelector {
 struct NarthexPrefilterBlock {
     part_id: u32,
     offset: u64,
+    predicates: Arc<[datafusion::logical_expr::Expr]>,
 }
 
 /// Key for a cached prefilter result.
@@ -1167,9 +1168,9 @@ fn narthex_load_workers(value: Option<&str>) -> NonZeroUsize {
         {
             return workers;
         }
-        warn!("Invalid {NARTHEX_LOAD_WORKERS_ENV}={value:?}; using the CPU-based default");
+        warn!("Invalid {NARTHEX_LOAD_WORKERS_ENV}={value:?}; using the scan I/O default");
     }
-    NonZeroUsize::new(crate::config::divide_num_cpus(2)).unwrap_or(NonZeroUsize::MIN)
+    NonZeroUsize::new(crate::config::DEFAULT_MAX_CONCURRENT_SCAN_FILES).unwrap_or(NonZeroUsize::MIN)
 }
 
 impl CacheManager {
@@ -2035,7 +2036,7 @@ enum SstDecodedMetaKey {
         file: SstMetaKey,
         policy: mem::Discriminant<PageIndexPolicy>,
     },
-    Narthex(DecodedKey),
+    Narthex(MetadataIdentity),
 }
 
 impl SstDecodedMetaKey {
@@ -2092,7 +2093,7 @@ mod tests {
 
     #[test]
     fn test_narthex_load_workers() {
-        let default = crate::config::divide_num_cpus(2).max(1);
+        let default = crate::config::DEFAULT_MAX_CONCURRENT_SCAN_FILES;
         assert_eq!(narthex_load_workers(None).get(), default);
         assert_eq!(narthex_load_workers(Some("3")).get(), 3);
         for invalid in ["0", "-1", "many", &usize::MAX.to_string()] {

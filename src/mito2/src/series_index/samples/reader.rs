@@ -49,7 +49,14 @@ use crate::series_index::samples::{
 use crate::sst::file::{FileFormat, FileHandle};
 use crate::sst::location;
 
+pub(crate) struct SamplesDescriptor {
+    manifest: Arc<Manifest>,
+    schema: SchemaRef,
+    cache_id: store_api::storage::FileId,
+}
+
 pub(crate) struct SamplesReader {
+    cache_id: store_api::storage::FileId,
     store: ObjectStore,
     manifest: Arc<Manifest>,
     schema: SchemaRef,
@@ -64,7 +71,15 @@ impl SamplesReader {
         region_dir: &str,
         cache: Option<MetadataCache>,
     ) -> Result<Self> {
-        let identity = MetadataIdentity::SamplesManifest(handle.meta_ref().file_id);
+        let file = handle.meta_ref();
+        let FileFormat::NarthexSamples(samples) = &file.format else {
+            return Err(invalid("expected Narthex samples file"));
+        };
+        let identity = MetadataIdentity::SamplesManifest(
+            handle.file_id(),
+            region_dir.into(),
+            samples.manifest_size,
+        );
         let loader_store = store.clone();
         let loader_handle = handle.clone();
         let loader_cache = cache.clone();
@@ -72,7 +87,10 @@ impl SamplesReader {
         let descriptor = metadata_cache::load(
             cache.as_ref(),
             identity,
-            |(manifest, schema): &(Arc<Manifest>, SchemaRef)| {
+            |descriptor: &SamplesDescriptor| {
+                let SamplesDescriptor {
+                    manifest, schema, ..
+                } = descriptor;
                 manifest.retained_size()
                     + 8 * std::mem::size_of::<usize>()
                     + std::mem::size_of::<datatypes::arrow::datatypes::Schema>()
@@ -90,20 +108,46 @@ impl SamplesReader {
                     loader_cache.as_ref(),
                 )
                 .await?;
-                Ok((reader.manifest, reader.schema))
+                Ok(SamplesDescriptor {
+                    manifest: reader.manifest,
+                    schema: reader.schema,
+                    cache_id: reader.cache_id,
+                })
             },
         )
         .await?;
+        require(
+            descriptor.manifest.files.len() == samples.parts.len()
+                && descriptor
+                    .manifest
+                    .files
+                    .iter()
+                    .zip(&samples.parts)
+                    .all(|(part, entry)| part.file_size == entry.file_size),
+            "sample part inventory mismatch",
+        )?;
+        require(
+            descriptor
+                .manifest
+                .files
+                .iter()
+                .try_fold(samples.manifest_size, |total, part| {
+                    total.checked_add(part.file_size)
+                })
+                == Some(file.file_size),
+            "sample artifact size mismatch",
+        )?;
         Ok(Self {
+            cache_id: descriptor.cache_id,
             store,
             handle,
             parts: Arc::new(
-                (0..descriptor.0.files.len())
+                (0..descriptor.manifest.files.len())
                     .map(|_| OnceCell::new())
                     .collect(),
             ),
-            manifest: descriptor.0.clone(),
-            schema: descriptor.1.clone(),
+            manifest: descriptor.manifest.clone(),
+            schema: descriptor.schema.clone(),
             cache,
         })
     }
@@ -204,6 +248,7 @@ impl SamplesReader {
         }
         require(total == file.file_size, "sample artifact size mismatch")?;
         Ok(Self {
+            cache_id: store_api::storage::FileId::random(),
             store,
             parts: Arc::new((0..manifest.files.len()).map(|_| OnceCell::new()).collect()),
             schema: manifest.schema(),
@@ -270,6 +315,7 @@ impl SamplesFormatReader for SamplesReader {
             .collect();
         let cache = self.cache.clone();
         let manifest = self.manifest.clone();
+        let cache_id = self.cache_id;
         let store = self.store.clone();
         let handle = self.handle.clone();
         let parts = self.parts.clone();
@@ -317,7 +363,7 @@ impl SamplesFormatReader for SamplesReader {
                 let reader = parts[part.part_id as usize].get_or_try_init(|| async {
                     ObjectReader::open(cache.as_ref(), Some(&handle), crate::cache::file_cache::FileType::Samples(Some(part.part_id)), &store, &path, part.file_size).await
                 }).await?;
-                let object = MetadataPart { generation: manifest.generation, part_id: part.part_id };
+                let object = MetadataPart { generation: cache_id, part_id: part.part_id };
                 let metadata_started = Instant::now();
                 let framing = reader.clone();
                 let descriptor = part.clone();
@@ -332,8 +378,8 @@ impl SamplesFormatReader for SamplesReader {
                     if !matches(group.root.bounds, &request, ids.as_ref()) { adjacent = false; continue; }
                     let metadata_started = Instant::now();
 
-                    let payload = PartArea::new(reader.clone(), cache.clone(), manifest.generation, part.part_id, group.start..group.payload_end);
-                    let keys = PartArea::new(reader.clone(), cache.clone(), manifest.generation, part.part_id, group.payload_end..group.key_end);
+                    let payload = PartArea::new(reader.clone(), cache.clone(), cache_id, part.part_id, group.start..group.payload_end);
+                    let keys = PartArea::new(reader.clone(), cache.clone(), cache_id, part.part_id, group.payload_end..group.key_end);
                     let root = load_metadata_page(cache.as_ref(), reader, object, &group.root, group.depth, group.areas(), &manifest).await?;
                     metrics.add_elapsed("columnar_metadata_wall", metadata_started.elapsed());
                     let (mut active, children) = match root.as_ref() { Page::Leaf(_) => (Some(root.clone()), Vec::new()), Page::Internal(children) => (None, children.clone()) };

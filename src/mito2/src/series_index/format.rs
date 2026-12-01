@@ -54,7 +54,7 @@ pub(crate) struct SeriesReadRequest {
     /// of the original DataFusion expressions, one per filter. Sorting makes conjunction
     /// order irrelevant, so positions need not correspond to `filters`. Leaving this empty
     /// for a filtered read (or providing a different count) bypasses mask caching.
-    pub(crate) filter_exprs: smallvec::SmallVec<[String; 1]>,
+    pub(crate) filter_exprs: std::sync::Arc<[datafusion::logical_expr::Expr]>,
 }
 
 pub(crate) trait FormatReader: Send + Sync {

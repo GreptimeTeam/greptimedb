@@ -21,7 +21,7 @@ mod key_pages;
 mod metadata;
 #[cfg(test)]
 pub(crate) use histogram::tests::{TestHistogram, histogram_array};
-pub(crate) use metadata::PageReference;
+pub(crate) use metadata::{Group, Page, PageReference};
 pub(crate) mod reader;
 #[cfg(test)]
 mod tests;
@@ -276,7 +276,7 @@ impl Part {
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct Manifest {
+pub(crate) struct Manifest {
     /// Resolved from the owning file, not persisted in the codec manifest.
     #[serde(skip)]
     prefix: String,

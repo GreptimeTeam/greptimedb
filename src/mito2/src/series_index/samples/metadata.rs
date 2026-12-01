@@ -579,7 +579,7 @@ impl Block {
     }
 }
 #[derive(Debug)]
-pub(super) enum Page {
+pub(crate) enum Page {
     Leaf(Vec<Block>),
     Internal(Vec<PageReference>),
 }
@@ -725,7 +725,7 @@ pub(super) fn validate_header(bytes: &[u8]) -> Result<()> {
 /// groups start at the end of the preceding root page.
 pub(super) const GROUP_BYTES: usize = 64 + 4 + 5 * 8;
 #[derive(Debug, Clone)]
-pub(super) struct Group {
+pub(crate) struct Group {
     pub start: u64,
     pub rows: u64,
     pub blocks: u64,

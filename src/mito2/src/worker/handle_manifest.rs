@@ -1301,6 +1301,9 @@ fn preload_narthex_files(
     listener: &WorkerListener,
     files: Vec<(file::RegionFileId, file::Level)>,
 ) {
+    let Some(permit) = cache.reserve_edit_preload() else {
+        return;
+    };
     let version = region.version();
     let files: Vec<_> = files
         .into_iter()
@@ -1310,7 +1313,7 @@ fn preload_narthex_files(
                 .series_indexes()
                 .get(&id.file_id())
                 .or_else(|| {
-                    version.ssts.levels()[level as usize]
+                    version.ssts.levels()[file::level_slot(level)?]
                         .files
                         .get(&id.file_id())
                 })
@@ -1320,6 +1323,7 @@ fn preload_narthex_files(
         .collect();
     if !files.is_empty() {
         cache.load_region_cache(RegionLoadCacheTask::NarthexEdit {
+            permit,
             layer: region.access_layer.clone(),
             files,
             listener: listener.clone(),

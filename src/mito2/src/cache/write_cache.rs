@@ -68,6 +68,7 @@ pub struct WriteCache {
     /// Intermediate manager for index.
     intermediate_manager: IntermediateManager,
     /// Sender for region load cache tasks.
+    edit_slots: Arc<tokio::sync::Semaphore>,
     task_sender: UnboundedSender<RegionLoadCacheTask>,
     /// Optional cache for manifest files.
     manifest_cache: Option<ManifestCache>,
@@ -78,6 +79,10 @@ pub struct WriteCache {
 pub type WriteCacheRef = Arc<WriteCache>;
 
 impl WriteCache {
+    pub(crate) fn reserve_edit_preload(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.edit_slots.clone().try_acquire_owned().ok()
+    }
+
     /// Create the cache with a `local_store` to cache files and a
     /// `object_store_manager` for all object stores.
     #[allow(clippy::too_many_arguments)]
@@ -106,6 +111,7 @@ impl WriteCache {
             file_cache,
             puffin_manager_factory,
             intermediate_manager,
+            edit_slots: Arc::new(tokio::sync::Semaphore::new(16)),
             task_sender,
             manifest_cache,
             upload_store_wrapper: None,
