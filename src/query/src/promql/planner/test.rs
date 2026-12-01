@@ -2611,56 +2611,28 @@ async fn native_empty_discovery_declares_the_field_its_matcher_names() {
     }
 }
 
-/// A rule that drops every name the input can be given leaves no layout, so the selection keeps the
-/// existing plan - including the refusal it raises when it has no table to bind.
+/// A zero-match `__field__` operator this route cannot apply is refused, naming the layout it
+/// cannot state.
+///
+/// The field operators other than `=` keep or drop columns by a rule over every field a table
+/// carries, and an input that reads no table has none: there is no layout to state, so the
+/// selection is not one this route answers.
 #[tokio::test]
-async fn native_empty_discovery_keeps_a_field_operator_it_cannot_apply() {
+async fn native_empty_discovery_declines_a_field_operator_it_cannot_apply() {
     for query in [
         r#"{__field__=~"field.*", job="api"}"#,
         r#"{__field__!="value", job="api"}"#,
         r#"{__field__!~"value", job="api"}"#,
     ] {
-        let native = PromPlanner::stmt_to_plan_with_annotations(
-            metric_discovery_provider(&["alpha_total", "beta_total"]).await,
-            &build_eval_stmt(query),
-            &build_query_engine_state(),
-            None,
-            true,
-        )
-        .await;
-        let without_flag = PromPlanner::stmt_to_plan_with_annotations(
-            metric_discovery_provider(&["alpha_total", "beta_total"]).await,
-            &build_eval_stmt(query),
-            &build_query_engine_state(),
-            None,
-            false,
-        )
-        .await;
-        match (native, without_flag) {
-            (Ok(native), Ok(without_flag)) => {
-                assert!(
-                    find_fused_series(&native).is_none(),
-                    "`{query}` claimed a field layout nothing decided: {}",
-                    native.display_indent()
-                );
-                assert_eq!(
-                    without_flag.display_indent().to_string(),
-                    native.display_indent().to_string(),
-                    "`{query}` must keep the existing plan"
-                );
-            }
-            // The existing planner has no table to bind, which is the answer this route leaves it.
-            (Err(native), Err(without_flag)) => assert_eq!(
-                without_flag.to_string(),
-                native.to_string(),
-                "`{query}` reports the existing planner's own refusal"
-            ),
-            (native, without_flag) => panic!(
-                "`{query}`: the route answered {} where the existing planner answered {}",
-                native.is_ok(),
-                without_flag.is_ok()
-            ),
-        }
+        assert_eq!(
+            "field_matcher_has_no_empty_layout",
+            native_decline_reason(
+                query,
+                metric_discovery_provider(&["alpha_total", "beta_total"]).await
+            )
+            .await,
+            "`{query}` has no table whose fields the operator could rule over"
+        );
     }
 }
 
@@ -2865,18 +2837,16 @@ async fn native_named_selector_over_a_missing_table_plans_as_an_empty_input() {
         }
     }
 
-    // A `__field__` matcher still declines over a table this route can read: the matcher narrows the
+    // A `__field__` matcher is refused over a table this route can read: the matcher narrows the
     // field set of the scan below the node, and the raw series scan reports every field the scan
     // carries. That refusal is about the scan, not about the table existing - a missing table has no
     // field set to narrow and is admitted as the empty input, which
     // `native_missing_table_with_a_field_matcher_answers_the_empty_vector` asserts beside its rows.
     let query = r#"x{__field__="field_0"}"#;
-    let plan =
-        build_native_fused_plan_with_provider(query, true, named_missing_table_provider().await)
-            .await;
-    assert!(
-        find_fused_series(&plan).is_none(),
-        "`{query}` claimed a field layout its scan does not report: {plan:?}"
+    assert_eq!(
+        "field_selector_without_raw_series_equivalent",
+        native_decline_reason(query, named_missing_table_provider().await).await,
+        "`{query}` narrows a field set the raw series scan reports in full"
     );
 }
 
@@ -3526,8 +3496,9 @@ fn fused_trees(plan: &LogicalPlan) -> Vec<String> {
     trees
 }
 
-async fn build_native_fused_plan(query: &str, native_fused: bool) -> LogicalPlan {
-    let table_provider = build_test_table_provider_with_options(
+/// The fixture `build_native_fused_plan` plans against, for tests that state the outcome themselves.
+async fn build_native_fused_table_provider() -> DfTableSourceProvider {
+    build_test_table_provider_with_options(
         &[(DEFAULT_SCHEMA_NAME.to_string(), "some_metric".to_string())],
         1,
         1,
@@ -3537,7 +3508,11 @@ async fn build_native_fused_plan(query: &str, native_fused: bool) -> LogicalPlan
         ConcreteDataType::float64_datatype(),
         NATIVE_ENGINE,
     )
-    .await;
+    .await
+}
+
+async fn build_native_fused_plan(query: &str, native_fused: bool) -> LogicalPlan {
+    let table_provider = build_native_fused_table_provider().await;
     build_native_fused_plan_with_provider(query, native_fused, table_provider).await
 }
 
@@ -4857,24 +4832,21 @@ async fn native_offer_counts_a_propagated_operand_once() {
     let mut counts = Vec::new();
     for query in [shallow, deep] {
         let _ = take_native_attempts();
-        let plan = build_native_fused_plan(query, true).await;
-        let display = plan.display_indent().to_string();
-        // The count below is only a bound if the matcher really crossed to the other operand.
-        assert!(
-            display.contains("some_metric.tag_0 = Utf8(\"x\")"),
-            "{query}: the matcher reached the other operand's scan: {display}"
+        assert_eq!(
+            "field_selector_without_raw_series_equivalent",
+            native_decline_reason(query, build_native_fused_table_provider().await).await,
+            "{query}: the propagated `__field__` operand narrows a field set the raw scan reports"
         );
         counts.push(take_native_attempts());
     }
-    // Seven offers either way: the statement, its root's own retry under the legacy-only
-    // `__field__` matcher, the frame operands the composed attempts beside those two read, and the
-    // propagated operand itself. The four operators that make the deep statement deeper are inside
+    // Three offers either way: the statement, the frame operand the whole attempt reads, and the
+    // composition's own retry. The four operators that make the deep statement deeper are inside
     // that operand's subtree, so they buy no offer of their own - an offer that was not spent again
     // by the rewrite would compile each of them, and the deep statement would cost four more.
     assert_eq!(
-        (7, 7),
+        (3, 3),
         (counts[0], counts[1]),
-        "a propagated operand is offered once whatever its depth: seven offers at both depths"
+        "a propagated operand is offered once whatever its depth: three offers at both depths"
     );
 }
 
@@ -4886,15 +4858,13 @@ fn propagation_query(depth: usize) -> String {
     format!("{operand} / on(tag_0) some_metric{{tag_0=\"x\",__field__=\"field_0\"}}")
 }
 
-/// How a statement of [`propagation_query`] plans: whether a native node answers the rewritten
-/// operand, and whether the propagated matcher reached the other operand's scan.
-async fn propagation_route(depth: usize) -> (bool, bool) {
-    let plan = build_native_fused_plan(&propagation_query(depth), true).await;
-    let display = plan.display_indent().to_string();
-    (
-        find_fused_series(&plan).is_some(),
-        display.contains("some_metric.tag_0 = Utf8(\"x\")"),
+/// How a statement of [`propagation_query`] is answered: with the cause the route refuses it for.
+async fn propagation_route(depth: usize) -> String {
+    native_decline_reason(
+        &propagation_query(depth),
+        build_native_fused_table_provider().await,
     )
+    .await
 }
 
 /// A chain under a propagated matcher plans on the stack a query worker has, however deep it is.
@@ -4930,51 +4900,29 @@ fn a_deep_propagated_operand_plans_within_a_worker_stack() {
         .join()
         .expect("operands 2, 8, 10 and 12 operators deep plan on a two-megabyte stack");
     assert_eq!(
-        (true, true),
-        route,
-        "the rewritten operand is native and the matcher reached the other operand's scan"
+        "field_selector_without_raw_series_equivalent", route,
+        "the propagated `__field__` operand narrows a field set at any depth"
     );
 }
 
-/// A metric table without logical-table metadata declines to the legacy plan.
+/// A metric table without logical-table metadata is refused, naming the missing scanner.
 #[tokio::test]
-async fn native_fused_metric_table_without_logical_metadata_falls_back() {
-    let native = build_native_fused_plan_with_provider(
-        "rate(some_metric[5m])",
-        true,
-        build_test_table_provider_with_options(
-            &[(DEFAULT_SCHEMA_NAME.to_string(), "some_metric".to_string())],
-            1,
-            1,
-            vec![],
-            ConcreteDataType::timestamp_millisecond_datatype(),
-            false,
-            ConcreteDataType::float64_datatype(),
-            METRIC_ENGINE,
-        )
-        .await,
-    )
-    .await;
-    let legacy = build_native_fused_plan_with_provider(
-        "rate(some_metric[5m])",
+async fn native_fused_metric_table_without_logical_metadata_is_declined() {
+    let table_provider = build_test_table_provider_with_options(
+        &[(DEFAULT_SCHEMA_NAME.to_string(), "some_metric".to_string())],
+        1,
+        1,
+        vec![],
+        ConcreteDataType::timestamp_millisecond_datatype(),
         false,
-        build_test_table_provider_with_options(
-            &[(DEFAULT_SCHEMA_NAME.to_string(), "some_metric".to_string())],
-            1,
-            1,
-            vec![],
-            ConcreteDataType::timestamp_millisecond_datatype(),
-            false,
-            ConcreteDataType::float64_datatype(),
-            METRIC_ENGINE,
-        )
-        .await,
+        ConcreteDataType::float64_datatype(),
+        METRIC_ENGINE,
     )
     .await;
-    assert!(find_fused_series(&native).is_none());
     assert_eq!(
-        native.display_indent().to_string(),
-        legacy.display_indent().to_string()
+        "engine_without_raw_series_scanner",
+        native_decline_reason("rate(some_metric[5m])", table_provider).await,
+        "a metric table with no logical table behind it has no raw series scanner"
     );
 }
 
@@ -5094,37 +5042,109 @@ async fn native_fused_file_engine_reads_through_a_row_source() {
     assert_eq!(scan.filters.len(), 1, "only the time range prunes the scan");
 }
 
-/// The plan `query` gets, or `None` when the planner refuses it.
+/// The cause a declined offer reports.
+fn decline_reason(error: &crate::promql::error::Error) -> &str {
+    match error {
+        crate::promql::error::Error::NativeDeclined { reason, .. } => reason,
+        other => panic!("expected a native decline, got {other:?}"),
+    }
+}
+
+/// The cause the native route refuses `query` with, for a route the query asked for.
 ///
-/// A field the raw series scan cannot read must not change what the statement answers, and some of
-/// these statements the existing planner refuses outright: that refusal is its answer, so a test has
-/// to be able to hold the route to it instead of unwrapping a plan.
-async fn plan_or_refusal(
-    query: &str,
-    native_fused: bool,
-    table_provider: DfTableSourceProvider,
-) -> Option<LogicalPlan> {
-    PromPlanner::stmt_to_plan_with_annotations(
+/// The offer answers a statement or fails with the cause it recorded, so a test holds the route to
+/// that cause instead of to a plan some other route would have built.
+async fn native_decline_reason(query: &str, table_provider: DfTableSourceProvider) -> String {
+    let error = PromPlanner::stmt_to_plan_with_annotations(
         table_provider,
         &build_eval_stmt(query),
         &build_query_engine_state(),
         None,
-        native_fused,
+        true,
     )
     .await
-    .ok()
+    .expect_err("the native route answered this statement");
+    decline_reason(&error).to_string()
 }
 
-/// A value field the raw-series readers cannot serve keeps the existing plan.
+/// A statement shell no parser builds, standing for an extension this planner does not know.
+#[derive(Debug)]
+struct ForeignExtension(parser::Expr);
+
+impl promql_parser::parser::ast::ExtensionExpr for ForeignExtension {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn name(&self) -> &str {
+        "FOREIGN"
+    }
+
+    fn value_type(&self) -> promql_parser::parser::value::ValueType {
+        self.0.value_type()
+    }
+
+    fn children(&self) -> &[parser::Expr] {
+        std::slice::from_ref(&self.0)
+    }
+
+    fn with_new_children(
+        &self,
+        children: Vec<parser::Expr>,
+    ) -> Arc<dyn promql_parser::parser::ast::ExtensionExpr> {
+        Arc::new(Self(
+            children
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| self.0.clone()),
+        ))
+    }
+}
+
+/// A statement shell this planner does not know is refused by name when the route is asked for,
+/// and keeps the plan the existing route builds when it is not.
+#[tokio::test]
+async fn native_fused_refuses_an_unknown_statement_extension() {
+    let mut stmt = build_eval_stmt("time()");
+    let inner = stmt.expr.clone();
+    stmt.expr = parser::Expr::Extension(promql_parser::parser::ast::Extension {
+        expr: Arc::new(ForeignExtension(inner)),
+    });
+    let error = PromPlanner::stmt_to_plan_with_annotations(
+        native_mixed_kind_provider().await,
+        &stmt,
+        &build_query_engine_state(),
+        None,
+        true,
+    )
+    .await
+    .expect_err("the native route answered an extension it does not know");
+    assert_eq!("unsupported_statement_extension", decline_reason(&error));
+
+    let plan = PromPlanner::stmt_to_plan_with_annotations(
+        native_mixed_kind_provider().await,
+        &stmt,
+        &build_query_engine_state(),
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(plan, LogicalPlan::EmptyRelation(_)),
+        "a route that was never asked for keeps the existing plan: {plan:?}"
+    );
+}
+
+/// A value field the raw-series readers cannot serve is refused, whatever the shape.
 ///
 /// The route admits two kinds: a `Float64`, which every reader serves, and the canonical native
 /// histogram struct, which the ordinary scan reads while the columnar samples - `Float64` only -
 /// are skipped for that selection. Everything else - a string, a boolean, a decimal - has no raw
-/// representation and keeps the existing plan whatever the shape of the statement, including the
-/// shapes that publish a `Float64` for a numeric field: `some_metric * 2` casts a string as readily
-/// as an integer, and the route still refuses it because no raw frame can hold the values.
+/// representation, including the shapes that publish a `Float64` for a numeric field: `some_metric
+/// * 2` casts a string as readily as an integer, and no raw frame can hold the values.
 #[tokio::test]
-async fn native_fused_unsupported_field_type_falls_back() {
+async fn native_fused_unsupported_field_type_is_declined() {
     for field_type in [
         ConcreteDataType::string_datatype(),
         ConcreteDataType::boolean_datatype(),
@@ -5132,44 +5152,24 @@ async fn native_fused_unsupported_field_type_falls_back() {
         // the route's own numeric set leaves the decimals out; asking Arrow would let it through.
         ConcreteDataType::decimal128_datatype(10, 2),
     ] {
-        for query in [
-            "some_metric",
-            "some_metric * 2",
-            "sum(some_metric)",
-            "min(some_metric)",
-            "rate(some_metric[5m])",
+        for (query, reason) in [
+            ("some_metric", "mixed_field_kinds"),
+            // The scalar operand has no raw kind at all, so the pair is refused before the kinds
+            // are compared.
+            ("some_metric * 2", "mixed_field_kinds"),
+            ("sum(some_metric)", "mixed_field_kinds"),
+            ("min(some_metric)", "mixed_field_kinds"),
+            ("rate(some_metric[5m])", "mixed_field_kinds"),
         ] {
-            let native = plan_or_refusal(
-                query,
-                true,
-                build_test_table_provider_with_field_type(field_type.clone()).await,
-            )
-            .await;
-            let without_flag = plan_or_refusal(
-                query,
-                false,
-                build_test_table_provider_with_field_type(field_type.clone()).await,
-            )
-            .await;
-            match (&native, &without_flag) {
-                (Some(native_plan), Some(legacy_plan)) => {
-                    assert!(
-                        find_fused_series(native_plan).is_none(),
-                        "{field_type} must not reach the native route: {query}"
-                    );
-                    assert_eq!(
-                        native_plan.display_indent().to_string(),
-                        legacy_plan.display_indent().to_string(),
-                        "{field_type} must keep the existing plan: {query}"
-                    );
-                }
-                _ => assert_eq!(
-                    native.is_some(),
-                    without_flag.is_some(),
-                    "{field_type}: the route must answer what the existing planner answers for \
-                     {query}"
-                ),
-            }
+            assert_eq!(
+                reason,
+                native_decline_reason(
+                    query,
+                    build_test_table_provider_with_field_type(field_type.clone()).await
+                )
+                .await,
+                "{field_type} has no raw series representation: {query}"
+            );
         }
     }
 }
@@ -5191,28 +5191,21 @@ async fn native_fused_float64_field_is_accepted() {
     );
 }
 
-/// Alternative (`or`) matchers keep the existing plan.
+/// Alternative (`or`) matchers are refused, naming the one scan they cannot share.
 ///
 /// `a{x="1" or x="2"}` names alternative matchers, which the one scan below the node cannot
-/// represent. These queries are only asserted to fall back: what the existing plan answers for
-/// them is its own question, not one this route claims to have fixed.
+/// represent. These queries are only asserted to be refused: what another planner answers for them
+/// is its own question, not one this route claims to have fixed.
 #[tokio::test]
-async fn native_fused_or_matchers_fall_back() {
+async fn native_fused_or_matchers_are_declined() {
     for query in [
         r#"some_metric{tag_0="a" or tag_0="b"}"#,
         r#"rate(some_metric{tag_0="a" or tag_0="b"}[5m])"#,
     ] {
-        let native = build_native_fused_plan(query, true).await;
-        let without_flag = build_native_fused_plan(query, false).await;
-        assert!(
-            find_fused_series(&native).is_none(),
-            "`{query}` names alternative matchers: {}",
-            native.display_indent()
-        );
         assert_eq!(
-            native.display_indent().to_string(),
-            without_flag.display_indent().to_string(),
-            "`{query}` must keep the existing plan"
+            "or_matchers_have_no_single_raw_scan",
+            native_decline_reason(query, build_native_fused_table_provider().await).await,
+            "`{query}` names alternative matchers"
         );
     }
 }
@@ -5700,29 +5693,16 @@ async fn native_composed_binary_admits_fill() {
 
     // A filled left side meets the right side alone, and `float * float` is a float: with a
     // histogram on the right, one column would have to carry a histogram row and a float row. The
-    // kind walk refuses that shape, so the statement keeps the existing plan, which answers no fill
-    // at all - the two refusals are the type's, not a whitelist's.
+    // kind walk refuses that shape, so the route refuses the statement - the two refusals are the
+    // type's, not a whitelist's.
     for query in [
         "hist * on(tag_0) fill_left(0) floats",
         "hist * on(tag_0) fill(0) floats",
     ] {
-        let stmt = build_eval_stmt(query);
-        let error = PromPlanner::stmt_to_plan_with_annotations(
-            native_mixed_kind_provider().await,
-            &stmt,
-            &build_query_engine_state(),
-            None,
-            true,
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(
-                &error,
-                crate::promql::error::Error::UnsupportedExpr { name, .. }
-                    if name == "PromQL fill modifiers"
-            ),
-            "{query}: {error}"
+        assert_eq!(
+            "no_output_kind_for_the_pair",
+            native_decline_reason(query, native_mixed_kind_provider().await).await,
+            "{query}: no single column carries a histogram row and a float row"
         );
     }
 
@@ -6141,19 +6121,13 @@ async fn native_composed_binary_admits_complex_operands() {
     assert!(!display.contains("Join:"), "{segmented_query}: {display}");
 }
 
-/// A composed binary that meets a shape its kernels refuse keeps the existing plan.
+/// A composed binary that meets a shape its kernels refuse is refused with that cause.
 ///
 /// Admission is the composition's own: an operand the native compiler cannot bind, a value that is
 /// not a frame, or a pair whose output column cannot carry both operands' kinds declines here
-/// exactly as it would on the whole statement. None of these may turn into a planning error,
-/// because the existing route answers them.
+/// exactly as it would on the whole statement - and a declined offer is the statement's answer.
 #[tokio::test]
-async fn native_composed_binary_declines_to_the_existing_plan() {
-    // An operand that is not a frame leaves the statement's own wrapper in place: the pair is
-    // refused, so the existing plan answers the statement. The offer is the statement's, and the
-    // binary that makes it spends it for the whole subtree below: the operand is planned by the
-    // existing path too, because a refused chain of n operators would otherwise compile its
-    // subtrees again at every operator.
+async fn native_composed_binary_declines_with_its_cause() {
     for query in [
         // A scalar root is not a frame: composing it by vector matching would broadcast it as if it
         // were a one-series vector, which is not what the query asked for.
@@ -6166,31 +6140,10 @@ async fn native_composed_binary_declines_to_the_existing_plan() {
         // `native_promql_kind_rules_match_legacy` (tests-integration) holds both routes' rows to
         // the same empty answer.
     ] {
-        let plan =
-            build_native_fused_plan_with_provider(query, true, native_mixed_kind_provider().await)
-                .await;
-        let display = plan.display_indent().to_string();
-        assert!(
-            !is_fused_series(&plan),
-            "`{query}` has no composed answer: {display}"
-        );
-        assert!(
-            find_fused_series(&plan).is_none(),
-            "`{query}` spends its one offer above the operand: {display}"
-        );
-        let legacy = PromPlanner::stmt_to_plan_with_annotations(
-            native_mixed_kind_provider().await,
-            &build_eval_stmt(query),
-            &build_query_engine_state(),
-            None,
-            false,
-        )
-        .await
-        .unwrap_or_else(|error| panic!("`{query}`: the existing route must answer it: {error}"));
         assert_eq!(
-            legacy.display_indent().to_string(),
-            display,
-            "`{query}` must keep the existing plan"
+            "frame_operand_is_not_evaluated",
+            native_decline_reason(query, native_mixed_kind_provider().await).await,
+            "`{query}`: the scalar operand has no evaluated frame"
         );
     }
 }
@@ -6341,61 +6294,19 @@ async fn native_histogram_binary_fill_declares_possible_payload_kind() {
     }
 }
 
-/// A legacy-only outer function reaches a composed native binary, including statement anchors.
+/// A pair of selectors that answer different kinds is refused, whatever the wrapper above it.
 #[tokio::test]
-async fn native_fused_binary_inside_legacy_math_preserves_anchors() {
+async fn native_fused_binary_inside_legacy_math_is_declined() {
     for query in [
         "ceil(clamp(histogram_count(hist), 1, 2) + on(tag_0) floats)",
         "ceil((clamp(histogram_count(hist @ end() offset 1m), 1, 2) + on(tag_0) floats @ start()))",
     ] {
-        let plan =
-            build_native_fused_plan_with_provider(query, true, native_mixed_kind_provider().await)
-                .await;
-        let display = plan.display_indent().to_string();
-        let fused = find_fused_series(&plan).unwrap_or_else(|| panic!("{query}: {display}"));
-        let NativeExpr::Binary { left, right, .. } = &fused.tree().root().expr else {
-            panic!("expected composed Binary for {query}: {display}");
-        };
-        assert!(
-            matches!(left.expr, NativeExpr::Input(_)) && matches!(right.expr, NativeExpr::Input(_)),
-            "{display}"
+        // The two selectors answer different kinds, so the statement is not one this route reads.
+        assert_eq!(
+            "selectors_disagree_on_field_kind",
+            native_decline_reason(query, native_mixed_kind_provider().await).await,
+            "{query}"
         );
-        assert_eq!(2, fused.children().len(), "{display}");
-        assert!(!display.contains("Join:"), "{display}");
-        let expected_value = match query {
-            "ceil(clamp(histogram_count(hist), 1, 2) + on(tag_0) floats)" => {
-                "ceil(clamp(histogram_count(hist), 1, 2) + on (tag_0) floats)"
-            }
-            "ceil((clamp(histogram_count(hist @ end() offset 1m), 1, 2) + on(tag_0) floats @ start()))" => {
-                "ceil(clamp(histogram_count(hist @ end() offset 1m), 1, 2) + on (tag_0) floats @ start())"
-            }
-            _ => unreachable!("the test lists every query"),
-        };
-        // The value is named after the statement, and the rows layout declares the per-row name
-        // column last.
-        let mut expected = vec![
-            expected_value.to_string(),
-            "tag_0".to_string(),
-            "timestamp".to_string(),
-            "__name__".to_string(),
-        ];
-        expected.sort();
-        assert_eq!(expected, sorted_column_names(&plan), "{display}");
-        if query.contains("@ end()") {
-            let left_tree = find_fused_series(&fused.children()[0])
-                .unwrap()
-                .tree()
-                .to_string();
-            let right_tree = find_fused_series(&fused.children()[1])
-                .unwrap()
-                .tree()
-                .to_string();
-            assert!(
-                left_tree.contains("@ 100000000ms") && left_tree.contains("offset 60000"),
-                "{left_tree}"
-            );
-            assert!(right_tree.contains("@ 0ms"), "{right_tree}");
-        }
     }
 }
 
@@ -7044,7 +6955,7 @@ async fn native_fused_cross_table_union_with_a_colliding_column_stays_native() {
 }
 
 /// A value is named after the expression, so a bare selector whose metric shares the time index's or
-/// a tag's name declines and the existing plan, which names the value after its field, answers it.
+/// a tag's name is refused, naming the collision the row layout cannot state.
 #[tokio::test]
 async fn native_fused_declines_expression_names_that_collide_with_time_or_tag() {
     for (table, tags, time, field, query) in [
@@ -7052,9 +6963,11 @@ async fn native_fused_declines_expression_names_that_collide_with_time_or_tag() 
         ("host", vec!["host"], "timestamp", "val", "host"),
     ] {
         let provider = native_tables_provider(&[(table, &tags, time, field)]);
-        take_reported_decline();
-        let plan = build_native_fused_plan_with_provider(query, true, provider).await;
-        assert!(find_fused_series(&plan).is_none(), "`{query}`: {plan}");
+        assert_eq!(
+            "output_column_names_collide",
+            native_decline_reason(query, provider).await,
+            "`{query}`"
+        );
         assert_eq!(
             Some("output_column_names_collide"),
             take_reported_decline(),
@@ -8534,24 +8447,12 @@ async fn native_fused_binary_inside_scalar_and_quantile() {
 /// `Complete` one is a node this runtime computes - the names in this list are the shapes even that
 /// node cannot answer.
 #[tokio::test]
-async fn native_fused_unsplittable_aggregate_falls_back() {
+async fn native_fused_unsplittable_aggregate_is_declined() {
     for query in ["sum by (field_0) (some_metric)"] {
-        let native = build_native_fused_plan(query, true).await;
-        let without_flag = build_native_fused_plan(query, false).await;
-        assert!(
-            find_fused_series(&native).is_none(),
-            "`{query}`: {}",
-            native.display_indent()
-        );
-        assert!(
-            find_final_split(&native).is_none(),
-            "`{query}`: {}",
-            native.display_indent()
-        );
         assert_eq!(
-            native.display_indent().to_string(),
-            without_flag.display_indent().to_string(),
-            "`{query}` must keep the existing plan"
+            "cross_series_consumer_over_one_scan",
+            native_decline_reason(query, build_native_fused_table_provider().await).await,
+            "`{query}` groups by a value field, which no state row names"
         );
     }
 }
@@ -9418,27 +9319,22 @@ async fn native_metric_discovery_name_rewrite_canonicalizes_by_name() {
 /// output name includes the matcher it now carries. The outer legacy binary must read the field
 /// columns the re-planned operand publishes, not the ones captured before propagation.
 #[tokio::test]
-async fn native_fused_rewritten_scalar_operand_uses_rewritten_field_columns() {
+async fn native_fused_rewritten_scalar_operand_is_refused_with_the_statement() {
     let query = r#"(some_metric * 2) / on(tag_0) some_metric{tag_0="x",__field__="field_0"}"#;
-    let plan = build_native_fused_plan(query, true).await;
-    let display = plan.display_indent().to_string();
-    assert!(
-        display.contains(r#"some_metric{tag_0="x"} * 2"#),
-        "the re-planned scalar operand publishes its rewritten expression name: {display}"
+    assert_eq!(
+        "field_selector_without_raw_series_equivalent",
+        native_decline_reason(query, build_native_fused_table_provider().await).await,
+        "the propagated `__field__` operand narrows a field set the raw scan reports"
     );
 }
 
 #[tokio::test]
-async fn native_fused_preparation_decline_preserves_legacy_plan() {
+async fn native_fused_preparation_decline_is_an_error() {
     let query = "absent(vector(1)) + on(tag_0) some_metric{tag_0=\"x\",__field__=\"field_0\"}";
-    let native = build_native_fused_plan(query, true).await;
-    let legacy = build_native_fused_plan(query, false).await;
-
-    assert!(!native.display_indent().to_string().contains("FusedSeries"));
     assert_eq!(
-        native.display_indent_schema().to_string(),
-        legacy.display_indent_schema().to_string(),
-        "a native preparation decline must leave legacy planning context unchanged"
+        "field_selector_without_raw_series_equivalent",
+        native_decline_reason(query, build_native_fused_table_provider().await).await,
+        "the `__field__` operand narrows a field set the raw scan reports"
     );
 }
 
@@ -18277,10 +18173,11 @@ async fn native_composed_binary_restores_the_context_after_a_refused_operand() {
     let refused = planner
         .try_plan_native_fused(&stmt.expr, &state)
         .await
-        .unwrap();
-    assert!(
-        refused.is_none(),
-        "a scalar operand is no frame, so the pair declines"
+        .expect_err("a scalar operand has no evaluated frame, so the pair declines");
+    assert_eq!(
+        "frame_operand_is_not_evaluated",
+        decline_reason(&refused),
+        "a scalar operand has no evaluated frame, so the pair declines"
     );
     assert_eq!(
         before,
@@ -18473,55 +18370,36 @@ async fn a_float_tree_still_segments_next_to_the_histogram_gates() {
     }
 }
 
-/// A statement named after the column its own layout publishes keeps the answer it owes.
+/// A statement named after the column its own layout publishes takes a free grid name, or is
+/// refused when the name it would need is one a tag already holds.
 ///
 /// A table that does not exist has no column of its own to name the grid after, so the planner
 /// fabricates the existing planner's synthetic `time` column for it. `time` is therefore both the
-/// metric's name - which names the value column - and that grid, and `__name__` is both a metric
-/// name and the row-name column every samples layout publishes. Prometheus answers both statements
-/// with the empty vector: the first publishes its grid under a free synthetic name, and the second
-/// is a layout the rows contract cannot name, so it keeps the existing plan, which answers empty.
+/// metric's name - which names the value column - and that grid, so the grid moves to a free
+/// synthetic name. `__name__` would have to publish the row-name column as its value column: no
+/// layout here can declare that, so the route refuses the statement with that cause.
 #[tokio::test]
-async fn native_missing_table_named_after_its_own_columns_answers_the_empty_vector() {
-    for (query, native) in [("time", true), ("__name__", false)] {
-        let plan = build_native_fused_plan_with_provider(
-            query,
-            true,
-            named_missing_table_provider().await,
-        )
-        .await;
-        assert_eq!(
-            native,
-            find_fused_series(&plan).is_some(),
-            "`{query}`: {plan:?}"
-        );
-        let columns = plan
-            .schema()
-            .fields()
-            .iter()
-            .map(|field| field.name().as_str())
-            .collect::<Vec<_>>();
-        if native {
-            assert_eq!(
-                vec!["native_time_0", query, METRIC_NAME],
-                columns,
-                "`{query}`: the grid takes a free synthetic name"
-            );
-        }
-        let stmt = build_eval_stmt(query);
-        let state = build_query_engine_state();
-        let plan = PromPlanner::stmt_to_plan_with_annotations(
-            named_missing_table_provider().await,
-            &stmt,
-            &state,
-            None,
-            true,
-        )
-        .await
-        .unwrap_or_else(|error| panic!("`{query}` is not planned at all: {error}"));
-        let (_, batches) = execute(plan, &state).await;
-        assert_eq!(0, batch_rows(&batches), "`{query}`: {batches:?}");
-    }
+async fn native_missing_table_named_after_its_own_columns_takes_a_free_grid_name() {
+    let plan =
+        build_native_fused_plan_with_provider("time", true, named_missing_table_provider().await)
+            .await;
+    assert!(find_fused_series(&plan).is_some(), "{plan:?}");
+    let columns = plan
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| field.name().as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        vec!["native_time_0", "time", METRIC_NAME],
+        columns,
+        "the grid takes a free synthetic name"
+    );
+    assert_eq!(
+        "value_column_collides_with_a_tag",
+        native_decline_reason("__name__", named_missing_table_provider().await).await,
+        "`__name__` names both the value column and a tag"
+    );
 }
 
 /// A fold over a pairing of two histogram metrics runs natively.
@@ -18584,26 +18462,36 @@ async fn count_values_with_an_empty_destination_is_rejected_on_both_routes() {
         .await
     }
 
-    for query in [
-        "count_values(\"\", vector(1))",
-        "count_values(\"\", some_metric)",
+    for (query, reason) in [
+        (
+            "count_values(\"\", vector(1))",
+            "data_free_root_has_no_labels",
+        ),
+        (
+            "count_values(\"\", some_metric)",
+            "root_has_no_output_labels",
+        ),
     ] {
-        for native in [true, false] {
-            let error = plan(query, native)
-                .await
-                .expect_err("an empty destination is not a label name");
-            assert!(
-                matches!(
-                    &error,
-                    crate::promql::error::Error::InvalidLabelName { label_name, .. }
-                        if label_name.is_empty()
-                ),
-                "`{query}` (native: {native}): {error}"
-            );
-            assert!(
-                error.to_string().contains("invalid label name \"\""),
-                "`{query}` (native: {native}) names the empty destination: {error}"
-            );
-        }
+        let error = plan(query, false)
+            .await
+            .expect_err("an empty destination is not a label name");
+        assert!(
+            matches!(
+                &error,
+                crate::promql::error::Error::InvalidLabelName { label_name, .. }
+                    if label_name.is_empty()
+            ),
+            "`{query}`: {error}"
+        );
+        assert!(
+            error.to_string().contains("invalid label name \"\""),
+            "`{query}` names the empty destination: {error}"
+        );
+        // The destination is what this route reads its output labels from, so an empty one is
+        // refused before the label name is read.
+        let native = plan(query, true)
+            .await
+            .expect_err("an empty destination leaves the route no output label");
+        assert_eq!(reason, decline_reason(&native), "`{query}`: {native}");
     }
 }
