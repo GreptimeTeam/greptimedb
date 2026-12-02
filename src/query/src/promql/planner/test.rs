@@ -4266,6 +4266,53 @@ async fn native_fused_reads_a_non_millisecond_time_index() {
     }
 }
 
+/// A native histogram read without a window keeps every sample's own time, so a time index finer
+/// than milliseconds is admitted: no window retains a histogram sample at the time it was read.
+#[tokio::test]
+async fn native_fused_instant_histogram_over_a_microsecond_time_index_is_admitted() {
+    let table_provider = build_test_table_provider_with_options(
+        &[(DEFAULT_SCHEMA_NAME.to_string(), "some_metric".to_string())],
+        1,
+        1,
+        vec![],
+        ConcreteDataType::timestamp_microsecond_datatype(),
+        false,
+        native_histogram_value_type().clone(),
+        MITO_ENGINE,
+    )
+    .await;
+    let native =
+        build_native_fused_plan_with_provider("avg(some_metric)", true, table_provider).await;
+    let display = native.display_indent().to_string();
+    assert!(
+        find_fused_series(&native).is_some(),
+        "`avg(some_metric)` left the native route: {display}"
+    );
+    assert_eq!(take_reported_decline(), None, "{display}");
+}
+
+/// A window keeps one time per sample, where a histogram sample finer than a millisecond needs the
+/// window time beside the payload, so a raw histogram window is still refused.
+#[tokio::test]
+async fn native_fused_histogram_window_over_a_microsecond_time_index_is_declined() {
+    let table_provider = build_test_table_provider_with_options(
+        &[(DEFAULT_SCHEMA_NAME.to_string(), "some_metric".to_string())],
+        1,
+        1,
+        vec![],
+        ConcreteDataType::timestamp_microsecond_datatype(),
+        false,
+        native_histogram_value_type().clone(),
+        MITO_ENGINE,
+    )
+    .await;
+    assert_eq!(
+        "histogram_over_a_sub_millisecond_time_index",
+        native_decline_reason("count_over_time(some_metric[5m])", table_provider).await,
+        "a raw histogram window needs a millisecond timeline"
+    );
+}
+
 /// An append-mode table is served by the fused node, not handed back to the existing plan: its raw
 /// series stream collapses a repeated timestamp to the row the existing plan reads, so both agree.
 #[tokio::test]
