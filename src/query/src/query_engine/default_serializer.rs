@@ -30,6 +30,7 @@ use datafusion::execution::{FunctionRegistry, SessionStateBuilder};
 use datafusion::logical_expr::{Extension, LogicalPlan};
 use datafusion_expr::{Expr, UserDefinedLogicalNode};
 use greptime_proto::substrait_extension::MergeScan as PbMergeScan;
+use promql::functions::register_promql_functions;
 use prost::Message;
 use session::context::{QueryContext, QueryContextRef};
 use snafu::ResultExt;
@@ -333,10 +334,7 @@ fn register_greptime_functions(
             .context(RegisterUdfSnafu { name })?;
     }
 
-    // The PromQL engine registers its UDFs/UDAFs (the `ieee_*` comparisons, the `prom_*`
-    // functions and `quantile_udaf`) through one shared helper: decoded plans must resolve
-    // exactly the functions the frontend registered when it produced them.
-    promql::functions::register_promql_functions(session_state);
+    register_promql_functions(session_state);
 
     Ok(())
 }
