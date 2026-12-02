@@ -851,7 +851,7 @@ async fn residual_conjuncts_still_filter_discovered_series() {
             let prepared = scanner.prepared.source.get().unwrap().as_ref().unwrap();
             // `tag_0 = 'a'` matches both series; only the residual drops `tag_1 = 'x'`.
             assert_eq!(1, prepared.candidates.len());
-            assert_eq!(2, prepared.candidates[0].id.tsid);
+            assert_eq!(2, prepared.candidates[0].key.id().tsid);
         }
         results.push(samples(&chunks));
     }
