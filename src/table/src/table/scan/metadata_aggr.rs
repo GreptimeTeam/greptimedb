@@ -408,7 +408,12 @@ mod tests {
 
         let plan = Arc::new(MetadataAggrExec::new(input(2), 10));
         assert_wrapped(plan.as_ref(), 2);
-        let replaced = plan.with_new_children(vec![input(3)]).unwrap();
+        let replaced = plan
+            .replace_children(
+                vec![input(3)],
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )
+            .unwrap();
         assert_wrapped(replaced.as_ref(), 3);
     }
 
