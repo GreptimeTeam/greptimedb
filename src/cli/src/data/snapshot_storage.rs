@@ -800,23 +800,33 @@ impl SnapshotStorage for OpenDalStorage {
         };
 
         let mut chunk_ids = BTreeSet::new();
-        while let Some(entry) = match lister.try_next().await {
-            Ok(entry) => entry,
-            Err(error) if error.kind() == ErrorKind::NotFound => None,
-            Err(error) => {
-                return Err(error).with_context(|_| StorageOperationSnafu {
-                    operation: format!("list {prefix}"),
-                });
-            }
-        } {
-            let Some(relative) = entry.path().strip_prefix(&prefix) else {
-                continue;
+        let mut yielded_entry = false;
+        loop {
+            let entry = match lister.try_next().await {
+                Ok(Some(entry)) => {
+                    yielded_entry = true;
+                    entry
+                }
+                Ok(None) => break,
+                Err(error) if !yielded_entry && error.kind() == ErrorKind::NotFound => {
+                    return Ok(Vec::new());
+                }
+                Err(error) => {
+                    return Err(error).with_context(|_| StorageOperationSnafu {
+                        operation: format!("list {prefix}"),
+                    });
+                }
             };
-            let relative = relative.trim_end_matches('/');
-            if relative.is_empty() || relative.contains('/') || !entry.metadata().is_dir() {
+
+            if !entry.metadata().is_dir() {
                 continue;
             }
-            if let Some(chunk_id) = parse_canonical_chunk_id(relative) {
+            if let Some(chunk_id) = entry
+                .path()
+                .strip_prefix(&prefix)
+                .map(|relative| relative.trim_end_matches('/'))
+                .and_then(parse_canonical_chunk_id)
+            {
                 chunk_ids.insert(chunk_id);
             }
         }
@@ -917,54 +927,44 @@ fn resolve_local_file_path(root: &Path, rel_path: &str) -> Result<PathBuf> {
         reason: "local snapshot path must be a non-empty relative file path without traversal segments",
     };
     if rel_path.is_empty()
+        || rel_path.starts_with('/')
         || rel_path.ends_with('/')
         || rel_path.contains(['\\', '\0'])
         || rel_path
             .split('/')
-            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+            .any(|segment| segment == "." || segment == "..")
     {
         return invalid().fail();
     }
 
-    let mut resolved = root.to_path_buf();
-    let mut component_count = 0usize;
     for component in Path::new(rel_path).components() {
         match component {
-            Component::Normal(segment) => {
-                resolved.push(segment);
-                component_count += 1;
-            }
-            Component::Prefix(_)
-            | Component::RootDir
-            | Component::CurDir
-            | Component::ParentDir => {
-                return invalid().fail();
-            }
+            Component::Normal(segment)
+                if matches!(
+                    Path::new(segment).components().next(),
+                    Some(Component::Normal(_))
+                ) => {}
+            _ => return invalid().fail(),
         }
     }
 
-    if component_count == 0 {
-        return invalid().fail();
-    }
-
-    Ok(resolved)
+    Ok(root.join(rel_path))
 }
 
 async fn write_local_file_atomically(root: &Path, path: &str, data: Vec<u8>) -> Result<()> {
     let target = resolve_local_file_path(root, path)?;
-    let op = format!("write {path}");
-    tokio::task::spawn_blocking(move || write_local_file_sync(&target, &data))
+    common_runtime::spawn_blocking_global(move || write_local_file_sync(&target, &data))
         .await
         .map_err(|error| {
             StorageOperationSnafu {
-                operation: op.clone(),
+                operation: format!("write {path}"),
             }
             .into_error(
                 object_store::Error::new(ErrorKind::Unexpected, "local write task failed")
                     .set_source(error),
             )
         })?
-        .map_err(|error| io_to_storage_error(op, error))
+        .map_err(|error| io_to_storage_error(format!("write {path}"), error))
 }
 
 fn write_local_file_sync(target: &Path, data: &[u8]) -> std::io::Result<()> {
@@ -997,8 +997,13 @@ fn io_to_storage_error(
         std::io::ErrorKind::NotADirectory => ErrorKind::NotADirectory,
         _ => ErrorKind::Unexpected,
     };
-    StorageOperationSnafu { operation }
-        .into_error(object_store::Error::new(kind, "local filesystem error").set_source(error))
+    let retryable = common_error::ext::retry_hint_from_io_error(&error).is_retryable();
+    let mut opendal_error =
+        object_store::Error::new(kind, "local filesystem error").set_source(error);
+    if retryable {
+        opendal_error = opendal_error.set_temporary();
+    }
+    StorageOperationSnafu { operation }.into_error(opendal_error)
 }
 
 fn valid_packed_chunk_filename(name: &str) -> bool {
@@ -1611,7 +1616,7 @@ mod tests {
         assert!(sibling.join("keep.txt").exists());
     }
 
-    async fn assert_delete_chunk_dir_behavior(storage: &OpenDalStorage) {
+    async fn assert_delete_chunk_dir_behavior(storage: &OpenDalStorage, local_root: Option<&Path>) {
         assert!(storage.delete_chunk_dir("", 1).await.is_err());
         assert!(storage.delete_chunk_dir("public", 0).await.is_err());
 
@@ -1634,12 +1639,12 @@ mod tests {
             .await
             .unwrap();
         storage.create_dir_all("data/public/3/").await.unwrap();
+        assert_eq!(
+            storage.list_chunk_dirs("public").await.unwrap(),
+            vec![1, 2, 3]
+        );
 
         storage.delete_chunk_dir("public", 2).await.unwrap();
-        storage.delete_chunk_dir("public", 2).await.unwrap();
-        storage.delete_chunk_dir("public", 3).await.unwrap();
-        storage.delete_chunk_dir(encoded_schema, 2).await.unwrap();
-
         assert!(
             storage
                 .list_files_recursive("data/public/2/")
@@ -1647,8 +1652,20 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert!(!storage.file_exists(&encoded_file).await.unwrap());
+        assert_eq!(storage.list_chunk_dirs("public").await.unwrap(), vec![1, 3]);
+        if let Some(root) = local_root {
+            assert!(!root.join("data").join("public").join("2").exists());
+        }
+
+        storage.delete_chunk_dir("public", 2).await.unwrap();
+        storage.delete_chunk_dir("public", 3).await.unwrap();
         assert_eq!(storage.list_chunk_dirs("public").await.unwrap(), vec![1]);
+        if let Some(root) = local_root {
+            assert!(!root.join("data").join("public").join("3").exists());
+        }
+
+        storage.delete_chunk_dir(encoded_schema, 2).await.unwrap();
+        assert!(!storage.file_exists(&encoded_file).await.unwrap());
         assert_eq!(
             storage
                 .read_text("data/public/1/keep.parquet")
@@ -1669,12 +1686,10 @@ mod tests {
     async fn test_delete_chunk_dir_local_fs_and_memory() {
         let dir = tempdir().unwrap();
         let fs_storage = make_storage_with_file_uri(dir.path());
-        assert_delete_chunk_dir_behavior(&fs_storage).await;
-        assert!(!dir.path().join("data").join("public").join("2").exists());
-        assert!(!dir.path().join("data").join("public").join("3").exists());
+        assert_delete_chunk_dir_behavior(&fs_storage, Some(dir.path())).await;
 
         let mem_storage = make_storage_with_memory();
-        assert_delete_chunk_dir_behavior(&mem_storage).await;
+        assert_delete_chunk_dir_behavior(&mem_storage, None).await;
     }
 
     #[tokio::test]
@@ -1701,6 +1716,72 @@ mod tests {
             storage.read_text("data/public/2/a.parquet").await.unwrap(),
             "keep"
         );
+    }
+
+    #[tokio::test]
+    async fn test_list_chunk_dirs_propagates_mid_stream_errors() {
+        use object_store::layers::mock::oio;
+
+        struct FailAfterLister {
+            inner: oio::Lister,
+            fail_after: usize,
+            yielded: usize,
+            kind: ErrorKind,
+        }
+
+        impl oio::List for FailAfterLister {
+            async fn next(&mut self) -> object_store::Result<Option<oio::Entry>> {
+                if self.yielded >= self.fail_after {
+                    return Err(object_store::Error::new(
+                        self.kind,
+                        "injected listing failure",
+                    ));
+                }
+                let entry = self.inner.next().await?;
+                if entry.as_ref().is_some_and(|e| e.path() != "data/public/") {
+                    self.yielded += 1;
+                }
+                Ok(entry)
+            }
+        }
+
+        let make_storage = |fail_after: usize, kind: ErrorKind| async move {
+            let mut storage = make_storage_with_memory();
+            storage
+                .write_text("data/public/1/a.parquet", "data")
+                .await
+                .unwrap();
+            storage
+                .write_text("data/public/2/b.parquet", "data")
+                .await
+                .unwrap();
+            storage.object_store = storage.object_store.layer(
+                MockLayerBuilder::default()
+                    .lister_factory(Arc::new(move |_, _, inner| {
+                        Box::new(FailAfterLister {
+                            inner,
+                            fail_after,
+                            yielded: 0,
+                            kind,
+                        })
+                    }))
+                    .build()
+                    .unwrap(),
+            );
+            storage
+        };
+
+        let missing = make_storage(0, ErrorKind::NotFound).await;
+        assert!(missing.list_chunk_dirs("public").await.unwrap().is_empty());
+
+        for kind in [ErrorKind::NotFound, ErrorKind::Unexpected] {
+            let partial = make_storage(1, kind).await;
+            let error = partial.list_chunk_dirs("public").await.unwrap_err();
+            let Error::StorageOperation { error, .. } = error else {
+                panic!("expected StorageOperation error, got {error:?}");
+            };
+            assert_eq!(error.kind(), kind);
+        }
     }
 
     async fn assert_list_chunk_dirs_behavior(storage: &OpenDalStorage) {
@@ -1826,15 +1907,38 @@ mod tests {
             .write_text("schema/ddl/public.sql", "v1")
             .await
             .unwrap();
+        let ddl_path = snapshot_root
+            .join(SCHEMA_DIR)
+            .join("ddl")
+            .join("public.sql");
+        let prev_link = snapshot_root
+            .join(SCHEMA_DIR)
+            .join("ddl")
+            .join("public.sql.prev");
+        std::fs::hard_link(&ddl_path, &prev_link).unwrap();
+
         storage
             .write_text("schema/ddl/public.sql", "v2")
             .await
             .unwrap();
+        assert_eq!(std::fs::read_to_string(&prev_link).unwrap(), "v1");
         assert_eq!(
             storage.read_text("schema/ddl/public.sql").await.unwrap(),
             "v2"
         );
         assert!(!has_temp_files(&snapshot_root.join(SCHEMA_DIR).join("ddl")));
+
+        storage
+            .write_text("schema//ddl/repeated_sep.sql", "ok")
+            .await
+            .unwrap();
+        assert_eq!(
+            storage
+                .read_text("schema/ddl/repeated_sep.sql")
+                .await
+                .unwrap(),
+            "ok"
+        );
     }
 
     #[tokio::test]
@@ -1879,12 +1983,46 @@ mod tests {
             "a/../b.json",
             "./manifest.json",
             "a/./b.json",
-            "a//b.json",
             "schema/",
             r"schema\ddl.sql",
             "a\0b",
         ] {
             let err = storage.write_text(bad, "x").await.unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidUri { .. }),
+                "expected InvalidUri for {bad:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_io_to_storage_error_preserves_retry_hints() {
+        use common_error::ext::{ErrorExt, RetryHint};
+
+        let transient = io_to_storage_error(
+            "write manifest.json".to_string(),
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out"),
+        );
+        assert_eq!(transient.retry_hint(), RetryHint::Retryable);
+
+        let permanent = io_to_storage_error(
+            "write manifest.json".to_string(),
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"),
+        );
+        assert_eq!(permanent.retry_hint(), RetryHint::NonRetryable);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_resolve_local_file_path_rejects_windows_drive_prefixes() {
+        let root = Path::new(r"C:\snapshots\test");
+        for bad in [
+            "C:evil.json",
+            "C:/evil.json",
+            "a/C:evil.json",
+            "a/C:/evil.json",
+        ] {
+            let err = resolve_local_file_path(root, bad).unwrap_err();
             assert!(
                 matches!(err, Error::InvalidUri { .. }),
                 "expected InvalidUri for {bad:?}, got {err:?}"
