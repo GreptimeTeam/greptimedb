@@ -119,7 +119,7 @@ impl GreptimeRequestHandler {
         );
         let request_type = request_type(&query).to_string();
         let db = query_ctx.get_db_string();
-        let timer = RequestTimer::new(db.clone(), request_type);
+        let timer = RequestTimer::new(db, request_type);
         let tracing_context = TracingContext::from_current_span();
 
         async move {
@@ -142,7 +142,7 @@ impl GreptimeRequestHandler {
                 })
             };
 
-            match runtime {
+            let result = match runtime {
                 Some(runtime) => {
                     let task = runtime.spawn(result_future);
                     let result = if cancel_on_drop {
@@ -152,12 +152,17 @@ impl GreptimeRequestHandler {
                         // https://www.greptime.com/blogs/2023-01-12-hidden-control-flow.html
                         task.await
                     };
-                    result.context(JoinTaskSnafu).inspect_err(|e| {
-                        timer.record(e.status_code());
-                    })?
+                    result.context(JoinTaskSnafu).flatten()
                 }
                 None => result_future.await,
-            }
+            };
+
+            let status_code = match &result {
+                Ok(_) => StatusCode::Success,
+                Err(e) => e.status_code(),
+            };
+            timer.record(status_code);
+            result
         }
     }
 
@@ -284,12 +289,14 @@ pub(crate) fn create_query_context(
 
 /// Histogram timer for handling gRPC request.
 ///
-/// The timer records the elapsed time with [StatusCode::Success] on drop.
+/// Records the elapsed time with the status passed to [`RequestTimer::record`],
+/// or [`StatusCode::Cancelled`] (or [`StatusCode::Unexpected`] if unwinding from a panic)
+/// when dropped before completion.
 pub(crate) struct RequestTimer {
     start: Instant,
     db: String,
     request_type: String,
-    status_code: StatusCode,
+    status_code: Option<StatusCode>,
 }
 
 impl RequestTimer {
@@ -299,23 +306,30 @@ impl RequestTimer {
             start: Instant::now(),
             db,
             request_type,
-            status_code: StatusCode::Success,
+            status_code: None,
         }
     }
 
-    /// Consumes the timer and record the elapsed time with specific `status_code`.
+    /// Consumes the timer and records the elapsed time with specific `status_code`.
     pub fn record(mut self, status_code: StatusCode) {
-        self.status_code = status_code;
+        self.status_code = Some(status_code);
     }
 }
 
 impl Drop for RequestTimer {
     fn drop(&mut self) {
+        let status_code = self.status_code.unwrap_or_else(|| {
+            if std::thread::panicking() {
+                StatusCode::Unexpected
+            } else {
+                StatusCode::Cancelled
+            }
+        });
         METRIC_SERVER_GRPC_DB_REQUEST_TIMER
             .with_label_values(&[
                 self.db.as_str(),
                 self.request_type.as_str(),
-                self.status_code.as_ref(),
+                status_code.as_ref(),
             ])
             .observe(self.start.elapsed().as_secs_f64());
     }
@@ -464,6 +478,252 @@ mod tests {
                 let cancels = runtime.is_none();
                 check_request_cancellation(request.clone(), runtime, cancels).await?;
             }
+        }
+        Ok(())
+    }
+
+    enum MockQueryOutcome {
+        Ok,
+        InvalidParam,
+        Panic,
+    }
+
+    struct MockQueryHandler {
+        outcome: MockQueryOutcome,
+    }
+
+    #[async_trait]
+    impl GrpcQueryHandler for MockQueryHandler {
+        async fn do_query(&self, _: QueryRequest, _: QueryContextRef) -> Result<Output> {
+            match self.outcome {
+                MockQueryOutcome::Ok => Ok(Output::new_with_affected_rows(1)),
+                MockQueryOutcome::InvalidParam => InvalidParameterSnafu {
+                    reason: "invalid request param",
+                }
+                .fail(),
+                MockQueryOutcome::Panic => panic!("mock do_query panic"),
+            }
+        }
+
+        fn handle_put_record_batch_stream(
+            &self,
+            _: PutRecordBatchRequestStream,
+            _: QueryContextRef,
+        ) -> BoxStream<'static, Result<DoPutResponse>> {
+            Box::pin(stream::empty())
+        }
+    }
+
+    fn timer_sample_count(db: &str, request_type: &str, status_code: StatusCode) -> u64 {
+        METRIC_SERVER_GRPC_DB_REQUEST_TIMER
+            .with_label_values(&[db, request_type, status_code.as_ref()])
+            .get_sample_count()
+    }
+
+    fn query_ctx_with_schema(schema: &str) -> QueryContextRef {
+        QueryContextBuilder::default()
+            .current_schema(schema.to_string())
+            .build()
+            .into()
+    }
+
+    #[tokio::test]
+    async fn test_request_timer_records_ok_and_error_status_code() {
+        for (label, runtime) in [
+            ("inline", None),
+            ("spawned", Some(common_runtime::query_runtime())),
+        ] {
+            let request = QueryRequest::Inserts(Default::default());
+            let req_type = request_type(&request);
+
+            let ok_ctx = query_ctx_with_schema(&format!("timer_ok_{label}"));
+            let ok_db = ok_ctx.get_db_string();
+            let before_ok = timer_sample_count(&ok_db, req_type, StatusCode::Success);
+            let ok_handler = GreptimeRequestHandler::new(
+                Arc::new(MockQueryHandler {
+                    outcome: MockQueryOutcome::Ok,
+                }),
+                None,
+                runtime.clone(),
+                FlightCompression::default(),
+            );
+            ok_handler
+                .handle_request_with_query_ctx(request.clone(), ok_ctx)
+                .await
+                .unwrap();
+            assert_eq!(
+                timer_sample_count(&ok_db, req_type, StatusCode::Success),
+                before_ok + 1
+            );
+
+            let err_ctx = query_ctx_with_schema(&format!("timer_err_{label}"));
+            let err_db = err_ctx.get_db_string();
+            let before_err_success = timer_sample_count(&err_db, req_type, StatusCode::Success);
+            let before_err = timer_sample_count(&err_db, req_type, StatusCode::InvalidArguments);
+            let err_handler = GreptimeRequestHandler::new(
+                Arc::new(MockQueryHandler {
+                    outcome: MockQueryOutcome::InvalidParam,
+                }),
+                None,
+                runtime,
+                FlightCompression::default(),
+            );
+            let err = err_handler
+                .handle_request_with_query_ctx(request, err_ctx)
+                .await
+                .unwrap_err();
+            assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+            assert_eq!(
+                timer_sample_count(&err_db, req_type, StatusCode::InvalidArguments),
+                before_err + 1,
+                "expected InvalidArguments timer sample for {label} path"
+            );
+            assert_eq!(
+                timer_sample_count(&err_db, req_type, StatusCode::Success),
+                before_err_success,
+                "did not expect Success timer sample on error for {label} path"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_request_timer_records_panic_status_code() {
+        let request = QueryRequest::Inserts(Default::default());
+        let req_type = request_type(&request);
+
+        let spawned_ctx = query_ctx_with_schema("timer_panic_spawned");
+        let spawned_db = spawned_ctx.get_db_string();
+        let before_success = timer_sample_count(&spawned_db, req_type, StatusCode::Success);
+        let before_unexpected = timer_sample_count(&spawned_db, req_type, StatusCode::Unexpected);
+        let handler = GreptimeRequestHandler::new(
+            Arc::new(MockQueryHandler {
+                outcome: MockQueryOutcome::Panic,
+            }),
+            None,
+            Some(common_runtime::query_runtime()),
+            FlightCompression::default(),
+        );
+        let err = handler
+            .handle_request_with_query_ctx(request.clone(), spawned_ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::Unexpected);
+        assert_eq!(
+            timer_sample_count(&spawned_db, req_type, StatusCode::Unexpected),
+            before_unexpected + 1
+        );
+        assert_eq!(
+            timer_sample_count(&spawned_db, req_type, StatusCode::Success),
+            before_success
+        );
+
+        let inline_ctx = query_ctx_with_schema("timer_panic_inline");
+        let inline_db = inline_ctx.get_db_string();
+        let before_inline_success = timer_sample_count(&inline_db, req_type, StatusCode::Success);
+        let before_inline_unexpected =
+            timer_sample_count(&inline_db, req_type, StatusCode::Unexpected);
+        let inline_handler = GreptimeRequestHandler::new(
+            Arc::new(MockQueryHandler {
+                outcome: MockQueryOutcome::Panic,
+            }),
+            None,
+            None,
+            FlightCompression::default(),
+        );
+        let join_err =
+            tokio::spawn(inline_handler.handle_request_with_query_ctx(request, inline_ctx))
+                .await
+                .unwrap_err();
+        assert!(join_err.is_panic());
+        assert_eq!(
+            timer_sample_count(&inline_db, req_type, StatusCode::Unexpected),
+            before_inline_unexpected + 1
+        );
+        assert_eq!(
+            timer_sample_count(&inline_db, req_type, StatusCode::Success),
+            before_inline_success
+        );
+    }
+
+    #[tokio::test]
+    async fn test_request_timer_records_cancelled_on_drop()
+    -> StdResult<(), Box<dyn StdError + Send + Sync>> {
+        let cases = [
+            (
+                "read_inline",
+                QueryRequest::Query(ApiQueryRequest {
+                    query: Some(Query::LogicalPlan(Vec::new())),
+                }),
+                None,
+                true,
+            ),
+            (
+                "read_spawned",
+                QueryRequest::Query(ApiQueryRequest {
+                    query: Some(Query::LogicalPlan(Vec::new())),
+                }),
+                Some(common_runtime::query_runtime()),
+                true,
+            ),
+            (
+                "write_inline",
+                QueryRequest::Inserts(Default::default()),
+                None,
+                true,
+            ),
+            (
+                "write_spawned",
+                QueryRequest::Inserts(Default::default()),
+                Some(common_runtime::query_runtime()),
+                false,
+            ),
+        ];
+
+        for (label, request, runtime, cancels) in cases {
+            let req_type = request_type(&request);
+            let query_ctx = query_ctx_with_schema(&format!("timer_drop_{label}"));
+            let db = query_ctx.get_db_string();
+            let before_success = timer_sample_count(&db, req_type, StatusCode::Success);
+            let before_cancelled = timer_sample_count(&db, req_type, StatusCode::Cancelled);
+
+            let started = Arc::new(Notify::new());
+            let finished = Arc::new(Notify::new());
+            let resume = Arc::new(Notify::new());
+            let completed = Arc::new(Notify::new());
+            let handler = GreptimeRequestHandler::new(
+                Arc::new(BlockingQueryHandler {
+                    started: started.clone(),
+                    finished: finished.clone(),
+                    resume: resume.clone(),
+                    completed: completed.clone(),
+                }),
+                None,
+                runtime,
+                FlightCompression::default(),
+            );
+
+            let task = AbortOnDropHandle::new(tokio::spawn(
+                handler.handle_request_with_query_ctx(request, query_ctx),
+            ));
+            timeout(Duration::from_secs(5), started.notified()).await?;
+            task.abort();
+            assert!(task.await.is_err_and(|error| error.is_cancelled()));
+            if !cancels {
+                resume.notify_one();
+                timeout(Duration::from_secs(5), completed.notified()).await?;
+            }
+            timeout(Duration::from_secs(5), finished.notified()).await?;
+
+            assert_eq!(
+                timer_sample_count(&db, req_type, StatusCode::Cancelled),
+                before_cancelled + 1,
+                "expected Cancelled timer sample on drop for {label}"
+            );
+            assert_eq!(
+                timer_sample_count(&db, req_type, StatusCode::Success),
+                before_success,
+                "did not expect Success timer sample on drop for {label}"
+            );
         }
         Ok(())
     }
