@@ -828,6 +828,56 @@ fn assert_same_series(actual: Option<&Series>, expected: Option<&Series>, contex
     }
 }
 
+#[test]
+fn complete_float_windows_match_per_window_after_partial_evaluation() {
+    let window = RangeWindow {
+        range_ms: 5_000,
+        offset_ms: 0,
+        anchor_ms: None,
+        modifier: None,
+    };
+    for (irregular, unit, scale) in [
+        (false, RawTimeUnit::Millisecond, 1),
+        (true, RawTimeUnit::Millisecond, 1),
+        (true, RawTimeUnit::Microsecond, 1_000),
+    ] {
+        let rows: Vec<Row> = (0..1_600)
+            .filter(|i| !irregular || !(700..720).contains(i))
+            .map(|i| {
+                let shift = if irregular && i % 3 == 1 { 137 } else { 0 };
+                let fraction = if scale > 1 && i % 2 == 0 { 499 } else { 0 };
+                let ticks = (i * 1_000 + shift) * scale + fraction;
+                (ticks, vec![Some((i % 17) as f64 * 0.25)])
+            })
+            .collect();
+        let pieces = [
+            chunk(&rows[..200], 1, 0, false),
+            chunk(&rows[200..], 1, 0, true),
+        ];
+        let make = || {
+            RangeEvaluator::try_new(
+                &raw_schema(1),
+                grid(-1_000, 1_000, 1_610),
+                window,
+                RangeFunction::Rate,
+            )
+            .unwrap()
+            .with_raw_time_unit(unit)
+        };
+        let mut batch = make();
+        let mut reference = make();
+        reference.batch = None;
+        let actual = collect_chunks(&mut batch, &pieces);
+        let expected = collect_chunks(&mut reference, &pieces);
+        let actual = fold_chunks(&actual, batch.output_schema());
+        let expected = fold_chunks(&expected, reference.output_schema());
+        assert_same_series(actual.as_ref(), expected.as_ref(), "complete float windows");
+        assert!(batch.batch_call_count() >= 4);
+        batch.finish().unwrap();
+        reference.finish().unwrap();
+    }
+}
+
 /// The batch and per-window paths must agree to the bit. Histograms in the input force the
 /// mid-batch flush to the per-window path, and random chunk splits make `advance` drop samples
 /// under pending spans.

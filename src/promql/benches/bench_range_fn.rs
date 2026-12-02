@@ -19,14 +19,19 @@ use std::sync::Arc;
 use common_query::native_histogram::{
     GAUGE_RESET_HINT, NativeHistogram, Span, build_histogram_array, native_histogram_arrow_type,
 };
-use criterion::{BenchmarkId, Criterion, criterion_group};
+use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group};
 use datafusion::arrow::array::{Array, Float64Array, TimestampMillisecondArray};
+use datafusion::arrow::buffer::{Buffer, ScalarBuffer};
 use datafusion::arrow::datatypes::TimeUnit;
 use datafusion::physical_plan::ColumnarValue;
 use datafusion_common::ScalarValue;
 use datafusion_common::config::ConfigOptions;
 use datafusion_expr::ScalarFunctionArgs;
 use datatypes::arrow::datatypes::{DataType, Field};
+use datatypes::series::SeriesLabels;
+use datatypes::series::raw::RawSeriesChunk;
+use datatypes::series::samples::{FieldSpec, SampleRef, Samples, SeriesFields, SeriesSchema};
+use datatypes::series::time::{EvalGrid, GridSpec, RawTimestamps};
 use promql::extension_plan::RangeManipulateStream;
 use promql::functions::{
     AbsentOverTime, Changes, CountOverTime, Delta, DoubleExponentialSmoothing, IDelta, Increase,
@@ -34,6 +39,7 @@ use promql::functions::{
     PredictLinear, PresentOverTime, QuantileOverTime, Rate, Resets, SumOverTime,
 };
 use promql::range_array::RangeArray;
+use promql::range_eval::{RangeEvaluator, RangeFunction, RangeWindow};
 
 /// A `window_step` below `window_size` makes consecutive windows overlap, which is the normal
 /// PromQL range query shape.
@@ -1413,6 +1419,76 @@ fn bench_cursor_scan_carriers(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_complete_float_windows(c: &mut Criterion) {
+    const POINTS: i64 = 4096;
+    const STEP: i64 = 1_000;
+    const RANGE: i64 = 5 * STEP;
+    let schema = SeriesSchema {
+        fields: Arc::from([FieldSpec {
+            name: "value".into(),
+        }]),
+        eval_grid: None,
+    };
+    let grid =
+        Arc::new(EvalGrid::try_new(GridSpec::try_new(0, STEP, POINTS as u64).unwrap()).unwrap());
+    let window = RangeWindow {
+        range_ms: RANGE,
+        offset_ms: 0,
+        anchor_ms: None,
+        modifier: None,
+    };
+    let mut group = c.benchmark_group("complete_float_windows");
+    for (name, irregular) in [("regular", false), ("irregular", true)] {
+        let times: Vec<_> = (0..POINTS)
+            .filter(|i| !irregular || i % 97 < 89)
+            .map(|i| i * STEP + if irregular && i % 3 == 1 { 137 } else { 0 })
+            .collect();
+        let fields =
+            SeriesFields::try_from_vec(vec![Samples::from_float(Float64Array::from(vec![
+                2.0;
+                times
+                    .len(
+                    )
+            ]))])
+            .unwrap();
+        let input = RawSeriesChunk::try_new(
+            &schema,
+            Buffer::from(vec![1_u8]),
+            Some(SeriesLabels::try_new(Some("counter".into()), vec![]).unwrap()),
+            RawTimestamps::try_new(ScalarBuffer::from(times.clone())).unwrap(),
+            fields,
+            true,
+        )
+        .unwrap();
+        let make =
+            || RangeEvaluator::try_new(&schema, grid.clone(), window, RangeFunction::Rate).unwrap();
+        let output = make().push(&input).unwrap().unwrap();
+        assert!(output.is_last);
+        let mut expected = (0..POINTS).filter_map(|i| {
+            let eval = i * STEP;
+            let start = times.partition_point(|&t| t <= eval - RANGE);
+            let end = times.partition_point(|&t| t <= eval);
+            (end - start >= 2).then_some(i as usize)
+        });
+        let values = &output.series.fields.as_slice()[0];
+        for ((index, _), value) in output.series.time.positions().zip(values.iter()) {
+            assert_eq!(Some(index), expected.next());
+            assert!(matches!(value, SampleRef::Float(value) if value.to_bits() == 0));
+        }
+        assert_eq!(None, expected.next());
+        group.bench_function(name, |b| {
+            b.iter_batched(
+                make,
+                |mut evaluator| {
+                    std::hint::black_box(evaluator.push(std::hint::black_box(&input)).unwrap())
+                },
+                BatchSize::SmallInput,
+            )
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_range_functions,
@@ -1422,5 +1498,6 @@ criterion_group!(
     bench_rate_window_steps,
     bench_edge_count_functions,
     bench_extrema_functions,
-    bench_cursor_scan_carriers
+    bench_cursor_scan_carriers,
+    bench_complete_float_windows
 );
