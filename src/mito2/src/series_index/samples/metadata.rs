@@ -905,6 +905,10 @@ impl PartTailIndex {
         Ok(Self { bytes, end })
     }
 
+    pub(super) fn tail_start(&self) -> u64 {
+        self.end
+    }
+
     pub(super) fn retained_size(&self) -> usize {
         std::mem::size_of::<Self>() + self.bytes.len()
     }

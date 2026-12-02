@@ -43,7 +43,7 @@ pub(crate) struct MetadataPart {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum MetadataIdentity {
     SeriesManifest(FileId),
-    SamplesTails(crate::sst::file::RegionFileId, Arc<str>, u64),
+    SamplesTails(crate::sst::file::RegionFileId),
     SeriesTrailer(MetadataPart),
     SamplesDirectory(MetadataPart),
     SeriesPage {

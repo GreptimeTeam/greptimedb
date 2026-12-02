@@ -41,6 +41,7 @@ use crate::series_index::identity::ExactSeriesKey;
 use crate::sst::file::{
     FileFormat, FileHandle, FileMeta, NarthexSamplePartMeta, NarthexSamplesMeta, RegionFileId,
 };
+use crate::sst::location;
 use crate::test_util::new_noop_file_purger;
 use crate::test_util::sst_util::{new_sparse_primary_key, sst_region_metadata_with_encoding};
 
@@ -331,19 +332,13 @@ fn encode_tail(manifest: &Manifest, part: u32, groups: &[Group]) -> Vec<u8> {
 }
 
 /// Replaces a single part and updates its recorded sizes.
-async fn rewrite_part(
-    store: &ObjectStore,
-    handle: FileHandle,
-    manifest: Manifest,
-    bytes: Vec<u8>,
-) -> FileHandle {
-    rewrite_numbered_part(store, handle, manifest, 0, bytes).await
+async fn rewrite_part(store: &ObjectStore, handle: FileHandle, bytes: Vec<u8>) -> FileHandle {
+    rewrite_numbered_part(store, handle, 0, bytes).await
 }
 
 async fn rewrite_numbered_part(
     store: &ObjectStore,
     handle: FileHandle,
-    manifest: Manifest,
     part: u32,
     bytes: Vec<u8>,
 ) -> FileHandle {
@@ -352,7 +347,10 @@ async fn rewrite_numbered_part(
         file_size: bytes.len() as u64,
         tail_size: part_tail_size(&bytes) as u64,
     };
-    store.write(&manifest.part_path(part), bytes).await.unwrap();
+    store
+        .write(&sample_part_path(&handle, part), bytes)
+        .await
+        .unwrap();
     samples_handle(handle.file_id(), parts)
 }
 
@@ -396,7 +394,7 @@ async fn root_page(store: &ObjectStore, handle: &FileHandle) -> (Manifest, Group
         "one part keeps the root page addressable"
     );
     let bytes = store
-        .read(&manifest.part_path(0))
+        .read(&sample_part_path(handle, 0))
         .await
         .unwrap()
         .to_bytes()
@@ -416,6 +414,88 @@ async fn root_page(store: &ObjectStore, handle: &FileHandle) -> (Manifest, Group
     (manifest, trailer, page, bytes)
 }
 
+#[tokio::test]
+async fn cached_sample_tails_resolve_parts_in_the_current_directory() {
+    let store = store();
+    let meta = metadata();
+    let rows = [(1, 1, 0, 1, 1, Some(42))];
+    let handle = build(
+        &ColumnarSamplesFormat::default(),
+        &store,
+        meta.clone(),
+        &[batch(&meta, &rows, true)],
+    )
+    .await;
+    let strategy = crate::cache::CacheStrategy::EnableAll(Arc::new(
+        crate::cache::CacheManager::builder()
+            .sst_meta_cache_size(1024 * 1024)
+            .build(),
+    ));
+    reader::SamplesReader::open_cached(
+        store.clone(),
+        handle.clone(),
+        REGION_DIR,
+        strategy.columnar_metadata(),
+    )
+    .await
+    .unwrap();
+
+    let source = sample_part_path(&handle, 0);
+    let other_dir = "other-region/";
+    let target = location::narthex_part_path(
+        &location::narthex_file_dir(other_dir, handle.meta_ref().file_id),
+        0,
+        "samples",
+    );
+    store
+        .write(&target, store.read(&source).await.unwrap().to_bytes())
+        .await
+        .unwrap();
+    store.delete(&source).await.unwrap();
+
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let observed = reads.clone();
+    let store = store.layer(
+        MockLayerBuilder::default()
+            .reader_factory(Arc::new(move |path, _, inner| {
+                Box::new(RecordingRead {
+                    inner,
+                    path: path.into(),
+                    reads: observed.clone(),
+                })
+            }))
+            .build()
+            .unwrap(),
+    );
+    let reader =
+        reader::SamplesReader::open_cached(store, handle, other_dir, strategy.columnar_metadata())
+            .await
+            .unwrap();
+    assert!(
+        reads.lock().unwrap().is_empty(),
+        "the tail should come from cache"
+    );
+    let batches = reader
+        .read(full_request())
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(rows.as_slice(), collect_rows(&batches));
+    assert!(
+        reads
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(path, _)| path == &target)
+    );
+}
+
+fn sample_part_path(handle: &FileHandle, part: u32) -> String {
+    let prefix = location::narthex_file_dir(REGION_DIR, handle.meta_ref().file_id);
+    location::narthex_part_path(&prefix, part as usize, "samples")
+}
+
 async fn manifest(store: &ObjectStore, handle: &FileHandle) -> Manifest {
     let prefix = location::narthex_file_dir(REGION_DIR, handle.meta_ref().file_id);
     let mut result: Option<Manifest> = None;
@@ -433,7 +513,6 @@ async fn manifest(store: &ObjectStore, handle: &FileHandle) -> Manifest {
         if let Some(result) = &mut result {
             result.files.append(&mut descriptor.files);
         } else {
-            descriptor.prefix = prefix.clone();
             result = Some(descriptor);
         }
     }
@@ -649,7 +728,11 @@ async fn equal_timestamps_cross_leaves_and_parts() {
     let handle = build(&format, &store, m.clone(), &[batch(&m, &rows, true)]).await;
     let manifest = manifest(&store, &handle).await;
     assert!(manifest.files.len() >= 2);
-    let first = store.read(&manifest.part_path(0)).await.unwrap().to_bytes();
+    let first = store
+        .read(&sample_part_path(&handle, 0))
+        .await
+        .unwrap()
+        .to_bytes();
     let groups = part_groups(&first);
     assert!(groups.len() >= 2);
     assert_eq!(groups[0].depth, 2);
@@ -1115,7 +1198,7 @@ async fn group_pruning_preserves_colliding_keys_and_skips_unselected_ranges(#[ca
     };
     let manifest = manifest(&store, &handle).await;
     assert_eq!(1, manifest.files.len());
-    let path = manifest.part_path(0);
+    let path = sample_part_path(&handle, 0);
     let bytes = store.read(&path).await.unwrap().to_bytes();
     let groups = part_groups(&bytes);
     assert_eq!(4, groups.len());
@@ -1413,7 +1496,7 @@ async fn malformed_framing_and_payload_corruption() {
     )
     .await;
     let manifest = manifest(&store, &handle).await;
-    let path = manifest.part_path(0);
+    let path = sample_part_path(&handle, 0);
     let original = store.read(&path).await.unwrap().to_vec();
     let trailer = part_groups(&original).remove(0);
     let end = trailer.root.payload.end().unwrap() as usize;
@@ -1520,7 +1603,7 @@ async fn unknown_field_codec(store: &ObjectStore, handle: FileHandle) -> FileHan
     // The payload area ends where the pages begin, so only the page's own reference and the
     // file length change.
     bytes.extend_from_slice(&encode_tail(&manifest, 0, &[trailer]));
-    rewrite_part(store, handle, manifest, bytes).await
+    rewrite_part(store, handle, bytes).await
 }
 
 /// A column whose codec the format does not know can only be skipped: a query that does not
@@ -2803,11 +2886,15 @@ async fn native_histogram_fields_round_trip_and_split_by_chunk_limit() {
 
     let mut stored = manifest(&store, &handle).await;
     stored.fields[0].data_type = FLOAT64_TYPE.to_string();
-    let bytes = store.read(&stored.part_path(0)).await.unwrap().to_vec();
+    let bytes = store
+        .read(&sample_part_path(&handle, 0))
+        .await
+        .unwrap()
+        .to_vec();
     let groups = part_groups(&bytes);
     let mut rewritten = bytes[..bytes.len() - part_tail_size(&bytes)].to_vec();
     rewritten.extend(encode_tail(&stored, 0, &groups));
-    let handle = rewrite_part(&store, handle, stored, rewritten).await;
+    let handle = rewrite_part(&store, handle, rewritten).await;
     let error = read(handle).await.unwrap_err();
     assert!(
         error.to_string().contains("does not match its field type"),

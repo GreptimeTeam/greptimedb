@@ -158,6 +158,7 @@ pub(crate) struct SamplesReader {
     cache: Option<MetadataCache>,
     handle: FileHandle,
     parts: PartReaders,
+    prefix: Arc<str>,
 }
 impl SamplesReader {
     pub(crate) async fn open_cached(
@@ -166,18 +167,20 @@ impl SamplesReader {
         region_dir: &str,
         cache: Option<MetadataCache>,
     ) -> Result<Self> {
-        let identity = MetadataIdentity::SamplesTails(
-            handle.file_id(),
-            region_dir.into(),
-            handle.meta_ref().file_size,
-        );
+        let file = handle.meta_ref();
+        require(file.valid_inventory(), "invalid sample tail inventory")?;
+        let FileFormat::NarthexSamples(samples) = &file.format else {
+            return Err(invalid("expected Narthex samples file"));
+        };
+        let identity = MetadataIdentity::SamplesTails(handle.file_id());
+        let prefix: Arc<str> = location::narthex_file_dir(region_dir, file.file_id).into();
         // Object readers stay scan-local. The shared cache keeps only metadata.
         let opened_parts = Arc::new(OnceLock::new());
         let loader_parts = opened_parts.clone();
         let loader_store = store.clone();
         let loader_handle = handle.clone();
         let loader_cache = cache.clone();
-        let region_dir = region_dir.to_owned();
+        let loader_prefix = prefix.clone();
         let descriptor = metadata_cache::load(
             cache.as_ref(),
             identity,
@@ -203,7 +206,7 @@ impl SamplesReader {
                 let (descriptor, readers) = Self::open_tail_descriptor(
                     loader_store,
                     loader_handle,
-                    &region_dir,
+                    &loader_prefix,
                     loader_cache.as_ref(),
                 )
                 .await?;
@@ -212,16 +215,31 @@ impl SamplesReader {
             },
         )
         .await?;
+        let parts = if let Some(readers) = opened_parts.get() {
+            readers.clone()
+        } else {
+            // A cache hit must agree with the part inventory on the current handle.
+            require(
+                descriptor.manifest.files.len() == samples.parts.len()
+                    && descriptor
+                        .manifest
+                        .files
+                        .iter()
+                        .zip(descriptor.tail_groups.iter())
+                        .zip(&samples.parts)
+                        .all(|((part, index), meta)| {
+                            part.file_size == meta.file_size
+                                && meta.file_size - meta.tail_size == index.tail_start()
+                        }),
+                "sample tail part inventory mismatch",
+            )?;
+            Arc::new((0..samples.parts.len()).map(|_| OnceCell::new()).collect())
+        };
         Ok(Self {
             store,
             handle,
-            parts: opened_parts.get().cloned().unwrap_or_else(|| {
-                Arc::new(
-                    (0..descriptor.manifest.files.len())
-                        .map(|_| OnceCell::new())
-                        .collect(),
-                )
-            }),
+            parts,
+            prefix,
             tail_groups: descriptor.tail_groups.clone(),
             manifest: descriptor.manifest.clone(),
             schema: descriptor.schema.clone(),
@@ -241,15 +259,13 @@ impl SamplesReader {
     async fn open_tail_descriptor(
         store: ObjectStore,
         handle: FileHandle,
-        region_dir: &str,
+        prefix: &str,
         cache: Option<&MetadataCache>,
     ) -> Result<(SamplesDescriptor, PartReaders)> {
         let file = handle.meta_ref();
-        require(file.valid_inventory(), "invalid sample tail inventory")?;
         let FileFormat::NarthexSamples(samples) = &file.format else {
             return Err(invalid("expected Narthex samples file"));
         };
-        let prefix = location::narthex_file_dir(region_dir, file.file_id);
         let mut manifest: Option<Manifest> = None;
         let mut directories = Vec::with_capacity(samples.parts.len());
         let mut readers = Vec::with_capacity(samples.parts.len());
@@ -269,7 +285,7 @@ impl SamplesReader {
                         + metadata::TAIL_TRAILER_SIZE) as u64,
                 "sample metadata tail exceeds limit",
             )?;
-            let path = location::narthex_part_path(&prefix, index, "samples");
+            let path = location::narthex_part_path(prefix, index, "samples");
             let started = Instant::now();
             let reader = ObjectReader::open(
                 cache,
@@ -331,7 +347,6 @@ impl SamplesReader {
                 manifest.files.append(&mut descriptor.files);
             } else {
                 descriptor.validate_schema()?;
-                descriptor.prefix = prefix.clone();
                 manifest = Some(descriptor);
             }
             directories.push(directory);
@@ -413,7 +428,7 @@ impl SamplesFormatReader for SamplesReader {
             .collect();
         let cache = self.cache.clone();
         let manifest = self.manifest.clone();
-        let location: Arc<str> = manifest.prefix.as_str().into();
+        let prefix = self.prefix.clone();
         let store = self.store.clone();
         let handle = self.handle.clone();
         let parts = self.parts.clone();
@@ -430,7 +445,7 @@ impl SamplesFormatReader for SamplesReader {
                 for part in &manifest.files {
                     let bounds = Bounds { first: part.first, last: part.last, min: part.min_timestamp, max: part.max_timestamp };
                     if !matches(bounds, &request, ids.as_ref()) { continue; }
-                    let path = manifest.part_path(part.part_id);
+                    let path = location::narthex_part_path(&prefix, part.part_id as usize, "samples");
                     let reader = parts[part.part_id as usize].get_or_try_init(|| async {
                         let part_open_started = Instant::now();
                         let result =
@@ -438,7 +453,7 @@ impl SamplesFormatReader for SamplesReader {
                         metrics.add_elapsed("samples_part_reader", part_open_started.elapsed());
                         result
                     }).await?;
-                    let object = MetadataPart { samples_location: Some((handle.region_id(), location.clone())), generation: manifest.generation, part_id: part.part_id };
+                    let object = MetadataPart { samples_location: Some((handle.region_id(), prefix.clone())), generation: manifest.generation, part_id: part.part_id };
                     let descriptor = part.clone();
                     let point = ids.as_ref().filter(|ids| ids.len() == 1).and_then(|ids| ids.first()).copied();
                     let groups = if let Some(id) = point {
@@ -540,12 +555,12 @@ impl SamplesFormatReader for SamplesReader {
             for part in &manifest.files {
                 let bounds = Bounds { first: part.first, last: part.last, min: part.min_timestamp, max: part.max_timestamp };
                 if !matches(bounds, &request, ids.as_ref()) { adjacent = false; continue; }
-                let path = manifest.part_path(part.part_id);
+                let path = location::narthex_part_path(&prefix, part.part_id as usize, "samples");
                 // One lazy reader per accessed part, shared across this query's streams.
                 let reader = parts[part.part_id as usize].get_or_try_init(|| async {
                     ObjectReader::open(cache.as_ref(), Some(&handle), crate::cache::file_cache::FileType::Samples(Some(part.part_id)), &store, &path, part.file_size).await
                 }).await?;
-                let object = MetadataPart { samples_location: Some((handle.region_id(), location.clone())), generation: manifest.generation, part_id: part.part_id };
+                let object = MetadataPart { samples_location: Some((handle.region_id(), prefix.clone())), generation: manifest.generation, part_id: part.part_id };
                 let metadata_started = Instant::now();
                 let directories = tail_groups.clone();
                 let descriptor = part.clone();

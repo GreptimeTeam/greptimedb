@@ -297,7 +297,7 @@ async fn corrupt_key_reference_is_rejected_before_rows() {
         compression: 0,
     };
     rewritten.extend_from_slice(&super::encode_tail(&manifest, 0, &[trailer]));
-    let handle = rewrite_part(&store, handle, manifest, rewritten).await;
+    let handle = rewrite_part(&store, handle, rewritten).await;
     let reader = format.reader(store, handle).await.unwrap();
     let mut stream = reader.read(request(&[TABLE_ID_COLUMN])).unwrap();
     let error = stream
@@ -509,7 +509,7 @@ async fn key_bytes_that_disagree_with_the_descriptor_are_rejected() {
 async fn part_root(store: &ObjectStore, handle: &FileHandle, part: u32) -> (Group, Page, Vec<u8>) {
     let manifest = super::manifest(store, handle).await;
     let bytes = store
-        .read(&manifest.part_path(part))
+        .read(&super::sample_part_path(handle, part))
         .await
         .unwrap()
         .to_bytes()
@@ -553,7 +553,7 @@ async fn edit_keys(
     replacement.extend_from_slice(&bytes[old..group.root.payload.end().unwrap() as usize]);
     group.root.payload.offset = group.key_end;
     replacement.extend(super::encode_tail(&manifest, part, &[group]));
-    super::rewrite_numbered_part(store, handle, manifest, part, replacement).await
+    super::rewrite_numbered_part(store, handle, part, replacement).await
 }
 
 /// Rewrites the two stored key entries of a two-series part in place.

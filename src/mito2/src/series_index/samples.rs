@@ -43,7 +43,6 @@ use crate::series_index::artifact::ArtifactFormat;
 use crate::series_index::columnar::{invalid, require, unsupported};
 use crate::series_index::identity::IdentityEncoding;
 use crate::series_index::{MetricSeriesId, TABLE_ID_COLUMN, TSID_COLUMN};
-use crate::sst::location;
 
 /// Reject unsupported narthex schemas before accepting mutations that cannot flush.
 pub(crate) fn validate_narthex_metadata(
@@ -286,9 +285,6 @@ enum SamplesLayout {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Manifest {
-    /// Resolved from the owning file, not persisted in the codec manifest.
-    #[serde(skip)]
-    prefix: String,
     format: ArtifactFormat,
     layout: SamplesLayout,
     /// Mandatory discriminator; see [`IdentityEncoding`]. Never defaulted on read.
@@ -313,7 +309,6 @@ struct MemoryArtifact {
 impl Manifest {
     fn retained_size(&self) -> usize {
         std::mem::size_of::<Self>()
-            + self.prefix.capacity()
             + self.timestamp.name.capacity()
             + self.files.capacity() * std::mem::size_of::<Part>()
             + self.fields.capacity() * std::mem::size_of::<ValueColumn>()
@@ -324,9 +319,6 @@ impl Manifest {
                 .sum::<usize>()
     }
 
-    fn part_path(&self, id: u32) -> String {
-        location::narthex_part_path(&self.prefix, id as usize, "samples")
-    }
     fn validate_schema(&self) -> Result<()> {
         require(
             (1..=MAX_FIELDS).contains(&self.fields.len()),

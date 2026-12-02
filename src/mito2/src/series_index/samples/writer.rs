@@ -48,6 +48,7 @@ use crate::series_index::samples::{
     histogram, invalid, require, valid_rows, validate_narthex_metadata,
 };
 use crate::sst::file::NarthexSamplePartMeta;
+use crate::sst::location::narthex_part_path;
 
 use crate::sst::DEFAULT_WRITE_BUFFER_SIZE;
 
@@ -215,6 +216,7 @@ pub(crate) struct SamplesWriter {
     parts: smallvec::SmallVec<[NarthexSamplePartMeta; 1]>,
     options: ColumnarSamplesFormat,
     manifest: Manifest,
+    prefix: String,
     outputs: Destination,
     compressor: zstd::bulk::Compressor<'static>,
     output_buffer: SampleBuffer,
@@ -302,7 +304,6 @@ impl SamplesWriter {
             .transpose()?;
         let pending_fields = fields.iter().map(PendingField::new).collect();
         let manifest = Manifest {
-            prefix: prefix.to_string(),
             format: ArtifactFormat::ColumnarSamples,
             layout: if options.ipc_pages {
                 SamplesLayout::ArrowIpc
@@ -330,6 +331,7 @@ impl SamplesWriter {
             parts: Default::default(),
             options,
             manifest,
+            prefix: prefix.to_owned(),
             outputs,
             compressor: zstd::bulk::Compressor::new(1)
                 .map_err(|e| invalid(format!("sample compression: {e}")))?,
@@ -412,7 +414,9 @@ impl SamplesWriter {
             if !self.outputs.is_open() {
                 let id = u32::try_from(self.parts.len())
                     .map_err(|_| invalid("too many sample parts"))?;
-                self.outputs.open(self.manifest.part_path(id)).await?;
+                self.outputs
+                    .open(narthex_part_path(&self.prefix, id as usize, "samples"))
+                    .await?;
                 self.output_buffer
                     .write(&mut self.outputs, metadata::HEADER)
                     .await?;
@@ -674,7 +678,9 @@ impl SamplesWriter {
         if !self.outputs.is_open() {
             let id =
                 u32::try_from(self.parts.len()).map_err(|_| invalid("too many sample parts"))?;
-            self.outputs.open(self.manifest.part_path(id)).await?;
+            self.outputs
+                .open(narthex_part_path(&self.prefix, id as usize, "samples"))
+                .await?;
             self.output_buffer
                 .write(&mut self.outputs, metadata::HEADER)
                 .await?;
@@ -843,7 +849,7 @@ impl SamplesWriter {
                 .checked_add(part.file_size)
                 .ok_or_else(|| invalid("sample artifact size overflow"))?;
             objects.push(ArtifactObject {
-                path: self.manifest.part_path(index as u32),
+                path: narthex_part_path(&self.prefix, index, "samples"),
                 file_size: part.file_size,
             });
         }
