@@ -52,26 +52,13 @@ impl fmt::Display for WindowError {
 
 impl std::error::Error for WindowError {}
 
-/// Returns an [`EvalStmt`] for the output grid points whose indices are in
-/// `[first, last)`.
+/// Returns the statement for output grid indices `[first, last)`.
 ///
-/// The grid is the one the planners evaluate on: both floor `start` and `end` to
-/// whole milliseconds since the epoch ([`signed_millis_since_epoch`]) and lay
-/// `start_ms + i * step_ms` out from there, so an instant with a sub-millisecond
-/// field is not a grid point of either. The returned statement therefore starts
-/// and ends on that integer grid, as whole-millisecond [`SystemTime`]s, and
-/// keeps the expression, step, and lookback unchanged. It does not round to
-/// wall-clock buckets.
-///
-/// Every millisecond value planning derives from the statement is validated the
-/// way planning validates it, so a statement planning would refuse never yields
-/// a window: the step and the lookback have to survive the narrowing to `i64`
-/// milliseconds, and the range of an admitted `rate` has to be a positive whole
-/// number of them.
-///
-/// The caller remains responsible for making sure that the evaluator reads the
-/// input history each selected point needs (for example the complete range of
-/// `rate(x[5m])`); selecting output points does not narrow that history.
+/// The grid is the planners' millisecond grid: `start` and `end` are floored to
+/// whole milliseconds and points are `start_ms + i * step_ms`. Expression, step
+/// and lookback are kept, and a statement planning would refuse yields no window.
+/// The caller must still read the input history each point needs (e.g. the full
+/// range of `rate(x[5m])`).
 pub fn windowed_eval_stmt(
     original: &EvalStmt,
     first: usize,
@@ -110,7 +97,10 @@ pub fn windowed_source_table(expr: &PromExpr) -> Result<&str, WindowError> {
 }
 
 /// The range of an admitted `rate`'s matrix selector in milliseconds, or zero for a selector.
-fn max_input_range_ms(expr: &PromExpr) -> Result<i64, WindowError> {
+///
+/// [`WindowGrid::of`] runs this to refuse what planning refuses; the frontend's sequence-probe
+/// cache also reads the value to bound the input a chunk depends on.
+pub fn max_input_range_ms(expr: &PromExpr) -> Result<i64, WindowError> {
     let admitted = admit(expr).ok_or(WindowError::NotEligible)?;
     match admitted.matrix {
         Some(matrix) => range_millis(matrix.range),
@@ -161,13 +151,8 @@ fn unparen(mut expr: &PromExpr) -> &PromExpr {
     expr
 }
 
-/// The table `selector` names, or `None` when it qualifies that table in a way the
-/// name alone cannot carry.
-///
-/// `__name__` names the table the selector reads, and `__schema__`/`__database__`
-/// move it to another one, so a caller that only gets a table name back cannot tell
-/// which table the selector actually reads; all three fail closed. A matcher that
-/// only restricts rows of the named table (`host="a"`) is admitted.
+/// The table `selector` names, or `None` for `@`/`offset`, `or` matchers, or a
+/// `__name__`/`__schema__`/`__database__` matcher (see [`windowed_source_table`]).
 fn named_selector(selector: &VectorSelector) -> Option<&str> {
     if selector.at.is_some()
         || selector.offset.is_some()
@@ -218,9 +203,6 @@ fn range_millis(duration: Duration) -> Result<i64, WindowError> {
 pub struct WindowGrid {
     spec: GridSpec,
     /// Last grid point, in milliseconds since the epoch.
-    ///
-    /// [`GridSpec`] bounds every position of the grid, so deriving it again on every
-    /// read would only re-establish what it already guarantees.
     last_ms: i64,
 }
 
@@ -229,9 +211,7 @@ impl WindowGrid {
     pub fn of(stmt: &EvalStmt) -> Result<Self, WindowError> {
         max_input_range_ms(&stmt.expr)?;
         let step_ms = step_millis(stmt.interval)?;
-        // A lookback is not narrowed further than planning narrows it: both routes
-        // keep it in milliseconds, so a value that does not survive that conversion
-        // is one they cannot evaluate with.
+        // Planning keeps the lookback in i64 milliseconds.
         i64::try_from(stmt.lookback_delta.as_millis()).map_err(|_| WindowError::Overflow)?;
 
         let spec = grid_spec(millis(stmt.start)?, millis(stmt.end)?, step_ms)?;

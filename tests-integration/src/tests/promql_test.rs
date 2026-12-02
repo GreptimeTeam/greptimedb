@@ -20289,8 +20289,10 @@ enum DifferentialShape {
     Selector,
     /// `rate(window_diff[60s])`.
     Rate,
-    /// `sum(rate(window_diff[60s]))`, the one aggregate the allowlist admits.
+    /// `sum(rate(window_diff[60s]))`, the aggregate over the range function.
     SumRate,
+    /// `sum(window_diff)`, the aggregate over a bare selector.
+    SumSelector,
 }
 
 impl DifferentialShape {
@@ -20303,7 +20305,7 @@ impl DifferentialShape {
     fn row_label(self) -> Option<&'static str> {
         match self {
             Self::Selector | Self::Rate => Some("host"),
-            Self::SumRate => None,
+            Self::SumSelector | Self::SumRate => None,
         }
     }
 }
@@ -20410,7 +20412,7 @@ async fn windowed_promql_evaluation_matches_full_range_evaluation() {
     )
     .await;
 
-    // A bare selector, a range function, and the `sum` of one: the three shapes the v1 allowlist
+    // A bare selector, a range function, and the `sum` of each: the four shapes the v1 allowlist
     // admits. Each runs on both routes, and each route is checked against itself only - the
     // comparison is full range versus the windows of the same route, never one route against the
     // other.
@@ -20420,6 +20422,10 @@ async fn windowed_promql_evaluation_matches_full_range_evaluation() {
         (DIFFERENTIAL_TABLE.to_string(), DifferentialShape::Selector),
         (range_function.clone(), DifferentialShape::Rate),
         (sum_of_range_function, DifferentialShape::SumRate),
+        (
+            format!("sum({DIFFERENTIAL_TABLE})"),
+            DifferentialShape::SumSelector,
+        ),
     ] {
         for native in [false, true] {
             let route = if native { "native" } else { "legacy" };
@@ -20550,8 +20556,9 @@ async fn windowed_promql_evaluation_matches_full_range_evaluation() {
                         );
                     }
                 }
-                // Compared by `full == merged` above: the split does not split a point's vector.
-                DifferentialShape::SumRate => {}
+                // Compared by `full == merged` above: the split does not split a point's vector,
+                // and an aggregate folds to at most one row per point either way.
+                DifferentialShape::SumRate | DifferentialShape::SumSelector => {}
             }
         }
     }
