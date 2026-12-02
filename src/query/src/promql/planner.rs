@@ -721,7 +721,7 @@ impl PromPlanner {
             Some(step) => step.as_millis() as _,
             None => DEFAULT_SUBQUERY_STEP_MS,
         };
-        ensure!(self.ctx.interval > 0, ZeroRangeSelectorSnafu);
+        ensure!(self.ctx.interval > 0, ZeroSubqueryStepSnafu);
         let current_start = self.ctx.start;
         let current_end = self.ctx.end;
         // Reject an invalid parent window rather than treating it as empty.
