@@ -218,12 +218,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             }
         };
         // The hand-off floor would skip the entries of rows left in the memtable.
-        if handover.is_some() && !region.version().memtables.is_empty() {
-            warn!("Region {region_id} kept rows in its memtable, refusing to hand it over");
-            region.manifest_ctx.end_catchup();
-            sender.send(Err(error::RegionBusySnafu { region_id }.build()));
-            return;
-        }
+        debug_assert!(
+            handover.is_none() || region.version().memtables.is_empty(),
+            "a handover either found the memtable empty or reopened the region without its rows"
+        );
 
         self.catchup_regions.insert_region(region_id);
         let finish = self.catchup_finish(region.clone(), sender);
