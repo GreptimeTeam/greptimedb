@@ -18,7 +18,8 @@
 //! to various storage backends (S3, OSS, GCS, Azure Blob, local filesystem).
 
 use std::collections::BTreeSet;
-use std::path::Component;
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
 
 use async_trait::async_trait;
 use common_datasource::packed_writer::WRITE_BYTES;
@@ -28,7 +29,7 @@ use object_store::util::{with_instrument_layers, with_retry_layers};
 use object_store::{
     AzblobConnection, ErrorKind, GcsConnection, ObjectStore, OssConnection, S3Connection,
 };
-use snafu::ResultExt;
+use snafu::{IntoError, ResultExt};
 use url::Url;
 
 use crate::common::ObjectStoreConfig;
@@ -41,7 +42,7 @@ use crate::data::export_v2::manifest::{MANIFEST_FILE, Manifest};
 #[cfg(test)]
 use crate::data::export_v2::schema::SchemaDefinition;
 use crate::data::export_v2::schema::{SCHEMA_DIR, SCHEMAS_FILE, SchemaSnapshot};
-use crate::data::path::data_dir_for_schema_chunk;
+use crate::data::path::{data_dir_for_schema, data_dir_for_schema_chunk};
 
 struct RemoteLocation {
     bucket_or_container: String,
@@ -290,6 +291,14 @@ pub trait SnapshotStorage: Send + Sync {
     /// Lists files recursively under a relative prefix.
     async fn list_files_recursive(&self, prefix: &str) -> Result<Vec<String>>;
 
+    /// Deletes all objects under a schema's chunk directory prefix.
+    #[allow(dead_code)]
+    async fn delete_chunk_dir(&self, schema: &str, chunk_id: u32) -> Result<()>;
+
+    /// Lists canonical positive chunk directory IDs under a schema, sorted ascending.
+    #[allow(dead_code)]
+    async fn list_chunk_dirs(&self, schema: &str) -> Result<Vec<u32>>;
+
     /// Checks fresh output directories or removes a terminated, unfinished chunk's files.
     async fn prepare_export_chunk(
         &self,
@@ -314,6 +323,7 @@ pub trait SnapshotStorage: Send + Sync {
 pub struct OpenDalStorage {
     object_store: ObjectStore,
     target_uri: String,
+    local_root: Option<PathBuf>,
 }
 
 impl OpenDalStorage {
@@ -321,6 +331,7 @@ impl OpenDalStorage {
         Self {
             object_store,
             target_uri: target_uri.to_string(),
+            local_root: None,
         }
     }
 
@@ -360,10 +371,11 @@ impl OpenDalStorage {
 
         let builder = Fs::default().root(&path);
         let object_store = ObjectStore::new(builder).context(BuildObjectStoreSnafu)?;
-        Ok(Self::new_operator_rooted(
-            Self::finish_local_store(object_store),
-            uri,
-        ))
+        Ok(Self {
+            object_store: Self::finish_local_store(object_store),
+            target_uri: uri.to_string(),
+            local_root: Some(PathBuf::from(path)),
+        })
     }
 
     fn from_file_uri_with_config(uri: &str, storage: &ObjectStoreConfig) -> Result<Self> {
@@ -571,6 +583,10 @@ impl OpenDalStorage {
 
     /// Writes bytes to a file.
     async fn write_file(&self, path: &str, data: Vec<u8>) -> Result<()> {
+        if let Some(root) = &self.local_root {
+            return write_local_file_atomically(root, path, data).await;
+        }
+
         let mut writer = self
             .object_store
             .writer_with(path)
@@ -745,6 +761,69 @@ impl SnapshotStorage for OpenDalStorage {
         Ok(files)
     }
 
+    async fn delete_chunk_dir(&self, schema: &str, chunk_id: u32) -> Result<()> {
+        validate_schema_name(schema, &self.target_uri)?;
+        if chunk_id == 0 {
+            return InvalidUriSnafu {
+                uri: self.target_uri.as_str(),
+                reason: "chunk_id must be greater than 0",
+            }
+            .fail();
+        }
+
+        let prefix = data_dir_for_schema_chunk(schema, chunk_id);
+        match self.object_store.delete_with(&prefix).recursive(true).await {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).with_context(|_| StorageOperationSnafu {
+                operation: format!("delete chunk dir {prefix}"),
+            }),
+        }
+    }
+
+    async fn list_chunk_dirs(&self, schema: &str) -> Result<Vec<u32>> {
+        validate_schema_name(schema, &self.target_uri)?;
+        let prefix = data_dir_for_schema(schema);
+        let mut lister = match self
+            .object_store
+            .lister_with(&prefix)
+            .recursive(false)
+            .await
+        {
+            Ok(lister) => lister,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => {
+                return Err(error).with_context(|_| StorageOperationSnafu {
+                    operation: format!("list {prefix}"),
+                });
+            }
+        };
+
+        let mut chunk_ids = BTreeSet::new();
+        while let Some(entry) = match lister.try_next().await {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(error).with_context(|_| StorageOperationSnafu {
+                    operation: format!("list {prefix}"),
+                });
+            }
+        } {
+            let Some(relative) = entry.path().strip_prefix(&prefix) else {
+                continue;
+            };
+            let relative = relative.trim_end_matches('/');
+            if relative.is_empty() || relative.contains('/') || !entry.metadata().is_dir() {
+                continue;
+            }
+            if let Some(chunk_id) = parse_canonical_chunk_id(relative) {
+                chunk_ids.insert(chunk_id);
+            }
+        }
+
+        Ok(chunk_ids.into_iter().collect())
+    }
+
     async fn prepare_export_chunk(
         &self,
         schemas: &[String],
@@ -814,6 +893,114 @@ impl SnapshotStorage for OpenDalStorage {
     }
 }
 
+#[allow(dead_code)]
+fn validate_schema_name(schema: &str, target_uri: &str) -> Result<()> {
+    if schema.is_empty() {
+        return InvalidUriSnafu {
+            uri: target_uri,
+            reason: "schema name must not be empty",
+        }
+        .fail();
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+fn parse_canonical_chunk_id(segment: &str) -> Option<u32> {
+    let id = segment.parse::<u32>().ok()?;
+    (id > 0 && id.to_string() == segment).then_some(id)
+}
+
+fn resolve_local_file_path(root: &Path, rel_path: &str) -> Result<PathBuf> {
+    let invalid = || InvalidUriSnafu {
+        uri: rel_path,
+        reason: "local snapshot path must be a non-empty relative file path without traversal segments",
+    };
+    if rel_path.is_empty()
+        || rel_path.ends_with('/')
+        || rel_path.contains(['\\', '\0'])
+        || rel_path
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return invalid().fail();
+    }
+
+    let mut resolved = root.to_path_buf();
+    let mut component_count = 0usize;
+    for component in Path::new(rel_path).components() {
+        match component {
+            Component::Normal(segment) => {
+                resolved.push(segment);
+                component_count += 1;
+            }
+            Component::Prefix(_)
+            | Component::RootDir
+            | Component::CurDir
+            | Component::ParentDir => {
+                return invalid().fail();
+            }
+        }
+    }
+
+    if component_count == 0 {
+        return invalid().fail();
+    }
+
+    Ok(resolved)
+}
+
+async fn write_local_file_atomically(root: &Path, path: &str, data: Vec<u8>) -> Result<()> {
+    let target = resolve_local_file_path(root, path)?;
+    let op = format!("write {path}");
+    tokio::task::spawn_blocking(move || write_local_file_sync(&target, &data))
+        .await
+        .map_err(|error| {
+            StorageOperationSnafu {
+                operation: op.clone(),
+            }
+            .into_error(
+                object_store::Error::new(ErrorKind::Unexpected, "local write task failed")
+                    .set_source(error),
+            )
+        })?
+        .map_err(|error| io_to_storage_error(op, error))
+}
+
+fn write_local_file_sync(target: &Path, data: &[u8]) -> std::io::Result<()> {
+    let parent = target.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "local target path has no parent directory",
+        )
+    })?;
+    std::fs::create_dir_all(parent)?;
+    let mut temp = tempfile::Builder::new()
+        .prefix(".greptime-tmp-")
+        .tempfile_in(parent)?;
+    temp.write_all(data)?;
+    temp.flush()?;
+    temp.as_file().sync_data()?;
+    temp.persist(target).map_err(|err| err.error)?;
+    Ok(())
+}
+
+fn io_to_storage_error(
+    operation: String,
+    error: std::io::Error,
+) -> crate::data::export_v2::error::Error {
+    let kind = match error.kind() {
+        std::io::ErrorKind::NotFound => ErrorKind::NotFound,
+        std::io::ErrorKind::PermissionDenied => ErrorKind::PermissionDenied,
+        std::io::ErrorKind::AlreadyExists => ErrorKind::AlreadyExists,
+        std::io::ErrorKind::IsADirectory => ErrorKind::IsADirectory,
+        std::io::ErrorKind::NotADirectory => ErrorKind::NotADirectory,
+        _ => ErrorKind::Unexpected,
+    };
+    StorageOperationSnafu { operation }
+        .into_error(object_store::Error::new(kind, "local filesystem error").set_source(error))
+}
+
 fn valid_packed_chunk_filename(name: &str) -> bool {
     name == common_datasource::packed_snapshot::PACK_INDEX_FILE
         || [("pack-", ".bin"), ("table-", ".parquet")]
@@ -839,7 +1026,7 @@ mod tests {
 
     use object_store::ObjectStore;
     use object_store::layers::mock::MockLayerBuilder;
-    use object_store::services::Fs;
+    use object_store::services::{Fs, Memory};
     use tempfile::tempdir;
     use url::Url;
 
@@ -853,6 +1040,19 @@ mod tests {
         OpenDalStorage::new_operator_rooted(
             OpenDalStorage::finish_local_store(object_store),
             Url::from_directory_path(dir).unwrap().as_ref(),
+        )
+    }
+
+    fn make_storage_with_file_uri(dir: &std::path::Path) -> OpenDalStorage {
+        let uri = Url::from_directory_path(dir).unwrap().to_string();
+        OpenDalStorage::from_file_uri(&uri).unwrap()
+    }
+
+    fn make_storage_with_memory() -> OpenDalStorage {
+        let object_store = ObjectStore::new(Memory::default()).unwrap();
+        OpenDalStorage::new_operator_rooted(
+            OpenDalStorage::finish_local_store(object_store),
+            "s3://bucket/snapshot",
         )
     }
 
@@ -1409,5 +1609,286 @@ mod tests {
 
         assert!(!snapshot_root.join("manifest.json").exists());
         assert!(sibling.join("keep.txt").exists());
+    }
+
+    async fn assert_delete_chunk_dir_behavior(storage: &OpenDalStorage) {
+        assert!(storage.delete_chunk_dir("", 1).await.is_err());
+        assert!(storage.delete_chunk_dir("public", 0).await.is_err());
+
+        storage.delete_chunk_dir("public", 2).await.unwrap();
+
+        let encoded_schema = "../other";
+        let encoded_file = format!("{}a.parquet", data_dir_for_schema_chunk(encoded_schema, 2));
+        for path in [
+            "data/public/1/keep.parquet",
+            "data/public/2/a.parquet",
+            "data/public/2/notes.txt",
+            "data/public/2/nested/deep/file.bin",
+            "data/other/2/sibling.parquet",
+            encoded_file.as_str(),
+        ] {
+            storage.write_text(path, "payload").await.unwrap();
+        }
+        storage
+            .create_dir_all("data/public/2/empty_sub/")
+            .await
+            .unwrap();
+        storage.create_dir_all("data/public/3/").await.unwrap();
+
+        storage.delete_chunk_dir("public", 2).await.unwrap();
+        storage.delete_chunk_dir("public", 2).await.unwrap();
+        storage.delete_chunk_dir("public", 3).await.unwrap();
+        storage.delete_chunk_dir(encoded_schema, 2).await.unwrap();
+
+        assert!(
+            storage
+                .list_files_recursive("data/public/2/")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!storage.file_exists(&encoded_file).await.unwrap());
+        assert_eq!(storage.list_chunk_dirs("public").await.unwrap(), vec![1]);
+        assert_eq!(
+            storage
+                .read_text("data/public/1/keep.parquet")
+                .await
+                .unwrap(),
+            "payload"
+        );
+        assert_eq!(
+            storage
+                .read_text("data/other/2/sibling.parquet")
+                .await
+                .unwrap(),
+            "payload"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_delete_chunk_dir_local_fs_and_memory() {
+        let dir = tempdir().unwrap();
+        let fs_storage = make_storage_with_file_uri(dir.path());
+        assert_delete_chunk_dir_behavior(&fs_storage).await;
+        assert!(!dir.path().join("data").join("public").join("2").exists());
+        assert!(!dir.path().join("data").join("public").join("3").exists());
+
+        let mem_storage = make_storage_with_memory();
+        assert_delete_chunk_dir_behavior(&mem_storage).await;
+    }
+
+    #[tokio::test]
+    async fn test_delete_chunk_dir_propagates_storage_error() {
+        let dir = tempdir().unwrap();
+        let mut storage = make_storage_with_file_uri(dir.path());
+        storage
+            .write_text("data/public/2/a.parquet", "keep")
+            .await
+            .unwrap();
+        storage.object_store = storage.object_store.layer(
+            MockLayerBuilder::default()
+                .deleter_factory(Arc::new(|_| Box::new(())))
+                .build()
+                .unwrap(),
+        );
+
+        let error = storage.delete_chunk_dir("public", 2).await.unwrap_err();
+        let Error::StorageOperation { error, .. } = error else {
+            panic!("expected StorageOperation error, got {error:?}");
+        };
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        assert_eq!(
+            storage.read_text("data/public/2/a.parquet").await.unwrap(),
+            "keep"
+        );
+    }
+
+    async fn assert_list_chunk_dirs_behavior(storage: &OpenDalStorage) {
+        assert!(storage.list_chunk_dirs("").await.is_err());
+        assert!(storage.list_chunk_dirs("public").await.unwrap().is_empty());
+
+        storage.create_dir_all("data/empty_db/").await.unwrap();
+        assert!(
+            storage
+                .list_chunk_dirs("empty_db")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        for path in [
+            "data/public/10/a.parquet",
+            "data/public/2/b.parquet",
+            "data/public/1/nested/c.parquet",
+            "data/public/0/zero.parquet",
+            "data/public/01/leading_zero.parquet",
+            "data/public/+3/plus.parquet",
+            "data/public/abc/non_numeric.parquet",
+            "data/public/5",
+            "data/public/notes.txt",
+        ] {
+            storage.write_text(path, "data").await.unwrap();
+        }
+        assert_eq!(
+            storage.list_chunk_dirs("public").await.unwrap(),
+            vec![1, 2, 10]
+        );
+
+        let encoded_schema = "../public";
+        storage
+            .write_text(
+                &format!("{}7/a.parquet", data_dir_for_schema(encoded_schema)),
+                "encoded",
+            )
+            .await
+            .unwrap();
+        storage
+            .write_text(
+                &format!("{}4/b.parquet", data_dir_for_schema(encoded_schema)),
+                "encoded",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            storage.list_chunk_dirs(encoded_schema).await.unwrap(),
+            vec![4, 7]
+        );
+        assert_eq!(
+            storage.list_chunk_dirs("public").await.unwrap(),
+            vec![1, 2, 10]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_list_chunk_dirs_local_fs_and_memory() {
+        let dir = tempdir().unwrap();
+        let fs_storage = make_storage_with_file_uri(dir.path());
+        assert_list_chunk_dirs_behavior(&fs_storage).await;
+
+        let mem_storage = make_storage_with_memory();
+        assert_list_chunk_dirs_behavior(&mem_storage).await;
+    }
+
+    fn has_temp_files(dir: &Path) -> bool {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with(".greptime-tmp-"))
+            })
+    }
+
+    #[tokio::test]
+    async fn test_local_atomic_write_creates_parents_overwrites_and_cleans_temp() {
+        let parent = tempdir().unwrap();
+        let snapshot_root = parent.path().join("new_snapshot");
+        let uri = Url::from_directory_path(&snapshot_root)
+            .unwrap()
+            .to_string();
+        let storage = OpenDalStorage::from_file_uri(&uri).unwrap();
+
+        let manifest_v1 = Manifest::new_full(
+            "greptime".to_string(),
+            vec!["public".to_string()],
+            TimeRange::unbounded(),
+            DataFormat::Parquet,
+        );
+        storage.write_manifest(&manifest_v1).await.unwrap();
+        assert_eq!(
+            storage.read_manifest().await.unwrap().snapshot_id,
+            manifest_v1.snapshot_id
+        );
+
+        let manifest_v2 = Manifest::new_schema_only(
+            "greptime".to_string(),
+            vec!["public".to_string(), "metrics".to_string()],
+        );
+        storage.write_manifest(&manifest_v2).await.unwrap();
+        let loaded = storage.read_manifest().await.unwrap();
+        assert_eq!(loaded.snapshot_id, manifest_v2.snapshot_id);
+        assert!(loaded.schema_only);
+        assert!(!has_temp_files(&snapshot_root));
+
+        let mut schema_snapshot = SchemaSnapshot::new();
+        schema_snapshot.add_schema(SchemaDefinition {
+            catalog: "greptime".to_string(),
+            name: "public".to_string(),
+            options: HashMap::new(),
+        });
+        storage.write_schema(&schema_snapshot).await.unwrap();
+        assert_eq!(storage.read_schema().await.unwrap(), schema_snapshot);
+        assert!(!has_temp_files(&snapshot_root.join(SCHEMA_DIR)));
+
+        storage
+            .write_text("schema/ddl/public.sql", "v1")
+            .await
+            .unwrap();
+        storage
+            .write_text("schema/ddl/public.sql", "v2")
+            .await
+            .unwrap();
+        assert_eq!(
+            storage.read_text("schema/ddl/public.sql").await.unwrap(),
+            "v2"
+        );
+        assert!(!has_temp_files(&snapshot_root.join(SCHEMA_DIR).join("ddl")));
+    }
+
+    #[tokio::test]
+    async fn test_local_atomic_write_preserves_existing_on_error_and_rejects_invalid_paths() {
+        let dir = tempdir().unwrap();
+        let storage = make_storage_with_file_uri(dir.path());
+
+        let blocking_dir = dir.path().join("schema").join("ddl").join("blocked.sql");
+        std::fs::create_dir_all(&blocking_dir).unwrap();
+        std::fs::write(blocking_dir.join("keep.txt"), b"intact").unwrap();
+
+        let err = storage
+            .write_text("schema/ddl/blocked.sql", "new")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::StorageOperation { .. }));
+        assert_eq!(
+            std::fs::read_to_string(blocking_dir.join("keep.txt")).unwrap(),
+            "intact"
+        );
+        assert!(!has_temp_files(blocking_dir.parent().unwrap()));
+
+        storage
+            .write_text("existing_file", "original")
+            .await
+            .unwrap();
+        let err = storage
+            .write_text("existing_file/child.txt", "new")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::StorageOperation { .. }));
+        assert_eq!(
+            storage.read_text("existing_file").await.unwrap(),
+            "original"
+        );
+        assert!(!has_temp_files(dir.path()));
+
+        for bad in [
+            "",
+            "/manifest.json",
+            "../escape.json",
+            "a/../b.json",
+            "./manifest.json",
+            "a/./b.json",
+            "a//b.json",
+            "schema/",
+            r"schema\ddl.sql",
+            "a\0b",
+        ] {
+            let err = storage.write_text(bad, "x").await.unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidUri { .. }),
+                "expected InvalidUri for {bad:?}, got {err:?}"
+            );
+        }
     }
 }
