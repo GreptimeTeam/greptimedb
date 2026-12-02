@@ -1951,32 +1951,46 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                         error!(e; "Failed to set region {} role state to {:?}", region_id, region_role_state);
                     }
                 }
-                // The call commits outside the worker when it ends staging or backfills metadata.
-                handle_reload::notify_if_fenced(&request_sender, &region).await;
-                // The wait below needs only the last entry id.
-                drop(region);
-                let response = match result {
-                    Ok(last_entry_id) => {
-                        let durable = match &durability_barrier {
-                            // A Follower reports its last entry id, read after writes are fenced,
-                            // only once it is durable.
-                            Some(barrier) => tokio::select! {
-                                result = barrier.wait(last_entry_id) => result,
-                                _ = sender.closed() => return,
-                            },
-                            None => Ok(()),
-                        };
-                        match durable {
-                            Ok(()) => SetRegionRoleStateResponse::success(
+                // A Follower reports its last entry id, read after writes are fenced, only once it
+                // is durable; any other outcome is replied to at once.
+                let (last_entry_id, barrier) = match (result, durability_barrier) {
+                    (Ok(last_entry_id), Some(barrier)) => (last_entry_id, barrier),
+                    (result, _) => {
+                        let _ = sender.send(match result {
+                            Ok(last_entry_id) => SetRegionRoleStateResponse::success(
                                 SetRegionRoleStateSuccess::mito(last_entry_id),
                             ),
                             Err(e) => {
-                                error!(e; "Failed to wait for the WAL of region {} through entry {}", region_id, last_entry_id);
                                 SetRegionRoleStateResponse::invalid_transition(BoxedError::new(e))
                             }
-                        }
+                        });
+                        // The call commits outside the worker when it ends staging or backfills
+                        // metadata.
+                        handle_reload::notify_if_fenced(&request_sender, &region).await;
+                        return;
                     }
-                    Err(e) => SetRegionRoleStateResponse::invalid_transition(BoxedError::new(e)),
+                };
+                handle_reload::notify_if_fenced(&request_sender, &region).await;
+                // The wait below needs only the last entry id.
+                drop(region);
+                debug!(
+                    "Region {} waits for its WAL through entry {}",
+                    region_id, last_entry_id
+                );
+                let response = tokio::select! {
+                    result = barrier.wait(last_entry_id) => match result {
+                        Ok(()) => SetRegionRoleStateResponse::success(
+                            SetRegionRoleStateSuccess::mito(last_entry_id),
+                        ),
+                        Err(e) => {
+                            error!(e; "Failed to wait for the WAL of region {} through entry {}", region_id, last_entry_id);
+                            SetRegionRoleStateResponse::invalid_transition(BoxedError::new(e))
+                        }
+                    },
+                    _ = sender.closed() => {
+                        debug!("Region {} stops waiting for its WAL: nobody waits for the reply", region_id);
+                        return;
+                    }
                 };
                 let _ = sender.send(response);
             });

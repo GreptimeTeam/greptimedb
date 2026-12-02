@@ -1072,7 +1072,8 @@ mod tests {
         mailbox_ctx
             .insert_heartbeat_response_receiver(Channel::Datanode(to_peer_id), candidate_tx)
             .await;
-        // The slow path waits for the leader's lease no longer than the procedure's time.
+        // The lease ends with the procedure's time, so once the mailbox expiry ends the only
+        // attempt the test does not wait for the lease.
         ctx.volatile_ctx
             .set_leader_region_lease_deadline(ctx.persistent_ctx.timeout);
 
