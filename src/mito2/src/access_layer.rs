@@ -425,11 +425,7 @@ impl AccessLayer {
         let region_id = request.metadata.region_id;
         let region_metadata = request.metadata.clone();
         let cache_manager = request.cache_manager.clone();
-        let override_sequence = if request.preserve_row_sequence {
-            None
-        } else {
-            request.max_sequence
-        };
+        let override_sequence = request.override_sequence();
 
         let sst_info = if let Some(write_cache) = cache_manager.write_cache()
             && limits.is_none()
@@ -751,6 +747,28 @@ pub struct SstWriteRequest {
     pub inverted_index_config: InvertedIndexConfig,
     pub fulltext_index_config: FulltextIndexConfig,
     pub bloom_filter_index_config: BloomFilterConfig,
+}
+
+impl SstWriteRequest {
+    /// Sequence the encoder stamps into every row, or `None` to encode the source
+    /// rows' own `__sequence` values.
+    pub(crate) fn override_sequence(&self) -> Option<SequenceNumber> {
+        if self.preserve_row_sequence {
+            None
+        } else {
+            self.max_sequence
+        }
+    }
+
+    /// Whether this write keeps the source rows' own `__sequence` values.
+    ///
+    /// A Narthex write bypasses the Parquet writer, and [`Self::override_sequence`]
+    /// replaces the source numbers, so neither keeps them. This states only what the
+    /// encoder does to the column; a caller that states `RowSequenceProvenance::Original`
+    /// must also prove the source numbers themselves.
+    pub(crate) fn keeps_source_row_sequences(&self) -> bool {
+        self.sst_write_format != FormatType::Narthex && self.override_sequence().is_none()
+    }
 }
 
 /// Index inputs for SST bytes that were encoded outside [ParquetWriter].

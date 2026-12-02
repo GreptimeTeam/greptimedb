@@ -300,11 +300,7 @@ impl WriteCache {
         context: SstWriteContext,
     ) -> Result<SstInfoArray> {
         let region_id = write_request.metadata.region_id;
-        let override_sequence = if write_request.preserve_row_sequence {
-            None
-        } else {
-            write_request.max_sequence
-        };
+        let override_sequence = write_request.override_sequence();
 
         let store = self.file_cache.local_store();
         let path_provider = WriteCachePathProvider::new(self.file_cache.clone());
