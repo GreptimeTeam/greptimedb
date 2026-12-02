@@ -62,14 +62,29 @@ def error_module_paths(crate_name, content):
     return paths
 
 
+def builds_variant(enum, variant, content):
+    """Returns whether `content` builds `variant` with a struct expression, not a pattern."""
+    for m in re.finditer(rf"\b(?:{enum}|Self)::{variant}\s*\{{([^{{}}]*)\}}", content):
+        before = content[: m.start()].rstrip()
+        after = content[m.end() :].lstrip()
+        is_pattern = (
+            ".." in m.group(1)
+            or before.endswith("|")
+            or after.startswith(("=>", "|", "if "))
+        )
+        if not is_pattern:
+            return True
+    return False
+
+
 def is_used(error_file, enum, variant, crate, rust_files_content):
     crate_root, crate_name = crate
-    # Match arms in the error file are not uses, but a helper there may build the variant
-    # (`Error::X { field: .. }`) and a macro may take it, e.g. `define_from_tonic_status!(Error, X)`.
-    own_uses = re.compile(
-        rf"\b{variant}Snafu\b|\b{enum}::{variant}\s*\{{\s*\w+\s*:|\b{enum},\s*{variant}\b"
-    )
-    if own_uses.search(rust_files_content[error_file]):
+    # Match arms in the error file are not uses, but a helper there may build the variant, and a
+    # macro may take it, e.g. `define_from_tonic_status!(Error, X)`.
+    error_file_content = rust_files_content[error_file]
+    if re.search(
+        rf"\b{variant}Snafu\b|\b{enum},\s*{variant}\b", error_file_content
+    ) or builds_variant(enum, variant, error_file_content):
         return True
     crate_uses = re.compile(rf"\b({variant}Snafu|{enum}::{variant}|Self::{variant})\b")
     imported_selector = re.compile(rf"\b{crate_name}::error::\{{[^}}]*\b{variant}Snafu\b")
