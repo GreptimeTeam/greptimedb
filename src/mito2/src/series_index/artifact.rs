@@ -41,6 +41,7 @@ pub(crate) struct ArtifactMetadata {
     /// Every object owned by this build, including metadata and auxiliary files.
     pub(crate) objects: Vec<ArtifactObject>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) sample_tail_sizes: Option<smallvec::SmallVec<[u64; 1]>>,
+    pub(crate) sample_parts:
+        Option<smallvec::SmallVec<[crate::sst::file::NarthexSamplePartMeta; 1]>>,
     pub(crate) file_size: u64,
 }

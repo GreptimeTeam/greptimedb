@@ -265,17 +265,21 @@ pub struct NarthexPartMeta {
     pub file_size: u64,
 }
 
+/// Sizes used to open a samples part and read its inline metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NarthexSamplePartMeta {
+    /// Total encoded size of the part.
+    pub file_size: u64,
+    /// Encoded size of the metadata range at the end of the part.
+    pub tail_size: u64,
+}
+
 /// Narthex samples objects owned by one immutable file ID.
 /// Common bounds, statistics and sequence semantics remain in [`FileMeta`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NarthexSamplesMeta {
-    /// Encoded size of manifest.json. Zero when the descriptor is in each part tail.
-    pub manifest_size: u64,
-    /// Exact metadata range length for each tail-based samples part, in part-ID order.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub part_tail_sizes: Option<SmallVec<[u64; 1]>>,
     /// Parts in part-ID order, starting at zero.
-    pub parts: SmallVec<[NarthexPartMeta; 1]>,
+    pub parts: SmallVec<[NarthexSamplePartMeta; 1]>,
 }
 
 /// Sequence summary of a half-open time window in Unix seconds.
@@ -597,7 +601,7 @@ impl FileMeta {
         }
     }
 
-    /// Returns the authoritative object path, using the artifact manifest for narthex files.
+    /// Returns the authoritative object path, using the first part for Narthex samples.
     pub fn file_path(&self, table_dir: &str, path_type: PathType) -> String {
         match &self.format {
             FileFormat::Parquet => location::sst_file_path(table_dir, self.file_id(), path_type),
@@ -605,8 +609,7 @@ impl FileMeta {
                 let region_dir =
                     location::region_dir_from_table_dir(table_dir, self.region_id, path_type);
                 let file_dir = location::narthex_file_dir(&region_dir, self.file_id);
-                if matches!(format, FileFormat::NarthexSamples(meta) if meta.part_tail_sizes.is_some())
-                {
+                if matches!(format, FileFormat::NarthexSamples(_)) {
                     location::narthex_part_path(&file_dir, 0, "samples")
                 } else {
                     location::narthex_manifest_path(&file_dir)
@@ -621,56 +624,67 @@ impl FileMeta {
         region_dir: &str,
     ) -> Option<Vec<crate::series_index::artifact::ArtifactObject>> {
         use crate::series_index::artifact::ArtifactObject;
-        let (manifest, parts, extension) = match &self.format {
-            FileFormat::Parquet => return None,
-            FileFormat::NarthexSamples(meta) => (meta.manifest_size, &meta.parts, "samples"),
-            FileFormat::NarthexSeriesIndex(meta) => (meta.manifest_size, &meta.parts, "series"),
+        let part_object = |dir: &str, extension, id, file_size| ArtifactObject {
+            path: location::narthex_part_path(dir, id, extension),
+            file_size,
         };
-        let dir = location::narthex_file_dir(region_dir, self.file_id);
-        let mut objects = Vec::with_capacity(parts.len() + 1);
-        for (id, part) in parts.iter().enumerate() {
-            objects.push(ArtifactObject {
-                path: location::narthex_part_path(&dir, id, extension),
-                file_size: part.file_size,
-            });
+        match &self.format {
+            FileFormat::Parquet => None,
+            FileFormat::NarthexSamples(meta) => {
+                let dir = location::narthex_file_dir(region_dir, self.file_id);
+                Some(
+                    meta.parts
+                        .iter()
+                        .enumerate()
+                        .map(|(id, part)| part_object(&dir, "samples", id, part.file_size))
+                        .collect(),
+                )
+            }
+            FileFormat::NarthexSeriesIndex(meta) => {
+                let dir = location::narthex_file_dir(region_dir, self.file_id);
+                let mut objects = Vec::with_capacity(meta.parts.len() + 1);
+                objects.extend(
+                    meta.parts
+                        .iter()
+                        .enumerate()
+                        .map(|(id, part)| part_object(&dir, "series", id, part.file_size)),
+                );
+                objects.push(ArtifactObject {
+                    path: location::narthex_manifest_path(&dir),
+                    file_size: meta.manifest_size,
+                });
+                Some(objects)
+            }
         }
-        if !matches!(&self.format, FileFormat::NarthexSamples(meta) if meta.part_tail_sizes.is_some())
-        {
-            objects.push(ArtifactObject {
-                path: location::narthex_manifest_path(&dir),
-                file_size: manifest,
-            });
-        }
-        Some(objects)
     }
 
     /// Checks that a Narthex inventory describes one complete immutable artifact.
     pub(crate) fn valid_inventory(&self) -> bool {
-        let (manifest, parts) = match &self.format {
+        let size = match &self.format {
             FileFormat::Parquet => return true,
-            FileFormat::NarthexSamples(meta) => (meta.manifest_size, &meta.parts),
-            FileFormat::NarthexSeriesIndex(meta) => (meta.manifest_size, &meta.parts),
-        };
-        if let FileFormat::NarthexSamples(meta) = &self.format {
-            if let Some(sizes) = &meta.part_tail_sizes {
-                if manifest != 0
-                    || sizes.len() != parts.len()
-                    || sizes
-                        .iter()
-                        .zip(parts)
-                        .any(|(&tail, part)| tail == 0 || tail >= part.file_size)
-                {
+            FileFormat::NarthexSamples(meta) => {
+                if meta.parts.is_empty() {
                     return false;
                 }
-            } else if manifest == 0 {
-                return false;
+                meta.parts.iter().try_fold(0u64, |total, part| {
+                    if part.tail_size == 0 || part.tail_size >= part.file_size {
+                        return None;
+                    }
+                    total.checked_add(part.file_size)
+                })
             }
-        }
-        !parts.is_empty()
-            && parts
-                .iter()
-                .try_fold(manifest, |total, part| total.checked_add(part.file_size))
-                == Some(self.file_size)
+            FileFormat::NarthexSeriesIndex(meta) => {
+                if meta.parts.is_empty() {
+                    return false;
+                }
+                meta.parts
+                    .iter()
+                    .try_fold(meta.manifest_size, |total, part| {
+                        total.checked_add(part.file_size)
+                    })
+            }
+        };
+        size == Some(self.file_size)
     }
 
     /// Returns whether this file's row sequences are trusted in the target region.
@@ -1573,42 +1587,17 @@ mod tests {
     }
 
     #[test]
-    fn tail_samples_inventory_identifies_every_object_as_a_part() {
-        let mut file = FileMeta {
-            file_id: FileId::random(),
-            file_size: 300,
-            format: FileFormat::NarthexSamples(Box::new(
-                serde_json::from_str(include_str!(
-                    "../../../../tests/compatibility/wire/mito_columnar_samples/v6-catalog-entry.json"
-                ))
-                    .unwrap(),
-            )),
-            ..Default::default()
-        };
-        assert!(file.valid_inventory());
-        let objects = file.narthex_objects("region").unwrap();
-        assert_eq!(objects.len(), 2);
-        assert!(objects[0].path.ends_with("part-0.samples"));
-        assert!(objects[1].path.ends_with("part-1.samples"));
-        let FileFormat::NarthexSamples(meta) = &mut file.format else {
-            unreachable!()
-        };
-        meta.part_tail_sizes.as_mut().unwrap().pop();
-        assert!(!file.valid_inventory());
-
-        let legacy: NarthexSamplesMeta =
-            serde_json::from_str(r#"{"manifest_size":5,"parts":[{"file_size":100}]}"#).unwrap();
-        assert_eq!(None, legacy.part_tail_sizes);
-    }
-
-    #[test]
     fn test_narthex_part_paths_follow_inventory_order() {
         let samples = FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
-            part_tail_sizes: None,
-            manifest_size: 5,
             parts: smallvec::smallvec![
-                NarthexPartMeta { file_size: 11 },
-                NarthexPartMeta { file_size: 7 }
+                NarthexSamplePartMeta {
+                    file_size: 11,
+                    tail_size: 5
+                },
+                NarthexSamplePartMeta {
+                    file_size: 7,
+                    tail_size: 3
+                },
             ],
         }));
         let series = FileFormat::NarthexSeriesIndex(Box::new(NarthexSeriesIndexMeta {
@@ -1623,9 +1612,11 @@ mod tests {
                 NarthexPartMeta { file_size: 7 }
             ],
         }));
-        for (format, extension) in [(samples, "samples"), (series, "series")] {
+        for (format, extension, manifest_size) in
+            [(samples, "samples", None), (series, "series", Some(5))]
+        {
             let meta = FileMeta {
-                file_size: 23,
+                file_size: 18 + manifest_size.unwrap_or(0),
                 format,
                 ..Default::default()
             };
@@ -1636,14 +1627,14 @@ mod tests {
                 .into_iter()
                 .map(|object| (object.path, object.file_size))
                 .collect();
-            assert_eq!(
-                entries,
-                [
-                    (format!("{dir}part-0.{extension}"), 11),
-                    (format!("{dir}part-1.{extension}"), 7),
-                    (format!("{dir}manifest.json"), 5),
-                ]
-            );
+            let mut expected = vec![
+                (format!("{dir}part-0.{extension}"), 11),
+                (format!("{dir}part-1.{extension}"), 7),
+            ];
+            if let Some(size) = manifest_size {
+                expected.push((format!("{dir}manifest.json"), size));
+            }
+            assert_eq!(entries, expected);
         }
     }
 

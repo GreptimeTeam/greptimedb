@@ -118,8 +118,6 @@ pub(crate) fn check_histogram_batch(
         .try_for_each(histogram::check_array_sample_sizes)
 }
 
-const VERSION: u32 = 1;
-const IPC_TAIL_VERSION: u32 = 6;
 const MANIFEST_LIMIT: usize = 64 * 1024 * 1024;
 const MAX_ROWS: usize = 8192;
 const MAX_FIELDS: usize = 1024;
@@ -152,13 +150,13 @@ impl Default for ColumnarSamplesFormat {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct TimestampColumn {
     column_id: u32,
     name: String,
     unit: TimestampUnit,
 }
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum TimestampUnit {
     Second,
@@ -184,7 +182,7 @@ impl TimestampUnit {
         }
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct ValueColumn {
     column_id: u32,
     name: String,
@@ -240,9 +238,7 @@ impl ValueColumn {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Part {
     part_id: u32,
-    // Version 6 gets this length from the tail trailer.
-    #[serde(default, skip_serializing_if = "Part::zero_directory_bytes")]
-    directory_bytes: u64,
+    #[serde(skip)]
     file_size: u64,
     num_rows: u64,
     num_blocks: u64,
@@ -252,10 +248,6 @@ struct Part {
     max_timestamp: i64,
 }
 impl Part {
-    fn zero_directory_bytes(bytes: &u64) -> bool {
-        *bytes == 0
-    }
-
     fn from_groups(part_id: u32, file_size: u64, groups: &[metadata::Group]) -> Result<Self> {
         let mut bounds = groups
             .first()
@@ -276,7 +268,6 @@ impl Part {
         Ok(Self {
             part_id,
             file_size,
-            directory_bytes: (groups.len() * metadata::GROUP_BYTES) as u64,
             num_rows: rows,
             num_blocks: blocks,
             first: bounds.first,
@@ -286,16 +277,22 @@ impl Part {
         })
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SamplesLayout {
+    SeriesBlocks,
+    ArrowIpc,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Manifest {
     /// Resolved from the owning file, not persisted in the codec manifest.
     #[serde(skip)]
     prefix: String,
     format: ArtifactFormat,
-    version: u32,
+    layout: SamplesLayout,
     /// Mandatory discriminator; see [`IdentityEncoding`]. Never defaulted on read.
     identity_encoding: IdentityEncoding,
-    region_id: u64,
     source_file_id: FileId,
     generation: FileId,
     timestamp: TimestampColumn,
@@ -305,7 +302,7 @@ struct Manifest {
 #[derive(Debug)]
 struct MemoryArtifact {
     file_id: FileId,
-    manifest: Bytes,
+    part_metadata: smallvec::SmallVec<[crate::sst::file::NarthexSamplePartMeta; 1]>,
     parts: Vec<Bytes>,
     /// Decoded keys addressed by the resident block descriptors.
     keys: Bytes,
@@ -327,9 +324,6 @@ impl Manifest {
                 .sum::<usize>()
     }
 
-    fn path(&self) -> String {
-        location::narthex_manifest_path(&self.prefix)
-    }
     fn part_path(&self, id: u32) -> String {
         location::narthex_part_path(&self.prefix, id as usize, "samples")
     }

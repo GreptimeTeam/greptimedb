@@ -95,9 +95,9 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
   `tests/compatibility/manifest/table_compaction/` and
   `tests/compatibility/manifest/pending_tails/`.
 - **SST layout** (`sst/`): readers must stay compatible with existing files.
-  [Narthex samples](../../docs/formats/mito-samples.md) use version-1 grouped
-  blocks or version-6 IPC with inline part tails. Both use the region manifest
-  and its object inventory for cache, copy, and cleanup.
+  [Narthex samples](../../docs/formats/mito-samples.md) use series blocks or
+  Arrow IPC with a shared part tail. The region manifest records each part and
+  tail size for reads, cache, copy, and cleanup.
   Metadata COUNT (`read/scan_region/aggr.rs`) uses the footer for both file-local
   uniqueness and all-Put evidence. Only writers that fold versions may add
   `greptimedb.deduped`. LastNonNull can retain delete barriers, so it requires

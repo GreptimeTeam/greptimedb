@@ -40,13 +40,14 @@ use crate::series_index::format::FormatWriter;
 use crate::series_index::identity::{ExactSeriesKey, IdentityEncoding};
 use crate::series_index::samples::bulk::NarthexBulkPart;
 use crate::series_index::samples::histogram::ChunkBound;
+use crate::series_index::samples::ipc_pages;
 use crate::series_index::samples::metadata::{self, Block, Column, KeyRef, Page, PageReference};
 use crate::series_index::samples::{
     ColumnarSamplesFormat, FLOAT64_ENCODING, MANIFEST_LIMIT, MAX_ROWS, Manifest, MemoryArtifact,
-    MetricSeriesId, Part, TimestampColumn, TimestampUnit, VERSION, ValueColumn, codec, histogram,
-    invalid, require, valid_rows, validate_narthex_metadata,
+    MetricSeriesId, Part, SamplesLayout, TimestampColumn, TimestampUnit, ValueColumn, codec,
+    histogram, invalid, require, valid_rows, validate_narthex_metadata,
 };
-use crate::series_index::samples::{IPC_TAIL_VERSION, ipc_pages};
+use crate::sst::file::NarthexSamplePartMeta;
 
 use crate::sst::DEFAULT_WRITE_BUFFER_SIZE;
 
@@ -211,7 +212,7 @@ enum FieldInput<'a> {
 }
 pub(crate) struct SamplesWriter {
     ipc_encoder: Option<ipc_pages::Encoder>,
-    tail_sizes: Option<smallvec::SmallVec<[u64; 1]>>,
+    parts: smallvec::SmallVec<[NarthexSamplePartMeta; 1]>,
     options: ColumnarSamplesFormat,
     manifest: Manifest,
     outputs: Destination,
@@ -236,7 +237,6 @@ pub(crate) struct SamplesWriter {
     /// Exact keys for the active group. Pending blocks reference offsets
     /// within this buffer until the final payload position is known.
     keys: Vec<u8>,
-    manifest_bytes: usize,
     failed: bool,
 }
 impl SamplesWriter {
@@ -304,13 +304,12 @@ impl SamplesWriter {
         let manifest = Manifest {
             prefix: prefix.to_string(),
             format: ArtifactFormat::ColumnarSamples,
-            version: if options.ipc_pages {
-                IPC_TAIL_VERSION
+            layout: if options.ipc_pages {
+                SamplesLayout::ArrowIpc
             } else {
-                VERSION
+                SamplesLayout::SeriesBlocks
             },
             identity_encoding: IdentityEncoding::CURRENT_SAMPLES,
-            region_id: metadata.region_id.as_u64(),
             source_file_id,
             generation,
             timestamp: TimestampColumn {
@@ -326,14 +325,9 @@ impl SamplesWriter {
             prefix.ends_with('/') && !prefix.split('/').any(|part| part == ".."),
             "invalid samples output prefix",
         )?;
-        let manifest_bytes = serde_json::to_vec(&manifest).context(SerdeJsonSnafu)?.len();
-        require(
-            manifest_bytes <= MANIFEST_LIMIT,
-            "samples schema exceeds manifest limit",
-        )?;
         Ok(Self {
             ipc_encoder,
-            tail_sizes: options.ipc_pages.then(Default::default),
+            parts: Default::default(),
             options,
             manifest,
             outputs,
@@ -355,7 +349,6 @@ impl SamplesWriter {
             group_rows: 0,
             group_blocks: 0,
             keys: Vec::new(),
-            manifest_bytes,
             failed: false,
         })
     }
@@ -387,11 +380,11 @@ impl SamplesWriter {
     }
 
     pub(crate) fn finish_memory(mut self) -> Result<NarthexBulkPart> {
-        self.complete()
+        self.finish_parts()
             .now_or_never()
             .expect("memory writer is synchronous")?;
         let Destination::Memory {
-            mut objects,
+            objects,
             keys,
             blocks,
             ..
@@ -399,10 +392,9 @@ impl SamplesWriter {
         else {
             unreachable!()
         };
-        let manifest = objects.pop().expect("completed samples manifest");
         Ok(NarthexBulkPart::new(MemoryArtifact {
             file_id: self.manifest.source_file_id,
-            manifest,
+            part_metadata: self.parts,
             parts: objects,
             keys: Bytes::from(keys.into_boxed_slice()),
             blocks,
@@ -418,14 +410,11 @@ impl SamplesWriter {
         let page_rows = ipc_pages::Encoder::page_rows(&samples);
         for offset in (0..samples.num_rows()).step_by(page_rows) {
             if !self.outputs.is_open() {
-                let id = u32::try_from(self.manifest.files.len())
+                let id = u32::try_from(self.parts.len())
                     .map_err(|_| invalid("too many sample parts"))?;
                 self.outputs.open(self.manifest.part_path(id)).await?;
                 self.output_buffer
-                    .write(
-                        &mut self.outputs,
-                        &metadata::header_with_version(self.manifest.version),
-                    )
+                    .write(&mut self.outputs, metadata::HEADER)
                     .await?;
                 self.position = metadata::HEADER_SIZE;
             }
@@ -683,11 +672,11 @@ impl SamplesWriter {
             }
         }
         if !self.outputs.is_open() {
-            let id = u32::try_from(self.manifest.files.len())
-                .map_err(|_| invalid("too many sample parts"))?;
+            let id =
+                u32::try_from(self.parts.len()).map_err(|_| invalid("too many sample parts"))?;
             self.outputs.open(self.manifest.part_path(id)).await?;
             self.output_buffer
-                .write(&mut self.outputs, &metadata::header())
+                .write(&mut self.outputs, metadata::HEADER)
                 .await?;
             self.position = metadata::HEADER_SIZE;
         }
@@ -812,87 +801,52 @@ impl SamplesWriter {
         if groups.is_empty() {
             return Ok(());
         }
-        let part_id = u32::try_from(self.manifest.files.len())
-            .map_err(|_| invalid("too many sample parts"))?;
-        let bytes = if let Some(tail_sizes) = &mut self.tail_sizes {
-            let mut descriptor = self.manifest.clone();
-            let mut part = Part::from_groups(part_id, 0, &groups)?;
-            part.directory_bytes = 0;
-            descriptor.files = vec![part];
-            let descriptor = serde_json::to_vec(&descriptor).context(SerdeJsonSnafu)?;
-            let bytes = metadata::encode_part_tail(&groups, &descriptor);
-            tail_sizes.push(bytes.len() as u64);
-            bytes
-        } else {
-            metadata::encode_directory(&groups)
-        };
-        let file_length = self
+        let part_id =
+            u32::try_from(self.parts.len()).map_err(|_| invalid("too many sample parts"))?;
+        self.manifest
+            .files
+            .push(Part::from_groups(part_id, 0, &groups)?);
+        let descriptor = serde_json::to_vec(&self.manifest).context(SerdeJsonSnafu)?;
+        self.manifest.files.clear();
+        require(
+            descriptor.len() <= MANIFEST_LIMIT,
+            "sample part descriptor exceeds limit",
+        )?;
+        let bytes = metadata::encode_part_tail(&groups, &descriptor);
+        let tail_size = bytes.len() as u64;
+        let file_size = self
             .position
-            .checked_add(bytes.len() as u64)
+            .checked_add(tail_size)
             .ok_or_else(|| invalid("sample part length overflow"))?;
         self.output_buffer.write(&mut self.outputs, &bytes).await?;
         self.output_buffer.flush(&mut self.outputs).await?;
         self.outputs.close().await?;
-        let part = Part::from_groups(part_id, file_length, &groups)?;
-        self.manifest_bytes += serde_json::to_vec(&part).context(SerdeJsonSnafu)?.len()
-            + usize::from(!self.manifest.files.is_empty());
-        require(
-            self.manifest_bytes <= MANIFEST_LIMIT,
-            "samples manifest exceeds size limit",
-        )?;
-        self.manifest.files.push(part);
+        self.parts.push(NarthexSamplePartMeta {
+            file_size,
+            tail_size,
+        });
         self.position = 0;
         Ok(())
     }
-    async fn complete(&mut self) -> Result<ArtifactMetadata> {
+    async fn finish_parts(&mut self) -> Result<()> {
         require(!self.failed, "sample writer failed previously")?;
         self.flush_block().await?;
-        self.finish_part().await?;
-        if let Some(tail_sizes) = self.tail_sizes.take() {
-            let mut file_size = 0u64;
-            let mut objects = Vec::with_capacity(self.manifest.files.len());
-            for part in &self.manifest.files {
-                file_size = file_size
-                    .checked_add(part.file_size)
-                    .ok_or_else(|| invalid("sample artifact size overflow"))?;
-                objects.push(ArtifactObject {
-                    path: self.manifest.part_path(part.part_id),
-                    file_size: part.file_size,
-                });
-            }
-            if let Destination::Store(outputs) = &mut self.outputs {
-                outputs.commit().await;
-            }
-            return Ok(ArtifactMetadata {
-                format: ArtifactFormat::ColumnarSamples,
-                generation: self.manifest.generation,
-                objects,
-                file_size,
-                sample_tail_sizes: Some(tail_sizes),
-            });
-        }
-        let bytes = serde_json::to_vec(&self.manifest).context(SerdeJsonSnafu)?;
-        require(
-            bytes.len() <= MANIFEST_LIMIT,
-            "samples manifest exceeds limit",
-        )?;
-        let mut file_size = bytes.len() as u64;
-        let mut objects = vec![ArtifactObject {
-            path: self.manifest.path(),
-            file_size,
-        }];
-        for part in &self.manifest.files {
-            objects.push(ArtifactObject {
-                path: self.manifest.part_path(part.part_id),
-                file_size: part.file_size,
-            });
+        self.finish_part().await
+    }
+
+    async fn complete(&mut self) -> Result<ArtifactMetadata> {
+        self.finish_parts().await?;
+        let mut file_size = 0u64;
+        let mut objects = Vec::with_capacity(self.parts.len());
+        for (index, part) in self.parts.iter().enumerate() {
             file_size = file_size
                 .checked_add(part.file_size)
                 .ok_or_else(|| invalid("sample artifact size overflow"))?;
+            objects.push(ArtifactObject {
+                path: self.manifest.part_path(index as u32),
+                file_size: part.file_size,
+            });
         }
-        self.outputs.open(self.manifest.path()).await?;
-        self.outputs.write(bytes).await?;
-        self.outputs.close().await?;
         if let Destination::Store(outputs) = &mut self.outputs {
             outputs.commit().await;
         }
@@ -901,7 +855,7 @@ impl SamplesWriter {
             generation: self.manifest.generation,
             objects,
             file_size,
-            sample_tail_sizes: None,
+            sample_parts: Some(std::mem::take(&mut self.parts)),
         })
     }
 }
@@ -918,7 +872,7 @@ impl SamplesWriter {
             self.position,
             self.keys.len() as u64,
             self.group_blocks,
-            self.manifest.files.len(),
+            self.parts.len(),
         )
     }
 }

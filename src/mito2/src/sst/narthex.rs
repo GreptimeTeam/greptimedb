@@ -240,18 +240,6 @@ pub(crate) async fn write_samples(
         return Ok(Default::default());
     }
     let artifact = writer.finish().await?;
-    let (manifest_size, parts) = if artifact.sample_tail_sizes.is_some() {
-        (0, artifact.objects.as_slice())
-    } else {
-        // The grouped codec returns its manifest first, then parts in ID order.
-        let (manifest, parts) = artifact.objects.split_first().ok_or_else(|| {
-            InvalidRecordBatchSnafu {
-                reason: "missing Narthex samples manifest",
-            }
-            .build()
-        })?;
-        (manifest.file_size, parts)
-    };
     let unit = request.metadata.time_index_type().unit();
     let info = SstInfo {
         file_id: id,
@@ -268,14 +256,9 @@ pub(crate) async fn write_samples(
         file_metadata: None,
         index_metadata: Default::default(),
         format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
-            manifest_size,
-            part_tail_sizes: artifact.sample_tail_sizes,
-            parts: parts
-                .iter()
-                .map(|part| NarthexPartMeta {
-                    file_size: part.file_size,
-                })
-                .collect(),
+            parts: artifact
+                .sample_parts
+                .ok_or_else(|| invalid("missing sample parts"))?,
         })),
     };
     Ok(smallvec::smallvec![info])

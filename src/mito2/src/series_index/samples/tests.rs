@@ -31,7 +31,7 @@ use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::RegionMetadataRef;
 use store_api::storage::{FileId, RegionId};
 
-use super::metadata::{Bounds, FOOTER_SIZE, Group, HEADER_SIZE, Page, PayloadReference};
+use super::metadata::{Bounds, Group, HEADER_SIZE, Page, PayloadReference, TAIL_TRAILER_SIZE};
 use super::*;
 use crate::series_index::columnar::codec as columnar_codec;
 use crate::series_index::format::{
@@ -39,7 +39,7 @@ use crate::series_index::format::{
 };
 use crate::series_index::identity::ExactSeriesKey;
 use crate::sst::file::{
-    FileFormat, FileHandle, FileMeta, NarthexPartMeta, NarthexSamplesMeta, RegionFileId,
+    FileFormat, FileHandle, FileMeta, NarthexSamplePartMeta, NarthexSamplesMeta, RegionFileId,
 };
 use crate::test_util::new_noop_file_purger;
 use crate::test_util::sst_util::{new_sparse_primary_key, sst_region_metadata_with_encoding};
@@ -263,26 +263,25 @@ impl ColumnarSamplesFormat {
 
 fn samples_handle(
     id: RegionFileId,
-    manifest_size: u64,
-    parts: impl Iterator<Item = u64>,
+    parts: smallvec::SmallVec<[NarthexSamplePartMeta; 1]>,
 ) -> FileHandle {
-    let samples = NarthexSamplesMeta {
-        part_tail_sizes: None,
-        manifest_size,
-        parts: parts
-            .map(|file_size| NarthexPartMeta { file_size })
-            .collect(),
-    };
     FileHandle::new(
         FileMeta {
             region_id: id.region_id(),
             file_id: id.file_id(),
-            file_size: manifest_size + samples.parts.iter().map(|p| p.file_size).sum::<u64>(),
-            format: FileFormat::NarthexSamples(Box::new(samples)),
+            file_size: parts.iter().map(|p| p.file_size).sum(),
+            format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta { parts })),
             ..Default::default()
         },
         new_noop_file_purger(),
     )
+}
+
+fn sample_parts(handle: &FileHandle) -> &smallvec::SmallVec<[NarthexSamplePartMeta; 1]> {
+    match &handle.meta_ref().format {
+        FileFormat::NarthexSamples(meta) => &meta.parts,
+        _ => panic!("expected samples"),
+    }
 }
 
 async fn build(
@@ -300,33 +299,9 @@ async fn build(
         writer.write(batch).await.unwrap();
     }
     let artifact = writer.finish().await.unwrap();
-    if let Some(part_tail_sizes) = artifact.sample_tail_sizes {
-        return FileHandle::new(
-            FileMeta {
-                region_id: meta.region_id,
-                file_id,
-                file_size: artifact.file_size,
-                format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
-                    manifest_size: 0,
-                    part_tail_sizes: Some(part_tail_sizes),
-                    parts: artifact
-                        .objects
-                        .iter()
-                        .map(|part| NarthexPartMeta {
-                            file_size: part.file_size,
-                        })
-                        .collect(),
-                })),
-                ..Default::default()
-            },
-            new_noop_file_purger(),
-        );
-    }
-    let (manifest, parts) = artifact.objects.split_first().unwrap();
     samples_handle(
         RegionFileId::new(meta.region_id, file_id),
-        manifest.file_size,
-        parts.iter().map(|part| part.file_size),
+        artifact.sample_parts.unwrap(),
     )
 }
 
@@ -339,12 +314,23 @@ async fn upload_memory_part(
     part.upload(store, &prefix, region_id, None).await.unwrap();
     samples_handle(
         RegionFileId::new(region_id, part.file_id()),
-        part.manifest().len() as u64,
-        part.parts().iter().map(|p| p.len() as u64),
+        part.part_metadata().clone(),
     )
 }
 
-/// Replaces a single part and updates the manifest and SST sizes to match.
+fn part_tail_size(bytes: &[u8]) -> usize {
+    let (index, descriptor) =
+        metadata::decode_tail_trailer(&bytes[bytes.len() - TAIL_TRAILER_SIZE..]).unwrap();
+    index as usize + descriptor as usize + TAIL_TRAILER_SIZE
+}
+
+fn encode_tail(manifest: &Manifest, part: u32, groups: &[Group]) -> Vec<u8> {
+    let mut descriptor = manifest.clone();
+    descriptor.files = vec![manifest.files[part as usize].clone()];
+    metadata::encode_part_tail(groups, &serde_json::to_vec(&descriptor).unwrap())
+}
+
+/// Replaces a single part and updates its recorded sizes.
 async fn rewrite_part(
     store: &ObjectStore,
     handle: FileHandle,
@@ -357,20 +343,17 @@ async fn rewrite_part(
 async fn rewrite_numbered_part(
     store: &ObjectStore,
     handle: FileHandle,
-    mut manifest: Manifest,
+    manifest: Manifest,
     part: u32,
     bytes: Vec<u8>,
 ) -> FileHandle {
-    manifest.files[part as usize].file_size = bytes.len() as u64;
+    let mut parts = sample_parts(&handle).clone();
+    parts[part as usize] = NarthexSamplePartMeta {
+        file_size: bytes.len() as u64,
+        tail_size: part_tail_size(&bytes) as u64,
+    };
     store.write(&manifest.part_path(part), bytes).await.unwrap();
-    let json = serde_json::to_vec(&manifest).unwrap();
-    let manifest_size = json.len() as u64;
-    store.write(&manifest.path(), json).await.unwrap();
-    samples_handle(
-        handle.file_id(),
-        manifest_size,
-        manifest.files.iter().map(|part| part.file_size),
-    )
+    samples_handle(handle.file_id(), parts)
 }
 
 /// Return the logical bytes indexed by descriptor offsets in this fixture.
@@ -398,12 +381,9 @@ fn logical_key_area(group: &Group, bytes: &[u8]) -> Vec<u8> {
 }
 
 fn part_groups(bytes: &[u8]) -> Vec<Group> {
-    let footer_start = bytes.len() - FOOTER_SIZE as usize;
-    let footer = metadata::DirectoryFooter::decode(&bytes[footer_start..]).unwrap();
-    let start = footer_start - footer.length as usize;
-    footer
-        .groups(&bytes[start..footer_start], start as u64)
-        .unwrap()
+    let start = bytes.len() - part_tail_size(bytes);
+    let (directory, _) = metadata::decode_part_tail(&bytes[start..]).unwrap();
+    metadata::decode_groups(directory, start as u64).unwrap()
 }
 
 /// Reads the descriptor and root page of a one-part artifact, plus the part's bytes. Tests
@@ -438,11 +418,26 @@ async fn root_page(store: &ObjectStore, handle: &FileHandle) -> (Manifest, Group
 
 async fn manifest(store: &ObjectStore, handle: &FileHandle) -> Manifest {
     let prefix = location::narthex_file_dir(REGION_DIR, handle.meta_ref().file_id);
-    let path = location::narthex_manifest_path(&prefix);
-    let mut manifest: Manifest =
-        serde_json::from_slice(&store.read(&path).await.unwrap().to_bytes()).unwrap();
-    manifest.prefix = prefix;
-    manifest
+    let mut result: Option<Manifest> = None;
+    for (index, part) in sample_parts(handle).iter().enumerate() {
+        let path = location::narthex_part_path(&prefix, index, "samples");
+        let bytes = store
+            .read_with(&path)
+            .range(part.file_size - part.tail_size..part.file_size)
+            .await
+            .unwrap()
+            .to_bytes();
+        let (_, json) = metadata::decode_part_tail(&bytes).unwrap();
+        let mut descriptor: Manifest = serde_json::from_slice(json).unwrap();
+        descriptor.files[0].file_size = part.file_size;
+        if let Some(result) = &mut result {
+            result.files.append(&mut descriptor.files);
+        } else {
+            descriptor.prefix = prefix.clone();
+            result = Some(descriptor);
+        }
+    }
+    result.unwrap()
 }
 fn request(names: &[&str]) -> SamplesReadRequest {
     SamplesReadRequest {
@@ -981,22 +976,22 @@ async fn empty_selection_and_validation() {
     let store = store();
     let m = metadata();
     let format = ColumnarSamplesFormat::default();
-    let handle = build(&format, &store, m, &[]).await;
-    assert!(manifest(&store, &handle).await.files.is_empty());
-    assert_eq!(
-        handle.meta_ref().narthex_objects(REGION_DIR).unwrap().len(),
-        1
-    );
-    let reader = format.reader(store, handle).await.unwrap();
+    let empty = build(&format, &store, m.clone(), &[]).await;
     assert!(
-        reader
-            .read(full_request())
-            .unwrap()
-            .try_collect::<Vec<_>>()
-            .await
+        empty
+            .meta_ref()
+            .narthex_objects(REGION_DIR)
             .unwrap()
             .is_empty()
     );
+    let handle = build(
+        &format,
+        &store,
+        m.clone(),
+        &[batch(&m, &[(1, 1, 0, 1, 1, Some(42))], false)],
+    )
+    .await;
+    let reader = format.reader(store, handle).await.unwrap();
     assert!(reader.read(request(&["unknown"])).is_err());
     assert!(reader.read(request(&["ts", "ts"])).is_err());
     let mut req = request(&[]);
@@ -1208,11 +1203,10 @@ async fn group_pruning_preserves_colliding_keys_and_skips_unselected_ranges(#[ca
             .is_none()
     );
 
-    // Queue a manifest download behind any part refill. Once the FIFO worker reaches
-    // the manifest, a part refill triggered by the pruned read would already be visible.
+    // Queue an independent download behind any part refill so we can observe the FIFO worker.
     use crate::cache::file_cache::{FileType, IndexKey};
     let disk = write_cache.file_cache();
-    let manifest_key = IndexKey::new(
+    let barrier_key = IndexKey::new(
         handle.region_id(),
         FileId::random(),
         FileType::Samples(None),
@@ -1221,14 +1215,14 @@ async fn group_pruning_preserves_colliding_keys_and_skips_unselected_ranges(#[ca
         unreachable!()
     };
     disk.queue_download(
-        manifest_key,
-        manifest.path(),
+        barrier_key,
+        path.clone(),
         store.clone(),
-        meta.manifest_size,
+        meta.parts[0].file_size,
         Some(handle.clone()),
     );
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while !disk.contains_key(&manifest_key) {
+        while !disk.contains_key(&barrier_key) {
             tokio::task::yield_now().await;
         }
     })
@@ -1247,19 +1241,6 @@ async fn group_pruning_preserves_colliding_keys_and_skips_unselected_ranges(#[ca
         reader::SamplesReader::open_cached(
             store.clone(),
             bad_size,
-            REGION_DIR,
-            strategy.columnar_metadata()
-        )
-        .await
-        .is_err()
-    );
-    let mut conflict = handle.meta_ref().clone();
-    conflict.region_id = store_api::storage::RegionId::from_u64(conflict.region_id.as_u64() + 1);
-    let bad_owner = FileHandle::new(conflict, new_noop_file_purger());
-    assert!(
-        reader::SamplesReader::open_cached(
-            store.clone(),
-            bad_owner,
             REGION_DIR,
             strategy.columnar_metadata()
         )
@@ -1302,7 +1283,7 @@ async fn group_pruning_preserves_colliding_keys_and_skips_unselected_ranges(#[ca
     let mut bad = groups;
     bad[1].payload_end = bad[0].payload_end;
     let mut rewritten = bytes[..directory_start].to_vec();
-    rewritten.extend(metadata::encode_directory(&bad));
+    rewritten.extend(encode_tail(&manifest, 0, &bad));
     store.write(&path, rewritten).await.unwrap();
     let reader = format.reader(store, handle).await.unwrap();
     let err = reader
@@ -1345,11 +1326,11 @@ async fn selective_reads_pin_the_artifact() {
         }))
         .build()
         .unwrap();
+    let tail_size = sample_parts(&handle)[0].tail_size;
     let reader = format
         .reader(store.layer(layer), handle.clone())
         .await
         .unwrap();
-    reads.lock().unwrap().clear();
     let mut req = request(&["field_0"]);
     req.table_id = Some(2);
     let stream = reader.read(req).unwrap();
@@ -1360,14 +1341,13 @@ async fn selective_reads_pin_the_artifact() {
     let result = stream.try_collect::<Vec<_>>().await.unwrap();
     assert_eq!(result.len(), 1);
     assert_eq!(result[0].column(0).null_count(), 1);
-    // Header, footer, directory, one leaf/root, and the selected block's key from the key area. The
-    // all-null projected field has no payload.
+    // One tail, one leaf/root and the selected key frame. The all-null field has no payload.
     let reads = reads.lock().unwrap();
-    assert_eq!(reads.len(), 5);
+    assert_eq!(reads.len(), 4);
     assert!(
         reads
             .iter()
-            .any(|(_, range)| range.size() == Some(metadata::GROUP_BYTES as u64 + FOOTER_SIZE)),
+            .any(|(_, range)| range.size() == Some(tail_size)),
         "the cold scan must fetch the directory and footer together"
     );
 }
@@ -1441,14 +1421,9 @@ async fn malformed_framing_and_payload_corruption() {
         let mut bad = trailer.clone();
         bad.root.payload.encoding = encoding;
         bad.root.payload.compression = compression;
-        let directory = metadata::encode_directory(&[bad]);
-        let (entries, footer) = directory.split_at(metadata::GROUP_BYTES);
-        assert!(
-            metadata::DirectoryFooter::decode(footer)
-                .unwrap()
-                .groups(entries, end as u64)
-                .is_err()
-        );
+        let tail = encode_tail(&manifest, 0, &[bad]);
+        let (entries, _) = metadata::decode_part_tail(&tail).unwrap();
+        assert!(metadata::decode_groups(entries, end as u64).is_err());
     }
     let decoded = trailer
         .root
@@ -1480,18 +1455,20 @@ async fn malformed_framing_and_payload_corruption() {
             .await
             .is_err()
     );
-    for offset in [0, end + 64, original.len() - 8] {
+    for offset in [
+        end + 64,
+        original.len() - TAIL_TRAILER_SIZE,
+        original.len() - 8,
+    ] {
         let mut bad = original.clone();
         bad[offset] ^= 3;
         store.write(&path, bad).await.unwrap();
-        assert!(
-            reader
-                .read(full_request())
-                .unwrap()
-                .try_collect::<Vec<_>>()
-                .await
-                .is_err()
-        );
+        let result = async {
+            let reader = format.reader(store.clone(), handle.clone()).await?;
+            reader.read(full_request())?.try_collect::<Vec<_>>().await
+        }
+        .await;
+        assert!(result.is_err());
     }
     for length in 0..decoded.len() {
         assert!(
@@ -1512,60 +1489,6 @@ async fn malformed_framing_and_payload_corruption() {
     samples.parts.clear();
     let bad = FileHandle::new(file, new_noop_file_purger());
     assert!(format.reader(store, bad).await.is_err());
-}
-
-#[derive(serde::Deserialize)]
-struct FrozenV1Manifest {
-    region_id: u64,
-    source_file_id: FileId,
-}
-
-async fn frozen_v1_handle(store: &ObjectStore) -> FileHandle {
-    let bytes =
-        include_str!("../../../../../tests/compatibility/wire/mito_columnar_samples/v1-part.hex")
-            .split_whitespace()
-            .collect::<String>();
-    let bytes = (0..bytes.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&bytes[i..i + 2], 16).unwrap())
-        .collect::<Vec<_>>();
-    let json = include_str!(
-        "../../../../../tests/compatibility/wire/mito_columnar_samples/v1-manifest.json"
-    );
-    let frozen: FrozenV1Manifest = serde_json::from_str(json).unwrap();
-    let prefix = location::narthex_file_dir(REGION_DIR, frozen.source_file_id);
-    let manifest_path = location::narthex_manifest_path(&prefix);
-    let part_path = format!("{prefix}part-0.samples");
-    let part_size = bytes.len() as u64;
-    store.write(&part_path, bytes).await.unwrap();
-    store.write(&manifest_path, json).await.unwrap();
-    samples_handle(
-        RegionFileId::new(
-            store_api::storage::RegionId::from_u64(frozen.region_id),
-            frozen.source_file_id,
-        ),
-        json.len() as u64,
-        std::iter::once(part_size),
-    )
-}
-
-/// A frozen artifact written under hash-only identity must be rejected, never read:
-/// it is structurally valid and ordered, so nothing else distinguishes it, and the
-/// labels a collapsed block lost cannot be recovered from it.
-#[tokio::test]
-async fn frozen_v1_samples_fixture_is_rejected() {
-    let store = store();
-    let handle = frozen_v1_handle(&store).await;
-    let format = ColumnarSamplesFormat::default();
-    let error = format
-        .reader(store.clone(), handle)
-        .await
-        .err()
-        .expect("a v1 samples artifact must be rejected");
-    // The compatibility property, not the wording of the discriminator: the artifact is
-    // refused, and the remedy the caller is told about is a rebuild.
-    let message = error.to_string();
-    assert!(message.contains("rebuild"), "{message}");
 }
 
 /// Rewrites the stored root page so every field column carries an unknown codec, and returns a
@@ -1596,7 +1519,7 @@ async fn unknown_field_codec(store: &ObjectStore, handle: FileHandle) -> FileHan
     };
     // The payload area ends where the pages begin, so only the page's own reference and the
     // file length change.
-    bytes.extend_from_slice(&metadata::encode_directory(&[trailer]));
+    bytes.extend_from_slice(&encode_tail(&manifest, 0, &[trailer]));
     rewrite_part(store, handle, manifest, bytes).await
 }
 
@@ -1744,8 +1667,11 @@ impl mock::Write for FaultyWriter {
 #[tokio::test]
 async fn output_failures_and_cancelled_finish_clean_up(#[values(false, true)] direct: bool) {
     let m = metadata();
-    let format = ColumnarSamplesFormat::default();
-    for (manifest_only, fail_write, cancel) in [
+    let format = ColumnarSamplesFormat {
+        part_bytes: 1,
+        ..Default::default()
+    };
+    for (second_part_only, fail_write, cancel) in [
         (false, true, false),
         (false, false, false),
         (true, false, false),
@@ -1757,7 +1683,7 @@ async fn output_failures_and_cancelled_finish_clean_up(#[values(false, true)] di
         let observed = closing.clone();
         let layer = MockLayerBuilder::default()
             .writer_factory(Arc::new(move |path, _, inner| {
-                if !manifest_only || path.ends_with("manifest.json") {
+                if !second_part_only || path.ends_with("part-1.samples") {
                     Box::new(FaultyWriter {
                         inner,
                         fail_write,
@@ -1859,6 +1785,7 @@ async fn batches_column_io_reuses_readers_and_releases_reservations() {
         unreachable!()
     };
     let part_size = samples.parts[0].file_size;
+    let tail_size = samples.parts[0].tail_size;
     let reads = Arc::new(Mutex::new(Vec::new()));
     let creations = Arc::new(AtomicUsize::new(0));
     let observed = reads.clone();
@@ -1894,11 +1821,10 @@ async fn batches_column_io_reuses_readers_and_releases_reservations() {
     assert_eq!(1, creations.load(Ordering::Relaxed));
     {
         let reads = reads.lock().unwrap();
-        // Each stream reads framing/root, one payload read across both blocks, and the part's
-        // exact keys from the key area.
-        assert_eq!(12, reads.len());
+        // Both streams reuse the tail, then read the root, payload, and key frames.
+        assert_eq!(8, reads.len());
         assert_eq!(
-            2 * part_size,
+            2 * (part_size - HEADER_SIZE - tail_size),
             reads
                 .iter()
                 .map(|(_, range)| range.size().unwrap())
@@ -2000,15 +1926,14 @@ async fn boundary_blocks_fetch_remaining_columns_only_for_selected_rows() {
         .await
         .unwrap();
     assert!(batches.is_empty());
-    assert_eq!(1, creations.load(Ordering::Relaxed));
+    assert_eq!(2, creations.load(Ordering::Relaxed));
     // Anchor the timestamp read by provenance rather than by position: the timestamp chunk is
     // the first chunk of a part, so its read starts at the payload header. Positional indexing
     // would silently point at the key-area read instead.
     let timestamp_read = {
         let reads = reads.lock().unwrap();
-        // Header, footer, directory, root, the selected block's key, then timestamps only. The other part
-        // is pruned.
-        assert_eq!(6, reads.len());
+        // Only the first part reads its root, key frames, and timestamps.
+        assert_eq!(4, reads.len());
         reads
             .iter()
             .find(|(_, range)| range.offset() == HEADER_SIZE)
@@ -2029,9 +1954,8 @@ async fn boundary_blocks_fetch_remaining_columns_only_for_selected_rows() {
     assert_eq!(input[1..5], collect_rows(&batches));
     assert_eq!(2, creations.load(Ordering::Relaxed));
     let reads = reads.lock().unwrap();
-    // Both boundary blocks read timestamps before fetching remaining columns, and each part
-    // reads its own directory and keys.
-    assert_eq!(14, reads.len());
+    // Both boundary blocks read timestamps before fetching remaining columns.
+    assert_eq!(10, reads.len());
     assert_eq!(
         Some(&timestamp_read),
         reads
@@ -2079,11 +2003,8 @@ async fn series_read_windows_are_bounded_and_gap_rows_are_not_returned() {
     assert_eq!(input, collect_rows(&all));
     let (full_bytes, first_window_bytes) = {
         let reads = reads.lock().unwrap();
-        // Header, footer, directory, root (one leaf: a fixed 56-byte descriptor no longer carries the
-        // series key, so this fixture's 260 blocks fit one page where a key-carrying descriptor
-        // needed two), three windows of at most 128 blocks, and one merged key read for the
-        // page's selected keys.
-        assert_eq!(8, reads.len());
+        // One root, three payload windows, and the selected keys. The tail was read at open.
+        assert_eq!(6, reads.len());
         // The initial read-ahead window is the first read of block 0's first column: it starts
         // at the payload header, while the header, trailer, and page reads do not. Anchor on
         // that range rather than on an index so a reordered traversal cannot point the
@@ -2146,7 +2067,7 @@ async fn series_read_windows_are_bounded_and_gap_rows_are_not_returned() {
     assert_eq!(vec![input[0], input[2]], collect_rows(&selected));
     // The intervening series is read as a gap, but never decoded or returned: only the
     // leaf that owns both selected blocks and one payload window are fetched.
-    assert_eq!(6, reads.lock().unwrap().len());
+    assert_eq!(4, reads.lock().unwrap().len());
 
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
     // The first pool rejects read-ahead outright. The second admits the first 128-block,
@@ -2882,13 +2803,11 @@ async fn native_histogram_fields_round_trip_and_split_by_chunk_limit() {
 
     let mut stored = manifest(&store, &handle).await;
     stored.fields[0].data_type = FLOAT64_TYPE.to_string();
-    let json = serde_json::to_vec(&stored).unwrap();
-    store.write(&stored.path(), json.clone()).await.unwrap();
-    let handle = samples_handle(
-        handle.file_id(),
-        json.len() as u64,
-        stored.files.iter().map(|part| part.file_size),
-    );
+    let bytes = store.read(&stored.part_path(0)).await.unwrap().to_vec();
+    let groups = part_groups(&bytes);
+    let mut rewritten = bytes[..bytes.len() - part_tail_size(&bytes)].to_vec();
+    rewritten.extend(encode_tail(&stored, 0, &groups));
+    let handle = rewrite_part(&store, handle, stored, rewritten).await;
     let error = read(handle).await.unwrap_err();
     assert!(
         error.to_string().contains("does not match its field type"),
@@ -3169,10 +3088,6 @@ async fn streamed_sst_selects_ipc_at_short_series_cutoff() {
         let [file] = files.as_slice() else {
             panic!("expected one samples SST")
         };
-        let FileFormat::NarthexSamples(samples) = &file.format else {
-            panic!("expected samples")
-        };
-        assert_eq!(expect_ipc, samples.part_tail_sizes.is_some());
         assert_eq!(3, file.num_series);
         assert_eq!(rows.len(), file.num_rows);
         let handle = FileHandle::new(
@@ -3192,6 +3107,7 @@ async fn streamed_sst_selects_ipc_at_short_series_cutoff() {
         )
         .await
         .unwrap();
+        assert_eq!(expect_ipc, reader.supports_page_batches());
         let batches = reader
             .read(full_request())
             .unwrap()

@@ -833,9 +833,9 @@ impl IndexKey {
         let Some(objects) = file.narthex_objects(region_dir) else {
             return Vec::new();
         };
-        let has_manifest = !matches!(
+        let has_manifest = matches!(
             &file.format,
-            crate::sst::file::FileFormat::NarthexSamples(meta) if meta.part_tail_sizes.is_some()
+            crate::sst::file::FileFormat::NarthexSeriesIndex(_)
         );
         let manifest_index = has_manifest.then(|| objects.len() - 1);
         objects

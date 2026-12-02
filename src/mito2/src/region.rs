@@ -3545,27 +3545,26 @@ mod tests {
         use futures::StreamExt;
 
         use super::ManifestSstProjection;
-        use crate::sst::file::{FileFormat, FileMeta, NarthexPartMeta, NarthexSamplesMeta};
+        use crate::sst::file::{FileFormat, FileMeta, NarthexSamplePartMeta, NarthexSamplesMeta};
 
         let env = SchedulerEnv::new().await;
         let region = build_test_region(&env).await;
         let id = FileId::random();
-        let path = format!(
-            "{}manifest.json",
-            crate::sst::location::narthex_file_dir(
-                &region.access_layer.build_region_dir(region.region_id),
-                id
-            )
+        let dir = crate::sst::location::narthex_file_dir(
+            &region.access_layer.build_region_dir(region.region_id),
+            id,
         );
+        let path = crate::sst::location::narthex_part_path(&dir, 0, "samples");
         let mut edit = empty_edit();
         edit.files_to_add.push(FileMeta {
             file_id: id,
             region_id: region.region_id,
             file_size: 2,
             format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
-                part_tail_sizes: None,
-                manifest_size: 1,
-                parts: smallvec::smallvec![NarthexPartMeta { file_size: 1 }],
+                parts: smallvec::smallvec![NarthexSamplePartMeta {
+                    file_size: 2,
+                    tail_size: 1
+                }],
             })),
             ..Default::default()
         });

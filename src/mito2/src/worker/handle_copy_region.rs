@@ -420,8 +420,7 @@ async fn prepare_narthex_copy(
         .ok_or_else(|| invalid("expected Narthex copy source"))?;
     let target_region_dir = layer.build_region_dir(region.region_id);
     let mut copied = remap_copied_file_meta(source, region.region_id);
-    if matches!(&source.format, FileFormat::NarthexSamples(meta) if meta.part_tail_sizes.is_some())
-    {
+    if matches!(&source.format, FileFormat::NarthexSamples(_)) {
         // The tail belongs to the immutable file ID, so the entire part can be copied.
         let targets = copied
             .narthex_objects(&target_region_dir)
@@ -460,9 +459,8 @@ async fn prepare_narthex_copy(
     );
     let manifest_size = bytes.len() as u64;
     match &mut copied.format {
-        FileFormat::NarthexSamples(meta) => meta.manifest_size = manifest_size,
         FileFormat::NarthexSeriesIndex(meta) => meta.manifest_size = manifest_size,
-        FileFormat::Parquet => return Err(invalid("expected Narthex copy source")),
+        _ => return Err(invalid("expected Narthex series index copy source")),
     }
     let targets = copied
         .narthex_objects(&target_region_dir)

@@ -296,7 +296,7 @@ async fn corrupt_key_reference_is_rejected_before_rows() {
         encoding: 1,
         compression: 0,
     };
-    rewritten.extend_from_slice(&metadata::encode_directory(&[trailer]));
+    rewritten.extend_from_slice(&super::encode_tail(&manifest, 0, &[trailer]));
     let handle = rewrite_part(&store, handle, manifest, rewritten).await;
     let reader = format.reader(store, handle).await.unwrap();
     let mut stream = reader.read(request(&[TABLE_ID_COLUMN])).unwrap();
@@ -552,7 +552,7 @@ async fn edit_keys(
     group.key_end = replacement.len() as u64;
     replacement.extend_from_slice(&bytes[old..group.root.payload.end().unwrap() as usize]);
     group.root.payload.offset = group.key_end;
-    replacement.extend(metadata::encode_directory(&[group]));
+    replacement.extend(super::encode_tail(&manifest, part, &[group]));
     super::rewrite_numbered_part(store, handle, manifest, part, replacement).await
 }
 
