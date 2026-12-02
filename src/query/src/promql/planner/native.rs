@@ -313,7 +313,7 @@ impl PromPlanner {
         };
         let tags = self.ctx.tag_columns.clone();
         // A `__field__` matcher selects among the table's field columns, resolved as the existing
-        // plan resolves it; one naming a column the table lacks keeps that path.
+        // plan resolves it; one naming a column the table lacks refuses the statement.
         let reads_a_field_selection = self.ctx.field_column_matcher.is_some();
         let selected_fields = match &self.ctx.field_column_matcher {
             Some(field_matchers) => {
@@ -484,7 +484,7 @@ impl PromPlanner {
             .partition_column_names()
             .all(|column| tags.iter().any(|tag| tag == column));
         // Every field must read as one kind: `Float64` or the native histogram struct; any other
-        // type, or a statement whose fields disagree, keeps the existing plan. The raw scan casts
+        // type, or a statement whose fields disagree, refuses the statement. The raw scan casts
         // numeric fields to `Float64`, and the answer publishes `Float64` even where the existing
         // plan keeps the field's own type, as in the Prometheus data model.
         let read_types = fields
@@ -749,7 +749,7 @@ impl PromPlanner {
     /// Combines two native operands without a legacy join.
     ///
     /// A scalar operand enters the node as the compiled scalar rather than as an input; a shape the
-    /// kernels refuse declines to the existing plan rather than to an error.
+    /// kernels refuse declines with the cause the route records, never to the existing plan.
     async fn try_plan_native_composed_binary(
         &mut self,
         expr: &PromExpr,
@@ -863,8 +863,9 @@ impl PromPlanner {
                 let Some(scalar) = self.native_scalar_operand(scalar_expr, &frame.grid)? else {
                     return Ok(None);
                 };
-                // A histogram scales by a constant scalar only: a scalar that varies per point has
-                // no histogram form, and the runtime refuses the samples rather than dropping them.
+                // Prometheus does define a per-point scale of a histogram (`h / time()`), but the
+                // dynamic-scalar kernel errors on a non-float sample instead of scaling it
+                // (`#10812`), so the pair is refused until that kernel answers histograms.
                 if frame.kind == FieldKind::Histogram && constant_value(scalar_expr).is_none() {
                     return Ok(declined("histogram_over_a_dynamic_scalar"));
                 }
@@ -1025,7 +1026,7 @@ impl PromPlanner {
         Ok(Some(native_planned(plan, metadata, root_kind, time, grid)))
     }
 
-    /// Plans `prom_expr` as one native node, or returns `None` to keep the existing plan.
+    /// Plans `prom_expr` as one native node, or returns `None` with the cause the route recorded.
     ///
     /// The expression text names the value columns. Table, time index, tag and field columns come
     /// from the planner's resolved selector context.
@@ -2787,13 +2788,9 @@ impl AlternativeFilters {
                 alternative_names_a_table: false,
             });
         }
-        // promql-parser moves the matchers before the first `or` into that `or`'s own group.
+        // promql-parser moves the matchers before the first `or` into that `or`'s own group, so
+        // `selector.matchers.matchers` is empty here and every matcher arrives through a group.
         let mut selection = Vec::new();
-        for matcher in &selector.matchers.matchers {
-            if names_what_is_read(matcher) {
-                merge_into_selection(&mut selection, matcher)?;
-            }
-        }
         let mut alternative_names_a_table = false;
         let mut groups: Vec<AlternativeGroup> =
             Vec::with_capacity(selector.matchers.or_matchers.len());

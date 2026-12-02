@@ -9685,7 +9685,8 @@ async fn native_field_selector_reads_the_fields_it_names() {
     }
 
     // A matcher naming a column the table does not carry is an error in the existing plan, and a
-    // selection that keeps no field has no value to read: both keep that plan and its answer.
+    // selection that keeps no field has no value to read: both refuse the statement with the cause
+    // they name.
     for (query, refusal) in [
         (
             r#"some_metric{__field__="nonexistent"}"#,
@@ -18737,9 +18738,9 @@ async fn native_composed_binary_refuses_a_scalar_operand_that_reads_data() {
 
 /// A histogram meets only a constant scalar natively.
 ///
-/// A per-point scalar has no histogram form - the runtime refuses such samples rather than dropping
-/// them - so the pair is refused with that cause. A constant still scales a histogram: that is the
-/// literal kernel, which answers a histogram.
+/// Prometheus does define a per-point scale of a histogram, but the dynamic-scalar kernel errors on
+/// a non-float sample rather than scaling it (`#10812`), so the pair is refused with that cause. A
+/// constant still scales a histogram: that is the literal kernel, which answers a histogram.
 #[tokio::test]
 async fn native_composed_binary_declines_a_histogram_over_a_dynamic_scalar() {
     for query in [
@@ -18749,7 +18750,7 @@ async fn native_composed_binary_declines_a_histogram_over_a_dynamic_scalar() {
         assert_eq!(
             "histogram_over_a_dynamic_scalar",
             native_decline_reason(query, native_mixed_kind_provider().await).await,
-            "`{query}`: a per-point scalar has no histogram form"
+            "`{query}`: the dynamic-scalar kernel does not scale a histogram"
         );
     }
 
@@ -18771,7 +18772,7 @@ async fn native_composed_binary_declines_a_histogram_over_a_dynamic_scalar() {
 ///
 /// Every operand offered below is a strict part of the expression it came from, which is what bounds
 /// the descent. A left-deep chain of matches over two field kinds plans as a nested tree here, and a
-/// shape that did not would decline to the existing plan; neither may re-offer the same expression.
+/// shape that did not would decline with a cause; neither may re-offer the same expression.
 #[tokio::test]
 async fn native_composed_binary_recursion_terminates_on_a_deep_expression() {
     let depth = 32;

@@ -2755,9 +2755,10 @@ async fn native_tql_discovers_metrics_like_the_prometheus_handler() {
 /// A selector's `or` alternatives narrow the one scan below the node.
 ///
 /// The groups are row filters over one table, so a series both groups keep is read once. The existing
-/// plan pushes none of them down (`matchers_to_expr` reads only the matchers before the first `or`),
-/// so it answers every series of the table - hence `native_or_pair`'s third series, which the fixture
-/// states rather than hides.
+/// plan pushes none of them down: promql-parser moves the matchers before the first `or` into that
+/// `or`'s own group, and `matchers_to_expr` reads only `matchers.matchers`, so for this query it
+/// applies no matcher at all and answers every series of the table - hence `native_or_pair`'s third
+/// series, which the fixture states rather than hides.
 #[tokio::test(flavor = "multi_thread")]
 async fn native_promql_or_matchers_narrow_the_scan() {
     common_telemetry::init_default_ut_logging();
@@ -2799,16 +2800,12 @@ async fn native_promql_or_matchers_narrow_the_scan() {
         assert_native_rows_plan(&observer);
         assert_eq!(expected, native, "{query}");
         observer.clear();
-        let legacy = native_result_rows(native_tql_output(&instance, &sql, false).await).await;
+        // Only the route is pinned here: the existing plan applies no alternative, so its rows are
+        // not an expectation this test states.
+        let _ = native_result_rows(native_tql_output(&instance, &sql, false).await).await;
         assert!(
             observer.fused().is_none(),
             "{query} must keep the existing plan when the native route is off"
-        );
-        let mut legacy_expected = expected.clone();
-        legacy_expected.push((0, "c".to_string(), 8.0));
-        assert_eq!(
-            legacy_expected, legacy,
-            "{query}: the existing plan pushes no alternative down, so it also answers `c`"
         );
     }
 
@@ -5835,8 +5832,9 @@ async fn native_promql_kind_rules_match_legacy() {
 ///
 /// `(scalar_hist * on(job) scalar_float) * 2` composes because its selectors carry different field
 /// kinds, and its scalar right side broadcasts over the vector it meets: a histogram times a float
-/// stays a histogram, and the existing plan's rows say so. A per-point scalar has no histogram form,
-/// so the same pair under `time()` keeps the existing plan and answers the same rows.
+/// stays a histogram, and the existing plan's rows say so. Prometheus also defines a per-point scale
+/// of a histogram, but the dynamic-scalar kernel errors on a non-float sample instead of scaling it
+/// (`#10812`), so the same pair under `time()` is refused and only the existing plan answers it.
 #[tokio::test(flavor = "multi_thread")]
 async fn native_promql_composed_scalar_operand_matches_legacy() {
     use api::greptime_proto::io::prometheus::write::v2::histogram::{Count, ZeroCount};
@@ -5939,8 +5937,10 @@ async fn native_promql_composed_scalar_operand_matches_legacy() {
     );
 
     // `time()` is the step in seconds - `600` and `1200` here - so the divisor meets the histogram's
-    // samples one point at a time. A per-point scalar has no histogram form, so the native route
-    // refuses the pair and the existing plan alone answers it.
+    // samples one point at a time. That per-point scale is what Prometheus defines, but the
+    // dynamic-scalar kernel errors on a non-float sample instead of scaling it (`#10812`), so the
+    // native route refuses the pair and the rows read through `native = false` are the expectations
+    // below.
     let expression = "(scalar_hist * on(job) scalar_float) / time()";
     let expected = vec![
         (
