@@ -459,6 +459,7 @@ fn stateless_captured_slot_rejects_source_mismatch() {
 #[derive(Default)]
 struct RecordingSink {
     inserts: std::sync::Mutex<Vec<api::v1::RowInsertRequest>>,
+    auto_create_hints: std::sync::Mutex<Vec<Option<String>>>,
     failed_calls: std::sync::atomic::AtomicUsize,
 }
 
@@ -467,8 +468,12 @@ impl crate::batching_mode::frontend_client::GrpcQueryHandlerWithBoxedError for R
     async fn do_query(
         &self,
         request: api::v1::greptime_request::Request,
-        _: session::context::QueryContextRef,
+        ctx: session::context::QueryContextRef,
     ) -> std::result::Result<common_query::Output, BoxedError> {
+        self.auto_create_hints.lock().unwrap().push(
+            ctx.extension(table::requests::AUTO_CREATE_TABLE_KEY)
+                .map(str::to_string),
+        );
         let api::v1::greptime_request::Request::RowInserts(request) = request else {
             panic!("unexpected frontend request");
         };
@@ -780,6 +785,49 @@ async fn stateless_distinct_groups_regions_without_retaining_previous_envelope()
             .unwrap();
         assert_eq!(h.take_numbers(), vec![("sink".into(), vec![1, 2, 3])]);
     }
+    assert_eq!(
+        h.sink.auto_create_hints.lock().unwrap().as_slice(),
+        &[None, None]
+    );
+}
+
+#[tokio::test]
+async fn stateless_disables_on_demand_sink_create_when_not_allowed() {
+    let h = StreamingHarness::new().await;
+    h.table(1, "source").await;
+    h.table(2, "sink").await;
+    h.engine
+        .create_flow_inner(CreateFlowArgs {
+            flow_id: 1,
+            source_table_ids: vec![1],
+            sink_table_name: ["greptime".into(), "public".into(), "sink".into()],
+            create_if_not_exists: false,
+            or_replace: false,
+            expire_after: None,
+            eval_interval: None,
+            comment: None,
+            sql: "SELECT number, ts FROM source".into(),
+            flow_options: std::collections::HashMap::from([(
+                common_meta::ddl::create_flow::INTERNAL_ALLOW_SINK_CREATE_KEY.to_string(),
+                "false".to_string(),
+            )]),
+            query_ctx: Some(session::context::QueryContext::arc().as_ref().clone()),
+            eval_schedule: None,
+        })
+        .await
+        .unwrap();
+
+    h.engine
+        .handle_inserts_inner(api::v1::region::InsertRequests {
+            requests: vec![mirror_request(1, 0, &[1])],
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        h.sink.auto_create_hints.lock().unwrap().as_slice(),
+        &[Some("false".to_string())]
+    );
 }
 
 #[tokio::test]
