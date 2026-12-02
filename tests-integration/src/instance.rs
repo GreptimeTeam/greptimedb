@@ -1297,6 +1297,127 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn test_streaming_flow_does_not_recreate_dropped_sink() {
+        use std::sync::Mutex;
+        use std::time::Duration;
+
+        use api::v1::greptime_request::Request;
+
+        common_telemetry::init_default_ut_logging();
+
+        struct DenyCreateTableChecker {
+            enabled: Mutex<bool>,
+        }
+
+        impl auth::PermissionChecker for DenyCreateTableChecker {
+            fn check_permission(
+                &self,
+                _user_info: auth::UserInfoRef,
+                _req: auth::PermissionReq,
+            ) -> auth::error::Result<auth::PermissionResp> {
+                Ok(auth::PermissionResp::Allow)
+            }
+
+            fn grpc_table_targets(
+                &self,
+                request: &Request,
+                _catalog: &str,
+                _schema: &str,
+            ) -> auth::PermissionTableTargets {
+                match request {
+                    Request::Ddl(ddl)
+                        if matches!(ddl.expr, Some(api::v1::ddl_request::Expr::CreateFlow(_))) =>
+                    {
+                        auth::PermissionTableTargets::resolved(vec![])
+                    }
+                    _ => auth::PermissionTableTargets::Unresolved,
+                }
+            }
+
+            fn check_permission_with_table_targets(
+                &self,
+                _user_info: auth::UserInfoRef,
+                req: auth::PermissionReq,
+                _targets: auth::PermissionTableTargets,
+                _current_schema: Option<&str>,
+            ) -> auth::error::Result<auth::PermissionResp> {
+                let auth::PermissionReq::GrpcRequest(Request::Ddl(ddl)) = req else {
+                    return Ok(auth::PermissionResp::Allow);
+                };
+                if matches!(ddl.expr, Some(api::v1::ddl_request::Expr::CreateTable(_)))
+                    && *self.enabled.lock().unwrap()
+                {
+                    Ok(auth::PermissionResp::Reject)
+                } else {
+                    Ok(auth::PermissionResp::Allow)
+                }
+            }
+        }
+
+        let checker = Arc::new(DenyCreateTableChecker {
+            enabled: Mutex::new(false),
+        });
+        let plugins = Plugins::new();
+        plugins.insert::<auth::PermissionCheckerRef>(checker.clone());
+
+        let standalone =
+            GreptimeDbStandaloneBuilder::new("test_streaming_flow_does_not_recreate_dropped_sink")
+                .with_plugin(plugins)
+                .build()
+                .await;
+        let instance = standalone.fe_instance().clone();
+
+        create_table(
+            &instance,
+            "CREATE TABLE streaming_flow_source (val INT, ts TIMESTAMP TIME INDEX)",
+        )
+        .await;
+        create_table(
+            &instance,
+            "CREATE TABLE streaming_flow_sink (val INT, ts TIMESTAMP TIME INDEX)",
+        )
+        .await;
+        *checker.enabled.lock().unwrap() = true;
+        query(
+            &instance,
+            "CREATE FLOW streaming_flow_no_create SINK TO streaming_flow_sink AS SELECT val, ts FROM streaming_flow_source",
+        )
+        .await;
+        query(&instance, "DROP TABLE streaming_flow_sink").await;
+
+        let output = query(
+            &instance,
+            "INSERT INTO streaming_flow_source VALUES (1, '2023-01-01 00:00:00')",
+        )
+        .await;
+        let OutputData::AffectedRows(1) = output.data else {
+            unreachable!()
+        };
+
+        let mut recreated_rows = 0;
+        for _ in 0..20 {
+            let output = query(
+                &instance,
+                "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'streaming_flow_sink'",
+            )
+            .await;
+            let OutputData::Stream(s) = output.data else {
+                unreachable!()
+            };
+            let batches = common_recordbatch::util::collect_batches(s).await.unwrap();
+            recreated_rows = batches.iter().map(|batch| batch.num_rows()).sum();
+            if recreated_rows > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(
+            recreated_rows, 0,
+            "streaming flow recreated its dropped sink table"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn test_grpc_create_flow_sink_namespace_persistence() {
         use std::sync::Mutex;
 
