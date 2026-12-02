@@ -2563,7 +2563,7 @@ pub async fn test_prometheus_native_promql_route(store_type: StorageType) {
         ),
         (
             "100 / native_zero",
-            json!({"resultType":"vector","result":[{"metric":{"host":"z"},"value":[1.0,"inf"]}]}),
+            json!({"resultType":"vector","result":[{"metric":{"host":"z"},"value":[1.0,"+Inf"]}]}),
         ),
         (
             "native_zero / 0",
