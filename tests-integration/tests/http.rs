@@ -2563,7 +2563,7 @@ pub async fn test_prometheus_native_promql_route(store_type: StorageType) {
         ),
         (
             "100 / native_zero",
-            json!({"resultType":"vector","result":[{"metric":{"host":"z"},"value":[1.0,"inf"]}]}),
+            json!({"resultType":"vector","result":[{"metric":{"host":"z"},"value":[1.0,"+Inf"]}]}),
         ),
         (
             "native_zero / 0",
@@ -5199,6 +5199,12 @@ ignore_errors = false
 
 [event_recorder]
 ttl = "2months 29days 2h 52m 48s"
+
+[promql_rollup_cache]
+enable = false
+chunk = "5m"
+tail = "5m"
+ttl = "30m"
 "#,
     )
     .trim()
@@ -5221,6 +5227,7 @@ fn drop_lines_with_inconsistent_results(input: String) -> String {
         "cache_path =",
         "cache_capacity =",
         "trace_aux_cache_size =",
+        "max_bytes =",
         "memory_pool_size =",
         "sas_token =",
         "scope =",

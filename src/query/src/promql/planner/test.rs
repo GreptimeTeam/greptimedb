@@ -14390,7 +14390,7 @@ async fn subquery_rejects_invalid_range_and_zero_step() {
         .await
         .unwrap_err();
     assert!(
-        matches!(&err, crate::promql::error::Error::ZeroRangeSelector { .. }),
+        matches!(&err, crate::promql::error::Error::ZeroSubqueryStep { .. }),
         "{err}"
     );
 }

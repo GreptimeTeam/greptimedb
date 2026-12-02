@@ -772,8 +772,9 @@ fn traces_from_records(records: HttpRecordsOutput) -> Result<Vec<Trace>> {
     // maintain the mapping: trace_id -> spans.
     // use BTreeMap to retain order
     let mut trace_id_to_spans: BTreeMap<String, Vec<Span>> = BTreeMap::new();
-    // maintain the mapping: service.name -> resource.attributes.
-    let mut service_to_resource_attributes: HashMap<String, Vec<KeyValue>> = HashMap::new();
+    // maintain the mapping: (trace_id, service.name) -> resource.attributes.
+    let mut service_to_resource_attributes: HashMap<(String, String), Vec<KeyValue>> =
+        HashMap::new();
 
     let is_span_attributes_flatten = !records
         .schema
@@ -1024,9 +1025,9 @@ fn traces_from_records(records: HttpRecordsOutput) -> Result<Vec<Trace>> {
         }
 
         if let Some(service_name) = service_name {
-            if !service_to_resource_attributes.contains_key(&service_name) {
-                service_to_resource_attributes.insert(service_name.clone(), resource_tags);
-            }
+            service_to_resource_attributes
+                .entry((span.trace_id.clone(), service_name.clone()))
+                .or_insert(resource_tags);
 
             if let Some(process) = trace_id_to_processes.get_mut(&span.trace_id) {
                 if let Some(process_id) = process.get(&service_name) {
@@ -1062,7 +1063,7 @@ fn traces_from_records(records: HttpRecordsOutput) -> Result<Vec<Trace>> {
             let mut process_id_to_process = HashMap::new();
             for (service_name, process_id) in processes.into_iter() {
                 let tags = service_to_resource_attributes
-                    .remove(&service_name)
+                    .remove(&(trace.trace_id.clone(), service_name.clone()))
                     .unwrap_or_default();
                 process_id_to_process.insert(process_id, Process { service_name, tags });
             }
@@ -1639,6 +1640,46 @@ mod tests {
         for (records, expected) in tests {
             let traces = traces_from_records(records).unwrap();
             assert_eq!(traces, expected);
+        }
+    }
+
+    #[test]
+    fn test_each_trace_gets_its_own_process_tags() {
+        let column = |name: &str| ColumnSchema {
+            name: name.to_string(),
+            data_type: "String".to_string(),
+        };
+        let row = |trace_id: &str, host: &str| {
+            vec![
+                JsonValue::String(trace_id.to_string()),
+                JsonValue::String("test-service".to_string()),
+                JsonValue::String(host.to_string()),
+            ]
+        };
+        let records = HttpRecordsOutput {
+            schema: OutputSchema {
+                column_schemas: vec![
+                    column("trace_id"),
+                    column("service_name"),
+                    column("resource_attributes.host.name"),
+                ],
+            },
+            rows: vec![row("trace-1", "host-1"), row("trace-2", "host-2")],
+            total_rows: 2,
+            metrics: HashMap::new(),
+        };
+
+        let traces = traces_from_records(records).unwrap();
+        assert_eq!(traces.len(), 2);
+        for (trace, host) in traces.iter().zip(["host-1", "host-2"]) {
+            assert_eq!(
+                trace.processes["p1"].tags,
+                vec![KeyValue {
+                    key: "host.name".to_string(),
+                    value_type: ValueType::String,
+                    value: Value::String(host.to_string()),
+                }]
+            );
         }
     }
 
