@@ -505,7 +505,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             },
             #[cfg(feature = "enterprise")]
             RegionEditKind::Compaction(_) => table_compaction_ingested_bytes(&edit),
-            RegionEditKind::Import => 0,
+            RegionEditKind::Import { .. } => 0,
         };
 
         // Allow retrieving `is_staging` before spawn the edit region task.
