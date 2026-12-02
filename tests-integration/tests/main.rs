@@ -16,6 +16,7 @@
 
 mod admin_function_event;
 mod build_series_index;
+mod copy_database_schema_evolution;
 mod database_ddl_event;
 mod dict_groupby_sst;
 mod drain_datanode;

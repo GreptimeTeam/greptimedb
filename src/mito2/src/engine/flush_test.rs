@@ -2380,3 +2380,229 @@ async fn test_flush_bounds_row_group_bytes_of_wide_rows() {
         assert!(meta.max_row_group_decoded_size >= 4 << 20, "{meta:?}");
     }
 }
+
+#[rstest]
+#[case::primary_key(false, false)]
+#[case::flat_time_series(true, false)]
+#[case::flat_bulk(true, true)]
+#[tokio::test]
+async fn test_flush_manifest_time_range_covers_delete_tombstones(
+    #[case] flat_format: bool,
+    #[case] bulk_memtable: bool,
+) {
+    use std::collections::{HashMap, HashSet};
+
+    use common_time::Timestamp;
+    use store_api::storage::FileId;
+
+    async fn assert_flushed_sst_time_range(
+        engine: &MitoEngine,
+        region_id: RegionId,
+        seen: &mut HashSet<FileId>,
+        expected_range: (Timestamp, Timestamp),
+    ) {
+        let region = engine.get_region(region_id).unwrap();
+        let version_files: HashMap<FileId, (Timestamp, Timestamp)> = region
+            .version()
+            .ssts
+            .levels()
+            .iter()
+            .flat_map(|level| level.files.values())
+            .map(|file| {
+                let meta = file.meta_ref();
+                (meta.file_id, meta.time_range)
+            })
+            .collect();
+        let new_ids: Vec<FileId> = version_files
+            .keys()
+            .copied()
+            .filter(|id| !seen.contains(id))
+            .collect();
+        assert_eq!(new_ids.len(), 1, "expected one newly flushed SST");
+        let file_id = new_ids[0];
+
+        let manifest = region.manifest_ctx.manifest().await;
+        let entries: HashMap<String, (Timestamp, Timestamp)> = engine
+            .all_ssts_from_manifest()
+            .await
+            .into_iter()
+            .filter(|entry| entry.region_id == region_id)
+            .map(|entry| (entry.file_id, (entry.min_ts, entry.max_ts)))
+            .collect();
+
+        assert_eq!(version_files[&file_id], expected_range);
+        assert_eq!(manifest.files[&file_id].time_range, expected_range);
+        assert_eq!(entries[&file_id.to_string()], expected_range);
+        seen.insert(file_id);
+    }
+
+    let mut env = TestEnv::new().await;
+    let config = MitoConfig {
+        default_flat_format: flat_format,
+        min_compaction_interval: Duration::from_secs(3600),
+        ..Default::default()
+    };
+    let engine = env.create_engine(config.clone()).await;
+
+    let region_id = RegionId::new(1, 1);
+    let mut builder = CreateRequestBuilder::new();
+    if bulk_memtable {
+        builder = builder
+            .insert_option("memtable.type", "bulk")
+            .insert_option("memtable.bulk.merge_threshold", "2")
+            .insert_option("memtable.bulk.encode_row_threshold", "1");
+    }
+    let request = builder.build();
+    let put_schema = rows_schema(&request);
+    let delete_schema = delete_rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request.clone()))
+        .await
+        .unwrap();
+
+    let ts = |secs: i64| Timestamp::new_millisecond(secs * 1000);
+    let mut seen = HashSet::new();
+
+    // Seed an older SST with rows that later tombstones will delete.
+    let mut seed_rows = build_rows_for_key("k", 2, 3, 2);
+    seed_rows.extend(build_rows_for_key("k", 5, 6, 5));
+    seed_rows.extend(build_rows_for_key("k", 20, 21, 20));
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: put_schema.clone(),
+            rows: seed_rows,
+        },
+    )
+    .await;
+    if bulk_memtable {
+        compact_bulk_memtables(&engine, region_id);
+    }
+    flush_region(&engine, region_id, None).await;
+    assert_flushed_sst_time_range(&engine, region_id, &mut seen, (ts(2), ts(20))).await;
+
+    // Mixed memtable: puts at 10s..11s + earlier delete tombstone at 2s.
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: put_schema.clone(),
+            rows: build_rows_for_key("k", 10, 12, 10),
+        },
+    )
+    .await;
+    delete_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: delete_schema.clone(),
+            rows: build_delete_rows_for_key("k", 2, 3),
+        },
+    )
+    .await;
+    if bulk_memtable {
+        compact_bulk_memtables(&engine, region_id);
+    }
+    flush_region(&engine, region_id, None).await;
+    assert_flushed_sst_time_range(&engine, region_id, &mut seen, (ts(2), ts(11))).await;
+
+    // Mixed memtable: puts at 12s..13s + later delete tombstone at 20s.
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: put_schema.clone(),
+            rows: build_rows_for_key("k", 12, 14, 12),
+        },
+    )
+    .await;
+    delete_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: delete_schema.clone(),
+            rows: build_delete_rows_for_key("k", 20, 21),
+        },
+    )
+    .await;
+    if bulk_memtable {
+        compact_bulk_memtables(&engine, region_id);
+    }
+    flush_region(&engine, region_id, None).await;
+    assert_flushed_sst_time_range(&engine, region_id, &mut seen, (ts(12), ts(20))).await;
+
+    // Tombstone-only memtable deleting a row already flushed in the seed SST.
+    delete_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: delete_schema,
+            rows: build_delete_rows_for_key("k", 5, 6),
+        },
+    )
+    .await;
+    if bulk_memtable {
+        compact_bulk_memtables(&engine, region_id);
+    }
+    flush_region(&engine, region_id, None).await;
+    assert_flushed_sst_time_range(&engine, region_id, &mut seen, (ts(5), ts(5))).await;
+
+    let stream = engine
+        .scan_to_stream(region_id, ScanRequest::default())
+        .await
+        .unwrap();
+    let batches = RecordBatches::try_collect(stream).await.unwrap();
+    let expected = "\
++-------+---------+---------------------+
+| tag_0 | field_0 | ts                  |
++-------+---------+---------------------+
+| k     | 10.0    | 1970-01-01T00:00:10 |
+| k     | 11.0    | 1970-01-01T00:00:11 |
+| k     | 12.0    | 1970-01-01T00:00:12 |
+| k     | 13.0    | 1970-01-01T00:00:13 |
++-------+---------+---------------------+";
+    assert_eq!(expected, batches.pretty_print().unwrap());
+
+    let before_reopen: HashMap<FileId, (Timestamp, Timestamp)> = engine
+        .get_region(region_id)
+        .unwrap()
+        .manifest_ctx
+        .manifest()
+        .await
+        .files
+        .iter()
+        .map(|(id, meta)| (*id, meta.time_range))
+        .collect();
+    let engine = env.reopen_engine(engine, config).await;
+    reopen_region(
+        &engine,
+        region_id,
+        request.table_dir,
+        false,
+        request.options,
+    )
+    .await;
+    let after_reopen: HashMap<FileId, (Timestamp, Timestamp)> = engine
+        .get_region(region_id)
+        .unwrap()
+        .manifest_ctx
+        .manifest()
+        .await
+        .files
+        .iter()
+        .map(|(id, meta)| (*id, meta.time_range))
+        .collect();
+    assert_eq!(before_reopen, after_reopen);
+    let reopened_entries: HashMap<String, (Timestamp, Timestamp)> = engine
+        .all_ssts_from_manifest()
+        .await
+        .into_iter()
+        .filter(|entry| entry.region_id == region_id)
+        .map(|entry| (entry.file_id, (entry.min_ts, entry.max_ts)))
+        .collect();
+    assert_eq!(reopened_entries.len(), after_reopen.len());
+    for (file_id, time_range) in &after_reopen {
+        assert_eq!(reopened_entries[&file_id.to_string()], *time_range);
+    }
+}
