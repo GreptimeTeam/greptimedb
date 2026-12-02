@@ -498,13 +498,31 @@ async fn load_metadata_page(
 }
 
 #[derive(Debug)]
-enum Decoded {
+pub(crate) enum Decoded {
     Integers(Vec<u64>),
     Strings(Dictionary),
     Table(u32, usize),
     Null(usize),
 }
 impl Decoded {
+    fn retained_size(&self) -> usize {
+        let data = match self {
+            Self::Integers(values) => values.capacity() * size_of::<u64>(),
+            Self::Strings(dictionary) => {
+                dictionary.codes.capacity() * size_of::<u32>()
+                    + dictionary.values.capacity() * size_of::<Option<String>>()
+                    + dictionary
+                        .values
+                        .iter()
+                        .flatten()
+                        .map(String::capacity)
+                        .sum::<usize>()
+            }
+            Self::Table(..) | Self::Null(_) => 0,
+        };
+        size_of::<Self>() + data
+    }
+
     fn value_bytes(&self, index: usize) -> usize {
         match self {
             Self::Integers(_) => 8,
@@ -560,18 +578,25 @@ async fn load_column_chunk(
     block: &Block,
     metrics: &mut ColumnarReadMetrics,
 ) -> Result<Decoded> {
-    let integer = column.name == TSID_COLUMN || column.name == ROW_COUNT_COLUMN;
-    let expected = if integer {
-        codec::INTEGER
-    } else {
-        codec::DICTIONARY
-    };
-    if column.payload.encoding != expected {
-        return Err(unsupported(format!(
-            "series column encoding {} for {}",
-            column.payload.encoding, column.name
-        )));
-    }
+    decode_column_chunk(
+        area,
+        column,
+        block.rows as usize,
+        block.first,
+        block.last,
+        metrics,
+    )
+    .await
+}
+
+async fn decode_column_chunk(
+    area: &PartArea,
+    column: &Column,
+    rows: usize,
+    first: u64,
+    last: u64,
+    metrics: &mut ColumnarReadMetrics,
+) -> Result<Decoded> {
     let timer = metrics.timer("columnar_series_fetch_wall");
     let range = column.payload.offset..column.payload.end()?;
     let (bytes, reads, fetched) = if let Some((mut bytes, stats)) = area
@@ -591,12 +616,33 @@ async fn load_column_chunk(
     drop(timer);
     *metrics.counts.entry("series_column_reads").or_default() += reads;
     *metrics.bytes.entry("series_payload_fetched").or_default() += fetched;
-    let started = Instant::now();
-    let rows = block.rows as usize;
-    let first = block.first;
-    let last = block.last;
-    let bytes = column.payload.unpack(&bytes)?;
-    let result = if integer {
+    let timer = metrics.timer("columnar_series_decode");
+    let decoded = decode_column_bytes(column, rows, first, last, &bytes);
+    drop(timer);
+    decoded
+}
+
+fn decode_column_bytes(
+    column: &Column,
+    rows: usize,
+    first: u64,
+    last: u64,
+    bytes: &[u8],
+) -> Result<Decoded> {
+    let integer = column.name == TSID_COLUMN || column.name == ROW_COUNT_COLUMN;
+    let expected = if integer {
+        codec::INTEGER
+    } else {
+        codec::DICTIONARY
+    };
+    if column.payload.encoding != expected {
+        return Err(unsupported(format!(
+            "series column encoding {} for {}",
+            column.payload.encoding, column.name
+        )));
+    }
+    let bytes = column.payload.unpack(bytes)?;
+    if integer {
         let values = codec::decode_integers(&bytes, rows)?;
         if column.name == TSID_COLUMN {
             // Rows are ordered by exact key, so their coarse TSIDs are non-decreasing:
@@ -633,9 +679,7 @@ async fn load_column_chunk(
             "series dictionary bounds mismatch",
         )?;
         Ok(Decoded::Strings(dictionary))
-    };
-    metrics.add_elapsed("columnar_series_decode", started.elapsed());
-    result
+    }
 }
 
 async fn read_integers(
@@ -665,6 +709,188 @@ async fn get_column(
     }
 }
 
+pub(crate) type DecodedProjection = HashMap<String, Arc<Decoded>>;
+
+async fn get_query_column(
+    area: &PartArea,
+    block: &Block,
+    name: &str,
+    metrics: &mut ColumnarReadMetrics,
+) -> Result<Arc<Decoded>> {
+    if let Some(column) = block.columns.iter().find(|column| column.name == name)
+        && let Some((cache, key)) = area.series_column(column.payload.offset)
+    {
+        let area = area.clone();
+        let column = column.clone();
+        let (rows, first, last) = (block.rows as usize, block.first, block.last);
+        return metadata_cache::load(
+            Some(cache),
+            key,
+            Decoded::retained_size,
+            move || async move {
+                let mut metrics = ColumnarReadMetrics::default();
+                decode_column_chunk(&area, &column, rows, first, last, &mut metrics).await
+            },
+        )
+        .await;
+    }
+    get_column(area, block, name, metrics).await.map(Arc::new)
+}
+
+const SERIES_PROJECTION_CHUNKS: usize = 64;
+const SERIES_PROJECTION_BYTES: u64 = 512 * 1024;
+
+/// Fetches the projected chunks of one selected block together. Filter columns are
+/// still evaluated before this I/O, so a nonmatching block reads no projected tags.
+async fn prefetch_projection(
+    area: &PartArea,
+    block: &Block,
+    projection: &[String],
+    decoded: &mut HashMap<String, Arc<Decoded>>,
+    metrics: &mut ColumnarReadMetrics,
+) -> Result<()> {
+    let mut columns = Vec::new();
+    let mut ranges = Vec::new();
+    let mut bytes = 0_u64;
+    for column in &block.columns {
+        if decoded.contains_key(&column.name)
+            || !projection.contains(&column.name)
+            || column.name == TABLE_ID_COLUMN
+        {
+            continue;
+        }
+        let range = column.payload.offset..column.payload.end()?;
+        bytes += range.end - range.start;
+        if bytes > SERIES_PROJECTION_BYTES || columns.len() == SERIES_PROJECTION_CHUNKS {
+            break;
+        }
+        columns.push(column);
+        ranges.push(range);
+    }
+    if columns.len() <= 1 {
+        return Ok(());
+    }
+    let timer = metrics.timer("columnar_series_fetch_wall");
+    let (payloads, read_count, fetched) = match area.cached_ranges(&ranges, None).await? {
+        Some((payloads, stats)) => (
+            payloads,
+            u64::from(stats.loaded_bytes > 0),
+            stats.loaded_bytes,
+        ),
+        None => {
+            let payloads = area.reader.fetch(ranges).await.context(OpenDalSnafu)?;
+            let fetched = payloads.iter().map(|bytes| bytes.len() as u64).sum();
+            (payloads, 1, fetched)
+        }
+    };
+    drop(timer);
+    require(
+        payloads.len() == columns.len(),
+        "series projection range count mismatch",
+    )?;
+    *metrics.counts.entry("series_column_reads").or_default() += read_count;
+    *metrics.bytes.entry("series_payload_fetched").or_default() += fetched;
+    *metrics
+        .counts
+        .entry("series_projection_columns")
+        .or_default() += columns.len() as u64;
+    let timer = metrics.timer("columnar_series_decode");
+    for (column, payload) in columns.into_iter().zip(payloads) {
+        let decoded_column = decode_column_bytes(
+            column,
+            block.rows as usize,
+            block.first,
+            block.last,
+            &payload,
+        )?;
+        decoded.insert(column.name.clone(), Arc::new(decoded_column));
+    }
+    drop(timer);
+    Ok(())
+}
+
+/// A complete projection is reusable across predicates because it contains the
+/// original immutable dictionaries and codes, before row selection.
+async fn cached_block_projection(
+    area: &PartArea,
+    block: &Block,
+    projection: &[String],
+    decoded: &mut HashMap<String, Arc<Decoded>>,
+) -> Result<bool> {
+    // Discovery projects the TSID and all tags, leaving row counts to their
+    // own cache entry. This fixed set is independent of the caller's filters.
+    let columns = || {
+        block
+            .columns
+            .iter()
+            .filter(|column| column.name != ROW_COUNT_COLUMN && column.name != TABLE_ID_COLUMN)
+    };
+    let Some(first) = columns().next() else {
+        return Ok(false);
+    };
+    let count = columns().count();
+    if !(2..=SERIES_PROJECTION_CHUNKS).contains(&count)
+        || columns().map(|c| u64::from(c.payload.stored)).sum::<u64>() > SERIES_PROJECTION_BYTES
+        || columns().map(|c| u64::from(c.payload.decoded)).sum::<u64>() > 4 * 1024 * 1024
+        || !columns().all(|column| projection.contains(&column.name))
+    {
+        return Ok(false);
+    }
+    let Some((cache, identity)) = area.series_block(first.payload.offset) else {
+        return Ok(false);
+    };
+    let seed: DecodedProjection = columns()
+        .filter_map(|column| {
+            decoded
+                .get(&column.name)
+                .map(|value| (column.name.clone(), value.clone()))
+        })
+        .collect();
+    let area = area.clone();
+    let mut block = block.clone();
+    block
+        .columns
+        .retain(|column| column.name != ROW_COUNT_COLUMN && column.name != TABLE_ID_COLUMN);
+    let loaded = metadata_cache::load(
+        Some(cache),
+        identity,
+        |columns: &DecodedProjection| {
+            let entries = columns.capacity() * size_of::<(String, Arc<Decoded>)>();
+            entries
+                + columns
+                    .iter()
+                    .map(|(name, column)| {
+                        name.capacity() + column.retained_size() + 2 * size_of::<usize>()
+                    })
+                    .sum::<usize>()
+        },
+        move || async move {
+            let projection = block
+                .columns
+                .iter()
+                .map(|column| column.name.clone())
+                .collect::<Vec<_>>();
+            let mut decoded = seed;
+            let mut metrics = ColumnarReadMetrics::default();
+            prefetch_projection(&area, &block, &projection, &mut decoded, &mut metrics).await?;
+            for column in &block.columns {
+                if !decoded.contains_key(&column.name) {
+                    let value = load_column_chunk(&area, column, &block, &mut metrics).await?;
+                    decoded.insert(column.name.clone(), Arc::new(value));
+                }
+            }
+            Ok(decoded)
+        },
+    )
+    .await?;
+    decoded.extend(
+        loaded
+            .iter()
+            .map(|(name, values)| (name.clone(), values.clone())),
+    );
+    Ok(true)
+}
+
 async fn read_block(
     area: &PartArea,
     block: &Block,
@@ -675,8 +901,8 @@ async fn read_block(
     let mut decoded = HashMap::new();
     let mut selected: Vec<_> = (0..block.rows as usize).collect();
     if let Some(ids) = &request.ids {
-        let column = get_column(area, block, TSID_COLUMN, metrics).await?;
-        if let Decoded::Integers(values) = &column {
+        let column = get_query_column(area, block, TSID_COLUMN, metrics).await?;
+        if let Decoded::Integers(values) = column.as_ref() {
             selected.retain(|&i| {
                 ids.contains(&MetricSeriesId {
                     table_id: block.table_id,
@@ -684,7 +910,7 @@ async fn read_block(
                 })
             });
         }
-        decoded.insert(TSID_COLUMN.to_owned(), Arc::new(column));
+        decoded.insert(TSID_COLUMN.to_owned(), column);
     }
     // A complete block mask can be reused without hashing an arbitrary ID selection.
     let prefilter = if request.ids.is_none()
@@ -713,7 +939,7 @@ async fn read_block(
                 *metrics.counts.entry("series_filter_columns").or_default() += 1;
                 decoded.insert(
                     name.to_owned(),
-                    Arc::new(get_column(area, block, name, metrics).await?),
+                    get_query_column(area, block, name, metrics).await?,
                 );
             }
             let started = Instant::now();
@@ -735,6 +961,8 @@ async fn read_block(
     if selected.is_empty() {
         return Ok(None);
     }
+    let used = cached_block_projection(area, block, &request.projection, &mut decoded).await?;
+    *metrics.counts.entry("series_block_projection").or_default() += u64::from(used);
     let mut columns = Vec::with_capacity(request.projection.len());
     for name in &request.projection {
         if !decoded.contains_key(name) {
@@ -744,7 +972,7 @@ async fn read_block(
                 .or_default() += 1;
             decoded.insert(
                 name.clone(),
-                Arc::new(get_column(area, block, name, metrics).await?),
+                get_query_column(area, block, name, metrics).await?,
             );
         }
         columns.push(

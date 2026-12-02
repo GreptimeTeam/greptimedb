@@ -45,6 +45,8 @@ pub(crate) enum MetadataIdentity {
     SeriesManifest(FileId),
     SamplesManifest(crate::sst::file::RegionFileId, Arc<str>, u64),
     SeriesTrailer(MetadataPart),
+    SeriesColumn(MetadataPart, u64),
+    SeriesBlock(MetadataPart, u64),
     SamplesDirectory(MetadataPart),
     SeriesPage {
         part: MetadataPart,
@@ -65,6 +67,8 @@ pub(crate) enum NarthexMetadata {
     SeriesManifest(Arc<(Arc<series::Manifest>, SchemaRef)>),
     SamplesManifest(Arc<samples::reader::SamplesDescriptor>),
     SeriesTrailer(Arc<series::Trailer>),
+    SeriesColumn(Arc<series::reader::Decoded>),
+    SeriesBlock(Arc<series::reader::DecodedProjection>),
     SamplesDirectory(Arc<Vec<samples::Group>>),
     SeriesPage(Arc<series::Page>),
     SamplesPage(Arc<samples::Page>),
@@ -93,6 +97,8 @@ macro_rules! metadata_value {
 metadata_value!((Arc<series::Manifest>, SchemaRef), SeriesManifest);
 metadata_value!(samples::reader::SamplesDescriptor, SamplesManifest);
 metadata_value!(series::Trailer, SeriesTrailer);
+metadata_value!(series::reader::Decoded, SeriesColumn);
+metadata_value!(series::reader::DecodedProjection, SeriesBlock);
 metadata_value!(Vec<samples::Group>, SamplesDirectory);
 metadata_value!(series::Page, SeriesPage);
 metadata_value!(samples::Page, SamplesPage);
@@ -302,6 +308,27 @@ impl PartArea {
         Some((manager, key))
     }
 
+    pub(crate) fn series_column(&self, offset: u64) -> Option<(&MetadataCache, MetadataIdentity)> {
+        let cache = self.cache.as_ref().filter(|cache| {
+            cache
+                .memory
+                .as_ref()
+                .is_some_and(|manager| manager.sst_decoded_meta_cache.is_some())
+        })?;
+        Some((
+            cache,
+            MetadataIdentity::SeriesColumn(self.part.clone(), offset),
+        ))
+    }
+
+    pub(crate) fn series_block(&self, offset: u64) -> Option<(&MetadataCache, MetadataIdentity)> {
+        let (cache, _) = self.series_column(offset)?;
+        Some((
+            cache,
+            MetadataIdentity::SeriesBlock(self.part.clone(), offset),
+        ))
+    }
+
     /// Peak temporary bytes for aligned pages and the requested slices.
     pub(crate) fn page_fetch_bytes(&self, ranges: &[std::ops::Range<u64>]) -> Option<usize> {
         let pages = self.cache.as_ref()?.memory.as_ref()?.page_cache.as_ref()?;
@@ -431,6 +458,10 @@ where
     ) else {
         return loader().await.map(Arc::new);
     };
+    let reads_pages = matches!(
+        identity,
+        MetadataIdentity::SeriesColumn(..) | MetadataIdentity::SeriesBlock(..)
+    );
     let key = SstDecodedMetaKey::Narthex(identity);
     if let Some(MetaValue::Narthex(hit)) = decoded.get(&key).await {
         CACHE_HIT.with_label_values(&[COLUMNAR_META]).inc();
@@ -475,6 +506,10 @@ where
             },
         }
     };
+    // A decoded fill may submit a page load to this same pool.
+    if reads_pages {
+        return job.await;
+    }
     match manager.narthex_load_pool().run(job).await {
         Some(result) => result,
         None => metrics.loads.observe(loader()).await.map(Arc::new),
@@ -485,6 +520,100 @@ where
 mod tests {
     use super::*;
     use crate::cache::CacheManager;
+
+    #[tokio::test]
+    async fn decoded_series_can_use_the_only_page_load_worker() {
+        let manager = Arc::new(CacheManager::builder().sst_meta_cache_size(8192).build());
+        manager
+            .narthex_load_pool
+            .get_or_init(|| common_cache::LoadPool::new(std::num::NonZeroUsize::MIN, tokio::spawn));
+        let cache = CacheStrategy::EnableAll(manager.clone())
+            .columnar_metadata()
+            .unwrap();
+        let identity = MetadataIdentity::SeriesColumn(
+            MetadataPart {
+                samples_location: None,
+                generation: FileId::random(),
+                part_id: 0,
+            },
+            0,
+        );
+        let value = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            load(
+                Some(&cache),
+                identity,
+                |_| size_of::<series::reader::Decoded>(),
+                move || {
+                    let manager = manager.clone();
+                    async move {
+                        Ok(series::reader::Decoded::Null(
+                            manager
+                                .narthex_load_pool()
+                                .run(async { 42_usize })
+                                .await
+                                .unwrap(),
+                        ))
+                    }
+                },
+            ),
+        )
+        .await
+        .expect("decoded series load must leave a worker free for the page")
+        .unwrap();
+        assert!(matches!(*value, series::reader::Decoded::Null(42)));
+    }
+
+    #[tokio::test]
+    async fn decoded_series_keys_distinguish_generation_and_representation() {
+        use series::reader::{Decoded, DecodedProjection};
+
+        let manager = Arc::new(CacheManager::builder().sst_meta_cache_size(8192).build());
+        let cache = CacheStrategy::EnableAll(manager)
+            .columnar_metadata()
+            .unwrap();
+        let part = MetadataPart {
+            samples_location: None,
+            generation: FileId::random(),
+            part_id: 0,
+        };
+        for (generation, rows) in [
+            (part.generation, 3),
+            (FileId::random(), 4),
+            (part.generation, 3),
+        ] {
+            let identity = MetadataIdentity::SeriesColumn(
+                MetadataPart {
+                    generation,
+                    ..part.clone()
+                },
+                32,
+            );
+            let value = load(
+                Some(&cache),
+                identity,
+                |_| size_of::<Decoded>(),
+                move || async move { Ok(Decoded::Null(rows)) },
+            )
+            .await
+            .unwrap();
+            assert!(matches!(*value, Decoded::Null(n) if n == rows));
+        }
+        let block = load(
+            Some(&cache),
+            MetadataIdentity::SeriesBlock(part, 32),
+            |_| 256,
+            || async {
+                Ok(DecodedProjection::from([(
+                    "tag".to_owned(),
+                    Arc::new(Decoded::Null(5)),
+                )]))
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(block["tag"].as_ref(), Decoded::Null(5)));
+    }
 
     #[tokio::test]
     async fn oversized_metadata_is_returned_without_retention() {
