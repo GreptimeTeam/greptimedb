@@ -5128,7 +5128,6 @@ async fn propagation_route(depth: usize) -> (bool, bool) {
             .count()
             == 1,
     )
-    .await
 }
 
 /// A chain beside a matcher-carrying operand plans on the stack a query worker has.
@@ -5410,21 +5409,28 @@ async fn native_fused_refuses_an_unknown_statement_extension() {
 /// * 2` casts a string as readily as an integer, and no raw frame can hold the values.
 #[tokio::test]
 async fn native_fused_unsupported_field_type_is_declined() {
-    for field_type in [
-        ConcreteDataType::string_datatype(),
-        ConcreteDataType::boolean_datatype(),
+    for (field_type, reason) in [
+        // A text column is no value kind of this route's at all, so it is named as such.
+        (
+            ConcreteDataType::string_datatype(),
+            "text_field_is_not_a_table_key",
+        ),
+        (ConcreteDataType::boolean_datatype(), "mixed_field_kinds"),
         // Arrow's `is_numeric` includes the decimals, so a decimal field only stays out because
         // the route's own numeric set leaves the decimals out; asking Arrow would let it through.
-        ConcreteDataType::decimal128_datatype(10, 2),
+        (
+            ConcreteDataType::decimal128_datatype(10, 2),
+            "mixed_field_kinds",
+        ),
     ] {
-        for (query, reason) in [
-            ("some_metric", "mixed_field_kinds"),
+        for query in [
+            "some_metric",
             // The scalar operand has no raw kind at all, so the pair is refused before the kinds
             // are compared.
-            ("some_metric * 2", "mixed_field_kinds"),
-            ("sum(some_metric)", "mixed_field_kinds"),
-            ("min(some_metric)", "mixed_field_kinds"),
-            ("rate(some_metric[5m])", "mixed_field_kinds"),
+            "some_metric * 2",
+            "sum(some_metric)",
+            "min(some_metric)",
+            "rate(some_metric[5m])",
         ] {
             assert_eq!(
                 reason,
@@ -6385,7 +6391,7 @@ async fn native_composed_binary_declines_with_its_cause() {
         // the same empty answer.
     ] {
         assert_eq!(
-            "TODO-scalar-reading-data",
+            "scalar_operand_has_no_kernel",
             native_decline_reason(query, native_mixed_kind_provider().await).await,
             "`{query}`: the scalar operand reads data rather than answering one value"
         );
@@ -9778,8 +9784,11 @@ async fn native_alternatives_read_as_one_scan() {
     .await;
     assert_eq!(
         "or_matchers_name_different_tables",
-        native_decline_reason(r#"{__name__="some_metric" or __name__="other_metric"}"#, provider)
-            .await,
+        native_decline_reason(
+            r#"{__name__="some_metric" or __name__="other_metric"}"#,
+            provider
+        )
+        .await,
         "a cross-table alternative has no one scan to read"
     );
 }
@@ -18656,7 +18665,7 @@ async fn native_composed_binary_admits_a_source_free_frame_operand() {
 async fn native_composed_binary_broadcasts_a_scalar_operand() {
     for (query, scalar_on_the_left, histogram) in [
         ("(hist * on(tag_0) floats) * 2", false, true),
-        ("(hist * on(tag_0) floats) / time()", false, true),
+        ("(hist > on(tag_0) floats) / time()", false, false),
         ("2 * (hist * on(tag_0) floats)", true, true),
     ] {
         let plan =
@@ -18719,10 +18728,42 @@ async fn native_composed_binary_refuses_a_scalar_operand_that_reads_data() {
         "(hist * on(tag_0) floats) * scalar(floats)",
     ] {
         assert_eq!(
-            "TODO-scalar-reading-data",
+            "scalar_operand_has_no_kernel",
             native_decline_reason(query, native_mixed_kind_provider().await).await,
             "`{query}`: the scalar side reads data rather than answering one value"
         );
+    }
+}
+
+/// A histogram meets only a constant scalar natively.
+///
+/// A per-point scalar has no histogram form - the runtime refuses such samples rather than dropping
+/// them - so the pair is refused with that cause. A constant still scales a histogram: that is the
+/// literal kernel, which answers a histogram.
+#[tokio::test]
+async fn native_composed_binary_declines_a_histogram_over_a_dynamic_scalar() {
+    for query in [
+        "(hist * on(tag_0) floats) / time()",
+        "(hist * on(tag_0) floats) * time()",
+    ] {
+        assert_eq!(
+            "histogram_over_a_dynamic_scalar",
+            native_decline_reason(query, native_mixed_kind_provider().await).await,
+            "`{query}`: a per-point scalar has no histogram form"
+        );
+    }
+
+    for query in ["(hist * on(tag_0) floats) * 2", "hist * 2"] {
+        take_reported_decline();
+        let plan =
+            build_native_fused_plan_with_provider(query, true, native_mixed_kind_provider().await)
+                .await;
+        let display = plan.display_indent().to_string();
+        assert!(
+            find_fused_series(&plan).is_some(),
+            "`{query}` scales a histogram by a constant: {display}"
+        );
+        assert_eq!(None, take_reported_decline(), "`{query}`: {display}");
     }
 }
 
@@ -18848,9 +18889,9 @@ async fn native_composed_binary_restores_the_context_after_a_refused_operand() {
         .await
         .expect_err("a scalar operand that reads data is no value this pair can bind");
     assert_eq!(
-        "scalar_operand_has_no_evaluation_grid",
+        "scalar_operand_has_no_kernel",
         decline_reason(&refused),
-        "a scalar that reads data has no evaluated grid to broadcast over"
+        "a scalar that reads data has no kernel this route can bind"
     );
     assert_eq!(
         before,

@@ -87,7 +87,7 @@ use crate::promql::error::{
 };
 use crate::promql::native_compile::{
     InfoInput, bind_evaluated_binary, bind_evaluated_broadcast, compile_selectors_with_grid,
-    compile_statement_with_grid, info_input, statement_grid, subquery_child_grid,
+    compile_statement_with_grid, constant_value, info_input, statement_grid, subquery_child_grid,
 };
 use crate::promql::planner::{
     DB_COLUMN_MATCHER, DEFAULT_FIELD_COLUMN, DEFAULT_TIME_INDEX_COLUMN, FIELD_COLUMN_MATCHER,
@@ -863,6 +863,11 @@ impl PromPlanner {
                 let Some(scalar) = self.native_scalar_operand(scalar_expr, &frame.grid)? else {
                     return Ok(None);
                 };
+                // A histogram scales by a constant scalar only: a scalar that varies per point has
+                // no histogram form, and the runtime refuses the samples rather than dropping them.
+                if frame.kind == FieldKind::Histogram && constant_value(scalar_expr).is_none() {
+                    return Ok(declined("histogram_over_a_dynamic_scalar"));
+                }
                 let NativeFramePlan {
                     plan,
                     output,
