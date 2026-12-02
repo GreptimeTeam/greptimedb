@@ -25,6 +25,16 @@
 //! ([`CachedAnnotations`]). A hit replays the messages of the read behind it, which may
 //! mention points outside the chunk it serves.
 //!
+//! # Metrics
+//!
+//! Every lookup takes exactly one outcome of
+//! [`PROMQL_ROLLUP_CACHE_LOOKUPS`], every miss names its reason in
+//! [`PROMQL_ROLLUP_CACHE_MISSES`], every fill reports what it did in
+//! [`PROMQL_ROLLUP_CACHE_FILLS`], and every refused request names its reason in
+//! [`PROMQL_ROLLUP_CACHE_BYPASSES`]. The resident gauges are read after a fill and
+//! after a reset only, so counting what the cache holds never reaches a lookup: a
+//! read is one map access whether or not anything is scraped.
+//!
 //! [`windowed_eval_stmt`]: query::promql::window::windowed_eval_stmt
 
 use std::sync::Arc;
@@ -50,9 +60,13 @@ use snafu::ResultExt;
 use table::metadata::TableId;
 
 use crate::instance::{Instance, map_query_output};
+use crate::metrics::{
+    PROMQL_ROLLUP_CACHE_BYPASSES, PROMQL_ROLLUP_CACHE_BYTES, PROMQL_ROLLUP_CACHE_ENTRIES,
+    PROMQL_ROLLUP_CACHE_FILLS, PROMQL_ROLLUP_CACHE_LOOKUPS, PROMQL_ROLLUP_CACHE_MISSES,
+};
 use crate::promql_query_cache::{
-    CachedAnnotations, ChunkPlan, DirectSpan, Lookup, PlanSchema, PromqlRollupCache, QueryIdentity,
-    QueryRoute, TimeChunk, TimeChunkKey,
+    BypassReason, CachedAnnotations, ChunkPlan, DirectSpan, Insert, Lookup, MissReason, PlanSchema,
+    PromqlRollupCache, QueryIdentity, QueryRoute, TimeChunk, TimeChunkKey,
 };
 
 impl Instance {
@@ -73,6 +87,9 @@ impl Instance {
             return Ok(None);
         };
         if rollup_cache_bypassed(query_ctx) {
+            // The request is refused here, before it is planned into chunks, so this is
+            // the one bypass no plan reports.
+            count_bypass("nocache");
             return Ok(None);
         }
         // An instant query is one point, and the cache keys whole chunks of a grid.
@@ -405,11 +422,15 @@ where
     E: WindowExecutor + ?Sized,
 {
     let planned = match cache.plan(identity, stmt, now) {
-        ChunkPlan::Bypass(_) => return Ok(RangeOutcome::Bypassed),
+        ChunkPlan::Bypass(reason) => {
+            count_plan_bypass(reason);
+            return Ok(RangeOutcome::Bypassed);
+        }
         ChunkPlan::Planned(planned) => planned,
     };
     if planned.chunks().is_empty() {
         // Everything would be read directly: splitting it would change nothing.
+        count_bypass("no_chunks");
         return Ok(RangeOutcome::Bypassed);
     }
     let grid = WindowGrid::of(stmt).map_err(|error| {
@@ -435,7 +456,7 @@ where
                 let rows = clone_rows(payload)?;
                 next += 1;
                 if !merged.push(rows) {
-                    return Ok(RangeOutcome::Bypassed);
+                    return schema_bypass();
                 }
                 annotations.clone()
             }
@@ -443,7 +464,7 @@ where
                 let window = execute_span(executor, stmt, &grid, direct.span()).await?;
                 next += 1;
                 if !merged.push(window.rows) {
-                    return Ok(RangeOutcome::Bypassed);
+                    return schema_bypass();
                 }
                 Arc::new(window.annotations)
             }
@@ -459,7 +480,7 @@ where
                 let Some(annotations) =
                     fill_misses(executor, cache, &keys, stmt, &grid, &mut merged).await?
                 else {
-                    return Ok(RangeOutcome::Bypassed);
+                    return schema_bypass();
                 };
                 annotations
             }
@@ -486,6 +507,8 @@ enum Step<'a> {
 }
 
 /// Every span of the plan in time order, each resolved to what serving it takes.
+///
+/// A chunk span is the one lookup it costs: one outcome, and the reason it missed.
 fn resolve<'a>(
     cache: &PromqlRollupCache,
     chunks: &'a [TimeChunkKey],
@@ -498,11 +521,18 @@ fn resolve<'a>(
                 Lookup::Hit {
                     payload,
                     annotations,
-                } => Step::Hit {
-                    payload,
-                    annotations,
-                },
-                Lookup::Miss(_) => Step::Miss(key),
+                } => {
+                    count_lookup("hit");
+                    Step::Hit {
+                        payload,
+                        annotations,
+                    }
+                }
+                Lookup::Miss(reason) => {
+                    count_lookup("miss");
+                    count_miss(miss_label(reason));
+                    Step::Miss(key)
+                }
             },
             Span::Direct(direct) => Step::Direct(direct),
         })
@@ -562,8 +592,11 @@ where
     }
     let annotations = Arc::new(window.annotations);
     for (key, payload) in keys.iter().zip(payloads) {
-        cache.insert(key, Arc::new(payload), annotations.clone());
+        count_fill(cache.insert(key, Arc::new(payload), annotations.clone()));
     }
+    // The gauges report what the cache holds once this fill settled: no lookup counts
+    // anything of the sort.
+    record_resident_usage(cache);
     Ok(Some(annotations))
 }
 
@@ -828,6 +861,78 @@ impl MergedRows {
             .context(ExecuteQuerySnafu)?;
         Ok(RangeOutcome::Merged { rows, annotations })
     }
+}
+
+/// Counts one chunk lookup, by the `outcome` label of
+/// [`PROMQL_ROLLUP_CACHE_LOOKUPS`].
+fn count_lookup(outcome: &str) {
+    PROMQL_ROLLUP_CACHE_LOOKUPS
+        .with_label_values(&[outcome])
+        .inc();
+}
+
+/// Counts why a lookup served no chunk, by the `reason` label of
+/// [`PROMQL_ROLLUP_CACHE_MISSES`].
+fn count_miss(reason: &str) {
+    PROMQL_ROLLUP_CACHE_MISSES
+        .with_label_values(&[reason])
+        .inc();
+}
+
+/// Counts what the cache did with the chunk a miss read, by the `result` label of
+/// [`PROMQL_ROLLUP_CACHE_FILLS`].
+///
+/// `stored` wrote the chunk, and `too_large` refused one whose weight a cache weight
+/// cannot express.
+fn count_fill(result: Insert) {
+    let result = match result {
+        Insert::Stored => "stored",
+        Insert::TooLarge => "too_large",
+    };
+    PROMQL_ROLLUP_CACHE_FILLS.with_label_values(&[result]).inc();
+}
+
+/// Counts one whole request the cache refused, by the `reason` label of
+/// [`PROMQL_ROLLUP_CACHE_BYPASSES`].
+fn count_bypass(reason: &str) {
+    PROMQL_ROLLUP_CACHE_BYPASSES
+        .with_label_values(&[reason])
+        .inc();
+}
+
+/// Counts a refusal planning alone decided, under the reason that names it.
+fn count_plan_bypass(reason: BypassReason) {
+    match reason {
+        BypassReason::NotWindowable => count_bypass("not_windowable"),
+        BypassReason::InvalidSpan => count_bypass("invalid_span"),
+        BypassReason::Overflow => count_bypass("overflow"),
+    }
+}
+
+/// Counts the request that fell back to its original plan after its spans were keyed.
+///
+/// A span whose schema differs from the spans before it says an ALTER landed under the
+/// plan, so the request runs that plan instead.
+fn schema_bypass() -> server_error::Result<RangeOutcome> {
+    count_bypass("schema_mismatch");
+    Ok(RangeOutcome::Bypassed)
+}
+
+/// The `reason` label of a chunk miss.
+///
+/// An entry that reached its TTL is reported as absent, which is what the cache
+/// observes: moka drops it on its own clock, and no second reason exists for it.
+fn miss_label(reason: MissReason) -> &'static str {
+    match reason {
+        MissReason::NotFound => "not_found",
+    }
+}
+
+/// Reports what the cache holds, which is only read once a fill settled: a lookup
+/// never counts the entries it did not touch.
+fn record_resident_usage(cache: &PromqlRollupCache) {
+    PROMQL_ROLLUP_CACHE_ENTRIES.set(i64::try_from(cache.entry_count()).unwrap_or(i64::MAX));
+    PROMQL_ROLLUP_CACHE_BYTES.set(i64::try_from(cache.byte_count()).unwrap_or(i64::MAX));
 }
 
 #[cfg(test)]

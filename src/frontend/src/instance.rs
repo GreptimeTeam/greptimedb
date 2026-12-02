@@ -118,6 +118,9 @@ use crate::error::{
     ExternalSnafu, InvalidSqlSnafu, ParseSqlSnafu, PermissionSnafu, PlanStatementSnafu, Result,
     SqlExecInterceptedSnafu, StatementTimeoutSnafu, TableOperationSnafu,
 };
+use crate::metrics::{
+    PROMQL_ROLLUP_CACHE_BYTES, PROMQL_ROLLUP_CACHE_ENTRIES, PROMQL_ROLLUP_CACHE_RESETS,
+};
 use crate::promql_query_cache::PromqlRollupCache;
 use crate::service_config::InfluxdbMergeMode;
 use crate::stream_wrapper::CancellableStreamWrapper;
@@ -260,6 +263,9 @@ impl Instance {
     pub fn clear_promql_rollup_cache(&self) {
         if let Some(cache) = self.promql_rollup_cache.as_ref() {
             cache.clear();
+            PROMQL_ROLLUP_CACHE_RESETS.inc();
+            PROMQL_ROLLUP_CACHE_ENTRIES.set(0);
+            PROMQL_ROLLUP_CACHE_BYTES.set(0);
         }
     }
 
