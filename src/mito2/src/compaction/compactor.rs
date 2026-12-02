@@ -1778,7 +1778,6 @@ mod tests {
                 region_id,
                 &[proved_input(region_id)],
                 &FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
-                    manifest_size: 0,
                     parts: Default::default(),
                 }))
             )

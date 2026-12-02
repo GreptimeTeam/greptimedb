@@ -2141,7 +2141,6 @@ mod tests {
         // A non-Parquet encoding has no sequence column this statement could describe.
         let non_parquet = FileMeta {
             format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
-                manifest_size: 0,
                 parts: Default::default(),
             })),
             ..file_meta.clone()
