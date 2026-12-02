@@ -2737,8 +2737,8 @@ impl ManifestContext {
             && self.state.load() != RegionRoleState::Leader(RegionLeaderState::Downgrading)
     }
 
-    /// Sets the [`RegionRole`] following [next_state]. Leaving staging drops the staging
-    /// partition info.
+    /// Sets the [`RegionRole`] following [next_state]. Leaving staging or becoming a follower
+    /// drops the staging partition info.
     ///
     /// Returns the state this call replaced, None if it left the state unchanged. It comes from
     /// the atomic operation that replaced it.
@@ -2755,7 +2755,11 @@ impl ManifestContext {
             });
         match updated {
             Ok(previous) => {
-                if previous == RegionRoleState::Leader(RegionLeaderState::Staging) {
+                // A follower is in no staging session, including a staged edit or a staging
+                // entry that has already recorded its partition info.
+                if previous == RegionRoleState::Leader(RegionLeaderState::Staging)
+                    || next_role == RegionRole::Follower
+                {
                     self.clear_staging_partition_info();
                 }
                 info!(
@@ -4240,6 +4244,28 @@ mod tests {
         let _hook_payload = region.end_staging_locked(&mut manager).await.unwrap();
 
         assert!(!manager.manifest().files.contains_key(&late_file.file_id));
+    }
+
+    #[tokio::test]
+    async fn test_follower_drops_staging_partition_info() {
+        let env = SchedulerEnv::new().await;
+        let version_control = VersionControlBuilder::new().build();
+        let ctx = env
+            .mock_manifest_context(version_control.current().version.metadata.clone())
+            .await;
+        let region_id = RegionId::new(1024, 0);
+        for state in [
+            RegionLeaderState::Editing,
+            RegionLeaderState::EnteringStaging,
+        ] {
+            ctx.state.store(RegionRoleState::Leader(state));
+            ctx.set_staging_partition_info(StagingPartitionInfo::from_partition_directive(
+                StagingPartitionDirective::RejectAllWrites,
+            ));
+            ctx.set_role(RegionRole::Follower, region_id);
+            assert_eq!(ctx.state.load(), RegionRoleState::Follower, "{state:?}");
+            assert!(ctx.staging_partition_info().is_none(), "{state:?}");
+        }
     }
 
     #[tokio::test]
