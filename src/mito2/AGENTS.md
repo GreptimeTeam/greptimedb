@@ -94,7 +94,8 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
   checks. Shared SSTs require Enterprise capability. Compatibility fixtures:
   `tests/compatibility/manifest/table_compaction/` and
   `tests/compatibility/manifest/pending_tails/`.
-- **SST/Parquet layout** (`sst/`): readers must stay compatible with existing files.
+- **SST/Parquet layout** (`sst/`): readers must stay compatible with existing files. Narthex sample codecs are documented in
+   [`docs/formats/mito-samples.md`](../../docs/formats/mito-samples.md).
   Metadata COUNT (`read/scan_region/aggr.rs`) uses the footer for both file-local
   uniqueness and all-Put evidence. Only writers that fold versions may add
   `greptimedb.deduped`. LastNonNull can retain delete barriers, so it requires

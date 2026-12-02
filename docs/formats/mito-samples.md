@@ -437,6 +437,7 @@ namespaces as well. Never reuse an assigned ID with a different meaning.
 | Column encoding | 6 | Constant operation type |
 | Column encoding | 7 | Raw operation types |
 | Column encoding | 8 | Native histogram struct, column by child |
+| Column encoding | 11 | Null-free byte-shuffled Float64 |
 | Metadata encoding | 1 | Leaf/internal page layout above |
 | Compression | 0 | Raw encoded bytes |
 | Compression | 1 | Zstd frame |
@@ -499,6 +500,17 @@ reset that previous value. Decode exactly `row_count - null_count` values and
 scatter according to validity. Preserve all bits, including signed zero, NaN
 payloads, infinities, and subnormals. Null and NaN are distinct. The unspecified
 value-buffer bits behind nulls are not part of the logical preservation contract.
+
+### Byte-shuffled Float64 encoding 11
+
+The value chunk has zero nulls and exactly eight bytes per row after
+decompression. The body has eight consecutive byte planes, each containing
+one byte per row in row order. The first plane contains the least-significant
+byte of each IEEE-754 bit pattern and the eighth contains the most-significant
+byte. There is no validity byte or bitmap.
+
+The writer chooses encoding 11 for null-free Float64 blocks of at least 32 rows.
+Shorter or partially null chunks use encoding 5.
 
 ### Native histogram encoding 8
 
@@ -576,7 +588,7 @@ subject to the same block bound even when chunks are omitted.
 
 Unknown file versions, depths, reserved fields, roles, or metadata codecs fail
 open/read explicitly. Column role must agree with its encoding: time 1/2,
-sequence 3/4, Float64 5, native histogram 8, operation 6/7. A value chunk's known
+sequence 3/4, Float64 5/11, native histogram 8, operation 6/7. A value chunk's known
 encoding must also be the one its manifest field type is stored with. An unknown
 column encoding or compression can be skipped if its chunk is not needed, but
 attempting to decode it returns

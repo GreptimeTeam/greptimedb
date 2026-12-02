@@ -138,6 +138,35 @@ pub(super) fn decode_numbers(bytes: &[u8], encoding: u16, rows: usize) -> Result
     Ok(values)
 }
 
+/// Appends a null-free block as eight consecutive byte planes in little-endian order.
+pub(crate) fn append_shuffled_float(values: &[Option<u64>], out: &mut Vec<u8>) {
+    out.reserve(values.len() * 8);
+    for byte in 0..8 {
+        out.extend(
+            values
+                .iter()
+                .flatten()
+                .map(|value| value.to_le_bytes()[byte]),
+        );
+    }
+}
+
+/// Reconstructs the selected Float64 values from the byte planes.
+pub(crate) fn decode_shuffled_float(
+    bytes: &[u8],
+    rows: usize,
+    selected: impl Iterator<Item = usize>,
+) -> Result<Vec<f64>> {
+    require(
+        (1..=MAX_ROWS).contains(&rows) && bytes.len() == rows * 8,
+        "invalid shuffled samples float body",
+    )?;
+    let planes: [&[u8]; 8] = std::array::from_fn(|byte| &bytes[byte * rows..(byte + 1) * rows]);
+    Ok(selected
+        .map(|row| f64::from_le_bytes(std::array::from_fn(|byte| planes[byte][row])))
+        .collect())
+}
+
 pub(super) fn encode_float(values: &[Option<u64>]) -> Vec<u8> {
     let mut out = Vec::new();
     append_float(values, &mut out);

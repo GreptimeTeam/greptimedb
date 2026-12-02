@@ -50,3 +50,8 @@ not a cross-binary upgrade/downgrade test.
 The grouped layout test pins a raw frame inline: a four-byte little-endian stored
 length followed by the three payload bytes `abc`.
 Run `cargo nextest run -p mito2 raw_key_frame_has_only_length_and_payload`.
+
+`shuffled-float.hex` fixes the uncompressed codec-11 body for Float64 bit
+patterns `0x0123456789abcdef`, `0x7ff8000000000042`, and `0x8000000000000000`.
+Each plane holds one byte from every value, starting with the least-significant
+byte. Run `cargo nextest run -p mito2 frozen_shuffled_float_byte_planes`.

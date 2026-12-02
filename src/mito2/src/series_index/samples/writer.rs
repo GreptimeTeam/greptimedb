@@ -43,8 +43,8 @@ use crate::series_index::samples::histogram::ChunkBound;
 use crate::series_index::samples::metadata::{self, Block, Column, KeyRef, Page, PageReference};
 use crate::series_index::samples::{
     ColumnarSamplesFormat, FLOAT64_ENCODING, MANIFEST_LIMIT, MAX_ROWS, Manifest, MemoryArtifact,
-    MetricSeriesId, Part, TimestampColumn, TimestampUnit, VERSION, ValueColumn, codec, histogram,
-    invalid, require, valid_rows, validate_narthex_metadata,
+    MetricSeriesId, Part, SHUFFLED_FLOAT64_ENCODING, TimestampColumn, TimestampUnit, VERSION,
+    ValueColumn, codec, histogram, invalid, require, valid_rows, validate_narthex_metadata,
 };
 
 use crate::sst::DEFAULT_WRITE_BUFFER_SIZE;
@@ -842,6 +842,8 @@ impl FormatWriter for SamplesWriter {
         self.outputs.cleanup().await
     }
 }
+const MIN_SHUFFLED_FLOAT_ROWS: usize = 32;
+
 fn encode_block(
     rows: &[Row],
     fields: &[PendingField],
@@ -924,11 +926,17 @@ fn encode_block(
                 let nulls = values.iter().filter(|v| v.is_none()).count();
                 if nulls != rows.len() {
                     let start = scratch.encoded.len();
-                    codec::append_float(values, &mut scratch.encoded);
+                    let encoding = if nulls == 0 && rows.len() >= MIN_SHUFFLED_FLOAT_ROWS {
+                        codec::append_shuffled_float(values, &mut scratch.encoded);
+                        SHUFFLED_FLOAT64_ENCODING
+                    } else {
+                        codec::append_float(values, &mut scratch.encoded);
+                        FLOAT64_ENCODING
+                    };
                     push(
                         4,
                         field.column_id,
-                        FLOAT64_ENCODING,
+                        encoding,
                         &mut scratch.encoded,
                         nulls as u32,
                         start,

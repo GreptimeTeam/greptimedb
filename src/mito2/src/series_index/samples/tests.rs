@@ -530,6 +530,147 @@ fn sample_codecs_preserve_bits_and_reject_corruption() {
         );
     }
 }
+#[test]
+fn frozen_shuffled_float_byte_planes() {
+    let fixture = include_str!(
+        "../../../../../tests/compatibility/wire/mito_columnar_samples/shuffled-float.hex"
+    );
+    let fixture = fixture.trim();
+    let bytes = (0..fixture.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&fixture[i..i + 2], 16).unwrap())
+        .collect::<Vec<_>>();
+    let bits = [0x0123_4567_89ab_cdef, 0x7ff8_0000_0000_0042, 1 << 63];
+    let mut encoded = vec![42];
+    codec::append_shuffled_float(&bits.map(Some), &mut encoded);
+    assert_eq!(encoded[0], 42);
+    assert_eq!(encoded[1..], bytes);
+    let decoded = codec::decode_shuffled_float(&bytes, bits.len(), 0..bits.len()).unwrap();
+    assert_eq!(
+        decoded.into_iter().map(f64::to_bits).collect::<Vec<_>>(),
+        bits
+    );
+    assert!(codec::decode_shuffled_float(&bytes[1..], bits.len(), 0..bits.len()).is_err());
+    assert!(codec::decode_shuffled_float(&encoded, bits.len(), 0..bits.len()).is_err());
+}
+
+#[tokio::test]
+async fn shuffled_float_sst_and_bulk_round_trip() {
+    let store = store();
+    let m = metadata();
+    let format = ColumnarSamplesFormat::default();
+    let bits = [
+        0,
+        1 << 63,
+        0x7ff8_0000_0000_0042,
+        1,
+        f64::INFINITY.to_bits(),
+    ];
+    let rows = [(31, 0), (32, 0), (32, 1), (32, 32)]
+        .into_iter()
+        .enumerate()
+        .flat_map(|(series, (count, nulls))| {
+            (0..count).map(move |row| {
+                (
+                    1,
+                    series as u64,
+                    row as i64,
+                    1,
+                    1,
+                    (row >= nulls).then_some(bits[row % bits.len()]),
+                )
+            })
+        })
+        .collect::<Vec<Sample>>();
+    let input = batch(&m, &rows, true);
+
+    let mut writer = writer::SamplesWriter::memory(m.clone(), format.clone()).unwrap();
+    writer.push_memory(&input).unwrap();
+    let part = writer.finish_memory().unwrap();
+    let bulk_values = part
+        .read(input.schema())
+        .flat_map(|b| {
+            let batch = b.unwrap();
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .unwrap()
+                .iter()
+                .map(|v| v.map(f64::to_bits))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        bulk_values,
+        rows.iter().map(|row| row.5).collect::<Vec<_>>()
+    );
+
+    let handle = build(&format, &store, m, &[input]).await;
+    let (mut manifest, group, page, _) = root_page(&store, &handle).await;
+    let Page::Leaf(mut blocks) = page else {
+        panic!("expected leaf");
+    };
+    assert_eq!(blocks.len(), 4);
+    assert_eq!(blocks[0].columns[3].payload.encoding, FLOAT64_ENCODING);
+    assert_eq!(
+        blocks[1].columns[3].payload.encoding,
+        SHUFFLED_FLOAT64_ENCODING
+    );
+    assert_eq!(blocks[1].columns[3].payload.compression, 1);
+    assert_eq!(blocks[2].columns[3].payload.encoding, FLOAT64_ENCODING);
+    assert_eq!(blocks[3].columns.len(), 3);
+
+    for (nulls, decoded) in [(1, 256), (0, 255)] {
+        blocks[1].columns[3].nulls = nulls;
+        blocks[1].columns[3].payload.decoded = decoded;
+        let malformed = Page::Leaf(blocks.clone()).encode();
+        assert!(
+            Page::decode(
+                &malformed,
+                &group.root,
+                group.depth,
+                group.areas(),
+                &manifest
+            )
+            .is_err()
+        );
+    }
+
+    blocks[1].columns[3].payload.decoded = 256;
+    blocks[0].columns[3].payload.encoding = histogram::ENCODING;
+    blocks[2].columns[3].payload.encoding = histogram::ENCODING;
+    manifest.fields[0].data_type = NATIVE_HISTOGRAM_TYPE.to_string();
+    let malformed = Page::Leaf(blocks).encode();
+    assert!(
+        Page::decode(
+            &malformed,
+            &group.root,
+            group.depth,
+            group.areas(),
+            &manifest,
+        )
+        .is_err()
+    );
+
+    let reader = format.reader(store, handle).await.unwrap();
+    let mut clipped = full_request();
+    clipped.start = Some(1);
+    clipped.end = Some(30);
+    let actual = reader
+        .read(clipped)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(
+        collect_rows(&actual),
+        rows.into_iter()
+            .filter(|row| (1..30).contains(&row.2))
+            .collect::<Vec<_>>()
+    );
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn lossless_round_trip_all_units_and_input_batches(#[values(false, true)] direct: bool) {
