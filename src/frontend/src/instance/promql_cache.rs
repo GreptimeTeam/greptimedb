@@ -15,8 +15,8 @@
 //! The cache-aware execution of one PromQL range query.
 //!
 //! A range query is one request over many output points, and the rollup cache of
-//! [`crate::query_cache`] holds whole canonical chunks of that output. This module
-//! turns one statement into the plan of [`RollupCache::plan`], serves every chunk
+//! [`crate::promql_query_cache`] holds whole canonical chunks of that output. This module
+//! turns one statement into the plan of [`PromqlRollupCache::plan`], serves every chunk
 //! it can from memory, and executes only what the plan says must be read:
 //!
 //! - a **hit** reuses the materialized payload and never reaches the executor, so
@@ -29,7 +29,7 @@
 //!
 //! That is the whole protocol: a hit serves, a miss fills, and no request waits
 //! for another one's fill. Whether a served chunk is still current is the entry's
-//! age (`ttl` of [`crate::query_cache::RollupCacheConfig`]), not anything this
+//! age (`ttl` of [`crate::promql_query_cache::PromqlRollupCacheConfig`]), not anything this
 //! module measures.
 //!
 //! The spans partition the requested coverage exactly once each, in increasing
@@ -71,8 +71,8 @@ use query::promql::window::{WindowGrid, windowed_eval_stmt};
 use servers::error::{self as server_error, ExecuteQuerySnafu, UnexpectedResultSnafu};
 use snafu::ResultExt;
 
-use crate::query_cache::{
-    CachedAnnotations, ChunkPlan, DirectSpan, Lookup, QueryIdentity, RollupCache, TimeChunk,
+use crate::promql_query_cache::{
+    CachedAnnotations, ChunkPlan, DirectSpan, Lookup, PromqlRollupCache, QueryIdentity, TimeChunk,
     TimeChunkKey,
 };
 
@@ -130,7 +130,7 @@ pub(crate) enum RangeOutcome {
 /// instant of its own — the age of an entry is moka's to enforce.
 pub(crate) async fn execute_range<E>(
     executor: &E,
-    cache: &RollupCache,
+    cache: &PromqlRollupCache,
     identity: QueryIdentity,
     stmt: &EvalStmt,
     now: SystemTime,
@@ -181,7 +181,7 @@ where
 /// filled otherwise.
 async fn chunk_rows<E>(
     executor: &E,
-    cache: &RollupCache,
+    cache: &PromqlRollupCache,
     key: &TimeChunkKey,
     stmt: &EvalStmt,
     grid: &WindowGrid,
@@ -351,7 +351,9 @@ mod tests {
     use datatypes::arrow::array::Int64Array;
 
     use super::*;
-    use crate::query_cache::{BypassReason, Insert, MissReason, QueryRoute, RollupCacheConfig};
+    use crate::promql_query_cache::{
+        BypassReason, Insert, MissReason, PromqlRollupCacheConfig, QueryRoute,
+    };
 
     /// One minute, the step every test statement evaluates on.
     const STEP_MS: i64 = 60_000;
@@ -404,15 +406,15 @@ mod tests {
 
     /// A cache whose tail is empty, so every point of a historical statement is
     /// cacheable, and whose chunk is five steps of a one-minute grid.
-    fn test_cache() -> RollupCache {
-        let config = RollupCacheConfig::new(
+    fn test_cache() -> PromqlRollupCache {
+        let config = PromqlRollupCacheConfig::new(
             1 << 20,
             Duration::ZERO,
             Duration::from_millis(CHUNK_MS as u64),
             TTL,
         )
         .expect("the test configuration is valid");
-        RollupCache::new(config)
+        PromqlRollupCache::new(config)
     }
 
     /// One row per grid point of `stmt`, holding the point's timestamp as an integer.
@@ -567,7 +569,7 @@ mod tests {
 
     async fn run<E: WindowExecutor + ?Sized>(
         executor: &E,
-        cache: &RollupCache,
+        cache: &PromqlRollupCache,
         stmt: &EvalStmt,
         query: &str,
     ) -> server_error::Result<RangeOutcome> {
@@ -647,14 +649,14 @@ mod tests {
     async fn a_fill_that_reaches_the_ttl_is_executed_again() {
         // A ttl short enough to wait out, so the entry is dropped by age rather than by
         // anything having been observed to change.
-        let config = RollupCacheConfig::new(
+        let config = PromqlRollupCacheConfig::new(
             1 << 20,
             Duration::ZERO,
             Duration::from_millis(CHUNK_MS as u64),
             Duration::from_millis(20),
         )
         .expect("the test configuration is valid");
-        let cache = RollupCache::new(config);
+        let cache = PromqlRollupCache::new(config);
         let stmt = range_stmt("cpu", HEAD_MS, 10, STEP_MS);
         let cold = RecordingExecutor::default();
         merged(run(&cold, &cache, &stmt, "cpu").await.unwrap());

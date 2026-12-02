@@ -29,7 +29,7 @@ use flow::FlowConfig;
 use frontend::frontend::FrontendOptions;
 use frontend::service_config::{
     InfluxdbOptions, JaegerOptions, MysqlOptions, OpentsdbOptions, OtlpOptions,
-    PendingRowsBatcherOptions, PostgresOptions, PromStoreOptions, RollupCacheOptions,
+    PendingRowsBatcherOptions, PostgresOptions, PromStoreOptions, PromqlRollupCacheOptions,
     WriteRetryOptions,
 };
 use mito2::config::MitoConfig;
@@ -108,7 +108,7 @@ pub struct StandaloneOptions {
     /// The event recorder options.
     pub event_recorder: EventRecorderOptions,
     /// The frontend-local cache of PromQL range-query chunks.
-    pub rollup_cache: RollupCacheOptions,
+    pub promql_rollup_cache: PromqlRollupCacheOptions,
     /// Environment variable keys to read and report in heartbeat messages.
     pub heartbeat_env_vars: Vec<String>,
 }
@@ -154,7 +154,7 @@ impl Default for StandaloneOptions {
             memory: MemoryOptions::default(),
             pipeline: PipelineOptions::default(),
             event_recorder: EventRecorderOptions::default(),
-            rollup_cache: RollupCacheOptions::default(),
+            promql_rollup_cache: PromqlRollupCacheOptions::default(),
             heartbeat_env_vars: vec![],
         }
     }
@@ -219,7 +219,7 @@ impl StandaloneOptions {
             slow_query: cloned_opts.slow_query,
             pipeline: cloned_opts.pipeline,
             event_recorder: cloned_opts.event_recorder,
-            rollup_cache: cloned_opts.rollup_cache,
+            promql_rollup_cache: cloned_opts.promql_rollup_cache,
             heartbeat_env_vars: cloned_opts.heartbeat_env_vars.clone(),
             ..Default::default()
         }

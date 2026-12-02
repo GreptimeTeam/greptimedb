@@ -23,16 +23,16 @@
 //! # Read-through
 //!
 //! One request does all of it: it plans its statement into chunks and direct
-//! spans ([`RollupCache::plan`]), asks for each chunk ([`RollupCache::lookup`]),
+//! spans ([`PromqlRollupCache::plan`]), asks for each chunk ([`PromqlRollupCache::lookup`]),
 //! executes the chunks that miss, and stores what it read
-//! ([`RollupCache::insert`]). Nothing else runs for the cache: there is no
+//! ([`PromqlRollupCache::insert`]). Nothing else runs for the cache: there is no
 //! background round, no source probe, no per-table state, and no watermark. The
 //! cache is a bounded map from canonical chunk keys to payloads, and moka ages an
 //! entry out on its own clock.
 //!
 //! # Freshness
 //!
-//! An entry is served while it is younger than [`RollupCacheConfig::ttl`], and it
+//! An entry is served while it is younger than [`PromqlRollupCacheConfig::ttl`], and it
 //! stops being served at that age whether or not anything mentioned it in
 //! between. That is the whole freshness rule, and it makes the cache a
 //! *bounded-staleness* one: a write to a chunk's input reaches a served answer
@@ -598,13 +598,13 @@ fn push_direct_span(
 pub enum MissReason {
     /// No entry holds this chunk.
     ///
-    /// An entry that reached [`RollupCacheConfig::ttl`] is such an absence: moka
+    /// An entry that reached [`PromqlRollupCacheConfig::ttl`] is such an absence: moka
     /// drops it on its own clock, and the cache keeps no second one to report the
     /// expiry separately.
     NotFound,
 }
 
-/// The outcome of one [`RollupCache::lookup`].
+/// The outcome of one [`PromqlRollupCache::lookup`].
 #[derive(Debug, PartialEq)]
 pub enum Lookup {
     /// The whole materialized chunk.
@@ -620,7 +620,7 @@ pub enum Lookup {
     Bypass(BypassReason),
 }
 
-/// The outcome of one [`RollupCache::insert`].
+/// The outcome of one [`PromqlRollupCache::insert`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Insert {
     /// The payload became the entry of the chunk.
@@ -635,7 +635,7 @@ pub enum Insert {
     TooLarge,
 }
 
-/// Why a [`RollupCacheConfig`] is unusable.
+/// Why a [`PromqlRollupCacheConfig`] is unusable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigError {
     /// The cache must be allowed some bytes.
@@ -665,7 +665,7 @@ impl std::error::Error for ConfigError {}
 /// than by starting the cache.
 pub const MAX_TTL: Duration = Duration::from_secs(365_000 * 86_400);
 
-/// The bounds a [`RollupCache`] enforces.
+/// The bounds a [`PromqlRollupCache`] enforces.
 ///
 /// `tail` is a [`Duration`], so it is non-negative by construction and needs no
 /// check; `max_bytes`, `chunk`, and `ttl` all have to be positive, and `ttl` also has
@@ -676,14 +676,14 @@ pub const MAX_TTL: Duration = Duration::from_secs(365_000 * 86_400);
 /// the cache: planning aligns it, so the cache never bypasses a query merely because
 /// the target is not a multiple of its step.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RollupCacheConfig {
+pub struct PromqlRollupCacheConfig {
     max_bytes: u64,
     tail: Duration,
     chunk: Duration,
     ttl: Duration,
 }
 
-impl RollupCacheConfig {
+impl PromqlRollupCacheConfig {
     /// The validated configuration of a cache.
     pub fn new(
         max_bytes: u64,
@@ -886,27 +886,27 @@ fn cache_weight(bytes: u64) -> Option<u32> {
 
 /// A bounded, frontend-local, read-through cache of whole PromQL chunks.
 ///
-/// The cache is read-through: [`RollupCache::lookup`] answers from memory or says
-/// why it cannot, and the caller executes storage and calls [`RollupCache::insert`].
+/// The cache is read-through: [`PromqlRollupCache::lookup`] answers from memory or says
+/// why it cannot, and the caller executes storage and calls [`PromqlRollupCache::insert`].
 /// Entries leave for three reasons only — they reach
-/// [`RollupCacheConfig::ttl`], moka evicts them once the byte budget is spent, or the
-/// reset endpoint empties the cache ([`RollupCache::clear`]) — so nothing on the
+/// [`PromqlRollupCacheConfig::ttl`], moka evicts them once the byte budget is spent, or the
+/// reset endpoint empties the cache ([`PromqlRollupCache::clear`]) — so nothing on the
 /// request path has to observe the source at all. The cache is a bounded-staleness
 /// one: `ttl` is the whole freshness rule, and the reset is its escape hatch.
-pub struct RollupCache {
-    config: RollupCacheConfig,
+pub struct PromqlRollupCache {
+    config: PromqlRollupCacheConfig,
     entries: Cache<TimeChunkKey, Entry>,
     /// How many lookups were answered from an existing entry.
     ///
-    /// Only a test reads it ([`RollupCache::hit_count`]); it is compiled out of a
+    /// Only a test reads it ([`PromqlRollupCache::hit_count`]); it is compiled out of a
     /// production build and never takes part in a lookup decision.
     #[cfg(any(test, feature = "testing"))]
     hits: AtomicU64,
 }
 
-impl RollupCache {
+impl PromqlRollupCache {
     /// A cache bounded by `config`.
-    pub fn new(config: RollupCacheConfig) -> Self {
+    pub fn new(config: PromqlRollupCacheConfig) -> Self {
         let entries = Cache::builder()
             .max_capacity(config.max_bytes())
             .time_to_live(config.ttl())
@@ -921,7 +921,7 @@ impl RollupCache {
     }
 
     /// The configuration this cache enforces.
-    pub fn config(&self) -> &RollupCacheConfig {
+    pub fn config(&self) -> &PromqlRollupCacheConfig {
         &self.config
     }
 
@@ -950,7 +950,7 @@ impl RollupCache {
 
     /// Empties the cache, dropping every entry of every request.
     ///
-    /// This is the local reset behind `POST /debug/reset_rollup_cache`; it does not
+    /// This is the local reset behind `POST /debug/reset_promql_rollup_cache`; it does not
     /// touch source data or other frontends.
     pub fn clear(&self) {
         self.entries.invalidate_all();
@@ -989,7 +989,7 @@ impl RollupCache {
     /// Tries to serve `key` from memory.
     ///
     /// This is local and infallible: it reads at most one entry, never storage, and
-    /// never waits. An entry younger than [`RollupCacheConfig::ttl`] is served as it
+    /// never waits. An entry younger than [`PromqlRollupCacheConfig::ttl`] is served as it
     /// is, without asking the source whether it is still current — that question is
     /// what the age answers, and it is the only thing that answers it. moka owns that
     /// clock, so an entry that reached the ttl is simply not there any more.
@@ -1014,7 +1014,7 @@ impl RollupCache {
     /// A non-empty chunk is stored as it is: the cache has no notion of a read being
     /// un-publishable, so the caller's insert is the whole decision. An empty chunk is
     /// not stored, since nothing was ever materialized for it
-    /// ([`BypassReason::EmptyChunk`]); [`RollupCache::lookup`] refuses it for the same
+    /// ([`BypassReason::EmptyChunk`]); [`PromqlRollupCache::lookup`] refuses it for the same
     /// reason. A chunk that would weigh more than a cache weight can express is not
     /// stored either ([`Insert::TooLarge`]), because charging it anything less would
     /// let it outlive the budget.
@@ -1117,27 +1117,27 @@ mod tests {
         Arc::new(RecordBatches::empty())
     }
 
-    fn config() -> RollupCacheConfig {
+    fn config() -> PromqlRollupCacheConfig {
         config_targeting(CHUNK)
     }
 
     /// The test configuration with `chunk` as its target chunk duration.
-    fn config_targeting(chunk: Duration) -> RollupCacheConfig {
-        RollupCacheConfig::new(1 << 20, Duration::ZERO, chunk, TTL)
+    fn config_targeting(chunk: Duration) -> PromqlRollupCacheConfig {
+        PromqlRollupCacheConfig::new(1 << 20, Duration::ZERO, chunk, TTL)
             .expect("the test configuration is valid")
     }
 
-    fn cache() -> RollupCache {
-        RollupCache::new(config())
+    fn cache() -> PromqlRollupCache {
+        PromqlRollupCache::new(config())
     }
 
     /// A cache whose target chunk is `chunk`, everything else as [`config`] has it.
-    fn cache_targeting(chunk: Duration) -> RollupCache {
-        RollupCache::new(config_targeting(chunk))
+    fn cache_targeting(chunk: Duration) -> PromqlRollupCache {
+        PromqlRollupCache::new(config_targeting(chunk))
     }
 
     fn planned(
-        cache: &RollupCache,
+        cache: &PromqlRollupCache,
         stmt: &EvalStmt,
         now: SystemTime,
     ) -> (
@@ -1152,7 +1152,7 @@ mod tests {
     #[allow(clippy::type_complexity)]
     fn planned_for(
         identity: QueryIdentity,
-        cache: &RollupCache,
+        cache: &PromqlRollupCache,
         stmt: &EvalStmt,
         now: SystemTime,
     ) -> (
@@ -1476,9 +1476,9 @@ mod tests {
         // A ttl short enough to wait out: the age moka counts is the cache's whole
         // freshness rule, so an entry leaves by reaching it and for no other reason.
         let config =
-            RollupCacheConfig::new(1 << 20, Duration::ZERO, CHUNK, Duration::from_millis(50))
+            PromqlRollupCacheConfig::new(1 << 20, Duration::ZERO, CHUNK, Duration::from_millis(50))
                 .expect("the test configuration is valid");
-        let cache = RollupCache::new(config);
+        let cache = PromqlRollupCache::new(config);
         let key = chunk_key_at(0);
         assert_eq!(
             cache.insert(&key, payload(), Arc::default()),
@@ -1515,9 +1515,9 @@ mod tests {
             Entry::weigh(&chunk_key_at(0), &payload(), &CachedAnnotations::default())
                 .expect("the test entry fits a weight"),
         );
-        let tiny = RollupCacheConfig::new(per_entry * 2, Duration::ZERO, CHUNK, TTL)
+        let tiny = PromqlRollupCacheConfig::new(per_entry * 2, Duration::ZERO, CHUNK, TTL)
             .expect("the test configuration is valid");
-        let cache = RollupCache::new(tiny);
+        let cache = PromqlRollupCache::new(tiny);
         for index in 0..6 {
             let key = chunk_key_at(index);
             cache.insert(&key, payload(), Arc::default());
@@ -1662,25 +1662,25 @@ mod tests {
     #[test]
     fn configuration_validation_rejects_disabled_bounds() {
         assert_eq!(
-            RollupCacheConfig::new(0, Duration::ZERO, CHUNK, TTL),
+            PromqlRollupCacheConfig::new(0, Duration::ZERO, CHUNK, TTL),
             Err(ConfigError::Bytes)
         );
         assert_eq!(
-            RollupCacheConfig::new(1 << 20, Duration::ZERO, Duration::ZERO, TTL),
+            PromqlRollupCacheConfig::new(1 << 20, Duration::ZERO, Duration::ZERO, TTL),
             Err(ConfigError::Chunk)
         );
         assert_eq!(
-            RollupCacheConfig::new(1 << 20, Duration::ZERO, CHUNK, Duration::ZERO),
+            PromqlRollupCacheConfig::new(1 << 20, Duration::ZERO, CHUNK, Duration::ZERO),
             Err(ConfigError::Ttl)
         );
         // A zero tail is a valid configuration: it caches every point the query asks
         // for, which is what a test that runs at wall-clock time wants.
-        assert!(RollupCacheConfig::new(1 << 20, Duration::ZERO, CHUNK, TTL).is_ok());
+        assert!(PromqlRollupCacheConfig::new(1 << 20, Duration::ZERO, CHUNK, TTL).is_ok());
         // The longest ttl moka accepts is valid, and a millisecond more is not: a longer
         // one would panic the builder instead of failing here.
-        assert!(RollupCacheConfig::new(1 << 20, Duration::ZERO, CHUNK, MAX_TTL).is_ok());
+        assert!(PromqlRollupCacheConfig::new(1 << 20, Duration::ZERO, CHUNK, MAX_TTL).is_ok());
         assert_eq!(
-            RollupCacheConfig::new(
+            PromqlRollupCacheConfig::new(
                 1 << 20,
                 Duration::ZERO,
                 CHUNK,

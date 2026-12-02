@@ -126,7 +126,7 @@ use crate::error::{
     ExternalSnafu, InvalidSqlSnafu, ParseSqlSnafu, PermissionSnafu, PlanStatementSnafu, Result,
     SqlExecInterceptedSnafu, StatementTimeoutSnafu, TableOperationSnafu,
 };
-use crate::query_cache::{CachedAnnotations, QueryIdentity, QueryRoute, RollupCache};
+use crate::promql_query_cache::{CachedAnnotations, PromqlRollupCache, QueryIdentity, QueryRoute};
 use crate::service_config::InfluxdbMergeMode;
 use crate::stream_wrapper::CancellableStreamWrapper;
 
@@ -175,10 +175,10 @@ pub struct Instance {
     /// The frontend-local rollup cache of PromQL range queries, when one is
     /// installed.
     ///
-    /// Disabled by default. [`crate::frontend::FrontendOptions::rollup_cache`]
+    /// Disabled by default. [`crate::frontend::FrontendOptions::promql_rollup_cache`]
     /// installs it; a request that misses fills it itself, so nothing else has to run
     /// for it to serve.
-    rollup_cache: Option<Arc<RollupCache>>,
+    promql_rollup_cache: Option<Arc<PromqlRollupCache>>,
 }
 
 impl Instance {
@@ -258,8 +258,8 @@ impl Instance {
     }
 
     /// The rollup cache a range query may be served from, when one is installed.
-    pub fn rollup_cache(&self) -> Option<&Arc<RollupCache>> {
-        self.rollup_cache.as_ref()
+    pub fn promql_rollup_cache(&self) -> Option<&Arc<PromqlRollupCache>> {
+        self.promql_rollup_cache.as_ref()
     }
 
     /// Empties this frontend's local rollup cache.
@@ -267,8 +267,8 @@ impl Instance {
     /// The cache is process-local. This does not affect other frontends, source
     /// data, or in-flight queries; those either finish with their own plan or
     /// refill the cache on their next read.
-    pub fn clear_rollup_cache(&self) {
-        if let Some(cache) = self.rollup_cache.as_ref() {
+    pub fn clear_promql_rollup_cache(&self) {
+        if let Some(cache) = self.promql_rollup_cache.as_ref() {
             cache.clear();
         }
     }
@@ -1996,11 +1996,11 @@ impl Instance {
     ///
     /// A statement that records PromQL warnings or infos does not bypass: the
     /// messages of a chunk travel with its rows
-    /// ([`crate::query_cache::CachedAnnotations`]), so a hit reports what the read it
+    /// ([`crate::promql_query_cache::CachedAnnotations`]), so a hit reports what the read it
     /// replaces reported, and every message of the merged answer is replayed into
     /// the request's collector below.
     ///
-    /// The statement itself then has to survive [`RollupCache::plan`], which refuses
+    /// The statement itself then has to survive [`PromqlRollupCache::plan`], which refuses
     /// anything outside the window allowlist and any grid it cannot split into whole
     /// chunks of whole steps (`InvalidSpan` or `Overflow`).
     #[allow(clippy::too_many_arguments)]
@@ -2014,11 +2014,11 @@ impl Instance {
         query_ctx: &QueryContextRef,
         cancellation_handle: Arc<CancellationHandle>,
     ) -> server_error::Result<Option<RecordBatches>> {
-        let Some(cache) = self.rollup_cache.as_ref() else {
+        let Some(cache) = self.promql_rollup_cache.as_ref() else {
             return Ok(None);
         };
         if query_ctx
-            .extension(session::hints::ROLLUP_CACHE_NOCACHE)
+            .extension(session::hints::PROMQL_ROLLUP_CACHE_NOCACHE)
             .is_some()
         {
             return Ok(None);
@@ -3935,15 +3935,15 @@ mod tests {
     /// A range cache whose chunk is five minutes of a one-minute query, with no
     /// tail, so a request over whole chunks is cacheable in a test that runs at
     /// wall-clock time.
-    fn test_rollup_cache() -> Arc<crate::query_cache::RollupCache> {
-        let config = crate::query_cache::RollupCacheConfig::new(
+    fn test_promql_rollup_cache() -> Arc<crate::promql_query_cache::PromqlRollupCache> {
+        let config = crate::promql_query_cache::PromqlRollupCacheConfig::new(
             1 << 20,
             Duration::ZERO,
             Duration::from_secs(300),
             Duration::from_secs(3_600),
         )
         .unwrap();
-        Arc::new(crate::query_cache::RollupCache::new(config))
+        Arc::new(crate::promql_query_cache::PromqlRollupCache::new(config))
     }
 
     /// One-minute steps from 10:00, with a gap between minutes 12 and 19: a
@@ -3972,7 +3972,7 @@ mod tests {
     /// An instance over [`test_metric_table_with_rows`], with `cache` installed
     /// when one is given.
     async fn metric_instance(
-        rollup_cache: Option<Arc<crate::query_cache::RollupCache>>,
+        promql_rollup_cache: Option<Arc<crate::promql_query_cache::PromqlRollupCache>>,
     ) -> TestResult<Instance> {
         let catalog_manager = catalog::memory::MemoryCatalogManager::new_with_table(
             test_metric_table_with_rows(metric_rows()),
@@ -3983,7 +3983,7 @@ mod tests {
             Plugins::default(),
             None,
             Arc::new(NoopProcedureExecutor),
-            rollup_cache,
+            promql_rollup_cache,
         )
         .await
     }
@@ -4073,10 +4073,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rollup_cache_is_disabled_by_default() -> TestResult<()> {
+    async fn promql_rollup_cache_is_disabled_by_default() -> TestResult<()> {
         let instance = metric_instance(None).await?;
 
-        assert!(instance.rollup_cache().is_none());
+        assert!(instance.promql_rollup_cache().is_none());
 
         Ok(())
     }
@@ -4132,8 +4132,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_range_query_fills_the_cache_and_the_next_one_is_served() -> TestResult<()> {
-        let cached = metric_instance(Some(test_rollup_cache())).await?;
-        let cache = cached.rollup_cache().unwrap().clone();
+        let cached = metric_instance(Some(test_promql_rollup_cache())).await?;
+        let cache = cached.promql_rollup_cache().unwrap().clone();
         let plain = metric_instance(None).await?;
         // A `rate` rather than a bare selector, which bypasses the cache before it is
         // ever consulted.
@@ -4167,8 +4167,8 @@ mod tests {
     async fn a_request_that_demands_output_order_keeps_its_own_plan() -> TestResult<()> {
         // A cached answer concatenates the spans of the request in time order, so a
         // caller that observes the execution order keeps the plan that produced it.
-        let cached = metric_instance(Some(test_rollup_cache())).await?;
-        let cache = cached.rollup_cache().unwrap().clone();
+        let cached = metric_instance(Some(test_promql_rollup_cache())).await?;
+        let cache = cached.promql_rollup_cache().unwrap().clone();
         let plain = metric_instance(None).await?;
         let query = metric_range_query("rate(cpu[5m])");
 
@@ -4186,9 +4186,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn schema_override_and_snapshot_bounds_bypass_the_rollup_cache() -> TestResult<()> {
-        let cached = metric_instance(Some(test_rollup_cache())).await?;
-        let cache = cached.rollup_cache().unwrap().clone();
+    async fn schema_override_and_snapshot_bounds_bypass_the_promql_rollup_cache() -> TestResult<()>
+    {
+        let cached = metric_instance(Some(test_promql_rollup_cache())).await?;
+        let cache = cached.promql_rollup_cache().unwrap().clone();
         let plain = metric_instance(None).await?;
 
         // `__schema__` makes the planner read another schema, and the cache key only
@@ -4255,9 +4256,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_instant_query_bypasses_the_rollup_cache() -> TestResult<()> {
-        let cached = metric_instance(Some(test_rollup_cache())).await?;
-        let cache = cached.rollup_cache().unwrap().clone();
+    async fn an_instant_query_bypasses_the_promql_rollup_cache() -> TestResult<()> {
+        let cached = metric_instance(Some(test_promql_rollup_cache())).await?;
+        let cache = cached.promql_rollup_cache().unwrap().clone();
         let plain = metric_instance(None).await?;
         // A cacheable `rate`, so the instant condition is what bypasses rather than the
         // bare-selector heuristic. The point is inside the fixture's data, so the answer
@@ -4286,15 +4287,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_bare_selector_range_query_bypasses_the_rollup_cache() -> TestResult<()> {
+    async fn a_bare_selector_range_query_bypasses_the_promql_rollup_cache() -> TestResult<()> {
         // A bare selector is scan- and serialize-dominated, so a chunk served from memory
         // costs a copy and a merge of the cached payload (and the fill pays for both) on
         // top of a read that was already cheap: the cached path measured ~23% slower in a
         // local benchmark on a 2048-series selector. Such a request therefore keeps its
         // original plan and fills nothing. Parentheses only group, so they do not make a
         // selector cacheable again.
-        let cached = metric_instance(Some(test_rollup_cache())).await?;
-        let cache = cached.rollup_cache().unwrap().clone();
+        let cached = metric_instance(Some(test_promql_rollup_cache())).await?;
+        let cache = cached.promql_rollup_cache().unwrap().clone();
         let plain = metric_instance(None).await?;
 
         for expr in ["cpu", "((cpu))"] {
@@ -4328,7 +4329,7 @@ mod tests {
         // chunked execution recorded has to be replayed into it — once, however many
         // spans recorded the same message.
         let query_ctx = Arc::new(QueryContext::with("greptime", "public"));
-        let annotations = crate::query_cache::CachedAnnotations::new(
+        let annotations = crate::promql_query_cache::CachedAnnotations::new(
             vec![
                 "b-warning".to_string(),
                 "a-warning".to_string(),
@@ -4359,7 +4360,10 @@ mod tests {
         let other_collector = common_query::promql_annotations::promql_annotation_collector(
             other.remote_query_id().unwrap(),
         );
-        Instance::record_annotations(&other, &crate::query_cache::CachedAnnotations::default());
+        Instance::record_annotations(
+            &other,
+            &crate::promql_query_cache::CachedAnnotations::default(),
+        );
         let (mut other_warnings, mut other_infos) = (Vec::new(), Vec::new());
         other_collector.append_to(&mut other_warnings, &mut other_infos);
         assert!(other_warnings.is_empty() && other_infos.is_empty());
@@ -4723,7 +4727,7 @@ mod tests {
         plugins: Plugins,
         metric_names_table: Option<TableRef>,
         procedure_executor: ProcedureExecutorRef,
-        rollup_cache: Option<Arc<crate::query_cache::RollupCache>>,
+        promql_rollup_cache: Option<Arc<crate::promql_query_cache::PromqlRollupCache>>,
     ) -> TestResult<Instance> {
         let kv_backend = Arc::new(MemoryKvBackend::new());
         let process_manager = Arc::new(ProcessManager::new("test-frontend".to_string(), None));
@@ -4771,8 +4775,8 @@ mod tests {
             process_manager,
         )
         .with_plugin(plugins);
-        let builder = match rollup_cache {
-            Some(cache) => builder.with_rollup_cache(cache),
+        let builder = match promql_rollup_cache {
+            Some(cache) => builder.with_promql_rollup_cache(cache),
             None => builder,
         };
         builder.try_build().await.context(BuildFrontendSnafu)

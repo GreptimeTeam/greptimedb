@@ -5086,7 +5086,7 @@ ignore_errors = false
 [event_recorder]
 ttl = "2months 29days 2h 52m 48s"
 
-[rollup_cache]
+[promql_rollup_cache]
 enable = false
 max_bytes = "256MiB"
 chunk = "5m"

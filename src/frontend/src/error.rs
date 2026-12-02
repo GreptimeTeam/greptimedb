@@ -338,7 +338,7 @@ pub enum Error {
     },
 
     #[snafu(display("Invalid rollup cache config: {reason}"))]
-    InvalidRollupCacheConfig {
+    InvalidPromqlRollupCacheConfig {
         reason: String,
         #[snafu(implicit)]
         location: Location,
@@ -414,7 +414,7 @@ impl ErrorExt for Error {
             | Error::ColumnNoneDefaultValue { .. }
             | Error::IncompleteGrpcRequest { .. }
             | Error::InvalidTlsConfig { .. }
-            | Error::InvalidRollupCacheConfig { .. }
+            | Error::InvalidPromqlRollupCacheConfig { .. }
             | Error::InvalidWriteRetryConfig { .. } => StatusCode::InvalidArguments,
 
             Error::NotSupported { .. } => StatusCode::Unsupported,

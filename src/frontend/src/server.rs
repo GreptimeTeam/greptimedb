@@ -161,7 +161,7 @@ where
 
         builder = builder.with_dashboard_handler(self.instance.clone());
 
-        if self.instance.rollup_cache().is_some() {
+        if self.instance.promql_rollup_cache().is_some() {
             // Registered under `/debug` so the existing `check_http_auth` layer requires
             // the request's credentials exactly as it does for `/debug/log_level`: that
             // layer only demands them for the `/v1` and `/debug` namespaces, so a route
@@ -170,11 +170,11 @@ where
             // an admin boundary.
             let instance = self.instance.clone();
             let reset = Router::new().route(
-                "/debug/reset_rollup_cache",
+                "/debug/reset_promql_rollup_cache",
                 post(move || {
                     let instance = instance.clone();
                     async move {
-                        instance.clear_rollup_cache();
+                        instance.clear_promql_rollup_cache();
                         StatusCode::NO_CONTENT
                     }
                 }),
@@ -1078,11 +1078,13 @@ mod tests {
     ) -> (
         ServerHandlers,
         std::net::SocketAddr,
-        Arc<crate::query_cache::RollupCache>,
+        Arc<crate::promql_query_cache::PromqlRollupCache>,
     ) {
         use common_recordbatch::RecordBatches;
 
-        use crate::query_cache::{Insert, QueryIdentity, QueryRoute, TimeChunk, TimeChunkKey};
+        use crate::promql_query_cache::{
+            Insert, QueryIdentity, QueryRoute, TimeChunk, TimeChunkKey,
+        };
 
         let options = FrontendOptions {
             http: HttpOptions {
@@ -1098,7 +1100,7 @@ mod tests {
                 enable: false,
                 ..Default::default()
             },
-            rollup_cache: crate::service_config::RollupCacheOptions {
+            promql_rollup_cache: crate::service_config::PromqlRollupCacheOptions {
                 enable: true,
                 ..Default::default()
             },
@@ -1116,7 +1118,7 @@ mod tests {
                 .unwrap(),
         );
         let cache = instance
-            .rollup_cache()
+            .promql_rollup_cache()
             .expect("enabling the cache installs one")
             .clone();
         let key = TimeChunkKey::new(
@@ -1155,13 +1157,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_rollup_cache_reset_endpoint_is_authenticated_like_the_debug_routes() {
+    async fn test_promql_rollup_cache_reset_endpoint_is_authenticated_like_the_debug_routes() {
         // With a user provider configured, the reset is behind the same `check_http_auth`
         // layer as `/debug/log_level`: an unauthenticated request is rejected and its
         // credentials are what the layer checks.
         let (mut services, addr, cache) = reset_endpoint_services(true).await;
         let client = reqwest::Client::new();
-        let url = format!("http://{addr}/debug/reset_rollup_cache");
+        let url = format!("http://{addr}/debug/reset_promql_rollup_cache");
         let rejected = client.post(&url).send().await.unwrap();
         assert_eq!(reqwest::StatusCode::UNAUTHORIZED, rejected.status());
         assert_eq!(1, cache.entry_count(), "a rejected request resets nothing");
@@ -1179,7 +1181,7 @@ mod tests {
         // is operational-route auth, not an admin boundary.
         let (mut services, addr, cache) = reset_endpoint_services(false).await;
         let response = client
-            .post(format!("http://{addr}/debug/reset_rollup_cache"))
+            .post(format!("http://{addr}/debug/reset_promql_rollup_cache"))
             .send()
             .await
             .unwrap();

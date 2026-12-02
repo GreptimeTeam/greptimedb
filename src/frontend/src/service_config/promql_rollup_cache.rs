@@ -17,7 +17,7 @@ use std::time::Duration;
 use common_base::readable_size::ReadableSize;
 use serde::{Deserialize, Serialize};
 
-use crate::query_cache::{ConfigError, RollupCacheConfig};
+use crate::promql_query_cache::{ConfigError, PromqlRollupCacheConfig};
 
 /// Controls the frontend-local cache of PromQL range-query chunks.
 ///
@@ -36,12 +36,12 @@ use crate::query_cache::{ConfigError, RollupCacheConfig};
 /// for never reading the source on the request path. It does not detect late or
 /// backfill writes: no automatic late/backfill invalidation, no per-write or
 /// cross-frontend broadcast, and no epoch are added, so an entry leaves by aging out
-/// or through the manual reset endpoint (`POST /debug/reset_rollup_cache`),
+/// or through the manual reset endpoint (`POST /debug/reset_promql_rollup_cache`),
 /// which is served whenever the cache is enabled, behind the same HTTP auth as the
 /// other `/debug` operational routes.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
-pub struct RollupCacheOptions {
+pub struct PromqlRollupCacheOptions {
     /// Whether range queries may be served from the cache.
     pub enable: bool,
     /// The total memory budget for cached chunks and their annotations.
@@ -66,7 +66,7 @@ pub struct RollupCacheOptions {
     pub ttl: Duration,
 }
 
-impl Default for RollupCacheOptions {
+impl Default for PromqlRollupCacheOptions {
     fn default() -> Self {
         Self {
             enable: false,
@@ -78,10 +78,10 @@ impl Default for RollupCacheOptions {
     }
 }
 
-impl RollupCacheOptions {
+impl PromqlRollupCacheOptions {
     /// Validates the options and builds the cache configuration.
-    pub fn config(&self) -> Result<RollupCacheConfig, ConfigError> {
-        RollupCacheConfig::new(self.max_bytes.0, self.tail, self.chunk, self.ttl)
+    pub fn config(&self) -> Result<PromqlRollupCacheConfig, ConfigError> {
+        PromqlRollupCacheConfig::new(self.max_bytes.0, self.tail, self.chunk, self.ttl)
     }
 }
 
@@ -91,7 +91,7 @@ mod tests {
 
     #[test]
     fn defaults_are_disabled_and_valid() {
-        let options = RollupCacheOptions::default();
+        let options = PromqlRollupCacheOptions::default();
         assert!(!options.enable);
         assert_eq!(ReadableSize::mb(256), options.max_bytes);
         assert_eq!(Duration::from_secs(300), options.chunk);
@@ -102,7 +102,7 @@ mod tests {
 
     #[test]
     fn the_ttl_is_the_whole_freshness_bound() {
-        let options = RollupCacheOptions::default();
+        let options = PromqlRollupCacheOptions::default();
         // Half an hour, and nothing else bounds staleness: no probe shortens it, so the
         // configured age is the age a served chunk may reach.
         assert_eq!(options.ttl, options.config().unwrap().ttl());
@@ -114,19 +114,19 @@ mod tests {
 
     #[test]
     fn zero_bounds_are_rejected() {
-        let options = RollupCacheOptions {
+        let options = PromqlRollupCacheOptions {
             max_bytes: ReadableSize(0),
             ..Default::default()
         };
         assert_eq!(options.config(), Err(ConfigError::Bytes));
 
-        let options = RollupCacheOptions {
+        let options = PromqlRollupCacheOptions {
             chunk: Duration::ZERO,
             ..Default::default()
         };
         assert_eq!(options.config(), Err(ConfigError::Chunk));
 
-        let options = RollupCacheOptions {
+        let options = PromqlRollupCacheOptions {
             ttl: Duration::ZERO,
             ..Default::default()
         };
