@@ -559,10 +559,7 @@ fn timestamp_parameter(
         Some(ConcreteDataType::Timestamp(unit)) => {
             timestamp_scalar(ts, unit.unit().as_arrow_time_unit())
         }
-        Some(server_type) => Err(invalid_parameter_error(
-            "invalid_parameter_type",
-            Some(format!("Expected: {}, found: {}", server_type, client_type)),
-        )),
+        Some(server_type) => Err(parameter_type_mismatch(server_type, client_type)),
         None => timestamp_scalar(ts, TimeUnit::Millisecond),
     }
 }
@@ -575,12 +572,7 @@ fn timestamp_array_parameter(
     let unit = match server_type {
         Some(ConcreteDataType::List(list_type)) => match list_type.item_type() {
             ConcreteDataType::Timestamp(unit) => unit.unit().as_arrow_time_unit(),
-            item_type => {
-                return Err(invalid_parameter_error(
-                    "invalid_parameter_type",
-                    Some(format!("Expected: {}, found: {}", item_type, client_type)),
-                ));
-            }
+            item_type => return Err(parameter_type_mismatch(item_type, client_type)),
         },
         _ => TimeUnit::Millisecond,
     };
@@ -637,6 +629,113 @@ fn string_parameter_to_scalar_value(
     }
 }
 
+fn parameter_type_mismatch(server_type: impl std::fmt::Display, client_type: &Type) -> PgWireError {
+    invalid_parameter_error(
+        "invalid_parameter_type",
+        Some(format!("Expected: {}, found: {}", server_type, client_type)),
+    )
+}
+
+/// Converts a numeric value, rejecting one the target type cannot hold.
+fn checked_cast<T, U>(data: Option<T>, convert: impl Fn(&T) -> Option<U>) -> PgWireResult<Option<U>>
+where
+    T: std::fmt::Display,
+{
+    data.map(|n| convert(&n).ok_or_else(|| numeric_out_of_range_error(n)))
+        .transpose()
+}
+
+/// Converts a numeric parameter to an integer server type, or returns `None` for other types.
+fn to_integer_scalar<T>(
+    data: Option<T>,
+    server_type: &ConcreteDataType,
+) -> PgWireResult<Option<ScalarValue>>
+where
+    T: ToPrimitive + std::fmt::Display,
+{
+    Ok(Some(match server_type {
+        ConcreteDataType::Int8(_) => ScalarValue::Int8(checked_cast(data, T::to_i8)?),
+        ConcreteDataType::Int16(_) => ScalarValue::Int16(checked_cast(data, T::to_i16)?),
+        ConcreteDataType::Int32(_) => ScalarValue::Int32(checked_cast(data, T::to_i32)?),
+        ConcreteDataType::Int64(_) => ScalarValue::Int64(checked_cast(data, T::to_i64)?),
+        ConcreteDataType::UInt8(_) => ScalarValue::UInt8(checked_cast(data, T::to_u8)?),
+        ConcreteDataType::UInt16(_) => ScalarValue::UInt16(checked_cast(data, T::to_u16)?),
+        ConcreteDataType::UInt32(_) => ScalarValue::UInt32(checked_cast(data, T::to_u32)?),
+        ConcreteDataType::UInt64(_) => ScalarValue::UInt64(checked_cast(data, T::to_u64)?),
+        _ => return Ok(None),
+    }))
+}
+
+/// Converts an integer parameter to an integer or timestamp server type. Without a server type,
+/// the value keeps the client's width.
+fn int_parameter<T>(
+    data: Option<T>,
+    server_type: Option<&ConcreteDataType>,
+    client_type: &Type,
+    unconverted: fn(Option<T>) -> ScalarValue,
+) -> PgWireResult<ScalarValue>
+where
+    T: ToPrimitive + std::fmt::Display + Into<i64>,
+{
+    match server_type {
+        None => Ok(unconverted(data)),
+        Some(server_type @ ConcreteDataType::Timestamp(unit)) => {
+            to_timestamp_scalar_value(data, unit, server_type)
+        }
+        Some(server_type) => to_integer_scalar(data, server_type)?
+            .ok_or_else(|| parameter_type_mismatch(server_type, client_type)),
+    }
+}
+
+/// Converts a float parameter to an integer or float server type. Without a server type, the
+/// value keeps the client's width.
+fn float_parameter<T>(
+    data: Option<T>,
+    server_type: Option<&ConcreteDataType>,
+    client_type: &Type,
+    unconverted: fn(Option<T>) -> ScalarValue,
+) -> PgWireResult<ScalarValue>
+where
+    T: ToPrimitive + std::fmt::Display,
+{
+    match server_type {
+        None => Ok(unconverted(data)),
+        Some(ConcreteDataType::Float32(_)) => {
+            Ok(ScalarValue::Float32(checked_cast(data, T::to_f32)?))
+        }
+        Some(ConcreteDataType::Float64(_)) => {
+            Ok(ScalarValue::Float64(checked_cast(data, T::to_f64)?))
+        }
+        Some(server_type) => to_integer_scalar(data, server_type)?
+            .ok_or_else(|| parameter_type_mismatch(server_type, client_type)),
+    }
+}
+
+fn list_parameter<T: Into<ScalarValue>>(
+    data: Option<Vec<T>>,
+    item_type: &ArrowDataType,
+) -> ScalarValue {
+    match data {
+        Some(data) => {
+            let values = data.into_iter().map(Into::into).collect::<Vec<_>>();
+            ScalarValue::List(ScalarValue::new_list(&values, item_type, true))
+        }
+        None => ScalarValue::Null,
+    }
+}
+
+fn uint64_list_parameter(data: Vec<Option<Decimal>>) -> PgWireResult<ScalarValue> {
+    let values = data
+        .into_iter()
+        .map(|n| Ok(ScalarValue::UInt64(checked_cast(n, Decimal::to_u64)?)))
+        .collect::<PgWireResult<Vec<_>>>()?;
+    Ok(ScalarValue::List(ScalarValue::new_list(
+        &values,
+        &ArrowDataType::UInt64,
+        true,
+    )))
+}
+
 pub(super) fn parameters_to_scalar_values(
     plan: &LogicalPlan,
     portal: &Portal<PgSqlPlan>,
@@ -670,291 +769,69 @@ pub(super) fn parameters_to_scalar_values(
                 )),
             ));
         };
+        let mismatch = |server_type: &dyn std::fmt::Display| {
+            parameter_type_mismatch(server_type, &client_type)
+        };
 
         let value = match &client_type {
             &Type::VARCHAR | &Type::TEXT | &Type::CHAR => {
                 let data = portal.parameter::<String>(idx, &client_type)?;
-                if let Some(server_type) = &server_type {
-                    string_parameter_to_scalar_value(data, server_type).ok_or_else(|| {
-                        invalid_parameter_error(
-                            "invalid_parameter_type",
-                            Some(format!("Expected: {}, found: {}", server_type, client_type)),
-                        )
-                    })?
-                } else {
-                    ScalarValue::Utf8(data)
+                match server_type {
+                    None => ScalarValue::Utf8(data),
+                    Some(server_type) => string_parameter_to_scalar_value(data, server_type)
+                        .ok_or_else(|| mismatch(server_type))?,
                 }
             }
             &Type::BOOL => {
                 let data = portal.parameter::<bool>(idx, &client_type)?;
-                if let Some(server_type) = &server_type {
-                    match server_type {
-                        ConcreteDataType::Boolean(_) => ScalarValue::Boolean(data),
-                        _ => {
-                            return Err(invalid_parameter_error(
-                                "invalid_parameter_type",
-                                Some(format!("Expected: {}, found: {}", server_type, client_type)),
-                            ));
-                        }
-                    }
-                } else {
-                    ScalarValue::Boolean(data)
+                match server_type {
+                    None | Some(ConcreteDataType::Boolean(_)) => ScalarValue::Boolean(data),
+                    Some(server_type) => return Err(mismatch(server_type)),
                 }
             }
-            &Type::INT2 => {
-                let data = portal.parameter::<i16>(idx, &client_type)?;
-                if let Some(server_type) = &server_type {
-                    match server_type {
-                        ConcreteDataType::Int8(_) => ScalarValue::Int8(
-                            data.map(|n| n.to_i8().ok_or_else(|| numeric_out_of_range_error(n)))
-                                .transpose()?,
-                        ),
-                        ConcreteDataType::Int16(_) => ScalarValue::Int16(data),
-                        ConcreteDataType::Int32(_) => ScalarValue::Int32(data.map(|n| n as i32)),
-                        ConcreteDataType::Int64(_) => ScalarValue::Int64(data.map(|n| n as i64)),
-                        ConcreteDataType::UInt8(_) => ScalarValue::UInt8(
-                            data.map(|n| n.to_u8().ok_or_else(|| numeric_out_of_range_error(n)))
-                                .transpose()?,
-                        ),
-                        ConcreteDataType::UInt16(_) => ScalarValue::UInt16(
-                            data.map(|n| n.to_u16().ok_or_else(|| numeric_out_of_range_error(n)))
-                                .transpose()?,
-                        ),
-                        ConcreteDataType::UInt32(_) => ScalarValue::UInt32(
-                            data.map(|n| n.to_u32().ok_or_else(|| numeric_out_of_range_error(n)))
-                                .transpose()?,
-                        ),
-                        ConcreteDataType::UInt64(_) => ScalarValue::UInt64(
-                            data.map(|n| n.to_u64().ok_or_else(|| numeric_out_of_range_error(n)))
-                                .transpose()?,
-                        ),
-                        ConcreteDataType::Timestamp(unit) => {
-                            to_timestamp_scalar_value(data, unit, server_type)?
-                        }
-                        _ => {
-                            return Err(invalid_parameter_error(
-                                "invalid_parameter_type",
-                                Some(format!("Expected: {}, found: {}", server_type, client_type)),
-                            ));
-                        }
-                    }
-                } else {
-                    ScalarValue::Int16(data)
-                }
-            }
-            &Type::INT4 => {
-                let data = portal.parameter::<i32>(idx, &client_type)?;
-                if let Some(server_type) = &server_type {
-                    match server_type {
-                        ConcreteDataType::Int8(_) => ScalarValue::Int8(
-                            data.map(|n| n.to_i8().ok_or_else(|| numeric_out_of_range_error(n)))
-                                .transpose()?,
-                        ),
-                        ConcreteDataType::Int16(_) => ScalarValue::Int16(
-                            data.map(|n| n.to_i16().ok_or_else(|| numeric_out_of_range_error(n)))
-                                .transpose()?,
-                        ),
-                        ConcreteDataType::Int32(_) => ScalarValue::Int32(data),
-                        ConcreteDataType::Int64(_) => ScalarValue::Int64(data.map(|n| n as i64)),
-                        ConcreteDataType::UInt8(_) => ScalarValue::UInt8(
-                            data.map(|n| n.to_u8().ok_or_else(|| numeric_out_of_range_error(n)))
-                                .transpose()?,
-                        ),
-                        ConcreteDataType::UInt16(_) => ScalarValue::UInt16(
-                            data.map(|n| n.to_u16().ok_or_else(|| numeric_out_of_range_error(n)))
-                                .transpose()?,
-                        ),
-                        ConcreteDataType::UInt32(_) => ScalarValue::UInt32(
-                            data.map(|n| n.to_u32().ok_or_else(|| numeric_out_of_range_error(n)))
-                                .transpose()?,
-                        ),
-                        ConcreteDataType::UInt64(_) => ScalarValue::UInt64(
-                            data.map(|n| n.to_u64().ok_or_else(|| numeric_out_of_range_error(n)))
-                                .transpose()?,
-                        ),
-                        ConcreteDataType::Timestamp(unit) => {
-                            to_timestamp_scalar_value(data, unit, server_type)?
-                        }
-                        _ => {
-                            return Err(invalid_parameter_error(
-                                "invalid_parameter_type",
-                                Some(format!("Expected: {}, found: {}", server_type, client_type)),
-                            ));
-                        }
-                    }
-                } else {
-                    ScalarValue::Int32(data)
-                }
-            }
-            &Type::INT8 => {
-                let data = portal.parameter::<i64>(idx, &client_type)?;
-                if let Some(server_type) = &server_type {
-                    match server_type {
-                        ConcreteDataType::Int8(_) => ScalarValue::Int8(
-                            data.map(|n| n.to_i8().ok_or_else(|| numeric_out_of_range_error(n)))
-                                .transpose()?,
-                        ),
-                        ConcreteDataType::Int16(_) => ScalarValue::Int16(
-                            data.map(|n| n.to_i16().ok_or_else(|| numeric_out_of_range_error(n)))
-                                .transpose()?,
-                        ),
-                        ConcreteDataType::Int32(_) => ScalarValue::Int32(
-                            data.map(|n| n.to_i32().ok_or_else(|| numeric_out_of_range_error(n)))
-                                .transpose()?,
-                        ),
-                        ConcreteDataType::Int64(_) => ScalarValue::Int64(data),
-                        ConcreteDataType::UInt8(_) => ScalarValue::UInt8(
-                            data.map(|n| n.to_u8().ok_or_else(|| numeric_out_of_range_error(n)))
-                                .transpose()?,
-                        ),
-                        ConcreteDataType::UInt16(_) => ScalarValue::UInt16(
-                            data.map(|n| n.to_u16().ok_or_else(|| numeric_out_of_range_error(n)))
-                                .transpose()?,
-                        ),
-                        ConcreteDataType::UInt32(_) => ScalarValue::UInt32(
-                            data.map(|n| n.to_u32().ok_or_else(|| numeric_out_of_range_error(n)))
-                                .transpose()?,
-                        ),
-                        ConcreteDataType::UInt64(_) => ScalarValue::UInt64(
-                            data.map(|n| n.to_u64().ok_or_else(|| numeric_out_of_range_error(n)))
-                                .transpose()?,
-                        ),
-                        ConcreteDataType::Timestamp(unit) => {
-                            to_timestamp_scalar_value(data, unit, server_type)?
-                        }
-                        _ => {
-                            return Err(invalid_parameter_error(
-                                "invalid_parameter_type",
-                                Some(format!("Expected: {}, found: {}", server_type, client_type)),
-                            ));
-                        }
-                    }
-                } else {
-                    ScalarValue::Int64(data)
-                }
-            }
+            &Type::INT2 => int_parameter(
+                portal.parameter::<i16>(idx, &client_type)?,
+                server_type,
+                &client_type,
+                ScalarValue::Int16,
+            )?,
+            &Type::INT4 => int_parameter(
+                portal.parameter::<i32>(idx, &client_type)?,
+                server_type,
+                &client_type,
+                ScalarValue::Int32,
+            )?,
+            &Type::INT8 => int_parameter(
+                portal.parameter::<i64>(idx, &client_type)?,
+                server_type,
+                &client_type,
+                ScalarValue::Int64,
+            )?,
             &Type::NUMERIC => {
                 let data = portal.parameter::<Decimal>(idx, &client_type)?;
-                match &server_type {
+                match server_type {
                     Some(ConcreteDataType::Decimal128(dt)) => to_decimal_scalar_value(data, dt),
                     Some(st @ ConcreteDataType::Timestamp(unit)) => {
                         to_timestamp_scalar_value(data.and_then(|n| n.to_i64()), unit, st)?
                     }
-                    Some(ConcreteDataType::UInt64(_)) | None => ScalarValue::UInt64(
-                        data.map(|n| n.to_u64().ok_or_else(|| numeric_out_of_range_error(n)))
-                            .transpose()?,
-                    ),
-                    Some(st) => {
-                        return Err(invalid_parameter_error(
-                            "invalid_parameter_type",
-                            Some(format!("Expected: {}, found: {}", st, client_type)),
-                        ));
+                    Some(ConcreteDataType::UInt64(_)) | None => {
+                        ScalarValue::UInt64(checked_cast(data, Decimal::to_u64)?)
                     }
+                    Some(server_type) => return Err(mismatch(server_type)),
                 }
             }
-            &Type::FLOAT4 => {
-                let data = portal.parameter::<f32>(idx, &client_type)?;
-                if let Some(server_type) = &server_type {
-                    match server_type {
-                        ConcreteDataType::Int8(_) => ScalarValue::Int8(
-                            data.map(|n| n.to_i8().ok_or_else(|| numeric_out_of_range_error(n)))
-                                .transpose()?,
-                        ),
-                        ConcreteDataType::Int16(_) => ScalarValue::Int16(
-                            data.map(|n| n.to_i16().ok_or_else(|| numeric_out_of_range_error(n)))
-                                .transpose()?,
-                        ),
-                        ConcreteDataType::Int32(_) => ScalarValue::Int32(
-                            data.map(|n| n.to_i32().ok_or_else(|| numeric_out_of_range_error(n)))
-                                .transpose()?,
-                        ),
-                        ConcreteDataType::Int64(_) => ScalarValue::Int64(
-                            data.map(|n| n.to_i64().ok_or_else(|| numeric_out_of_range_error(n)))
-                                .transpose()?,
-                        ),
-                        ConcreteDataType::UInt8(_) => ScalarValue::UInt8(
-                            data.map(|n| n.to_u8().ok_or_else(|| numeric_out_of_range_error(n)))
-                                .transpose()?,
-                        ),
-                        ConcreteDataType::UInt16(_) => ScalarValue::UInt16(
-                            data.map(|n| n.to_u16().ok_or_else(|| numeric_out_of_range_error(n)))
-                                .transpose()?,
-                        ),
-                        ConcreteDataType::UInt32(_) => ScalarValue::UInt32(
-                            data.map(|n| n.to_u32().ok_or_else(|| numeric_out_of_range_error(n)))
-                                .transpose()?,
-                        ),
-                        ConcreteDataType::UInt64(_) => ScalarValue::UInt64(
-                            data.map(|n| n.to_u64().ok_or_else(|| numeric_out_of_range_error(n)))
-                                .transpose()?,
-                        ),
-                        ConcreteDataType::Float32(_) => ScalarValue::Float32(data),
-                        ConcreteDataType::Float64(_) => {
-                            ScalarValue::Float64(data.map(|n| n as f64))
-                        }
-                        _ => {
-                            return Err(invalid_parameter_error(
-                                "invalid_parameter_type",
-                                Some(format!("Expected: {}, found: {}", server_type, client_type)),
-                            ));
-                        }
-                    }
-                } else {
-                    ScalarValue::Float32(data)
-                }
-            }
-            &Type::FLOAT8 => {
-                let data = portal.parameter::<f64>(idx, &client_type)?;
-                if let Some(server_type) = &server_type {
-                    match server_type {
-                        ConcreteDataType::Int8(_) => ScalarValue::Int8(
-                            data.map(|n| n.to_i8().ok_or_else(|| numeric_out_of_range_error(n)))
-                                .transpose()?,
-                        ),
-                        ConcreteDataType::Int16(_) => ScalarValue::Int16(
-                            data.map(|n| n.to_i16().ok_or_else(|| numeric_out_of_range_error(n)))
-                                .transpose()?,
-                        ),
-                        ConcreteDataType::Int32(_) => ScalarValue::Int32(
-                            data.map(|n| n.to_i32().ok_or_else(|| numeric_out_of_range_error(n)))
-                                .transpose()?,
-                        ),
-                        ConcreteDataType::Int64(_) => ScalarValue::Int64(
-                            data.map(|n| n.to_i64().ok_or_else(|| numeric_out_of_range_error(n)))
-                                .transpose()?,
-                        ),
-                        ConcreteDataType::UInt8(_) => ScalarValue::UInt8(
-                            data.map(|n| n.to_u8().ok_or_else(|| numeric_out_of_range_error(n)))
-                                .transpose()?,
-                        ),
-                        ConcreteDataType::UInt16(_) => ScalarValue::UInt16(
-                            data.map(|n| n.to_u16().ok_or_else(|| numeric_out_of_range_error(n)))
-                                .transpose()?,
-                        ),
-                        ConcreteDataType::UInt32(_) => ScalarValue::UInt32(
-                            data.map(|n| n.to_u32().ok_or_else(|| numeric_out_of_range_error(n)))
-                                .transpose()?,
-                        ),
-                        ConcreteDataType::UInt64(_) => ScalarValue::UInt64(
-                            data.map(|n| n.to_u64().ok_or_else(|| numeric_out_of_range_error(n)))
-                                .transpose()?,
-                        ),
-                        ConcreteDataType::Float32(_) => ScalarValue::Float32(
-                            data.map(|n| n.to_f32().ok_or_else(|| numeric_out_of_range_error(n)))
-                                .transpose()?,
-                        ),
-                        ConcreteDataType::Float64(_) => ScalarValue::Float64(data),
-                        _ => {
-                            return Err(invalid_parameter_error(
-                                "invalid_parameter_type",
-                                Some(format!("Expected: {}, found: {}", server_type, client_type)),
-                            ));
-                        }
-                    }
-                } else {
-                    ScalarValue::Float64(data)
-                }
-            }
+            &Type::FLOAT4 => float_parameter(
+                portal.parameter::<f32>(idx, &client_type)?,
+                server_type,
+                &client_type,
+                ScalarValue::Float32,
+            )?,
+            &Type::FLOAT8 => float_parameter(
+                portal.parameter::<f64>(idx, &client_type)?,
+                server_type,
+                &client_type,
+                ScalarValue::Float64,
+            )?,
             &Type::TIMESTAMP => {
                 let data = portal.parameter::<NaiveDateTime>(idx, &client_type)?;
                 timestamp_parameter(data.map(|ts| ts.and_utc()), server_type, &client_type)?
@@ -965,237 +842,114 @@ pub(super) fn parameters_to_scalar_values(
             }
             &Type::DATE => {
                 let data = portal.parameter::<NaiveDate>(idx, &client_type)?;
-                if let Some(server_type) = &server_type {
-                    match server_type {
-                        ConcreteDataType::Date(_) => ScalarValue::Date32(
-                            data.map(|d| (d - DateTime::UNIX_EPOCH.date_naive()).num_days() as i32),
-                        ),
-                        _ => {
-                            return Err(invalid_parameter_error(
-                                "invalid_parameter_type",
-                                Some(format!("Expected: {}, found: {}", server_type, client_type)),
-                            ));
-                        }
-                    }
-                } else {
-                    ScalarValue::Date32(
+                match server_type {
+                    None | Some(ConcreteDataType::Date(_)) => ScalarValue::Date32(
                         data.map(|d| (d - DateTime::UNIX_EPOCH.date_naive()).num_days() as i32),
-                    )
+                    ),
+                    Some(server_type) => return Err(mismatch(server_type)),
                 }
             }
             &Type::INTERVAL => {
                 let data = portal.parameter::<PgInterval>(idx, &client_type)?;
-                if let Some(server_type) = &server_type {
-                    match server_type {
-                        ConcreteDataType::Interval(IntervalType::YearMonth(_)) => {
-                            ScalarValue::IntervalYearMonth(
-                                data.map(|i| {
-                                    if i.days != 0 || i.microseconds != 0 {
-                                        Err(invalid_parameter_error(
-                                            "invalid_parameter_type",
-                                            Some(format!(
-                                                "Expected: {}, found: {}",
-                                                server_type, client_type
-                                            )),
-                                        ))
-                                    } else {
-                                        Ok(IntervalYearMonth::new(i.months).to_i32())
-                                    }
-                                })
-                                .transpose()?,
-                            )
-                        }
-                        ConcreteDataType::Interval(IntervalType::DayTime(_)) => {
-                            ScalarValue::IntervalDayTime(
-                                data.map(|i| {
-                                    if i.months != 0 || i.microseconds % 1000 != 0 {
-                                        Err(invalid_parameter_error(
-                                            "invalid_parameter_type",
-                                            Some(format!(
-                                                "Expected: {}, found: {}",
-                                                server_type, client_type
-                                            )),
-                                        ))
-                                    } else {
-                                        Ok(IntervalDayTime::new(
-                                            i.days,
-                                            (i.microseconds / 1000) as i32,
-                                        )
-                                        .into())
-                                    }
-                                })
-                                .transpose()?,
-                            )
-                        }
-                        ConcreteDataType::Interval(IntervalType::MonthDayNano(_)) => {
-                            ScalarValue::IntervalMonthDayNano(data.map(|i| {
-                                IntervalMonthDayNano::new(
-                                    i.months,
-                                    i.days,
-                                    i.microseconds * 1_000i64,
-                                )
+                match server_type {
+                    None | Some(ConcreteDataType::Interval(IntervalType::MonthDayNano(_))) => {
+                        ScalarValue::IntervalMonthDayNano(data.map(|i| {
+                            IntervalMonthDayNano::new(i.months, i.days, i.microseconds * 1_000i64)
                                 .into()
-                            }))
-                        }
-                        _ => {
-                            return Err(invalid_parameter_error(
-                                "invalid_parameter_type",
-                                Some(format!("Expected: {}, found: {}", server_type, client_type)),
-                            ));
-                        }
+                        }))
                     }
-                } else {
-                    ScalarValue::IntervalMonthDayNano(data.map(|i| {
-                        IntervalMonthDayNano::new(i.months, i.days, i.microseconds * 1_000i64)
-                            .into()
-                    }))
+                    Some(st @ ConcreteDataType::Interval(IntervalType::YearMonth(_))) => {
+                        ScalarValue::IntervalYearMonth(
+                            data.map(|i| {
+                                if i.days != 0 || i.microseconds != 0 {
+                                    Err(mismatch(st))
+                                } else {
+                                    Ok(IntervalYearMonth::new(i.months).to_i32())
+                                }
+                            })
+                            .transpose()?,
+                        )
+                    }
+                    Some(st @ ConcreteDataType::Interval(IntervalType::DayTime(_))) => {
+                        ScalarValue::IntervalDayTime(
+                            data.map(|i| {
+                                if i.months != 0 || i.microseconds % 1000 != 0 {
+                                    Err(mismatch(st))
+                                } else {
+                                    Ok(IntervalDayTime::new(i.days, (i.microseconds / 1000) as i32)
+                                        .into())
+                                }
+                            })
+                            .transpose()?,
+                        )
+                    }
+                    Some(server_type) => return Err(mismatch(server_type)),
                 }
             }
             &Type::BYTEA => {
                 let data = portal.parameter::<Vec<u8>>(idx, &client_type)?;
-                if let Some(server_type) = &server_type {
-                    match server_type {
-                        ConcreteDataType::String(t) => {
-                            let s = data.map(|d| String::from_utf8_lossy(&d).to_string());
-                            if t.is_large() {
-                                ScalarValue::LargeUtf8(s)
-                            } else {
-                                ScalarValue::Utf8(s)
-                            }
-                        }
-                        ConcreteDataType::Binary(_) => ScalarValue::Binary(data),
-                        _ => {
-                            return Err(invalid_parameter_error(
-                                "invalid_parameter_type",
-                                Some(format!("Expected: {}, found: {}", server_type, client_type)),
-                            ));
+                match server_type {
+                    None | Some(ConcreteDataType::Binary(_)) => ScalarValue::Binary(data),
+                    Some(ConcreteDataType::String(t)) => {
+                        let s = data.map(|d| String::from_utf8_lossy(&d).to_string());
+                        if t.is_large() {
+                            ScalarValue::LargeUtf8(s)
+                        } else {
+                            ScalarValue::Utf8(s)
                         }
                     }
-                } else {
-                    ScalarValue::Binary(data)
+                    Some(server_type) => return Err(mismatch(server_type)),
                 }
             }
             &Type::JSONB => {
                 let data = portal.parameter::<serde_json::Value>(idx, &client_type)?;
-                if let Some(server_type) = &server_type {
-                    match server_type {
-                        ConcreteDataType::Binary(_) => {
-                            ScalarValue::Binary(data.map(|d| d.to_string().into_bytes()))
-                        }
-                        _ => {
-                            return Err(invalid_parameter_error(
-                                "invalid_parameter_type",
-                                Some(format!("Expected: {}, found: {}", server_type, client_type)),
-                            ));
-                        }
+                match server_type {
+                    None | Some(ConcreteDataType::Binary(_)) => {
+                        ScalarValue::Binary(data.map(|d| d.to_string().into_bytes()))
                     }
-                } else {
-                    ScalarValue::Binary(data.map(|d| d.to_string().into_bytes()))
+                    Some(server_type) => return Err(mismatch(server_type)),
                 }
             }
-            &Type::INT2_ARRAY => {
-                let data = portal.parameter::<Vec<Option<i16>>>(idx, &client_type)?;
-                if let Some(data) = data {
-                    let values = data.into_iter().map(|i| i.into()).collect::<Vec<_>>();
-                    ScalarValue::List(ScalarValue::new_list(&values, &ArrowDataType::Int16, true))
-                } else {
-                    ScalarValue::Null
-                }
-            }
-            &Type::INT4_ARRAY => {
-                let data = portal.parameter::<Vec<Option<i32>>>(idx, &client_type)?;
-                if let Some(data) = data {
-                    let values = data.into_iter().map(|i| i.into()).collect::<Vec<_>>();
-                    ScalarValue::List(ScalarValue::new_list(&values, &ArrowDataType::Int32, true))
-                } else {
-                    ScalarValue::Null
-                }
-            }
-            &Type::INT8_ARRAY => {
-                let data = portal.parameter::<Vec<Option<i64>>>(idx, &client_type)?;
-                if let Some(data) = data {
-                    let values = data.into_iter().map(|i| i.into()).collect::<Vec<_>>();
-                    ScalarValue::List(ScalarValue::new_list(&values, &ArrowDataType::Int64, true))
-                } else {
-                    ScalarValue::Null
-                }
-            }
+            &Type::INT2_ARRAY => list_parameter(
+                portal.parameter::<Vec<Option<i16>>>(idx, &client_type)?,
+                &ArrowDataType::Int16,
+            ),
+            &Type::INT4_ARRAY => list_parameter(
+                portal.parameter::<Vec<Option<i32>>>(idx, &client_type)?,
+                &ArrowDataType::Int32,
+            ),
+            &Type::INT8_ARRAY => list_parameter(
+                portal.parameter::<Vec<Option<i64>>>(idx, &client_type)?,
+                &ArrowDataType::Int64,
+            ),
             &Type::NUMERIC_ARRAY => {
-                let data = portal.parameter::<Vec<Option<Decimal>>>(idx, &client_type)?;
-                if let Some(data) = data {
-                    let build_u64_list = |data: Vec<Option<Decimal>>| -> PgWireResult<ScalarValue> {
-                        let values = data
-                            .into_iter()
-                            .map(|n| {
-                                Ok(ScalarValue::UInt64(
-                                    n.map(|n| {
-                                        n.to_u64().ok_or_else(|| numeric_out_of_range_error(n))
-                                    })
-                                    .transpose()?,
+                match portal.parameter::<Vec<Option<Decimal>>>(idx, &client_type)? {
+                    None => ScalarValue::Null,
+                    Some(data) => match server_type {
+                        None => uint64_list_parameter(data)?,
+                        Some(ConcreteDataType::List(list_type)) => match list_type.item_type() {
+                            ConcreteDataType::UInt64(_) => uint64_list_parameter(data)?,
+                            ConcreteDataType::Decimal128(dt) => {
+                                let values = data
+                                    .into_iter()
+                                    .map(|n| to_decimal_scalar_value(n, dt))
+                                    .collect::<Vec<_>>();
+                                ScalarValue::List(ScalarValue::new_list(
+                                    &values,
+                                    &ArrowDataType::Decimal128(dt.precision(), dt.scale()),
+                                    true,
                                 ))
-                            })
-                            .collect::<PgWireResult<Vec<_>>>()?;
-                        Ok(ScalarValue::List(ScalarValue::new_list(
-                            &values,
-                            &ArrowDataType::UInt64,
-                            true,
-                        )))
-                    };
-                    if let Some(server_type) = &server_type {
-                        match server_type {
-                            ConcreteDataType::List(list_type) => match list_type.item_type() {
-                                ConcreteDataType::UInt64(_) => build_u64_list(data)?,
-                                ConcreteDataType::Decimal128(dt) => {
-                                    let values = data
-                                        .into_iter()
-                                        .map(|n| to_decimal_scalar_value(n, dt))
-                                        .collect::<Vec<_>>();
-                                    ScalarValue::List(ScalarValue::new_list(
-                                        &values,
-                                        &ArrowDataType::Decimal128(dt.precision(), dt.scale()),
-                                        true,
-                                    ))
-                                }
-                                _ => {
-                                    // the server type is not a list of decimal or uint64
-                                    return Err(invalid_parameter_error(
-                                        "invalid_parameter_type",
-                                        Some(format!(
-                                            "Expected: {}, found: {}",
-                                            list_type.item_type(),
-                                            client_type
-                                        )),
-                                    ));
-                                }
-                            },
-                            _ => {
-                                // the server type is not a list
-                                return Err(invalid_parameter_error(
-                                    "invalid_parameter_type",
-                                    Some(format!(
-                                        "Expected: {}, found: {}",
-                                        server_type, client_type
-                                    )),
-                                ));
                             }
-                        }
-                    } else {
-                        // server type not provided
-                        build_u64_list(data)?
-                    }
-                } else {
-                    ScalarValue::Null
+                            item_type => return Err(mismatch(item_type)),
+                        },
+                        Some(server_type) => return Err(mismatch(server_type)),
+                    },
                 }
             }
-            &Type::VARCHAR_ARRAY | &Type::TEXT_ARRAY | &Type::CHAR_ARRAY => {
-                let data = portal.parameter::<Vec<Option<String>>>(idx, &client_type)?;
-                if let Some(data) = data {
-                    let values = data.into_iter().map(|i| i.into()).collect::<Vec<_>>();
-                    ScalarValue::List(ScalarValue::new_list(&values, &ArrowDataType::Utf8, true))
-                } else {
-                    ScalarValue::Null
-                }
-            }
+            &Type::VARCHAR_ARRAY | &Type::TEXT_ARRAY | &Type::CHAR_ARRAY => list_parameter(
+                portal.parameter::<Vec<Option<String>>>(idx, &client_type)?,
+                &ArrowDataType::Utf8,
+            ),
             &Type::TIMESTAMP_ARRAY => {
                 let data = portal.parameter::<Vec<Option<NaiveDateTime>>>(idx, &client_type)?;
                 match data {
@@ -2615,7 +2369,13 @@ mod test {
     #[test]
     fn test_parameter_conversion_by_type() {
         let list = |item: DataType| DataType::List(Arc::new(Field::new("item", item, true)));
-        let cases: Vec<(Type, Option<DataType>, &str, Result<ScalarValue, &str>)> = vec![
+        type Case = (
+            Type,
+            Option<DataType>,
+            &'static str,
+            Result<ScalarValue, &'static str>,
+        );
+        let cases: Vec<Case> = vec![
             (Type::INT2, None, "7", Ok(ScalarValue::Int16(Some(7)))),
             (Type::INT4, None, "7", Ok(ScalarValue::Int32(Some(7)))),
             (Type::INT8, None, "7", Ok(ScalarValue::Int64(Some(7)))),
@@ -2728,6 +2488,12 @@ mod test {
                 Some(DataType::Utf8),
                 "\\x6869",
                 Ok(ScalarValue::Utf8(s("hi"))),
+            ),
+            (
+                Type::BYTEA,
+                Some(DataType::LargeUtf8),
+                "\\x6869",
+                Ok(ScalarValue::LargeUtf8(s("hi"))),
             ),
             (
                 Type::BYTEA,
@@ -2846,6 +2612,21 @@ mod test {
                 }
                 (result, expected) => panic!("{case}: expected {expected:?}, got {result:?}"),
             }
+        }
+
+        // A mismatch inside a list names the item type, not the list type.
+        let plan = build_plan_with_params(vec![("$1", list(DataType::Int32))]);
+        let portal = make_portal(vec![Some(Type::NUMERIC_ARRAY)], vec![s("{1}")]);
+        match parameters_to_scalar_values(&plan, &portal) {
+            Err(PgWireError::UserError(error)) => assert_eq!(
+                Some(format!(
+                    "Expected: {}, found: {}",
+                    ConcreteDataType::int32_datatype(),
+                    Type::NUMERIC_ARRAY
+                )),
+                error.detail
+            ),
+            result => panic!("expected a type mismatch, got {result:?}"),
         }
     }
 
