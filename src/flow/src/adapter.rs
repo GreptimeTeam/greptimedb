@@ -698,25 +698,13 @@ impl StreamingEngine {
                 reason: format!("Source schema version changed before flow {flow_id} execution")
             }
         );
-        if !flow.allow_sink_create {
-            ensure!(
-                self.fetch_table_pk_schema(&flow.sink_table_name)
-                    .await?
-                    .is_some(),
-                crate::error::PermissionDeniedSnafu {
-                    reason: format!(
-                        "Permission denied to auto-create missing flow sink table `{}`",
-                        flow.sink_table_name.join(".")
-                    ),
-                }
-            );
-        }
         stateless::execute(
             flow,
             &rows,
             batch_datatypes,
             &self.query_engine,
             &self.frontend_client,
+            &self.table_info_source,
             latest,
         )
         .await
@@ -887,7 +875,7 @@ impl StreamingEngine {
             if create_sink && !allow_sink_create {
                 return crate::error::PermissionDeniedSnafu {
                     reason: format!(
-                        "Permission denied to auto-create missing flow sink table `{sink_table_name:?}`"
+                        "auto-create is not permitted for missing flow sink table `{sink_table_name:?}`"
                     ),
                 }
                 .fail();

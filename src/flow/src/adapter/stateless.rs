@@ -39,10 +39,13 @@ use table::requests::AUTO_CREATE_TABLE_KEY;
 use table::table::adapter::DfTableProviderAdapter;
 
 use crate::TableName;
+use crate::adapter::table_source::ManagedTableSource;
 use crate::adapter::util::column_schemas_to_proto;
 use crate::batching_mode::frontend_client::FrontendClient;
 use crate::error::{DatafusionSnafu, Error, ExternalSnafu, InvalidQuerySnafu, UnexpectedSnafu};
 use crate::repr::DiffRow;
+
+const NO_AUTO_CREATE_TABLE_HINTS: &[(&str, &str)] = &[(AUTO_CREATE_TABLE_KEY, "false")];
 
 /// The validated, immutable part of one streaming flow.
 #[derive(Clone)]
@@ -380,6 +383,7 @@ pub(crate) async fn execute(
     batch_datatypes: &[datatypes::data_type::ConcreteDataType],
     query_engine: &Arc<dyn QueryEngine>,
     frontend_client: &Arc<FrontendClient>,
+    table_info_source: &ManagedTableSource,
     current_source_schema_version: u32,
 ) -> Result<usize, Error> {
     validate_source_schema_version(flow.source_schema_version, current_source_schema_version)?;
@@ -441,6 +445,20 @@ pub(crate) async fn execute(
     if output_rows.is_empty() {
         return Ok(0);
     }
+    if !flow.allow_sink_create {
+        ensure!(
+            table_info_source
+                .get_opt_table_id_from_name(&flow.sink_table_name)
+                .await?
+                .is_some(),
+            crate::error::PermissionDeniedSnafu {
+                reason: format!(
+                    "auto-create is not permitted for missing flow sink table `{}`",
+                    flow.sink_table_name.join(".")
+                ),
+            }
+        );
+    }
 
     // Auto columns are deliberately synthesized here rather than in the query plan. This keeps
     // one current timestamp for the whole request and preserves the sink's timestamp precision.
@@ -463,10 +481,10 @@ pub(crate) async fn execute(
             }),
         }],
     };
-    let hints = if flow.allow_sink_create {
-        vec![]
+    let hints: &[(&str, &str)] = if flow.allow_sink_create {
+        &[]
     } else {
-        vec![(AUTO_CREATE_TABLE_KEY, "false")]
+        NO_AUTO_CREATE_TABLE_HINTS
     };
     let mut peer = None;
     frontend_client
@@ -474,7 +492,7 @@ pub(crate) async fn execute(
             requests,
             &flow.sink_table_name[0],
             &flow.sink_table_name[1],
-            &hints,
+            hints,
             &mut peer,
         )
         .await

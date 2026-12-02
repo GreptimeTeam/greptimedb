@@ -831,6 +831,52 @@ async fn stateless_disables_on_demand_sink_create_when_not_allowed() {
 }
 
 #[tokio::test]
+async fn stateless_skips_missing_sink_check_when_filter_output_is_empty() {
+    let h = StreamingHarness::new().await;
+    h.table(1, "source").await;
+    h.table(2, "sink").await;
+    h.engine
+        .create_flow_inner(CreateFlowArgs {
+            flow_id: 1,
+            source_table_ids: vec![1],
+            sink_table_name: ["greptime".into(), "public".into(), "sink".into()],
+            create_if_not_exists: false,
+            or_replace: false,
+            expire_after: None,
+            eval_interval: None,
+            comment: None,
+            sql: "SELECT number, ts FROM source WHERE number > 10".into(),
+            flow_options: std::collections::HashMap::from([(
+                common_meta::ddl::create_flow::INTERNAL_ALLOW_SINK_CREATE_KEY.to_string(),
+                "false".to_string(),
+            )]),
+            query_ctx: Some(session::context::QueryContext::arc().as_ref().clone()),
+            eval_schedule: None,
+        })
+        .await
+        .unwrap();
+    h.metadata
+        .delete_table_metadata(
+            2,
+            &table::table_name::TableName::new("greptime", "public", "sink"),
+            &common_meta::key::table_route::TableRouteValue::physical(vec![]),
+            &Default::default(),
+            None,
+        )
+        .await
+        .unwrap();
+
+    h.engine
+        .handle_inserts_inner(api::v1::region::InsertRequests {
+            requests: vec![mirror_request(1, 0, &[1])],
+        })
+        .await
+        .unwrap();
+
+    assert!(h.sink.auto_create_hints.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn stateless_schema_bump_rebuilds_for_current_and_subsequent_writes() {
     let h = StreamingHarness::new().await;
     let mut source = h.table(1, "source").await;
