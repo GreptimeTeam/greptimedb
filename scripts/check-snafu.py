@@ -62,15 +62,51 @@ def error_module_paths(crate_name, content):
     return paths
 
 
+LITERAL_PATTERN = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])\'')
+
+
+def struct_body(content, open_brace):
+    """Splits the struct body starting at `open_brace` into its top-level fields.
+
+    Returns the fields and the index of the closing brace, or None if the body is unclosed.
+    String and char literals are skipped, so braces and commas inside them do not count.
+    """
+    fields, field, depth, i = [], "", 0, open_brace
+    while i < len(content):
+        literal = LITERAL_PATTERN.match(content, i)
+        if literal:
+            field += literal.group()
+            i = literal.end()
+            continue
+        c = content[i]
+        if c in "{([":
+            depth += 1
+        elif c in "})]":
+            depth -= 1
+            if depth == 0:
+                fields.append(field.strip())
+                return [f for f in fields if f], i
+        if depth == 1 and c in "{,":
+            if c == ",":
+                fields.append(field.strip())
+            field = ""
+        else:
+            field += c
+        i += 1
+    return None
+
+
 def builds_variant(enum, variant, content):
     """Returns whether `content` builds `variant` with a struct expression, not a pattern."""
-    for m in re.finditer(rf"\b(?:{enum}|Self)::{variant}\s*\{{([^{{}}]*)\}}", content):
-        before = content[: m.start()].rstrip()
-        after = content[m.end() :].lstrip()
-        is_pattern = (
-            ".." in m.group(1)
-            or before.endswith("|")
-            or after.startswith(("=>", "|", "if "))
+    for m in re.finditer(rf"\b(?:{enum}|Self)::{variant}\s*\{{", content):
+        body = struct_body(content, m.end() - 1)
+        if body is None:
+            continue
+        fields, close = body
+        # An alternative of an or-pattern is always followed by `|`, `=>` or a guard.
+        after = content[close + 1 :].lstrip()
+        is_pattern = (fields and fields[-1] == "..") or after.startswith(
+            ("=>", "|", "if ")
         )
         if not is_pattern:
             return True
@@ -87,7 +123,9 @@ def is_used(error_file, enum, variant, crate, rust_files_content):
     ) or builds_variant(enum, variant, error_file_content):
         return True
     crate_uses = re.compile(rf"\b({variant}Snafu|{enum}::{variant}|Self::{variant})\b")
-    imported_selector = re.compile(rf"\b{crate_name}::error::\{{[^}}]*\b{variant}Snafu\b")
+    imported_selector = re.compile(
+        rf"\b{crate_name}::error::\{{[^}}]*\b{variant}Snafu\b"
+    )
     for path, content in rust_files_content.items():
         if path == error_file or variant not in content:
             continue
@@ -102,7 +140,9 @@ def is_used(error_file, enum, variant, crate, rust_files_content):
         if imported_selector.search(content):
             return True
         modules = "|".join(map(re.escape, error_module_paths(crate_name, content)))
-        if re.search(rf"\b(?:{modules})::(?:{variant}Snafu|{enum}::{variant})\b", content):
+        if re.search(
+            rf"\b(?:{modules})::(?:{variant}Snafu|{enum}::{variant})\b", content
+        ):
             return True
         if f"for {crate_name}::error::{enum}" in content and re.search(
             rf"\bSelf::{variant}\b", content

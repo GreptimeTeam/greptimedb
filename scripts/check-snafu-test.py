@@ -43,7 +43,9 @@ ERROR_ENUM = """
 
 def is_used(error_file_extra="", **other_files):
     files = {ERROR_FILE: textwrap.dedent(ERROR_ENUM + error_file_extra)}
-    files.update({path: textwrap.dedent(content) for path, content in other_files.items()})
+    files.update(
+        {path: textwrap.dedent(content) for path, content in other_files.items()}
+    )
     return checker.is_used(ERROR_FILE, "Error", "Broken", CRATE, files)
 
 
@@ -58,12 +60,19 @@ class CheckSnafuTest(unittest.TestCase):
         self.assertFalse(is_used())
 
     def test_helper_in_error_file_builds_variant(self):
-        helper = """
-            pub fn broken(path: String, source: std::io::Error) -> Error {
-                Error::Broken { path, source }
-            }
-        """
-        self.assertTrue(is_used(helper))
+        for construction in [
+            "Error::Broken { path, source }",
+            'Error::Broken { path: format!("failed: {reason}"), source }',
+            'Error::Broken { path: "../data".to_string(), source }',
+            "Error::Broken { path: Path { parts: vec![] }.to_string(), source }",
+            "read().map_err(|source| Error::Broken { path, source })",
+        ]:
+            with self.subTest(construction):
+                self.assertTrue(is_used(f"fn broken() -> Error {{ {construction} }}\n"))
+
+    def test_or_pattern_is_not_a_use(self):
+        arms = "fn f(e: &Error) { match e { Error::Broken { path, source } | Error::Other => {} } }\n"
+        self.assertFalse(is_used(arms))
 
     def test_same_named_selector_of_another_crate_is_not_a_use(self):
         other = "use crate::error::BrokenSnafu;\nuse a::error::Result;\n"
