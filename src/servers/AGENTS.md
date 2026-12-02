@@ -25,7 +25,8 @@ provided through handler traits, mostly implemented by `frontend`.
 - gRPC wire changes start in `greptime-proto`; update builders and handlers here
   after bumping it.
 - Auth or `QueryContext` changes must cover HTTP, gRPC, MySQL, and PostgreSQL
-  entry points.
+  entry points. Admin HTTP authentication uses `http/authorize.rs` and requires
+  the `metasrv.admin` permission action independently of database authorization.
 - A protocol handler that changes the `QueryContext` catalog or schema after
   authentication (HTTP `db` query/form parameters, MySQL `COM_INIT_DB`) calls
   `UserProvider::authorize` for the new scope before mutating the context. The

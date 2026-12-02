@@ -35,6 +35,7 @@ members = [
     "src/common/runtime",
     "src/common/session",
     "src/common/sql",
+    "src/common/sketch",
     "src/common/stat",
     "src/common/substrait",
     "src/common/telemetry",
@@ -119,6 +120,7 @@ axum-macros = "0.5"
 backon = "1"
 base64 = "0.22"
 bigdecimal = "0.4.2"
+bincode = "=1.3.3"
 bitflags = "2.4.1"
 bytemuck = "1.12"
 bytes = { version = "1.11", features = ["serde"] }
@@ -150,6 +152,10 @@ datafusion-proto = "=55.1.0"
 datafusion-sql = "=55.1.0"
 datafusion-substrait = "=55.1.0"
 datafusion_object_store = { package = "object_store", version = "0.13.2" }
+datasketches = { git = "https://github.com/apache/datasketches-rust.git", rev = "8ea78996c96150d104c50c98617343dd004de178", features = [
+    "frequencies",
+    "kll",
+] }
 deadpool = "0.12"
 deadpool-postgres = "0.14"
 derive_builder = "0.20"
@@ -174,6 +180,7 @@ humantime = "2.1"
 humantime-serde = "1.1"
 hyper = "1.1"
 hyper-util = "0.1"
+hyperloglogplus = "0.4"
 icu_properties = "2.0.1"
 indicatif = "0.17"
 intern-arc = "0.6.2"
@@ -233,6 +240,7 @@ raft-engine = { version = "0.4.1", default-features = false }
 rand = "0.9"
 ratelimit = "0.10"
 rcgen = "0.13.2"
+ref-cast = "1"
 regex = "1.12"
 regex-automata = "0.4"
 reqwest = { version = "0.13", default-features = false, features = [
@@ -338,6 +346,7 @@ common-query = { path = "src/common/query" }
 common-recordbatch = { path = "src/common/recordbatch" }
 common-runtime = { path = "src/common/runtime" }
 common-session = { path = "src/common/session" }
+common-sketch = { path = "src/common/sketch" }
 common-sql = { path = "src/common/sql" }
 common-stat = { path = "src/common/stat" }
 common-telemetry = { path = "src/common/telemetry" }

@@ -45,6 +45,7 @@ use common_frontend::slow_query_event::{
     SLOW_QUERY_TABLE_NAME, SLOW_QUERY_TABLE_QUERY_COLUMN_NAME,
 };
 use common_memory_manager::OnExhaustedPolicy;
+use common_meta::kv_backend::memory::MemoryKvBackend;
 use common_options::plugin_options::StandaloneFlag;
 use common_query::prelude::{GREPTIME_TEMPORALITY_DELTA, OTLP_AGGREGATION_TEMPORALITY_LABEL};
 use datafusion::common::{DFSchema, ToDFSchema};
@@ -64,6 +65,9 @@ use futures::TryStreamExt;
 use log_query::{AggFunc, Context, Limit, LogExpr, LogQuery, TimeFilter};
 use loki_proto::logproto::{EntryAdapter, LabelPairAdapter, PushRequest, StreamAdapter};
 use loki_proto::prost_types::Timestamp;
+use meta_srv::bootstrap::MetasrvInstance;
+use meta_srv::metasrv::MetasrvOptions;
+use meta_srv::metasrv::builder::MetasrvBuilder;
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::metrics::v1::{
     ExportMetricsServiceRequest, ExportMetricsServiceResponse,
@@ -205,6 +209,7 @@ macro_rules! http_tests {
                 test_remote_write_v2_histogram_avg_native_partitions,
                 test_remote_write_v2_histogram_multi_input_aggregate_native_route,
                 test_remote_write_v2_histogram_sum_incompatible_layouts_warns,
+                test_remote_write_v2_histogram_fold_above_split_native_route,
                 test_remote_write_v2_histogram_delta_temporality_native_route,
                 test_remote_write_v2_histogram_native_annotations,
                 test_remote_write_v2_histogram_native_arithmetic,
@@ -488,6 +493,115 @@ pub async fn test_http_auth_from_standalone_user_provider_config() {
     assert_eq!(res.status(), StatusCode::OK);
 
     guard.remove_all().await;
+}
+
+pub async fn test_metasrv_admin_http_auth_from_config() {
+    use servers::http::{ExtraHttpRouterProvider, ExtraHttpRouterProviders};
+    use servers::server::Server;
+
+    struct PluginRoutes;
+    impl ExtraHttpRouterProvider for PluginRoutes {
+        fn router(&self) -> axum::Router {
+            axum::Router::new().nest(
+                "/admin",
+                axum::Router::new()
+                    .route("/plugin", axum::routing::get(|| async { StatusCode::OK })),
+            )
+        }
+    }
+    common_telemetry::init_default_ut_logging();
+
+    for configured in [false, true] {
+        let config = tempfile::NamedTempFile::new().unwrap();
+        let contents = if configured {
+            r#"user_provider = "static_user_provider:cmd:default=secret,reader:ro=secret,writer:rw=secret,ingest:wo=secret""#
+        } else {
+            ""
+        };
+        std::fs::write(config.path(), contents).unwrap();
+        let mut options =
+            GreptimeOptions::<MetasrvOptions>::load_layered_options(config.path().to_str(), "")
+                .unwrap();
+        options.component.http.addr = "127.0.0.1:0".into();
+        options.component.grpc.bind_addr = "127.0.0.1:0".into();
+        options.component.enable_telemetry = false;
+        let mut plugins = Plugins::new();
+        plugins::setup_metasrv_plugins_pre_build(
+            &mut plugins,
+            &options.plugins,
+            &options.component,
+        )
+        .await
+        .unwrap();
+        let builder = MetasrvBuilder::new()
+            .options(options.component)
+            .kv_backend(Arc::new(MemoryKvBackend::new()));
+        plugins::setup_metasrv_plugins_post_build(&mut plugins, &options.plugins, &builder)
+            .await
+            .unwrap();
+        let metasrv = builder.plugins(plugins).build().await.unwrap();
+        let manager = metasrv.runtime_switch_manager().clone();
+        let mut instance = MetasrvInstance::new(metasrv).await.unwrap();
+        let mut providers = ExtraHttpRouterProviders::new();
+        providers.add(Arc::new(PluginRoutes));
+        instance.plugins().insert(providers);
+        instance.start().await.unwrap();
+        let server = instance.http_server().unwrap();
+        let client = TestClient::from_addr(server.bind_addr().unwrap());
+
+        for (credentials, authenticated_status) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (Some(("writer", "wrong")), StatusCode::UNAUTHORIZED),
+            (Some(("reader", "secret")), StatusCode::FORBIDDEN),
+            (Some(("default", "secret")), StatusCode::OK),
+            (Some(("writer", "secret")), StatusCode::OK),
+            (Some(("ingest", "secret")), StatusCode::OK),
+        ] {
+            let expected = if configured {
+                authenticated_status
+            } else {
+                StatusCode::OK
+            };
+            manager.unset_maintenance_mode().await.unwrap();
+            let mut request = client.post("/admin/maintenance/enable");
+            if let Some((username, password)) = credentials {
+                request = request.header("Authorization", basic_auth(username, password));
+            }
+            let response = request.send().await;
+            assert_eq!(
+                response.status(),
+                expected,
+                "configured={configured}, credentials={credentials:?}"
+            );
+            let enabled = expected == StatusCode::OK;
+            assert_eq!(manager.maintenance_mode().await.unwrap(), enabled);
+            if enabled {
+                assert_eq!(response.json::<Value>().await, json!({"enabled": true}));
+            }
+
+            for path in ["/admin/health", "/admin/plugin"] {
+                let mut request = client.get(path);
+                if let Some((username, password)) = credentials {
+                    request = request.header("Authorization", basic_auth(username, password));
+                }
+                assert_eq!(request.send().await.status(), expected);
+            }
+        }
+        assert_eq!(
+            client
+                .get("/debug/workload_scheduler")
+                .header("Authorization", basic_auth("reader", "secret"))
+                .send()
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client.get("/admin/unknown").send().await.status(),
+            StatusCode::NOT_FOUND
+        );
+        instance.shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -2078,6 +2192,7 @@ async fn assert_raw_scan_fused_formats(observer: &NativeFusedObserver, frontend:
                     source_index: 0,
                     output: raw_type.clone(),
                     ordering,
+                    time_unit: Default::default(),
                 }),
                 output: raw_type,
             }),
@@ -2533,6 +2648,38 @@ pub async fn test_prometheus_native_promql_route(store_type: StorageType) {
         .await;
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     assert!(res.text().await.contains("range vector"));
+
+    // A range selector root answers the window's samples at their own timestamps, and both routes
+    // encode the same matrix.
+    let mut answers = Vec::new();
+    for native in [false, true] {
+        let res = client
+            .get("/v1/prometheus/api/v1/query?query=native_route[5m]&time=1")
+            .header(
+                native_hint.0,
+                if native {
+                    "query.experimental_native_promql=true"
+                } else {
+                    "query.experimental_native_promql=false"
+                },
+            )
+            .send()
+            .await;
+        assert_eq!(res.status(), StatusCode::OK, "native={native}");
+        let body = serde_json::from_str::<PrometheusJsonResponse>(&res.text().await).unwrap();
+        assert_eq!(
+            executes_fused_series(&observer.take_plan()),
+            native,
+            "native={native}"
+        );
+        answers.push(serde_json::to_value(&body.data).unwrap());
+    }
+    assert_eq!(answers[0], answers[1]);
+    assert_eq!(answers[1]["resultType"], "matrix");
+    assert_eq!(
+        answers[1]["result"][0]["values"],
+        json!([[0.0, "1.0"], [1.0, "2.0"]])
+    );
 
     // The same expression over a range: a matrix carries every grid point of every series, with the
     // last sample carried forward, and both routes answer it with the same one.
@@ -6626,39 +6773,29 @@ pub async fn test_remote_write_v2_histogram_native_composition(store_type: Stora
             );
         }
 
-        // The 121s end minus 1m reads the 61s histogram; @ start() reads the 61s float.
-        // Both are 2 after clamp, at both points. A 121s float of 9 exposes a lost @ start().
-        // The `anchor` job also exposes a lost @ end() at the first point; both jobs expose a
-        // lost offset at the second point. Neither expected series carries its metric name.
+        // The two operands of this binary read different kinds - a histogram count and a float
+        // column - so no one tree composes them. The route was asked for and refuses the statement
+        // by name; it is not planned another way.
         let query = "ceil(clamp(histogram_count(native_comp_h @ end() offset 1m), 1, 2) + on(job) native_comp_f{job=~\"api|anchor\"} @ start())";
-        let (status, body) = native_histogram_composition_query(
-            &client,
-            &observer,
-            &route,
-            query,
-            "query_range?start=61&end=121&step=60s",
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{phase}: {query}: {body}");
-        assert_eq!(body["status"], "success", "{phase}: {query}: {body}");
-        assert_eq!(
-            body["data"]["resultType"], "matrix",
+        let response = client
+            .get(&format!(
+                "/v1/prometheus/api/v1/query_range?start=61&end=121&step=60s&query={}",
+                encode(query)
+            ))
+            .header("x-greptime-hints", "query.experimental_native_promql=true")
+            .send()
+            .await;
+        let status = response.status();
+        let body: Value = response.json().await;
+        assert!(!status.is_success(), "{phase}: {query}: {body}");
+        assert_eq!(body["status"], "error", "{phase}: {query}: {body}");
+        let error = body["error"].as_str().expect("a named refusal");
+        assert!(
+            error.contains(
+                "Native PromQL route declined this expression: selectors_disagree_on_field_kind"
+            ),
             "{phase}: {query}: {body}"
         );
-        let results = body["data"]["result"].as_array().expect("range result");
-        assert_eq!(results.len(), 2, "{phase}: {query}: {body}");
-        for job in ["api", "anchor"] {
-            let expected = json!({
-                "metric": {"job": job}, "values": [[61.0, "4.0"], [121.0, "4.0"]]
-            });
-            assert_eq!(
-                results.iter().filter(|result| **result == expected).count(),
-                1,
-                "{phase}: {query}: {body}"
-            );
-        }
-        assert!(body.get("infos").is_none(), "{phase}: {query}: {body}");
-        assert!(body.get("warnings").is_none(), "{phase}: {query}: {body}");
 
         // The same two windows asked with the route explicitly off, so the legacy route answers
         // them and the observer proves it did. The engine option is a default here (this instance
@@ -7784,6 +7921,287 @@ pub async fn test_remote_write_v2_histogram_avg_native_partitions(store_type: St
         observer.take_all("avg over one partition").len(),
         2,
         "the single-partition query still runs the split"
+    );
+}
+
+/// A native-histogram fold whose answer is finished above the fold runs natively.
+///
+/// Every statement here folds histograms and then does something else with the result: a second
+/// aggregate, a histogram function, a ranking, `sort`, `scalar` or `absent`. The four series are
+/// flushed one by one and read over four partitions, so the fold below has contributions from
+/// several partitions. The expectations are Prometheus's: `sort`, `topk`, `min` and
+/// `max_over_time` ignore histogram samples, and `scalar` of a vector without a float is `NaN`.
+pub async fn test_remote_write_v2_histogram_fold_above_split_native_route(store_type: StorageType) {
+    let observer = Arc::new(NativeFusedObserver::default());
+    let plugins = Plugins::default();
+    let wrapper: PhysicalPlanWrapperRef = observer.clone();
+    plugins.insert(wrapper);
+    let instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
+        "remote_write_v2_histogram_fold_above_split",
+    )
+    .with_default_store_type(store_type)
+    .with_query_options(QueryOptions {
+        experimental_native_promql: true,
+        parallelism: 4,
+        ..Default::default()
+    })
+    .with_plugin(plugins)
+    .build()
+    .await;
+    let server = build_test_prom_server(instance.fe_instance().clone(), false, None)
+        .with_greptime_config_options(instance.opts.datanode_options().to_toml().unwrap())
+        .build();
+    let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+
+    // The series scan deals out batches round robin, and a batch read from one file can carry
+    // several series. The default compaction merges the flushed files once the fourth lands, which
+    // left every series in partition 0, so the physical table keeps one file per flush.
+    tests_integration::test_util::execute_sql(
+        instance.fe_instance(),
+        "CREATE TABLE greptime_physical_table (greptime_timestamp TIMESTAMP(3) NOT NULL, \
+         greptime_value DOUBLE NULL, TIME INDEX (greptime_timestamp)) ENGINE = metric \
+         WITH ('physical_metric_table' = 'true', 'compaction.twcs.trigger_file_num' = '100')",
+    )
+    .await;
+    let metric = "nh_seg";
+    for (job, host, count, sum) in [
+        ("a", "x", 2, 1.0),
+        ("a", "y", 4, 2.0),
+        ("b", "x", 6, 3.0),
+        ("b", "y", 8, 4.0),
+    ] {
+        write_native_histogram_sample(
+            &client,
+            &[
+                (prom_store::METRIC_NAME_LABEL, metric),
+                ("job", job),
+                ("instance", host),
+            ],
+            1,
+            vec![],
+            2_000,
+            count,
+            sum,
+        )
+        .await;
+        tests_integration::test_util::execute_sql(
+            instance.fe_instance(),
+            &format!("ADMIN FLUSH_TABLE('{metric}')"),
+        )
+        .await;
+    }
+
+    let histograms = |fields: &[(f64, f64)]| Some(fields.to_vec());
+    for (query, expected_histograms, expected_floats) in [
+        (
+            "sum(sum by (job) (nh_seg))",
+            histograms(&[(20.0, 10.0)]),
+            None,
+        ),
+        (
+            "avg(sum by (job) (nh_seg))",
+            histograms(&[(10.0, 5.0)]),
+            None,
+        ),
+        ("count(sum by (job) (nh_seg))", None, Some(vec![2.0])),
+        (
+            r#"sum by (team) (label_replace(nh_seg, "team", "t-$1", "job", "(.*)"))"#,
+            histograms(&[(6.0, 3.0), (14.0, 7.0)]),
+            None,
+        ),
+        ("histogram_count(sum(nh_seg))", None, Some(vec![20.0])),
+        ("histogram_sum(sum(nh_seg))", None, Some(vec![10.0])),
+        ("histogram_quantile(0.5, sum(nh_seg))", None, None),
+        ("histogram_fraction(0, 2, sum(nh_seg))", None, None),
+        (
+            "max_over_time(sum(nh_seg)[1s:1s])",
+            None,
+            Some(Vec::<f64>::new()),
+        ),
+        ("sort(sum by (job) (nh_seg))", None, Some(Vec::<f64>::new())),
+        (
+            "topk(1, sum by (job) (nh_seg))",
+            None,
+            Some(Vec::<f64>::new()),
+        ),
+        ("min(sum by (job) (nh_seg))", None, Some(Vec::<f64>::new())),
+        ("absent(sum(nh_seg))", None, Some(Vec::<f64>::new())),
+        ("scalar(sum(nh_seg))", None, None),
+    ] {
+        observer.clear();
+        let native = sorted_prom_query(
+            &client,
+            "query",
+            query,
+            "time=2",
+            "query.experimental_native_promql=true,query_parallelism=4",
+        )
+        .await;
+        let described = describe_nodes(&observer.take_all(query));
+        assert!(
+            described.iter().any(|node| node
+                .lines()
+                .any(|line| line.trim_start().starts_with("Aggregate:"))),
+            "`{query}` did not fold natively: {described:?}"
+        );
+        let legacy = sorted_prom_query(
+            &client,
+            "query",
+            query,
+            "time=2",
+            "query.experimental_native_promql=false",
+        )
+        .await;
+        assert_eq!(
+            native, legacy,
+            "`{query}`: native and existing answers differ"
+        );
+        if let Some(expected) = expected_histograms {
+            assert_eq!(
+                expected,
+                vector_histogram_fields(&native),
+                "`{query}`: {native}"
+            );
+        }
+        if let Some(expected) = expected_floats {
+            let values = native["result"]
+                .as_array()
+                .unwrap_or_else(|| panic!("`{query}`: no vector in {native}"))
+                .iter()
+                .map(|result| {
+                    result["value"][1]
+                        .as_str()
+                        .and_then(|value| value.parse::<f64>().ok())
+                        .unwrap_or_else(|| panic!("`{query}`: no float in {result}"))
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(expected, values, "`{query}`: {native}");
+        }
+    }
+    // The frames the fold reads come from the segment below it, one producer per scan partition.
+    // Counting the samples each partition emitted is what shows the fold merged frames from more
+    // than one of them rather than a single partition's.
+    let query = "sum(sum by (job) (nh_seg))";
+    observer.clear();
+    sorted_prom_query(
+        &client,
+        "query",
+        query,
+        "time=2",
+        "query.experimental_native_promql=true,query_parallelism=4",
+    )
+    .await;
+    let fused = observer.take_all(query);
+    let producer = fused
+        .iter()
+        .find(|node| describe_node(node).contains("(output: series_frame)"))
+        .unwrap_or_else(|| {
+            panic!(
+                "`{query}` ran no frame producer: {:?}",
+                describe_nodes(&fused)
+            )
+        });
+    let mut partitions: BTreeMap<usize, usize> = BTreeMap::new();
+    for metric in node_metric_set(producer).iter() {
+        let (Some(partition), MetricValue::Count { count, .. }) =
+            (metric.partition(), metric.value())
+        else {
+            continue;
+        };
+        if metric.value().name() == "native.root.output_values" {
+            *partitions.entry(partition).or_insert(0) += count.value();
+        }
+    }
+    let non_empty = partitions.values().filter(|count| **count > 0).count();
+    assert!(
+        non_empty >= 2,
+        "`{query}`: frames came from fewer than two partitions: {partitions:?}"
+    );
+    let scalar = sorted_prom_query(
+        &client,
+        "query",
+        "scalar(sum(nh_seg))",
+        "time=2",
+        "query.experimental_native_promql=true",
+    )
+    .await;
+    assert_eq!(
+        "NaN", scalar["result"][1],
+        "a histogram is not a float: {scalar}"
+    );
+    // Rewriting `instance` away gives two series of each job one label set. Prometheus refuses
+    // that before anything folds them, and both routes report the collision.
+    let collapsed = r#"sum(label_replace(nh_seg, "instance", "z", "instance", ".*"))"#;
+    for (hints, native) in [
+        (
+            "query.experimental_native_promql=true,query_parallelism=4",
+            true,
+        ),
+        ("query.experimental_native_promql=false", false),
+    ] {
+        observer.clear();
+        let response = client
+            .get(&format!(
+                "/v1/prometheus/api/v1/query?query={}&time=2",
+                encode(collapsed)
+            ))
+            .header("x-greptime-hints", hints)
+            .send()
+            .await;
+        let status = response.status();
+        let body = response.text().await;
+        assert!(
+            status != StatusCode::OK
+                && body.contains("vector cannot contain metrics with the same labelset"),
+            "`{collapsed}` with {hints}: {status} {body}"
+        );
+        if native {
+            assert_outer_sum_folded_natively(&observer.take_all(collapsed), collapsed);
+        }
+    }
+    // The same folds over a range: every step folds all four series once.
+    for query in ["sum(sum by (job) (nh_seg))", "histogram_count(sum(nh_seg))"] {
+        observer.clear();
+        let native = sorted_prom_query(
+            &client,
+            "query_range",
+            query,
+            "start=0&end=4&step=1",
+            "query.experimental_native_promql=true,query_parallelism=4",
+        )
+        .await;
+        assert_outer_sum_folded_natively(&observer.take_all(query), query);
+        let legacy = sorted_prom_query(
+            &client,
+            "query_range",
+            query,
+            "start=0&end=4&step=1",
+            "query.experimental_native_promql=false",
+        )
+        .await;
+        assert_eq!(
+            native, legacy,
+            "`{query}` over a range: native and existing answers differ"
+        );
+        assert_eq!(
+            Some(3),
+            native["result"][0]["histograms"]
+                .as_array()
+                .or(native["result"][0]["values"].as_array())
+                .map(Vec::len),
+            "`{query}` answers steps 2, 3 and 4: {native}"
+        );
+    }
+}
+
+/// Asserts that the statement's outermost `sum` ran in a fused node, not only a fold below it.
+fn assert_outer_sum_folded_natively(fused: &[Arc<dyn ExecutionPlan>], query: &str) {
+    let described = describe_nodes(fused);
+    assert!(
+        described.iter().any(|node| node
+            .lines()
+            .any(|line| line.trim_start().starts_with("Aggregate: sum by [] "))),
+        "`{query}` did not run its outer fold natively: {described:?}"
     );
 }
 

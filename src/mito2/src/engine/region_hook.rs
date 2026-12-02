@@ -73,9 +73,8 @@
 //!   The intermediate staging `RegionEdit` is staged in memory and does not
 //!   fire the hook — its file list is included in the promote notification.
 //! ³ Only under conditional manifest publication: the catchup commits a `RegionEdit` while the
-//!   region is still a Follower. The edit is empty for a catchup that is not a handover and for a
-//!   handover of a region that skips the WAL. A handover's edit records only this node's handoff
-//!   floor if the manifest already covers the source's reported entry, and otherwise also the
+//!   region is still a Follower. A catchup that replays the WAL commits an empty edit. A handover
+//!   records this node's handoff floor. If the source bound exceeds its replay start, it also records the
 //!   region's pending tails with the source's new tail appended, and the raised committed
 //!   sequence.
 //!

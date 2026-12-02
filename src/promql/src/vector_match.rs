@@ -1129,7 +1129,8 @@ fn earliest_error(errors: Vec<(usize, u8, String)>) -> Result<()> {
 
 /// Applies a set operator at every grid point. Series keep their labels and values; fields are
 /// paired by position.
-pub fn set_vectors(
+#[cfg(test)]
+pub(crate) fn set_vectors(
     op: SetOp,
     labels: &MatchingLabels,
     lhs_schema: &SeriesSchema,
@@ -1140,8 +1141,9 @@ pub fn set_vectors(
     set_vectors_inner(op, labels, lhs_schema, lhs, rhs_schema, rhs, None)
 }
 
-/// [`set_vectors`], reporting its live workspace to `reserve` as
-/// [`binary_vectors_with_reservation`] does.
+/// Applies a set operator at every grid point, reporting its live workspace to `reserve` as
+/// [`binary_vectors_with_reservation`] does. Series keep their labels and values; fields are
+/// paired by position.
 pub(crate) fn set_vectors_with_reservation(
     op: SetOp,
     labels: &MatchingLabels,
