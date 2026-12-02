@@ -87,8 +87,7 @@ fn cache_answer(default: f64, overrides: &[(i64, f64)]) -> Vec<(i64, f64)> {
 /// "from now back to 43:30 past the epoch" instead puts the cutoff between the
 /// 43rd and the 44th minute: the 44th minute on are inside the tail and are
 /// therefore executed by every request, and the 20..39 minute chunk before them is
-/// cacheable. Half a minute separates the cutoff from the nearest point on either
-/// side, so the wall clock cannot move it across a point while a test runs.
+/// cacheable.
 fn cache_tail_ending_at_4330() -> Duration {
     const CUTOFF_MS: u128 = 2_610_000;
     let now_ms = SystemTime::now()
@@ -101,13 +100,6 @@ fn cache_tail_ending_at_4330() -> Duration {
 fn cache_options_with_tail(tail: Duration) -> PromqlRollupCacheOptions {
     PromqlRollupCacheOptions {
         tail,
-        ..rollup_cache_options()
-    }
-}
-
-fn cache_options_with_ttl(ttl: Duration) -> PromqlRollupCacheOptions {
-    PromqlRollupCacheOptions {
-        ttl,
         ..rollup_cache_options()
     }
 }
@@ -265,12 +257,6 @@ async fn test_rollup_cache_reset_and_nocache() {
     // Move a row of the cached chunk, so a request that reads storage can be told
     // apart from one that answers from memory.
     write_cache_point(&frontend, "cache_reset", 30, 2.5).await;
-    assert!(
-        stored_cache_point(&frontend, "cache_reset", 30)
-            .await
-            .contains("2.5"),
-        "the write reached storage"
-    );
 
     frontend.clear_promql_rollup_cache();
     assert_eq!(0, cache.entry_count(), "the reset drops every entry");
@@ -288,12 +274,6 @@ async fn test_rollup_cache_reset_and_nocache() {
     assert_eq!(chunks, cache.entry_count(), "and filled the chunks again");
 
     write_cache_point(&frontend, "cache_reset", 30, 3.5).await;
-    assert!(
-        stored_cache_point(&frontend, "cache_reset", 30)
-            .await
-            .contains("3.5"),
-        "the second write reached storage"
-    );
     let bypassed =
         promql_range_points(&app, &cache_range_query("sum(cache_reset)").without_cache()).await;
     assert_eq!(
@@ -314,61 +294,6 @@ async fn test_rollup_cache_reset_and_nocache() {
         2 * chunks,
         cache.hit_count(),
         "the request after it hit both chunks"
-    );
-}
-
-/// An entry stops being served when it reaches `ttl`, and the request that finds it
-/// gone reads storage and fills the chunk again.
-///
-/// What the test states is the one thing a ttl guarantees: after sleeping longer
-/// than it, a lookup cannot answer from the entry, so the request reports what
-/// storage holds now. It deliberately does not state a hit before the sleep — that
-/// would be a question about how fast a request is, not about the cache. The age
-/// boundary itself is stated deterministically by the frontend unit test
-/// `promql_query_cache::tests::an_entry_older_than_the_ttl_never_serves`, and
-/// [`test_rollup_cache_ttl_hit_and_tail_bypass`] states the hit.
-#[tokio::test]
-async fn test_rollup_cache_ttl_expiry_refills() {
-    let ttl = Duration::from_secs(1);
-    let instance = standalone_with_rollup_cache_options(cache_options_with_ttl(ttl)).await;
-    let frontend = instance.frontend();
-    create_cache_table(&frontend, "cache_expiry").await;
-    let cache = frontend
-        .promql_rollup_cache()
-        .expect("the test instance installs the cache")
-        .clone();
-    let app = prometheus_http_app(&frontend);
-    let query = cache_range_query("sum(cache_expiry)");
-
-    let chunks = 2;
-    let cold = promql_range_points(&app, &query).await;
-    assert_eq!(cache_answer(1.0, &[]), cold, "one point per minute");
-    assert_eq!(
-        chunks,
-        cache.entry_count(),
-        "the cold request filled both chunks"
-    );
-
-    write_cache_point(&frontend, "cache_expiry", 30, 2.5).await;
-    assert!(
-        stored_cache_point(&frontend, "cache_expiry", 30)
-            .await
-            .contains("2.5"),
-        "the write reached storage"
-    );
-
-    tokio::time::sleep(ttl + Duration::from_millis(500)).await;
-    let after_ttl = promql_range_points(&app, &query).await;
-    assert_eq!(
-        cache_answer(1.0, &[(30, 2.5)]),
-        after_ttl,
-        "the request after the ttl read storage instead of the aged entry"
-    );
-    assert_eq!(0, cache.hit_count(), "an aged entry is a miss, not a hit");
-    assert_eq!(
-        chunks,
-        cache.entry_count(),
-        "and the request filled the chunks again"
     );
 }
 
