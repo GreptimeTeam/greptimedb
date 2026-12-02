@@ -20,8 +20,10 @@
 //! partial chunks at either edge and the tail) is executed and never inserted. There
 //! is no single-flight: concurrent misses on one chunk each execute it.
 //!
-//! A chunk's warnings and infos are stored with its rows ([`CachedAnnotations`]), so a
-//! hit reports what the original read reported.
+//! Annotations are recorded per window read, not per chunk: a run of consecutive misses
+//! is one read, so every chunk of the run carries that read's warnings and infos
+//! ([`CachedAnnotations`]). A hit replays the messages of the read behind it, which may
+//! mention points outside the chunk it serves.
 //!
 //! [`windowed_eval_stmt`]: query::promql::window::windowed_eval_stmt
 
@@ -516,6 +518,10 @@ fn resolve<'a>(
 /// stored too, as the empty answer it is: the window was read to the end, so its emptiness
 /// is complete and re-reading it would repeat a read that already said so. Answers [`None`]
 /// when the rows do not join the result, in which case nothing was stored.
+///
+/// Annotations belong to the read, not to the chunk: one window answered the whole run, so
+/// every chunk of it stores the same [`CachedAnnotations`] and a hit of any one of them
+/// replays what that read said, including messages about points outside the chunk served.
 async fn fill_misses<E>(
     executor: &E,
     cache: &PromqlRollupCache,
@@ -1473,6 +1479,32 @@ mod tests {
         );
         assert!(recorded(&warm).infos().is_empty());
         assert_eq!(points(&merged(filled)), points(&merged(warm)));
+    }
+
+    #[tokio::test]
+    async fn a_chunk_hit_replays_the_annotations_of_the_read_that_filled_it() {
+        let cache = test_cache();
+        // Forty points are one run of two missed chunks, so one read filled both and
+        // recorded its warning once.
+        let stmt = range_stmt("cpu", HEAD_MS, 40, STEP_MS);
+        let cold =
+            RecordingExecutor::warning("encountered a mix of float and native histogram samples");
+        merged(run(&cold, &cache, &stmt, "cpu").await.unwrap());
+        assert_eq!(2, cache.entry_count());
+
+        // A request for the second chunk alone is served that chunk, and with it the
+        // messages of the read that filled the run it belonged to: annotations belong to
+        // the read, which covered points of both chunks.
+        let second = range_stmt("cpu", HEAD_MS + CHUNK_MS, CHUNK_STEPS as u64, STEP_MS);
+        let warm = run(&ForbiddenExecutor, &cache, &second, "cpu")
+            .await
+            .unwrap();
+        assert_eq!(
+            vec!["encountered a mix of float and native histogram samples".to_string()],
+            recorded(&warm).warnings(),
+            "the chunk replays the read that filled it, not its own attribution"
+        );
+        assert_eq!(1, cache.hit_count());
     }
 
     #[tokio::test]
