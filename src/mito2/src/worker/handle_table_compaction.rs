@@ -126,9 +126,12 @@ fn is_replay(
             // An older compactor drops this field when it decodes the input snapshot.
             let mut aligned = input.clone();
             aligned.dedup_marker_trusted = true;
-            &aligned == current.as_ref()
+            current.same_reference(&aligned)
         } else {
-            input == current.as_ref()
+            // The row authorization is compared exactly: two literals that only compare
+            // equal as Rust `Value`s still authorize different rows, so an input
+            // re-authorized after this snapshot was captured is stale, not a repeat.
+            current.same_reference(input)
         }
     };
     if edit.files_to_remove.iter().all(matches_input) {
