@@ -2898,16 +2898,25 @@ async fn native_promql_or_alternatives_with_their_own_field_or_table_are_refused
     )
     .await;
 
-    for query in [
-        r#"native_or_field{__field__="v", host="a" or __field__="w", host="c"}"#,
-        r#"native_or_field{__field__="v", host="a" or __field__="w"}"#,
+    for (query, refusal) in [
+        (
+            r#"native_or_field{__field__="v", host="a" or __field__="w", host="c"}"#,
+            "or_alternatives_select_different_fields",
+        ),
+        (
+            r#"native_or_field{__field__="v", host="a" or __field__="w"}"#,
+            "or_alternatives_select_different_fields",
+        ),
         // A schema named by one alternative is that alternative's own: one scan would read it for
         // the other, which never asked for it.
-        r#"native_or_field{__schema__="public", host="a" or host="b"}"#,
+        (
+            r#"native_or_field{__schema__="public", host="a" or host="b"}"#,
+            "or_alternatives_name_a_table",
+        ),
     ] {
         let sql = format!("TQL EVAL (0, 0, '1s') {query}");
         observer.clear();
-        let _ = native_tql_output(&instance, &sql, true).await;
+        assert_native_decline(&instance, &sql, refusal, query).await;
         assert!(
             observer.fused().is_none(),
             "{query}: one scan cannot answer these alternatives as they are written"
@@ -5826,7 +5835,8 @@ async fn native_promql_kind_rules_match_legacy() {
 ///
 /// `(scalar_hist * on(job) scalar_float) * 2` composes because its selectors carry different field
 /// kinds, and its scalar right side broadcasts over the vector it meets: a histogram times a float
-/// stays a histogram, and the existing plan's rows say so.
+/// stays a histogram, and the existing plan's rows say so. A per-point scalar has no histogram form,
+/// so the same pair under `time()` keeps the existing plan and answers the same rows.
 #[tokio::test(flavor = "multi_thread")]
 async fn native_promql_composed_scalar_operand_matches_legacy() {
     use api::greptime_proto::io::prometheus::write::v2::histogram::{Count, ZeroCount};
@@ -5899,58 +5909,68 @@ async fn native_promql_composed_scalar_operand_matches_legacy() {
     }
 
     // The histogram side is `count = 4, sum = 8` and the float side `2` then `3`, so the match answers
-    // `8/16` then `12/24`, labelled by `job` alone.
-    for (expression, expected) in [
-        // A scalar scales the histogram it is broadcast over.
+    // `8/16` then `12/24`, labelled by `job` alone. A constant scalar scales the histogram it is
+    // broadcast over, so the pair runs natively and the existing plan answers it row for row.
+    let expression = "(scalar_hist * on(job) scalar_float) * 2";
+    let expected = vec![
+        (600_000, vec!["job=api".to_string()], 16.0, 32.0),
+        (1_200_000, vec!["job=api".to_string()], 24.0, 48.0),
+    ];
+    let sql = format!("TQL EVAL (600, 1200, '600s') {expression}");
+    observer.clear();
+    let native = native_tql_output(&instance, &sql, true).await;
+    assert!(
+        observer.fused().is_some(),
+        "{expression} did not run natively: {:#?}",
+        observer.root_plan()
+    );
+    let native_rows = histogram_label_rows(native).await;
+    assert_eq!(expected, native_rows, "{expression}");
+    observer.clear();
+    let legacy = native_tql_output(&instance, &sql, false).await;
+    assert!(
+        observer.fused().is_none(),
+        "{expression} must keep the existing plan when the native route is off"
+    );
+    assert_eq!(
+        histogram_label_rows(legacy).await,
+        native_rows,
+        "{expression} must answer the existing plan's rows row for row"
+    );
+
+    // `time()` is the step in seconds - `600` and `1200` here - so the divisor meets the histogram's
+    // samples one point at a time. A per-point scalar has no histogram form, so the native route
+    // refuses the pair and the existing plan alone answers it.
+    let expression = "(scalar_hist * on(job) scalar_float) / time()";
+    let expected = vec![
         (
-            "(scalar_hist * on(job) scalar_float) * 2",
-            vec![
-                (600_000, vec!["job=api".to_string()], 16.0, 32.0),
-                (1_200_000, vec!["job=api".to_string()], 24.0, 48.0),
-            ],
+            600_000,
+            vec!["job=api".to_string()],
+            8.0 / 600.0,
+            16.0 / 600.0,
         ),
-        // `time()` is the step in seconds - `600` and `1200` here - broadcast the same way; the
-        // product is a histogram, so the divisor meets its samples one point at a time.
         (
-            "(scalar_hist * on(job) scalar_float) / time()",
-            vec![
-                (
-                    600_000,
-                    vec!["job=api".to_string()],
-                    8.0 / 600.0,
-                    16.0 / 600.0,
-                ),
-                (
-                    1_200_000,
-                    vec!["job=api".to_string()],
-                    12.0 / 1200.0,
-                    24.0 / 1200.0,
-                ),
-            ],
+            1_200_000,
+            vec!["job=api".to_string()],
+            12.0 / 1200.0,
+            24.0 / 1200.0,
         ),
-    ] {
-        let sql = format!("TQL EVAL (600, 1200, '600s') {expression}");
-        observer.clear();
-        let native = native_tql_output(&instance, &sql, true).await;
-        assert!(
-            observer.fused().is_some(),
-            "{expression} did not run natively: {:#?}",
-            observer.root_plan()
-        );
-        let native_rows = histogram_label_rows(native).await;
-        assert_eq!(expected, native_rows, "{expression}");
-        observer.clear();
-        let legacy = native_tql_output(&instance, &sql, false).await;
-        assert!(
-            observer.fused().is_none(),
-            "{expression} must keep the existing plan when the native route is off"
-        );
-        assert_eq!(
-            histogram_label_rows(legacy).await,
-            native_rows,
-            "{expression} must answer the existing plan's rows row for row"
-        );
-    }
+    ];
+    let sql = format!("TQL EVAL (600, 1200, '600s') {expression}");
+    assert_native_decline(
+        &instance,
+        &sql,
+        "histogram_over_a_dynamic_scalar",
+        expression,
+    )
+    .await;
+    observer.clear();
+    let rows = histogram_label_rows(native_tql_output(&instance, &sql, false).await).await;
+    assert_eq!(expected, rows, "{expression}");
+    assert!(
+        observer.fused().is_none(),
+        "{expression} must keep the existing plan when the native route is off"
+    );
 
     // A scalar over a float metric still runs natively, and a composed operand of one keeps its node.
     let float_expression = "(scalar_float * 2) * 2";
@@ -14946,16 +14966,10 @@ async fn native_promql_answers_numeric_fields_as_float64() {
     ] {
         let sql = format!("TQL EVAL (2, 2, '1s') {query}");
         observer.clear();
-        let native = native_text_or_error(&instance, &sql, true).await;
+        assert_native_decline(&instance, &sql, "text_field_is_not_a_table_key", &query).await;
         assert!(
             observer.fused().is_none(),
             "`{query}`: a string field has no raw representation"
-        );
-        let legacy = native_text_or_error(&instance, &sql, false).await;
-        assert_eq!(
-            native, legacy,
-            "`{query}`: a text column is the existing plan's value column, so the route answers \
-             what the existing plan answers - a table of it, or its refusal"
         );
     }
 
@@ -14971,51 +14985,30 @@ async fn native_promql_answers_numeric_fields_as_float64() {
         QueryContext::arc(),
     )
     .await;
-    for query in [
-        MIXED_TABLE.to_string(),
-        format!("sum({MIXED_TABLE})"),
-        format!("rate({MIXED_TABLE}[2s])"),
-        format!(r#"{MIXED_TABLE}{{__field__="l"}}"#),
+    for (query, refusal) in [
+        (MIXED_TABLE.to_string(), "text_field_is_not_a_table_key"),
+        (
+            format!("sum({MIXED_TABLE})"),
+            "text_field_is_not_a_table_key",
+        ),
+        (
+            format!("rate({MIXED_TABLE}[2s])"),
+            "text_field_is_not_a_table_key",
+        ),
+        (
+            format!(r#"{MIXED_TABLE}{{__field__="l"}}"#),
+            "field_selector_names_a_text_column",
+        ),
     ] {
         let sql = format!("TQL EVAL (2, 2, '1s') {query}");
         observer.clear();
-        let native = native_text_or_error(&instance, &sql, true).await;
+        assert_native_decline(&instance, &sql, refusal, &query).await;
         assert!(
             observer.fused().is_none(),
             "`{query}`: a text column is a value column of the existing plan, and no raw frame \
              carries one"
         );
-        let legacy = native_text_or_error(&instance, &sql, false).await;
-        assert_eq!(
-            native, legacy,
-            "`{query}`: the route must answer what the existing plan answers"
-        );
     }
-}
-
-/// Runs a TQL statement and answers its printed table, or the error it failed with.
-///
-/// A statement the existing planner refuses is answered by that refusal - `sum` of a string has no
-/// fold - and the route must not replace it with an answer of its own, so a test that only means to
-/// hold the route to the existing plan must not unwrap the answer.
-async fn native_text_or_error(instance: &Arc<Instance>, sql: &str, enabled: bool) -> String {
-    let output = match instance
-        .do_query(sql, native_query_context(enabled, 4))
-        .await
-        .remove(0)
-    {
-        Ok(output) => output,
-        Err(error) => return format!("{error:?}"),
-    };
-    let batches = match output.data {
-        OutputData::Stream(stream) => match collect_batches(stream).await {
-            Ok(batches) => batches,
-            Err(error) => return format!("{error:?}"),
-        },
-        OutputData::RecordBatches(batches) => batches,
-        _ => return "the statement answered no record batches".to_string(),
-    };
-    batches.pretty_print().unwrap()
 }
 
 /// The rows of an [`Answer`] with each value read as the float it prints, so an integer column and
