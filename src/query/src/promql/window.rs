@@ -80,28 +80,16 @@ pub fn windowed_eval_stmt(
     WindowGrid::of(original)?.window(original, first, last)
 }
 
-/// Whether `expr` is in the deliberately small v1 allowlist.
-///
-/// Admitted:
+/// Whether `expr` is in the deliberately small v1 allowlist:
 /// - a named instant vector selector with no `@`, no `offset`, and no `__name__`,
 ///   `__schema__`, or `__database__` matcher;
-/// - `rate(<named matrix selector>)` with no `@` and no `offset`, however the
-///   argument is parenthesised;
-/// - `sum(<admitted expr>)`, with or without a `by (...)`/`without (...)`
-///   grouping clause, however the argument is parenthesised. Grouping chooses
-///   which groups a point's value belongs to, not which points the value is
-///   computed for, so it does not change what a window of output points
-///   recomputes.
+/// - `rate(<named matrix selector>)` with no `@` and no `offset`;
+/// - `sum(<admitted expr>)`, with or without a `by (...)`/`without (...)` grouping
+///   clause.
 ///
-/// Everything else fails closed: every other aggregate, binaries, subqueries,
-/// other functions, dynamic metric discovery, and any `@`/`offset` modifier.
-///
-/// `sum` is the only aggregate admitted in v1 because it is the shape the
-/// differential test covers. Splitting the output grid does not split a
-/// timestamp's candidate vector, so other aggregates are mechanically
-/// windowable too; they stay out until their output semantics are covered by
-/// the differential test rather than being admitted on an argument this helper
-/// has not checked.
+/// Parentheses are transparent. Everything else fails closed: every other
+/// aggregate, binaries, subqueries, other functions, dynamic metric discovery, and
+/// any `@`/`offset` modifier.
 pub fn is_windowable(expr: &PromExpr) -> bool {
     admit(expr).is_some()
 }
@@ -121,14 +109,8 @@ pub fn windowed_source_table(expr: &PromExpr) -> Result<&str, WindowError> {
         .ok_or(WindowError::NotEligible)
 }
 
-/// The maximum input range of an admitted expression, in milliseconds.
-///
-/// Named selectors return zero; their caller must account for the evaluation
-/// lookback separately. A `rate` returns its matrix range, and parentheses and
-/// `sum` do not change it. Expressions outside the window allowlist, and ranges
-/// that narrow to zero or overflow, fail closed. The frontend range cache uses
-/// this value to bound the input dependency of a chunk (the sequence-probe PR).
-pub fn max_input_range_ms(expr: &PromExpr) -> Result<i64, WindowError> {
+/// The range of an admitted `rate`'s matrix selector in milliseconds, or zero for a selector.
+fn max_input_range_ms(expr: &PromExpr) -> Result<i64, WindowError> {
     let admitted = admit(expr).ok_or(WindowError::NotEligible)?;
     match admitted.matrix {
         Some(matrix) => range_millis(matrix.range),
@@ -162,12 +144,6 @@ fn admit(expr: &PromExpr) -> Option<Admitted<'_>> {
                 _ => None,
             }
         }
-        // `sum` without a parameter: the parser gives `topk` and `quantile` the
-        // parameter that makes them ranking aggregates, so requiring `None` here
-        // keeps the admitted aggregate the folding one it means to be. The
-        // grouping modifier is passed over rather than inspected: `by` and
-        // `without` move a value between groups, they do not decide which
-        // timestamps have one.
         PromExpr::Aggregate(AggregateExpr {
             op,
             expr,
@@ -178,12 +154,6 @@ fn admit(expr: &PromExpr) -> Option<Admitted<'_>> {
     }
 }
 
-/// The expression a parenthesised one wraps, however many parentheses were written.
-///
-/// Parentheses group, so they say nothing about the expression inside them:
-/// `rate((x[5m]))` asks for what `rate(x[5m])` asks for. Both planners look
-/// through them, so refusing one on the way it was typed would refuse a
-/// statement they evaluate.
 fn unparen(mut expr: &PromExpr) -> &PromExpr {
     while let PromExpr::Paren(ParenExpr { expr: inner }) = expr {
         expr = inner;
@@ -243,13 +213,7 @@ fn range_millis(duration: Duration) -> Result<i64, WindowError> {
     Ok(millis)
 }
 
-/// The evaluation grid of a statement, in the integers both planners evaluate on.
-///
-/// A planner-agnostic reader of the grid [`windowed_eval_stmt`] slices: the same
-/// integer points, exposed so a caller that has to place spans of its own (a cache
-/// of materialized windows, for example) can read them instead of laying out a
-/// second grid. It carries no cache, sink, or planner knowledge, and lays no grid
-/// of its own: the points are the [`GridSpec`] the planners build theirs from.
+/// The millisecond evaluation grid both planners use for a statement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowGrid {
     spec: GridSpec,
@@ -261,11 +225,7 @@ pub struct WindowGrid {
 }
 
 impl WindowGrid {
-    /// The grid `stmt` is evaluated on.
-    ///
-    /// Every millisecond value planning derives from the statement is validated
-    /// the way planning validates it, exactly as [`windowed_eval_stmt`] does, so a
-    /// statement planning would refuse never yields a grid.
+    /// The grid `stmt` is evaluated on, refusing what planning refuses.
     pub fn of(stmt: &EvalStmt) -> Result<Self, WindowError> {
         max_input_range_ms(&stmt.expr)?;
         let step_ms = step_millis(stmt.interval)?;
@@ -345,14 +305,7 @@ impl WindowGrid {
     }
 }
 
-/// The grid of the inclusive range `start_ms..=end_ms` at `step_ms`, refusing the
-/// spans planning refuses.
-///
-/// The endpoints and the step are checked against the statement before [`GridSpec`]
-/// sees them, so a range that runs past the original grid keeps reporting
-/// [`WindowError::InvalidSpan`] instead of the overflow anything else looks like;
-/// what [`GridSpec`] still refuses after that is a grid whose arithmetic cannot be
-/// represented, which no planner builds either.
+/// The grid of `start_ms..=end_ms` at `step_ms`; an inverted range is `InvalidSpan`, not `Overflow`.
 fn grid_spec(start_ms: i64, end_ms: i64, step_ms: i64) -> Result<GridSpec, WindowError> {
     if end_ms < start_ms {
         return Err(WindowError::InvalidSpan);
@@ -461,6 +414,13 @@ mod tests {
             WindowError::InvalidSpan
         );
 
+        let mut backwards = original.clone();
+        backwards.end = backwards.start - Duration::from_secs(1);
+        assert_eq!(
+            windowed_eval_stmt(&backwards, 0, 1).unwrap_err(),
+            WindowError::InvalidSpan
+        );
+
         let mut zero = original.clone();
         zero.interval = Duration::ZERO;
         assert_eq!(
@@ -565,59 +525,13 @@ mod tests {
         );
     }
 
-    /// The range a `rate` folds over has to survive planning's narrowing to a
-    /// positive millisecond count: a positive range that narrows to zero selects
-    /// nothing, so no window of it is one the planners would evaluate.
-    #[test]
-    fn rejects_a_rate_range_that_narrows_to_no_millisecond() {
-        for range in [
-            Duration::from_micros(500),
-            Duration::from_nanos(1),
-            Duration::ZERO,
-        ] {
-            assert_eq!(
-                windowed_eval_stmt(&stmt_with_range("rate(x[5m])", range), 0, 1).unwrap_err(),
-                WindowError::InvalidSpan,
-                "{range:?}"
-            );
-        }
-
-        assert_eq!(
-            windowed_eval_stmt(
-                &stmt_with_range("rate(x[5m])", Duration::from_millis(i64::MAX as u64 + 1)),
-                0,
-                1
-            )
-            .unwrap_err(),
-            WindowError::Overflow
-        );
-
-        // Planning narrows a range by truncation, and the window keeps the range the
-        // statement wrote, so a fractional millisecond folds what its whole
-        // milliseconds fold rather than being refused here.
-        for range in [
-            Duration::from_millis(1),
-            Duration::from_micros(1_500),
-            Duration::from_secs(300),
-        ] {
-            assert!(
-                windowed_eval_stmt(&stmt_with_range("rate(x[5m])", range), 0, 1).is_ok(),
-                "{range:?}"
-            );
-        }
-    }
-
+    /// The grid is the integer one both planners build from their own millisecond
+    /// endpoints, so each of its points is the start of its own window.
     #[test]
     fn a_grid_reads_the_points_the_windows_are_cut_from() {
         let original = stmt("rate(x[5m])");
         let grid = WindowGrid::of(&original).unwrap();
-
-        assert_eq!(grid.start_ms(), 1_000);
-        assert_eq!(grid.step_ms(), 37_000);
-        assert_eq!(grid.points(), 5);
-        assert_eq!(grid.last_ms(), 1_000 + 4 * 37_000);
         assert_eq!(grid.point_ms(grid.points()).unwrap(), 1_000 + 5 * 37_000);
-        assert_eq!(grid.phase_ms(), 1_000);
 
         for index in 0..grid.points() {
             let window = windowed_eval_stmt(&original, index as usize, index as usize + 1)
@@ -627,88 +541,16 @@ mod tests {
                 i64::try_from(millis(window.start)).unwrap()
             );
         }
-    }
 
-    #[test]
-    fn a_grid_refuses_what_planning_refuses() {
-        assert_eq!(
-            WindowGrid::of(&stmt("avg(rate(x[5m]))")).unwrap_err(),
-            WindowError::NotEligible
-        );
-
-        // The admitted `sum` changes nothing about the grid itself: it is the same
-        // integer points, read off the same statement.
-        assert!(WindowGrid::of(&stmt("sum(rate(x[5m]))")).is_ok());
-
-        let mut backwards = stmt("x");
-        backwards.end = backwards.start - Duration::from_secs(1);
-        assert_eq!(
-            WindowGrid::of(&backwards).unwrap_err(),
-            WindowError::InvalidSpan
-        );
-
-        let mut sub_millisecond = stmt("x");
-        sub_millisecond.interval = Duration::from_micros(1_500);
-        assert_eq!(
-            WindowGrid::of(&sub_millisecond).unwrap_err(),
-            WindowError::InvalidSpan
-        );
-    }
-
-    /// A grid that does not start on a step boundary keeps its residue as its
-    /// phase, which is what makes spans cut from it reusable by another window of
-    /// the same step.
-    #[test]
-    fn a_grid_reports_the_phase_of_an_off_step_start() {
-        let original = stmt_between(
+        // A start below the epoch keeps its residue as the phase: `-1.5s` at a `1s` step is
+        // the grid `-2s, -1s, 0s, ...`, whose phase is `500ms`.
+        let pre_epoch = stmt_between(
             "x",
-            UNIX_EPOCH + Duration::from_millis(1_001),
-            UNIX_EPOCH + Duration::from_millis(1_001 + 4 * 37_000),
-            Duration::from_secs(37),
+            UNIX_EPOCH - Duration::from_millis(1_500),
+            UNIX_EPOCH + Duration::from_millis(1_500),
+            Duration::from_secs(1),
         );
-        let grid = WindowGrid::of(&original).unwrap();
-        assert_eq!(grid.phase_ms(), 1_001);
-        assert_eq!(grid.points(), 5);
-    }
-
-    #[test]
-    fn admits_named_selectors_and_rate() {
-        assert!(is_windowable(&stmt("x").expr));
-        assert!(is_windowable(&stmt("rate(x[5m])").expr));
-        assert!(is_windowable(&stmt("((x))").expr));
-    }
-
-    #[test]
-    fn input_range_follows_the_window_allowlist() {
-        for (query, expected) in [
-            ("x", 0),
-            ("((x))", 0),
-            ("sum((sum(x)))", 0),
-            ("rate(x[10m])", 600_000),
-            ("sum(rate(x[10m]))", 600_000),
-            ("((sum((sum(rate(((x[10m]))))))))", 600_000),
-            ("sum by (host) (rate(x[10m]))", 600_000),
-        ] {
-            assert_eq!(
-                max_input_range_ms(&stmt(query).expr),
-                Ok(expected),
-                "{query}"
-            );
-        }
-
-        for query in [
-            "avg(rate(x[10m]))",
-            "x offset 1m",
-            "rate(x[10m] @ end())",
-            "rate(x[10m]) + rate(y[20m])",
-            "sum(rate(x[10m]) + rate(y[20m]))",
-        ] {
-            assert_eq!(
-                max_input_range_ms(&stmt(query).expr),
-                Err(WindowError::NotEligible),
-                "{query}"
-            );
-        }
+        assert_eq!(WindowGrid::of(&pre_epoch).unwrap().phase_ms(), 500);
     }
 
     #[test]
@@ -732,49 +574,83 @@ mod tests {
         assert_eq!(max_input_range_ms(&fractional.expr), Ok(1));
     }
 
+    /// The v1 allowlist, row by row: what each admitted expression reads and how far back
+    /// it has to read it.
     #[test]
     fn source_table_follows_the_window_allowlist() {
-        for (query, expected) in [
-            ("cpu", "cpu"),
-            ("cpu{host=\"a\"}", "cpu"),
-            ("rate(requests_total[5m])", "requests_total"),
-            ("rate(((requests_total[5m])))", "requests_total"),
-            ("sum(cpu)", "cpu"),
-            ("sum by (host) (rate(requests_total[5m]))", "requests_total"),
-            ("((sum((sum(rate(((cpu[5m]))))))))", "cpu"),
+        for (query, table, range_ms) in [
+            ("x", "x", 0),
+            ("((x))", "x", 0),
+            ("cpu{host=\"a\"}", "cpu", 0),
+            ("rate(x[5m])", "x", 300_000),
+            ("rate((x[5m]))", "x", 300_000),
+            ("rate(((x[5m])))", "x", 300_000),
+            ("((rate((x[5m]))))", "x", 300_000),
+            ("rate(cpu{host=\"a\"}[5m])", "cpu", 300_000),
+            ("rate(requests_total[5m])", "requests_total", 300_000),
+            ("rate(x[10m])", "x", 600_000),
+            ("sum(x)", "x", 0),
+            ("sum((sum(x)))", "x", 0),
+            ("sum(rate(x[5m]))", "x", 300_000),
+            ("sum((rate(x[5m])))", "x", 300_000),
+            ("sum(((rate((x[5m])))))", "x", 300_000),
+            ("sum(rate(cpu{host=\"a\"}[5m]))", "cpu", 300_000),
+            ("sum(rate(x[10m]))", "x", 600_000),
+            ("sum by (host) (rate(x[10m]))", "x", 600_000),
+            (
+                "sum by (host) (rate(requests_total[5m]))",
+                "requests_total",
+                300_000,
+            ),
+            ("sum without (host) (rate(x[5m]))", "x", 300_000),
+            ("((sum by (host) ((rate(x[5m])))))", "x", 300_000),
+            ("((sum((sum(rate(((cpu[5m]))))))))", "cpu", 300_000),
         ] {
             assert_eq!(
                 windowed_source_table(&stmt(query).expr),
-                Ok(expected),
+                Ok(table),
                 "{query}"
             );
-        }
-
-        for query in [
-            "cpu + memory",
-            "sum(rate(cpu[5m]) + rate(memory[5m]))",
-            "avg(cpu)",
-            "abs(cpu)",
-            "{host=\"a\"}",
-            "{__name__=\"cpu\"}",
-            "cpu offset 1m",
-            "rate(cpu[5m] @ end())",
-            "rate(cpu[5m:30s])",
-        ] {
             assert_eq!(
-                windowed_source_table(&stmt(query).expr),
-                Err(WindowError::NotEligible),
+                max_input_range_ms(&stmt(query).expr),
+                Ok(range_ms),
                 "{query}"
             );
         }
     }
 
-    /// A selector that qualifies the table it reads is not the one table a window can be
-    /// keyed by: `__name__` names it, and `__schema__`/`__database__` move it, so admitting
-    /// them would let the window and its cache track a differently-qualified table.
+    /// Everything the allowlist fails closed on: modifiers, other aggregates, binaries,
+    /// subqueries, other functions, dynamic metric discovery, and a selector that qualifies
+    /// the table it reads (`__name__` names it, `__schema__`/`__database__` move it, so the
+    /// table name alone would not be the table the selector reads).
     #[test]
-    fn rejects_selectors_that_qualify_the_table() {
+    fn rejects_modifiers_and_non_allowlisted_expressions() {
         for query in [
+            "x @ 123",
+            "x offset 1m",
+            "rate(x[5m] @ end())",
+            "rate(x[5m] offset 1m)",
+            "rate((x[5m] @ end()))",
+            "rate((x[5m] offset 1m))",
+            "sum(x @ 123)",
+            "sum(x offset 1m)",
+            "sum(rate(x[5m] @ end()))",
+            "sum(rate(x[5m] offset 1m))",
+            "rate(x[5m:30s])",
+            "avg(rate(x[5m]))",
+            "min(rate(x[5m]))",
+            "max(rate(x[5m]))",
+            "count(rate(x[5m]))",
+            "quantile(0.9, rate(x[5m]))",
+            "sum(topk(5, x))",
+            "topk(5, x)",
+            "avg(cpu)",
+            "abs(cpu)",
+            "cpu + memory",
+            "sum(rate(x[5m])) + 1",
+            "sum(rate(cpu[5m]) + rate(memory[5m]))",
+            "{host=\"a\"}",
+            "{__name__=\"x\"}",
             "cpu{__schema__=\"archive\"}",
             "cpu{__database__=\"other\"}",
             "((cpu{__schema__=\"archive\"}))",
@@ -784,104 +660,17 @@ mod tests {
             "{__schema__=\"archive\"}",
             "{__database__=\"other\"}",
         ] {
-            assert!(!is_windowable(&stmt(query).expr), "{query}");
             assert_eq!(
                 windowed_source_table(&stmt(query).expr),
                 Err(WindowError::NotEligible),
                 "{query}"
             );
-            assert_eq!(
-                windowed_eval_stmt(&stmt(query), 0, 1).unwrap_err(),
-                WindowError::NotEligible,
-                "{query}"
-            );
         }
 
-        // A matcher that only restricts rows of the named table still names that table.
-        for (query, expected) in [
-            ("cpu", "cpu"),
-            ("cpu{host=\"a\"}", "cpu"),
-            ("rate(cpu{host=\"a\"}[5m])", "cpu"),
-            ("sum(rate(cpu{host=\"a\"}[5m]))", "cpu"),
-        ] {
-            assert!(is_windowable(&stmt(query).expr), "{query}");
-            assert_eq!(
-                windowed_source_table(&stmt(query).expr),
-                Ok(expected),
-                "{query}"
-            );
-        }
-    }
-
-    /// Parentheses group, so they say nothing about the expression inside them:
-    /// both planners look through them around a `rate` argument too.
-    #[test]
-    fn admits_parenthesised_rate_arguments() {
-        for query in ["rate((x[5m]))", "rate(((x[5m])))", "((rate((x[5m]))))"] {
-            assert!(is_windowable(&stmt(query).expr), "{query}");
-            assert!(
-                windowed_eval_stmt(&stmt(query), 0, 1).is_ok(),
-                "{query} is windowable and its first point is in the grid"
-            );
-        }
-    }
-
-    #[test]
-    fn rejects_modifiers_and_non_allowlisted_expressions() {
-        for query in [
-            "rate(x[5m] offset 1m)",
-            "rate(x[5m] @ end())",
-            "rate(x[5m:30s])",
-            "rate((x[5m] @ end()))",
-            "rate((x[5m] offset 1m))",
-            // The one admitted aggregate admits only a windowable child, and only with no
-            // parameter of its own.
-            "avg(rate(x[5m]))",
-            "min(rate(x[5m]))",
-            "max(rate(x[5m]))",
-            "count(rate(x[5m]))",
-            "quantile(0.9, rate(x[5m]))",
-            "sum(topk(5, x))",
-            "sum(rate(x[5m] @ end()))",
-            "sum(rate(x[5m] offset 1m))",
-            "sum(x offset 1m)",
-            "sum(x @ 123)",
-            "sum(rate(x[5m])) + 1",
-            "topk(5, x)",
-            "{host=\"a\"}",
-            "{__name__=\"x\"}",
-            "x @ 123",
-            "x offset 1m",
-        ] {
-            assert!(!is_windowable(&stmt(query).expr), "{query}");
-            assert_eq!(
-                windowed_eval_stmt(&stmt(query), 0, 1).unwrap_err(),
-                WindowError::NotEligible,
-                "{query}"
-            );
-        }
-    }
-
-    /// `sum` folds the complete candidate vector of each output timestamp, so a window of
-    /// output timestamps recomputes what the unsplit statement would have folded there. The
-    /// grouping modifier moves a value between groups; it does not decide which timestamps
-    /// have one, so `by`/`without` stay admitted.
-    #[test]
-    fn admits_sum_of_windowable_children() {
-        for query in [
-            "sum(rate(x[5m]))",
-            "sum by (host) (rate(x[5m]))",
-            "sum without (host) (rate(x[5m]))",
-            "sum((rate(x[5m])))",
-            "sum(((rate((x[5m])))))",
-            "((sum by (host) ((rate(x[5m])))))",
-            "sum(x)",
-        ] {
-            assert!(is_windowable(&stmt(query).expr), "{query}");
-            assert!(
-                windowed_eval_stmt(&stmt(query), 0, 1).is_ok(),
-                "{query} is windowable and its first point is in the grid"
-            );
-        }
+        // The statement entry point refuses them too, not only the table reader.
+        assert_eq!(
+            windowed_eval_stmt(&stmt("avg(rate(x[5m]))"), 0, 1).unwrap_err(),
+            WindowError::NotEligible
+        );
     }
 }

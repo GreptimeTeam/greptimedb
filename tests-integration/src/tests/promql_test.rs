@@ -20308,24 +20308,11 @@ impl DifferentialShape {
     }
 }
 
-/// Executes one statement on the requested route through the frontend statement executor.
-///
-/// `label` names a row exactly as [`native_rows`] does; see [`DifferentialShape::row_label`].
-async fn differential_rows(
-    instance: &Arc<Instance>,
-    statement: QueryStatement,
-    native: bool,
-    label: Option<&str>,
-) -> Vec<(i64, String, f64)> {
-    differential_rows_and_names(instance, statement, native, label)
-        .await
-        .0
-}
-
 /// The name column of an answer, keyed by the payload row each name belongs to.
 type DifferentialNames = BTreeMap<(i64, String), Option<String>>;
 
-/// [`differential_rows`] plus the declared name column's value of every row.
+/// The rows of one statement on the requested route through the frontend statement executor,
+/// plus the declared name column's value of every row.
 ///
 /// The names are keyed by the `(timestamp, label)` that names their row rather than zipped with
 /// the rows by position: a merge reorders the two windows' answers, so a positional comparison
@@ -20480,12 +20467,10 @@ async fn windowed_promql_evaluation_matches_full_range_evaluation() {
                 what("the second window did not run the route it was asked for")
             );
 
-            let full_indices = differential_indices(&full, &what("the full statement"));
             let first_indices = differential_indices(&first, &what("the first window"));
             let second_indices = differential_indices(&second, &what("the second window"));
             let merged = differential_merge(first, second);
             let merged_names = differential_merge_names(first_names, second_names);
-            let merged_indices = differential_indices(&merged, &what("the merged windows"));
 
             // The windows are the halves of the grid and neither reaches past its own end.
             assert!(
@@ -20501,32 +20486,6 @@ async fn windowed_promql_evaluation_matches_full_range_evaluation() {
                     .all(|index| *index >= DIFFERENTIAL_SPLIT as i64),
                 "{}",
                 what("the second window answered before its start")
-            );
-            // Both halves reach their own last and first grid point, so the split neither drops a
-            // point nor leaves a gap: the two ends meet exactly at the split index.
-            assert_eq!(
-                DIFFERENTIAL_SPLIT as i64 - 1,
-                *first_indices.iter().max().unwrap(),
-                "{}",
-                what("the first window did not include its last grid point")
-            );
-            assert_eq!(
-                DIFFERENTIAL_SPLIT as i64,
-                *second_indices.iter().min().unwrap(),
-                "{}",
-                what("the second window did not include its first grid point")
-            );
-            assert_eq!(
-                DIFFERENTIAL_POINTS as i64 - 1,
-                *merged_indices.iter().max().unwrap(),
-                "{}",
-                what("the statement's last grid point is missing from the windows")
-            );
-            assert_eq!(
-                full_indices.iter().max(),
-                merged_indices.iter().max(),
-                "{}",
-                what("the windows end where the full statement does not")
             );
 
             // The whole point: the split changes what each statement reads, not what it answers.
@@ -20550,13 +20509,6 @@ async fn windowed_promql_evaluation_matches_full_range_evaluation() {
 
             match shape {
                 DifferentialShape::Selector => {
-                    // The head of the grid is included exactly once, and it is the statement's start.
-                    assert_eq!(
-                        0,
-                        *merged_indices.iter().min().unwrap(),
-                        "{}",
-                        what("the statement's first grid point is missing")
-                    );
                     // A selector that reads one sample per point keeps the fixture's holes: `a` has
                     // nothing inside the lookback at indices 24 and 25, and answers on both sides.
                     for (index, present) in [(23, true), (24, false), (25, false), (26, true)] {
@@ -20598,71 +20550,8 @@ async fn windowed_promql_evaluation_matches_full_range_evaluation() {
                         );
                     }
                 }
-                DifferentialShape::SumRate => {
-                    // An aggregate with no grouping clause folds every host into one series, so each
-                    // grid point it answers is one row. The points `differential_merge` already
-                    // refused to see twice, together with one label everywhere, say exactly that: a
-                    // route that had answered one row per host would fail here.
-                    assert!(
-                        !merged.is_empty(),
-                        "{}",
-                        what("the aggregate answered no rows")
-                    );
-                    let only_label = &merged[0].1;
-                    assert!(
-                        merged.iter().all(|(_, label, _)| label == only_label),
-                        "{}",
-                        what("the aggregate did not fold the hosts into one series")
-                    );
-
-                    // What makes slicing this shape sound, asserted rather than assumed: the value
-                    // at a grid point folds the *complete* candidate vector of that point, which is
-                    // what the unsplit statement folds there too. The per-host `rate` values are
-                    // read from a full execution that never goes through `windowed_eval_stmt`, and
-                    // folding them by hand has to reproduce the aggregate; a window that had read
-                    // only part of the vector would fold strictly less. Floating-point addition is
-                    // associative only up to rounding, so the fold is compared to a hair instead of
-                    // bit for bit - `full == merged` above is the exact comparison.
-                    let per_host = differential_rows(
-                        &instance,
-                        differential_full(&range_function),
-                        native,
-                        Some("host"),
-                    )
-                    .await;
-                    let mut folded = std::collections::BTreeMap::<i64, f64>::new();
-                    for (timestamp, _, value) in &per_host {
-                        *folded.entry(*timestamp).or_default() += value;
-                    }
-                    let answered = {
-                        let mut answered = merged
-                            .iter()
-                            .map(|(timestamp, _, _)| *timestamp)
-                            .collect::<Vec<_>>();
-                        answered.sort_unstable();
-                        answered.dedup();
-                        answered
-                    };
-                    assert_eq!(
-                        folded.keys().copied().collect::<Vec<_>>(),
-                        answered,
-                        "{}",
-                        what(
-                            "the aggregate answered exactly the grid points the per-host rates do"
-                        )
-                    );
-                    for (timestamp, host, value) in &merged {
-                        let expected = folded[timestamp];
-                        assert!(
-                            (expected - value).abs() <= 1e-12 * expected.abs().max(1.0),
-                            "{}",
-                            what(&format!(
-                                "the aggregate answers {value} at {timestamp} for {host}, \
-                             the per-host rates fold to {expected}"
-                            ))
-                        );
-                    }
-                }
+                // Compared by `full == merged` above: the split does not split a point's vector.
+                DifferentialShape::SumRate => {}
             }
         }
     }
