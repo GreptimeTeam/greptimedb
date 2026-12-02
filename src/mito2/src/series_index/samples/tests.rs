@@ -525,11 +525,65 @@ fn sample_codecs_preserve_bits_and_reject_corruption() {
     for ops in [vec![1, 1], vec![0, 1, 0]] {
         let (id, bytes) = codec::encode_operations(&ops);
         assert_eq!(
-            codec::decode_operations(&bytes, id, ops.len()).unwrap(),
-            ops
+            codec::decode_operations(&bytes, id, ops.len())
+                .unwrap()
+                .values()
+                .as_ref(),
+            ops.as_slice()
         );
     }
 }
+#[test]
+fn constant_operation_arrays_share_buffers() {
+    for operation in [0, 1] {
+        let first = codec::decode_operations(&[operation], 6, 31).unwrap();
+        let second = codec::decode_operations(&[operation], 6, 32).unwrap();
+        assert_eq!(first.values().as_ptr(), second.values().as_ptr());
+        assert_eq!(first.values().as_ref(), &[operation; 31]);
+        let largest = codec::decode_operations(&[operation], 6, MAX_ROWS).unwrap();
+        assert_eq!(largest.len(), MAX_ROWS);
+        assert_eq!(largest.value(MAX_ROWS - 1), operation);
+    }
+    assert!(codec::decode_operations(&[1], 6, 0).is_err());
+    assert!(codec::decode_operations(&[1], 6, MAX_ROWS + 1).is_err());
+    assert!(codec::decode_operations(&[], 6, 1).is_err());
+    assert!(codec::decode_operations(&[0, 2], 7, 2).is_err());
+}
+
+#[tokio::test]
+async fn operation_array_clipping_keeps_row_order() {
+    let store = store();
+    let m = metadata();
+    let format = ColumnarSamplesFormat::default();
+    let rows = [[1, 1, 1, 1, 1], [0, 0, 0, 0, 0], [1, 0, 1, 0, 0]]
+        .into_iter()
+        .enumerate()
+        .flat_map(|(series, ops)| {
+            ops.into_iter()
+                .enumerate()
+                .map(move |(row, operation)| (1, series as u64, row as i64, 1, operation, Some(0)))
+        })
+        .collect::<Vec<Sample>>();
+    let input = batch(&m, &rows, true);
+    let handle = build(&format, &store, m, &[input]).await;
+    let reader = format.reader(store, handle).await.unwrap();
+    let mut clipped = full_request();
+    clipped.start = Some(1);
+    clipped.end = Some(4);
+    let actual = reader
+        .read(clipped)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(
+        collect_rows(&actual),
+        rows.into_iter()
+            .filter(|row| (1..4).contains(&row.2))
+            .collect::<Vec<_>>()
+    );
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn lossless_round_trip_all_units_and_input_batches(#[values(false, true)] direct: bool) {
