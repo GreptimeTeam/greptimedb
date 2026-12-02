@@ -968,6 +968,20 @@ impl<'a> FromSql<'a> for RegprocOid {
 }
 
 #[tokio::test]
+async fn test_extended_query_rejects_multiple_statements() -> Result<()> {
+    let server_port = start_test_server(TlsOption::default()).await?;
+    let client = create_connection_with_given_db(server_port, DEFAULT_SCHEMA_NAME)
+        .await
+        .unwrap();
+    for sql in ["SELECT 1; SELECT 2", "BEGIN; SELECT 1", "COMMIT; SELECT 1"] {
+        let error = client.prepare(sql).await.unwrap_err();
+        assert_eq!(error.code().map(|code| code.code()), Some("42601"), "{sql}");
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_extended_query_regproc_response() -> Result<()> {
     let server_port = start_test_server(TlsOption::default()).await?;
     let client = create_connection_with_given_db(server_port, DEFAULT_SCHEMA_NAME)
@@ -1069,6 +1083,31 @@ async fn test_simple_query_empty_statements() -> Result<()> {
 
     let messages = client.simple_query("SELECT 1").await.unwrap();
     assert_eq!(unwrap_results(&messages), vec!["1"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_simple_query_runs_statements_around_transaction_fixtures() -> Result<()> {
+    let server_port = start_test_server(Default::default()).await?;
+    let client = create_plain_connection(server_port, false).await.unwrap();
+
+    for (query, expected) in [
+        ("BEGIN; SELECT 1; COMMIT", vec!["1"]),
+        ("SELECT 1; BEGIN; SELECT 2; ROLLBACK", vec!["1", "2"]),
+    ] {
+        let messages = client.simple_query(query).await.unwrap();
+        assert_eq!(unwrap_results(&messages), expected, "{query}");
+    }
+
+    // adbc-driver-postgresql 1.10 commits and rolls back with these.
+    for (query, completions) in [("COMMIT; BEGIN TRANSACTION", 2), ("ROLLBACK AND CHAIN", 1)] {
+        let messages = client.simple_query(query).await.unwrap();
+        let count = messages
+            .iter()
+            .filter(|message| matches!(message, SimpleQueryMessage::CommandComplete(_)))
+            .count();
+        assert_eq!(count, completions, "{query}");
+    }
     Ok(())
 }
 
