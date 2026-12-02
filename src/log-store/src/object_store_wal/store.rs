@@ -1414,6 +1414,12 @@ impl LogStore for ObjectStoreLogStore {
         Ok(bound)
     }
 
+    async fn list_upper_bound(&self, node_id: u64, region_id: RegionId) -> Result<Option<EntryId>> {
+        let prefix = NodeWalPrefix::try_new(&self.config.node_prefix(node_id, self.generation))?;
+        let reader = self.node_readers.reader(&prefix)?;
+        Ok(Some(reader.list_upper_bound(region_id).await?))
+    }
+
     async fn read_node(
         &self,
         node_id: u64,

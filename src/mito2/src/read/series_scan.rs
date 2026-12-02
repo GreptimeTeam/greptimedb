@@ -357,10 +357,7 @@ impl SeriesScan {
                 name: Arc::from(output.name.as_str()),
             });
         }
-        if fields.is_empty()
-            || (input.append_mode && !narthex)
-            || input.series_row_selector.is_some()
-        {
+        if fields.is_empty() || input.series_row_selector.is_some() {
             debug!(
                 "Raw series scan preflight rejected scan options: region_id={}, selected_fields={}, append_mode={}, row_selector={}",
                 metadata.region_id,
@@ -838,6 +835,7 @@ impl RegionScanner for SeriesScan {
             metrics,
             preparation.predicates,
             SeriesOrdering::KeyThenTime,
+            self.stream_ctx.input.append_mode,
         )))
     }
 

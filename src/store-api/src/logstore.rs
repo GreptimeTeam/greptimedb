@@ -218,6 +218,20 @@ pub trait LogStore: Send + Sync + 'static + std::fmt::Debug {
         Ok(entry_id)
     }
 
+    /// Lists the WAL of node `node_id`, which shares this log store's storage, without reading
+    /// any object, and returns a bound at or above every entry, of any region, in the listed
+    /// objects; entries in objects written later may not be covered. A WAL that holds no object
+    /// is an error. `region_id` only names the request in errors.
+    ///
+    /// The default returns `None`: the log store cannot list the WAL of another node.
+    async fn list_upper_bound(
+        &self,
+        _node_id: u64,
+        _region_id: RegionId,
+    ) -> Result<Option<EntryId>, Self::Error> {
+        Ok(None)
+    }
+
     /// Streams the entries of `region_id` in `(after, upper]` from the WAL of node `node_id`,
     /// which shares this log store's storage, without writing to that WAL.
     ///
