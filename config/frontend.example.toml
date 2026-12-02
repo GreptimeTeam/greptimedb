@@ -581,7 +581,10 @@ ttl = "90d"
 ## Whether range queries may be served from the cache.
 enable = false
 ## The total memory budget for cached chunks and their annotations.
-max_bytes = "256MiB"
+## Defaults to 1/128 of the host or pod memory limit, with a minimum of 32MiB and a maximum of 8GiB.
+## Uses 32MiB if memory detection is unavailable.
+## @toml2docs:none-default="Auto"
+#+ max_bytes = "256MiB"
 ## The target chunk duration. It is global while the step belongs to the query, so planning
 ## aligns it down to a whole number of the query's steps, at least one: any step is
 ## cacheable, and the actual chunk stays fixed for that step.

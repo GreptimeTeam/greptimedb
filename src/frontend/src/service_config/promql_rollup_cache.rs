@@ -15,9 +15,21 @@
 use std::time::Duration;
 
 use common_base::readable_size::ReadableSize;
+use common_stat::get_total_memory_readable;
 use serde::{Deserialize, Serialize};
 
 use crate::promql_query_cache::{ConfigError, PromqlRollupCacheConfig};
+
+/// The fraction of the host or pod memory limit the cache may hold by default.
+const MEMORY_FRACTION: u64 = 128;
+
+/// The smallest default budget, and the budget a host whose memory cannot be detected
+/// gets.
+const MIN_DEFAULT_BYTES: ReadableSize = ReadableSize::mb(32);
+
+/// The largest default budget, so a host with a lot of memory does not hand one
+/// process-local query cache a share of it that nothing else can use.
+const MAX_DEFAULT_BYTES: ReadableSize = ReadableSize::gb(8);
 
 /// Controls the frontend-local cache of PromQL range-query chunks.
 ///
@@ -45,6 +57,10 @@ pub struct PromqlRollupCacheOptions {
     /// Whether range queries may be served from the cache.
     pub enable: bool,
     /// The total memory budget for cached chunks and their annotations.
+    ///
+    /// It defaults to 1/128 of the host or pod memory limit, at least 32MiB and at
+    /// most 8GiB, and to 32MiB when memory detection is unavailable. An explicit size
+    /// (`max_bytes = "1GiB"`) is used as it is.
     pub max_bytes: ReadableSize,
     /// The target chunk duration. It is global while the step belongs to the query,
     /// so planning aligns it down to a whole number of the query's steps, at least
@@ -70,12 +86,21 @@ impl Default for PromqlRollupCacheOptions {
     fn default() -> Self {
         Self {
             enable: false,
-            max_bytes: ReadableSize::mb(256),
+            max_bytes: default_max_bytes(get_total_memory_readable()),
             chunk: Duration::from_secs(300),
             tail: Duration::from_secs(300),
             ttl: Duration::from_secs(1_800),
         }
     }
+}
+
+/// The budget a host with `memory` usable bytes gets when none is configured.
+fn default_max_bytes(memory: Option<ReadableSize>) -> ReadableSize {
+    memory
+        .map(|size| size / MEMORY_FRACTION)
+        .unwrap_or_default()
+        .max(MIN_DEFAULT_BYTES)
+        .min(MAX_DEFAULT_BYTES)
 }
 
 impl PromqlRollupCacheOptions {
@@ -93,11 +118,47 @@ mod tests {
     fn defaults_are_disabled_and_valid() {
         let options = PromqlRollupCacheOptions::default();
         assert!(!options.enable);
-        assert_eq!(ReadableSize::mb(256), options.max_bytes);
+        assert_eq!(
+            default_max_bytes(get_total_memory_readable()),
+            options.max_bytes
+        );
         assert_eq!(Duration::from_secs(300), options.chunk);
         assert_eq!(Duration::from_secs(300), options.tail);
         assert_eq!(Duration::from_secs(1_800), options.ttl);
         assert!(options.config().is_ok());
+    }
+
+    #[test]
+    fn the_default_budget_follows_the_detected_memory() {
+        for (memory, expected) in [
+            // Nothing detected, and a host too small for the fraction to reach the
+            // floor, both get the floor.
+            (None, ReadableSize::mb(32)),
+            (Some(ReadableSize(0)), ReadableSize::mb(32)),
+            (Some(ReadableSize::gb(1)), ReadableSize::mb(32)),
+            (Some(ReadableSize::gb(8)), ReadableSize::mb(64)),
+            (Some(ReadableSize::gb(32)), ReadableSize::mb(256)),
+            (Some(ReadableSize::gb(64)), ReadableSize::mb(512)),
+            // The cap holds however much memory the host reports.
+            (Some(ReadableSize::gb(1024)), ReadableSize::gb(8)),
+        ] {
+            assert_eq!(default_max_bytes(memory), expected, "memory: {memory:?}");
+        }
+    }
+
+    #[test]
+    fn an_explicit_budget_replaces_the_derived_one() {
+        let options: PromqlRollupCacheOptions = toml::from_str("max_bytes = \"1GiB\"").unwrap();
+        assert_eq!(ReadableSize::gb(1), options.max_bytes);
+        assert_eq!(ReadableSize::gb(1).0, options.config().unwrap().max_bytes());
+
+        // An unset budget is the derived one, so a configuration that only enables the
+        // cache states nothing about memory and still gets a budget.
+        let options: PromqlRollupCacheOptions = toml::from_str("enable = true").unwrap();
+        assert_eq!(
+            default_max_bytes(get_total_memory_readable()),
+            options.max_bytes
+        );
     }
 
     #[test]
