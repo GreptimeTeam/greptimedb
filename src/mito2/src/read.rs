@@ -21,6 +21,7 @@ pub mod flat_dedup;
 pub mod flat_merge;
 pub mod flat_projection;
 pub mod last_row;
+pub(crate) mod piece_cursor;
 pub mod projection;
 pub(crate) mod prune;
 pub(crate) mod pruner;
@@ -37,7 +38,8 @@ pub mod series_scan;
 pub mod stream;
 pub(crate) mod unordered_scan;
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -46,8 +48,9 @@ use arrow_schema::SchemaRef;
 use common_time::Timestamp;
 use datafusion_common::arrow::array::UInt8Array;
 use datatypes::arrow;
-use datatypes::arrow::array::{Array, ArrayRef};
+use datatypes::arrow::array::{Array, ArrayRef, BooleanArray};
 use datatypes::arrow::compute::SortOptions;
+use datatypes::arrow::datatypes::{Field, Schema};
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::arrow::row::{RowConverter, SortField};
 use datatypes::prelude::{ConcreteDataType, DataType, ScalarVector};
@@ -64,13 +67,15 @@ use futures::TryStreamExt;
 use futures::stream::BoxStream;
 use mito_codec::row_converter::{CompositeValues, DensePrimaryKeyCodec, PrimaryKeyCodec};
 use snafu::{OptionExt, ResultExt, ensure};
-use store_api::storage::{ColumnId, SequenceNumber, SequenceRange};
+use store_api::metadata::RegionMetadataRef;
+use store_api::storage::{ColumnId, RegionId, SequenceNumber, SequenceRange};
 
 use crate::error::{
     ComputeArrowSnafu, ComputeVectorSnafu, ConvertVectorSnafu, DecodeSnafu, InvalidBatchSnafu,
     Result,
 };
-use crate::memtable::BoxedRecordBatchIterator;
+use crate::memtable::{BoxedRecordBatchIterator, PieceCursor};
+use crate::read::piece_cursor::{agreed_piece_rows_or_refuse, evaluate_piece_filter};
 use crate::region::options::MergeMode;
 
 pub(crate) fn timestamp_array_to_i64_slice(arr: &ArrayRef) -> &[i64] {
@@ -140,6 +145,87 @@ pub struct Batch {
 struct DensePkCache {
     offsets: Vec<usize>,
     values: Vec<Option<Value>>,
+}
+
+/// Builds the one-row batch of tag values a time-series batch states, holding the columns the
+/// piece expressions reference.
+///
+/// A time-series memtable batch is one series, so the tag values of the whole batch are the
+/// values of that series and one row is enough to decide which piece it belongs to. The values
+/// are extracted from the decoded primary key, which is how the memtable states its tags.
+///
+/// `None` means the piece cannot be decided: a referenced column is missing from the region or
+/// is not part of its primary key, or a value does not convert to the column's type.
+fn piece_probe_batch(
+    metadata: &RegionMetadataRef,
+    slices: &[PieceCursor],
+    pk_values: &CompositeValues,
+) -> Option<RecordBatch> {
+    let mut referenced = HashSet::new();
+    for slice in slices {
+        if let Some(expr) = &slice.expr {
+            expr.collect_column_names(&mut referenced);
+        }
+    }
+
+    let mut fields = Vec::with_capacity(referenced.len());
+    let mut columns = Vec::with_capacity(referenced.len());
+    for column_metadata in &metadata.column_metadatas {
+        let name = &column_metadata.column_schema.name;
+        if !referenced.remove(name) {
+            continue;
+        }
+        let column_id = column_metadata.column_id;
+        let pk_index = metadata.primary_key_index(column_id)?;
+        let value = match pk_values {
+            CompositeValues::Dense(values) => &values.get(pk_index)?.1,
+            CompositeValues::Sparse(values) => values.get_or_null(column_id),
+        };
+        let data_type = &column_metadata.column_schema.data_type;
+        let scalar = value.try_to_scalar_value(data_type).ok()?;
+        let array = Helper::try_from_scalar_value(scalar, 1, Some(data_type))
+            .ok()?
+            .to_arrow_array();
+        fields.push(Field::new(
+            name,
+            data_type.as_arrow_type(),
+            column_metadata.column_schema.is_nullable(),
+        ));
+        columns.push(array);
+    }
+    if !referenced.is_empty() {
+        return None;
+    }
+
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).ok()
+}
+
+/// Which candidate pieces select the rows of one time-series batch.
+enum PieceSelection {
+    /// One flag per candidate piece, in the order the pieces were given.
+    Selected(Vec<bool>),
+    /// The selection cannot be proved; the payload says why.
+    Unresolved(String),
+}
+
+/// The range a time-series memtable batch takes when its piece cannot be resolved: the rows every
+/// candidate piece owes, or the refusal when they disagree on them.
+///
+/// One range for every piece is the region's floor, so bounding the batch by it delivers exactly
+/// the rows the per-piece rule delivers. An empty candidate set bounds nothing, so the batch keeps
+/// the rows above 0.
+fn unresolved_piece_cursor(
+    region_id: RegionId,
+    slices: &[PieceCursor],
+    detail: &str,
+) -> Result<SequenceRange> {
+    let agreed = agreed_piece_rows_or_refuse(
+        region_id,
+        &format!("a time-series memtable batch of region {region_id}"),
+        slices,
+        detail,
+    )?;
+    Ok(agreed.unwrap_or(SequenceRange::Gt { min: 0 }))
 }
 
 impl Batch {
@@ -415,24 +501,168 @@ impl Batch {
 
     /// Filters rows by the given `sequence`. Only preserves rows with sequence less than or equal to `sequence`.
     pub fn filter_by_sequence(&mut self, sequence: Option<SequenceRange>) -> Result<()> {
-        let seq_range = match sequence {
-            None => return Ok(()),
-            Some(seq_range) => {
-                let (Some(first), Some(last)) = (self.first_sequence(), self.last_sequence())
-                else {
-                    return Ok(());
-                };
-                let is_subset = match seq_range {
-                    SequenceRange::Gt { min } => min < first,
-                    SequenceRange::LtEq { max } => max >= last,
-                    SequenceRange::GtLtEq { min, max } => min < first && max >= last,
-                };
-                if is_subset {
-                    return Ok(());
-                }
-                seq_range
+        match sequence {
+            None => Ok(()),
+            Some(seq_range) => self.filter_by_sequence_range(seq_range),
+        }
+    }
+
+    /// Filters rows by the cursor of the piece each row belongs to.
+    ///
+    /// One [`Batch`] of a time-series memtable holds one series, so the tag values of the whole
+    /// batch are the values of that series and the selection is resolved once: the expression of
+    /// each candidate piece is evaluated against them. The rows are then kept one by one, because
+    /// two pieces may select the same series while owing different rows — a row is kept when at
+    /// least one selecting piece still owes it under that piece's own range, which is the same
+    /// rule the SST and bulk memtable reads apply. This replaces the single floor a region-level
+    /// cursor states: that floor is the least advanced piece, so it re-delivers the rows a more
+    /// advanced piece has already consumed.
+    ///
+    /// A piece that names no expression selects every row ([`PieceCursor::expr`]), so its range
+    /// bounds the whole batch rather than one series.
+    ///
+    /// `None` or an empty set applies no filter.
+    pub fn filter_by_creator_slices(
+        &mut self,
+        creator_slices: Option<&[PieceCursor]>,
+        metadata: &RegionMetadataRef,
+        codec: Option<&dyn PrimaryKeyCodec>,
+    ) -> Result<()> {
+        let Some(slices) = creator_slices.filter(|slices| !slices.is_empty()) else {
+            return Ok(());
+        };
+        let region_id = metadata.region_id;
+        let selected = match self.piece_selection(slices, metadata, codec) {
+            PieceSelection::Selected(selected) => selected,
+            PieceSelection::Unresolved(detail) => {
+                return self.filter_by_sequence_range(unresolved_piece_cursor(
+                    region_id, slices, &detail,
+                )?);
             }
         };
+
+        // The rows at least one selecting piece still owes. A piece that selects nothing
+        // contributes no row, so an interval of one piece never widens another's.
+        let seqs = self.sequences.as_arrow();
+        let mut owed: Option<BooleanArray> = None;
+        for (slice, selects) in slices.iter().zip(&selected) {
+            if !*selects {
+                continue;
+            }
+            let rows = slice.rows_owed().filter(seqs).context(ComputeArrowSnafu)?;
+            owed = Some(match owed {
+                None => rows,
+                Some(current) => {
+                    datatypes::arrow::compute::or(&current, &rows).context(ComputeArrowSnafu)?
+                }
+            });
+        }
+        let Some(owed) = owed else {
+            return self.filter_by_sequence_range(unresolved_piece_cursor(
+                region_id,
+                slices,
+                "no candidate piece selects the series of the batch",
+            )?);
+        };
+        if owed.true_count() == self.timestamps.len() {
+            return Ok(());
+        }
+
+        self.filter(&BooleanVector::from(owed))?;
+
+        Ok(())
+    }
+
+    /// Resolves which candidate pieces select the rows of `self`.
+    ///
+    /// A whole-domain piece selects every row without any evaluation; the others are resolved
+    /// from the batch's tag values, which is how a memtable states its primary key.
+    fn piece_selection(
+        &self,
+        slices: &[PieceCursor],
+        metadata: &RegionMetadataRef,
+        codec: Option<&dyn PrimaryKeyCodec>,
+    ) -> PieceSelection {
+        let evaluable = slices.iter().any(|slice| slice.expr.is_some());
+        let probe = if evaluable {
+            let Some(codec) = codec else {
+                return PieceSelection::Unresolved(
+                    "the batch states no primary key codec, so its tag values are unknown"
+                        .to_string(),
+                );
+            };
+            let pk_values = match self.pk_values() {
+                Some(pk_values) => Cow::Borrowed(pk_values),
+                None => match codec.decode(self.primary_key()) {
+                    Ok(pk_values) => Cow::Owned(pk_values),
+                    Err(e) => {
+                        return PieceSelection::Unresolved(format!(
+                            "the primary key of the batch cannot be decoded: {e}"
+                        ));
+                    }
+                },
+            };
+            match piece_probe_batch(metadata, slices, &pk_values) {
+                Some(probe) => Some(probe),
+                None => {
+                    return PieceSelection::Unresolved(
+                        "the probe batch of the series' tag values cannot be built: a piece \
+                         expression references a column that is not part of this region's \
+                         primary key, or a value does not convert to the column's type"
+                            .to_string(),
+                    );
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut selected = Vec::with_capacity(slices.len());
+        for slice in slices {
+            let Some(expr) = &slice.expr else {
+                selected.push(true);
+                continue;
+            };
+            let Some(probe) = &probe else {
+                // A piece that names an expression is always evaluable here.
+                return PieceSelection::Unresolved(
+                    "the probe batch of the series' tag values is missing".to_string(),
+                );
+            };
+            match expr.try_as_physical_expr(probe.schema_ref()) {
+                Ok(filter) => match evaluate_piece_filter(filter.as_ref(), probe) {
+                    Ok(is_selected) => selected.push(is_selected.value(0)),
+                    Err(e) => {
+                        return PieceSelection::Unresolved(format!(
+                            "a piece expression cannot be evaluated: {e}"
+                        ));
+                    }
+                },
+                Err(e) => {
+                    return PieceSelection::Unresolved(format!(
+                        "a piece expression cannot be planned: {e}"
+                    ));
+                }
+            }
+        }
+
+        PieceSelection::Selected(selected)
+    }
+
+    /// Applies `seq_range` to the rows of the batch, skipping the mask when every row already
+    /// satisfies it.
+    fn filter_by_sequence_range(&mut self, seq_range: SequenceRange) -> Result<()> {
+        let (Some(first), Some(last)) = (self.first_sequence(), self.last_sequence()) else {
+            return Ok(());
+        };
+        let is_subset = match seq_range {
+            SequenceRange::Gt { min } => min < first,
+            SequenceRange::LtEq { max } => max >= last,
+            SequenceRange::GtLtEq { min, max } => min < first && max >= last,
+        };
+        if is_subset {
+            return Ok(());
+        }
 
         let seqs = self.sequences.as_arrow();
         let predicate = seq_range.filter(seqs).context(ComputeArrowSnafu)?;
