@@ -327,7 +327,7 @@ impl RegionOpener {
     }
 
     /// Sets whether an opened region leaves its cache preloads to the caller, which starts them
-    /// with [maybe_preload_caches] once it keeps the region.
+    /// with [maybe_preload_caches] once it decides to keep the region.
     pub(crate) fn defer_cache_preload(mut self, defer: bool) -> Self {
         self.defer_cache_preload = defer;
         self

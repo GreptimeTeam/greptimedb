@@ -203,10 +203,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 self.reopen_region_for_takeover(region.clone(), prepared.version)
                     .await
             }
-            Some(_) if handover_has_rows => {
-                self.listener.on_catchup_reopen_begin(region_id).await;
-                self.reopen_region(&region, ReopenFor::Handover).await
-            }
+            Some(_) if handover_has_rows => self.reopen_region(&region, ReopenFor::Handover).await,
             _ => self.reopen_region_if_needed(region.clone()).await,
         };
         let region = match reopened {
@@ -616,6 +613,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         reopen_for: ReopenFor,
     ) -> Result<Arc<MitoRegion>> {
         let region_id = region.region_id;
+        self.listener.on_catchup_reopen_begin(region_id).await;
         // Commits of the old instance wait until the reopened one is registered, so a conflict
         // either fenced the old instance before the check below or happens after it is replaced.
         let manager = region.manifest_ctx.manifest_manager.read().await;
@@ -640,12 +638,19 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             debug_assert!(!region.skip_wal() && !current.version.memtables.has_skip_wal_writes());
             let manifest = reopened_region.manifest_ctx.manifest().await;
             let replay_start = manifest.wal_replay_start(self.file_ref_manager.node_id());
-            if replay_start < current.last_entry_id
-                || matches!(reopen_for, ReopenFor::Takeover(version) if version != manifest.manifest_version)
+            if replay_start < current.last_entry_id {
+                warn!(
+                    "Region {region_id} has rows up to entry {} that its latest manifest, version {}, replays after {replay_start}, refusing to hand it over",
+                    current.last_entry_id, manifest.manifest_version
+                );
+                return error::RegionBusySnafu { region_id }.fail();
+            }
+            if let ReopenFor::Takeover(version) = reopen_for
+                && version != manifest.manifest_version
             {
                 warn!(
-                    "Region {region_id} has rows up to entry {} that its latest manifest, version {}, replays after {replay_start} or that is not the version {reopen_for:?} began from, refusing to hand it over",
-                    current.last_entry_id, manifest.manifest_version
+                    "Region {region_id} has rows and its latest manifest version {} is not the version {version} its takeover began from, refusing to take it over",
+                    manifest.manifest_version
                 );
                 return error::RegionBusySnafu { region_id }.fail();
             }
@@ -713,10 +718,11 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         if installed == version && region.version().memtables.is_empty() {
             return Ok(region);
         }
-        self.listener.on_catchup_reopen_begin(region_id).await;
         let reopened = self
             .reopen_region(&region, ReopenFor::Takeover(version))
             .await?;
+        // Only a reopen without rows gets here at another version: with rows, reopen_region
+        // refuses a version mismatch before it registers the reopened instance.
         if reopened.manifest_ctx.manifest_version().await != version {
             // The reopened instance began its own catchup.
             reopened.manifest_ctx.end_catchup();
@@ -744,9 +750,6 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     region.version_control.current().last_entry_id
                 );
             }
-            self.listener
-                .on_catchup_reopen_begin(region.region_id)
-                .await;
             self.reopen_region(&region, ReopenFor::Catchup).await?
         } else {
             region
@@ -888,10 +891,10 @@ fn check_takeover(
 }
 
 /// The catchup a region is reopened for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ReopenFor {
-    /// A catchup that replays the WAL after the reopen, or that hands over a region whose
-    /// memtable is empty.
+    /// A catchup that replays the WAL after the reopen, or a handover from a source's entry
+    /// whose memtable is empty.
     Catchup,
     /// A handover from the entry its source reported.
     Handover,
