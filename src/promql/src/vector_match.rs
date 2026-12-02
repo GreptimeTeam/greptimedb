@@ -2205,22 +2205,18 @@ impl Results {
                 let mut values = std::mem::take(&mut rows.values);
                 rows.values = order.iter().map(|&row| values[row].take()).collect();
             }
-            let mut start = 0;
-            while start < rows.points.len() {
-                let point = rows.points[start];
-                let end = start + rows.points[start..].partition_point(|&p| p == point);
-                if end - start > 1 {
-                    let mut groups = rows.groups[start..end].to_vec();
-                    groups.sort_unstable();
-                    let within_group = groups.windows(2).any(|pair| pair[0] == pair[1]);
-                    if first.is_none_or(|(first_point, first_within, _)| {
-                        (point, !within_group) < (first_point, !first_within)
-                    }) {
-                        first = Some((point, within_group, key));
-                    }
-                    break;
-                }
-                start = end;
+            let Some(start) = rows.points.windows(2).position(|pair| pair[0] == pair[1]) else {
+                continue;
+            };
+            let point = rows.points[start];
+            let end = start + rows.points[start..].partition_point(|&p| p == point);
+            let mut groups = rows.groups[start..end].to_vec();
+            groups.sort_unstable();
+            let within_group = groups.windows(2).any(|pair| pair[0] == pair[1]);
+            if first.is_none_or(|(first_point, first_within, _)| {
+                (point, !within_group) < (first_point, !first_within)
+            }) {
+                first = Some((point, within_group, key));
             }
         }
         first.map(|(point, within_group, key)| Duplicate {

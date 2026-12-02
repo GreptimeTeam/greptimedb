@@ -394,4 +394,70 @@ fn benches(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches_group, benches);
+fn partitioned_duplicate(points: &[usize], groups: &[usize]) -> Option<(usize, bool)> {
+    let mut start = 0;
+    while start < points.len() {
+        let point = points[start];
+        let end = start + points[start..].partition_point(|&p| p == point);
+        if end - start > 1 {
+            let mut duplicate_groups = groups[start..end].to_vec();
+            duplicate_groups.sort_unstable();
+            return Some((
+                point,
+                duplicate_groups.windows(2).any(|pair| pair[0] == pair[1]),
+            ));
+        }
+        start = end;
+    }
+    None
+}
+
+fn adjacent_duplicate(points: &[usize], groups: &[usize]) -> Option<(usize, bool)> {
+    let start = points.windows(2).position(|pair| pair[0] == pair[1])?;
+    let point = points[start];
+    let end = start + points[start..].partition_point(|&p| p == point);
+    let mut duplicate_groups = groups[start..end].to_vec();
+    duplicate_groups.sort_unstable();
+    Some((
+        point,
+        duplicate_groups.windows(2).any(|pair| pair[0] == pair[1]),
+    ))
+}
+
+fn duplicate_grid_check(c: &mut Criterion) {
+    let mut rng = 41u64;
+    for size in 0..128 {
+        for _ in 0..100 {
+            let mut points = Vec::new();
+            let mut groups = Vec::new();
+            let mut point = 0;
+            for _ in 0..size {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                point += ((rng >> 32) % 5) as usize;
+                points.push(point);
+                groups.push(((rng >> 40) % 7) as usize);
+            }
+            assert_eq!(
+                partitioned_duplicate(&points, &groups),
+                adjacent_duplicate(&points, &groups)
+            );
+        }
+    }
+    let points: Vec<_> = (0..611).collect();
+    let groups = vec![0; points.len()];
+    let mut group = c.benchmark_group("duplicate_grid_check");
+    for (name, check) in [
+        (
+            "partition_point",
+            partitioned_duplicate as fn(&[usize], &[usize]) -> _,
+        ),
+        ("adjacent", adjacent_duplicate),
+    ] {
+        group.bench_function(name, |b| {
+            b.iter(|| check(black_box(&points), black_box(&groups)))
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches_group, benches, duplicate_grid_check);
