@@ -125,6 +125,7 @@ server = [
   "src/common/recordbatch/**",
   "src/common/runtime/**",
   "src/common/session/**",
+  "src/common/sketch/**",
   "src/common/sql/**",
   "src/common/stat/**",
   "src/common/substrait/**",

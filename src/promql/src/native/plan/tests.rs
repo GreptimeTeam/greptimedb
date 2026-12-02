@@ -363,6 +363,31 @@ fn parameterized_topk_validates_scalar_and_grid() {
     );
 }
 
+/// The executor only answers samples here, so a deserialized tree declaring a scalar must not pass.
+#[test]
+fn a_parameterized_histogram_produces_samples() {
+    use crate::histogram_eval::HistogramFunction;
+
+    let out = grid(0, 60_000, 4);
+    let vector = map_over(window_on(input(), None, Arc::clone(&out)));
+    let make = |output| NativeNode {
+        expr: NativeExpr::ParameterizedHistogram {
+            input: Box::new(vector.clone()),
+            op: BoundVectorOp::Histogram(HistogramFunction::Quantile(0.0)),
+            parameters: vec![scalar_on(0.9, Arc::clone(&out))],
+        },
+        output,
+    };
+    assert!(make(vector.output.clone()).validate().is_ok());
+    let error = make(NativeType::Scalar(Arc::clone(&out)))
+        .validate()
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("does not produce samples"),
+        "{error}"
+    );
+}
+
 /// A literal hands over no chunk, so the fold would wait for a `φ` that never arrives.
 #[test]
 fn a_literal_quantile_parameter_is_refused() {

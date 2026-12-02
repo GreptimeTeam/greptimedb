@@ -509,32 +509,6 @@ impl NativeHistogram {
         self
     }
 
-    /// Divides every payload value by `divisor`.
-    ///
-    /// A negative divisor marks the result as a gauge histogram.
-    pub fn divide_by(mut self, divisor: f64) -> Self {
-        self.count /= divisor;
-        self.zero_count /= divisor;
-        self.sum /= divisor;
-        if divisor == 0.0 {
-            self.positive_spans.clear();
-            self.positive_buckets.clear();
-            self.negative_spans.clear();
-            self.negative_buckets.clear();
-        } else {
-            for count in &mut self.positive_buckets {
-                *count /= divisor;
-            }
-            for count in &mut self.negative_buckets {
-                *count /= divisor;
-            }
-        }
-        if divisor < 0.0 {
-            self.reset_hint = CounterResetHint::Gauge;
-        }
-        self
-    }
-
     fn compact(mut self) -> Option<Self> {
         let (spans, buckets) = compact_side(&self.positive_spans, &self.positive_buckets)?;
         self.positive_spans = spans;
@@ -654,7 +628,8 @@ impl NativeHistogram {
     }
 
     /// Estimates the fraction of observations between `lower` and `upper`.
-    pub fn fraction(&self, lower: f64, upper: f64) -> f64 {
+    #[cfg(test)]
+    pub(crate) fn fraction(&self, lower: f64, upper: f64) -> f64 {
         self.fraction_with_info(lower, upper).0
     }
 
