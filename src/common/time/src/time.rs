@@ -15,7 +15,9 @@
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 
-use chrono::{NaiveDateTime, NaiveTime, TimeZone as ChronoTimeZone, Utc};
+use chrono::{
+    DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeZone as ChronoTimeZone, Utc,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::timestamp::TimeUnit;
@@ -115,20 +117,37 @@ impl Time {
     }
 
     fn as_formatted_string(self, pattern: &str, timezone: Option<&Timezone>) -> String {
-        if let Some(time) = self.to_chrono_time() {
-            let date = Utc::now().date_naive();
-            let datetime = NaiveDateTime::new(date, time);
-            match get_timezone(timezone) {
-                Timezone::Offset(offset) => {
-                    format!("{}", offset.from_utc_datetime(&datetime).format(pattern))
-                }
-                Timezone::Named(tz) => {
-                    format!("{}", tz.from_utc_datetime(&datetime).format(pattern))
-                }
-            }
+        if let Some(datetime) =
+            self.to_chrono_datetime_with_timezone_on_date(timezone, Utc::now().date_naive())
+        {
+            format!("{}", datetime.format(pattern))
         } else {
             format!("[Time{}: {}]", self.unit, self.value)
         }
+    }
+
+    /// Converts the [`Time`] to a timezone-aware [`DateTime<FixedOffset>`] on `reference_date`.
+    pub fn to_chrono_datetime_with_timezone_on_date(
+        &self,
+        tz: Option<&Timezone>,
+        reference_date: NaiveDate,
+    ) -> Option<DateTime<FixedOffset>> {
+        let time = self.to_chrono_time()?;
+        let datetime = NaiveDateTime::new(reference_date, time);
+        match get_timezone(tz) {
+            Timezone::Offset(offset) => Some(offset.from_utc_datetime(&datetime)),
+            Timezone::Named(tz) => Some(tz.from_utc_datetime(&datetime).fixed_offset()),
+        }
+    }
+
+    /// Converts the [`Time`] to a [`NaiveTime`] in `tz` on `reference_date`.
+    pub fn to_chrono_time_with_timezone(
+        &self,
+        tz: Option<&Timezone>,
+        reference_date: NaiveDate,
+    ) -> Option<NaiveTime> {
+        self.to_chrono_datetime_with_timezone_on_date(tz, reference_date)
+            .map(|datetime| datetime.time())
     }
 
     /// Cast the [Time] into chrono NaiveDateTime
@@ -420,6 +439,41 @@ mod tests {
             Time::new(1, TimeUnit::Millisecond).to_timezone_aware_string(Some(
                 &Timezone::from_tz_string("Europe/Moscow").unwrap()
             ))
+        );
+    }
+
+    #[test]
+    fn test_to_chrono_time_with_timezone_named_dst() {
+        let ny = Timezone::from_tz_string("America/New_York").unwrap();
+        let noon_utc = Time::new_second(12 * 3600);
+        let standard_date = NaiveDate::from_ymd_opt(2026, 1, 15).unwrap();
+        let dst_date = NaiveDate::from_ymd_opt(2026, 7, 15).unwrap();
+
+        let standard_dt = noon_utc
+            .to_chrono_datetime_with_timezone_on_date(Some(&ny), standard_date)
+            .unwrap();
+        assert_eq!(
+            "07:00:00-0500",
+            standard_dt.format("%H:%M:%S%.f%z").to_string()
+        );
+        assert_eq!(
+            NaiveTime::from_hms_opt(7, 0, 0),
+            noon_utc.to_chrono_time_with_timezone(Some(&ny), standard_date)
+        );
+
+        let dst_dt = noon_utc
+            .to_chrono_datetime_with_timezone_on_date(Some(&ny), dst_date)
+            .unwrap();
+        assert_eq!("08:00:00-0400", dst_dt.format("%H:%M:%S%.f%z").to_string());
+        assert_eq!(
+            NaiveTime::from_hms_opt(8, 0, 0),
+            noon_utc.to_chrono_time_with_timezone(Some(&ny), dst_date)
+        );
+
+        assert!(
+            Time::new_second(-1)
+                .to_chrono_time_with_timezone(Some(&ny), dst_date)
+                .is_none()
         );
     }
 }

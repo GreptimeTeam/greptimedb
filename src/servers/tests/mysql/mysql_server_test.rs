@@ -1205,6 +1205,34 @@ async fn test_mysql_binary_protocol_time_param() -> Result<()> {
     Ok(())
 }
 
+async fn exec_mysql_binary_query_with_timeout(
+    table: TableRef,
+    query: &str,
+) -> (
+    mysql_async::Result<Vec<Row>>,
+    mysql_async::Result<Option<u8>>,
+) {
+    let mut mysql_server = create_mysql_server(table, Default::default()).unwrap();
+    let listening = "127.0.0.1:0".parse::<SocketAddr>().unwrap();
+    mysql_server.start(listening).await.unwrap();
+
+    let server_addr = mysql_server.bind_addr().unwrap();
+    let mut connection = create_connection_default_db_name(server_addr.port(), false)
+        .await
+        .unwrap();
+    let statement = connection.prep(query).await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), connection.exec(statement, ()))
+        .await
+        .expect("binary query execution timed out");
+    let health_check =
+        tokio::time::timeout(Duration::from_secs(5), connection.query_first("SELECT 1"))
+            .await
+            .expect("follow-up health check timed out");
+
+    mysql_server.shutdown().await.unwrap();
+    (result, health_check)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_mysql_time_result_text_and_binary_protocol() -> Result<()> {
     let schema = Arc::new(Schema::new(vec![
@@ -1259,19 +1287,19 @@ async fn test_mysql_time_result_text_and_binary_protocol() -> Result<()> {
             Some("01:02:03"),
             Some("01:02:03.456"),
             Some("01:02:03.456789"),
-            Some("01:02:03.456789"),
+            Some("01:02:03.456789123"),
         ],
         [
             Some("23:59:59"),
             Some("23:59:59.999"),
             Some("23:59:59.999999"),
-            Some("23:59:59.999999"),
+            Some("23:59:59.999999999"),
         ],
         [
             None,
             Some("00:00:00.001"),
             Some("00:00:00.000001"),
-            Some("00:00:00"),
+            Some("00:00:00.000000999"),
         ],
         [Some("01:00:00"), None, None, Some("00:00:00.000001")],
     ];
@@ -1285,12 +1313,7 @@ async fn test_mysql_time_result_text_and_binary_protocol() -> Result<()> {
     }
     assert_eq!(Some(1), health_check.unwrap());
 
-    let (binary_result, health_check) = tokio::time::timeout(
-        Duration::from_secs(5),
-        query_mysql_binary_protocol(table, query),
-    )
-    .await
-    .expect("binary TIME query timed out");
+    let (binary_result, health_check) = exec_mysql_binary_query_with_timeout(table, &query).await;
     let binary_rows = binary_result.unwrap();
     let expected_binary = [
         [
@@ -1407,33 +1430,50 @@ async fn test_mysql_time_session_timezone_text_and_binary() -> Result<()> {
     for (row, expected) in binary_rows.iter().zip(expected_binary) {
         assert_eq!(Some(&expected), row.as_ref(0));
     }
-    assert_eq!(Some(1u8), connection.query_first("SELECT 1").await.unwrap());
+    let health_check: Option<u8> =
+        tokio::time::timeout(Duration::from_secs(5), connection.query_first("SELECT 1"))
+            .await
+            .expect("follow-up health check timed out")
+            .unwrap();
+    assert_eq!(Some(1u8), health_check);
 
     server.shutdown().await.unwrap();
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_mysql_out_of_range_time_fails_closed() -> Result<()> {
-    let cases: [(&str, ConcreteDataType, VectorRef); 3] = [
+async fn test_mysql_out_of_range_time_text_fallback_and_binary_fails_closed() -> Result<()> {
+    let cases: [(&str, ConcreteDataType, VectorRef, i64, &str, &str); 3] = [
         (
             "negative_time",
             ConcreteDataType::time_second_datatype(),
-            Arc::new(TimeSecondVector::from(vec![Some(-1)])),
+            Arc::new(TimeSecondVector::from(vec![Some(-1), Some(3_600)])),
+            -1,
+            "Second",
+            "[TimeSecond: -1]",
         ),
         (
             "overflow_time_second",
             ConcreteDataType::time_second_datatype(),
-            Arc::new(TimeSecondVector::from(vec![Some(86_400)])),
+            Arc::new(TimeSecondVector::from(vec![Some(86_400), Some(3_600)])),
+            86_400,
+            "Second",
+            "[TimeSecond: 86400]",
         ),
         (
             "overflow_time_nanosecond",
             ConcreteDataType::time_nanosecond_datatype(),
-            Arc::new(TimeNanosecondVector::from(vec![Some(i64::MAX)])),
+            Arc::new(TimeNanosecondVector::from(vec![
+                Some(i64::MAX),
+                Some(3_600_000_000_000),
+            ])),
+            i64::MAX,
+            "Nanosecond",
+            "[TimeNanosecond: 9223372036854775807]",
         ),
     ];
 
-    for (table_name, data_type, time_col) in cases {
+    for (table_name, data_type, time_col, raw_value, unit_name, expected_fallback) in cases {
         let schema = Arc::new(Schema::new(vec![
             ColumnSchema::new("id", ConcreteDataType::int32_datatype(), false),
             ColumnSchema::new("t", data_type, true),
@@ -1441,7 +1481,7 @@ async fn test_mysql_out_of_range_time_fails_closed() -> Result<()> {
         let batch = RecordBatch::new(
             schema,
             vec![
-                Arc::new(Int32Vector::from_values([7])) as VectorRef,
+                Arc::new(Int32Vector::from_values([7, 8])) as VectorRef,
                 time_col,
             ],
         )
@@ -1451,20 +1491,45 @@ async fn test_mysql_out_of_range_time_fails_closed() -> Result<()> {
 
         let (text_result, text_health) =
             query_mysql_text_protocol(table.clone(), query.clone()).await;
-        match text_result {
-            Err(mysql_async::Error::Server(error)) => assert_eq!(1210, error.code, "{error}"),
-            other => panic!("expected MySQL server error for {table_name} text, got {other:?}"),
-        }
+        let text_rows = text_result.unwrap();
+        assert_eq!(2, text_rows.len());
+        assert_eq!(
+            vec![
+                Value::from(b"7".to_vec()),
+                Value::from(expected_fallback.as_bytes().to_vec()),
+            ],
+            text_rows[0].values
+        );
+        assert_eq!(
+            vec![
+                Value::from(b"8".to_vec()),
+                Value::from(b"01:00:00".to_vec()),
+            ],
+            text_rows[1].values
+        );
         assert_eq!(Some(1), text_health.unwrap());
 
-        let (binary_result, binary_health) = tokio::time::timeout(
-            Duration::from_secs(5),
-            query_mysql_binary_protocol(table, query),
-        )
-        .await
-        .expect("binary out-of-range TIME query timed out");
+        let (binary_result, binary_health) =
+            exec_mysql_binary_query_with_timeout(table, &query).await;
         match binary_result {
-            Err(mysql_async::Error::Server(error)) => assert_eq!(1210, error.code, "{error}"),
+            Err(mysql_async::Error::Server(error)) => {
+                assert_eq!(1210, error.code, "{error}");
+                assert!(
+                    error.message.contains("outside valid range"),
+                    "expected out-of-range TIME marker, got: {}",
+                    error.message
+                );
+                assert!(
+                    error.message.contains(&raw_value.to_string()),
+                    "expected raw TIME value {raw_value}, got: {}",
+                    error.message
+                );
+                assert!(
+                    error.message.contains(unit_name),
+                    "expected TIME unit {unit_name}, got: {}",
+                    error.message
+                );
+            }
             other => panic!("expected MySQL server error for {table_name} binary, got {other:?}"),
         }
         assert_eq!(Some(1), binary_health.unwrap());
