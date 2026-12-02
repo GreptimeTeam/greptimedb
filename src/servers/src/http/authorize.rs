@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use ::auth::{AuthMethod, UserProviderRef};
+use ::auth::{
+    AuthMethod, DefaultPermissionChecker, METASRV_ADMIN, PermissionCheckerRef, PermissionReq,
+    PermissionResp, UserProviderRef,
+};
 use api::v1::Basic;
 use axum::Json;
 use axum::extract::{Request, State};
@@ -49,11 +52,23 @@ use crate::influxdb::{is_influxdb_request, is_influxdb_v2_request};
 #[derive(Clone)]
 pub struct AuthState {
     user_provider: Option<UserProviderRef>,
+    permission_checker: PermissionCheckerRef,
 }
 
 impl AuthState {
     pub fn new(user_provider: Option<UserProviderRef>) -> Self {
-        Self { user_provider }
+        Self {
+            user_provider,
+            permission_checker: DefaultPermissionChecker::arc(),
+        }
+    }
+
+    /// Uses the registered checker for administration requests.
+    pub fn with_permission_checker(mut self, checker: Option<PermissionCheckerRef>) -> Self {
+        if let Some(checker) = checker {
+            self.permission_checker = checker;
+        }
+        self
     }
 }
 
@@ -216,6 +231,89 @@ pub async fn check_http_auth(
     next: Next,
 ) -> Response {
     match inner_auth(auth_state.user_provider, req).await {
+        Ok(req) => next.run(req).await,
+        Err(resp) => resp,
+    }
+}
+
+/// Authenticates a cluster administration request independently of database access.
+/// No provider preserves the unauthenticated deployment mode.
+pub async fn inner_admin_auth<B>(
+    user_provider: Option<UserProviderRef>,
+    permission_checker: PermissionCheckerRef,
+    mut req: Request<B>,
+) -> std::result::Result<Request<B>, Response> {
+    let Some(provider) = user_provider else {
+        return Ok(req);
+    };
+    let user = if let Some(token) = extract_bearer_token(&req) {
+        // Admin operations have no database target. Never let a caller-selected
+        // catalog change the identity used for cluster administration.
+        provider
+            .authenticate_bearer_token(token, common_catalog::consts::DEFAULT_CATALOG_NAME)
+            .await
+    } else {
+        let (username, password) = match auth_header(&req) {
+            Ok(AuthScheme::Basic(username, password)) => (username, password),
+            Err(err) => return Err(admin_auth_failure(err)),
+        };
+        provider
+            .authenticate(
+                auth::Identity::UserId(&username, None),
+                auth::Password::PlainText(password),
+            )
+            .await
+    }
+    .map_err(admin_auth_failure)?;
+
+    if matches!(
+        permission_checker
+            .check_permission(user.clone(), PermissionReq::Action(METASRV_ADMIN))
+            .map_err(|err| ErrorResponse::from_error(err).into_response())?,
+        PermissionResp::Reject
+    ) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            ErrorResponse::from_error_message(
+                common_error::status_code::StatusCode::PermissionDenied,
+                "Permission denied for metasrv administration".to_string(),
+            ),
+        )
+            .into_response());
+    }
+    let query_ctx = req
+        .extensions()
+        .get::<QueryContext>()
+        .cloned()
+        .unwrap_or_else(|| QueryContextBuilder::default().build());
+    query_ctx.set_current_user(user);
+    req.extensions_mut().insert(query_ctx);
+    Ok(req)
+}
+
+fn admin_auth_failure(err: impl ErrorExt) -> Response {
+    let status = err.status_code();
+    warn!("Admin authentication failed: {}", status.as_ref());
+    crate::metrics::METRIC_AUTH_FAILURE
+        .with_label_values(&[status.as_ref()])
+        .inc();
+    ErrorResponse::from_error(err).into_response()
+}
+
+/// Applies the metasrv policy to matched admin routes, including plugin routes.
+pub async fn check_admin_auth(
+    State(auth_state): State<AuthState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let path = req
+        .extensions()
+        .get::<axum::extract::OriginalUri>()
+        .map_or_else(|| req.uri().path(), |uri| uri.path());
+    if !is_namespace(path, "/admin") {
+        return next.run(req).await;
+    }
+    match inner_admin_auth(auth_state.user_provider, auth_state.permission_checker, req).await {
         Ok(req) => next.run(req).await,
         Err(resp) => resp,
     }
@@ -529,6 +627,138 @@ pub(crate) mod tests {
             let user = auth::userinfo_by_name(Some("reader".to_string()));
             self.authorize(catalog, schema, &user).await?;
             Ok(user)
+        }
+    }
+
+    struct AdminTokenProvider {
+        user: auth::UserInfoRef,
+    }
+
+    #[async_trait::async_trait]
+    impl auth::UserProvider for AdminTokenProvider {
+        fn name(&self) -> &str {
+            "admin-token-test"
+        }
+
+        async fn authenticate(
+            &self,
+            _: auth::Identity<'_>,
+            _: auth::Password<'_>,
+        ) -> auth::error::Result<auth::UserInfoRef> {
+            unreachable!("Bearer requests must not use password authentication")
+        }
+
+        async fn authorize(
+            &self,
+            _: &str,
+            _: &str,
+            _: &auth::UserInfoRef,
+        ) -> auth::error::Result<()> {
+            unreachable!("Cluster administration must not use database authorization")
+        }
+
+        async fn authenticate_bearer_token(
+            &self,
+            token: &str,
+            catalog: &str,
+        ) -> auth::error::Result<auth::UserInfoRef> {
+            assert_eq!(catalog, common_catalog::consts::DEFAULT_CATALOG_NAME);
+            if token == "valid" {
+                Ok(self.user.clone())
+            } else if token == "backend-error" {
+                auth::error::InternalStateSnafu {
+                    msg: "provider unavailable",
+                }
+                .fail()
+            } else {
+                auth::error::UnsupportedAuthMethodSnafu {
+                    method: "invalid test token",
+                }
+                .fail()
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_admin_bearer_identity_and_privileges() {
+        for writable in [false, true] {
+            let option = if writable {
+                "static_user_provider:cmd:user:rw=secret"
+            } else {
+                "static_user_provider:cmd:user:ro=secret"
+            };
+            let user = auth::user_provider_from_option(option)
+                .unwrap()
+                .authenticate(
+                    auth::Identity::UserId("user", None),
+                    auth::Password::PlainText("secret".to_string().into()),
+                )
+                .await
+                .unwrap();
+            for header in [http::header::AUTHORIZATION.as_str(), AUTHORIZATION_HEADER] {
+                for token in ["valid", "invalid", "backend-error"] {
+                    let req = Request::builder()
+                        .uri("/admin/maintenance/enable?db=untrusted")
+                        .header(header, format!("Bearer {token}"))
+                        .header(GreptimeDbName::name(), "untrusted")
+                        .body(())
+                        .unwrap();
+                    let provider: UserProviderRef =
+                        std::sync::Arc::new(AdminTokenProvider { user: user.clone() });
+                    let result =
+                        inner_admin_auth(Some(provider), DefaultPermissionChecker::arc(), req)
+                            .await;
+                    if token == "backend-error" {
+                        assert_eq!(
+                            result.unwrap_err().status(),
+                            StatusCode::INTERNAL_SERVER_ERROR
+                        );
+                    } else if token != "valid" {
+                        assert_eq!(result.unwrap_err().status(), StatusCode::UNAUTHORIZED);
+                    } else if !writable {
+                        assert_eq!(result.unwrap_err().status(), StatusCode::FORBIDDEN);
+                    } else {
+                        let req = result.unwrap();
+                        assert_eq!(
+                            req.extensions()
+                                .get::<QueryContext>()
+                                .unwrap()
+                                .current_user()
+                                .username(),
+                            "user"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_admin_auth_failure_metrics() {
+        use common_error::status_code::StatusCode as ErrorCode;
+
+        let provider =
+            auth::user_provider_from_option("static_user_provider:cmd:user=secret").unwrap();
+        for (header, code) in [
+            ("Basic dXNlcjpiYWQ=", ErrorCode::UserPasswordMismatch),
+            ("Basic YWJj", ErrorCode::InvalidAuthHeader),
+            ("Bearer invalid", ErrorCode::UserPasswordMismatch),
+        ] {
+            let counter = crate::metrics::METRIC_AUTH_FAILURE.with_label_values(&[code.as_ref()]);
+            let before = counter.get();
+            let request = Request::builder()
+                .header(http::header::AUTHORIZATION, header)
+                .body(())
+                .unwrap();
+            let response = inner_admin_auth(
+                Some(provider.clone()),
+                DefaultPermissionChecker::arc(),
+                request,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert!(counter.get() > before, "missing auth failure for {code:?}");
         }
     }
 

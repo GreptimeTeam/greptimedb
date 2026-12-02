@@ -28,7 +28,9 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use axum::{Router as AxumRouter, routing};
+use auth::{DefaultPermissionChecker, PermissionCheckerRef, UserProviderRef};
+use axum::{Router as AxumRouter, middleware, routing};
+use servers::http::authorize::{AuthState, check_admin_auth, inner_admin_auth};
 use tonic::body::Body;
 use tonic::codegen::{BoxFuture, Service, http};
 use tonic::server::NamedService;
@@ -95,7 +97,14 @@ pub fn make_admin_service(metasrv: Arc<Metasrv>) -> Admin {
     );
     let router = Router::nest("/admin", router);
 
-    Admin::new(router)
+    Admin {
+        router: Arc::new(router),
+        user_provider: metasrv.plugins().get::<UserProviderRef>(),
+        permission_checker: metasrv
+            .plugins()
+            .get::<PermissionCheckerRef>()
+            .unwrap_or_else(DefaultPermissionChecker::arc),
+    }
 }
 
 #[async_trait::async_trait]
@@ -114,12 +123,16 @@ where
     Self: Send,
 {
     router: Arc<Router>,
+    user_provider: Option<UserProviderRef>,
+    permission_checker: PermissionCheckerRef,
 }
 
 impl Admin {
     pub fn new(router: Router) -> Self {
         Self {
             router: Arc::new(router),
+            user_provider: None,
+            permission_checker: DefaultPermissionChecker::arc(),
         }
     }
 }
@@ -139,18 +152,32 @@ impl Service<http::Request<Body>> for Admin {
 
     fn call(&mut self, req: http::Request<Body>) -> Self::Future {
         let router = self.router.clone();
-        let query_params = req
-            .uri()
-            .query()
-            .map(|q| {
-                url::form_urlencoded::parse(q.as_bytes())
-                    .into_owned()
-                    .collect()
-            })
-            .unwrap_or_default();
-        let path = req.uri().path().to_owned();
-        let method = req.method().clone();
-        Box::pin(async move { router.call(&path, method, query_params).await })
+        let user_provider = self.user_provider.clone();
+        let permission_checker = self.permission_checker.clone();
+        Box::pin(async move {
+            if !router.handlers.contains_key(req.uri().path()) {
+                return Ok(http::Response::builder()
+                    .status(http::StatusCode::NOT_FOUND)
+                    .body(Body::empty())
+                    .unwrap());
+            }
+            let req = match inner_admin_auth(user_provider, permission_checker, req).await {
+                Ok(req) => req,
+                Err(resp) => return Ok(resp.map(Body::new)),
+            };
+            let query_params = req
+                .uri()
+                .query()
+                .map(|q| {
+                    url::form_urlencoded::parse(q.as_bytes())
+                        .into_owned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            router
+                .call(req.uri().path(), req.method().clone(), query_params)
+                .await
+        })
     }
 }
 
@@ -232,6 +259,13 @@ fn check_path(path: &str) {
 
 /// Expose admin HTTP endpoints as an Axum router for the main HTTP server.
 pub fn admin_axum_router(metasrv: Arc<Metasrv>) -> AxumRouter {
+    let auth_state = AuthState::new(metasrv.plugins().get::<UserProviderRef>())
+        .with_permission_checker(metasrv.plugins().get::<PermissionCheckerRef>());
+    builtin_admin_router(metasrv)
+        .route_layer(middleware::from_fn_with_state(auth_state, check_admin_auth))
+}
+
+pub(crate) fn builtin_admin_router(metasrv: Arc<Metasrv>) -> AxumRouter {
     let node_lease_handler = NodeLeaseHandler {
         meta_peer_client: metasrv.meta_peer_client().clone(),
     };
@@ -677,6 +711,177 @@ mod axum_admin_tests {
     use crate::metasrv::MetasrvOptions;
     use crate::metasrv::builder::MetasrvBuilder;
     use crate::service::admin::sequencer::NextTableIdResponse;
+
+    struct RejectAdminChecker {
+        error: Option<StatusCode>,
+    }
+
+    impl auth::PermissionChecker for RejectAdminChecker {
+        fn check_permission(
+            &self,
+            _: auth::UserInfoRef,
+            req: auth::PermissionReq,
+        ) -> auth::error::Result<auth::PermissionResp> {
+            assert!(matches!(
+                req,
+                auth::PermissionReq::Action(auth::METASRV_ADMIN)
+            ));
+            match self.error {
+                None => Ok(auth::PermissionResp::Reject),
+                Some(StatusCode::FORBIDDEN) => auth::error::PermissionDeniedSnafu.fail(),
+                Some(StatusCode::INTERNAL_SERVER_ERROR) => auth::error::InternalStateSnafu {
+                    msg: "checker unavailable",
+                }
+                .fail(),
+                Some(other) => panic!("unexpected test status {other}"),
+            }
+        }
+
+        fn check_permission_with_table_targets(
+            &self,
+            _: auth::UserInfoRef,
+            _: auth::PermissionReq,
+            _: auth::PermissionTableTargets,
+            _: Option<&str>,
+        ) -> auth::error::Result<auth::PermissionResp> {
+            panic!("Cluster administration has no table targets")
+        }
+    }
+
+    #[tokio::test]
+    async fn test_admin_auth_on_both_listeners() {
+        for configured in [false, true] {
+            for (legacy, checker_mode) in [
+                (false, 0),
+                (true, 0),
+                (false, 1),
+                (true, 1),
+                (false, 2),
+                (true, 2),
+                (false, 3),
+                (true, 3),
+            ] {
+                let plugins = common_base::Plugins::new();
+                if configured {
+                    plugins.insert::<UserProviderRef>(auth::user_provider_from_option(
+                        "static_user_provider:cmd:root=secret,reader:ro=secret,writer:rw=secret,ingest:wo=secret",
+                    ).unwrap());
+                }
+                if checker_mode != 0 {
+                    plugins.insert::<PermissionCheckerRef>(Arc::new(RejectAdminChecker {
+                        error: match checker_mode {
+                            2 => Some(StatusCode::FORBIDDEN),
+                            3 => Some(StatusCode::INTERNAL_SERVER_ERROR),
+                            _ => None,
+                        },
+                    }));
+                } else if configured {
+                    plugins.insert::<PermissionCheckerRef>(DefaultPermissionChecker::arc());
+                }
+                let metasrv = Arc::new(
+                    MetasrvBuilder::new()
+                        .options(MetasrvOptions::default())
+                        .kv_backend(Arc::new(MemoryKvBackend::new()))
+                        .plugins(plugins)
+                        .build()
+                        .await
+                        .unwrap(),
+                );
+                let expected_status = |status| match (configured, checker_mode, status) {
+                    (false, _, _) => StatusCode::OK,
+                    (_, _, StatusCode::UNAUTHORIZED) => StatusCode::UNAUTHORIZED,
+                    (_, 0, _) => status,
+                    (_, 3, _) => StatusCode::INTERNAL_SERVER_ERROR,
+                    _ => StatusCode::FORBIDDEN,
+                };
+                for (header, authenticated_status) in [
+                    (None, StatusCode::UNAUTHORIZED),
+                    (Some("Basic cm9vdDpiYWQ="), StatusCode::UNAUTHORIZED),
+                    (Some("Basic cmVhZGVyOnNlY3JldA=="), StatusCode::FORBIDDEN),
+                    (Some("Basic d3JpdGVyOnNlY3JldA=="), StatusCode::OK),
+                    (Some("Basic aW5nZXN0OnNlY3JldA=="), StatusCode::OK),
+                    (Some("Basic cm9vdDpzZWNyZXQ="), StatusCode::OK),
+                ] {
+                    metasrv
+                        .runtime_switch_manager()
+                        .unset_maintenance_mode()
+                        .await
+                        .unwrap();
+                    let mut request = Request::builder()
+                        .method(Method::POST)
+                        .uri("/admin/maintenance/enable");
+                    if let Some(header) = header {
+                        request = request.header("Authorization", header);
+                    }
+                    let status = if legacy {
+                        make_admin_service(metasrv.clone())
+                            .oneshot(request.body(tonic::body::Body::empty()).unwrap())
+                            .await
+                            .unwrap()
+                            .status()
+                    } else {
+                        admin_axum_router(metasrv.clone())
+                            .oneshot(request.body(Body::empty()).unwrap())
+                            .await
+                            .unwrap()
+                            .status()
+                    };
+                    let expected = expected_status(authenticated_status);
+                    assert_eq!(status, expected, "configured={configured}, legacy={legacy}");
+                    assert_eq!(
+                        metasrv
+                            .runtime_switch_manager()
+                            .maintenance_mode()
+                            .await
+                            .unwrap(),
+                        expected == StatusCode::OK,
+                    );
+                }
+                let unknown = Request::builder().uri("/admin/unknown");
+                let status = if legacy {
+                    make_admin_service(metasrv.clone())
+                        .oneshot(unknown.body(tonic::body::Body::empty()).unwrap())
+                        .await
+                        .unwrap()
+                        .status()
+                } else {
+                    admin_axum_router(metasrv.clone())
+                        .oneshot(unknown.body(Body::empty()).unwrap())
+                        .await
+                        .unwrap()
+                        .status()
+                };
+                assert_eq!(status, StatusCode::NOT_FOUND);
+                if configured {
+                    // Health is not an implicit exception to the admin policy.
+                    for (header, expected) in [
+                        (None, StatusCode::UNAUTHORIZED),
+                        (Some("Basic cmVhZGVyOnNlY3JldA=="), StatusCode::FORBIDDEN),
+                        (Some("Basic d3JpdGVyOnNlY3JldA=="), StatusCode::OK),
+                    ] {
+                        let mut request = Request::builder().uri("/admin/health");
+                        if let Some(header) = header {
+                            request = request.header("Authorization", header);
+                        }
+                        let status = if legacy {
+                            make_admin_service(metasrv.clone())
+                                .oneshot(request.body(tonic::body::Body::empty()).unwrap())
+                                .await
+                                .unwrap()
+                                .status()
+                        } else {
+                            admin_axum_router(metasrv.clone())
+                                .oneshot(request.body(Body::empty()).unwrap())
+                                .await
+                                .unwrap()
+                                .status()
+                        };
+                        assert_eq!(status, expected_status(expected));
+                    }
+                }
+            }
+        }
+    }
 
     async fn setup_axum_app() -> AxumRouter {
         let kv_backend = Arc::new(MemoryKvBackend::new());
