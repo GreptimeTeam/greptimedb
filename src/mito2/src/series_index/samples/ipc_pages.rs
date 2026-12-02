@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bytes::Bytes;
+use datafusion::execution::memory_pool::MemoryReservation;
 use datatypes::arrow::array::{
     Array, ArrayRef, BinaryArray, BinaryBuilder, DictionaryArray, RecordBatch, RecordBatchOptions,
     UInt32Array, UInt64Array,
@@ -40,13 +41,17 @@ use crate::metrics::ColumnarReadMetrics;
 use crate::series_index::format::{SamplesBatch, SamplesReadRequest};
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::samples::metadata::{self, Bounds, Group, PageReference};
-use crate::series_index::samples::{Manifest, MetricSeriesId, codec, invalid, require};
+use crate::series_index::samples::reader::reserve_scan;
+use crate::series_index::samples::{
+    MAX_KEY_BYTES, Manifest, MetricSeriesId, codec, invalid, require,
+};
 
 pub(super) const PAGE_ROWS: usize = 1024;
 const KEY_BYTES: usize = 64 * 1024;
 const KEY_COUNT: usize = 128;
-const MAX_KEY_BYTES: usize = 16 * 1024 * 1024;
-const MAX_SAMPLE_BYTES: usize = 64 * 1024 * 1024;
+const TARGET_SAMPLE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SAMPLE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_KEY_AREA_BYTES: usize = 64 * 1024 * 1024;
 
 fn failure(error: impl std::fmt::Display) -> crate::error::Error {
     invalid(format!("sample IPC: {error}"))
@@ -109,6 +114,8 @@ pub(super) struct Encoder {
     stored: Vec<u8>,
     key_area: Vec<u8>,
     previous_key: Vec<u8>,
+    #[cfg(test)]
+    pub(crate) sample_bytes_limit: usize,
 }
 
 pub(super) struct EncodedPage {
@@ -130,6 +137,8 @@ impl Encoder {
             stored: Vec::new(),
             key_area: Vec::new(),
             previous_key: Vec::new(),
+            #[cfg(test)]
+            sample_bytes_limit: MAX_SAMPLE_BYTES,
         })
     }
 
@@ -138,16 +147,17 @@ impl Encoder {
         let average = batch
             .get_array_memory_size()
             .div_ceil(batch.num_rows().max(1));
-        PAGE_ROWS.min((MAX_SAMPLE_BYTES / 4 / average.max(1)).max(1))
+        PAGE_ROWS.min((TARGET_SAMPLE_BYTES / average.max(1)).max(1))
     }
 
+    /// Returns `None` when the page needs a smaller row slice.
     pub(super) fn encode(
         &mut self,
         samples: &RecordBatch,
         keys: &dyn Array,
         first: usize,
         start: u64,
-    ) -> Result<EncodedPage> {
+    ) -> Result<Option<EncodedPage>> {
         let dictionary = keys.as_any().downcast_ref::<DictionaryArray<UInt32Type>>();
         let binary = if let Some(dictionary) = dictionary {
             dictionary.values().as_any().downcast_ref::<BinaryArray>()
@@ -184,9 +194,6 @@ impl Encoder {
             self.previous_key.as_slice() <= keys_in_page[0].0,
             "unsorted IPC page boundary",
         )?;
-        self.previous_key.clear();
-        self.previous_key
-            .extend_from_slice(keys_in_page.last().unwrap().0);
         let (dictionaries, data) = IpcDataGenerator::default()
             .encode(
                 samples,
@@ -199,10 +206,13 @@ impl Encoder {
         let metadata_len = data.ipc_message.len();
         let body_offset = 8 + metadata_len.next_multiple_of(8);
         let size = body_offset + data.arrow_data.len();
-        require(
-            size <= MAX_SAMPLE_BYTES,
-            "IPC sample page exceeds byte limit",
-        )?;
+        #[cfg(not(test))]
+        let sample_bytes_limit = MAX_SAMPLE_BYTES;
+        #[cfg(test)]
+        let sample_bytes_limit = self.sample_bytes_limit;
+        if size > sample_bytes_limit {
+            return Ok(None);
+        }
         let payload_end = start + size as u64;
         self.key_area.clear();
         let mut chunks = Vec::new();
@@ -238,10 +248,9 @@ impl Encoder {
                 stored: self.stored.len() as u32,
                 decoded: self.raw.len() as u32,
             });
-            require(
-                self.key_area.len() + self.stored.len() <= MAX_SAMPLE_BYTES,
-                "IPC page key area exceeds byte limit",
-            )?;
+            if self.key_area.len() + self.stored.len() > MAX_KEY_AREA_BYTES {
+                return Ok(None);
+            }
             self.key_area.extend_from_slice(&self.stored);
         }
         let key_end = payload_end + self.key_area.len() as u64;
@@ -280,7 +289,10 @@ impl Encoder {
             min,
             max,
         };
-        Ok(EncodedPage {
+        self.previous_key.clear();
+        self.previous_key
+            .extend_from_slice(keys_in_page.last().unwrap().0);
+        Ok(Some(EncodedPage {
             sample: data,
             key_area: std::mem::take(&mut self.key_area),
             directory: bytes.to_vec(),
@@ -294,7 +306,7 @@ impl Encoder {
                 key_end,
                 logical_key_end: key_end,
             },
-        })
+        }))
     }
     pub(super) fn recycle_key_area(&mut self, bytes: Vec<u8>) {
         self.key_area = bytes;
@@ -327,7 +339,6 @@ struct ReadChunk {
 
 #[derive(Default)]
 pub(super) struct Decoder {
-    raw: Vec<u8>,
     zstd: Option<zstd::bulk::Decompressor<'static>>,
     directory: codec::PayloadDecoder,
 }
@@ -346,6 +357,7 @@ impl Decoder {
         disk_schema: SchemaRef,
         page_schema: Option<&SchemaRef>,
         metrics: &mut ColumnarReadMetrics,
+        reservation: Option<&MemoryReservation>,
     ) -> Result<Vec<SamplesBatch>> {
         let directory_started = Instant::now();
         let reference = &group.root.payload;
@@ -359,8 +371,8 @@ impl Decoder {
             group.payload_end
         };
         let full_scan = ids.is_none() && request.table_id.is_none();
-        // Cap extra key bytes independently of the full-scan window. For V6,
-        // coalesce a small group if several selected IDs would use its chunks.
+        // Cap extra key bytes independently of the full-scan window. Coalesce a small
+        // group if several selected IDs would use its chunks.
         let selected_group = needs_samples
             && group.key_end - group.payload_end <= 32 * 1024
             && (ids.is_some_and(|ids| ids.len() == 1)
@@ -377,6 +389,12 @@ impl Decoder {
                 .is_some_and(|size| size <= MAX_COALESCED_GROUP);
         let whole = whole || prefetched.is_some();
         let window_start = if whole { start } else { reference.offset };
+        let window_bytes = if prefetched.is_none() {
+            (end - window_start) as usize
+        } else {
+            0
+        };
+        reserve_scan(reservation, window_bytes + reference.decoded as usize)?;
         let window = if let Some(bytes) = prefetched {
             bytes
         } else {
@@ -408,6 +426,12 @@ impl Decoder {
                 && chunk_count > 0
                 && index.len() == 4 + run_count * 14 + chunk_count * 18,
             "invalid IPC directory length",
+        )?;
+        // One group reservation covers run bookkeeping, row indices and array headers.
+        reserve_scan(
+            reservation,
+            run_count * (256 + projection.len() * 128)
+                + group.rows.min(u16::MAX.into()) as usize * 32,
         )?;
         let (runs, _) = index[4..4 + run_count * 14].as_chunks::<14>();
         let id_at = |entry: &[u8; 14]| MetricSeriesId {
@@ -464,6 +488,7 @@ impl Decoder {
             && selected.len() == run_count
             && group.key_end - start <= MAX_COALESCED_GROUP
         {
+            reserve_scan(reservation, (group.key_end - start) as usize)?;
             let started = Instant::now();
             let bytes = reader
                 .read(start..group.key_end)
@@ -494,6 +519,10 @@ impl Decoder {
                 len <= MAX_SAMPLE_BYTES as u64,
                 "IPC sample page exceeds byte limit",
             )?;
+            // Arrow can retain the input and copy its columns for a scattered projection.
+            let copies =
+                usize::from(payload_window.is_none()) + 1 + usize::from(page_schema.is_some());
+            reserve_scan(reservation, len as usize * copies)?;
             let sample_started = Instant::now();
             let payload = if let Some(bytes) = payload_window {
                 bytes.slice(..len as usize)
@@ -592,6 +621,26 @@ impl Decoder {
             position = next;
         }
         require(position == selected.len(), "missing IPC key chunk")?;
+        let decoded_keys: usize = chunks.iter().map(|chunk| chunk.decoded).sum();
+        let largest_key_frame = chunks.iter().map(|chunk| chunk.decoded).max().unwrap_or(0);
+        let key_window_bytes = if payload_window.is_none() {
+            chunks
+                .iter()
+                .map(|chunk| (chunk.range.end - chunk.range.start) as usize)
+                .max()
+                .unwrap_or(0)
+                .max((group.key_end - group.payload_end).min(MAX_COALESCED_GROUP) as usize)
+        } else {
+            0
+        };
+        // Decoded frames can back returned keys. A separate frame-sized allowance covers
+        // scratch, and dictionary output can briefly retain the building and final buffers.
+        let key_copies = if page_batches { 3 } else { 1 };
+        reserve_scan(
+            reservation,
+            2 * key_window_bytes + largest_key_frame + decoded_keys * key_copies,
+        )?;
+        let mut raw = Vec::new();
         let mut key_window = Bytes::new();
         let mut key_range = 0..0;
         for (index, chunk) in chunks.iter().enumerate() {
@@ -637,22 +686,22 @@ impl Decoder {
             if self.zstd.is_none() {
                 self.zstd = Some(zstd::bulk::Decompressor::new().map_err(failure)?);
             }
-            self.raw.clear();
-            self.raw.reserve(decoded);
+            raw.clear();
+            raw.reserve_exact(decoded);
             self.zstd
                 .as_mut()
                 .unwrap()
-                .decompress_to_buffer(&stored, &mut self.raw)
+                .decompress_to_buffer(&stored, &mut raw)
                 .map_err(failure)?;
             metrics.add_elapsed("columnar_key_page_decode", key_decode_started.elapsed());
             require(
-                self.raw.len() == decoded,
+                raw.len() == decoded,
                 "IPC key chunk decoded length mismatch",
             )?;
             // A lone selection should not pin an entire decoded key chunk.
-            let shared = (!page_batches && rows.len() > 1)
-                .then(|| Bytes::from(std::mem::take(&mut self.raw)));
-            let raw = shared.as_deref().unwrap_or(&self.raw);
+            let shared =
+                (!page_batches && rows.len() > 1).then(|| Bytes::from(std::mem::take(&mut raw)));
+            let raw = shared.as_deref().unwrap_or(&raw);
             let output_started = Instant::now();
             let mut cursor = 0;
             let mut slot = first;

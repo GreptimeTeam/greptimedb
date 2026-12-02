@@ -2785,8 +2785,11 @@ async fn narthex_prepared_discovery_empty_projection_skips_payload() {
 /// Native histogram fields round-trip through an artifact. A block ends before its histogram
 /// chunk would outgrow the chunk limit, and the stored chunk is only readable as the field type
 /// the manifest records.
+#[rstest::rstest]
+#[case::series_blocks(false)]
+#[case::ipc_retry(true)]
 #[tokio::test]
-async fn native_histogram_fields_round_trip_and_split_by_chunk_limit() {
+async fn native_histogram_fields_round_trip_and_split_by_chunk_limit(#[case] ipc_pages: bool) {
     use datatypes::arrow::compute::concat;
 
     use super::histogram::tests::{TestHistogram, fixture, histogram_array};
@@ -2851,6 +2854,71 @@ async fn native_histogram_fields_round_trip_and_split_by_chunk_limit() {
         ],
     )
     .unwrap();
+    if ipc_pages {
+        let store = store();
+        let format = ColumnarSamplesFormat {
+            ipc_pages: true,
+            ..Default::default()
+        };
+        let file_id = FileId::random();
+        let prefix = location::narthex_file_dir(REGION_DIR, file_id);
+        let mut writer = writer::SamplesWriter::new(
+            format.clone(),
+            m.clone(),
+            store.clone(),
+            &prefix,
+            file_id,
+            file_id,
+        )
+        .unwrap();
+        // The first attempt crosses the series boundary and exceeds the cap.
+        // Each individual row fits, so nothing should be lost during retry.
+        writer.set_ipc_sample_bytes_limit(256 * 1024);
+        writer.write(&input).await.unwrap();
+        let artifact = Box::new(writer).finish().await.unwrap();
+        let handle = samples_handle(
+            RegionFileId::new(m.region_id, file_id),
+            artifact
+                .objects
+                .iter()
+                .map(NarthexSamplePartMeta::try_from)
+                .collect::<Result<_>>()
+                .unwrap(),
+        );
+        let bytes = store
+            .read(&sample_part_path(&handle, 0))
+            .await
+            .unwrap()
+            .to_vec();
+        assert!(part_groups(&bytes).len() > 1);
+        let batches = format
+            .reader(store, handle)
+            .await
+            .unwrap()
+            .read(request(&["field_0", "ts"]))
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let decoded = concat(
+            &batches
+                .iter()
+                .map(|batch| batch.column(0).as_ref())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert_eq!(&values, &decoded);
+        let decoded_time = concat(
+            &batches
+                .iter()
+                .map(|batch| batch.column(1).as_ref())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert_eq!(input.column_by_name("ts").unwrap(), &decoded_time);
+        return;
+    }
+
     let mut bulk = super::writer::SamplesWriter::memory(m.clone(), Default::default()).unwrap();
     bulk.push_memory(&input).unwrap();
     let encoded = bulk.finish_memory().unwrap();

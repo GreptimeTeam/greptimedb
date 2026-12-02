@@ -679,18 +679,26 @@ pub(crate) fn validate_proto_value(
 
 /// Oneshot output result sender.
 #[derive(Debug)]
-pub struct OutputTx(Sender<Result<AffectedRows>>);
+pub struct OutputTx {
+    sender: Sender<Result<AffectedRows>>,
+    acknowledged_rows: Option<usize>,
+}
 
 impl OutputTx {
     /// Creates a new output sender.
     pub(crate) fn new(sender: Sender<Result<AffectedRows>>) -> OutputTx {
-        OutputTx(sender)
+        OutputTx {
+            sender,
+            acknowledged_rows: None,
+        }
     }
 
     /// Sends the `result`.
     pub(crate) fn send(self, result: Result<AffectedRows>) {
         // Ignores send result.
-        let _ = self.0.send(result);
+        let _ = self
+            .sender
+            .send(result.map(|rows| self.acknowledged_rows.unwrap_or(rows)));
     }
 }
 
@@ -707,6 +715,13 @@ impl OptionOutputTx {
     /// Creates an empty sender.
     pub(crate) fn none() -> OptionOutputTx {
         OptionOutputTx(None)
+    }
+
+    /// Keeps write attribution aligned with the input when rows are dropped at admission.
+    pub(crate) fn acknowledge_input_rows(&mut self, rows: usize) {
+        if let Some(sender) = &mut self.0 {
+            sender.acknowledged_rows = Some(rows);
+        }
     }
 
     /// Sends the `result` and consumes the inner sender.

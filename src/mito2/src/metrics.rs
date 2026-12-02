@@ -122,6 +122,12 @@ lazy_static! {
             exponential_buckets(0.01, 10.0, 6).unwrap(),
         )
         .unwrap();
+    /// Rows dropped at Narthex write admission because the encoded key exceeds the limit.
+    pub static ref NARTHEX_OVERSIZED_KEY_ROWS_TOTAL: IntCounter = register_int_counter!(
+        "greptime_mito_narthex_oversized_key_rows_total",
+        "Rows dropped at Narthex write admission due to oversized keys"
+    )
+    .unwrap();
     /// Counter of rows to write.
     pub static ref WRITE_ROWS_TOTAL: IntCounterVec = register_int_counter_vec!(
         "greptime_mito_write_rows_total",

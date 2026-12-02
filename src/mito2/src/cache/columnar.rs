@@ -210,6 +210,12 @@ impl ObjectReader {
         })
     }
 
+    /// Enables refill on a miss for payload reads.
+    pub(crate) fn with_refill(mut self) -> Self {
+        self.refill_on_read = true;
+        self
+    }
+
     fn queue_refill(&self) {
         if let (Some(refill), Some((disk, key))) = (&self.refill, &self.local)
             && !refill
@@ -271,14 +277,13 @@ pub(crate) struct PartArea {
 
 impl PartArea {
     pub(crate) fn new(
-        mut reader: ObjectReader,
+        reader: ObjectReader,
         cache: Option<MetadataCache>,
         part: MetadataPart,
         bounds: std::ops::Range<u64>,
     ) -> Self {
-        reader.refill_on_read = true;
         Self {
-            reader,
+            reader: reader.with_refill(),
             cache,
             part,
             bounds,

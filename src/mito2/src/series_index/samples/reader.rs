@@ -439,6 +439,9 @@ impl SamplesFormatReader for SamplesReader {
                 if empty { return; }
                 let samples = samples_meta(&handle)?;
                 let mut decoder = ipc_pages::Decoder::default();
+                let consumer = |name| {
+                    request.memory_pool.as_ref().map(|pool| MemoryConsumer::new(name).register(pool))
+                };
                 let mut metrics = ColumnarReadMetrics::default();
                 for part in &manifest.files {
                     let bounds = Bounds { first: part.first, last: part.last, min: part.min_timestamp, max: part.max_timestamp };
@@ -451,6 +454,7 @@ impl SamplesFormatReader for SamplesReader {
                         metrics.add_elapsed("samples_part_reader", part_open_started.elapsed());
                         result
                     }).await?;
+                    let reader = reader.clone().with_refill();
                     let object = MetadataPart { samples_location: Some((handle.region_id(), prefix.clone())), generation: manifest.generation, part_id: part.part_id };
                     let descriptor = part.clone();
                     let point = ids.as_ref().filter(|ids| ids.len() == 1).and_then(|ids| ids.first()).copied();
@@ -469,6 +473,7 @@ impl SamplesFormatReader for SamplesReader {
                     let read_ahead = complete
                         && projection.iter().any(|&column| column >= 2);
                     let mut window = None;
+                    let window_reservation = consumer("Narthex IPC read-ahead");
                     let mut window_offset = 0;
                     let mut window_limit = 0;
                     // Adjacent groups can share an exact-key boundary. Keep both
@@ -477,6 +482,9 @@ impl SamplesFormatReader for SamplesReader {
                         if !matches(group.root.bounds, &request, ids.as_ref()) { continue; }
                         if index >= window_limit {
                             window = None;
+                            if let Some(reservation) = &window_reservation {
+                                reservation.free();
+                            }
                             if read_ahead {
                                 let start = group.start;
                                 let cap = start.saturating_add(ipc_pages::MAX_COALESCED_GROUP);
@@ -488,7 +496,9 @@ impl SamplesFormatReader for SamplesReader {
                                     limit += 1;
                                     end = next_end;
                                 }
-                                if limit > index + 1 {
+                                if limit > index + 1
+                                    && reserve_scan(window_reservation.as_ref(), (end - start) as usize).is_ok()
+                                {
                                     let started = Instant::now();
                                     let bytes = reader.read(start..end).await.context(OpenDalSnafu)?;
                                     require(bytes.len() as u64 == end - start, "truncated IPC group window")?;
@@ -500,6 +510,8 @@ impl SamplesFormatReader for SamplesReader {
                                 }
                             }
                         }
+                        // The reservation follows the group through every yield.
+                        let reservation = consumer("Narthex IPC group");
                         let prefetched = match &window {
                             Some(bytes) => Some(bytes.slice(
                                 (group.start - window_offset) as usize
@@ -507,7 +519,7 @@ impl SamplesFormatReader for SamplesReader {
                             )),
                             None => None,
                         };
-                        for batch in decoder.read_group(reader, group, prefetched, &request, ids.as_ref(), &projection, projected.clone(), disk_schema.clone(), page_schema.as_ref(), &mut metrics).await? {
+                        for batch in decoder.read_group(&reader, group, prefetched, &request, ids.as_ref(), &projection, projected.clone(), disk_schema.clone(), page_schema.as_ref(), &mut metrics, reservation.as_ref()).await? {
                             yield batch;
                         }
                     }
@@ -777,14 +789,14 @@ fn retain_boundary_key(
         if let Some(pool) = group_pool {
             pool.shrink(bytes);
         }
-        reserve_keys(reservation, bytes)?;
+        reserve_scan(reservation, bytes)?;
         *slot = Some(key.clone());
         *charged = bytes;
     }
     Ok(())
 }
 
-fn reserve_keys(reservation: Option<&MemoryReservation>, bytes: usize) -> Result<()> {
+pub(crate) fn reserve_scan(reservation: Option<&MemoryReservation>, bytes: usize) -> Result<()> {
     if let Some(reservation) = reservation {
         reservation
             .try_grow(bytes)
@@ -813,7 +825,7 @@ impl GroupKeyReader {
             .checked_mul(4)
             .filter(|n| *n <= 8 * 1024 * 1024 && *n < group.key_end - group.payload_end)
             .ok_or_else(|| invalid("invalid key frame directory size"))?;
-        reserve_keys(pool, (count as usize + 1) * 8 + bytes as usize)?;
+        reserve_scan(pool, (count as usize + 1) * 8 + bytes as usize)?;
         let range = group.payload_end..group.payload_end + bytes;
         let directory = fetch_ranges(reader, std::slice::from_ref(&range), pool, metrics)
             .await?
@@ -845,7 +857,7 @@ impl GroupKeyReader {
         let assembly_bytes = if spans_frames { length } else { 0 };
         let charge = retained_key_bytes(block.key.length) + assembly_bytes;
         if carried.is_none() {
-            reserve_keys(pool, charge)?;
+            reserve_scan(pool, charge)?;
         }
         if self.offsets.is_empty() {
             self.load_directory(reader, group, pool, metrics).await?;
@@ -867,7 +879,7 @@ impl GroupKeyReader {
                     (group.logical_key_end - group.payload_end - index as u64 * PAGE_BYTES as u64)
                         .min(PAGE_BYTES as u64) as usize;
                 let stored = (range.end - range.start) as usize;
-                reserve_keys(
+                reserve_scan(
                     pool,
                     if stored == decoded {
                         stored
@@ -901,7 +913,7 @@ impl GroupKeyReader {
             if let Some(prior) = matching
                 && prior.bytes()[consumed..consumed + take] != *slice
             {
-                reserve_keys(pool, charge)?;
+                reserve_scan(pool, charge)?;
                 assembled.reserve_exact(assembly_bytes);
                 assembled.extend_from_slice(&prior.bytes()[..consumed]);
                 matching = None;

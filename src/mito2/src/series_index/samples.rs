@@ -118,6 +118,9 @@ pub(crate) fn check_histogram_batch(
         .try_for_each(histogram::check_array_sample_sizes)
 }
 
+/// Maximum encoded key size admitted for Narthex writes and stored in an IPC frame.
+pub(crate) const MAX_KEY_BYTES: usize = 16 * 1024 * 1024;
+
 const MANIFEST_LIMIT: usize = 64 * 1024 * 1024;
 const MAX_ROWS: usize = 8192;
 const MAX_FIELDS: usize = 1024;

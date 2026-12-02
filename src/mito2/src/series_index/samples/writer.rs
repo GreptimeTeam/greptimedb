@@ -419,13 +419,19 @@ impl SamplesWriter {
         }))
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_ipc_sample_bytes_limit(&mut self, limit: usize) {
+        self.ipc_encoder.as_mut().unwrap().sample_bytes_limit = limit;
+    }
+
     async fn write_ipc_batch(&mut self, batch: &RecordBatch) -> Result<()> {
         if batch.num_rows() == 0 {
             return Ok(());
         }
         let (samples, key) = ipc_pages::input_columns(batch, &self.manifest)?;
         let page_rows = ipc_pages::Encoder::page_rows(&samples);
-        for offset in (0..samples.num_rows()).step_by(page_rows) {
+        let mut offset = 0;
+        while offset < samples.num_rows() {
             if !self.outputs.is_open() {
                 let id = u32::try_from(self.outputs.part_count())
                     .map_err(|_| invalid("too many sample parts"))?;
@@ -437,9 +443,18 @@ impl SamplesWriter {
                     .await?;
                 self.position = metadata::HEADER_SIZE;
             }
-            let input = samples.slice(offset, page_rows.min(samples.num_rows() - offset));
+            let mut rows = page_rows.min(samples.num_rows() - offset);
             let encoder = self.ipc_encoder.as_mut().unwrap();
-            let page = encoder.encode(&input, batch.column(key).as_ref(), offset, self.position)?;
+            let page = loop {
+                let input = samples.slice(offset, rows);
+                if let Some(page) =
+                    encoder.encode(&input, batch.column(key).as_ref(), offset, self.position)?
+                {
+                    break page;
+                }
+                require(rows > 1, "single IPC sample exceeds page byte limit")?;
+                rows /= 2;
+            };
             let end = page.group.root.payload.end()?;
             let length = page.sample.ipc_message.len();
             self.output_buffer
@@ -464,6 +479,7 @@ impl SamplesWriter {
                 .write(&mut self.outputs, &page.directory)
                 .await?;
             encoder.recycle_key_area(page.key_area);
+            offset += rows;
             self.groups.push(page.group);
             self.position = end;
             if self.position >= self.options.part_bytes || self.groups.len() == metadata::MAX_GROUPS

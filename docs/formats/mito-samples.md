@@ -58,9 +58,10 @@ arrow_ipc
 [group end]
 ```
 
-The streaming writer samples up to 4,096 sorted rows. It uses Arrow IPC at
-eight or fewer points per exact series and series blocks above that. Each
-SST uses one layout. Direct flush uploads already encoded series blocks.
+The streaming writer computes the average rows per exact series over a prefix
+of up to 4,096 sorted rows, including retained versions and deletes. It uses
+Arrow IPC at an average of at most eight rows per series and series blocks above
+that. Each SST uses one layout. Direct flush uploads already encoded series blocks.
 
 ### Series blocks
 
@@ -93,7 +94,10 @@ stored length equals its logical length and Zstd-compressed otherwise.
 ### Arrow IPC pages
 
 The uncompressed Arrow batch contains the timestamp, sequence, operation, and
-value columns. The directory uses Zstd with raw fallback.
+value columns. A serialized batch may occupy up to 128 MiB, with a separate
+64 MiB budget for the stored key frames. The writer retries with fewer rows
+when a page exceeds either budget. Each encoded key is at most 16 MiB.
+The directory uses Zstd with raw fallback.
 
 | Directory record | Fields in byte order |
 | --- | --- |
