@@ -851,6 +851,7 @@ impl SamplesWriter {
             objects.push(ArtifactObject {
                 path: narthex_part_path(&self.prefix, index, "samples"),
                 file_size: part.file_size,
+                tail_size: Some(part.tail_size),
             });
         }
         if let Destination::Store(outputs) = &mut self.outputs {
@@ -861,7 +862,6 @@ impl SamplesWriter {
             generation: self.manifest.generation,
             objects,
             file_size,
-            sample_parts: Some(std::mem::take(&mut self.parts)),
         })
     }
 }

@@ -398,15 +398,10 @@ impl SamplesFormatReader for SamplesReader {
                 .is_none_or(|(start, end)| start <= end),
             "reversed sample time range",
         )?;
-        let ids = match (&request.keys, &request.ids) {
-            (Some(keys), ids) => Some(
-                keys.iter()
-                    .map(ExactSeriesKey::id)
-                    .filter(|id| ids.as_ref().is_none_or(|ids| ids.contains(id)))
-                    .collect::<BTreeSet<_>>(),
-            ),
-            (None, ids) => ids.clone(),
-        };
+        let ids: Option<BTreeSet<_>> = request
+            .keys
+            .as_ref()
+            .map(|keys| keys.iter().map(ExactSeriesKey::id).collect());
         let empty = ids.as_ref().is_some_and(BTreeSet::is_empty)
             || request.start.zip(request.end).is_some_and(|(a, b)| a == b);
         let complete = ids.is_none()

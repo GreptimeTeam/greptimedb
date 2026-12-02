@@ -306,7 +306,6 @@ impl FormatReader for NarthexSeriesReader {
         let tags = self.tags.clone();
         let mut stream = self.samples.read(SamplesReadRequest {
             table_id: request.table_id,
-            ids: request.ids.clone(),
             memory_pool: Some(self.pool.clone()),
             ..Default::default()
         })?;
@@ -317,6 +316,7 @@ impl FormatReader for NarthexSeriesReader {
                 let key = samples.into_key().ok_or_else(|| invalid("expected a series discovery key"))?;
                 if previous.as_ref() == Some(&key) { continue; }
                 previous = Some(key.clone());
+                if request.ids.as_ref().is_some_and(|ids| !ids.contains(&key.id())) { continue; }
                 keys.push(key);
                 if keys.len() == 1024 {
                     yield series_batch(&schema, &tags, &keys, &request)?;

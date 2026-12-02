@@ -41,8 +41,8 @@ use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::samples::ColumnarSamplesFormat;
 use crate::series_index::samples::reader::SamplesReader;
 use crate::sst::file::{
-    FileFormat, FileHandle, FileMeta, NarthexPartMeta, NarthexSamplesMeta, NarthexSeriesIndexMeta,
-    RegionFileId,
+    FileFormat, FileHandle, FileMeta, NarthexPartMeta, NarthexSamplePartMeta, NarthexSamplesMeta,
+    NarthexSeriesIndexMeta, RegionFileId,
 };
 use crate::sst::location;
 use crate::sst::parquet::SstInfo;
@@ -257,8 +257,10 @@ pub(crate) async fn write_samples(
         index_metadata: Default::default(),
         format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
             parts: artifact
-                .sample_parts
-                .ok_or_else(|| invalid("missing sample parts"))?,
+                .objects
+                .iter()
+                .map(NarthexSamplePartMeta::try_from)
+                .collect::<Result<_>>()?,
         })),
     };
     Ok(smallvec::smallvec![info])

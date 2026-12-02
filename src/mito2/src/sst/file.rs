@@ -624,9 +624,10 @@ impl FileMeta {
         region_dir: &str,
     ) -> Option<Vec<crate::series_index::artifact::ArtifactObject>> {
         use crate::series_index::artifact::ArtifactObject;
-        let part_object = |dir: &str, extension, id, file_size| ArtifactObject {
+        let part_object = |dir: &str, extension, id, file_size, tail_size| ArtifactObject {
             path: location::narthex_part_path(dir, id, extension),
             file_size,
+            tail_size,
         };
         match &self.format {
             FileFormat::Parquet => None,
@@ -636,7 +637,9 @@ impl FileMeta {
                     meta.parts
                         .iter()
                         .enumerate()
-                        .map(|(id, part)| part_object(&dir, "samples", id, part.file_size))
+                        .map(|(id, part)| {
+                            part_object(&dir, "samples", id, part.file_size, Some(part.tail_size))
+                        })
                         .collect(),
                 )
             }
@@ -647,11 +650,12 @@ impl FileMeta {
                     meta.parts
                         .iter()
                         .enumerate()
-                        .map(|(id, part)| part_object(&dir, "series", id, part.file_size)),
+                        .map(|(id, part)| part_object(&dir, "series", id, part.file_size, None)),
                 );
                 objects.push(ArtifactObject {
                     path: location::narthex_manifest_path(&dir),
                     file_size: meta.manifest_size,
+                    tail_size: None,
                 });
                 Some(objects)
             }

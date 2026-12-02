@@ -68,10 +68,9 @@ pub(crate) struct SamplesReadRequest {
     pub(crate) table_id: Option<u32>,
     /// Allow the reader to return multiple series with an Arrow key dictionary.
     pub(crate) page_batches: bool,
-    /// Coarse discovery selection. Each ID may match multiple exact keys.
-    pub(crate) ids: Option<BTreeSet<MetricSeriesId>>,
     /// Exact selection. A block whose key is absent here is never read, even when its
-    /// coarse `(table_id, tsid)` is present. When IDs are also provided, both filters apply.
+    /// coarse `(table_id, tsid)` is present. The reader derives its coarse pruning set
+    /// from these keys.
     pub(crate) keys: Option<BTreeSet<ExactSeriesKey>>,
     pub(crate) start: Option<i64>,
     pub(crate) end: Option<i64>,

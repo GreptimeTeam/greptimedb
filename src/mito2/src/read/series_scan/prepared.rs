@@ -27,8 +27,7 @@ use api::v1::SemanticType;
 use common_error::ext::BoxedError;
 use common_recordbatch::filter::SimpleFilterEvaluator;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
-use datafusion::scalar::ScalarValue;
-use datafusion_expr::{Expr, Operator, utils::split_conjunction};
+use datafusion_expr::{Expr, utils::split_conjunction};
 use datatypes::arrow::array::{
     Array, ArrayRef, BinaryArray, BooleanArray, DictionaryArray, StringArray, UInt32Array,
     UInt64Array,
@@ -202,42 +201,7 @@ fn series_read_request(schema: &Schema, conjuncts: &[&Expr]) -> (SeriesReadReque
     };
     let mut accepted = Vec::with_capacity(conjuncts.len());
     let mut predicates = Vec::new();
-    let mut tsids: Option<BTreeSet<u64>> = None;
     for expr in conjuncts {
-        let selected_tsids = match expr {
-            Expr::InList(list)
-                if !list.negated
-                    && matches!(list.expr.as_ref(), Expr::Column(column) if column.name == DATA_SCHEMA_TSID_COLUMN_NAME) =>
-            {
-                list.list
-                    .iter()
-                    .map(|expr| match expr {
-                        Expr::Literal(ScalarValue::UInt64(Some(id)), _) => Some(*id),
-                        _ => None,
-                    })
-                    .collect::<Option<BTreeSet<_>>>()
-            }
-            Expr::BinaryExpr(binary) if binary.op == Operator::Eq => {
-                match (binary.left.as_ref(), binary.right.as_ref()) {
-                    (Expr::Column(column), Expr::Literal(ScalarValue::UInt64(Some(id)), _))
-                    | (Expr::Literal(ScalarValue::UInt64(Some(id)), _), Expr::Column(column))
-                        if column.name == DATA_SCHEMA_TSID_COLUMN_NAME =>
-                    {
-                        Some(BTreeSet::from([*id]))
-                    }
-                    _ => None,
-                }
-            }
-            _ => None,
-        };
-        if let Some(selected) = selected_tsids {
-            if let Some(tsids) = &mut tsids {
-                tsids.retain(|id| selected.contains(id));
-            } else {
-                tsids = Some(selected);
-            }
-        }
-
         let Some(filter) = SimpleFilterEvaluator::try_new_with_column_type(expr, &|name| {
             schema
                 .field_with_name(name)
@@ -266,12 +230,6 @@ fn series_read_request(schema: &Schema, conjuncts: &[&Expr]) -> (SeriesReadReque
         request.filters.push(filter);
         accepted.push(true);
     }
-    request.ids = request.table_id.zip(tsids).map(|(table_id, tsids)| {
-        tsids
-            .into_iter()
-            .map(|tsid| MetricSeriesId { table_id, tsid })
-            .collect()
-    });
     request.filter_exprs = predicates.into();
     (request, accepted)
 }

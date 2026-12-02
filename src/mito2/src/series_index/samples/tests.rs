@@ -302,7 +302,12 @@ async fn build(
     let artifact = writer.finish().await.unwrap();
     samples_handle(
         RegionFileId::new(meta.region_id, file_id),
-        artifact.sample_parts.unwrap(),
+        artifact
+            .objects
+            .iter()
+            .map(NarthexSamplePartMeta::try_from)
+            .collect::<Result<_>>()
+            .unwrap(),
     )
 }
 
