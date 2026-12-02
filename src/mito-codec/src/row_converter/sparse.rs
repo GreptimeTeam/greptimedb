@@ -18,6 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::Hasher;
 use std::sync::Arc;
 
+use api::v1::SemanticType;
 use bytes::BufMut;
 use common_recordbatch::filter::SimpleFilterEvaluator;
 use datatypes::prelude::ConcreteDataType;
@@ -27,7 +28,7 @@ use memcomparable::{Deserializer, Serializer};
 use serde::{Deserialize, Serialize};
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::codec::PrimaryKeyEncoding;
-use store_api::metadata::RegionMetadataRef;
+use store_api::metadata::{RegionMetadata, RegionMetadataRef};
 use store_api::storage::ColumnId;
 use store_api::storage::consts::ReservedColumnId;
 
@@ -176,50 +177,97 @@ impl SparsePrimaryKeyValidator {
     pub fn validate(&mut self, bytes: &[u8]) -> Result<()> {
         self.column_ids.clear();
         validate_prefix(bytes)?;
-        let mut remaining = &bytes[TAGS_START_OFFSET..];
-        while !remaining.is_empty() {
-            let id = remaining.first_chunk::<COLUMN_ID_ENCODE_SIZE>().context(
-                InvalidSparsePrimaryKeySnafu {
-                    reason: "truncated label column id",
-                },
-            )?;
-            let column_id = u32::from_be_bytes(*id);
+        collect_label_ids(bytes, &mut self.column_ids, &mut self.label_buf)?;
+        reject_duplicate_column_ids(&mut self.column_ids)
+    }
+
+    /// Checks the key like [`Self::validate`] and additionally requires its labels in the order
+    /// `metadata` declares them by name.
+    ///
+    /// A reader looks a series up by re-encoding its labels in label-name order, so a key that
+    /// carries them in another order, or a label the region does not declare, is a series no
+    /// reader can find again.
+    pub fn validate_name_order(&mut self, bytes: &[u8], metadata: &RegionMetadata) -> Result<()> {
+        self.column_ids.clear();
+        validate_prefix(bytes)?;
+        collect_label_ids(bytes, &mut self.column_ids, &mut self.label_buf)?;
+        let mut previous = None;
+        for &column_id in &self.column_ids {
+            let label = metadata
+                .column_by_id(column_id)
+                .filter(|column| column.semantic_type == SemanticType::Tag)
+                .context(InvalidSparsePrimaryKeySnafu {
+                    reason: "sparse key carries a label the region does not declare",
+                })?;
+            let name = label.column_schema.name.as_str();
             ensure!(
-                !ReservedColumnId::is_reserved(column_id),
+                previous.is_none_or(|previous| previous < name),
                 InvalidSparsePrimaryKeySnafu {
-                    reason: "reserved column id in sparse labels",
+                    reason: "sparse key labels are not in label-name order",
                 }
             );
-            self.column_ids.push(column_id);
-            let encoded = &remaining[COLUMN_ID_ENCODE_SIZE..];
-            let (length, ascii) = crate::row_converter::encoded_string_info::<true>(encoded)
-                .context(DeserializeFieldSnafu)?;
-            let encoded = &encoded[..length];
-            // Framing is already checked; ASCII needs no unchunking to establish valid UTF-8.
-            if !ascii {
-                self.label_buf.clear();
-                self.label_buf.reserve(length);
-                Deserializer::new(&encoded[1..])
-                    .read_bytes_into(&mut self.label_buf)
-                    .context(DeserializeFieldSnafu)?;
-                std::str::from_utf8(&self.label_buf).map_err(|_| {
-                    InvalidSparsePrimaryKeySnafu {
-                        reason: "label is not valid UTF-8",
-                    }
-                    .build()
-                })?;
-            }
-            remaining = &remaining[COLUMN_ID_ENCODE_SIZE + length..];
+            previous = Some(name);
         }
-        self.column_ids.sort_unstable();
-        ensure!(
-            !self.column_ids.windows(2).any(|pair| pair[0] == pair[1]),
+        // Sorts `column_ids`, so it must not run before the walk above.
+        reject_duplicate_column_ids(&mut self.column_ids)
+    }
+}
+
+/// Rejects a sparse key that carries the same label column id twice.
+fn reject_duplicate_column_ids(column_ids: &mut [ColumnId]) -> Result<()> {
+    column_ids.sort_unstable();
+    ensure!(
+        !column_ids.windows(2).any(|pair| pair[0] == pair[1]),
+        InvalidSparsePrimaryKeySnafu {
+            reason: "duplicate column id in sparse key",
+        }
+    );
+    Ok(())
+}
+
+/// Walks the labels of a complete sparse key, checking framing, UTF-8 and reserved ids, and
+/// pushes their column ids to `column_ids` in the order the key stores them.
+fn collect_label_ids(
+    bytes: &[u8],
+    column_ids: &mut Vec<ColumnId>,
+    label_buf: &mut Vec<u8>,
+) -> Result<()> {
+    let mut remaining = &bytes[TAGS_START_OFFSET..];
+    while !remaining.is_empty() {
+        let id = remaining.first_chunk::<COLUMN_ID_ENCODE_SIZE>().context(
             InvalidSparsePrimaryKeySnafu {
-                reason: "duplicate column id in sparse key",
+                reason: "truncated label column id",
+            },
+        )?;
+        let column_id = u32::from_be_bytes(*id);
+        ensure!(
+            !ReservedColumnId::is_reserved(column_id),
+            InvalidSparsePrimaryKeySnafu {
+                reason: "reserved column id in sparse labels",
             }
         );
-        Ok(())
+        column_ids.push(column_id);
+        let encoded = &remaining[COLUMN_ID_ENCODE_SIZE..];
+        let (length, ascii) = crate::row_converter::encoded_string_info::<true>(encoded)
+            .context(DeserializeFieldSnafu)?;
+        let encoded = &encoded[..length];
+        // Framing is already checked; ASCII needs no unchunking to establish valid UTF-8.
+        if !ascii {
+            label_buf.clear();
+            label_buf.reserve(length);
+            Deserializer::new(&encoded[1..])
+                .read_bytes_into(label_buf)
+                .context(DeserializeFieldSnafu)?;
+            std::str::from_utf8(label_buf).map_err(|_| {
+                InvalidSparsePrimaryKeySnafu {
+                    reason: "label is not valid UTF-8",
+                }
+                .build()
+            })?;
+        }
+        remaining = &remaining[COLUMN_ID_ENCODE_SIZE + length..];
     }
+    Ok(())
 }
 
 /// Inline capacity for the small-vec fast path of [`SparseOffsetsCache`].
@@ -1266,6 +1314,78 @@ mod tests {
             duplicate.push(0);
             assert!(validator.validate(&duplicate).is_err());
             assert!(validator.validate(&key).is_ok());
+        }
+    }
+
+    /// Series discovery looks a key up by re-encoding its labels in name order, so a key that
+    /// carries them in another order names a series no reader reaches.
+    #[test]
+    fn test_name_order_walk() {
+        let region_metadata = test_region_metadata();
+        let codec = SparsePrimaryKeyCodec::schemaless();
+        let mut validator = SparsePrimaryKeyValidator::default();
+        let key = |labels: [(u32, &str); 2]| {
+            let mut key = Vec::new();
+            codec.encode_internal(1, 7, &mut key).unwrap();
+            codec
+                .encode_raw_tag_value(
+                    labels.iter().map(|(id, value)| (*id, value.as_bytes())),
+                    &mut key,
+                )
+                .unwrap();
+            key
+        };
+
+        // `container` (3) sorts before `namespace` (2).
+        validator
+            .validate_name_order(&key([(3, "ctr"), (2, "default")]), &region_metadata)
+            .expect("labels in name order are accepted");
+        let error = validator
+            .validate_name_order(&key([(2, "default"), (3, "ctr")]), &region_metadata)
+            .expect_err("labels out of name order must be rejected");
+        assert!(
+            error.to_string().contains("label-name order"),
+            "unexpected err: {error}"
+        );
+        // A key with one label is ordered by definition.
+        let mut single = Vec::new();
+        codec.encode_internal(1, 7, &mut single).unwrap();
+        codec
+            .encode_raw_tag_value([(2, "default".as_bytes())].into_iter(), &mut single)
+            .unwrap();
+        validator
+            .validate_name_order(&single, &region_metadata)
+            .expect("a single label is ordered");
+    }
+
+    /// A key is written into one region, whose metadata is the authority for its labels: a label
+    /// the region does not declare can never be resolved back to a series.
+    #[test]
+    fn test_name_order_rejects_undeclared_label() {
+        let region_metadata = test_region_metadata();
+        let codec = SparsePrimaryKeyCodec::schemaless();
+        let mut validator = SparsePrimaryKeyValidator::default();
+        for undeclared in [
+            // An undeclared label after a declared one.
+            vec![(2, "default"), (99, "extra")],
+            // An undeclared label between two declared ones.
+            vec![(2, "default"), (99, "extra"), (3, "ctr")],
+        ] {
+            let mut key = Vec::new();
+            codec.encode_internal(1, 7, &mut key).unwrap();
+            codec
+                .encode_raw_tag_value(
+                    undeclared.iter().map(|(id, value)| (*id, value.as_bytes())),
+                    &mut key,
+                )
+                .unwrap();
+            let error = validator
+                .validate_name_order(&key, &region_metadata)
+                .expect_err("an undeclared label must be rejected");
+            assert!(
+                error.to_string().contains("does not declare"),
+                "unexpected err: {error}"
+            );
         }
     }
 
