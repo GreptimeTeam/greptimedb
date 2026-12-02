@@ -1834,11 +1834,10 @@ impl Inserter {
     }
 
     /// Returns `Some(reason)` if the config or request hint disables automatic
-    /// table creation. Exempt private system tables are handled by
-    /// [`Self::is_auto_create_exempt_private_table`].
-    fn auto_create_disabled_reason(&self, ctx: &QueryContextRef) -> Result<Option<&'static str>> {
-        let auto_create_table_hint = ctx
-            .extension(AUTO_CREATE_TABLE_KEY)
+    /// table creation. Frontend-configured disablement still permits exempt private
+    /// system tables; an explicit `auto_create_table=false` hint does not.
+    fn auto_create_table_hint_disabled(ctx: &QueryContextRef) -> Result<bool> {
+        ctx.extension(AUTO_CREATE_TABLE_KEY)
             .map(|v| v.parse::<bool>())
             .transpose()
             .map_err(|_| {
@@ -1846,11 +1845,14 @@ impl Inserter {
                     reason: "`auto_create_table` hint must be a boolean",
                 }
                 .build()
-            })?
-            .unwrap_or(true);
+            })
+            .map(|hint| hint == Some(false))
+    }
+
+    fn auto_create_disabled_reason(&self, ctx: &QueryContextRef) -> Result<Option<&'static str>> {
         Ok(if !self.auto_create_table {
             Some("auto-create table is disabled by frontend config")
-        } else if !auto_create_table_hint {
+        } else if Self::auto_create_table_hint_disabled(ctx)? {
             Some("`auto_create_table` hint is disabled")
         } else {
             None
@@ -1879,7 +1881,11 @@ impl Inserter {
     ) -> Result<TableRef> {
         let table_info = table.table_info();
         if self.auto_create_disabled_reason(ctx)?.is_some()
-            && !Self::is_auto_create_exempt_private_table(&table_info.schema_name, &table_info.name)
+            && (Self::auto_create_table_hint_disabled(ctx)?
+                || !Self::is_auto_create_exempt_private_table(
+                    &table_info.schema_name,
+                    &table_info.name,
+                ))
         {
             return Ok(table);
         }
@@ -2021,8 +2027,10 @@ impl Inserter {
         let schema = ctx.current_schema();
 
         let auto_create_disabled_reason = self.auto_create_disabled_reason(ctx)?;
+        let private_table_auto_create_exempt = !Self::auto_create_table_hint_disabled(ctx)?;
         // Enabled batches permit every table, so only disabled batches need a whitelist scan.
         let has_auto_create_exempt_table = auto_create_disabled_reason.is_some()
+            && private_table_auto_create_exempt
             && requests
                 .inserts
                 .iter()
@@ -2093,7 +2101,8 @@ impl Inserter {
         for (index, req) in requests.inserts.iter_mut().enumerate() {
             // Mixed batches need a per-table decision so an exempt table cannot authorize others.
             let auto_create_allowed = auto_create_disabled_reason.is_none()
-                || Self::is_auto_create_exempt_private_table(&schema, &req.table_name);
+                || (private_table_auto_create_exempt
+                    && Self::is_auto_create_exempt_private_table(&schema, &req.table_name));
             match self.get_table(catalog, &schema, &req.table_name).await? {
                 Some(table) => {
                     let table_info = table.table_info();
