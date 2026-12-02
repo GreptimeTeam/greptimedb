@@ -471,12 +471,12 @@ pub fn plan_chunks(
     let head_end = if chunks.is_empty() { 0 } else { first_chunk };
     let tail_from = if chunks.is_empty() { 0 } else { next };
     let mut direct = Vec::new();
-    push_direct_region(&grid, &mut direct, 0, head_end, tail_start)?;
-    push_direct_region(&grid, &mut direct, tail_from, points, tail_start)?;
-    let tail = direct
-        .iter()
-        .find(|span| span.reason == DirectReason::Tail)
-        .map(|span| span.span);
+    let head_tail = push_direct_region(&grid, &mut direct, 0, head_end, tail_start)?;
+    let last_tail = push_direct_region(&grid, &mut direct, tail_from, points, tail_start)?;
+    // Merging folds a region's tail part into the edge span before it, and the merged span
+    // keeps the edge reason, so the tail is the one the region reported instead of the one
+    // a scan of reasons would find.
+    let tail = head_tail.or(last_tail);
 
     Ok(ChunkSpans {
         span,
@@ -548,21 +548,30 @@ fn first_canonical_chunk(grid: &WindowGrid, chunk_ms: i64) -> Result<u64, Bypass
 }
 
 /// Appends the direct spans that the grid indexes `[from, to)` split into at
-/// `tail_start`.
+/// `tail_start`, answering the tail part it covers.
 fn push_direct_region(
     grid: &WindowGrid,
     direct: &mut Vec<DirectSpan>,
     from: u64,
     to: u64,
     tail_start: u64,
-) -> Result<(), BypassReason> {
+) -> Result<Option<TimeChunk>, BypassReason> {
     let tail_from = from.max(tail_start).min(to);
     push_direct_span(grid, direct, from, tail_from, DirectReason::Edge)?;
-    push_direct_span(grid, direct, tail_from, to, DirectReason::Tail)
+    if tail_from >= to {
+        return Ok(None);
+    }
+    push_direct_span(grid, direct, tail_from, to, DirectReason::Tail)?;
+    Ok(Some(TimeChunk::new(
+        grid.point_ms(tail_from)?,
+        grid.point_ms(to)?,
+    )))
 }
 
-/// Appends one direct span, merging it into the previous one when they are
-/// contiguous and direct for the same reason.
+/// Appends one direct span, merging it into the previous one when they are contiguous.
+///
+/// A merged span keeps the reason of its first part, so a span that an edge and a tail
+/// part both cover reads as the edge it starts with: both are read the same way.
 fn push_direct_span(
     grid: &WindowGrid,
     direct: &mut Vec<DirectSpan>,
@@ -576,7 +585,6 @@ fn push_direct_span(
     let start_ms = grid.point_ms(from)?;
     let end_ms = grid.point_ms(to)?;
     if let Some(last) = direct.last_mut()
-        && last.reason == reason
         && last.span.end_ms() == start_ms
     {
         last.span = TimeChunk::new(last.span.start_ms(), end_ms);

@@ -1343,6 +1343,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn contiguous_direct_spans_are_read_as_one_window() {
+        let cache = test_cache();
+        // Forty points are two whole chunks, and the cutoff sits five points into the
+        // second one: its edge and its tail are contiguous, so they are one span and one
+        // read rather than two that meet.
+        let stmt = range_stmt("cpu", HEAD_MS, 40, STEP_MS);
+        let now = at(HEAD_MS + CHUNK_MS + 5 * STEP_MS);
+        let ChunkPlan::Planned(planned) = cache.plan(identity("cpu"), &stmt, now) else {
+            panic!("the statement is planned into chunks");
+        };
+        assert_eq!(
+            vec![TimeChunk::new(HEAD_MS + CHUNK_MS, HEAD_MS + 40 * STEP_MS)],
+            planned
+                .direct()
+                .iter()
+                .map(|span| span.span())
+                .collect::<Vec<_>>(),
+            "the edge and the tail of the last region are one span"
+        );
+
+        let executor = RecordingExecutor::default();
+        merged(
+            execute_range(&executor, &cache, identity("cpu"), &stmt, now)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            vec![
+                (HEAD_MS, HEAD_MS + CHUNK_MS - STEP_MS),
+                (HEAD_MS + CHUNK_MS, HEAD_MS + 39 * STEP_MS),
+            ],
+            executor.windows(),
+            "one window for the chunk and one for the whole direct span"
+        );
+    }
+
+    #[tokio::test]
     async fn a_failed_fill_publishes_no_rows_and_inserts_no_partial_chunk() {
         let cache = test_cache();
         let stmt = range_stmt("cpu", HEAD_MS, 40, STEP_MS);
