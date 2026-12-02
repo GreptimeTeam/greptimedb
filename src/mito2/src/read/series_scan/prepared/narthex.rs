@@ -225,6 +225,10 @@ struct NarthexSamplesReader {
 }
 
 impl SamplesFormatReader for NarthexSamplesReader {
+    fn supports_page_batches(&self) -> bool {
+        self.reader.supports_page_batches()
+    }
+
     fn schema(&self) -> SchemaRef {
         self.reader.schema()
     }
@@ -238,11 +242,11 @@ impl SamplesFormatReader for NarthexSamplesReader {
         Ok(Box::pin(async_stream::try_stream! {
             while let Some(mut samples) = stream.try_next().await? {
                 if let Some(sequence) = sequence
-                    && let Ok(index) = samples.batch.schema().index_of(SEQUENCE_COLUMN_NAME)
+                    && let Ok(index) = samples.schema().index_of(SEQUENCE_COLUMN_NAME)
                 {
-                    let mut columns = samples.batch.columns().to_vec();
-                    columns[index] = Arc::new(UInt64Array::from(vec![sequence; samples.batch.num_rows()]));
-                    samples.batch = RecordBatch::try_new(samples.batch.schema(), columns).context(NewRecordBatchSnafu)?;
+                    let mut columns = samples.columns().to_vec();
+                    columns[index] = Arc::new(UInt64Array::from(vec![sequence; samples.num_rows()]));
+                    *samples.batch_mut() = RecordBatch::try_new(samples.schema(), columns).context(NewRecordBatchSnafu)?;
                 }
                 yield samples;
             }
@@ -309,10 +313,11 @@ impl FormatReader for NarthexSeriesReader {
             let mut previous: Option<ExactSeriesKey> = None;
             let mut keys = Vec::with_capacity(1024);
             while let Some(samples) = stream.try_next().await? {
-                if previous.as_ref() == Some(&samples.key) { continue; }
-                previous = Some(samples.key.clone());
-                if request.ids.as_ref().is_some_and(|ids| !ids.contains(&samples.key.id())) { continue; }
-                keys.push(samples.key);
+                let key = samples.into_key().ok_or_else(|| invalid("expected a series discovery key"))?;
+                if previous.as_ref() == Some(&key) { continue; }
+                previous = Some(key.clone());
+                if request.ids.as_ref().is_some_and(|ids| !ids.contains(&key.id())) { continue; }
+                keys.push(key);
                 if keys.len() == 1024 {
                     yield series_batch(&schema, &tags, &keys, &request)?;
                     keys.clear();
@@ -417,7 +422,7 @@ impl SamplesFormatReader for NarthexMemtableReader {
                         let batch = RecordBatch::try_new_with_options(schema.clone(), vec![],
                             &datatypes::arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(1)))
                             .context(NewRecordBatchSnafu)?;
-                        yield SamplesBatch { batch, key };
+                        yield SamplesBatch::Series { batch, key };
                     }
                 }
             }));
@@ -444,7 +449,7 @@ impl SamplesFormatReader for NarthexMemtableReader {
                     let key = ExactSeriesKey::from_sparse_key(bytes, &mut offsets)?;
                     if request.table_id.is_none_or(|table| key.id().table_id == table)
                         && request.keys.as_ref().is_none_or(|keys| keys.contains(&key)) {
-                        yield SamplesBatch { batch: projected.slice(start, end-start), key };
+                        yield SamplesBatch::Series { batch: projected.slice(start, end-start), key };
                     }
                     start = end;
                 }
