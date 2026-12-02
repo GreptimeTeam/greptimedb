@@ -1729,7 +1729,7 @@ dependencies = [
  "moka",
  "partition",
  "paste",
- "prometheus 0.14.0",
+ "prometheus",
  "promql-parser",
  "rand 0.9.4",
  "serde",
@@ -2117,7 +2117,7 @@ dependencies = [
  "lazy_static",
  "moka",
  "parking_lot 0.12.4",
- "prometheus 0.14.0",
+ "prometheus",
  "prost 0.14.1",
  "query",
  "rand 0.9.4",
@@ -2230,7 +2230,7 @@ dependencies = [
  "parquet",
  "plugins",
  "pprof",
- "prometheus 0.14.0",
+ "prometheus",
  "prost 0.14.1",
  "query",
  "rand 0.9.4",
@@ -2357,7 +2357,7 @@ dependencies = [
  "common-base",
  "futures",
  "moka",
- "prometheus 0.14.0",
+ "prometheus",
  "tokio",
 ]
 
@@ -2494,7 +2494,7 @@ dependencies = [
  "greptime-proto",
  "lazy_static",
  "meta-client",
- "prometheus 0.14.0",
+ "prometheus",
  "serde",
  "serde_json",
  "snafu 0.8.6",
@@ -2720,7 +2720,7 @@ dependencies = [
  "lazy_static",
  "moka",
  "object-store",
- "prometheus 0.14.0",
+ "prometheus",
  "prost 0.14.1",
  "prost-types 0.14.1",
  "rand 0.9.4",
@@ -2884,7 +2884,7 @@ dependencies = [
  "once_cell",
  "paste",
  "pin-project",
- "prometheus 0.14.0",
+ "prometheus",
  "ratelimit",
  "serde",
  "snafu 0.8.6",
@@ -2946,7 +2946,7 @@ dependencies = [
  "common-telemetry",
  "nix 0.30.1",
  "num_cpus",
- "prometheus 0.14.0",
+ "prometheus",
  "sysinfo",
  "tokio",
 ]
@@ -2971,7 +2971,7 @@ dependencies = [
  "opentelemetry-semantic-conventions 0.30.0",
  "opentelemetry_sdk",
  "parking_lot 0.12.4",
- "prometheus 0.14.0",
+ "prometheus",
  "serde",
  "serde_json",
  "snafu 0.8.6",
@@ -4596,7 +4596,7 @@ dependencies = [
  "num_cpus",
  "object-store",
  "partition",
- "prometheus 0.14.0",
+ "prometheus",
  "prost 0.14.1",
  "query",
  "rand 0.9.4",
@@ -5567,7 +5567,7 @@ dependencies = [
  "meta-client",
  "operator",
  "pretty_assertions",
- "prometheus 0.14.0",
+ "prometheus",
  "prost 0.14.1",
  "query",
  "rand 0.9.4",
@@ -5737,7 +5737,7 @@ dependencies = [
  "otel-arrow-rust",
  "partition",
  "pipeline",
- "prometheus 0.14.0",
+ "prometheus",
  "promql-parser",
  "prost 0.14.1",
  "query",
@@ -8273,10 +8273,10 @@ dependencies = [
  "lazy_static",
  "object-store",
  "pin-project",
- "prometheus 0.14.0",
- "protobuf 2.28.0",
+ "prometheus",
+ "prost 0.14.1",
+ "prost-build 0.14.1",
  "protoc-bin-vendored",
- "protoc-rust",
  "raft-engine",
  "rand 0.9.4",
  "rskafka",
@@ -8675,7 +8675,7 @@ dependencies = [
  "once_cell",
  "ordered-float 4.6.0",
  "partition",
- "prometheus 0.14.0",
+ "prometheus",
  "rand 0.9.4",
  "regex",
  "rskafka",
@@ -8758,7 +8758,7 @@ dependencies = [
  "mur3",
  "object-store",
  "partition",
- "prometheus 0.14.0",
+ "prometheus",
  "rstest",
  "serde",
  "serde_json",
@@ -8906,7 +8906,7 @@ dependencies = [
  "parquet",
  "partition",
  "pin-project",
- "prometheus 0.14.0",
+ "prometheus",
  "prost 0.14.1",
  "puffin",
  "rand 0.9.4",
@@ -9718,7 +9718,7 @@ dependencies = [
  "object_store_opendal",
  "opendal",
  "opendal-http-transport-reqwest",
- "prometheus 0.14.0",
+ "prometheus",
  "reqwest 0.13.4",
  "serde",
  "snafu 0.8.6",
@@ -9952,7 +9952,7 @@ checksum = "404e766cc2e4e4c9225ce08605ae151f768a05a41a448a235e016b1aea9ff98f"
 dependencies = [
  "opendal-core",
  "opendal-layer-observe-metrics-common",
- "prometheus 0.14.0",
+ "prometheus",
 ]
 
 [[package]]
@@ -10303,7 +10303,7 @@ dependencies = [
  "partition",
  "path-slash",
  "percent-encoding",
- "prometheus 0.14.0",
+ "prometheus",
  "prost-types 0.14.1",
  "query",
  "regex",
@@ -11072,7 +11072,7 @@ dependencies = [
  "once_cell",
  "operator",
  "ordered-float 4.6.0",
- "prometheus 0.14.0",
+ "prometheus",
  "query",
  "regex",
  "serde",
@@ -11341,7 +11341,7 @@ dependencies = [
  "prost 0.12.6",
  "prost-build 0.12.6",
  "prost-derive 0.12.6",
- "protobuf 3.7.2",
+ "protobuf",
  "sha2 0.10.9",
  "smallvec",
  "spin 0.10.1",
@@ -11523,21 +11523,6 @@ dependencies = [
 
 [[package]]
 name = "prometheus"
-version = "0.13.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d33c28a30771f7f96db69893f78b857f7450d7e0237e9c8fc6427a81bae7ed1"
-dependencies = [
- "cfg-if",
- "fnv",
- "lazy_static",
- "memchr",
- "parking_lot 0.12.4",
- "protobuf 2.28.0",
- "thiserror 1.0.69",
-]
-
-[[package]]
-name = "prometheus"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ca5326d8d0b950a9acd87e6a3f94745394f62e4dae1b1ee22b2bc0c394af43a"
@@ -11549,7 +11534,7 @@ dependencies = [
  "memchr",
  "parking_lot 0.12.4",
  "procfs",
- "protobuf 3.7.2",
+ "protobuf",
  "thiserror 2.0.21",
 ]
 
@@ -11589,7 +11574,7 @@ dependencies = [
  "lazy_static",
  "mito-codec",
  "postcard",
- "prometheus 0.14.0",
+ "prometheus",
  "prost 0.14.1",
  "rand 0.9.4",
  "regex",
@@ -11817,15 +11802,6 @@ dependencies = [
 
 [[package]]
 name = "protobuf"
-version = "2.28.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "106dd99e98437432fed6519dedecfade6a06a73bb7b2a1e019fdd2bee5778d94"
-dependencies = [
- "bytes",
-]
-
-[[package]]
-name = "protobuf"
 version = "3.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d65a1d4ddae7d8b5de68153b48f6aa3bba8cb002b243dbdbc55a5afbc98f99f4"
@@ -11836,31 +11812,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "protobuf-codegen"
-version = "2.28.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "033460afb75cf755fcfc16dfaed20b86468082a2ea24e05ac35ab4a099a017d6"
-dependencies = [
- "protobuf 2.28.0",
-]
-
-[[package]]
 name = "protobuf-support"
 version = "3.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3e36c2f31e0a47f9280fb347ef5e461ffcd2c52dd520d8e216b52f93b0b0d7d6"
 dependencies = [
  "thiserror 1.0.69",
-]
-
-[[package]]
-name = "protoc"
-version = "2.28.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0218039c514f9e14a5060742ecd50427f8ac4f85a6dc58f2ddb806e318c55ee"
-dependencies = [
- "log",
- "which",
 ]
 
 [[package]]
@@ -11926,18 +11883,6 @@ name = "protoc-bin-vendored-win32"
 version = "3.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "95067976aca6421a523e491fce939a3e65249bac4b977adee0ee9771568e8aa3"
-
-[[package]]
-name = "protoc-rust"
-version = "2.28.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22f8a182bb17c485f20bdc4274a8c39000a61024cfe461c799b50fec77267838"
-dependencies = [
- "protobuf 2.28.0",
- "protobuf-codegen",
- "protoc",
- "tempfile",
-]
 
 [[package]]
 name = "psl"
@@ -12016,7 +11961,7 @@ dependencies = [
  "lz4_flex 0.11.6",
  "moka",
  "pin-project",
- "prometheus 0.14.0",
+ "prometheus",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -12105,7 +12050,7 @@ dependencies = [
  "partition",
  "paste",
  "pretty_assertions",
- "prometheus 0.14.0",
+ "prometheus",
  "promql",
  "promql-parser",
  "prost 0.14.1",
@@ -12248,8 +12193,7 @@ checksum = "dc33ff2d4973d518d823d61aa239014831e521c75da58e3df4840d3f47749d09"
 [[package]]
 name = "raft-engine"
 version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1213c3a24e3fee8afcc74b2be08c4081adde96f092e0fc1c607abb3e16ae722e"
+source = "git+https://github.com/GreptimeTeam/raft-engine.git?rev=a049cf52bd6597417b60f4f6d9447e3f3839a5b7#a049cf52bd6597417b60f4f6d9447e3f3839a5b7"
 dependencies = [
  "byteorder",
  "crc32fast",
@@ -12267,9 +12211,9 @@ dependencies = [
  "num-derive",
  "num-traits",
  "parking_lot 0.12.4",
- "prometheus 0.13.4",
+ "prometheus",
  "prometheus-static-metric",
- "protobuf 2.28.0",
+ "prost 0.14.1",
  "rayon",
  "scopeguard",
  "serde",
@@ -13878,7 +13822,7 @@ dependencies = [
  "pipeline",
  "postgres-types",
  "pprof",
- "prometheus 0.14.0",
+ "prometheus",
  "promql-parser",
  "prost 0.14.1",
  "query",
@@ -14896,7 +14840,7 @@ dependencies = [
  "itertools 0.14.0",
  "lazy_static",
  "num_enum 0.7.4",
- "prometheus 0.14.0",
+ "prometheus",
  "prost 0.14.1",
  "serde",
  "serde_json",
@@ -15856,9 +15800,9 @@ dependencies = [
 
 [[package]]
 name = "tokio-metrics"
-version = "0.3.1"
+version = "0.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eace09241d62c98b7eeb1107d4c5c64ca3bd7da92e8c218c153ab3a78f9be112"
+checksum = "0e0410015c6db7b67b9c9ab2a3af4d74a942d637ff248d0d055073750deac6f9"
 dependencies = [
  "futures-util",
  "pin-project-lite",
@@ -15868,13 +15812,13 @@ dependencies = [
 
 [[package]]
 name = "tokio-metrics-collector"
-version = "0.2.3"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a8092b7a97ed5dac2f44892db190eca8f476ede0fa585bc87664de4151cd0b64"
+checksum = "f360c6fa7fd188e65904979ea07f1f44c57f0759ab18ecca88551c26acdf4cd6"
 dependencies = [
  "lazy_static",
  "parking_lot 0.12.4",
- "prometheus 0.13.4",
+ "prometheus",
  "tokio",
  "tokio-metrics",
 ]
@@ -17142,18 +17086,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c1c8e20c8a38fc7d65abfe74eb7280e4aa667e8eec8bc84996d2874810748d9"
 dependencies = [
  "rustls-pki-types",
-]
-
-[[package]]
-name = "which"
-version = "4.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "87ba24419a2078cd2b0f2ede2691b6c66d8e47836da3b6db8265ebad47afbfc7"
-dependencies = [
- "either",
- "home",
- "once_cell",
- "rustix 0.38.44",
 ]
 
 [[package]]
