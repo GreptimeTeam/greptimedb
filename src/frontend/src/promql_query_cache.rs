@@ -154,6 +154,14 @@ pub struct QueryIdentity {
     /// makes a mismatch impossible rather than something planning has to reject.
     pub step_ms: i64,
     /// The lookback delta planning applies, in milliseconds.
+    ///
+    /// Nothing in today's window allowlist reads `lookback_delta`: only subqueries do, and
+    /// no subquery is windowable, so this dimension currently separates no two requests
+    /// and must stay anyway. The day the allowlist admits an expression that reads the
+    /// delta — `deriv`, `predict_linear`, `holt_winters`, a subquery — two requests over
+    /// one chunk with different deltas answer different points, and a key without it would
+    /// serve one request's points to the other. Widening the allowlist has to keep this
+    /// field; removing it is not a cleanup, it is a correctness bug waiting for that day.
     pub lookback_ms: i64,
     /// The planner that evaluated the query.
     pub route: QueryRoute,

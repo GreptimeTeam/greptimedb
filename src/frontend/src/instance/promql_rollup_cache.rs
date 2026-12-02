@@ -1276,7 +1276,7 @@ mod tests {
     #[tokio::test]
     async fn a_direct_span_is_executed_but_not_inserted() {
         let cache = test_cache();
-        // Twelve points: two whole chunks and a two-point edge that may not be
+        // Forty-two points: two whole chunks and a two-point edge that may not be
         // keyed as a chunk.
         let stmt = range_stmt("cpu", HEAD_MS, 42, STEP_MS);
         let executor = RecordingExecutor::default();
@@ -1389,7 +1389,7 @@ mod tests {
         assert!(run(&failing, &cache, &stmt, "cpu").await.is_err());
         assert_eq!(0, cache.entry_count());
 
-        // Twelve points are the two chunks and a two-point edge, so the edge is a window
+        // Forty-two points are the two chunks and a two-point edge, so the edge is a window
         // of its own: failing it leaves the answer an error rather than the first window,
         // and the chunks that were read to the end stay as the complete entries they are.
         let cache = test_cache();
@@ -1402,7 +1402,7 @@ mod tests {
     #[tokio::test]
     async fn a_schema_change_between_two_spans_bypasses_the_cache() {
         let cache = test_cache();
-        // Twelve points: two whole chunks and a two-point edge, so the chunks and the
+        // Forty-two points: two whole chunks and a two-point edge, so the chunks and the
         // edge are two windows and the ALTER can land between them.
         let stmt = range_stmt("cpu", HEAD_MS, 42, STEP_MS);
         // The second window is read after the table's schema changed, so its rows cannot
@@ -1436,7 +1436,7 @@ mod tests {
     #[tokio::test]
     async fn a_coverage_without_a_cacheable_chunk_bypasses_the_cache() {
         let cache = test_cache();
-        // Four points are shorter than one chunk, so every point is an edge span.
+        // Nineteen points are shorter than one chunk, so every point is an edge span.
         let stmt = range_stmt("cpu", HEAD_MS, 19, STEP_MS);
 
         assert!(matches!(
@@ -1547,7 +1547,7 @@ mod tests {
     #[tokio::test]
     async fn a_direct_span_records_annotations_without_being_inserted() {
         let cache = test_cache();
-        // Twelve points: two whole chunks and a two-point edge that may not be keyed
+        // Forty-two points: two whole chunks and a two-point edge that may not be keyed
         // as a chunk.
         let stmt = range_stmt("cpu", HEAD_MS, 42, STEP_MS);
         let executor = RecordingExecutor::warning("the edge span warned");
