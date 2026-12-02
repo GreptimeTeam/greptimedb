@@ -60,12 +60,11 @@ pub(crate) fn expand(series: &Series) -> Dense {
         .collect::<Vec<_>>();
     for (position, row) in series.time.positions() {
         for (field_index, field) in cursors.iter_mut().enumerate() {
-            dense[position][field_index] =
-                match field.at(row).expect("the axis and the fields are aligned") {
-                    SampleRef::Missing => None,
-                    SampleRef::Float(value) => Some(value),
-                    SampleRef::Histogram(_) => panic!("unexpected histogram sample"),
-                };
+            dense[position][field_index] = match field.at(row) {
+                SampleRef::Missing => None,
+                SampleRef::Float(value) => Some(value),
+                SampleRef::Histogram(_) => panic!("unexpected histogram sample"),
+            };
         }
     }
     dense
@@ -159,7 +158,7 @@ pub(crate) fn stitch(pieces: &[Series]) -> Dense {
             .collect::<Vec<_>>();
         for (position, row) in piece.time.positions() {
             for (field, cursor) in cursors.iter_mut().enumerate() {
-                let sample = cursor.at(row).expect("the axis and the fields are aligned");
+                let sample = cursor.at(row);
                 let target = &mut dense[position][field];
                 assert!(
                     target.is_none() || matches!(sample, SampleRef::Missing),
@@ -499,11 +498,9 @@ pub(crate) fn points_of(series: &Series) -> Points {
     series
         .time
         .positions()
-        .filter_map(|(position, row)| {
-            match cursor.at(row).expect("the axis and the fields are aligned") {
-                SampleRef::Float(value) => Some((position, canonical_bits(value))),
-                _ => None,
-            }
+        .filter_map(|(position, row)| match cursor.at(row) {
+            SampleRef::Float(value) => Some((position, canonical_bits(value))),
+            _ => None,
         })
         .collect()
 }
