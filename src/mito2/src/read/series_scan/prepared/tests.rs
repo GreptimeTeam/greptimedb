@@ -47,6 +47,60 @@ use crate::test_util::sst_util::{new_sparse_primary_key, sst_region_metadata_wit
 use crate::test_util::{TestEnv, flush_region};
 
 #[test]
+fn discovery_batch_comparison_preserves_tsid_collisions() {
+    let batch = |count, tag| {
+        RecordBatch::try_from_iter([
+            (
+                DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
+                Arc::new(UInt32Array::from(vec![1])) as ArrayRef,
+            ),
+            (
+                DATA_SCHEMA_TSID_COLUMN_NAME,
+                Arc::new(UInt64Array::from(vec![2])),
+            ),
+            (ROW_COUNT_COLUMN, Arc::new(UInt64Array::from(vec![count]))),
+            ("label", Arc::new(StringArray::from(vec![tag]))),
+        ])
+        .unwrap()
+    };
+    let original = batch(10, Some("a"));
+    assert!(same_series_rows(&original, &batch(20, Some("a"))));
+    assert!(!same_series_rows(&original, &batch(10, Some("b"))));
+    assert!(!same_series_rows(&original, &batch(10, None)));
+}
+
+#[test]
+fn discovery_batch_retention_respects_pool_and_cache_limits() {
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, UnboundedMemoryPool};
+
+    let limited: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(DiscoveryBatches::MAX_BYTES));
+    assert!(DiscoveryBatches::new(&limited).is_none());
+    assert_eq!(limited.reserved(), 0);
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+    let mut batches = DiscoveryBatches::new(&pool).unwrap();
+    let small = RecordBatch::try_from_iter([(
+        DATA_SCHEMA_TSID_COLUMN_NAME,
+        Arc::new(UInt64Array::from(vec![1])) as ArrayRef,
+    )])
+    .unwrap();
+    let large = RecordBatch::try_from_iter([(
+        DATA_SCHEMA_TSID_COLUMN_NAME,
+        Arc::new(UInt64Array::from(vec![1; DiscoveryBatches::MAX_BYTES / 8])) as ArrayRef,
+    )])
+    .unwrap();
+    assert!(large.get_array_memory_size() > DiscoveryBatches::MAX_BYTES);
+    assert!(!batches.check_for_repeat(0, &small));
+    assert!(!batches.check_for_repeat(0, &large));
+    assert!(batches.check_for_repeat(0, &small));
+    assert!(!batches.check_for_repeat(DiscoveryBatches::MAX_BATCHES, &small));
+    assert!(!batches.check_for_repeat(DiscoveryBatches::MAX_BATCHES, &small));
+    assert_eq!(pool.reserved(), small.get_array_memory_size());
+    drop(batches);
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[test]
 fn narthex_partition_filter_ignores_empty_and_matching_rules() {
     // Frontend-created unpartitioned regions persist Some("") rather than None.
     assert!(narthex_partition_filter(None, None).unwrap().is_none());
