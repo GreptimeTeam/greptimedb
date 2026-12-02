@@ -232,8 +232,11 @@ scope before the next one starts:
 3. Read every region's leader row from `region_info` again.
 4. Compute the dirty ranges of each region. A file is dirty when its `sequence`
    is greater than `W(r)` or `NULL`, and its `file_id` is not in `K(r)`. The
-   dirty ranges are the `[min_ts, max_ts]` of the dirty files. A region without
-   a stored watermark has no `K(r)` either, so all of its files are dirty.
+   dirty ranges are the `[min_ts, max_ts]` of the dirty files; a flushed file's
+   manifest `[min_ts, max_ts]` covers every row written to it, including delete
+   tombstones (both mixed with puts and in tombstone-only flushes). A region
+   without a stored watermark has no `K(r)` either, so all of its files are
+   dirty.
 
    A `NULL` bound is unbounded on that side.
 
@@ -424,6 +427,7 @@ creating it again with `--force`, which deletes it first.
 | A table is repartitioned while a run exports it | The check after the export resets the table when the partitioning it reads differs from the one detection recorded; it must not happen during a run |
 | A table is renamed while a run exports it | Not reliably detected; it must not happen during a run |
 | The `append_mode` of a table changes | The region is treated as having no watermark and no known files |
+| A table drops or retypes a column, or is dropped and recreated with an incompatible schema | Every existing `Completed` chunk that holds data for the table is exported again; purely additive `ADD COLUMN` (nullable or with a `DEFAULT`) keeps existing chunks |
 | Staging files listed with `visible = false` | Counted like any other file; the files admitted later get a sequence above the watermark |
 | Files written before `FileMeta.sequence` existed (releases before v0.12.0) | Dirty once; each compaction that includes one produces a new `NULL` file that is dirty once |
 | Repartition creates regions | No watermark, so all of their files are dirty |
@@ -468,11 +472,36 @@ and table name it was exported under.
   repartition while a run exports, see
   [What the argument assumes](#what-the-argument-assumes).
 - **Table dropped and created again under the same name.** The new table has
-  new region ids and no watermark. Chunks that are kept still hold rows of the
-  old table under that name, which is a removal that is not propagated.
+  new region ids and no watermark. When its definition is a purely additive
+  change over the table's previous DDL in the snapshot (as defined under
+  **Column changes** below), chunks that are kept still hold rows of the old
+  table under that name, which is a removal that is not propagated. Otherwise,
+  every existing `Completed` chunk that holds data for that table is exported
+  again so that `COPY DATABASE FROM` does not fail on old files whose columns
+  conflict with the new definition (such as a new `NOT NULL` column without a
+  `DEFAULT`, an incompatible shared column type, a renamed `TIME INDEX` column,
+  or disjoint columns).
 - **Column changes.** Kept chunks hold files written with the earlier columns.
-  Import matches columns by name. See
-  [Decisions still requiring implementation review](#decisions-still-requiring-implementation-review).
+  `COPY DATABASE FROM` accepts older Parquet files after `ADD COLUMN`
+  (nullable, `DEFAULT`, `NOT NULL DEFAULT`, or `PRIMARY KEY` with `DEFAULT`),
+  after `DROP COLUMN` alone, and after supported `MODIFY COLUMN` casts, but
+  fails when a dropped column name is later added back with a non-castable type
+  or when a dropped-and-recreated table has incompatible columns. Because the
+  snapshot's merged DDL keeps only the latest definition of each existing table
+  and does not record dropped columns across runs, the CLI compares each
+  existing table's current DDL with its previous DDL in `schema/` during
+  detection. Kept chunks are left untouched only when the change is purely
+  additive: every column in the previous DDL still exists with the same data
+  type and has not tightened from nullable to `NOT NULL`, the `TIME INDEX`
+  column name is unchanged, and every newly added column is nullable or has a
+  `DEFAULT`. For any other column change (`DROP COLUMN`, `MODIFY COLUMN`, or an
+  incompatible recreation), the run plans every existing `Completed` chunk that
+  holds data for that table — in the default layout, chunks whose `files`
+  include a data file for that table (or, if a file name cannot be mapped, every
+  `Completed` chunk with files for that schema); in the packed layout, chunks
+  whose pack index names the table (or every `Completed` chunk with files for
+  that schema). This keeps every kept file's columns a type-matching subset of
+  the current DDL without extra manifest state.
 
 ## Planning a run
 
@@ -485,7 +514,10 @@ A run with range end `E` and previous end `E0` plans:
 - the open chunk `[g, E0)`, if there is one, replaced by `[g, min(g + window, E))`;
 - every grid chunk from the first boundary at or after `E0` up to `E`, the last
   one clamped to `E`;
-- every other existing chunk that intersects a dirty range.
+- every other existing chunk that intersects a dirty range;
+- every existing `Completed` chunk that holds data for a table whose DDL changed
+  non-additively, as described in
+  [Tables that appear, disappear or change](#tables-that-appear-disappear-or-change).
 
 With `E == E0` the first two items do not apply, and an open chunk is treated
 in the third item like every other existing chunk. The first run has no previous
@@ -595,10 +627,13 @@ between runs.
 
 1. Read the manifest. If `pending` is present, continue at step 4 with the
    recorded plan and ignore `--end-time`.
-2. Run detection and planning. Nothing has been written so far.
+2. Run detection and planning, including fetching current table DDLs and
+   comparing them with the snapshot's previous `schema/` files. Nothing has been
+   written so far.
 3. Write `pending` and the advanced `next_chunk_id` in one manifest write.
-4. Write the merged schema files. From here on the DDL describes every table
-   that a kept or a new chunk can hold.
+4. Write the merged schema files (using the source DDLs captured in step 2 on a
+   fresh run, or fetched again on resume). From here on the DDL describes every
+   table that a kept or a new chunk can hold.
 5. For each planned chunk not yet committed: clear its directory, export it,
    then commit the replacement as described above and remove it from `pending`.
    Chunks may be exported concurrently under `--chunk-parallelism`; commits are
@@ -631,7 +666,9 @@ lost its state stay as they are until a later run replaces them.
 
 A snapshot with a pending run can be imported. It is then incomplete: the added
 range, the dirty chunks, and the data of tables created or renamed since the
-previous run may not have been exported yet.
+previous run may not have been exported yet. If the pending run is replacing
+chunks after a non-additive column change or incompatible table recreation,
+importing before those chunks are replaced can fail against the updated DDL.
 
 The rule that one snapshot path belongs to one export task at a time still
 applies. `export-v2 verify` treats the directories of pending chunks as in
@@ -705,7 +742,10 @@ do today when the same snapshot is imported twice.
   every schema of the snapshot.
 - **Table changes.** After a rename or a change of `append_mode`, every file of
   the table is dirty and every chunk that holds its data is exported again.
-  After a repartition the same holds for the newly admitted files.
+  After a repartition the same holds for the newly admitted files. A purely
+  additive `ADD COLUMN` (nullable or with a `DEFAULT`) re-exports nothing; a
+  `DROP COLUMN`, `MODIFY COLUMN`, or incompatible drop-and-recreate exports
+  again every existing `Completed` chunk that holds data for the table.
 - **Known files.** `K(r)` is stored in the manifest, one file id per entry. It
   is normally empty or holds the few files flushed while a run was listing.
   After a repartition it can hold every file of the affected regions, until a
@@ -771,16 +811,7 @@ Rejected for the reasons given in [Replacing a chunk](#replacing-a-chunk).
 
 # Decisions still requiring implementation review
 
-1. **An inferred engine property.** That the manifest time range of a flushed
-   file covers every row in it, including delete tombstones, was inferred from
-   the code and not confirmed by a test. It is covered by the acceptance tests
-   below.
-2. **Column changes between runs.** Whether `COPY DATABASE FROM` accepts a file
-   written before a column was added, dropped or retyped must be confirmed for
-   each kind of change. The same question arises for a table that was dropped
-   and created again with different columns. A change that import does not
-   accept must be handled by exporting the table again in full.
-3. **Pending WAL tails.** Tail replay publishes files with sequences that can be
+1. **Pending WAL tails.** Tail replay publishes files with sequences that can be
    at or below a stored watermark. They are the only such files: a file written
    later by a flush, a compaction or a region edit, on the same leader or on a
    later one, has a sequence above the watermark or holds only rows that were
@@ -788,21 +819,21 @@ Rejected for the reasons given in [Replacing a chunk](#replacing-a-chunk).
    `region_info` does not report them. A deployment that has them needs a guard
    that fails detection while a region has pending tails, which requires
    exposing them.
-4. **Scans answered by an older copy of a region.** The first assumption in
+2. **Scans answered by an older copy of a region.** The first assumption in
    [What the argument assumes](#what-the-argument-assumes) can only be enforced
    by the server, for example by a datanode that rejects a scan for a region it
    does not lead unless the request asks for a follower read. The check on the
    client side misses an old leader whose registration expired, a follower peer
    that has not caught up, and a route from before a split. See
    [#10719](https://github.com/GreptimeTeam/greptimedb/issues/10719).
-5. **Tables that change during a run.** No datanode reports the partition rule
+3. **Tables that change during a run.** No datanode reports the partition rule
    of a region over SQL, and `information_schema.partitions` is served from the
    route cache of the frontend, so the check after the export can miss a
    repartition. A counter in `region_info` that advances whenever a region
    installs a new partition rule, compared before detection and after the last
    scan, would make it reliable. A rename leaves no trace on the regions at
    all.
-6. **Replacement granularity.** Replacing a chunk for all schemas is simple but
+4. **Replacement granularity.** Replacing a chunk for all schemas is simple but
    exports schemas that did not change. Per-schema replacement would need chunk
    metadata per schema.
 
@@ -838,6 +869,12 @@ Rejected for the reasons given in [Replacing a chunk](#replacing-a-chunk).
   each leaves a snapshot that imports successfully and contains the expected
   tables, in both layouts. The same for a created and a dropped Metric logical
   table.
+- Adding a nullable or `DEFAULT` column between runs keeps existing chunks and
+  imports cleanly. Dropping a column, modifying a column type, dropping and
+  re-adding a column with an incompatible type, or dropping and recreating a
+  table with incompatible columns (new `NOT NULL` without a `DEFAULT`,
+  incompatible shared column type, renamed `TIME INDEX`, or disjoint columns)
+  re-exports existing chunks holding the table so that import succeeds.
 - A run interrupted after `pending` is written, one interrupted after the schema
   files are written, and one interrupted between a manifest replacement and the
   directory deletion are each completed by the next invocation, and `verify`
