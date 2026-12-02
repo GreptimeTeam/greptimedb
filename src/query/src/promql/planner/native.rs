@@ -1426,9 +1426,10 @@ impl PromPlanner {
             }
             Err(e) => return Err(e).context(DataFusionPlanningSnafu),
         };
+        // A range selector root drops rows stale in any field, so it does not also become stored
+        // rows. Rows answer the statement; a frame is a binary operand and keeps reading samples.
         if sample_window.is_some() {
             compiled.tree = matrix_rows(&compiled.tree).context(DataFusionPlanningSnafu)?;
-        // Rows answer the statement; a frame is a binary operand and keeps reading samples.
         } else if format == FusedOutputFormat::PlainRows
             && let Some(tree) = stored_rows(&compiled.tree).context(DataFusionPlanningSnafu)?
         {

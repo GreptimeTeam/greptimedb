@@ -921,9 +921,7 @@ impl InstantRuntime {
             InstantValue::Sample
             | InstantValue::Row
             | InstantValue::MatrixRows
-            | InstantValue::InfoTimestamp => {
-                Ok(metric.clone())
-            }
+            | InstantValue::InfoTimestamp => Ok(metric.clone()),
         }
     }
 
