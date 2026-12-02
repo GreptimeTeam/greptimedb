@@ -26,14 +26,13 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::fmt::Write as _;
 use std::sync::Arc;
 #[cfg(any(test, feature = "testing"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use common_recordbatch::RecordBatches;
-use datatypes::arrow::datatypes::Schema as ArrowSchema;
+use datatypes::arrow::datatypes::{Schema as ArrowSchema, SchemaRef as ArrowSchemaRef};
 use moka::sync::Cache;
 use promql_parser::parser::EvalStmt;
 use query::promql::label_values::signed_millis_since_epoch;
@@ -69,53 +68,52 @@ pub enum QueryRoute {
 /// filled before the ALTER and one read after it hold different rows under the same
 /// `table_id`, and a hit of the first must never be merged with a fill of the second.
 ///
-/// The canonical text is what equality and the hash read, so two schemas that print the
-/// same are one identity. Metadata maps are sorted into that text, so the order one of
-/// them happens to iterate in cannot split a single schema into two keys.
+/// The arrow schema is the comparison itself: `Field` and `Schema` compare and hash the
+/// same name, type, nullability and metadata, and both sort a metadata map's keys before
+/// reading them, so the order one of them happens to iterate in cannot split a single
+/// schema into two keys.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct PlanSchema {
-    text: Arc<str>,
-}
+pub struct PlanSchema(ArrowSchemaRef);
 
 impl PlanSchema {
     /// The schema `schema` describes.
     pub fn of(schema: &ArrowSchema) -> Self {
-        let mut text = String::new();
-        for field in schema.fields() {
-            let _ = write!(
-                text,
-                "{:?}:{:?}:{:?};",
-                field.name(),
-                field.data_type(),
-                field.is_nullable()
-            );
-            for (key, value) in sorted_metadata(field.metadata()) {
-                let _ = write!(text, "{key:?}={value:?};");
-            }
-            text.push('|');
-        }
-        for (key, value) in sorted_metadata(schema.metadata()) {
-            let _ = write!(text, "{key:?}={value:?};");
-        }
-        Self {
-            text: Arc::from(text),
-        }
+        Self(Arc::new(schema.clone()))
     }
 
-    /// The heap bytes the canonical text holds, which is what an entry is charged for it.
+    /// The heap bytes an entry is charged for the schema it is keyed by.
+    ///
+    /// The fields' names and metadata are what a schema holds, and [`FIELD_BYTES`] stands
+    /// in for the field, its name's allocation, and the schema's own vectors, which are not
+    /// measured one by one.
     fn bytes(&self) -> u64 {
-        u64::try_from(self.text.len()).unwrap_or(u64::MAX)
+        let schema = &self.0;
+        schema
+            .fields()
+            .iter()
+            .map(|field| {
+                FIELD_BYTES
+                    .saturating_add(text_bytes(field.name()))
+                    .saturating_add(metadata_bytes(field.metadata()))
+            })
+            .fold(metadata_bytes(schema.metadata()), u64::saturating_add)
     }
 }
 
-/// The entries of `metadata` in one fixed order, so one map always prints the same text.
-fn sorted_metadata(metadata: &HashMap<String, String>) -> Vec<(&str, &str)> {
-    let mut entries: Vec<(&str, &str)> = metadata
+/// What one field of a key's schema is charged beyond the bytes of its text.
+const FIELD_BYTES: u64 = 64;
+
+/// The bytes a metadata map's keys and values hold.
+fn metadata_bytes(metadata: &HashMap<String, String>) -> u64 {
+    metadata
         .iter()
-        .map(|(key, value)| (key.as_str(), value.as_str()))
-        .collect();
-    entries.sort_unstable();
-    entries
+        .map(|(key, value)| text_bytes(key).saturating_add(text_bytes(value)))
+        .fold(0, u64::saturating_add)
+}
+
+/// The bytes a text holds.
+fn text_bytes(text: &str) -> u64 {
+    u64::try_from(text.len()).unwrap_or(u64::MAX)
 }
 
 /// Every dimension two requests must agree on before one may reuse the other's
@@ -1008,12 +1006,21 @@ impl PromqlRollupCache {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
     use std::time::UNIX_EPOCH;
 
     use datatypes::arrow::datatypes::{DataType as ArrowDataType, Field};
     use promql_parser::parser::parse;
 
     use super::*;
+
+    /// The hash a schema keys an entry by.
+    fn hash_of(schema: &PlanSchema) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        schema.hash(&mut hasher);
+        hasher.finish()
+    }
 
     /// One minute, the step every clock-aligned test uses.
     const STEP_MS: i64 = 60_000;
@@ -1518,6 +1525,26 @@ mod tests {
         // ... while the shape that filled it is served.
         assert!(matches!(cache.lookup(&key), Lookup::Hit { .. }));
         assert_eq!(cache.entry_count(), 1);
+    }
+
+    #[test]
+    fn a_schemas_metadata_order_does_not_split_its_identity() {
+        // The same metadata inserted in another order is one schema: arrow's `Eq` and
+        // `Hash` both read a metadata map's keys sorted, so neither the order the map
+        // iterates in nor the order it was built in can key one shape twice.
+        let schema = |entries: [(&str, &str); 2]| {
+            let metadata = entries
+                .into_iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect::<HashMap<_, _>>();
+            PlanSchema::of(&ArrowSchema::new(vec![
+                Field::new("greptime_value", ArrowDataType::Float64, true).with_metadata(metadata),
+            ]))
+        };
+        let first = schema([("unit", "seconds"), ("kind", "gauge")]);
+        let second = schema([("kind", "gauge"), ("unit", "seconds")]);
+        assert_eq!(first, second);
+        assert_eq!(hash_of(&first), hash_of(&second));
     }
 
     #[test]

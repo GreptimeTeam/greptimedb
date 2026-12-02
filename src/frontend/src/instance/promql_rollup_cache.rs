@@ -503,8 +503,10 @@ fn resolve<'a>(
 ///
 /// The chunks of `keys` are adjacent, so one execution covers them all and the rows it
 /// returned are split back into the chunks they belong to: a chunk is the unit a lookup
-/// serves, so it is also the unit a fill stores. Answers [`None`] when the rows do not
-/// join the result, in which case nothing was stored.
+/// serves, so it is also the unit a fill stores. A chunk the window answered no row for is
+/// stored too, as the empty answer it is: the window was read to the end, so its emptiness
+/// is complete and re-reading it would repeat a read that already said so. Answers [`None`]
+/// when the rows do not join the result, in which case nothing was stored.
 async fn fill_misses<E>(
     executor: &E,
     cache: &PromqlRollupCache,
@@ -534,11 +536,10 @@ where
     // A chunk's payload is taken before its rows join the merge, which consumes them; it
     // is stored only once the whole run joined it, so a schema that changed under the plan
     // stores nothing.
-    let mut payloads = Vec::with_capacity(parts.len());
-    for rows in &parts {
-        let read_any = rows.iter().any(|batch| batch.num_rows() > 0);
-        payloads.push(read_any.then(|| clone_rows(rows)).transpose()?);
-    }
+    let payloads = parts
+        .iter()
+        .map(clone_rows)
+        .collect::<server_error::Result<Vec<_>>>()?;
     for rows in parts {
         if !merged.push(rows) {
             return Ok(None);
@@ -546,11 +547,7 @@ where
     }
     let annotations = Arc::new(window.annotations);
     for (key, payload) in keys.iter().zip(payloads) {
-        // A chunk the window produced no row for stays absent: storing it would tell every
-        // later request that it was read to the end when it answered nothing.
-        if let Some(payload) = payload {
-            cache.insert(key, Arc::new(payload), annotations.clone());
-        }
+        cache.insert(key, Arc::new(payload), annotations.clone());
     }
     Ok(Some(annotations))
 }
@@ -1097,6 +1094,24 @@ mod tests {
         }
     }
 
+    /// An executor that answers every point of its window but no row for the points of the
+    /// second of the three chunks the tests' statements cover.
+    struct EmptyMiddleChunkExecutor;
+
+    #[async_trait]
+    impl WindowExecutor for EmptyMiddleChunkExecutor {
+        async fn execute_window(&self, stmt: EvalStmt) -> server_error::Result<WindowOutput> {
+            let points = grid_points(&stmt)
+                .into_iter()
+                .filter(|ms| !(HEAD_MS + CHUNK_MS..HEAD_MS + 2 * CHUNK_MS).contains(ms))
+                .collect::<Vec<_>>();
+            Ok(WindowOutput {
+                rows: rows_at(&points),
+                annotations: CachedAnnotations::default(),
+            })
+        }
+    }
+
     /// An executor that answers its later windows under another schema, as a table
     /// altered under a running statement does.
     #[derive(Default)]
@@ -1480,6 +1495,50 @@ mod tests {
         assert_eq!(
             vec!["the edge span warned".to_string()],
             recorded(&warm).warnings()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_chunk_is_stored_as_the_complete_answer_it_is() {
+        let cache = test_cache();
+        // Sixty points are three whole chunks, and the read answers nothing for the middle
+        // one: it was still read to the end, so its emptiness is the answer.
+        let stmt = range_stmt("cpu", HEAD_MS, 60, STEP_MS);
+        let expected = (0..60)
+            .map(|index| HEAD_MS + index * STEP_MS)
+            .filter(|ms| !(HEAD_MS + CHUNK_MS..HEAD_MS + 2 * CHUNK_MS).contains(ms))
+            .collect::<Vec<_>>();
+
+        let cold = merged(
+            run(&EmptyMiddleChunkExecutor, &cache, &stmt, "cpu")
+                .await
+                .unwrap(),
+        );
+        assert_eq!(expected, points(&cold));
+        assert_eq!(
+            3,
+            cache.entry_count(),
+            "the chunk that read no rows is an entry too"
+        );
+
+        // The warm request executes nothing at all, the empty chunk included.
+        let warm = merged(run(&ForbiddenExecutor, &cache, &stmt, "cpu").await.unwrap());
+        assert_eq!(expected, points(&warm));
+        assert_eq!(3, cache.hit_count(), "all three chunks were served");
+
+        // A request that is the empty chunk alone is answered from the entry, under the
+        // schema of the read rather than as a batch without columns.
+        let empty = range_stmt("cpu", HEAD_MS + CHUNK_MS, CHUNK_STEPS as u64, STEP_MS);
+        let rows = merged(
+            run(&ForbiddenExecutor, &cache, &empty, "cpu")
+                .await
+                .unwrap(),
+        );
+        assert!(points(&rows).is_empty());
+        assert_eq!(
+            rows_of(&empty).schema().arrow_schema(),
+            rows.schema().arrow_schema(),
+            "an empty chunk answers with the schema of the read behind it"
         );
     }
 
