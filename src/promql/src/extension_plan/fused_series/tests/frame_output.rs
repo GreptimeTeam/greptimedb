@@ -185,9 +185,9 @@ async fn sparse_instant_frame_preserves_positions_nulls_and_nan_across_formats()
 }
 
 #[tokio::test]
-async fn abs_rate_frame_matches_plain_rows_with_exact_values_and_labels() {
+async fn rate_frame_matches_plain_rows_with_exact_values_and_labels() {
     let rate = rate_tree();
-    let tree = NativeTree::try_new(NativeNode {
+    let abs_rate = NativeTree::try_new(NativeNode {
         expr: NativeExpr::Map {
             input: Box::new(rate.root().clone()),
             op: BoundMap {
@@ -197,11 +197,17 @@ async fn abs_rate_frame_matches_plain_rows_with_exact_values_and_labels() {
         output: rate.root().output.clone(),
     })
     .unwrap();
+    for (promql, tree) in [("rate(x[5m])", rate), ("abs(rate(x[5m]))", abs_rate)] {
+        assert_frame_matches_plain_rows(promql, tree).await;
+    }
+}
+
+async fn assert_frame_matches_plain_rows(promql: &'static str, tree: NativeTree) {
     let batches = two_series_frames();
     let binding = binding(&tree);
     let make_node = |format| {
         FusedSeries::try_new_with_format(
-            Arc::from("abs(rate(x[5m]))"),
+            Arc::from(promql),
             tree.clone(),
             binding.clone(),
             vec![input_plan(frame_schema())],
