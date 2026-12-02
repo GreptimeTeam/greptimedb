@@ -91,7 +91,6 @@ fn raw_schema_with_fields(count: usize) -> Arc<SeriesSchema> {
     })
 }
 
-/// A statement over 100 seconds in 5-second steps, which is 21 grid points.
 /// Compiles `query` with every selector bound to [`raw_schema`] and read as floats.
 fn compile_float_selectors(query: &str) -> datafusion::error::Result<CompiledTree> {
     compile_selectors(
@@ -102,6 +101,7 @@ fn compile_float_selectors(query: &str) -> datafusion::error::Result<CompiledTre
     )
 }
 
+/// A statement over 100 seconds in 5-second steps, which is 21 grid points.
 fn eval_stmt(query: &str) -> EvalStmt {
     eval_stmt_over(query, Duration::from_secs(100))
 }
@@ -2005,8 +2005,7 @@ fn a_scalar_function_over_the_wrong_arguments_is_refused() {
     ];
     for (edit, expected) in cases {
         let stmt = with_call_arguments("max_of(1, 2)", edit);
-        let error = compile(&stmt, raw_schema(), SeriesOrdering::KeyThenTime)
-            .expect_err("the call compiled, and it should not have");
+        let error = compile(&stmt, raw_schema(), SeriesOrdering::KeyThenTime).expect_err(expected);
         assert!(
             matches!(error, DataFusionError::NotImplemented(_)),
             "the refusal did not report NotImplemented, so the statement would not fall back: {error}"
