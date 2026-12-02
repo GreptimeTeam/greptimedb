@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::{BTreeSet, BinaryHeap, HashSet};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -24,8 +24,8 @@ use common_query::series_frame::{
     PendingBatching, pack_raw_series_with, raw_series_frame_schema_with_ordering,
 };
 use common_recordbatch::adapter::{
-    ForeignFileRowCreatorReports, RecordBatchStreamAdapter, RegionQueryStatCounters,
-    SERIES_SCAN_EXEC_NAME,
+    ForeignFileRowCreatorReports, ObservedPartitionExpr, RecordBatchStreamAdapter,
+    RegionQueryStatCounters, SERIES_SCAN_EXEC_NAME,
 };
 use common_recordbatch::{
     DfRecordBatch, DfSendableRecordBatchStream, MemoryTrackedStream, QueryMemoryTracker,
@@ -99,6 +99,13 @@ pub struct RegionScanExec {
     /// and a rebuilt [`RecordBatchMetrics`] cannot recover one. Shared with the clones that
     /// re-assign partition ranges, so an answer stated before a re-assignment is not lost.
     foreign_file_row_creators: Arc<ForeignFileRowCreatorReports>,
+    /// The `(region, partition expression)` pairs the partition streams reported reading, each
+    /// stream reporting when it ends.
+    ///
+    /// The scanner's stream states them, and this node is what a plan-level collector can ask
+    /// after the read: a rebuilt [`RecordBatchMetrics`] sees only the plan's figures, so a slice
+    /// that existed only in the stream's metrics disappears with the stream.
+    observed_slices: Arc<ObservedSliceReports>,
 }
 
 impl std::fmt::Debug for RegionScanExec {
@@ -338,6 +345,7 @@ impl RegionScanExec {
             query_memory_tracker,
             pushed_dyn_filters: Arc::new(Mutex::new(Vec::new())),
             foreign_file_row_creators: Arc::new(ForeignFileRowCreatorReports::new()),
+            observed_slices: Arc::new(ObservedSliceReports::new()),
         })
     }
 
@@ -413,6 +421,7 @@ impl RegionScanExec {
             query_memory_tracker: self.query_memory_tracker.clone(),
             pushed_dyn_filters: self.pushed_dyn_filters.clone(),
             foreign_file_row_creators: self.foreign_file_row_creators.clone(),
+            observed_slices: self.observed_slices.clone(),
         })
     }
 
@@ -428,6 +437,15 @@ impl RegionScanExec {
     /// leaves this unknown instead of answering "delivered none".
     pub fn foreign_file_row_creators(&self) -> Option<Vec<u64>> {
         self.foreign_file_row_creators.answer()
+    }
+
+    /// The `(region, partition expression)` pairs this node's partition streams reported reading,
+    /// sorted and deduplicated.
+    ///
+    /// A partition states them when its stream ends, so a caller asks after the read finished; a
+    /// partition that never ran opened nothing and adds nothing.
+    pub fn observed_slices(&self) -> Vec<ObservedPartitionExpr> {
+        self.observed_slices.slices()
     }
 
     pub fn with_distinguish_partition_range(&self, distinguish_partition_range: bool) {
@@ -911,7 +929,7 @@ impl ExecutionPlan for SeriesScanExec {
             span,
             await_timer: None,
             dyn_filter: None,
-            creator_report: None,
+            terminal_report: None,
         }))
     }
 }
@@ -1005,8 +1023,9 @@ impl ExecutionPlan for RegionScanExec {
             span,
             await_timer: None,
             dyn_filter,
-            creator_report: Some(CreatorReport {
+            terminal_report: Some(TerminalReport {
                 reports: self.foreign_file_row_creators.clone(),
+                observed_slices: self.observed_slices.clone(),
                 partition,
                 partitions: self.properties.output_partitioning().partition_count(),
             }),
@@ -1144,9 +1163,42 @@ impl DisplayAs for RegionScanExec {
     }
 }
 
-/// Where a partition stream of [`RegionScanExec`] reports what it delivered when it ends.
-struct CreatorReport {
+/// The `(region, partition expression)` pairs one region scan's partition streams reported
+/// reading, each stream reporting when it ends.
+///
+/// A slice states which rows the read opened, not how often it opened them, so the partitions'
+/// answers are unioned.
+#[derive(Debug, Default)]
+pub struct ObservedSliceReports {
+    slices: Mutex<BTreeSet<ObservedPartitionExpr>>,
+}
+
+impl ObservedSliceReports {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Unions the slices one partition's stream reported when it ended.
+    pub fn record(&self, slices: impl IntoIterator<Item = ObservedPartitionExpr>) {
+        self.lock().extend(slices);
+    }
+
+    /// Every slice the partitions reported, sorted and deduplicated.
+    pub fn slices(&self) -> Vec<ObservedPartitionExpr> {
+        self.lock().iter().cloned().collect()
+    }
+
+    /// A panic while the set is held cannot leave it inconsistent (an insert is the only
+    /// mutation), so a poisoned lock is recovered instead of failing the caller.
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeSet<ObservedPartitionExpr>> {
+        self.slices.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Where a partition stream of [`RegionScanExec`] reports what it delivered and read when it ends.
+struct TerminalReport {
     reports: Arc<ForeignFileRowCreatorReports>,
+    observed_slices: Arc<ObservedSliceReports>,
     partition: usize,
     partitions: usize,
 }
@@ -1157,8 +1209,8 @@ pub struct StreamWithMetricWrapper {
     span: Span,
     await_timer: Option<Instant>,
     dyn_filter: Option<Arc<dyn PhysicalExpr>>,
-    /// Where this stream states its terminal creator answer, taken once the stream ended.
-    creator_report: Option<CreatorReport>,
+    /// Where this stream states its terminal answer, taken once the stream ended.
+    terminal_report: Option<TerminalReport>,
 }
 
 impl Stream for StreamWithMetricWrapper {
@@ -1204,16 +1256,22 @@ impl Stream for StreamWithMetricWrapper {
             }
             Poll::Ready(None) => {
                 // The stream is over, so what its metrics state now is the terminal answer. It is
-                // an answer about the rows it delivered, which is what the plan's collector must
-                // see: DataFusion's own metrics carry figures only.
-                if let Some(report) = this.creator_report.take() {
-                    let answer = this
-                        .stream
-                        .metrics()
-                        .and_then(|metrics| metrics.foreign_file_row_creators);
-                    report
-                        .reports
-                        .record(report.partition, report.partitions, answer);
+                // an answer about the rows it delivered and the slices it opened, which is what
+                // the plan's collector must see: DataFusion's own metrics carry figures only.
+                if let Some(report) = this.terminal_report.take() {
+                    let metrics = this.stream.metrics();
+                    report.reports.record(
+                        report.partition,
+                        report.partitions,
+                        metrics
+                            .as_ref()
+                            .and_then(|metrics| metrics.foreign_file_row_creators.clone()),
+                    );
+                    report.observed_slices.record(
+                        metrics
+                            .map(|metrics| metrics.observed_slices)
+                            .unwrap_or_default(),
+                    );
                 }
                 Poll::Ready(None)
             }

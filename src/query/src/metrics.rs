@@ -398,9 +398,10 @@ fn collect_region_watermarks(plan: Arc<dyn ExecutionPlan>) -> Vec<RegionWatermar
 /// Collects the `(region, partition expression)` pairs the plan's region scans read.
 ///
 /// `own` carries the slices of the stream that already reported them (a local region scan
-/// in standalone mode), and every merge-scan sub-stage contributes the slices of its own
-/// regions. A slice reported by two branches is one slice, because it states what was read,
-/// not how often.
+/// in standalone mode), a region scan node carries the slices its partition streams reported
+/// when they ended, and every merge-scan sub-stage contributes the slices of its own regions.
+/// A slice reported by two branches is one slice, because it states what was read, not how
+/// often.
 fn collect_observed_slices(
     plan: Arc<dyn ExecutionPlan>,
     own: &RecordBatchMetrics,
@@ -410,6 +411,12 @@ fn collect_observed_slices(
 
     let mut stack = vec![plan];
     while let Some(plan) = stack.pop() {
+        // A region scan keeps the slices its partition streams state when they end, which is
+        // the only source of them once the stream of a plan that ran in this process is
+        // rebuilt from the plan's figures.
+        if let Some(region_scan) = plan.downcast_ref::<RegionScanExec>() {
+            merged.extend(region_scan.observed_slices());
+        }
         if let Some(merge_scan) = plan.downcast_ref::<MergeScanExec>()
             && !merge_scan.is_flow_sink_scan()
         {
@@ -778,6 +785,103 @@ mod tests {
                 watermark: None,
                 visible_foreign_file_creators: None,
             }]
+        );
+    }
+
+    /// A stream whose metrics state one slice the read opened, the way a storage engine's
+    /// physical-sequence scan states it.
+    struct SliceReportingStream {
+        inner: SendableRecordBatchStream,
+        slices: Vec<ObservedPartitionExpr>,
+    }
+
+    impl Stream for SliceReportingStream {
+        type Item = common_recordbatch::error::Result<RecordBatch>;
+
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            self.inner.as_mut().poll_next(cx)
+        }
+    }
+
+    impl RecordBatchStream for SliceReportingStream {
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+
+        fn schema(&self) -> datatypes::schema::SchemaRef {
+            self.inner.schema()
+        }
+
+        fn output_ordering(&self) -> Option<&[OrderOption]> {
+            self.inner.output_ordering()
+        }
+
+        fn metrics(&self) -> Option<RecordBatchMetrics> {
+            Some(RecordBatchMetrics {
+                observed_slices: self.slices.clone(),
+                ..Default::default()
+            })
+        }
+    }
+
+    /// A local region scan over an empty region whose partition stream states `slices`.
+    fn region_scan_reporting_slices(
+        region_id: RegionId,
+        slices: Vec<ObservedPartitionExpr>,
+    ) -> Arc<RegionScanExec> {
+        let mut builder = store_api::metadata::RegionMetadataBuilder::new(region_id);
+        builder
+            .push_column_metadata(store_api::metadata::ColumnMetadata {
+                column_schema: datatypes::schema::ColumnSchema::new(
+                    "v",
+                    datatypes::data_type::ConcreteDataType::int32_datatype(),
+                    true,
+                ),
+                semantic_type: api::v1::SemanticType::Field,
+                column_id: 1,
+            })
+            .push_column_metadata(store_api::metadata::ColumnMetadata {
+                column_schema: datatypes::schema::ColumnSchema::new(
+                    "ts",
+                    datatypes::data_type::ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                semantic_type: api::v1::SemanticType::Timestamp,
+                column_id: 2,
+            });
+        let metadata = Arc::new(builder.build().unwrap());
+        let inner = common_recordbatch::RecordBatches::try_new(metadata.schema.clone(), vec![])
+            .unwrap()
+            .as_stream();
+        let stream: SendableRecordBatchStream = Box::pin(SliceReportingStream { inner, slices });
+        let scanner = Box::new(store_api::region_engine::SinglePartitionScanner::new(
+            stream, false, metadata, None,
+        ));
+        Arc::new(
+            RegionScanExec::new(scanner, store_api::storage::ScanRequest::default(), None).unwrap(),
+        )
+    }
+
+    /// The slice a local region scan's stream recorded at EOF survives the stream: the terminal
+    /// metrics of the plan carry it, so the owner of a `(region, slice)` cursor sees what was
+    /// read even though the stream that stated it is gone.
+    #[test]
+    fn terminal_metrics_carry_a_local_region_scan_observed_slice() {
+        use futures::TryStreamExt;
+
+        let region_id = RegionId::new(43, 0);
+        let slice = ObservedPartitionExpr::whole_domain(region_id.as_u64());
+        let plan: Arc<dyn ExecutionPlan> =
+            region_scan_reporting_slices(region_id, vec![slice.clone()]);
+
+        let mut stream = plan
+            .execute(0, datafusion::prelude::SessionContext::new().task_ctx())
+            .unwrap();
+        futures::executor::block_on(async { while stream.try_next().await.unwrap().is_some() {} });
+
+        assert_eq!(
+            collect_observed_slices(plan, &RecordBatchMetrics::default()),
+            vec![slice]
         );
     }
 
