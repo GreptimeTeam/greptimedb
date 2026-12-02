@@ -845,7 +845,7 @@ impl InstantRuntime {
             for cursor in &mut cursors {
                 row.push(owned(
                     cursor
-                        .at(index as usize)
+                        .try_at(index as usize)
                         .ok_or_else(|| missing_row(index as usize))?,
                 )?);
             }
@@ -888,7 +888,7 @@ impl InstantRuntime {
             // Consecutive grid points can select the same source row.
             if read != Some(index) {
                 for (slot, cursor) in row.iter_mut().zip(&mut cursors) {
-                    let sample = cursor.at(index).ok_or_else(|| missing_row(index))?;
+                    let sample = cursor.try_at(index).ok_or_else(|| missing_row(index))?;
                     *slot = owned(sample)?;
                 }
                 read = Some(index);
@@ -3884,7 +3884,7 @@ impl RuntimeNode {
                     {
                         let mut cursor = series.fields.as_slice()[0].cursor();
                         for row in 0..len {
-                            values.push(match cursor.at(row) {
+                            values.push(match cursor.try_at(row) {
                                 Some(SampleRef::Float(value)) => Some(value),
                                 _ => None,
                             });
@@ -3978,7 +3978,7 @@ impl RuntimeNode {
                         let collected = {
                             let mut cursor = series.fields.as_slice()[0].cursor();
                             (0..len)
-                                .map(|row| match cursor.at(row) {
+                                .map(|row| match cursor.try_at(row) {
                                     Some(SampleRef::Float(v)) => Some(v),
                                     _ => None,
                                 })

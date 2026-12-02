@@ -153,6 +153,35 @@ async fn test_write_to_region_with_format(flat_format: bool) {
     assert!(region.region_stats.written_bytes.load(Ordering::Relaxed) > 0);
 }
 
+#[tokio::test]
+async fn test_single_bulk_insert_counts_written_bytes() {
+    let mut env = TestEnv::with_prefix("bulk-written-bytes").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(CreateRequestBuilder::new().build()),
+        )
+        .await
+        .unwrap();
+
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::BulkInserts(build_bulk_insert_request(region_id, 3)),
+        )
+        .await
+        .unwrap();
+    let region = engine.get_region(region_id).unwrap();
+    let decoded_bytes = region.version().memtables.decoded_bytes() as u64;
+    assert!(decoded_bytes > 0);
+    assert_eq!(
+        region.region_stats.written_bytes.load(Ordering::Relaxed),
+        decoded_bytes
+    );
+}
+
 #[apply(multiple_log_store_factories)]
 async fn test_region_replay(factory: Option<LogStoreFactory>) {
     test_region_replay_with_format(factory.clone(), false).await;

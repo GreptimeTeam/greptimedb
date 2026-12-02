@@ -14,7 +14,6 @@
 
 use std::any::Any;
 
-use common_datasource::file_format::Format;
 use common_error::define_into_tonic_status;
 use common_error::ext::{BoxedError, ErrorExt, RetryHint};
 use common_error::status_code::StatusCode;
@@ -29,13 +28,6 @@ use store_api::storage::RegionId;
 #[snafu(visibility(pub))]
 #[stack_trace_debug]
 pub enum Error {
-    #[snafu(display("Failed to invalidate table cache"))]
-    InvalidateTableCache {
-        #[snafu(implicit)]
-        location: Location,
-        source: common_meta::error::Error,
-    },
-
     #[snafu(display("Failed to handle heartbeat response"))]
     HandleHeartbeatResponse {
         #[snafu(implicit)]
@@ -99,20 +91,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Invalid InsertRequest, reason: {}", reason))]
-    InvalidInsertRequest {
-        reason: String,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("Invalid DeleteRequest, reason: {}", reason))]
-    InvalidDeleteRequest {
-        reason: String,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[snafu(display("Table not found: {}", table_name))]
     TableNotFound { table_name: String },
 
@@ -141,13 +119,6 @@ pub enum Error {
         #[snafu(implicit)]
         location: Location,
         source: partition::error::Error,
-    },
-
-    #[snafu(display("Schema {} already exists", name))]
-    SchemaExists {
-        name: String,
-        #[snafu(implicit)]
-        location: Location,
     },
 
     #[snafu(display("Table occurs error"))]
@@ -266,41 +237,9 @@ pub enum Error {
         source: query::error::Error,
     },
 
-    #[snafu(display("Illegal primary keys definition: {}", msg))]
-    IllegalPrimaryKeysDef {
-        msg: String,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("Failed to insert value into table: {}", table_name))]
-    Insert {
-        table_name: String,
-        #[snafu(implicit)]
-        location: Location,
-        source: table::error::Error,
-    },
-
-    #[snafu(display("Unsupported format: {:?}", format))]
-    UnsupportedFormat {
-        #[snafu(implicit)]
-        location: Location,
-        format: Format,
-    },
-
     #[snafu(display("Failed to pass permission check"))]
     Permission {
         source: auth::error::Error,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display(
-        "No valid default value can be built automatically, column: {}",
-        column,
-    ))]
-    ColumnNoneDefaultValue {
-        column: String,
         #[snafu(implicit)]
         location: Location,
     },
@@ -333,6 +272,13 @@ pub enum Error {
     #[snafu(display("Invalid write retry config: {}", reason))]
     InvalidWriteRetryConfig {
         reason: &'static str,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Invalid rollup cache config: {reason}"))]
+    InvalidPromqlRollupCacheConfig {
+        reason: String,
         #[snafu(implicit)]
         location: Location,
     },
@@ -395,18 +341,13 @@ impl ErrorExt for Error {
             Error::TomlFormat { .. }
             | Error::ParseAddr { .. }
             | Error::InvalidSql { .. }
-            | Error::InvalidInsertRequest { .. }
-            | Error::InvalidDeleteRequest { .. }
-            | Error::IllegalPrimaryKeysDef { .. }
-            | Error::SchemaExists { .. }
             | Error::ColumnNotFound { .. }
             | Error::AmbiguousValueColumn { .. }
             | Error::InvalidPromRemoteReadSchema { .. }
-            | Error::UnsupportedFormat { .. }
             | Error::IllegalAuthConfig { .. }
-            | Error::ColumnNoneDefaultValue { .. }
             | Error::IncompleteGrpcRequest { .. }
             | Error::InvalidTlsConfig { .. }
+            | Error::InvalidPromqlRollupCacheConfig { .. }
             | Error::InvalidWriteRetryConfig { .. } => StatusCode::InvalidArguments,
 
             Error::NotSupported { .. } => StatusCode::Unsupported,
@@ -433,9 +374,7 @@ impl ErrorExt for Error {
 
             Error::ParseSql { source, .. } => source.status_code(),
 
-            Error::InvalidateTableCache { source, .. } => source.status_code(),
-
-            Error::Table { source, .. } | Error::Insert { source, .. } => source.status_code(),
+            Error::Table { source, .. } => source.status_code(),
 
             Error::RequestQuery { source, .. } => source.status_code(),
 
@@ -476,9 +415,9 @@ impl ErrorExt for Error {
 
     fn retry_hint(&self) -> RetryHint {
         match self {
-            Error::InvalidateTableCache { source, .. }
-            | Error::HandleHeartbeatResponse { source, .. }
-            | Error::RequestQuery { source, .. } => source.retry_hint(),
+            Error::HandleHeartbeatResponse { source, .. } | Error::RequestQuery { source, .. } => {
+                source.retry_hint()
+            }
 
             Error::External { source, .. }
             | Error::SqlExecIntercepted { source, .. }
@@ -501,7 +440,6 @@ impl ErrorExt for Error {
             | Error::ExecLogicalPlan { source, .. }
             | Error::DescribeStatement { source, .. } => source.retry_hint(),
             Error::PrometheusLabelValuesQueryPlan { source, .. } => source.retry_hint(),
-            Error::Insert { source, .. } => source.retry_hint(),
             Error::Permission { source, .. } => source.retry_hint(),
             Error::TableOperation { source, .. } => source.retry_hint(),
             Error::IllegalAuthConfig { source, .. } => source.retry_hint(),

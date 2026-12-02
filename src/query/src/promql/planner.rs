@@ -17,7 +17,9 @@ mod function_plans;
 mod island;
 mod matching_filters;
 pub(crate) mod native;
-pub use native::{NATIVE_PROMQL_EXTENSION_KEY, discovers_metric_name, native_promql_resolved};
+pub use native::{
+    NATIVE_PROMQL_EXTENSION_KEY, discovers_metric_name, native_promql_resolved, plan_is_native,
+};
 
 mod set_operator;
 
@@ -721,7 +723,7 @@ impl PromPlanner {
             Some(step) => step.as_millis() as _,
             None => DEFAULT_SUBQUERY_STEP_MS,
         };
-        ensure!(self.ctx.interval > 0, ZeroRangeSelectorSnafu);
+        ensure!(self.ctx.interval > 0, ZeroSubqueryStepSnafu);
         let current_start = self.ctx.start;
         let current_end = self.ctx.end;
         // Reject an invalid parent window rather than treating it as empty.

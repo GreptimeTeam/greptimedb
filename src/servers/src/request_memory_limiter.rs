@@ -64,6 +64,27 @@ impl ServerMemoryLimiter {
             .context(MemoryLimitExceededSnafu)
     }
 
+    /// Acquires the initial stream reservation without claiming partial permits
+    /// needed by already admitted streams.
+    pub(crate) async fn admit_stream(
+        &self,
+        bytes: u64,
+    ) -> Result<MemoryGuard<RequestMemoryMetrics>> {
+        self.manager
+            .acquire_unqueued_with_policy(bytes, self.policy)
+            .await
+            .context(MemoryLimitExceededSnafu)
+    }
+
+    pub(crate) fn available_bytes(&self) -> u64 {
+        self.manager.available_bytes()
+    }
+
+    /// Fast path for a caller that will attempt admission on a miss.
+    pub(crate) fn probe(&self, bytes: u64) -> Option<MemoryGuard<RequestMemoryMetrics>> {
+        self.manager.probe(bytes)
+    }
+
     /// Try to acquire memory without waiting.
     pub fn try_acquire(&self, bytes: u64) -> Option<MemoryGuard<RequestMemoryMetrics>> {
         self.manager.try_acquire(bytes)

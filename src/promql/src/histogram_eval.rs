@@ -190,10 +190,7 @@ pub(crate) fn evaluate_histograms_with_annotations(
                 classic_buckets.clear();
                 for (member, &(upper_bound, series)) in group.classic.iter().enumerate() {
                     let count = series.time.row_of(point).and_then(|row| {
-                        match cursors[member][field]
-                            .at(row)
-                            .expect("a row never goes back")
-                        {
+                        match cursors[member][field].at(row) {
                             SampleRef::Float(count) => Some(count),
                             _ => None,
                         }
@@ -208,10 +205,7 @@ pub(crate) fn evaluate_histograms_with_annotations(
                 go_sort::sort_by(&mut classic_buckets, |a, b| a.upper_bound < b.upper_bound);
                 let native = group.native.and_then(|series| {
                     let row = series.time.row_of(point)?;
-                    match cursors[classic_members][field]
-                        .at(row)
-                        .expect("a row never goes back")
-                    {
+                    match cursors[classic_members][field].at(row) {
                         SampleRef::Histogram(h) => Some(h),
                         _ => None,
                     }
@@ -350,10 +344,7 @@ pub fn map_native_histogram(
         .collect::<Vec<_>>();
     for (point, row) in series.time.positions() {
         for (field, value) in values.iter_mut().enumerate() {
-            *value = match cursors[field]
-                .at(row)
-                .expect("the axis and the fields are aligned")
-            {
+            *value = match cursors[field].at(row) {
                 SampleRef::Histogram(h) => Some(function.apply(&h, &mut buckets)?),
                 _ => None,
             };
