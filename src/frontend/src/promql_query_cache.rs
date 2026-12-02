@@ -913,6 +913,13 @@ impl PromqlRollupCache {
         self.entries.entry_count()
     }
 
+    /// The bytes the resident entries are charged once pending maintenance has run.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn byte_count(&self) -> u64 {
+        self.entries.run_pending_tasks();
+        self.entries.weighted_size()
+    }
+
     /// How many lookups this cache has answered from an existing entry.
     ///
     /// Only a served entry advances it: a miss and a fill never do.

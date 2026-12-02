@@ -789,7 +789,7 @@ mod tests {
     use common_recordbatch::RecordBatch;
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::{ColumnSchema, Schema};
-    use datatypes::vectors::{Int64Vector, TimestampMillisecondVector, VectorRef};
+    use datatypes::vectors::{Int64Vector, StringVector, TimestampMillisecondVector, VectorRef};
     use promql_parser::parser::parse;
 
     use datatypes::arrow::array::Int64Array;
@@ -870,45 +870,86 @@ mod tests {
         PromqlRollupCache::new(config)
     }
 
-    /// One row per grid point of `stmt`, stamped with the point and holding it as an
-    /// integer as well.
-    fn rows_of(stmt: &EvalStmt) -> RecordBatches {
-        rows_under(stmt, false)
-    }
-
-    /// One row per grid point of `stmt`, under a schema another table version produces.
-    fn rows_with_another_schema(stmt: &EvalStmt) -> RecordBatches {
-        rows_under(stmt, true)
-    }
-
-    /// One row per grid point of `stmt`, with a column another table version adds when
-    /// `altered` is set.
-    fn rows_under(stmt: &EvalStmt, altered: bool) -> RecordBatches {
+    /// The points of `stmt`'s evaluation grid, in order.
+    fn grid_points(stmt: &EvalStmt) -> Vec<i64> {
         let grid = WindowGrid::of(stmt).expect("a window is on a grid");
-        let points = (0..grid.points())
+        (0..grid.points())
             .map(|index| grid.point_ms(index).expect("the point fits"))
-            .collect::<Vec<_>>();
-        let mut columns_schema = vec![
+            .collect()
+    }
+
+    /// One row per point of `points`, stamped with the point and holding it as an integer
+    /// as well.
+    fn rows_at(points: &[i64]) -> RecordBatches {
+        let schema = Arc::new(Schema::new(vec![
             ColumnSchema::new(
                 "greptime_timestamp",
                 ConcreteDataType::timestamp_millisecond_datatype(),
                 false,
             ),
             ColumnSchema::new("point", ConcreteDataType::int64_datatype(), false),
+        ]));
+        let columns: Vec<VectorRef> = vec![
+            Arc::new(TimestampMillisecondVector::from_vec(points.to_vec())),
+            Arc::new(Int64Vector::from_vec(points.to_vec())),
         ];
-        let mut columns: Vec<VectorRef> = vec![
+        RecordBatches::try_new(
+            schema.clone(),
+            vec![RecordBatch::new(schema, columns).unwrap()],
+        )
+        .unwrap()
+    }
+
+    /// One row per grid point of `stmt`.
+    fn rows_of(stmt: &EvalStmt) -> RecordBatches {
+        rows_at(&grid_points(stmt))
+    }
+
+    /// One row per grid point of `stmt`, under the schema another table version produces:
+    /// the same two columns and one the ALTER added.
+    fn rows_with_another_schema(stmt: &EvalStmt) -> RecordBatches {
+        let points = grid_points(stmt);
+        let schema = Arc::new(Schema::new(vec![
+            ColumnSchema::new(
+                "greptime_timestamp",
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            ),
+            ColumnSchema::new("point", ConcreteDataType::int64_datatype(), false),
+            ColumnSchema::new("extra", ConcreteDataType::int64_datatype(), false),
+        ]));
+        let columns: Vec<VectorRef> = vec![
             Arc::new(TimestampMillisecondVector::from_vec(points.clone())),
             Arc::new(Int64Vector::from_vec(points.clone())),
+            Arc::new(Int64Vector::from_vec(points)),
         ];
-        if altered {
-            columns_schema.push(ColumnSchema::new(
-                "extra",
-                ConcreteDataType::int64_datatype(),
+        RecordBatches::try_new(
+            schema.clone(),
+            vec![RecordBatch::new(schema, columns).unwrap()],
+        )
+        .unwrap()
+    }
+
+    /// The length of the label [`wide_rows`] writes into every row.
+    const WIDE_LABEL_BYTES: usize = 256;
+
+    /// One row per grid point of `stmt` in one batch, under a label column wide enough
+    /// that a chunk's share of the batch dwarfs what an entry's key and overhead add.
+    fn wide_rows(stmt: &EvalStmt) -> RecordBatches {
+        let points = grid_points(stmt);
+        let labels = vec!["x".repeat(WIDE_LABEL_BYTES); points.len()];
+        let schema = Arc::new(Schema::new(vec![
+            ColumnSchema::new(
+                "greptime_timestamp",
+                ConcreteDataType::timestamp_millisecond_datatype(),
                 false,
-            ));
-            columns.push(Arc::new(Int64Vector::from_vec(points)));
-        }
-        let schema = Arc::new(Schema::new(columns_schema));
+            ),
+            ColumnSchema::new("label", ConcreteDataType::string_datatype(), false),
+        ]));
+        let columns: Vec<VectorRef> = vec![
+            Arc::new(TimestampMillisecondVector::from_vec(points)),
+            Arc::new(StringVector::from(labels)),
+        ];
         RecordBatches::try_new(
             schema.clone(),
             vec![RecordBatch::new(schema, columns).unwrap()],
@@ -1004,6 +1045,20 @@ mod tests {
         }
     }
 
+    /// An executor that answers every window with the one wide batch of [`wide_rows`],
+    /// so a chunk is always a slice of a batch larger than itself.
+    struct WideBatchExecutor;
+
+    #[async_trait]
+    impl WindowExecutor for WideBatchExecutor {
+        async fn execute_window(&self, stmt: EvalStmt) -> server_error::Result<WindowOutput> {
+            Ok(WindowOutput {
+                rows: wide_rows(&stmt),
+                annotations: CachedAnnotations::default(),
+            })
+        }
+    }
+
     /// An executor that answers its later windows under another schema, as a table
     /// altered under a running statement does.
     #[derive(Default)]
@@ -1055,7 +1110,7 @@ mod tests {
     #[tokio::test]
     async fn a_cold_plan_reads_every_consecutive_miss_as_one_window() {
         let cache = test_cache();
-        // Fifteen points are exactly three five-step chunks: no partial chunk at either
+        // Sixty points are exactly three twenty-step chunks: no partial chunk at either
         // end, so the cold request is all misses.
         let stmt = range_stmt("cpu", HEAD_MS, 60, STEP_MS);
         let cold = RecordingExecutor::default();
@@ -1123,6 +1178,31 @@ mod tests {
         );
         assert_eq!(1, cache.hit_count(), "one chunk was served");
         assert_eq!(3, cache.entry_count(), "the third chunk was filled");
+    }
+
+    #[tokio::test]
+    async fn a_split_chunk_is_charged_for_its_own_rows_not_the_window_batch() {
+        let cache = test_cache();
+        // Forty points are two whole chunks, and the window answers both out of one
+        // batch: every chunk is a slice of the same buffers.
+        let stmt = range_stmt("cpu", HEAD_MS, 40, STEP_MS);
+        let window_bytes = u64::try_from(
+            wide_rows(&stmt)
+                .iter()
+                .map(|batch| batch.buffer_memory_size())
+                .sum::<usize>(),
+        )
+        .unwrap();
+
+        merged(run(&WideBatchExecutor, &cache, &stmt, "cpu").await.unwrap());
+
+        assert_eq!(2, cache.entry_count());
+        assert!(
+            cache.byte_count() < 2 * window_bytes,
+            "a chunk is charged its own rows, not the batch it was cut from: {} bytes \
+             charged for one {window_bytes}-byte window",
+            cache.byte_count()
+        );
     }
 
     #[tokio::test]
