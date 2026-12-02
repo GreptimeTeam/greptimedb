@@ -31,7 +31,7 @@ use datatypes::arrow::ipc::{
     reader::read_record_batch,
     writer::{DictionaryTracker, EncodedData, IpcDataGenerator, IpcWriteContext, IpcWriteOptions},
 };
-use mito_codec::row_converter::sparse::read_prevalidated_series_ids;
+use mito_codec::row_converter::sparse::{MAX_SPARSE_KEY_BYTES, read_prevalidated_series_ids};
 use snafu::ResultExt;
 use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
 
@@ -42,9 +42,7 @@ use crate::series_index::format::{SamplesBatch, SamplesReadRequest};
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::samples::metadata::{self, Bounds, Group, PageReference};
 use crate::series_index::samples::reader::reserve_scan;
-use crate::series_index::samples::{
-    MAX_KEY_BYTES, Manifest, MetricSeriesId, codec, invalid, require,
-};
+use crate::series_index::samples::{Manifest, MetricSeriesId, codec, invalid, require};
 
 pub(super) const PAGE_ROWS: usize = 1024;
 const KEY_BYTES: usize = 64 * 1024;
@@ -222,7 +220,10 @@ impl Encoder {
             self.raw.clear();
             let first = offset;
             while let Some(&(key, end)) = keys_in_page.get(offset) {
-                require(key.len() <= MAX_KEY_BYTES, "IPC key exceeds byte limit")?;
+                require(
+                    key.len() <= MAX_SPARSE_KEY_BYTES,
+                    "IPC key exceeds byte limit",
+                )?;
                 if first != offset
                     && (offset - first == KEY_COUNT || self.raw.len() + key.len() + 4 > KEY_BYTES)
                 {
@@ -595,7 +596,7 @@ impl Decoder {
             require(
                 first < end
                     && end <= run_count
-                    && decoded <= MAX_KEY_BYTES + 4
+                    && decoded <= MAX_SPARSE_KEY_BYTES + 4
                     && stored <= zstd::zstd_safe::compress_bound(decoded),
                 "invalid IPC key chunk",
             )?;

@@ -18,13 +18,11 @@ use std::collections::{HashMap, HashSet, hash_map};
 use std::sync::Arc;
 
 use api::v1::OpType;
-use api::v1::value::ValueData;
 use common_telemetry::{debug, error};
 use snafu::ensure;
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::logstore::LogStore;
 use store_api::storage::RegionId;
-use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
 
 use crate::error::{
     InvalidRequestSnafu, PartitionExprVersionMismatchSnafu, RegionLeaseExpiredSnafu,
@@ -40,7 +38,6 @@ use crate::region_write_ctx::{RegionWriteCtx, WriteSource};
 use crate::request::{
     SenderBulkRequest, SenderWriteRequest, WriteRequest, check_bulk_insert_batch,
 };
-use crate::series_index::samples;
 use crate::sst::FormatType;
 use crate::wal::Wal;
 use crate::worker::RegionWorkerLoop;
@@ -461,33 +458,14 @@ impl<S> RegionWorkerLoop<S> {
                 sender_req.sender.send(Err(e));
                 continue;
             }
-            if region_ctx.version().options.sst_format == Some(FormatType::Narthex) {
-                let request = &mut sender_req.request;
-                if let Some(index) = request.column_index_by_name(PRIMARY_KEY_COLUMN_NAME) {
-                    let rows = &mut request.rows.rows;
-                    let before = rows.len();
-                    rows.retain(|row| {
-                        !matches!(
-                            &row.values[index].value_data,
-                            Some(ValueData::BinaryValue(key)) if key.len() > samples::MAX_KEY_BYTES
-                        )
-                    });
-                    let dropped = before - rows.len();
-                    if dropped != 0 {
-                        metrics::NARTHEX_OVERSIZED_KEY_ROWS_TOTAL.inc_by(dropped as u64);
-                        sender_req.sender.acknowledge_input_rows(before);
-                        if rows.is_empty() {
-                            sender_req.sender.send(Ok(0));
-                            continue;
-                        }
-                    }
-                }
-                if let Err(e) =
-                    samples::check_histogram_rows(&region_ctx.version().metadata, &request.rows)
-                {
-                    sender_req.sender.send(Err(e));
-                    continue;
-                }
+            if region_ctx.version().options.sst_format == Some(FormatType::Narthex)
+                && let Err(e) = crate::series_index::samples::check_histogram_rows(
+                    &region_ctx.version().metadata,
+                    &sender_req.request.rows,
+                )
+            {
+                sender_req.sender.send(Err(e));
+                continue;
             }
 
             // Double check the request schema
@@ -660,29 +638,13 @@ impl<S> RegionWorkerLoop<S> {
                 }
             }
 
-            if region_ctx.version().options.sst_format == Some(FormatType::Narthex) {
-                match bulk_req.request.drop_oversized_keys(samples::MAX_KEY_BYTES) {
-                    Ok(dropped) if dropped != 0 => {
-                        metrics::NARTHEX_OVERSIZED_KEY_ROWS_TOTAL.inc_by(dropped as u64);
-                        let kept = bulk_req.request.num_rows();
-                        bulk_req.sender.acknowledge_input_rows(kept + dropped);
-                        if kept == 0 {
-                            bulk_req.sender.send(Ok(0));
-                            continue;
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        bulk_req.sender.send(Err(error));
-                        continue;
-                    }
-                }
-
-                // Filling missing columns may add histograms from defaults.
-                if let Err(e) = samples::check_histogram_batch(&bulk_req.request.batch) {
-                    bulk_req.sender.send(Err(e));
-                    continue;
-                }
+            // Checked after the fill, which may add histogram columns from defaults.
+            if region_ctx.version().options.sst_format == Some(FormatType::Narthex)
+                && let Err(e) =
+                    crate::series_index::samples::check_histogram_batch(&bulk_req.request.batch)
+            {
+                bulk_req.sender.send(Err(e));
+                continue;
             }
 
             // Collect requests by region.

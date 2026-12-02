@@ -31,7 +31,7 @@ use datafusion_common::pruning::PruningStatistics;
 use datafusion_expr::utils::expr_to_columns;
 use datatypes::arrow;
 use datatypes::arrow::array::{
-    Array, ArrayRef, AsArray, BinaryArray, BooleanArray, DictionaryArray, StringDictionaryBuilder,
+    Array, ArrayRef, BinaryArray, BooleanArray, DictionaryArray, StringDictionaryBuilder,
     TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
     TimestampSecondArray, UInt8Array, UInt32Array, UInt64Array,
 };
@@ -206,59 +206,6 @@ impl BulkPart {
             min_sequence: self.min_sequence,
             series_count: self.estimated_series_count(),
         }
-    }
-
-    /// Removes rows with oversized encoded keys before WAL admission.
-    pub(crate) fn drop_oversized_keys(&mut self, limit: usize) -> Result<usize> {
-        let keys =
-            self.batch
-                .column_by_name(PRIMARY_KEY_COLUMN_NAME)
-                .context(ColumnNotFoundSnafu {
-                    column: PRIMARY_KEY_COLUMN_NAME,
-                })?;
-        let keep = if let Some(dictionary) = keys.as_any_dictionary_opt() {
-            let values = dictionary.values().as_binary::<i32>();
-            if values
-                .value_offsets()
-                .windows(2)
-                .all(|offsets| (offsets[1] - offsets[0]) as usize <= limit)
-            {
-                return Ok(0);
-            }
-            BooleanArray::from_iter(
-                dictionary
-                    .normalized_keys()
-                    .into_iter()
-                    .map(|index| values.value_length(index) as usize <= limit),
-            )
-        } else {
-            let values = keys.as_binary::<i32>();
-            let lengths = values
-                .value_offsets()
-                .windows(2)
-                .map(|offsets| (offsets[1] - offsets[0]) as usize);
-            if lengths.clone().all(|length| length <= limit) {
-                return Ok(0);
-            }
-            BooleanArray::from_iter(lengths.map(|length| length <= limit))
-        };
-        let dropped = keep.len() - keep.true_count();
-        if dropped != 0 {
-            self.batch = arrow::compute::filter_record_batch(&self.batch, &keep)
-                .context(ComputeArrowSnafu)?;
-            self.raw_data = None;
-            if self.batch.num_rows() != 0 {
-                let (times, _) = datatypes::timestamp::timestamp_array_to_primitive(
-                    self.timestamps(),
-                )
-                .context(error::InvalidRecordBatchSnafu {
-                    reason: "invalid bulk sample timestamp",
-                })?;
-                self.min_timestamp = arrow::compute::min(&times).unwrap_or(self.min_timestamp);
-                self.max_timestamp = arrow::compute::max(&times).unwrap_or(self.max_timestamp);
-            }
-        }
-        Ok(dropped)
     }
 
     /// Fills missing columns in the BulkPart batch with default values.
