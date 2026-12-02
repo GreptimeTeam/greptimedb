@@ -1292,15 +1292,7 @@ impl ExecutionPlan for MergeScanExec {
         // `RepartitionExec`). The shared evaluation cell and the encoded payload must stay
         // the ones prepared at planning time, so keep the original stage and only require
         // that the dependency is still part of the rewritten child tree.
-        fn contains_materialize(plan: &Arc<dyn ExecutionPlan>) -> bool {
-            if plan.downcast_ref::<MaterializeExec>().is_some() {
-                return true;
-            }
-            plan.children()
-                .iter()
-                .any(|child| contains_materialize(child))
-        }
-        if !contains_materialize(&child) {
+        if !MaterializeExec::is_in_plan(&child) {
             return Err(DataFusionError::Internal(format!(
                 "MergeScanExec with a materialized build side expects a MaterializeExec child, got {}",
                 child.name()
@@ -1601,6 +1593,7 @@ mod tests {
 
     use super::*;
     use crate::dist_plan::DynFilterRegistryManager;
+    use crate::dist_plan::materialized_input::find_slot;
     use crate::options::QueryOptions;
     use crate::query_engine::{QueryEngineContext, QueryEngineState};
     use crate::region_query::RegionQueryHandler;
@@ -1901,10 +1894,12 @@ mod tests {
         let payloads = requests
             .iter()
             .map(|request| {
-                assert!(
-                    request.plan.display_indent().to_string().contains("rows=2"),
-                    "the shipped logical plan carries the bound data slot: {}",
-                    request.plan.display_indent()
+                let slot = find_slot(&request.plan)
+                    .expect("the shipped logical plan carries the bound data slot");
+                assert_eq!(
+                    2,
+                    slot.batches()[0].num_rows(),
+                    "the shipped logical plan carries the bound batches of the build side"
                 );
                 request
                     .prepared_plan
@@ -2341,7 +2336,6 @@ mod tests {
         drop(lease);
     }
 
-    /// Every region request carries the current execution depth of the plan, unchanged:
     #[tokio::test]
     async fn immediate_eof_do_get_receives_refreshed_remote_dyn_filter_snapshot() {
         let handler = Arc::new(ImmediateEofRegionQueryHandler::default());

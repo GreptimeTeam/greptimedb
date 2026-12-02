@@ -26,7 +26,7 @@
 //!
 //! The materialization collects every batch of the build side and has no run-time row limit of its
 //! own: whether a build side is small enough to broadcast is a planning decision, taken from the
-//! table statistics (`MAX_BROADCAST_BUILD_BYTES` of the nested broadcast join planner). The
+//! table statistics (`MAX_BROADCAST_BUILD_BYTES` of the materialized broadcast join planner). The
 //! collected batches are charged to the query's memory pool as they arrive, so a pool that refuses
 //! the growth fails the materialization. That failure is reported as
 //! [`BroadcastMaterializeError`], which identifies the stage in an error chain: the query then
@@ -212,11 +212,20 @@ impl MaterializeExec {
         }
     }
 
+    /// Whether `plan` holds this stage anywhere below it.
+    pub(crate) fn is_in_plan(plan: &Arc<dyn ExecutionPlan>) -> bool {
+        if plan.downcast_ref::<MaterializeExec>().is_some() {
+            return true;
+        }
+        plan.children().iter().any(|child| Self::is_in_plan(child))
+    }
+
     /// The shared evaluation of the build side.
     ///
     /// The merge stage that ships these batches and this stage's own output stream both
     /// read the same cell, so the build side is evaluated once.
-    pub fn result(&self) -> Arc<OnceAsync<Vec<RecordBatch>>> {
+    #[cfg(test)]
+    pub(crate) fn result(&self) -> Arc<OnceAsync<Vec<RecordBatch>>> {
         self.inner.result.clone()
     }
 
@@ -227,13 +236,14 @@ impl MaterializeExec {
     /// them.
     pub async fn materialize(&self, context: Arc<TaskContext>) -> Result<Vec<RecordBatch>> {
         let build = self.inner.build.clone();
-        self.result()
+        self.inner
+            .result
             .get_or_init(move || Self::evaluate(build, context))
             .await
     }
 
     /// Rebuilds the stage over `build`, keeping the shared evaluation of this instance.
-    pub(crate) fn with_build(&self, build: Arc<dyn ExecutionPlan>) -> Self {
+    fn with_build(&self, build: Arc<dyn ExecutionPlan>) -> Self {
         let schema = build.schema();
         Self {
             inner: Arc::new(Inner {
