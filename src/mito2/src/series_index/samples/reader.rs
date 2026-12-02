@@ -15,7 +15,7 @@
 //! Lazy, selective sample reads with independent traversal and pinned lifetimes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
@@ -45,6 +45,7 @@ use crate::series_index::samples::bulk::NarthexBulkPart;
 use crate::series_index::samples::metadata::{
     self, Areas, Block, BlockOrder, Bounds, Column, Page, PageReference,
 };
+use crate::series_index::samples::{IPC_TAIL_VERSION, ipc_pages};
 use crate::series_index::samples::{
     MANIFEST_LIMIT, Manifest, MetricSeriesId, TimestampUnit, VERSION, codec, histogram, invalid,
     require, unsupported,
@@ -53,6 +54,7 @@ use crate::sst::file::{FileFormat, FileHandle};
 use crate::sst::location;
 
 pub(crate) struct SamplesDescriptor {
+    tail_groups: Option<Arc<Vec<metadata::PartTailIndex>>>,
     manifest: Arc<Manifest>,
     schema: SchemaRef,
 }
@@ -147,13 +149,16 @@ impl NarthexBulkPart {
     }
 }
 
+type PartReaders = Arc<Vec<OnceCell<ObjectReader>>>;
+
 pub(crate) struct SamplesReader {
+    tail_groups: Option<Arc<Vec<metadata::PartTailIndex>>>,
     store: ObjectStore,
     manifest: Arc<Manifest>,
     schema: SchemaRef,
     cache: Option<MetadataCache>,
     handle: FileHandle,
-    parts: Arc<Vec<OnceCell<ObjectReader>>>,
+    parts: PartReaders,
 }
 impl SamplesReader {
     pub(crate) async fn open_cached(
@@ -171,6 +176,13 @@ impl SamplesReader {
             region_dir.into(),
             samples.manifest_size,
         );
+        // Keep the readers opened for a cache miss local to this scan, so the
+        // shared metadata cache does not pin the file handle.
+        let opened_parts = samples
+            .part_tail_sizes
+            .is_some()
+            .then(|| Arc::new(OnceLock::new()));
+        let loader_parts = opened_parts.clone();
         let loader_store = store.clone();
         let loader_handle = handle.clone();
         let loader_cache = cache.clone();
@@ -183,6 +195,12 @@ impl SamplesReader {
                     manifest, schema, ..
                 } = descriptor;
                 manifest.retained_size()
+                    + descriptor.tail_groups.as_ref().map_or(0, |parts| {
+                        parts
+                            .iter()
+                            .map(metadata::PartTailIndex::retained_size)
+                            .sum::<usize>()
+                    })
                     + 8 * std::mem::size_of::<usize>()
                     + std::mem::size_of::<datatypes::arrow::datatypes::Schema>()
                     + schema
@@ -192,6 +210,17 @@ impl SamplesReader {
                         .sum::<usize>()
             },
             move || async move {
+                if let Some(parts) = loader_parts {
+                    let (descriptor, readers) = Self::open_tail_descriptor(
+                        loader_store,
+                        loader_handle,
+                        &region_dir,
+                        loader_cache.as_ref(),
+                    )
+                    .await?;
+                    let _ = parts.set(readers);
+                    return Ok(descriptor);
+                }
                 Self::open_descriptor(
                     loader_store,
                     loader_handle,
@@ -202,35 +231,42 @@ impl SamplesReader {
             },
         )
         .await?;
-        require(
-            descriptor.manifest.files.len() == samples.parts.len()
-                && descriptor
+        if descriptor.tail_groups.is_none() {
+            require(
+                descriptor.manifest.files.len() == samples.parts.len()
+                    && descriptor
+                        .manifest
+                        .files
+                        .iter()
+                        .zip(&samples.parts)
+                        .all(|(part, entry)| part.file_size == entry.file_size),
+                "sample part inventory mismatch",
+            )?;
+            require(
+                descriptor
                     .manifest
                     .files
                     .iter()
-                    .zip(&samples.parts)
-                    .all(|(part, entry)| part.file_size == entry.file_size),
-            "sample part inventory mismatch",
-        )?;
-        require(
-            descriptor
-                .manifest
-                .files
-                .iter()
-                .try_fold(samples.manifest_size, |total, part| {
-                    total.checked_add(part.file_size)
-                })
-                == Some(file.file_size),
-            "sample artifact size mismatch",
-        )?;
+                    .try_fold(samples.manifest_size, |total, part| {
+                        total.checked_add(part.file_size)
+                    })
+                    == Some(file.file_size),
+                "sample artifact size mismatch",
+            )?;
+        }
         Ok(Self {
             store,
             handle,
-            parts: Arc::new(
-                (0..descriptor.manifest.files.len())
-                    .map(|_| OnceCell::new())
-                    .collect(),
-            ),
+            parts: opened_parts
+                .and_then(|parts| parts.get().cloned())
+                .unwrap_or_else(|| {
+                    Arc::new(
+                        (0..descriptor.manifest.files.len())
+                            .map(|_| OnceCell::new())
+                            .collect(),
+                    )
+                }),
+            tail_groups: descriptor.tail_groups.clone(),
             manifest: descriptor.manifest.clone(),
             schema: descriptor.schema.clone(),
             cache,
@@ -244,6 +280,122 @@ impl SamplesReader {
         region_dir: &str,
     ) -> Result<Self> {
         Self::open_cached(store, handle, region_dir, None).await
+    }
+
+    async fn open_tail_descriptor(
+        store: ObjectStore,
+        handle: FileHandle,
+        region_dir: &str,
+        cache: Option<&MetadataCache>,
+    ) -> Result<(SamplesDescriptor, PartReaders)> {
+        let file = handle.meta_ref();
+        require(file.valid_inventory(), "invalid sample tail inventory")?;
+        let FileFormat::NarthexSamples(samples) = &file.format else {
+            return Err(invalid("expected Narthex samples file"));
+        };
+        let tail_sizes = samples
+            .part_tail_sizes
+            .as_ref()
+            .ok_or_else(|| invalid("missing sample tail sizes"))?;
+        let prefix = location::narthex_file_dir(region_dir, file.file_id);
+        let mut manifest: Option<Manifest> = None;
+        let mut directories = Vec::with_capacity(samples.parts.len());
+        let mut readers = Vec::with_capacity(samples.parts.len());
+        let mut metrics = ColumnarReadMetrics::default();
+        for (index, (part, &tail_size)) in samples.parts.iter().zip(tail_sizes).enumerate() {
+            let part_id = u32::try_from(index).map_err(|_| invalid("too many sample parts"))?;
+            let start = part
+                .file_size
+                .checked_sub(tail_size)
+                .filter(|&start| start >= metadata::HEADER_SIZE)
+                .ok_or_else(|| invalid("sample metadata tail outside part"))?;
+            require(
+                tail_size
+                    <= (super::MANIFEST_LIMIT
+                        + metadata::MAX_GROUPS * metadata::GROUP_BYTES
+                        + metadata::TAIL_TRAILER_SIZE) as u64,
+                "sample metadata tail exceeds limit",
+            )?;
+            let path = location::narthex_part_path(&prefix, index, "samples");
+            let started = Instant::now();
+            let reader = ObjectReader::open(
+                cache,
+                Some(&handle),
+                crate::cache::file_cache::FileType::Samples(Some(part_id)),
+                &store,
+                &path,
+                part.file_size,
+            )
+            .await?;
+            metrics.add_elapsed("samples_part_reader", started.elapsed());
+            let started = Instant::now();
+            let tail = reader
+                .read(start..part.file_size)
+                .await
+                .context(OpenDalSnafu)?;
+            metrics.add_elapsed("samples_part_footer_read", started.elapsed());
+            require(
+                tail.len() as u64 == tail_size,
+                "truncated sample metadata tail",
+            )?;
+            let started = Instant::now();
+            let (directory, descriptor) = metadata::decode_part_tail(&tail)?;
+            let directory_len = directory.len();
+            let mut descriptor: Manifest = serde_json::from_slice(descriptor)
+                .map_err(|error| invalid(format!("invalid sample tail descriptor: {error}")))?;
+            descriptor.validate_schema()?;
+            // Copies retain the immutable file ID and may change the owning region.
+            require(
+                descriptor.version == IPC_TAIL_VERSION
+                    && descriptor.format == ArtifactFormat::ColumnarSamples
+                    && descriptor.identity_encoding == IdentityEncoding::CURRENT_SAMPLES
+                    && descriptor.source_file_id == file.file_id
+                    && descriptor.generation == file.file_id,
+                "sample tail descriptor identity mismatch",
+            )?;
+            require(
+                descriptor.files.len() == 1
+                    && descriptor.files[0].part_id == part_id
+                    && descriptor.files[0].file_size == 0
+                    && descriptor.files[0].num_rows >= descriptor.files[0].num_blocks
+                    && descriptor.files[0].num_blocks > 0
+                    && descriptor.files[0].min_timestamp <= descriptor.files[0].max_timestamp,
+                "sample tail part inventory mismatch",
+            )?;
+            let expected = &mut descriptor.files[0];
+            let directory =
+                metadata::PartTailIndex::new(tail.slice(..directory_len), start, expected)?;
+            expected.file_size = part.file_size;
+            expected.directory_bytes = directory_len as u64;
+            let first = expected.first;
+            if let Some(manifest) = &mut manifest {
+                require(
+                    manifest.schema() == descriptor.schema()
+                        && manifest
+                            .files
+                            .last()
+                            .is_some_and(|previous| previous.last <= first),
+                    "inconsistent sample part tails",
+                )?;
+                manifest.files.append(&mut descriptor.files);
+            } else {
+                descriptor.prefix = prefix.clone();
+                descriptor.region_id = file.region_id.as_u64();
+                manifest = Some(descriptor);
+            }
+            directories.push(directory);
+            readers.push(OnceCell::new_with(Some(reader)));
+            metrics.add_elapsed("samples_part_index_decode", started.elapsed());
+        }
+        let manifest = manifest.ok_or_else(|| invalid("missing sample part tail"))?;
+        Ok((
+            SamplesDescriptor {
+                schema: manifest.schema(),
+                manifest: Arc::new(manifest),
+                tail_groups: Some(Arc::new(directories)),
+            },
+            Arc::new(readers),
+        ))
     }
 
     async fn open_descriptor(
@@ -320,12 +472,17 @@ impl SamplesReader {
             previous = Some(part.last);
         }
         Ok(SamplesDescriptor {
+            tail_groups: None,
             schema: manifest.schema(),
             manifest: Arc::new(manifest),
         })
     }
 }
 impl SamplesFormatReader for SamplesReader {
+    fn supports_page_batches(&self) -> bool {
+        self.tail_groups.is_some()
+    }
+
     fn schema(&self) -> SchemaRef {
         self.schema.clone()
     }
@@ -355,18 +512,21 @@ impl SamplesFormatReader for SamplesReader {
                 .is_none_or(|(start, end)| start <= end),
             "reversed sample time range",
         )?;
-        let empty = request.keys.as_ref().is_some_and(|keys| keys.is_empty())
+        let ids = match (&request.keys, &request.ids) {
+            (Some(keys), ids) => Some(
+                keys.iter()
+                    .map(ExactSeriesKey::id)
+                    .filter(|id| ids.as_ref().is_none_or(|ids| ids.contains(id)))
+                    .collect::<BTreeSet<_>>(),
+            ),
+            (None, ids) => ids.clone(),
+        };
+        let empty = ids.as_ref().is_some_and(BTreeSet::is_empty)
             || request.start.zip(request.end).is_some_and(|(a, b)| a == b);
-        let complete = request.keys.is_none()
+        let complete = ids.is_none()
             && request.table_id.is_none()
             && request.start.is_none()
             && request.end.is_none();
-        // Coarse pruning bounds come from the exact selection itself, so a reader can never
-        // prune away a part or page that owns one of the selected series.
-        let ids: Option<BTreeSet<MetricSeriesId>> = request
-            .keys
-            .as_ref()
-            .map(|keys| keys.iter().map(ExactSeriesKey::id).collect());
         let projected = Arc::new(
             schema
                 .project(&projection)
@@ -386,6 +546,89 @@ impl SamplesFormatReader for SamplesReader {
         let store = self.store.clone();
         let handle = self.handle.clone();
         let parts = self.parts.clone();
+        if let Some(tail_groups) = self.tail_groups.clone() {
+            let disk_schema = ipc_pages::disk_schema(&schema);
+            let page_schema = request
+                .page_batches
+                .then(|| ipc_pages::flat_page_schema(&projected));
+            return Ok(Box::pin(async_stream::try_stream! {
+                if empty { return; }
+                let mut decoder = ipc_pages::Decoder::default();
+                let mut metrics = ColumnarReadMetrics::default();
+                for part in &manifest.files {
+                    let bounds = Bounds { first: part.first, last: part.last, min: part.min_timestamp, max: part.max_timestamp };
+                    if !matches(bounds, &request, ids.as_ref()) { continue; }
+                    let path = manifest.part_path(part.part_id);
+                    let reader = parts[part.part_id as usize].get_or_try_init(|| async {
+                        let part_open_started = Instant::now();
+                        let result =
+                        ObjectReader::open(cache.as_ref(), Some(&handle), crate::cache::file_cache::FileType::Samples(Some(part.part_id)), &store, &path, part.file_size).await;
+                        metrics.add_elapsed("samples_part_reader", part_open_started.elapsed());
+                        result
+                    }).await?;
+                    let object = MetadataPart { samples_location: Some((handle.region_id(), location.clone())), generation: manifest.generation, part_id: part.part_id };
+                    let descriptor = part.clone();
+                    let point = ids.as_ref().filter(|ids| ids.len() == 1).and_then(|ids| ids.first()).copied();
+                    let groups = if let Some(id) = point {
+                        Arc::new(tail_groups[part.part_id as usize].point(id)?)
+                    } else {
+                        let tail_groups = tail_groups.clone();
+                        metadata_cache::load(
+                            cache.as_ref(), MetadataIdentity::SamplesDirectory(object),
+                            |groups: &Vec<metadata::Group>| groups.capacity() * std::mem::size_of::<metadata::Group>(),
+                            move || async move { tail_groups[descriptor.part_id as usize].all(&descriptor) },
+                        ).await?
+                    };
+                    // A full sample scan can stream adjacent groups with one bounded read.
+                    // Keys-only discovery leaves samples on disk and uses group-local ranges.
+                    let read_ahead = complete
+                        && projection.iter().any(|&column| column >= 2);
+                    let mut window = None;
+                    let mut window_offset = 0;
+                    let mut window_limit = 0;
+                    // Adjacent groups can share an exact-key boundary. Keep both
+                    // ends inclusive so we retain every fragment of a selected series.
+                    for (index, group) in groups.iter().enumerate() {
+                        if !matches(group.root.bounds, &request, ids.as_ref()) { continue; }
+                        if index >= window_limit {
+                            window = None;
+                            if read_ahead {
+                                let start = group.start;
+                                let cap = start.saturating_add(ipc_pages::MAX_COALESCED_GROUP);
+                                let mut limit = index;
+                                let mut end = start;
+                                for next in &groups[index..] {
+                                    let next_end = next.root.payload.end()?;
+                                    if next_end > cap { break; }
+                                    limit += 1;
+                                    end = next_end;
+                                }
+                                if limit > index + 1 {
+                                    let started = Instant::now();
+                                    let bytes = reader.read(start..end).await.context(OpenDalSnafu)?;
+                                    require(bytes.len() as u64 == end - start, "truncated IPC group window")?;
+                                    ipc_pages::record_group_io(&mut metrics, bytes.len(), started);
+                                    *metrics.counts.entry("payload_reads").or_default() += 1;
+                                    window = Some(bytes);
+                                    window_offset = start;
+                                    window_limit = limit;
+                                }
+                            }
+                        }
+                        let prefetched = match &window {
+                            Some(bytes) => Some(bytes.slice(
+                                (group.start - window_offset) as usize
+                                    ..(group.root.payload.end()? - window_offset) as usize,
+                            )),
+                            None => None,
+                        };
+                        for batch in decoder.read_group(reader, group, prefetched, &request, ids.as_ref(), &projection, projected.clone(), disk_schema.clone(), page_schema.as_ref(), &mut metrics).await? {
+                            yield batch;
+                        }
+                    }
+                }
+            }));
+        }
         Ok(Box::pin(async_stream::try_stream! {
             let mut metrics = ColumnarReadMetrics::default();
             if empty { return; }
@@ -575,7 +818,7 @@ impl SamplesFormatReader for SamplesReader {
                                 *metrics.counts.entry("batches").or_default() += 1;
                                 *metrics.counts.entry("output_rows").or_default() += batch.num_rows() as u64;
                                 // The block's key is emitted once, not once per row.
-                                yield SamplesBatch { batch, key };
+                                yield SamplesBatch::Series { batch, key };
                             }
                             previous = Some(order); adjacent = true;
                         }

@@ -50,3 +50,14 @@ not a cross-binary upgrade/downgrade test.
 The grouped layout test pins a raw frame inline: a four-byte little-endian stored
 length followed by the three payload bytes `abc`.
 Run `cargo nextest run -p mito2 raw_key_frame_has_only_length_and_payload`.
+
+## Version 6 tail inventory
+
+`v6-catalog-entry.json` freezes a two-part IPC inventory with exact tail
+lengths. A zero manifest size indicates an inline descriptor in each part.
+The owning Mito test checks object enumeration and deserializes the older
+inventory shape without tail sizes.
+
+```shell
+cargo nextest run -p mito2 tail_samples_inventory_identifies_every_object_as_a_part
+```

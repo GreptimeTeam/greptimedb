@@ -269,8 +269,11 @@ pub struct NarthexPartMeta {
 /// Common bounds, statistics and sequence semantics remain in [`FileMeta`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NarthexSamplesMeta {
-    /// Encoded size of manifest.json.
+    /// Encoded size of manifest.json. Zero when the descriptor is in each part tail.
     pub manifest_size: u64,
+    /// Exact metadata range length for each tail-based samples part, in part-ID order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_tail_sizes: Option<SmallVec<[u64; 1]>>,
     /// Parts in part-ID order, starting at zero.
     pub parts: SmallVec<[NarthexPartMeta; 1]>,
 }
@@ -598,11 +601,16 @@ impl FileMeta {
     pub fn file_path(&self, table_dir: &str, path_type: PathType) -> String {
         match &self.format {
             FileFormat::Parquet => location::sst_file_path(table_dir, self.file_id(), path_type),
-            _ => {
+            format => {
                 let region_dir =
                     location::region_dir_from_table_dir(table_dir, self.region_id, path_type);
                 let file_dir = location::narthex_file_dir(&region_dir, self.file_id);
-                location::narthex_manifest_path(&file_dir)
+                if matches!(format, FileFormat::NarthexSamples(meta) if meta.part_tail_sizes.is_some())
+                {
+                    location::narthex_part_path(&file_dir, 0, "samples")
+                } else {
+                    location::narthex_manifest_path(&file_dir)
+                }
             }
         }
     }
@@ -626,10 +634,13 @@ impl FileMeta {
                 file_size: part.file_size,
             });
         }
-        objects.push(ArtifactObject {
-            path: location::narthex_manifest_path(&dir),
-            file_size: manifest,
-        });
+        if !matches!(&self.format, FileFormat::NarthexSamples(meta) if meta.part_tail_sizes.is_some())
+        {
+            objects.push(ArtifactObject {
+                path: location::narthex_manifest_path(&dir),
+                file_size: manifest,
+            });
+        }
         Some(objects)
     }
 
@@ -640,6 +651,21 @@ impl FileMeta {
             FileFormat::NarthexSamples(meta) => (meta.manifest_size, &meta.parts),
             FileFormat::NarthexSeriesIndex(meta) => (meta.manifest_size, &meta.parts),
         };
+        if let FileFormat::NarthexSamples(meta) = &self.format {
+            if let Some(sizes) = &meta.part_tail_sizes {
+                if manifest != 0
+                    || sizes.len() != parts.len()
+                    || sizes
+                        .iter()
+                        .zip(parts)
+                        .any(|(&tail, part)| tail == 0 || tail >= part.file_size)
+                {
+                    return false;
+                }
+            } else if manifest == 0 {
+                return false;
+            }
+        }
         !parts.is_empty()
             && parts
                 .iter()
@@ -1547,8 +1573,38 @@ mod tests {
     }
 
     #[test]
+    fn tail_samples_inventory_identifies_every_object_as_a_part() {
+        let mut file = FileMeta {
+            file_id: FileId::random(),
+            file_size: 300,
+            format: FileFormat::NarthexSamples(Box::new(
+                serde_json::from_str(include_str!(
+                    "../../../../tests/compatibility/wire/mito_columnar_samples/v6-catalog-entry.json"
+                ))
+                    .unwrap(),
+            )),
+            ..Default::default()
+        };
+        assert!(file.valid_inventory());
+        let objects = file.narthex_objects("region").unwrap();
+        assert_eq!(objects.len(), 2);
+        assert!(objects[0].path.ends_with("part-0.samples"));
+        assert!(objects[1].path.ends_with("part-1.samples"));
+        let FileFormat::NarthexSamples(meta) = &mut file.format else {
+            unreachable!()
+        };
+        meta.part_tail_sizes.as_mut().unwrap().pop();
+        assert!(!file.valid_inventory());
+
+        let legacy: NarthexSamplesMeta =
+            serde_json::from_str(r#"{"manifest_size":5,"parts":[{"file_size":100}]}"#).unwrap();
+        assert_eq!(None, legacy.part_tail_sizes);
+    }
+
+    #[test]
     fn test_narthex_part_paths_follow_inventory_order() {
         let samples = FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
+            part_tail_sizes: None,
             manifest_size: 5,
             parts: smallvec::smallvec![
                 NarthexPartMeta { file_size: 11 },

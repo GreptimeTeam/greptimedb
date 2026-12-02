@@ -400,6 +400,7 @@ impl ColumnarWriter {
         self.outputs.commit().await;
         Ok(ArtifactMetadata {
             format: ArtifactFormat::ColumnarSeries,
+            sample_tail_sizes: None,
             generation: self.manifest.generation,
             objects,
             file_size,

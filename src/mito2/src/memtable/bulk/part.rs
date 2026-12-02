@@ -1376,6 +1376,7 @@ impl EncodedBulkPart {
                 num_rows: self.metadata.num_rows,
                 num_series: self.metadata.num_series,
                 format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
+                    part_tail_sizes: None,
                     manifest_size,
                     parts: part
                         .parts()

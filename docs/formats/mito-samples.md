@@ -11,8 +11,9 @@ Region manifests serialize these roles as `narthex_samples` and
 
 ## Region manifest
 
-With `sst_format = 'narthex'`, a samples SST owns
-`<region_dir>/<file_id>/manifest.json` and its `part-<n>.samples` objects.
+A grouped samples SST owns `<region_dir>/<file_id>/manifest.json` and its
+`part-<n>.samples` objects. Short-series IPC SSTs store their descriptors in the
+part tails.
 The region manifest records the manifest size and a `parts` array in part-ID
 order. Each part record contains its encoded `file_size` in bytes. The
 [series index specification](mito-series.md#region-manifest) defines coverage.
@@ -588,3 +589,29 @@ New column encodings or compression methods receive new IDs. Structural changes,
 changed field meanings, or incompatible limits require a new version. Deeper
 metadata trees require an explicit reader-support and rollout decision; an
 unchanged layout alone does not make them readable by version-1 implementations.
+
+## Short-series IPC (version 6)
+
+The streaming writer samples the first 4,096 rows of the sorted input. It
+chooses raw Arrow IPC when the sample averages at most eight points per exact
+series and grouped blocks otherwise. Every part in an SST uses the same
+layout. Direct flush uploads already encoded grouped parts as-is.
+
+Each IPC group contains one Arrow IPC record batch, framed exact keys, and a
+series-run directory. The batch stores timestamps, sequences, operation types,
+and nullable values. The key frames hold length-prefixed sparse primary keys
+compressed with Zstd. The directory maps coarse IDs to cumulative row ends and
+key frames, and uses Zstd level 1 with raw fallback. Exact-key selection compares
+the complete sparse key when coarse IDs collide.
+
+The part ends with a fixed-width group index, a JSON descriptor, and a 24-byte
+trailer. The trailer starts with `NXSAMP06` and stores the index and descriptor
+lengths as little-endian u64 values. Each descriptor contains one part record
+whose `file_size` field is zero. The region manifest supplies the actual part
+sizes and the ordered `part_tail_sizes` array, with `manifest_size = 0`.
+The inline tail and its payload references carry no format checksums.
+
+Readers fetch the tail in one range read per part. Point lookups binary-search
+the fixed-width index before decoding the matching groups. Part tails bind to
+the immutable file ID so region copies can copy the complete part verbatim.
+Reading version-6 samples requires a binary with IPC support.

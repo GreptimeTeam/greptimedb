@@ -17,6 +17,7 @@
 pub(crate) mod bulk;
 mod codec;
 mod histogram;
+mod ipc_pages;
 mod key_pages;
 mod metadata;
 #[cfg(test)]
@@ -118,6 +119,7 @@ pub(crate) fn check_histogram_batch(
 }
 
 const VERSION: u32 = 1;
+const IPC_TAIL_VERSION: u32 = 6;
 const MANIFEST_LIMIT: usize = 64 * 1024 * 1024;
 const MAX_ROWS: usize = 8192;
 const MAX_FIELDS: usize = 1024;
@@ -130,6 +132,7 @@ const PRIMARY_KEY: &str = store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
 /// Internal packing knobs; the backend is disabled unless selected explicitly.
 #[derive(Debug, Clone)]
 pub(crate) struct ColumnarSamplesFormat {
+    pub(crate) ipc_pages: bool,
     pub(crate) block_rows: usize,
     pub(crate) part_bytes: u64,
     pub(crate) metadata_bytes: usize,
@@ -139,6 +142,7 @@ pub(crate) struct ColumnarSamplesFormat {
 impl Default for ColumnarSamplesFormat {
     fn default() -> Self {
         Self {
+            ipc_pages: false,
             block_rows: MAX_ROWS,
             part_bytes: 512 * 1024 * 1024,
             metadata_bytes: 4 * 1024 * 1024,
@@ -236,6 +240,8 @@ impl ValueColumn {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Part {
     part_id: u32,
+    // Version 6 gets this length from the tail trailer.
+    #[serde(default, skip_serializing_if = "Part::zero_directory_bytes")]
     directory_bytes: u64,
     file_size: u64,
     num_rows: u64,
@@ -246,6 +252,10 @@ struct Part {
     max_timestamp: i64,
 }
 impl Part {
+    fn zero_directory_bytes(bytes: &u64) -> bool {
+        *bytes == 0
+    }
+
     fn from_groups(part_id: u32, file_size: u64, groups: &[metadata::Group]) -> Result<Self> {
         let mut bounds = groups
             .first()

@@ -69,7 +69,7 @@ fn collect_times(batches: &[SamplesBatch]) -> Vec<(u32, u64, i64)> {
 }
 
 fn exact_keys(batches: &[SamplesBatch]) -> Vec<ExactSeriesKey> {
-    batches.iter().map(|batch| batch.key.clone()).collect()
+    batches.iter().map(|batch| batch.key().clone()).collect()
 }
 
 /// A region with the 1,024 fields the manifest allows, so the widest possible descriptor and
@@ -1444,6 +1444,6 @@ async fn carried_key_with_a_different_final_frame_keeps_its_own_identity() {
         .unwrap();
     assert_eq!(batches.len(), 2);
     for (batch, key) in batches.iter().zip(keys) {
-        assert_eq!(batch.key.bytes(), key);
+        assert_eq!(batch.key().bytes(), key);
     }
 }

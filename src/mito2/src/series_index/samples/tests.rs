@@ -267,6 +267,7 @@ fn samples_handle(
     parts: impl Iterator<Item = u64>,
 ) -> FileHandle {
     let samples = NarthexSamplesMeta {
+        part_tail_sizes: None,
         manifest_size,
         parts: parts
             .map(|file_size| NarthexPartMeta { file_size })
@@ -299,6 +300,28 @@ async fn build(
         writer.write(batch).await.unwrap();
     }
     let artifact = writer.finish().await.unwrap();
+    if let Some(part_tail_sizes) = artifact.sample_tail_sizes {
+        return FileHandle::new(
+            FileMeta {
+                region_id: meta.region_id,
+                file_id,
+                file_size: artifact.file_size,
+                format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
+                    manifest_size: 0,
+                    part_tail_sizes: Some(part_tail_sizes),
+                    parts: artifact
+                        .objects
+                        .iter()
+                        .map(|part| NarthexPartMeta {
+                            file_size: part.file_size,
+                        })
+                        .collect(),
+                })),
+                ..Default::default()
+            },
+            new_noop_file_purger(),
+        );
+    }
     let (manifest, parts) = artifact.objects.split_first().unwrap();
     samples_handle(
         RegionFileId::new(meta.region_id, file_id),
@@ -738,11 +761,17 @@ async fn long_keys_round_trip() {
 /// The captured pair in the samples artifact: two distinct series with one
 /// `table_id`/`tsid` whose timestamps restart. Every block records which exact key
 /// owns it, so each series keeps its own samples and never sees the partner's.
+#[rstest::rstest]
+#[case::grouped(false)]
+#[case::ipc(true)]
 #[tokio::test]
-async fn colliding_tsids_are_retained_and_owned_exactly() {
+async fn colliding_tsids_are_retained_and_owned_exactly(#[case] ipc_pages: bool) {
     let store = store();
     let meta = metadata();
-    let format = ColumnarSamplesFormat::default();
+    let format = ColumnarSamplesFormat {
+        ipc_pages,
+        ..Default::default()
+    };
     let first = new_sparse_primary_key(&["host-020078", "z"], &meta, 1, 7);
     let partner = new_sparse_primary_key(&["host-029838", "z"], &meta, 1, 7);
     for dictionary in [false, true] {
@@ -1121,7 +1150,7 @@ async fn group_pruning_preserves_colliding_keys_and_skips_unselected_ranges(#[ca
         .await
         .unwrap();
     assert_eq!(batches.len(), 1);
-    assert_eq!(batches[0].key, selected);
+    assert_eq!(batches[0].key(), &selected);
     let rows = collect_rows(&batches);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].2, 50);
@@ -1263,8 +1292,8 @@ async fn group_pruning_preserves_colliding_keys_and_skips_unselected_ranges(#[ca
             .unwrap();
         assert_eq!(collect_rows(&actual), collect_rows(&expected));
         assert_eq!(
-            actual.iter().map(|b| &b.key).collect::<Vec<_>>(),
-            expected.iter().map(|b| &b.key).collect::<Vec<_>>()
+            actual.iter().map(|b| b.key()).collect::<Vec<_>>(),
+            expected.iter().map(|b| b.key()).collect::<Vec<_>>()
         );
     }
 
@@ -2325,12 +2354,12 @@ async fn exact_key_is_emitted_once_per_batch() {
         .unwrap();
     assert_eq!(8192, batches.iter().map(|b| b.num_rows()).sum::<usize>());
     let expected = exact(&m, &[label.as_str(), "z"], 1, 7);
-    assert!(batches.iter().all(|batch| batch.key == expected));
+    assert!(batches.iter().all(|batch| batch.key() == &expected));
     // The key is the batch's, not a column: the artifact schema keeps it, output batches do not.
     assert!(
         batches
             .iter()
-            .all(|batch| batch.batch.column_by_name(PRIMARY_KEY).is_none())
+            .all(|batch| batch.column_by_name(PRIMARY_KEY).is_none())
     );
     assert_eq!(0, pool.reserved());
 }
@@ -2718,7 +2747,7 @@ async fn narthex_prepared_discovery_empty_projection_skips_payload() {
         2,
         discovered
             .iter()
-            .map(|batch| &batch.key)
+            .map(|batch| batch.key())
             .collect::<BTreeSet<_>>()
             .len()
     );
@@ -3027,6 +3056,148 @@ async fn samples_preserve_opaque_label_suffix() {
         .try_collect::<Vec<_>>()
         .await
         .unwrap();
-    assert_eq!(batches[0].key.bytes(), key);
+    assert_eq!(batches[0].key().bytes(), key);
     assert!(ExactSeriesKey::from_prevalidated_sparse_key(&key[..21]).is_none());
+}
+
+#[tokio::test]
+async fn ipc_pages_round_trip_with_series_spanning_parts() {
+    let store = store();
+    let meta = metadata();
+    let format = ColumnarSamplesFormat {
+        ipc_pages: true,
+        part_bytes: 1,
+        ..Default::default()
+    };
+    let mut rows: Vec<_> = (0..1100)
+        .map(|i| (1, 7, i, 2, (i % 2) as u8, (i % 3 != 0).then_some(i as u64)))
+        .collect();
+    rows.push((1, 8, 0, 1, 0, Some(99)));
+    let handle = build(&format, &store, meta.clone(), &[batch(&meta, &rows, true)]).await;
+    let objects = handle.meta_ref().narthex_objects(REGION_DIR).unwrap();
+    assert_eq!(2, objects.len());
+    let reader = format.reader(store, handle).await.unwrap();
+    let batches = reader
+        .read(full_request())
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(collect_rows(&batches), rows);
+    let request = SamplesReadRequest {
+        keys: Some(std::collections::BTreeSet::from([batches[0].key().clone()])),
+        start: Some(1023),
+        end: Some(1025),
+        ..full_request()
+    };
+    let filtered = reader
+        .read(request)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(collect_rows(&filtered), rows[1023..1025]);
+
+    let pages = reader
+        .read(SamplesReadRequest {
+            page_batches: true,
+            ..full_request()
+        })
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(collect_rows(&pages), rows);
+    assert!(
+        pages
+            .iter()
+            .all(|batch| matches!(batch, SamplesBatch::Page(_)))
+    );
+}
+
+/// Exercise the production writer at the cutoff with a series split between batches.
+#[tokio::test]
+async fn streamed_sst_selects_ipc_at_short_series_cutoff() {
+    use crate::access_layer::{AccessLayer, Metrics, OperationType, SstWriteRequest, WriteType};
+    use crate::cache::CacheManager;
+    use crate::sst::FormatType;
+    use crate::sst::parquet::WriteOptions;
+    use crate::test_util::TestEnv;
+    use crate::test_util::sst_util::new_flat_source_from_record_batches;
+    use store_api::region_request::PathType;
+
+    let mut env = TestEnv::new().await;
+    let access_layer = AccessLayer::new(
+        "test",
+        PathType::Bare,
+        env.init_object_store_manager(),
+        env.get_puffin_manager(),
+        env.get_intermediate_manager(),
+    );
+    let metadata = metadata();
+    for (points, expect_ipc) in [(7, true), (8, true), (9, false)] {
+        let rows = (1..=3)
+            .flat_map(|id| (0..points).map(move |time| (1, id, time, 2, 1, Some(id))))
+            .collect::<Vec<_>>();
+        let split = points as usize + 1;
+        let source = new_flat_source_from_record_batches(vec![
+            batch(&metadata, &rows[..split], true),
+            batch(&metadata, &rows[split..], true),
+        ]);
+        let files = access_layer
+            .write_sst(
+                SstWriteRequest {
+                    index_build_inputs: None,
+                    op_type: OperationType::Compact,
+                    metadata: metadata.clone(),
+                    source,
+                    cache_manager: Arc::new(CacheManager::builder().build()),
+                    max_sequence: None,
+                    sst_write_format: FormatType::Narthex,
+                    preserve_row_sequence: true,
+                    index_options: Default::default(),
+                    index_config: Default::default(),
+                    inverted_index_config: Default::default(),
+                    fulltext_index_config: Default::default(),
+                    bloom_filter_index_config: Default::default(),
+                },
+                &WriteOptions::default(),
+                &mut Metrics::new(WriteType::Compaction),
+            )
+            .await
+            .unwrap();
+        let [file] = files.as_slice() else {
+            panic!("expected one samples SST")
+        };
+        let FileFormat::NarthexSamples(samples) = &file.format else {
+            panic!("expected samples")
+        };
+        assert_eq!(expect_ipc, samples.part_tail_sizes.is_some());
+        assert_eq!(3, file.num_series);
+        assert_eq!(rows.len(), file.num_rows);
+        let handle = FileHandle::new(
+            FileMeta {
+                region_id: metadata.region_id,
+                file_id: file.file_id,
+                file_size: file.file_size,
+                format: file.format.clone(),
+                ..Default::default()
+            },
+            new_noop_file_purger(),
+        );
+        let reader = reader::SamplesReader::open(
+            access_layer.object_store().clone(),
+            handle,
+            &access_layer.build_region_dir(metadata.region_id),
+        )
+        .await
+        .unwrap();
+        let batches = reader
+            .read(full_request())
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(rows, collect_rows(&batches));
+    }
 }

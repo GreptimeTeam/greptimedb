@@ -468,6 +468,7 @@ async fn narthex_import_preloads_all_parts_from_the_physical_owner() {
         file_size: 10,
         format: crate::sst::file::FileFormat::NarthexSamples(Box::new(
             crate::sst::file::NarthexSamplesMeta {
+                part_tail_sizes: None,
                 manifest_size: 5,
                 parts: [2, 3]
                     .into_iter()
