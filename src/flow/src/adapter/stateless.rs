@@ -18,7 +18,6 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use api::helper::{to_grpc_value, vectors_to_rows};
-use api::v1::greptime_request::Request;
 use api::v1::{RowInsertRequest, RowInsertRequests, Rows};
 use common_error::ext::BoxedError;
 use common_query::OutputData;
@@ -36,6 +35,7 @@ use query::QueryEngine;
 use session::context::QueryContextRef;
 use snafu::{OptionExt, ResultExt, ensure};
 use table::metadata::TableId;
+use table::requests::AUTO_CREATE_TABLE_KEY;
 use table::table::adapter::DfTableProviderAdapter;
 
 use crate::TableName;
@@ -57,6 +57,7 @@ pub(crate) struct StatelessFlow {
     /// The exact trailing columns resolved when the flow was created.
     pub(crate) auto_columns: Vec<ColumnSchema>,
     pub(crate) plan: LogicalPlan,
+    pub(crate) allow_sink_create: bool,
     pub(crate) query_ctx: QueryContextRef,
     pub(crate) create_args: crate::CreateFlowArgs,
 }
@@ -453,7 +454,7 @@ pub(crate) async fn execute(
 
     let output_row_count = output_rows.len();
     let proto_schema = column_schemas_to_proto(flow.sink_schema.clone(), &flow.sink_primary_keys)?;
-    let request = Request::RowInserts(RowInsertRequests {
+    let requests = RowInsertRequests {
         inserts: vec![RowInsertRequest {
             table_name: flow.sink_table_name[2].clone(),
             rows: Some(Rows {
@@ -461,13 +462,19 @@ pub(crate) async fn execute(
                 rows: output_rows,
             }),
         }],
-    });
+    };
+    let hints = if flow.allow_sink_create {
+        vec![]
+    } else {
+        vec![(AUTO_CREATE_TABLE_KEY, "false")]
+    };
     let mut peer = None;
     frontend_client
         .handle_insert_once(
-            request,
+            requests,
             &flow.sink_table_name[0],
             &flow.sink_table_name[1],
+            &hints,
             &mut peer,
         )
         .await

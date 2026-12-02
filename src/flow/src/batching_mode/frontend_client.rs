@@ -593,9 +593,10 @@ impl FrontendClient {
     /// duplicate rows.
     pub(crate) async fn handle_insert_once(
         &self,
-        req: api::v1::greptime_request::Request,
+        requests: RowInsertRequests,
         catalog: &str,
         schema: &str,
+        hints: &[(&str, &str)],
         peer_desc: &mut Option<PeerDesc>,
     ) -> Result<u32, Error> {
         match self {
@@ -607,10 +608,10 @@ impl FrontendClient {
                 });
 
                 db.database
-                    .handle(req.clone())
+                    .row_inserts_with_hints(requests, hints)
                     .await
                     .with_context(|_| InvalidRequestSnafu {
-                        context: format!("Failed to handle request at {:?}: {:?}", db.peer, req),
+                        context: format!("Failed to handle row inserts at {:?}", db.peer),
                     })
             }
             FrontendClient::Standalone {
@@ -618,18 +619,22 @@ impl FrontendClient {
                 query,
                 ..
             } => {
+                let mut extensions = HashMap::from_iter(
+                    hints
+                        .iter()
+                        .map(|(key, value)| ((*key).to_string(), (*value).to_string())),
+                );
+                if query.parallelism > 0 {
+                    extensions.insert(
+                        QUERY_PARALLELISM_HINT.to_string(),
+                        query.parallelism.to_string(),
+                    );
+                }
                 let ctx = QueryContextBuilder::default()
                     .current_catalog(catalog.to_string())
                     .current_schema(schema.to_string())
                     .channel(Channel::Internal)
-                    .extensions(if query.parallelism > 0 {
-                        HashMap::from([(
-                            QUERY_PARALLELISM_HINT.to_string(),
-                            query.parallelism.to_string(),
-                        )])
-                    } else {
-                        HashMap::new()
-                    })
+                    .extensions(extensions)
                     .build();
                 let ctx = Arc::new(ctx);
                 let database_client = {
@@ -647,7 +652,7 @@ impl FrontendClient {
                         })?
                 };
                 let resp: common_query::Output = database_client
-                    .do_query(req, ctx)
+                    .do_query(Request::RowInserts(requests), ctx)
                     .await
                     .map_err(BoxedError::new)
                     .context(ExternalSnafu)?;
@@ -1207,9 +1212,10 @@ mod tests {
 
         let affected_rows = client
             .handle_insert_once(
-                Request::RowInserts(api::v1::RowInsertRequests { inserts: vec![] }),
+                api::v1::RowInsertRequests { inserts: vec![] },
                 "greptime",
                 "public",
+                &[],
                 &mut peer_desc,
             )
             .await

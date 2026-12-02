@@ -698,6 +698,19 @@ impl StreamingEngine {
                 reason: format!("Source schema version changed before flow {flow_id} execution")
             }
         );
+        if !flow.allow_sink_create {
+            ensure!(
+                self.fetch_table_pk_schema(&flow.sink_table_name)
+                    .await?
+                    .is_some(),
+                crate::error::PermissionDeniedSnafu {
+                    reason: format!(
+                        "Permission denied to auto-create missing flow sink table `{}`",
+                        flow.sink_table_name.join(".")
+                    ),
+                }
+            );
+        }
         stateless::execute(
             flow,
             &rows,
@@ -978,6 +991,7 @@ impl StreamingEngine {
             sink_primary_keys,
             auto_columns,
             plan,
+            allow_sink_create,
             query_ctx,
             create_args: args.clone(),
         })
