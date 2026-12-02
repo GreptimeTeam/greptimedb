@@ -423,6 +423,18 @@ info __name__=build_info,instance=i1,job=y,version=v2 ; 0:40f86a0000000000 1:40f
 info __name__=build_info,instance=i1,job=y,version=v1 ; 1:40fadb0000000000 2:40fd4c0000000000 3:40ffbd0000000000 4:4101170000000000 5:4101170000000000
 info __name__=build_info,instance=i1,version=v2 ; 0:40f86a0000000000 1:40f86a0000000000 2:40f86a0000000000 3:40ffbd0000000000 4:40ffbd0000000000 5:40ffbd0000000000
 end
+case version false __name__=~".+_info"
+expr info({__name__="a"}, {__name__=~".+_info", version!=""})
+grid 100000 10000 4
+base __name__=a,instance=i1 ; 1:c062600000000000 2:406b8c0000000000 3:c047500000000000
+base __name__=a,instance=i2,job=y,k8s_cluster=c1 ; 0:c084cb0000000000 1:c084cb0000000000 2:c084cb0000000000
+base __name__=a,instance=i2,job=y,version=base ; 0:40790c0000000000 1:4050180000000000 2:4074be0000000000 3:bfd8000000000000
+base __name__=a,job=x ; 0:c08d0b0000000000 1:c075240000000000 2:c075240000000000 3:408ceb0000000000
+info __name__=build_info,instance=i1,version=v2,zone=z2 ; 2:40fd4c0000000000 3:40fd4c0000000000
+info __name__=build_info,instance=i1,version=v1 ; 3:40ffbd0000000000
+result __name__=a,instance=i1,version=v1 ; 3:c047500000000000
+result __name__=a,instance=i1,version=v2 ; 2:406b8c0000000000
+end
 case k8s_cluster false -
 expr info({__name__="a"}, {k8s_cluster=~"c.*"})
 grid 100000 10000 2
