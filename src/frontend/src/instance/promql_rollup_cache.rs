@@ -68,7 +68,9 @@ use common_base::cancellation::{CancellableFuture, CancellationHandle};
 use common_error::ext::BoxedError;
 use common_query::promql_annotations::{PromqlAnnotationCollector, promql_annotation_collector};
 use common_recordbatch::{RecordBatch, RecordBatches};
+use common_time::timestamp::TimeUnit;
 use datafusion::logical_expr::LogicalPlan;
+use datatypes::arrow::datatypes::DataType as ArrowDataType;
 use datatypes::schema::{Schema, SchemaRef};
 use promql_parser::parser::EvalStmt;
 use query::parser::{PromQuery, QueryStatement};
@@ -495,61 +497,257 @@ where
         .build()
     })?;
 
+    // A lookup is local, so resolving every span first is what tells the misses that are
+    // adjacent apart from the hits between them.
+    let steps = resolve(cache, planned.chunks(), planned.direct());
     let mut merged = MergedRows::default();
     let mut warnings = Vec::new();
     let mut infos = Vec::new();
-    for span in ascending_spans(planned.chunks(), planned.direct()) {
-        let window = match span {
-            Span::Chunk(key) => chunk_rows(executor, cache, key, stmt, &grid).await?,
-            Span::Direct(direct) => execute_span(executor, stmt, &grid, direct.span()).await?,
+    let mut next = 0;
+    while next < steps.len() {
+        let annotations = match &steps[next] {
+            Step::Hit {
+                payload,
+                annotations,
+            } => {
+                let rows = clone_rows(payload)?;
+                next += 1;
+                if !merged.push(rows) {
+                    return Ok(RangeOutcome::Bypassed);
+                }
+                annotations.clone()
+            }
+            Step::Direct(direct) => {
+                let window = execute_span(executor, stmt, &grid, direct.span()).await?;
+                next += 1;
+                if !merged.push(window.rows) {
+                    return Ok(RangeOutcome::Bypassed);
+                }
+                Arc::new(window.annotations)
+            }
+            Step::Miss(_) => {
+                // Consecutive misses are one region of the coverage, so one window answers
+                // all of them: a cold request pays one planning and one scan for the run
+                // rather than one of each per chunk.
+                let mut keys = Vec::new();
+                while let Some(Step::Miss(key)) = steps.get(next) {
+                    keys.push(*key);
+                    next += 1;
+                }
+                let Some(annotations) =
+                    fill_misses(executor, cache, &keys, stmt, &grid, &mut merged).await?
+                else {
+                    return Ok(RangeOutcome::Bypassed);
+                };
+                annotations
+            }
         };
-        warnings.extend(window.annotations.warnings().iter().cloned());
-        infos.extend(window.annotations.infos().iter().cloned());
-        if !merged.push(window.rows) {
-            // The spans disagree on their schema, so they are not one result. The plan was
-            // cut from one schema, so the source changed under it: answer nothing and let
-            // the caller run that plan, which is the only one that describes both shapes.
-            return Ok(RangeOutcome::Bypassed);
-        }
+        warnings.extend(annotations.warnings().iter().cloned());
+        infos.extend(annotations.infos().iter().cloned());
     }
     merged.finish(CachedAnnotations::new(warnings, infos))
 }
 
-/// The rows of one cacheable `key`, served from memory when it is resident and
-/// filled otherwise.
-async fn chunk_rows<E>(
+/// One span of the plan, resolved against the cache before anything is executed.
+#[derive(Debug)]
+enum Step<'a> {
+    /// A chunk that is resident: its rows and messages are served as they are.
+    Hit {
+        payload: Arc<RecordBatches>,
+        annotations: Arc<CachedAnnotations>,
+    },
+    /// A chunk that is not resident: it is read and, if the read joins the result,
+    /// stored.
+    Miss(&'a TimeChunkKey),
+    /// A span that must be read and must never be stored.
+    Direct(&'a DirectSpan),
+}
+
+/// Every span of the plan in time order, each resolved to what serving it takes.
+fn resolve<'a>(
+    cache: &PromqlRollupCache,
+    chunks: &'a [TimeChunkKey],
+    direct: &'a [DirectSpan],
+) -> Vec<Step<'a>> {
+    ascending_spans(chunks, direct)
+        .into_iter()
+        .map(|span| match span {
+            Span::Chunk(key) => match cache.lookup(key) {
+                Lookup::Hit {
+                    payload,
+                    annotations,
+                } => Step::Hit {
+                    payload,
+                    annotations,
+                },
+                Lookup::Miss(_) | Lookup::Bypass(_) => Step::Miss(key),
+            },
+            Span::Direct(direct) => Step::Direct(direct),
+        })
+        .collect()
+}
+
+/// Reads the consecutive chunks of `keys` as one window, stores what each of them read,
+/// and adds their rows to `merged`.
+///
+/// The chunks of `keys` are adjacent, so one execution covers them all and the rows it
+/// returned are split back into the chunks they belong to: a chunk is the unit a lookup
+/// serves, so it is also the unit a fill stores. Answers [`None`] when the rows do not
+/// join the result, in which case nothing was stored.
+async fn fill_misses<E>(
     executor: &E,
     cache: &PromqlRollupCache,
-    key: &TimeChunkKey,
+    keys: &[&TimeChunkKey],
     stmt: &EvalStmt,
     grid: &WindowGrid,
-) -> server_error::Result<WindowOutput>
+    merged: &mut MergedRows,
+) -> server_error::Result<Option<Arc<CachedAnnotations>>>
 where
     E: WindowExecutor + ?Sized,
 {
-    if let Lookup::Hit {
-        payload,
-        annotations,
-    } = cache.lookup(key)
-    {
-        // The rows and the messages of one read are served together, so a hit reports
-        // what the read it replaces reported.
-        return Ok(WindowOutput {
-            rows: clone_rows(&payload)?,
-            annotations: (*annotations).clone(),
-        });
+    let chunks = keys.iter().map(|key| key.chunk()).collect::<Vec<_>>();
+    let window = match (chunks.first(), chunks.last()) {
+        (Some(first), Some(last)) => {
+            execute_span(
+                executor,
+                stmt,
+                grid,
+                TimeChunk::new(first.start_ms(), last.end_ms()),
+            )
+            .await?
+        }
+        // `keys` is the run of misses the caller found, so it is never empty.
+        _ => return Ok(None),
+    };
+    let parts = split_window(window.rows, &chunks)?;
+    // A chunk's payload is taken before its rows join the merge, which consumes them; it
+    // is stored only once the whole run joined it, so a schema that changed under the plan
+    // stores nothing.
+    let mut payloads = Vec::with_capacity(parts.len());
+    for rows in &parts {
+        let read_any = rows.iter().any(|batch| batch.num_rows() > 0);
+        payloads.push(read_any.then(|| clone_rows(rows)).transpose()?);
     }
-    let window = execute_span(executor, stmt, grid, key.chunk()).await?;
-    // Only a fully consumed chunk is inserted: `execute_span` returns rows it read to
-    // the end, and a failure returned above without inserting anything. Its
-    // annotations are stored beside them, and the same ones are returned, so the
-    // request that filled the chunk reports them exactly as a later hit does.
-    cache.insert(
-        key,
-        Arc::new(clone_rows(&window.rows)?),
-        Arc::new(window.annotations.clone()),
-    );
-    Ok(window)
+    for rows in parts {
+        if !merged.push(rows) {
+            return Ok(None);
+        }
+    }
+    let annotations = Arc::new(window.annotations);
+    for (key, payload) in keys.iter().zip(payloads) {
+        // A chunk the window produced no row for stays absent: storing it would tell every
+        // later request that it was read to the end when it answered nothing.
+        if let Some(payload) = payload {
+            cache.insert(key, Arc::new(payload), annotations.clone());
+        }
+    }
+    Ok(Some(annotations))
+}
+
+/// The rows of one executed window, split into the rows of each chunk of `chunks`.
+///
+/// The chunks are consecutive, so a row's timestamp alone says which of them it belongs
+/// to and a window cannot produce a point outside them. The window's row order is
+/// preserved within every chunk, so merging the chunks in order keeps the whole result's
+/// order. A chunk the window produced no row for comes back empty.
+fn split_window(
+    rows: RecordBatches,
+    chunks: &[TimeChunk],
+) -> server_error::Result<Vec<RecordBatches>> {
+    let schema = rows.schema();
+    let mut parts = chunks.iter().map(|_| Vec::new()).collect::<Vec<_>>();
+    for batch in rows.take() {
+        if batch.num_rows() == 0 {
+            continue;
+        }
+        let column = timestamp_column(&batch)?;
+        let mut first = 0;
+        let mut current = chunk_of(chunks, timestamp_ms(&batch, column, 0)?)?;
+        for row in 1..batch.num_rows() {
+            let index = chunk_of(chunks, timestamp_ms(&batch, column, row)?)?;
+            if index != current {
+                parts[current].push(slice_batch(&batch, first, row - first)?);
+                first = row;
+                current = index;
+            }
+        }
+        parts[current].push(slice_batch(&batch, first, batch.num_rows() - first)?);
+    }
+    parts
+        .into_iter()
+        .map(|batches| {
+            RecordBatches::try_new(schema.clone(), batches)
+                .map_err(BoxedError::new)
+                .context(ExecuteQuerySnafu)
+        })
+        .collect()
+}
+
+/// `count` rows of `batch`, starting at `first`.
+fn slice_batch(
+    batch: &RecordBatch,
+    first: usize,
+    count: usize,
+) -> server_error::Result<RecordBatch> {
+    batch
+        .slice(first, count)
+        .map_err(BoxedError::new)
+        .context(ExecuteQuerySnafu)
+}
+
+/// The index of the column a window's rows are timestamped by.
+///
+/// The timestamp is the first timestamp-typed column, which is how a PromQL result
+/// carries its evaluation grid whatever the column prefix is configured to.
+fn timestamp_column(batch: &RecordBatch) -> server_error::Result<usize> {
+    (0..batch.num_columns())
+        .find(|index| {
+            matches!(
+                batch.column(*index).data_type(),
+                ArrowDataType::Timestamp(_, _)
+            )
+        })
+        .ok_or_else(|| {
+            UnexpectedResultSnafu {
+                reason: "a PromQL range result holds no timestamp column".to_string(),
+            }
+            .build()
+        })
+}
+
+/// The millisecond instant of row `row` in the timestamp `column` of `batch`.
+fn timestamp_ms(batch: &RecordBatch, column: usize, row: usize) -> server_error::Result<i64> {
+    let array = batch.column(column);
+    if array.is_null(row) {
+        return Err(UnexpectedResultSnafu {
+            reason: "a PromQL range result holds a row without a timestamp".to_string(),
+        }
+        .build());
+    }
+    datatypes::arrow_array::timestamp_array_value(array, row)
+        .convert_to(TimeUnit::Millisecond)
+        .map(|timestamp| timestamp.value())
+        .ok_or_else(|| {
+            UnexpectedResultSnafu {
+                reason: "a row's timestamp does not fit milliseconds".to_string(),
+            }
+            .build()
+        })
+}
+
+/// The index of the chunk of `chunks` that holds `ms`.
+///
+/// The chunks are consecutive and were cut from the statement's grid, so a point outside
+/// them is an internal inconsistency rather than a caller error.
+fn chunk_of(chunks: &[TimeChunk], ms: i64) -> server_error::Result<usize> {
+    let index = chunks.partition_point(|chunk| chunk.end_ms() <= ms);
+    match chunks.get(index) {
+        Some(chunk) if chunk.start_ms() <= ms => Ok(index),
+        _ => Err(UnexpectedResultSnafu {
+            reason: format!("a window read the point {ms}, which no chunk of its run covers"),
+        }
+        .build()),
+    }
 }
 
 /// A copy of `rows`, which the cache hands out by shared reference.
@@ -683,7 +881,7 @@ mod tests {
     use common_recordbatch::RecordBatch;
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::{ColumnSchema, Schema};
-    use datatypes::vectors::{Int64Vector, VectorRef};
+    use datatypes::vectors::{Int64Vector, TimestampMillisecondVector, VectorRef};
     use promql_parser::parser::parse;
 
     use datatypes::arrow::array::Int64Array;
@@ -766,39 +964,45 @@ mod tests {
         PromqlRollupCache::new(config)
     }
 
-    /// One row per grid point of `stmt`, holding the point's timestamp as an integer.
+    /// One row per grid point of `stmt`, stamped with the point and holding it as an
+    /// integer as well.
     fn rows_of(stmt: &EvalStmt) -> RecordBatches {
-        let grid = WindowGrid::of(stmt).expect("a window is on a grid");
-        let points = (0..grid.points())
-            .map(|index| grid.point_ms(index).expect("the point fits"))
-            .collect::<Vec<_>>();
-        let schema = Arc::new(Schema::new(vec![ColumnSchema::new(
-            "point",
-            ConcreteDataType::int64_datatype(),
-            false,
-        )]));
-        let columns: Vec<VectorRef> = vec![Arc::new(Int64Vector::from_vec(points))];
-        RecordBatches::try_new(
-            schema.clone(),
-            vec![RecordBatch::new(schema, columns).unwrap()],
-        )
-        .unwrap()
+        rows_under(stmt, false)
     }
 
     /// One row per grid point of `stmt`, under a schema another table version produces.
     fn rows_with_another_schema(stmt: &EvalStmt) -> RecordBatches {
+        rows_under(stmt, true)
+    }
+
+    /// One row per grid point of `stmt`, with a column another table version adds when
+    /// `altered` is set.
+    fn rows_under(stmt: &EvalStmt, altered: bool) -> RecordBatches {
         let grid = WindowGrid::of(stmt).expect("a window is on a grid");
         let points = (0..grid.points())
             .map(|index| grid.point_ms(index).expect("the point fits"))
             .collect::<Vec<_>>();
-        let schema = Arc::new(Schema::new(vec![
+        let mut columns_schema = vec![
+            ColumnSchema::new(
+                "greptime_timestamp",
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            ),
             ColumnSchema::new("point", ConcreteDataType::int64_datatype(), false),
-            ColumnSchema::new("extra", ConcreteDataType::int64_datatype(), false),
-        ]));
-        let columns: Vec<VectorRef> = vec![
-            Arc::new(Int64Vector::from_vec(points.clone())),
-            Arc::new(Int64Vector::from_vec(points)),
         ];
+        let mut columns: Vec<VectorRef> = vec![
+            Arc::new(TimestampMillisecondVector::from_vec(points.clone())),
+            Arc::new(Int64Vector::from_vec(points.clone())),
+        ];
+        if altered {
+            columns_schema.push(ColumnSchema::new(
+                "extra",
+                ConcreteDataType::int64_datatype(),
+                false,
+            ));
+            columns.push(Arc::new(Int64Vector::from_vec(points)));
+        }
+        let schema = Arc::new(Schema::new(columns_schema));
         RecordBatches::try_new(
             schema.clone(),
             vec![RecordBatch::new(schema, columns).unwrap()],
@@ -953,11 +1157,9 @@ mod tests {
 
         let cold_rows = merged(run(&cold, &cache, &stmt, "cpu").await.unwrap());
         assert_eq!(
-            vec![
-                (HEAD_MS, HEAD_MS + CHUNK_MS - STEP_MS),
-                (HEAD_MS + CHUNK_MS, HEAD_MS + 2 * CHUNK_MS - STEP_MS)
-            ],
-            cold.windows()
+            vec![(HEAD_MS, HEAD_MS + 2 * CHUNK_MS - STEP_MS)],
+            cold.windows(),
+            "both missed chunks are read as one window"
         );
         assert_eq!(2, cache.entry_count());
 
@@ -973,6 +1175,40 @@ mod tests {
             points(&warm_rows)
         );
         assert_eq!(2, cache.hit_count(), "both chunks were served from memory");
+    }
+
+    #[tokio::test]
+    async fn a_cold_plan_reads_every_consecutive_miss_as_one_window() {
+        let cache = test_cache();
+        // Fifteen points are exactly three five-step chunks: no partial chunk at either
+        // end, so the cold request is all misses.
+        let stmt = range_stmt("cpu", HEAD_MS, 15, STEP_MS);
+        let cold = RecordingExecutor::default();
+
+        let cold_rows = merged(run(&cold, &cache, &stmt, "cpu").await.unwrap());
+
+        assert_eq!(
+            vec![(HEAD_MS, HEAD_MS + 3 * CHUNK_MS - STEP_MS)],
+            cold.windows(),
+            "the three missed chunks are executed as one window"
+        );
+        assert_eq!(3, cache.entry_count(), "each chunk is stored on its own");
+        assert_eq!(
+            0,
+            cache.hit_count(),
+            "nothing was served, so the request was cold"
+        );
+
+        // The warm request executes nothing at all: every chunk it asked for is resident.
+        let warm = RecordingExecutor::default();
+        let warm_rows = merged(run(&warm, &cache, &stmt, "cpu").await.unwrap());
+        assert!(
+            warm.windows().is_empty(),
+            "a warm request executes no window: {:?}",
+            warm.windows()
+        );
+        assert_eq!(3, cache.hit_count(), "all three chunks were served");
+        assert_eq!(points(&cold_rows), points(&warm_rows));
     }
 
     #[tokio::test]
@@ -1021,12 +1257,9 @@ mod tests {
         let warm = RecordingExecutor::default();
         let rows = merged(run(&warm, &cache, &stmt, "cpu").await.unwrap());
         assert_eq!(
-            vec![
-                (HEAD_MS, HEAD_MS + CHUNK_MS - STEP_MS),
-                (HEAD_MS + CHUNK_MS, HEAD_MS + 2 * CHUNK_MS - STEP_MS),
-            ],
+            vec![(HEAD_MS, HEAD_MS + 2 * CHUNK_MS - STEP_MS)],
             warm.windows(),
-            "both chunks were executed again"
+            "both chunks were executed again, as one window"
         );
         assert_eq!(
             (0..10)
@@ -1092,11 +1325,11 @@ mod tests {
 
         assert_eq!(
             vec![
-                (HEAD_MS, HEAD_MS + CHUNK_MS - STEP_MS),
-                (HEAD_MS + CHUNK_MS, HEAD_MS + 2 * CHUNK_MS - STEP_MS),
+                (HEAD_MS, HEAD_MS + 2 * CHUNK_MS - STEP_MS),
                 (HEAD_MS + 2 * CHUNK_MS, HEAD_MS + 2 * CHUNK_MS + STEP_MS),
             ],
-            executor.windows()
+            executor.windows(),
+            "the two missed chunks are one window and the edge span another"
         );
         assert_eq!(2, cache.entry_count(), "the edge span is not an entry");
         // The merged rows are in time order and hold every point once.
@@ -1159,13 +1392,14 @@ mod tests {
         assert!(run(&failing, &cache, &stmt, "cpu").await.is_err());
         assert_eq!(0, cache.entry_count());
 
-        // The second span fails after the first was filled: the answer is an error
-        // rather than the first chunk, and the chunk that was read to the end stays
-        // as the complete entry it is.
+        // Twelve points are the two chunks and a two-point edge, so the edge is a window
+        // of its own: failing it leaves the answer an error rather than the first window,
+        // and the chunks that were read to the end stay as the complete entries they are.
         let cache = test_cache();
+        let edged = range_stmt("cpu", HEAD_MS, 12, STEP_MS);
         let failing = RecordingExecutor::failing_at(1);
-        assert!(run(&failing, &cache, &stmt, "cpu").await.is_err());
-        assert_eq!(1, cache.entry_count());
+        assert!(run(&failing, &cache, &edged, "cpu").await.is_err());
+        assert_eq!(2, cache.entry_count());
     }
 
     #[tokio::test]
@@ -1254,7 +1488,11 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        assert_eq!(2, executor.windows().len(), "the other series were read");
+        assert_eq!(
+            1,
+            executor.windows().len(),
+            "the other series were read once"
+        );
         assert_eq!(0, cache.hit_count());
     }
 
@@ -1286,7 +1524,7 @@ mod tests {
             .await
             .unwrap(),
         );
-        assert_eq!(2, executor.windows().len(), "the new table was read");
+        assert_eq!(1, executor.windows().len(), "the new table was read once");
         assert_eq!(0, cache.hit_count(), "nothing was served across tables");
         assert_eq!(
             4,
