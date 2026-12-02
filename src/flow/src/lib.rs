@@ -52,6 +52,7 @@ pub use batching_mode::utils::{
     IncrementalAggregateAnalysis, IncrementalAggregateMergeColumn, IncrementalAggregateMergeOp,
     analyze_incremental_aggregate_plan, sql_to_df_plan,
 };
+pub use engine::FlowEngine;
 pub(crate) use engine::{CreateFlowArgs, FlowId, TableName};
 pub use error::{Error, Result};
 pub use server::{FlownodeBuilder, FlownodeInstance, FlownodeServer, FlownodeServiceBuilder};
