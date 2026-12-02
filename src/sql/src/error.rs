@@ -129,20 +129,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display(
-        "Column {} expect type: {:?}, actual: {:?}",
-        column_name,
-        expect,
-        actual,
-    ))]
-    ColumnTypeMismatch {
-        column_name: String,
-        expect: ConcreteDataType,
-        actual: ConcreteDataType,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[snafu(display("Invalid database name: {}", name))]
     InvalidDatabaseName {
         name: String,
@@ -378,7 +364,6 @@ impl ErrorExt for Error {
             | InvalidDatabaseName { .. }
             | InvalidDatabaseOption { .. }
             | InvalidDatabaseOptionValue { .. }
-            | ColumnTypeMismatch { .. }
             | InvalidTableName { .. }
             | InvalidFlowName { .. }
             | InvalidFlowQuery { .. }

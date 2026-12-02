@@ -88,7 +88,6 @@ meter-macros.workspace = true
 metric-engine.workspace = true
 mime_guess = "2.0"
 mysql_common = "0.38"
-notify.workspace = true
 object-pool = "0.5"
 once_cell.workspace = true
 # Wait for https://github.com/databendlabs/opensrv/pull/81
