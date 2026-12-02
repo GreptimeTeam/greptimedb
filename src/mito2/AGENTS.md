@@ -204,7 +204,8 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   conditionally writes nothing unless the memtable may hold rows written without the WAL
   (`MitoRegion::downgrade_needs_flush`); the next leader's handover or takeover recovers the
   logged rows from a tail of this node. A change to Follower reports the last entry id only once
-  the WAL is durable through it (`set_role_state_gracefully` in `worker.rs`).
+  the provider's durability barrier passes it (`set_role_state_gracefully` in `worker.rs`); for the
+  object store WAL, once the entries through it are uploaded.
 - A leader that is writable, altering or editing replays its pending tails in one
   background task (`tail_replay.rs`), started by the worker when a lease, catchup or
   role change makes the region writable, or when it registers a region created or opened

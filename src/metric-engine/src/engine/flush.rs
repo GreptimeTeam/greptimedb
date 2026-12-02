@@ -75,7 +75,9 @@ mod tests {
     use mito2::test_util::TestEnv as MitoTestEnv;
     use object_store::ObjectStore;
     use object_store::services::Memory;
-    use store_api::region_engine::{RegionRole, SettableRegionRoleState};
+    use store_api::region_engine::{
+        RegionRole, SetRegionRoleStateResponse, SettableRegionRoleState,
+    };
     use store_api::region_request::RegionPutRequest;
 
     use super::*;
@@ -265,10 +267,14 @@ StorageSstEntry { file_path: "test_metric_region/22_0000000042/metadata/<file_id
         let metadata_region_id = utils::to_metadata_region_id(region_id);
         assert_ne!(0, memtable_size(metadata_region_id));
 
-        engine
+        let response = engine
             .set_region_role_state_gracefully(region_id, SettableRegionRoleState::DowngradingLeader)
             .await
             .unwrap();
+        assert!(
+            matches!(response, SetRegionRoleStateResponse::Success(_)),
+            "{response:?}"
+        );
         let flush = RegionFlushRequest {
             reason: Some(RegionFlushReason::Downgrading),
             ..Default::default()

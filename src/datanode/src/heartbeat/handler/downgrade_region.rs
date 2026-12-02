@@ -672,24 +672,23 @@ mod tests {
     }
 
     /// A downgrade reports the skip-WAL rows the region still holds after it: a follower cannot
-    /// flush them, while a writable leader flushes them and reports none. Logged rows are not
-    /// reported, also once the region's options skip the WAL, since the next leader recovers them
-    /// from the WAL.
+    /// flush them, while a writable leader flushes them and reports none. Rows logged before the
+    /// region's options skip the WAL are not reported.
     #[tokio::test]
     async fn test_downgrade_reports_skip_wal_writes_left_after_it() {
         let mut region_server = mock_region_server();
         let mut engine_env = TestEnv::with_prefix("downgrade-skip-wal-writes").await;
         let engine = engine_env.create_engine(MitoConfig::default()).await;
         region_server.register_engine(Arc::new(engine.clone()));
-        // Each region: whether its rows skip the WAL (no rows if none), whether it stays a writable
-        // leader, whether its options then skip the WAL, and the flag its downgrade reports.
+        // Each region: whether its rows skip the WAL, whether it stays a writable leader, whether
+        // its options then skip the WAL, and the flag its downgrade reports.
         let regions = [
-            (Some(false), false, false, false),
-            (Some(true), false, false, true),
-            (Some(true), true, false, false),
-            (Some(false), false, true, false),
+            (false, false, false, false),
+            (true, false, false, true),
+            (true, true, false, false),
+            (false, false, true, false),
         ];
-        for (number, (rows, leader, skip_wal_option, _)) in (1..).zip(regions) {
+        for (number, (skip_wal, leader, skip_wal_option, _)) in (1..).zip(regions) {
             let region_id = RegionId::new(1024, number);
             let request = CreateRequestBuilder::new().build();
             let schema = rows_schema(&request);
@@ -697,21 +696,19 @@ mod tests {
                 .handle_request(region_id, RegionRequest::Create(request))
                 .await
                 .unwrap();
-            if let Some(skip_wal) = rows {
-                let put = RegionPutRequest {
-                    skip_wal,
-                    rows: Rows {
-                        schema,
-                        rows: build_rows(0, 3),
-                    },
-                    hint: None,
-                    partition_expr_version: None,
-                };
-                region_server
-                    .handle_request(region_id, RegionRequest::Put(put))
-                    .await
-                    .unwrap();
-            }
+            let put = RegionPutRequest {
+                skip_wal,
+                rows: Rows {
+                    schema,
+                    rows: build_rows(0, 3),
+                },
+                hint: None,
+                partition_expr_version: None,
+            };
+            region_server
+                .handle_request(region_id, RegionRequest::Put(put))
+                .await
+                .unwrap();
             if !leader {
                 engine
                     .set_region_role(region_id, RegionRole::Follower)
@@ -758,7 +755,7 @@ mod tests {
     }
 
     /// A downgrade whose change to Follower cannot finish before its timeout, since the upload of
-    /// its last entry never completes, replies with a retryable error and releases the region.
+    /// its last entry never completes, replies with a retryable error and drops the wait.
     #[tokio::test]
     async fn test_downgrade_timeout_releases_the_durability_wait() {
         let config = ObjectStoreWalConfig {
@@ -812,8 +809,7 @@ mod tests {
         engine
             .set_region_role(region_id, RegionRole::Follower)
             .unwrap();
-        let region = engine.find_region(region_id).unwrap();
-        let references = Arc::strong_count(&region);
+        let references = Arc::strong_count(&log_store);
         let kv_backend = Arc::new(MemoryKvBackend::new());
         let handler_context = HandlerContext::new_for_test(region_server, kv_backend);
 
@@ -834,7 +830,7 @@ mod tests {
         assert_eq!(RetryHint::Retryable, error.retry_hint, "{error:?}");
         assert!(error.message.contains("timeout"), "{error:?}");
         tokio::time::timeout(Duration::from_secs(10), async {
-            while Arc::strong_count(&region) > references {
+            while Arc::strong_count(&log_store) > references {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })

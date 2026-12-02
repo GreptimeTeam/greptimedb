@@ -1930,55 +1930,55 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             // We need to do this in background as we need the manifest lock.
             common_runtime::spawn_global(async move {
                 let drain = drain_ended_staging(&request_sender, region_id);
-                match region
+                let result = region
                     .set_role_state_gracefully(region_role_state, drain)
                     .await
-                {
-                    Ok(()) => {
-                        let last_entry_id = region.version_control.current().last_entry_id;
-                        let durable = match &durability_barrier {
-                            // A Follower reports its last entry id, read after writes are fenced,
-                            // only once it is durable.
-                            Some(barrier) => tokio::select! {
-                                result = barrier.wait(last_entry_id) => Some(result),
-                                _ = sender.closed() => None,
-                            },
-                            None => Some(Ok(())),
-                        };
-                        if let Some(durable) = durable {
-                            let _ = sender.send(match durable {
-                                Ok(()) => SetRegionRoleStateResponse::success(
-                                    SetRegionRoleStateSuccess::mito(last_entry_id),
-                                ),
-                                Err(e) => {
-                                    error!(e; "Failed to wait for the WAL of region {} through entry {}", region_id, last_entry_id);
-                                    SetRegionRoleStateResponse::invalid_transition(
-                                        BoxedError::new(e),
-                                    )
-                                }
-                            });
-                        }
-                        // Only a writable leader reclaims what a writer that died
-                        // before it renamed its temporary file left behind.
-                        #[cfg(feature = "hdfs-object-store")]
-                        if region_role_state == SettableRegionRoleState::Leader {
-                            temp_file_sweeper::spawn_region_sweep(
-                                region.access_layer(),
-                                region_id,
-                                sweep_older_than,
-                                sweep_limiter,
-                            );
-                        }
+                    .map(|()| region.version_control.current().last_entry_id);
+                match &result {
+                    // Only a writable leader reclaims what a writer that died
+                    // before it renamed its temporary file left behind.
+                    #[cfg(feature = "hdfs-object-store")]
+                    Ok(_) if region_role_state == SettableRegionRoleState::Leader => {
+                        temp_file_sweeper::spawn_region_sweep(
+                            region.access_layer(),
+                            region_id,
+                            sweep_older_than,
+                            sweep_limiter,
+                        );
                     }
+                    Ok(_) => {}
                     Err(e) => {
                         error!(e; "Failed to set region {} role state to {:?}", region_id, region_role_state);
-                        let _ = sender.send(SetRegionRoleStateResponse::invalid_transition(
-                            BoxedError::new(e),
-                        ));
                     }
                 }
                 // The call commits outside the worker when it ends staging or backfills metadata.
                 handle_reload::notify_if_fenced(&request_sender, &region).await;
+                // The wait below needs only the last entry id.
+                drop(region);
+                let response = match result {
+                    Ok(last_entry_id) => {
+                        let durable = match &durability_barrier {
+                            // A Follower reports its last entry id, read after writes are fenced,
+                            // only once it is durable.
+                            Some(barrier) => tokio::select! {
+                                result = barrier.wait(last_entry_id) => result,
+                                _ = sender.closed() => return,
+                            },
+                            None => Ok(()),
+                        };
+                        match durable {
+                            Ok(()) => SetRegionRoleStateResponse::success(
+                                SetRegionRoleStateSuccess::mito(last_entry_id),
+                            ),
+                            Err(e) => {
+                                error!(e; "Failed to wait for the WAL of region {} through entry {}", region_id, last_entry_id);
+                                SetRegionRoleStateResponse::invalid_transition(BoxedError::new(e))
+                            }
+                        }
+                    }
+                    Err(e) => SetRegionRoleStateResponse::invalid_transition(BoxedError::new(e)),
+                };
+                let _ = sender.send(response);
             });
         } else {
             let _ = sender.send(SetRegionRoleStateResponse::NotFound);

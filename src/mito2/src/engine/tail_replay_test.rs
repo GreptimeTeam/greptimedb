@@ -3345,10 +3345,14 @@ async fn test_catchup_of_region_with_rows_in_memtable(
 
 /// Downgrades the region as a migration does and returns the last entry id it reports.
 async fn downgrade(engine: &MitoEngine, region_id: RegionId) -> EntryId {
-    engine
+    let response = engine
         .set_region_role_state_gracefully(region_id, SettableRegionRoleState::DowngradingLeader)
         .await
         .unwrap();
+    assert!(
+        matches!(response, SetRegionRoleStateResponse::Success(_)),
+        "{response:?}"
+    );
     let flush = RegionFlushRequest {
         reason: Some(RegionFlushReason::Downgrading),
         ..Default::default()

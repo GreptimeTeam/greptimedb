@@ -2467,10 +2467,14 @@ async fn test_downgrade_flushes_only_with_skip_wal_rows(
     }
     assert_eq!(skip_wal, engine.has_skip_wal_writes(region_id));
 
-    engine
+    let response = engine
         .set_region_role_state_gracefully(region_id, SettableRegionRoleState::DowngradingLeader)
         .await
         .unwrap();
+    assert!(
+        matches!(response, SetRegionRoleStateResponse::Success(_)),
+        "{response:?}"
+    );
     let flush = RegionFlushRequest {
         reason: Some(RegionFlushReason::Downgrading),
         ..Default::default()
@@ -2568,6 +2572,37 @@ async fn test_follower_change_fails_if_its_last_entry_cannot_become_durable() {
     assert_eq!(Some(RegionRole::Follower), engine.role(region_id));
 }
 
+/// A region on the object store WAL whose writes need no lease publishes its manifest
+/// unconditionally, so its downgrade still flushes the rows it logged.
+#[tokio::test]
+async fn test_downgrade_without_write_leases_flushes_logged_rows() {
+    let mut env = TestEnv::with_prefix("downgrade-unleased-flush").await;
+    let (engine, _log_store) = new_engine(&mut env).await;
+    let region_id = RegionId::new(1, 1);
+    let (table_dir, schema) = create_region(&engine, region_id).await;
+    put_range(&engine, region_id, &schema, 0, 3).await;
+
+    let response = engine
+        .set_region_role_state_gracefully(region_id, SettableRegionRoleState::DowngradingLeader)
+        .await
+        .unwrap();
+    assert!(
+        matches!(response, SetRegionRoleStateResponse::Success(_)),
+        "{response:?}"
+    );
+    let flush = RegionFlushRequest {
+        reason: Some(RegionFlushReason::Downgrading),
+        ..Default::default()
+    };
+    engine
+        .handle_request(region_id, RegionRequest::Flush(flush))
+        .await
+        .unwrap();
+    let store = env.get_object_store().unwrap();
+    let region_dir = region_dir_from_table_dir(&table_dir, region_id, PathType::Bare);
+    assert_eq!(1, count_ssts(&store, &region_dir).await);
+}
+
 /// Rows written while the region's options skip the WAL stay rows a takeover cannot recover, also
 /// after the option is turned off again and rows are logged, so a source demoted without a flush
 /// reports them.
@@ -2595,17 +2630,22 @@ async fn test_follower_keeps_reporting_rows_written_without_the_wal(#[case] wal_
         put_range(&engine, region_id, &schema, 6, 9).await;
     }
 
-    engine
+    let response = engine
         .set_region_role_state_gracefully(region_id, SettableRegionRoleState::Follower)
         .await
         .unwrap();
+    assert!(
+        matches!(response, SetRegionRoleStateResponse::Success(_)),
+        "{response:?}"
+    );
+    assert_eq!(Some(RegionRole::Follower), engine.role(region_id));
     assert!(engine.has_skip_wal_writes(region_id));
 }
 
-/// A change to Follower whose reply nobody waits for any more stops waiting for its last entry to
-/// become durable and releases the region.
+/// A change to Follower waits for its last entry to become durable without holding the region,
+/// stops waiting once nobody waits for its reply, and still completes the change.
 #[tokio::test]
-async fn test_abandoned_follower_change_releases_the_region() {
+async fn test_abandoned_follower_change_stops_waiting() {
     let mut env = TestEnv::with_prefix("abandoned-follower-change").await;
     let (engine, log_store) = env
         .create_engine_with_object_store_wal(MitoConfig::default(), &held_wal_config())
@@ -2614,7 +2654,9 @@ async fn test_abandoned_follower_change_releases_the_region() {
     let (_, schema, _) = create_leased_region_on(&engine, region_id).await;
     put_range(&engine, region_id, &schema, 0, 3).await;
     let region = engine.get_region(region_id).unwrap();
-    let references = Arc::strong_count(&region);
+    let region_references = Arc::strong_count(&region);
+    // The durability barrier and its wait each hold the log store.
+    let references = Arc::strong_count(&log_store);
 
     let follower = tokio::spawn({
         let engine = engine.clone();
@@ -2631,8 +2673,10 @@ async fn test_abandoned_follower_change_releases_the_region() {
     .await
     .unwrap()
     .unwrap();
+    assert!(Arc::strong_count(&log_store) > references);
+    wait_until(|| Arc::strong_count(&region) <= region_references).await;
     follower.abort();
 
-    wait_until(|| Arc::strong_count(&region) == references).await;
+    wait_until(|| Arc::strong_count(&log_store) <= references).await;
     assert_eq!(Some(RegionRole::Follower), engine.role(region_id));
 }
