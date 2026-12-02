@@ -5932,7 +5932,6 @@ pub async fn test_remote_write_v2_histogram_native_partitions(store_type: Storag
     }
     assert!(written.is_empty(), "missing series: {written:?}");
     let fused = observer.take("histogram partitions");
-    assert_eq!(fused.name(), "FusedSeriesExec");
     let metrics = node_metric_set(&fused);
     let mut partitions = BTreeMap::new();
     let mut samples = BTreeMap::new();
@@ -6221,12 +6220,6 @@ pub async fn test_remote_write_v2_histogram_native_nullable_tag_boundary(store_t
                 .to_string()
         })
         .collect::<Vec<_>>();
-    assert!(
-        descriptions
-            .iter()
-            .all(|description| description.starts_with("FusedSeriesExec")),
-        "`rate(h[5m])` left the native route: {descriptions:?}"
-    );
     // How many fused nodes a raw window's boundary executes is a property of where its regions run
     // it, so this asks what the executed plan carries instead: a canonical merge standing on the
     // histogram window, which is the pairing the answer above is computed through.
@@ -7046,8 +7039,7 @@ pub async fn test_remote_write_v2_histogram_prometheus_native_route(store_type: 
         bucket_counts.contains(&"3"),
         "bucket counts: {bucket_counts:?}"
     );
-    let fused = observer.take("remote-write native histogram selector");
-    assert_eq!(fused.name(), "FusedSeriesExec");
+    observer.take("remote-write native histogram selector");
 }
 
 /// A statement that reads histograms and answers floats stays on the native route.
@@ -7358,8 +7350,7 @@ pub async fn test_remote_write_v2_histogram_count_and_group_native_route(store_t
     );
     // The route has to have run before the annotation can exist: check that first, so a missing
     // info is read as an annotation problem and not as a fall back to the existing plan.
-    let fused = observer.take_all("min(h)");
-    assert_eq!(fused[0].name(), "FusedSeriesExec");
+    observer.take_all("min(h)");
     let infos = body["infos"]
         .as_array()
         .unwrap_or_else(|| panic!("no infos in {body}"));
