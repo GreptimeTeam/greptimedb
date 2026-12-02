@@ -89,16 +89,10 @@ pub fn map_arithmetic_series_with_histograms(
     let mut dropped_histogram = false;
     for pair in vector_time.intersect_runs(scalar_time) {
         for offset in 0..pair.len {
-            let scalar = float_sample(
-                scalar_samples
-                    .at(pair.other_row + offset)
-                    .expect("the shared run lies inside the scalar axis"),
-            );
+            let scalar = float_sample(scalar_samples.at(pair.other_row + offset));
             row.clear();
             for field in &mut field_samples {
-                let sample = field
-                    .at(pair.row + offset)
-                    .expect("the shared run lies inside the vector axis");
+                let sample = field.at(pair.row + offset);
                 row.push(scale_by_scalar(
                     sample,
                     scalar,

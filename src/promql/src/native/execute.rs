@@ -2104,6 +2104,21 @@ fn histogram_bytes(view: &HistogramView<'_>) -> usize {
         .saturating_add(sides)
 }
 
+/// An upper bound of what a kernel that rebuilds every histogram of `series` allocates for them:
+/// each output row's entry and the histogram it is copied from, at twice each sample's payload, the
+/// caliber [`window_workspace_bytes`] uses for one row. Arithmetic scales a histogram's buckets and
+/// `compact` merges them, so a row it writes holds no more buckets than the one it read.
+fn histogram_output_bytes(series: &Series) -> usize {
+    field_segments(&series.fields)
+        .flat_map(|segment| segment.iter())
+        .filter_map(|sample| match sample {
+            SampleRef::Histogram(view) => Some(histogram_bytes(&view)),
+            _ => None,
+        })
+        .fold(0usize, usize::saturating_add)
+        .saturating_mul(2)
+}
+
 /// The bytes a histogram table row takes before its bucket lists: the schema, zero threshold, sum,
 /// count, zero count, reset hint and start timestamp, the narrow columns counted at the width of
 /// the widest, and one offset per list column -- custom bounds, two span columns and one bucket
@@ -4553,6 +4568,14 @@ impl NodeState {
                 mapped_workspace_bytes(&chunk.series)?
             }
             _ => built_series_workspace_bytes(&chunk.series)?,
+        };
+        // Only arithmetic keeps a histogram sample: a mapped row is billed at its field's widest
+        // payload but not the copy materialized per row, and a built row is billed as a float.
+        let workspace = match broadcast.op {
+            BroadcastOp::Arithmetic(_) => {
+                workspace.saturating_add(histogram_output_bytes(&chunk.series))
+            }
+            BroadcastOp::Compare(_) => workspace,
         };
         self.buffer.grow(evaluated_bytes(&chunk))?;
         self.buffer.grow(workspace)?;

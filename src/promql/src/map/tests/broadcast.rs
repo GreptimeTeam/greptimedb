@@ -622,7 +622,7 @@ fn dynamic_scalar_scales_histograms_and_drops_the_pairs_without_a_form() {
             .unwrap();
     let input = series(&schema, 2, vec![histograms]);
     let scalar = scalar(&schema, 2, floats(&[Some(4.0), Some(4.0)]));
-    // The fixture's one histogram counts one, so scaling shows in both the count and the sum.
+    // The fixture's one histogram has a zero sum, so scaling shows in the count and the zero count.
     let scaled = vec![((2, 2), vec![[0.0, 4.0, 4.0], [0.0, 4.0, 4.0]])];
 
     for operand in [
