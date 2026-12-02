@@ -483,11 +483,12 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
             source
                 .samples
                 .iter()
-                .map(|inner| {
-                    Arc::new(SamplesReadRecorder {
-                        inner: inner.clone(),
+                .map(|source| PreparedSamplesSource {
+                    reader: Arc::new(SamplesReadRecorder {
+                        inner: source.reader.clone(),
                         requests: requests.clone(),
-                    }) as Arc<dyn SamplesFormatReader>
+                    }),
+                    clips_time_range: source.clips_time_range,
                 })
                 .collect(),
         ),
@@ -607,7 +608,7 @@ async fn visibility_uses_named_columns_and_region_time_unit(
         ],
     )
     .unwrap();
-    let filtered = filter_visibility(batch.clone(), &context).unwrap();
+    let filtered = filter_visibility(batch.clone(), &context, false).unwrap();
     assert_eq!(3, filtered.num_rows());
     assert_eq!(
         &[2, 3, 4],
@@ -621,13 +622,13 @@ async fn visibility_uses_named_columns_and_region_time_unit(
             .as_ref()
     );
     assert!(
-        filter_visibility(batch.project(&[0, 1]).unwrap(), &context)
+        filter_visibility(batch.project(&[0, 1]).unwrap(), &context, false)
             .unwrap_err()
             .to_string()
             .contains("missing sequence")
     );
     assert!(
-        filter_visibility(batch.project(&[1, 2]).unwrap(), &context)
+        filter_visibility(batch.project(&[1, 2]).unwrap(), &context, false)
             .unwrap_err()
             .to_string()
             .contains("missing time index")
@@ -638,7 +639,7 @@ async fn visibility_uses_named_columns_and_region_time_unit(
     ])
     .unwrap();
     assert!(
-        filter_visibility(wrong_time, &context)
+        filter_visibility(wrong_time, &context, false)
             .unwrap_err()
             .to_string()
             .contains("must be a timestamp")
@@ -661,7 +662,7 @@ async fn visibility_uses_named_columns_and_region_time_unit(
     ])
     .unwrap();
     assert!(
-        filter_visibility(wrong_time, &context)
+        filter_visibility(wrong_time, &context, false)
             .unwrap_err()
             .to_string()
             .contains("expected")
@@ -1385,7 +1386,7 @@ async fn visibility_fast_path_preserves_buffers_and_partial_filtering() {
                     visible.then_some(seq)
                 })
                 .collect::<Vec<_>>();
-            let filtered = filter_visibility(batch.clone(), &context).unwrap();
+            let filtered = filter_visibility(batch.clone(), &context, false).unwrap();
             let actual = filtered
                 .column(1)
                 .as_any()

@@ -31,7 +31,7 @@ use store_api::storage::consts::{ReservedColumnId, SEQUENCE_COLUMN_NAME};
 
 use crate::error::{ComputeArrowSnafu, DecodeSnafu, NewRecordBatchSnafu, RecordBatchSnafu, Result};
 use crate::read::scan_region::StreamContext;
-use crate::read::series_scan::prepared::{SeriesDiscovery, invalid};
+use crate::read::series_scan::prepared::{PreparedSamplesSource, SeriesDiscovery, invalid};
 use crate::series_index::ROW_COUNT_COLUMN;
 use crate::series_index::format::{
     FormatReader, SamplesBatch, SamplesFormatReader, SamplesReadRequest, SeriesReadRequest,
@@ -78,7 +78,7 @@ impl SeriesDiscovery {
     pub(crate) fn fallback_to_samples(
         &mut self,
         window: WindowSequence,
-        samples: &[Arc<dyn SamplesFormatReader>],
+        samples: &[PreparedSamplesSource],
         metadata: &RegionMetadataRef,
         pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
     ) -> Result<()> {
@@ -89,8 +89,11 @@ impl SeriesDiscovery {
             .covered_samples
             .extract_if(.., |(range, _)| window.intersects(*range))
         {
-            let reader =
-                NarthexSeriesReader::new(metadata.clone(), samples[i].clone(), pool.clone())?;
+            let reader = NarthexSeriesReader::new(
+                metadata.clone(),
+                samples[i].reader.clone(),
+                pool.clone(),
+            )?;
             self.readers.push_back((Box::new(reader), None));
         }
         Ok(())
@@ -101,8 +104,8 @@ pub(crate) async fn open_sources(
     context: &StreamContext,
     ranges: &[PartitionRange],
     pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
-) -> Result<(Vec<Arc<dyn SamplesFormatReader>>, SeriesDiscovery)> {
-    let mut samples = Vec::<Arc<dyn SamplesFormatReader>>::new();
+) -> Result<(Vec<PreparedSamplesSource>, SeriesDiscovery)> {
+    let mut samples = Vec::new();
     let mut series = SeriesDiscovery::default();
     let indices = file_indices(context, ranges)?;
     let mut windows = BTreeMap::new();
@@ -190,7 +193,10 @@ pub(crate) async fn open_sources(
                 .covered_samples
                 .push((file.time_range(), samples.len()));
         }
-        samples.push(reader);
+        samples.push(PreparedSamplesSource {
+            reader,
+            clips_time_range: true,
+        });
     }
     let mut seen = BTreeSet::new();
     for range in ranges {
@@ -211,7 +217,10 @@ pub(crate) async fn open_sources(
                     )?),
                     None,
                 ));
-                samples.push(reader);
+                samples.push(PreparedSamplesSource {
+                    reader,
+                    clips_time_range: false,
+                });
             }
         }
     }
