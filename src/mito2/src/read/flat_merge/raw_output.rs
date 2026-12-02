@@ -177,13 +177,14 @@ struct RawRun<'a> {
     keys: &'a super::SortKeys,
 }
 
-fn select_run(algo: &MergeAlgo<RawNode>) -> Result<RawRun<'_>> {
+fn select_run(algo: &mut MergeAlgo<RawNode>) -> Result<RawRun<'_>> {
+    let disjoint = algo.can_fetch_batch();
     let (winner, second) = algo.hot.winner_and_second_best();
     let winner = winner.ok_or_else(|| invalid("missing raw merge winner"))?;
     let cursor = winner.current_cursor();
     let remain = cursor.columns.num_rows() - cursor.offset;
     let mut retry_at = cursor.next_run_probe;
-    let count = if algo.can_fetch_batch() {
+    let count = if disjoint {
         remain
     } else if cursor.offset >= retry_at {
         let second = second
@@ -255,7 +256,7 @@ pub(crate) fn merge_raw_float(
         let mut algo = MergeAlgo::new(nodes);
         let mut output = RawFloatOutput::new(batch_size);
         while algo.has_rows() {
-            let selected = select_run(&algo);
+            let selected = select_run(&mut algo);
             let RawRun { source_id, start, count, remain, retry_at, keys } = selected?;
             let FloatRows { time, values, nullable_values, operations } =
                 pages[source_id].as_ref().ok_or_else(|| invalid("missing raw merge input"))?.float_rows()?;
