@@ -18,6 +18,7 @@ use api::region::RegionResponse;
 use api::v1::AlterTableExpr;
 use api::v1::region::region_request::Body;
 use api::v1::region::{AlterRequest, RegionRequest, RegionRequestHeader, alter_request};
+use common_catalog::consts::METRIC_ENGINE;
 use common_catalog::format_full_table_name;
 use common_grpc_expr::alter_expr_to_request;
 use common_telemetry::tracing_context::TracingContext;
@@ -25,6 +26,7 @@ use common_telemetry::{debug, info};
 use futures::future;
 use snafu::{ResultExt, ensure};
 use store_api::metadata::ColumnMetadata;
+use store_api::storage::consts::ReservedColumnId;
 use store_api::storage::{RegionId, TableId};
 use table::metadata::TableInfo;
 use table::requests::AlterKind;
@@ -149,7 +151,31 @@ impl AlterTableExecutor {
             );
 
             if !column_metadatas.is_empty() {
-                raw_table_info::update_table_info_column_ids(&mut raw_table_info, column_metadatas);
+                if raw_table_info.meta.engine == METRIC_ENGINE {
+                    // Physical metric regions include internal columns (__table_id, __tsid) that
+                    // are not visible in the table schema before any logical table is created.
+                    let visible_column_metadatas = column_metadatas
+                        .iter()
+                        .filter(|column| {
+                            raw_table_info
+                                .meta
+                                .schema
+                                .contains_column(&column.column_schema.name)
+                                || (column.column_id != ReservedColumnId::table_id()
+                                    && column.column_id != ReservedColumnId::tsid())
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    raw_table_info::update_table_info_column_ids(
+                        &mut raw_table_info,
+                        &visible_column_metadatas,
+                    );
+                } else {
+                    raw_table_info::update_table_info_column_ids(
+                        &mut raw_table_info,
+                        column_metadatas,
+                    );
+                }
             }
             table_metadata_manager
                 .update_table_info(
