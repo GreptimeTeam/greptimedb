@@ -823,7 +823,12 @@ impl MemtableSstWriter {
                 .await?;
             encoded_part_count += num_encoded;
             for (source_idx, result) in results.into_iter().enumerate() {
-                let (max_sequence, ssts_written, metrics) = result?;
+                let FlushSourceResult {
+                    max_sequence,
+                    ssts_written,
+                    metrics,
+                    preserve_row_sequence,
+                } = result?;
                 if ssts_written.is_empty() {
                     // No data written.
                     continue;
@@ -857,8 +862,7 @@ impl MemtableSstWriter {
                         sst_info,
                         partition_expr.clone(),
                         pk_range,
-                        version.options.preserve_row_sequence
-                            || version.options.sst_format == Some(FormatType::Narthex),
+                        preserve_row_sequence,
                         dedup_marker_trusted,
                     )?);
                 }
@@ -920,6 +924,9 @@ impl MemtableSstWriter {
         for (source, max_sequence) in flat_sources.sources {
             let write_request =
                 self.new_write_request(version, max_sequence, source.with_dedup_mode(dedup_mode));
+            let preserve_row_sequence = write_request.preserve_row_sequence
+                || (write_request.sst_write_format == FormatType::Narthex
+                    && write_request.sequence_override().is_none());
             let access_layer = self.access_layer.clone();
             let write_opts = write_opts.clone();
             let semaphore = self.write_semaphore.clone();
@@ -933,12 +940,19 @@ impl MemtableSstWriter {
                     .await?;
                 uncommitted.track(&ssts);
                 file_total.inc_by(ssts.len() as u64);
-                Ok((max_sequence, ssts, metrics))
+                Ok(FlushSourceResult {
+                    max_sequence,
+                    ssts_written: ssts,
+                    metrics,
+                    preserve_row_sequence,
+                })
             });
             tasks.push(task);
         }
         let build_index = self.engine_config.index.build_mode == IndexBuildMode::Sync;
         for (mut encoded, max_sequence) in flat_sources.encoded {
+            let preserve_row_sequence = version.options.preserve_row_sequence
+                || matches!(&encoded.data, EncodedData::Narthex(_));
             let access_layer = self.access_layer.clone();
             let cache_manager = self.cache_manager.clone();
             let region_id = self.region_id;
@@ -989,7 +1003,12 @@ impl MemtableSstWriter {
                 }
                 uncommitted.track(std::slice::from_ref(&encoded.sst_info));
                 file_total.inc();
-                Ok((max_sequence, smallvec![encoded.sst_info], metrics))
+                Ok(FlushSourceResult {
+                    max_sequence,
+                    ssts_written: smallvec![encoded.sst_info],
+                    metrics,
+                    preserve_row_sequence,
+                })
             });
             tasks.push(task);
         }
@@ -1132,7 +1151,14 @@ impl MemtableSstWriter {
 struct FlushFlatMemResult {
     num_encoded: usize,
     num_sources: usize,
-    results: Vec<Result<(SequenceNumber, SstInfoArray, Metrics)>>,
+    results: Vec<Result<FlushSourceResult>>,
+}
+
+struct FlushSourceResult {
+    max_sequence: SequenceNumber,
+    ssts_written: SstInfoArray,
+    metrics: Metrics,
+    preserve_row_sequence: bool,
 }
 
 struct DoFlushMemtablesResult {

@@ -232,6 +232,41 @@ fn sample_batch(
 }
 const REGION_DIR: &str = "table/region/";
 
+#[rstest::rstest]
+#[case::undersized_maximum([6, 4], 5, "sample sequence exceeds the requested maximum")]
+#[case::unsorted_input([4, 6], 9, "sample input is not sorted")]
+#[tokio::test]
+async fn sequence_override_validates_original_values(
+    #[case] sequences: [u64; 2],
+    #[case] maximum: u64,
+    #[case] error: &str,
+) {
+    let metadata = metadata();
+    let batch = batch(
+        &metadata,
+        &[
+            (1, 1, 0, sequences[0], 0, Some(2)),
+            (1, 1, 0, sequences[1], 0, Some(3)),
+        ],
+        true,
+    );
+    let id = FileId::random();
+    let prefix = location::narthex_file_dir(REGION_DIR, id);
+    let mut writer = Box::new(
+        writer::SamplesWriter::new(Default::default(), metadata, store(), &prefix, id, id).unwrap(),
+    );
+    writer.set_sequence_override(Some(maximum));
+    assert!(
+        writer
+            .write(&batch)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains(error)
+    );
+    writer.abort().await.unwrap();
+}
+
 impl ColumnarSamplesFormat {
     pub(crate) fn writer(
         &self,

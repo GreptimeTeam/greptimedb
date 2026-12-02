@@ -29,6 +29,8 @@ use common_recordbatch::RecordBatches;
 use common_time::util::current_time_millis;
 use common_wal::options::{KafkaWalOptions, WAL_OPTIONS_KEY, WalOptions};
 use datafusion_expr::{col, lit};
+use datatypes::arrow::array::UInt64Array;
+use futures::TryStreamExt;
 use parquet::basic::{Encoding, Type as PhysicalType};
 use rstest::rstest;
 use rstest_reuse::{self, apply};
@@ -41,7 +43,7 @@ use store_api::region_request::{
     RegionFlushRequest, RegionOpenRequest, RegionPutRequest, RegionRequest, ReplayCheckpoint,
     SetRegionOption, UnsetRegionOption,
 };
-use store_api::storage::{RegionId, ScanRequest};
+use store_api::storage::{RegionId, ScanRequest, consts};
 use tokio::sync::Notify;
 
 use crate::access_layer::AccessLayerRef;
@@ -53,6 +55,8 @@ use crate::engine::region_hook::{RegionGcInfo, RegionHook, RegionHookRef, SstFil
 use crate::error::Error;
 use crate::manifest::action::RegionMetaActionList;
 use crate::memtable::RangesOptions;
+use crate::series_index::format::{SamplesFormatReader, SamplesReadRequest};
+use crate::series_index::samples::reader::SamplesReader;
 use crate::test_util::sst_util::new_sparse_primary_key;
 use crate::test_util::{
     CreateRequestBuilder, LogStoreFactory, MockWriteBufferManager, TestEnv,
@@ -64,6 +68,80 @@ use crate::test_util::{
 use crate::time_provider::TimeProvider;
 use crate::time_provider::mock::MockTimeProvider;
 use crate::worker::MAX_INITIAL_CHECK_DELAY_SECS;
+
+#[rstest]
+#[case::override_sequence(false, "last_row", [2, 2], false)]
+#[case::preserve_sequence(true, "last_row", [1, 2], true)]
+#[case::no_maximum(false, "last_non_null", [1, 2], true)]
+#[tokio::test]
+async fn narthex_flush_sequence_override(
+    #[case] preserve_row_sequence: bool,
+    #[case] merge_mode: &str,
+    #[case] expected_sequences: [u64; 2],
+    #[case] expected_trust: bool,
+) {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let id = RegionId::new(1024, 0);
+    let mut request = sparse_metric_create_request("narthex");
+    for (key, value) in [
+        ("memtable.bulk.encode_row_threshold", "1000"),
+        ("memtable.bulk.encode_bytes_threshold", "1000000"),
+        ("merge_mode", merge_mode),
+    ] {
+        request.options.insert(key.into(), value.into());
+    }
+    if preserve_row_sequence {
+        request.options.insert("append_mode".into(), "true".into());
+        request
+            .options
+            .insert("preserve_row_sequence".into(), "true".into());
+    }
+    engine
+        .handle_request(id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    let region = engine.get_region(id).unwrap();
+    let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
+    for time in [1000, 2000] {
+        engine
+            .handle_request(id, sparse_metric_put(key.clone(), time, Some(1.0)))
+            .await
+            .unwrap();
+    }
+    flush_region(&engine, id, None).await;
+    let version = region.version();
+    let files = &version.ssts.levels()[0].files;
+    assert_eq!(files.len(), 1);
+    let file = files.values().next().unwrap();
+    assert_eq!(file.meta_ref().sequence.unwrap().get(), 2);
+    assert_eq!(file.meta_ref().preserve_row_sequence, expected_trust);
+
+    let reader = SamplesReader::open(
+        region.access_layer.object_store().clone(),
+        file.clone(),
+        &region.access_layer.build_region_dir(id),
+    )
+    .await
+    .unwrap();
+    let mut stream = reader
+        .read(SamplesReadRequest {
+            projection: vec![consts::SEQUENCE_COLUMN_NAME.to_string()],
+            ..Default::default()
+        })
+        .unwrap();
+    let mut sequences = Vec::new();
+    while let Some(batch) = stream.try_next().await.unwrap() {
+        let sequence = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        sequences.extend_from_slice(sequence.values());
+    }
+    assert_eq!(sequences, expected_sequences);
+    engine.stop().await.unwrap();
+}
 
 #[rstest]
 #[case::rejected(ManifestWriteFailure::BeforeWrite)]
@@ -167,6 +245,12 @@ async fn direct_narthex_flush_manifest_failure(#[case] failure: ManifestWriteFai
         assert!(disk.get(key).await.is_some());
     }
     reopen_region(&engine, id, dir, true, HashMap::new()).await;
+    let region = engine.get_region(id).unwrap();
+    assert!(
+        region.version().ssts.levels()[0].files[&file_id]
+            .meta_ref()
+            .preserve_row_sequence
+    );
     let stream = engine
         .scan_to_stream(id, ScanRequest::default())
         .await

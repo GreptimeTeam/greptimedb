@@ -26,7 +26,7 @@ use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use snafu::ResultExt;
 use store_api::metadata::RegionMetadata;
-use store_api::storage::FileId;
+use store_api::storage::{FileId, SequenceNumber};
 
 use crate::access_layer::{AccessLayer, SstWriteRequest};
 use crate::access_layer::{OperationType, SstInfoArray};
@@ -125,6 +125,7 @@ fn sample_primary_keys(batch: &RecordBatch) -> Result<&dyn Array> {
 pub(crate) async fn write_samples(
     layer: &AccessLayer,
     mut request: SstWriteRequest,
+    override_sequence: Option<SequenceNumber>,
     guard: Option<Arc<dyn SstWriteGuard>>,
     cancellation: Option<tokio_util::sync::CancellationToken>,
 ) -> Result<SstInfoArray> {
@@ -176,6 +177,7 @@ pub(crate) async fn write_samples(
         id,
         id,
     )?);
+    writer.set_sequence_override(override_sequence);
     if let Some(cache) = cache {
         writer.set_upload(NarthexUpload::new(
             cache,
@@ -226,7 +228,6 @@ pub(crate) async fn write_samples(
             upper = upper.max(max(&values).unwrap_or(upper));
             series += count_series(sample_primary_keys(&batch)?, &mut previous_key)?;
             rows += batch.num_rows();
-            // Narthex files always retain row sequences; import barriers are applied by readers.
             writer.write(&batch).await?;
         }
         Ok(())
