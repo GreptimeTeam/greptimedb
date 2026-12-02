@@ -97,7 +97,8 @@ impl FlowAdminRegistry {
         Ok(Self { handlers: by_name })
     }
 
-    fn names(&self) -> impl Iterator<Item = &'static str> + '_ {
+    /// The function names this registry serves, in name order.
+    pub fn names(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.handlers.keys().copied()
     }
 
