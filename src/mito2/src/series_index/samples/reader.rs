@@ -459,7 +459,10 @@ impl SamplesFormatReader for SamplesReader {
                     // `KeyRef` is the cache key; its fields are readable, so the map needs no
                     // ordering or hashing of the reference type itself.
                     let mut group_keys = HashMap::<(u64, u32), Arc<ExactSeriesKey>>::new();
-                    let mut frames = GroupKeyReader::default();
+                    let mut frames = GroupKeyReader {
+                        selection: request.keys.as_deref(),
+                        ..Default::default()
+                    };
                     loop {
                         let page = if let Some(page) = active.take() { page } else {
                             let Some(child) = children.next() else { break; };
@@ -565,9 +568,8 @@ impl SamplesFormatReader for SamplesReader {
                             // reservation is then the only charge alive with the batch.
                             scratch.release();
                             if let Some((batch, _reservation)) = batch {
-                                // The key is copied only now: `read_block` has just reserved the
-                                // bytes the batch retains, so the clone is paid for before it
-                                // happens instead of being allocated first and charged after.
+                                // `read_block` reserves the key bytes the batch can retain
+                                // after the group or selection is released.
                                 let key = group_keys
                                     .get(&key_id)
                                     .ok_or_else(|| invalid("missing sample key"))?
@@ -704,12 +706,13 @@ fn reserve_keys(reservation: Option<&MemoryReservation>, bytes: usize) -> Result
 }
 
 #[derive(Default)]
-struct GroupKeyReader {
+struct GroupKeyReader<'a> {
+    selection: Option<&'a BTreeSet<ExactSeriesKey>>,
     offsets: Vec<u64>,
     cached: Option<(usize, bytes::Bytes)>,
 }
 
-impl GroupKeyReader {
+impl GroupKeyReader<'_> {
     async fn load_directory(
         &mut self,
         reader: &PartArea,
@@ -818,9 +821,7 @@ impl GroupKeyReader {
             }
             if matching.is_none() {
                 if !spans_frames {
-                    return ExactSeriesKey::from_prevalidated_sparse_key(slice)
-                        .map(Arc::new)
-                        .ok_or_else(|| invalid("truncated sample key prefix"));
+                    return self.reuse_or_decode_key(slice).map(Arc::new);
                 }
                 if consumed == 0 {
                     assembled.reserve_exact(assembly_bytes);
@@ -833,12 +834,20 @@ impl GroupKeyReader {
         if let Some(prior) = matching {
             return Ok(Arc::clone(prior));
         }
-        let key = ExactSeriesKey::from_prevalidated_sparse_key(&assembled)
-            .ok_or_else(|| invalid("truncated sample key prefix"))?;
+        let key = self.reuse_or_decode_key(&assembled)?;
         if let Some(pool) = pool {
             pool.shrink(length);
         }
         Ok(Arc::new(key))
+    }
+
+    fn reuse_or_decode_key(&self, bytes: &[u8]) -> Result<ExactSeriesKey> {
+        // The complete stored key determines whether it shares discovery's identity.
+        if let Some(key) = self.selection.and_then(|keys| keys.get(bytes)) {
+            return Ok(key.clone());
+        }
+        ExactSeriesKey::from_prevalidated_sparse_key(bytes)
+            .ok_or_else(|| invalid("truncated sample key prefix"))
     }
 }
 
