@@ -305,6 +305,8 @@ impl WorkerGroup {
                     node_lease: node_lease.clone(),
                     granted_leases: granted_leases.clone(),
                     staging_regions: staging_regions.clone(),
+                    #[cfg(test)]
+                    stalling_count: None,
                 }
                 .start()
             })
@@ -610,6 +612,8 @@ impl WorkerGroup {
                     node_lease: node_lease.clone(),
                     granted_leases: granted_leases.clone(),
                     staging_regions: staging_regions.clone(),
+                    #[cfg(test)]
+                    stalling_count: Some(IntGauge::new("test_write_stalling", "test").unwrap()),
                 }
                 .start()
             })
@@ -636,6 +640,11 @@ impl WorkerGroup {
     /// Returns the purge scheduler.
     pub(crate) fn purge_scheduler(&self) -> &SchedulerRef {
         &self.purge_scheduler
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stalling_count(&self, region_id: RegionId) -> i64 {
+        self.worker(region_id).stalling_count.get()
     }
 }
 
@@ -751,6 +760,8 @@ struct WorkerStarter<S> {
     node_lease: Arc<NodeLease>,
     granted_leases: Arc<GrantedLeases>,
     staging_regions: StagingRegionsRef,
+    #[cfg(test)]
+    stalling_count: Option<IntGauge>,
 }
 
 impl<S: LogStore> WorkerStarter<S> {
@@ -790,6 +801,14 @@ impl<S: LogStore> WorkerStarter<S> {
             });
         let now = self.time_provider.current_time_millis();
         let id_string = self.id.to_string();
+        #[cfg(test)]
+        let stalling_count = self
+            .stalling_count
+            .unwrap_or_else(|| WRITE_STALLING.with_label_values(&[&id_string]));
+        #[cfg(not(test))]
+        let stalling_count = WRITE_STALLING.with_label_values(&[&id_string]);
+        #[cfg(test)]
+        let worker_stalling_count = stalling_count.clone();
         let mut worker_thread = RegionWorkerLoop {
             id: self.id,
             config: self.config.clone(),
@@ -836,7 +855,7 @@ impl<S: LogStore> WorkerStarter<S> {
             last_periodical_check_millis: now,
             flush_sender: self.flush_sender,
             flush_receiver: self.flush_receiver,
-            stalling_count: WRITE_STALLING.with_label_values(&[&id_string]),
+            stalling_count,
             region_count: REGION_COUNT.with_label_values(&[&id_string]),
             request_wait_time: REQUEST_WAIT_TIME.with_label_values(&[&id_string]),
             region_edit_queues: RegionEditQueues::default(),
@@ -871,6 +890,8 @@ impl<S: LogStore> WorkerStarter<S> {
             running,
             #[cfg(test)]
             memtable_compact_dispatcher: self.memtable_compact_dispatcher.clone(),
+            #[cfg(test)]
+            stalling_count: worker_stalling_count,
         })
     }
 }
@@ -899,6 +920,8 @@ pub(crate) struct RegionWorker {
     /// Dispatcher for bulk memtable compactions, shared by all workers in the group.
     /// Kept only so tests can check that every worker holds the same one.
     memtable_compact_dispatcher: Arc<CompactDispatcher>,
+    #[cfg(test)]
+    stalling_count: IntGauge,
 }
 
 impl RegionWorker {

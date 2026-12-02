@@ -35,7 +35,6 @@ use crate::engine::basic_test::build_bulk_insert_request;
 use crate::engine::flush_test::MockRegionHook;
 use crate::engine::listener::{CountingStallListener, DropListener, FlushCancellationListener};
 use crate::engine::region_hook::RegionHookRef;
-use crate::metrics::WRITE_STALLING;
 use crate::test_util::{
     CreateRequestBuilder, MockWriteBufferManager, TestEnv, build_rows_for_key, flush_region,
     put_rows, rows_schema,
@@ -575,8 +574,7 @@ async fn test_drop_fails_stalled_writes() {
     )
     .await;
 
-    let stalling_gauge = WRITE_STALLING.with_label_values(&["0"]);
-    let stalling_before = stalling_gauge.get();
+    assert_eq!(engine.stalling_count(dropped_region_id), 0);
 
     write_buffer_manager.set_should_stall(true);
 
@@ -617,26 +615,21 @@ async fn test_drop_fails_stalled_writes() {
 
     let peer_engine = engine.clone();
     let peer_write = tokio::spawn(async move {
-        peer_engine
-            .handle_request(
-                peer_region_id,
-                RegionRequest::Put(RegionPutRequest {
-                    rows: Rows {
-                        schema: peer_schema,
-                        rows: build_rows_for_key("p", 1, 2, 1),
-                    },
-                    hint: None,
-                    partition_expr_version: None,
-                    skip_wal: false,
-                }),
-            )
-            .await
+        put_rows(
+            &peer_engine,
+            peer_region_id,
+            Rows {
+                schema: peer_schema,
+                rows: build_rows_for_key("p", 1, 2, 1),
+            },
+        )
+        .await;
     });
     tokio::time::timeout(Duration::from_secs(5), listener.wait_for_count(3))
         .await
         .expect("peer write should stall");
 
-    assert_eq!(stalling_gauge.get(), stalling_before + 3);
+    assert_eq!(engine.stalling_count(dropped_region_id), 3);
     assert!(!row_write.is_finished());
     assert!(!bulk_write.is_finished());
     assert!(!peer_write.is_finished());
@@ -667,15 +660,13 @@ async fn test_drop_fails_stalled_writes() {
         .unwrap_err();
     assert_eq!(bulk_err.status_code(), StatusCode::RegionNotFound);
 
-    assert_eq!(stalling_gauge.get(), stalling_before + 1);
+    assert_eq!(engine.stalling_count(dropped_region_id), 1);
     assert!(!peer_write.is_finished());
 
-    write_buffer_manager.set_should_stall(false);
     flush_region(&engine, peer_region_id, None).await;
     tokio::time::timeout(Duration::from_secs(5), peer_write)
         .await
         .expect("peer stalled write should complete after peer flush")
-        .unwrap()
         .unwrap();
-    assert_eq!(stalling_gauge.get(), stalling_before);
+    assert_eq!(engine.stalling_count(dropped_region_id), 0);
 }
