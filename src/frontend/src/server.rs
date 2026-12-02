@@ -1081,9 +1081,10 @@ mod tests {
         Arc<crate::promql_query_cache::PromqlRollupCache>,
     ) {
         use common_recordbatch::RecordBatches;
+        use datatypes::arrow::datatypes::Schema as ArrowSchema;
 
         use crate::promql_query_cache::{
-            Insert, QueryIdentity, QueryRoute, TimeChunk, TimeChunkKey,
+            Insert, PlanSchema, QueryIdentity, QueryRoute, TimeChunk, TimeChunkKey,
         };
 
         let options = FrontendOptions {
@@ -1132,6 +1133,7 @@ mod tests {
                 step_ms: 60_000,
                 lookback_ms: 300_000,
                 route: QueryRoute::Legacy,
+                output_schema: PlanSchema::of(&ArrowSchema::empty()),
                 alias: None,
                 read_preference: None,
             },

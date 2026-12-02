@@ -86,13 +86,16 @@
 //! here is synchronous and no lock is taken, so a caller may await its storage read
 //! without holding anything.
 
+use std::collections::HashMap;
 use std::fmt;
+use std::fmt::Write as _;
 use std::sync::Arc;
 #[cfg(any(test, feature = "testing"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use common_recordbatch::RecordBatches;
+use datatypes::arrow::datatypes::Schema as ArrowSchema;
 use moka::sync::Cache;
 use promql_parser::parser::EvalStmt;
 use query::promql::label_values::signed_millis_since_epoch;
@@ -119,6 +122,62 @@ pub enum QueryRoute {
     Legacy,
     /// The native `query::promql::native_compile` route.
     Native,
+}
+
+/// The output schema of the plan a request was cut from, as a key compares it.
+///
+/// The schema is a key dimension because a table can change its schema while keeping its
+/// id: the metric engine alters a table in place when a new label appears, so a chunk
+/// filled before the ALTER and one read after it hold different rows under the same
+/// `table_id`, and a hit of the first must never be merged with a fill of the second.
+///
+/// The canonical text is what equality and the hash read, so two schemas that print the
+/// same are one identity. Metadata maps are sorted into that text, so the order one of
+/// them happens to iterate in cannot split a single schema into two keys.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PlanSchema {
+    text: Arc<str>,
+}
+
+impl PlanSchema {
+    /// The schema `schema` describes.
+    pub fn of(schema: &ArrowSchema) -> Self {
+        let mut text = String::new();
+        for field in schema.fields() {
+            let _ = write!(
+                text,
+                "{:?}:{:?}:{:?};",
+                field.name(),
+                field.data_type(),
+                field.is_nullable()
+            );
+            for (key, value) in sorted_metadata(field.metadata()) {
+                let _ = write!(text, "{key:?}={value:?};");
+            }
+            text.push('|');
+        }
+        for (key, value) in sorted_metadata(schema.metadata()) {
+            let _ = write!(text, "{key:?}={value:?};");
+        }
+        Self {
+            text: Arc::from(text),
+        }
+    }
+
+    /// The heap bytes the canonical text holds, which is what an entry is charged for it.
+    fn bytes(&self) -> u64 {
+        u64::try_from(self.text.len()).unwrap_or(u64::MAX)
+    }
+}
+
+/// The entries of `metadata` in one fixed order, so one map always prints the same text.
+fn sorted_metadata(metadata: &HashMap<String, String>) -> Vec<(&str, &str)> {
+    let mut entries: Vec<(&str, &str)> = metadata
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
+    entries.sort_unstable();
+    entries
 }
 
 /// Every dimension two requests must agree on before one may reuse the other's
@@ -162,6 +221,14 @@ pub struct QueryIdentity {
     pub lookback_ms: i64,
     /// The planner that evaluated the query.
     pub route: QueryRoute,
+    /// The output schema of the plan that was cut into chunks.
+    ///
+    /// Two requests over one table can carry the same `table_id` and still answer
+    /// differently shaped rows, because an ALTER changes the schema in place. The
+    /// dimension is what keeps the chunks of one shape from answering the other, and it
+    /// is the plan's own output schema, so a request cannot declare a shape it does not
+    /// produce.
+    pub output_schema: PlanSchema,
     /// The optional output alias of a PromQL statement
     /// (`QueryStatement::Promql(_, alias)`).
     ///
@@ -189,6 +256,7 @@ impl fmt::Debug for QueryIdentity {
             .field("step_ms", &self.step_ms)
             .field("lookback_ms", &self.lookback_ms)
             .field("route", &self.route)
+            .field("output_schema", &self.output_schema)
             .field("alias", &self.alias)
             .field("read_preference", &self.read_preference)
             .finish()
@@ -356,7 +424,8 @@ impl TimeChunkKey {
         .into_iter()
         .flatten()
         .map(|text| u64::try_from(text.len()).unwrap_or(u64::MAX))
-        .sum()
+        .sum::<u64>()
+        .saturating_add(identity.output_schema.bytes())
     }
 }
 
@@ -1044,6 +1113,7 @@ impl PromqlRollupCache {
 mod tests {
     use std::time::UNIX_EPOCH;
 
+    use datatypes::arrow::datatypes::{DataType as ArrowDataType, Field};
     use promql_parser::parser::parse;
 
     use super::*;
@@ -1091,6 +1161,15 @@ mod tests {
         stmt_between(expr, start_ms, end_ms, step_ms)
     }
 
+    /// The output schema every test's plan produces.
+    fn output_schema() -> PlanSchema {
+        PlanSchema::of(&ArrowSchema::new(vec![Field::new(
+            "greptime_value",
+            ArrowDataType::Float64,
+            true,
+        )]))
+    }
+
     fn identity() -> QueryIdentity {
         QueryIdentity {
             tenant: "greptime".to_string(),
@@ -1102,6 +1181,7 @@ mod tests {
             step_ms: STEP_MS,
             lookback_ms: 300_000,
             route: QueryRoute::Legacy,
+            output_schema: output_schema(),
             alias: None,
             read_preference: None,
         }
@@ -1433,6 +1513,35 @@ mod tests {
             1,
             "the chunk of the table that still exists is untouched"
         );
+    }
+
+    #[test]
+    fn a_chunk_of_another_output_schema_is_another_entry() {
+        let cache = cache();
+        let key = chunk_key_at(0);
+        assert_eq!(
+            cache.insert(&key, payload(), Arc::default()),
+            Insert::Stored
+        );
+
+        // The metric engine alters a table in place when a new label appears: the name,
+        // the id it resolves to, and every other dimension stay the same, and only the
+        // shape of the rows changes, so a chunk of the table before the ALTER must not
+        // answer the request after it.
+        let altered = TimeChunkKey::new(
+            QueryIdentity {
+                output_schema: PlanSchema::of(&ArrowSchema::new(vec![
+                    Field::new("greptime_value", ArrowDataType::Float64, true),
+                    Field::new("host", ArrowDataType::Utf8, true),
+                ])),
+                ..identity()
+            },
+            key.chunk(),
+        );
+        assert_eq!(cache.lookup(&altered), Lookup::Miss(MissReason::NotFound));
+        // ... while the shape that filled it is served.
+        assert!(matches!(cache.lookup(&key), Lookup::Hit { .. }));
+        assert_eq!(cache.entry_count(), 1);
     }
 
     #[test]

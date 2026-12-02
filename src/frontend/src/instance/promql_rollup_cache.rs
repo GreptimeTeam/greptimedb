@@ -81,8 +81,8 @@ use table::metadata::TableId;
 
 use crate::instance::{Instance, map_query_output};
 use crate::promql_query_cache::{
-    CachedAnnotations, ChunkPlan, DirectSpan, Lookup, PromqlRollupCache, QueryIdentity, QueryRoute,
-    TimeChunk, TimeChunkKey,
+    CachedAnnotations, ChunkPlan, DirectSpan, Lookup, PlanSchema, PromqlRollupCache, QueryIdentity,
+    QueryRoute, TimeChunk, TimeChunkKey,
 };
 
 impl Instance {
@@ -296,6 +296,7 @@ impl Instance {
             step_ms: i64::try_from(eval_stmt.interval.as_millis()).ok()?,
             lookback_ms: i64::try_from(eval_stmt.lookback_delta.as_millis()).ok()?,
             route: plan_route(plan),
+            output_schema: PlanSchema::of(plan.schema().as_arrow()),
             alias,
             read_preference: Some(query_ctx.read_preference().to_string()),
         })
@@ -452,10 +453,10 @@ pub(crate) enum RangeOutcome {
     },
     /// The cache cannot serve this request; the caller must run its original plan.
     ///
-    /// Nothing was executed: every bypass is decided by planning alone, before the
-    /// first span reaches the executor. A span that cannot join the merge is not a
-    /// bypass — its schema says the source changed under the plan — and fails the
-    /// request instead.
+    /// Most bypasses are decided by planning alone, before the first span reaches the
+    /// executor. One is not: spans that disagree on their schema after the key was cut
+    /// mean an ALTER landed between two reads, and the request then runs its original
+    /// plan instead of answering with a merge no plan produced.
     Bypassed,
 }
 
@@ -465,6 +466,10 @@ pub(crate) enum RangeOutcome {
 /// Wall-clock `now` is what places the tail: points at or after `now - tail` may still
 /// be receiving data, so they are executed directly and never cached. A lookup needs no
 /// instant of its own — the age of an entry is moka's to enforce.
+///
+/// A span whose rows do not join the merge is a schema that changed after the key was
+/// cut out of the plan, and the whole request is [`RangeOutcome::Bypassed`] rather than
+/// answered: the cache cannot tell which of its chunks the ALTER already invalidated.
 pub(crate) async fn execute_range<E>(
     executor: &E,
     cache: &PromqlRollupCache,
@@ -501,14 +506,10 @@ where
         warnings.extend(window.annotations.warnings().iter().cloned());
         infos.extend(window.annotations.infos().iter().cloned());
         if !merged.push(window.rows) {
-            // The spans disagree on their schema, so they are not one result. The plan
-            // was cut from one schema, so the source changed under it: fail rather than
-            // answer with a merge no plan produced, and rather than run the original
-            // plan over chunks the change already made stale.
-            return Err(UnexpectedResultSnafu {
-                reason: "the spans of one statement disagree on their schema".to_string(),
-            }
-            .build());
+            // The spans disagree on their schema, so they are not one result. The plan was
+            // cut from one schema, so the source changed under it: answer nothing and let
+            // the caller run that plan, which is the only one that describes both shapes.
+            return Ok(RangeOutcome::Bypassed);
         }
     }
     merged.finish(CachedAnnotations::new(warnings, infos))
@@ -686,6 +687,7 @@ mod tests {
     use promql_parser::parser::parse;
 
     use datatypes::arrow::array::Int64Array;
+    use datatypes::arrow::datatypes::{DataType as ArrowDataType, Field, Schema as ArrowSchema};
 
     use super::*;
     use crate::promql_query_cache::{
@@ -723,6 +725,15 @@ mod tests {
         }
     }
 
+    /// The output schema [`rows_of`] answers under.
+    fn plan_schema() -> PlanSchema {
+        PlanSchema::of(&ArrowSchema::new(vec![Field::new(
+            "point",
+            ArrowDataType::Int64,
+            false,
+        )]))
+    }
+
     fn identity(query: &str) -> QueryIdentity {
         QueryIdentity {
             tenant: "greptime".to_string(),
@@ -736,6 +747,7 @@ mod tests {
             step_ms: STEP_MS,
             lookback_ms: 300_000,
             route: QueryRoute::Legacy,
+            output_schema: plan_schema(),
             alias: None,
             read_preference: None,
         }
@@ -1157,16 +1169,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_schema_change_between_two_spans_fails_the_request() {
+    async fn a_schema_change_between_two_spans_bypasses_the_cache() {
         let cache = test_cache();
-        let stmt = range_stmt("cpu", HEAD_MS, 10, STEP_MS);
-        // The second span is read after the table's schema changed, so its rows cannot
-        // be concatenated with the first's: the request fails instead of answering with
-        // a merge no plan produced.
+        // Twelve points: two whole chunks and a two-point edge, so the chunks and the
+        // edge are two windows and the ALTER can land between them.
+        let stmt = range_stmt("cpu", HEAD_MS, 12, STEP_MS);
+        // The second window is read after the table's schema changed, so its rows cannot
+        // be concatenated with the first's: the request runs its original plan instead of
+        // answering with a merge no plan produced.
         let executor = SchemaChangingExecutor::default();
         assert!(
-            run(&executor, &cache, &stmt, "cpu").await.is_err(),
-            "a span of another schema fails the request instead of merging"
+            matches!(
+                run(&executor, &cache, &stmt, "cpu").await.unwrap(),
+                RangeOutcome::Bypassed
+            ),
+            "a span of another schema bypasses the cache instead of merging"
         );
     }
 
