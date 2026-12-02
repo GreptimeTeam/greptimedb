@@ -98,16 +98,12 @@ impl FlowServiceHandler for FlowServiceOperator {
     }
 }
 
-/// The wire form of one argument: a position is always present, so choosing the
-/// oneof variant is the only decision here.
 fn to_wire_arg(arg: AdminArg) -> api::v1::flow::AdminArg {
-    use api::v1::flow::{NullArg, admin_arg};
-
     api::v1::flow::AdminArg {
-        value: Some(match arg {
-            AdminArg::Value(text) => admin_arg::Value::Text(text),
-            AdminArg::Null => admin_arg::Value::Null(NullArg {}),
-        }),
+        text: match arg {
+            AdminArg::Value(text) => Some(text),
+            AdminArg::Null => None,
+        },
     }
 }
 
@@ -233,7 +229,7 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
-    use api::v1::flow::{AdminFlow, FlowRequest, FlowResponse, NullArg, flow_request};
+    use api::v1::flow::{AdminFlow, FlowRequest, FlowResponse, flow_request};
     use async_trait::async_trait;
     use common_meta::key::flow::FlowMetadataManager;
     use common_meta::key::flow::flow_info::FlowInfoValue;
@@ -477,13 +473,11 @@ mod tests {
 
     fn text(value: &str) -> api::v1::flow::AdminArg {
         api::v1::flow::AdminArg {
-            value: Some(api::v1::flow::admin_arg::Value::Text(value.to_string())),
+            text: Some(value.to_string()),
         }
     }
 
     fn null() -> api::v1::flow::AdminArg {
-        api::v1::flow::AdminArg {
-            value: Some(api::v1::flow::admin_arg::Value::Null(NullArg {})),
-        }
+        api::v1::flow::AdminArg { text: None }
     }
 }

@@ -82,18 +82,9 @@ pub struct FlowAdminRegistry {
 pub type FlowAdminRegistryRef = Arc<FlowAdminRegistry>;
 
 impl FlowAdminRegistry {
-    /// Builds a registry from `handlers`.
+    /// Builds a registry from `handlers`; a name repeated in `handlers` fails.
     pub fn try_new(handlers: Vec<Arc<dyn FlowAdminHandler>>) -> Result<Self> {
-        Self {
-            handlers: BTreeMap::new(),
-        }
-        .try_with_handlers(handlers)
-    }
-
-    /// Returns a new registry serving this one's functions plus `handlers`; a name
-    /// either side already serves, or one repeated in `handlers`, fails.
-    pub fn try_with_handlers(&self, handlers: Vec<Arc<dyn FlowAdminHandler>>) -> Result<Self> {
-        let mut by_name = self.handlers.clone();
+        let mut by_name = BTreeMap::new();
         for handler in handlers {
             let name = handler.name();
             if by_name.insert(name, handler).is_some() {
@@ -106,8 +97,7 @@ impl FlowAdminRegistry {
         Ok(Self { handlers: by_name })
     }
 
-    /// The function names this registry serves, in name order.
-    pub fn names(&self) -> impl Iterator<Item = &'static str> + '_ {
+    fn names(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.handlers.keys().copied()
     }
 
@@ -243,35 +233,5 @@ mod tests {
         // name, and only that one.
         assert_eq!("second:greptime.demo#9[0,5000]", answer);
         assert_eq!(1, calls.load(Ordering::SeqCst));
-    }
-
-    #[test]
-    fn merging_keeps_both_sides_and_refuses_a_name_both_serve() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let installed = FlowAdminRegistry::try_new(vec![echo("external", &calls)]).unwrap();
-
-        // The merge is immutable and returns a new registry: what was installed keeps
-        // serving its own function, and the merged one serves both.
-        let merged = installed
-            .try_with_handlers(vec![echo("builtin", &calls)])
-            .unwrap();
-        assert_eq!(vec!["external"], installed.names().collect::<Vec<_>>());
-        assert_eq!(
-            vec!["builtin", "external"],
-            merged.names().collect::<Vec<_>>()
-        );
-
-        // Two answers for one name would make the route depend on registration order,
-        // so the merge refuses the name instead of picking a side.
-        for handlers in [
-            vec![echo("external", &calls)],
-            vec![echo("builtin", &calls), echo("builtin", &calls)],
-        ] {
-            let Err(err) = merged.try_with_handlers(handlers) else {
-                panic!("a name both sides serve must be refused");
-            };
-            assert!(matches!(err, Error::Unexpected { .. }), "{err}");
-            assert!(err.to_string().contains("more than once"), "{err}");
-        }
     }
 }

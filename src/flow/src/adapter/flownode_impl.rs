@@ -945,7 +945,7 @@ impl common_meta::node_manager::Flownode for FlowDualEngine {
                 // function needs no change here. The forwarded context is passed
                 // through unchanged; it says nothing about who sent the request, and
                 // nothing on this path authenticates or authorizes it.
-                let args = decode_admin_args(args).map_err(to_meta_err(snafu::location!()))?;
+                let args = decode_admin_args(args);
                 let caller_ctx = query_ctx.map(Arc::new);
                 let result = serve_flow_admin(
                     &self.flow_metadata_manager,
@@ -1084,22 +1084,11 @@ async fn dispatch_flow_admin(
     registry.dispatch(function, request).await
 }
 
-/// Decodes the arguments of one flow-admin call: each position states its own
-/// variant, and one that states none is refused.
-fn decode_admin_args(args: Vec<api::v1::flow::AdminArg>) -> Result<Vec<AdminArg>, Error> {
+/// Decodes the arguments of one flow-admin call: a position is always present,
+/// and an unset `text` is an explicit `NULL`.
+fn decode_admin_args(args: Vec<api::v1::flow::AdminArg>) -> Vec<AdminArg> {
     args.into_iter()
-        .map(|arg| {
-            let Some(value) = arg.value else {
-                return InvalidQuerySnafu {
-                    reason: "flow admin request carries an argument that states no value",
-                }
-                .fail();
-            };
-            Ok(match value {
-                api::v1::flow::admin_arg::Value::Text(text) => AdminArg::Value(text),
-                api::v1::flow::admin_arg::Value::Null(_) => AdminArg::Null,
-            })
-        })
+        .map(|a| a.text.map_or(AdminArg::Null, AdminArg::Value))
         .collect()
 }
 
@@ -1168,7 +1157,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use api::v1::flow::{NullArg, admin_arg};
+    use api::v1::flow::AdminArg as WireAdminArg;
     use common_base::Plugins;
     use common_meta::ddl::create_flow::INTERNAL_EVAL_SCHEDULE_KEY;
     use common_meta::key::flow::FlowMetadataManager;
@@ -1367,22 +1356,18 @@ mod tests {
         assert_eq!(1, calls.load(Ordering::SeqCst));
     }
 
-    fn text(value: &str) -> api::v1::flow::AdminArg {
-        api::v1::flow::AdminArg {
-            value: Some(admin_arg::Value::Text(value.to_string())),
+    fn text(value: &str) -> WireAdminArg {
+        WireAdminArg {
+            text: Some(value.to_string()),
         }
     }
 
-    fn null() -> api::v1::flow::AdminArg {
-        api::v1::flow::AdminArg {
-            value: Some(admin_arg::Value::Null(NullArg {})),
-        }
+    fn null() -> WireAdminArg {
+        WireAdminArg { text: None }
     }
 
     #[test]
-    fn test_admin_args_keep_their_own_text_and_refuse_a_position_without_a_value() {
-        // A text that reads like anything else is still that text, `NULL` is a
-        // variant of its own, and an omitted argument leaves no position.
+    fn test_admin_args_keep_their_own_text_and_their_null_positions() {
         assert_eq!(
             vec![
                 AdminArg::value("n:"),
@@ -1398,12 +1383,7 @@ mod tests {
                 text(""),
                 null(),
             ])
-            .unwrap()
         );
-        assert!(decode_admin_args(vec![]).unwrap().is_empty());
-
-        let err = decode_admin_args(vec![text("0"), api::v1::flow::AdminArg { value: None }])
-            .unwrap_err();
-        assert!(matches!(err, Error::InvalidQuery { .. }), "{err}");
+        assert!(decode_admin_args(vec![]).is_empty());
     }
 }
