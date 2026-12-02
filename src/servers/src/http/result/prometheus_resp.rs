@@ -86,7 +86,9 @@ impl Serialize for PromSampleValue {
             Self::Number(value) if value.is_finite() => {
                 serializer.serialize_str(Buffer::new().format_finite(*value))
             }
-            Self::Number(value) => serializer.serialize_str(&format_prometheus_float(*value)),
+            Self::Number(value) if value.is_nan() => serializer.serialize_str("NaN"),
+            Self::Number(value) if value.is_sign_positive() => serializer.serialize_str("+Inf"),
+            Self::Number(_) => serializer.serialize_str("-Inf"),
             Self::Text(value) => serializer.serialize_str(value),
         }
     }
