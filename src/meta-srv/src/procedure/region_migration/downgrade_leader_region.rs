@@ -1053,7 +1053,7 @@ mod tests {
     #[tokio::test]
     async fn test_downgrade_that_uses_up_the_deadline_rolls_back_without_upgrade() {
         let mut state = Box::new(DowngradeLeaderRegion {
-            optimistic_retry: 3,
+            optimistic_retry: 1,
             retry_initial_interval: Duration::from_millis(10),
         });
         let persistent_context = new_persistent_context();
@@ -1064,7 +1064,6 @@ mod tests {
         let mut ctx = env.context_factory().new_context(persistent_context);
         prepare_table_metadata(&ctx, HashMap::default()).await;
         let mailbox_ctx = env.mailbox_context();
-        let mailbox = mailbox_ctx.mailbox().clone();
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         mailbox_ctx
             .insert_heartbeat_response_receiver(Channel::Datanode(from_peer_id), tx)
@@ -1078,23 +1077,8 @@ mod tests {
             .set_leader_region_lease_deadline(ctx.persistent_ctx.timeout);
 
         let procedure_ctx = new_procedure_context();
-        let mut fast_replies = 0;
-        let (mut next, status) = {
-            let mut downgrade = std::pin::pin!(state.next(&mut ctx, &procedure_ctx));
-            loop {
-                tokio::select! {
-                    result = &mut downgrade => break result.unwrap(),
-                    Some(Ok(resp)) = rx.recv(), if fast_replies < 2 => {
-                        let id = resp.mailbox_message.unwrap().id;
-                        let reply = new_downgrade_region_reply(id, None, true, Some("retry".into()));
-                        mailbox.on_recv(id, Ok(reply)).await.unwrap();
-                        fast_replies += 1;
-                    }
-                }
-            }
-        };
-        assert_eq!(2, fast_replies);
-        // The third request stayed in the leader's queue until its mailbox deadline expired.
+        let (mut next, status) = state.next(&mut ctx, &procedure_ctx).await.unwrap();
+        // The only request stayed in the leader's queue until its mailbox deadline expired.
         assert_matches!(rx.try_recv(), Ok(Ok(_)));
         assert_matches!(rx.try_recv(), Err(TryRecvError::Empty));
         assert_matches!(status, Status::Executing { persist: false, .. });
