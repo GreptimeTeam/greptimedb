@@ -381,7 +381,7 @@ pub async fn metadata_query(
     let query_ctx = Arc::new(query_ctx);
 
     if let Err(err) = handler.check_query_permission(&[], &query_ctx).await {
-        return PrometheusJsonResponse::error(err.status_code(), err.to_string());
+        return PrometheusJsonResponse::error(err.status_code(), err.output_msg());
     }
     if let Some(metric) = &params.metric
         && let Err(err) = handler
@@ -391,17 +391,14 @@ pub async fn metadata_query(
             )
             .await
     {
-        return PrometheusJsonResponse::error(err.status_code(), err.to_string());
+        return PrometheusJsonResponse::error(err.status_code(), err.output_msg());
     }
 
     let mut metadata =
         match retrieve_metric_metadata(&query_ctx, handler.catalog_manager(), &params).await {
             Ok(metadata) => metadata,
             Err(err) => {
-                return PrometheusJsonResponse::error(
-                    StatusCode::InvalidArguments,
-                    err.to_string(),
-                );
+                return PrometheusJsonResponse::error(err.status_code(), err.output_msg());
             }
         };
     let allowed_metric_names = match handler
@@ -414,7 +411,7 @@ pub async fn metadata_query(
     {
         Ok(metric_names) => metric_names,
         Err(err) => {
-            return PrometheusJsonResponse::error(err.status_code(), err.to_string());
+            return PrometheusJsonResponse::error(err.status_code(), err.output_msg());
         }
     }
     .into_iter()
@@ -461,9 +458,7 @@ macro_rules! try_call_return_response {
         match $handle {
             Ok(res) => res,
             Err(err) => {
-                let status_code = err.status_code();
-                let msg = err.to_string();
-                return PrometheusJsonResponse::error(status_code, msg);
+                return PrometheusJsonResponse::error(err.status_code(), err.output_msg());
             }
         }
     };
@@ -2891,6 +2886,23 @@ mod tests {
             axum::http::StatusCode::FORBIDDEN,
             response.into_response().status()
         );
+    }
+
+    #[test]
+    fn test_try_call_return_response_masks_internal_error() {
+        fn internal_error_response() -> PrometheusJsonResponse {
+            let result: crate::error::Result<()> = crate::error::InternalSnafu {
+                err_msg: "kv backend detail",
+            }
+            .fail();
+            try_call_return_response!(result);
+            unreachable!()
+        }
+
+        let response = internal_error_response();
+        assert_eq!(Some(StatusCode::Internal), response.status_code);
+        let error = response.error.unwrap();
+        assert!(!error.contains("kv backend detail"), "{error}");
     }
 
     #[test]
