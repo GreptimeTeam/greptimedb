@@ -2179,6 +2179,7 @@ mod test {
             (T::INTERVAL, Some(D::Int32), "1 day", Err(MISMATCH)),
             // Integer and string arrays.
             (T::INT4_ARRAY, Some(list(D::Int32)), "{1,NULL}", Ok(V::List(V::new_list(&[V::Int32(Some(1)), V::Int32(None)], &ArrowDataType::Int32, true)))),
+            (T::INT8_ARRAY, None, "{1}", Ok(V::List(V::new_list(&[V::Int64(Some(1))], &ArrowDataType::Int64, true)))),
             (T::TEXT_ARRAY, None, "{a,b}", Ok(V::List(V::new_list(&[V::Utf8(s("a")), V::Utf8(s("b"))], &ArrowDataType::Utf8, true)))),
             (T::UUID, None, "00000000-0000-0000-0000-000000000000", Err("unsupported_parameter_value")),
         ];
@@ -2194,7 +2195,11 @@ mod test {
             match (result, expected) {
                 (Ok(values), Ok(expected)) => assert_eq!(vec![expected], values, "{case}"),
                 (Err(PgWireError::UserError(error)), Err(message)) => {
-                    assert_eq!(message, error.message, "{case}")
+                    assert_eq!(
+                        ("22023", message),
+                        (error.code.as_str(), error.message.as_str()),
+                        "{case}"
+                    )
                 }
                 (result, expected) => panic!("{case}: expected {expected:?}, got {result:?}"),
             }
