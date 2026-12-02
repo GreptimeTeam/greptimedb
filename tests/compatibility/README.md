@@ -57,6 +57,14 @@ region statistic without pending tails decodes and encodes as before the flag ex
 cargo nextest run -p common-meta -E 'test(test_has_pending_tails_wire)'
 ```
 
+The [terminal metrics fixture](wire/terminal_metrics/README.md) checks that a terminal
+`RecordBatchMetrics` payload without the scan-identity fields decodes them as unknown and
+encodes back to the same bytes:
+
+```shell
+cargo nextest run -p client -E 'test(test_terminal_metrics_scan_identity_wire)'
+```
+
 ## Object store WAL fixtures
 
 Frozen objects of the object store WAL are checked byte for byte by the format tests of

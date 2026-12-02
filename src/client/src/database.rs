@@ -1803,6 +1803,60 @@ mod tests {
     }
 
     #[test]
+    fn test_terminal_metrics_scan_identity_wire() {
+        // Frozen bytes of a build that predates the scan-identity transport.
+        let legacy: &str = include_str!(
+            "../../../tests/compatibility/wire/terminal_metrics/legacy_record_batch_metrics.json"
+        );
+        let decoded = parse_terminal_metrics(legacy).unwrap();
+        assert_eq!(None, decoded.foreign_file_row_creators);
+        assert!(decoded.observed_slices.is_empty());
+        assert_eq!(
+            None, decoded.region_watermarks[0].visible_foreign_file_creators,
+            "a payload that states no file list is unknown, not \"holds no foreign file\""
+        );
+        assert_eq!(
+            serde_json::to_string(&decoded).unwrap(),
+            legacy,
+            "a payload that states nothing keeps the bytes an earlier build read"
+        );
+
+        // The affirmative answers of this build travel as stated, and a client that projects them
+        // keeps each one beside the slice it describes.
+        let stated: &str = &serde_json::to_string(&RecordBatchMetrics {
+            region_watermarks: vec![RegionWatermarkEntry {
+                region_id: 7,
+                partition_expr: None,
+                watermark: Some(11),
+                visible_foreign_file_creators: Some(Vec::new()),
+            }],
+            observed_slices: vec![common_recordbatch::adapter::ObservedPartitionExpr::new(
+                7,
+                Some(r#"{"op":"Eq"}"#.to_string()),
+            )],
+            foreign_file_row_creators: Some(vec![9]),
+            ..Default::default()
+        })
+        .unwrap();
+        let decoded = parse_terminal_metrics(stated).unwrap();
+        assert_eq!(
+            Some(vec![9]),
+            decoded.foreign_file_row_creators,
+            "an affirmative answer survives the wire"
+        );
+        assert_eq!(
+            Some(vec![]),
+            decoded.region_watermarks[0].visible_foreign_file_creators,
+            "\"nothing foreign visible\" is a positive answer, not an unknown one"
+        );
+        assert_eq!(
+            1,
+            decoded.observed_slices.len(),
+            "an observed slice survives the wire"
+        );
+    }
+
+    #[test]
     fn test_region_watermark_entries_merge_visible_file_creators_conservatively() {
         let metrics = OutputMetrics::default();
         metrics.update(Some(RecordBatchMetrics {

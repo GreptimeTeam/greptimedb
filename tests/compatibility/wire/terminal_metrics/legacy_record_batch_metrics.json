@@ -1,0 +1,1 @@
+{"elapsed_compute":184000,"memory_usage":0,"plan_metrics":[{"plan":"MergeScanExec: table=greptime.public.cpu, regions=4398046511105","plan_name":"MergeScanExec","level":0,"metrics":[["output_rows",1024]]}],"query_load_region_id":4398046511105,"region_watermarks":[{"region_id":4398046511105,"watermark":42}]}
