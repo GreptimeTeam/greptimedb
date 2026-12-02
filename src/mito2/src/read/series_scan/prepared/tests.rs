@@ -816,6 +816,62 @@ fn series_pushdown_preserves_predicate_semantics() {
 }
 
 #[tokio::test]
+async fn raw_merge_requires_scan_range_to_satisfy_residuals() {
+    use common_time::{Timestamp, range::TimestampRange};
+    use datafusion_common::ScalarValue;
+
+    let (_env, engine, region) = fixture().await;
+    build(&engine, &region).await;
+    let metadata = region.version().metadata.clone();
+    let time = col(&metadata.time_index_column().column_schema.name);
+    let range_start = Timestamp::new_millisecond(1000);
+    let range_end = Timestamp::new_millisecond(3000);
+    let timestamp = |value| lit(ScalarValue::TimestampMillisecond(Some(value), None));
+    let lower_bound = time.clone().gt_eq(timestamp(1000));
+    let upper_bound = time.lt(timestamp(3000));
+    let field = metadata
+        .column_metadatas
+        .iter()
+        .find(|column| column.semantic_type == api::v1::SemanticType::Field)
+        .unwrap();
+    let field_filter = col(&field.column_schema.name).gt(lit(0.0f64));
+    for (scan_start, residuals, covered) in [
+        (
+            range_start,
+            vec![lower_bound.clone(), upper_bound.clone()],
+            true,
+        ),
+        (
+            Timestamp::new_millisecond(999),
+            vec![lower_bound.clone(), upper_bound],
+            false,
+        ),
+        (range_start, vec![lower_bound, field_filter], false),
+    ] {
+        let mut input = scan_input(
+            &region,
+            true,
+            (0..metadata.column_metadatas.len()).collect(),
+        );
+        input.predicate = PredicateGroup::new(&metadata, &residuals).unwrap();
+        input.time_range = TimestampRange::new(scan_start, range_end);
+        let scan = SeriesScan::new(input);
+        scan.prepare_series(
+            &QueryScanContext::default(),
+            &ExecutionPlanMetricsSet::new(),
+            &labels(scan.metadata()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let source = scan.prepared.source.get().unwrap().as_ref().unwrap();
+        assert!(!source.raw.predicates.is_empty());
+        assert_eq!(source.scan_range_covers_residuals(), covered);
+    }
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn residual_conjuncts_still_filter_discovered_series() {
     let (_env, engine, region) = fixture().await;
     // The first series has `tag_1 = "x"` and fails the residual; the second (`"y"`) survives.
