@@ -38,17 +38,17 @@ migration; this version does not resume that prototype's Prepare/Commit protocol
 
 ## Optional file facts
 
-`FileMeta` may carry facts that only a producer can prove. Each is optional, is
-omitted from the manifest when unproved, and never reaches back into an older
-binary's behavior: an older reader ignores the key.
+`FileMeta` may carry facts that only a producer can prove. Each is optional and
+is omitted from the manifest when unproved.
 
-`row_sequence_provenance` states that a Parquet SST's physical `__sequence`
-column keeps the numbers its own region's allocator assigned. Its persisted form
-names the file it was proved for (`original:<region_id>/<file_id>`), so a copy,
-an adoption, or any other re-labeling of the bytes is unproved. Missing, legacy,
-and unrecognized values are all unproved - absence never means "not original" -
-and it is independent of the target-effective `preserve_row_sequence` marker,
-which says nothing about the encoded bytes.
+`row_sequence_provenance` describes a Parquet SST's physical `__sequence`
+column. `original` states that the file keeps its own region's allocator numbers;
+`substituted_up_to` states that only numbers above a cut are known to be original.
+The statement is per-file metadata, and admission clears it on copy and external
+edit. A missing value is unproved - absence never means "not
+original" - and the statement is independent of the target-effective
+`preserve_row_sequence` marker, which says nothing about the encoded bytes.
 
-`cargo nextest run -p mito2 -E 'test(manifest::tests::compatibility)'` covers the
-legacy fixture read, the omitted-field re-encoding and an unknown value.
+The fixture is a hand-authored schema fixture, not evidence about a released
+binary. The test only establishes that a manifest without this new optional field
+still decodes and that re-encoding does not invent it.

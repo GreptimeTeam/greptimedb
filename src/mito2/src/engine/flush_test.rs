@@ -2186,6 +2186,129 @@ async fn test_bulk_flush_keeps_newer_version(#[values(false, true)] delete_newer
     assert_eq!(expected, scan_bulk_test_keys(&engine, region_id).await);
 }
 
+/// A preserving bulk memtable that flush uploads as one pre-encoded part proves the numbers its
+/// rows were assigned: the encoded part holds the memtable's own numbers, and the file the flush
+/// publishes states that its bytes carry them, before and after a reopen.
+#[tokio::test]
+async fn test_bulk_encoded_flush_proves_row_sequences() {
+    use crate::sst::file::RowSequenceProvenance;
+
+    let mut env = TestEnv::new().await;
+    let config = MitoConfig {
+        default_flat_format: true,
+        min_compaction_interval: Duration::from_secs(3600),
+        ..Default::default()
+    };
+    let engine = env.create_engine(config.clone()).await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .insert_option("preserve_row_sequence", "true")
+        .insert_option("sst_format", "flat")
+        .insert_option("memtable.type", "bulk")
+        .insert_option("memtable.bulk.merge_threshold", "2")
+        .insert_option("memtable.bulk.encode_row_threshold", "1")
+        .insert_option("compaction.type", "twcs")
+        .insert_option("compaction.twcs.time_window", "1h")
+        .build();
+    let schema = rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request.clone()))
+        .await
+        .unwrap();
+    // Each write is larger than the unordered-part threshold, so both parts merge into one
+    // pre-encoded part instead of staying in the unsorted tail.
+    for start in [0, 1024] {
+        put_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema: schema.clone(),
+                rows: build_rows_for_key("a", start, start + 1024, 0),
+            },
+        )
+        .await;
+    }
+    compact_bulk_memtables(&engine, region_id);
+
+    let encoded = {
+        let version = engine.get_region(region_id).unwrap().version();
+        let mut ranges = Vec::new();
+        for memtable in version.memtables.list_memtables() {
+            ranges.extend(
+                memtable
+                    .ranges(None, RangesOptions::for_flush())
+                    .unwrap()
+                    .ranges
+                    .into_values(),
+            );
+        }
+        assert_eq!(1, ranges.len(), "the two parts must merge into one");
+        ranges[0]
+            .encoded()
+            .expect("the merged part must be encoded, so flush uploads it byte-for-byte")
+    };
+
+    flush_region(&engine, region_id, None).await;
+
+    let region = engine.get_region(region_id).unwrap();
+    let file = {
+        let version = region.version();
+        let files: Vec<_> = version.ssts.levels()[0].files().collect();
+        assert_eq!(1, files.len());
+        files[0].meta_ref().clone()
+    };
+    // The option alone marks the file. Only the proof below says its bytes agree.
+    assert!(file.preserve_row_sequence);
+    assert!(
+        file.has_original_row_sequences(),
+        "the uploaded part keeps the allocator's numbers, so the file must state them: {:?}",
+        file.row_sequence_provenance
+    );
+    assert_eq!(
+        Some(RowSequenceProvenance::Original),
+        file.row_sequence_provenance
+    );
+    let uploaded = region
+        .access_layer
+        .object_store()
+        .read(&file.file_path(region.table_dir(), region.path_type()))
+        .await
+        .unwrap()
+        .to_bytes();
+    // The test writes a parquet table, so the encoded part is parquet bytes. `EncodedData`
+    // gained a Narthex variant that is neither `PartialEq` nor `Debug`, so the comparison
+    // names the parquet bytes instead of comparing the enum.
+    let crate::memtable::EncodedData::Parquet(encoded_bytes) = encoded.data else {
+        panic!("a parquet table must flush a parquet part, not a Narthex one");
+    };
+    assert_eq!(
+        encoded_bytes, uploaded,
+        "the flush must upload the encoded part byte-for-byte"
+    );
+
+    let engine = env.reopen_engine(engine, config).await;
+    reopen_region(
+        &engine,
+        region_id,
+        request.table_dir,
+        false,
+        request.options,
+    )
+    .await;
+    let manifest = engine
+        .get_region(region_id)
+        .unwrap()
+        .manifest_ctx
+        .manifest()
+        .await;
+    assert_eq!(
+        Some(RowSequenceProvenance::Original),
+        manifest.files[&file.file_id].row_sequence_provenance,
+        "the proof is persisted, so a reopen rebuilds it"
+    );
+}
+
 #[rstest]
 #[tokio::test]
 async fn test_bulk_last_non_null_merge_and_flush(#[values(false, true)] encoded: bool) {

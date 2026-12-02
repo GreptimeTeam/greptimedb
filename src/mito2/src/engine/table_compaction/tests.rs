@@ -310,17 +310,31 @@ async fn test_duplicate_publication_and_later_replacement_do_not_readmit_inputs(
     region
         .version_control
         .apply_edit(Some(edit), &[], region.file_purger.clone());
+    let store = region.access_layer.object_store();
     let path = location::sst_file_path(
         region.access_layer.table_dir(),
         output.file_id(),
         region.path_type(),
     );
-    region
-        .access_layer
-        .object_store()
-        .delete(&path)
-        .await
-        .unwrap();
+    // `apply_edit` drops the retired version, whose purger deletes this same
+    // object concurrently, so whichever delete runs second sees it absent.
+    if let Err(err) = store.delete(&path).await {
+        assert_eq!(
+            object_store::ErrorKind::NotFound,
+            err.kind(),
+            "unexpected error deleting the retired output {path}: {err:?}"
+        );
+    }
+    let replacement_path = location::sst_file_path(
+        region.access_layer.table_dir(),
+        replacement.file_id(),
+        region.path_type(),
+    );
+    assert!(!store.exists(&path).await.unwrap(), "{path} still exists");
+    assert!(
+        store.exists(&replacement_path).await.unwrap(),
+        "{replacement_path} is missing"
+    );
     // Neither the removed file nor the new file with its proof omitted matches a replay.
     for retry_output in [output.clone(), replacement.clone()] {
         assert_eq!(
