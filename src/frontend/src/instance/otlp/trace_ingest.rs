@@ -66,8 +66,8 @@ use crate::metrics::{
 
 /// Confirmed auxiliary writes, shared across requests and instance clones.
 ///
-/// ponytail: these tables are ingestion-managed; add invalidation if external
-/// mutations must be supported without restarting every serving frontend.
+/// Entries are never invalidated: the auxiliary tables are ingestion-managed,
+/// so external mutations take effect only after serving frontends restart.
 #[derive(Clone)]
 pub(crate) struct TraceAuxCache {
     entries: Cache<TraceAuxCacheKey, ()>,
@@ -870,23 +870,6 @@ impl TraceRequestSchema {
     }
 
     #[cfg(test)]
-    fn remove_batches(&mut self, batch_indexes: &HashSet<usize>) {
-        for column in &mut self.columns {
-            column
-                .batches
-                .retain(|batch_index, _| !batch_indexes.contains(batch_index));
-            column.target_type = None;
-        }
-        self.columns.retain(|column| !column.batches.is_empty());
-
-        self.column_indexes.clear();
-        for (index, column) in self.columns.iter().enumerate() {
-            self.column_indexes
-                .insert(column.schema.column_name.clone(), index);
-        }
-    }
-
-    #[cfg(test)]
     fn resolved_target_types(&self) -> Vec<Option<ColumnDataType>> {
         self.columns
             .iter()
@@ -1383,9 +1366,8 @@ impl Instance {
         let output = self
             .insert_trace_requests(requests, pipeline, Arc::new(aux_ctx))
             .await?;
-        // ponytail: cache skip_wal writes too. After datanode data loss, lookup
-        // rows may stay missing until eviction/restart; require durable writes
-        // before caching if that limitation becomes unacceptable.
+        // skip_wal writes are cached too, so after datanode data loss lookup
+        // rows may stay missing until the entry is evicted or the frontend restarts.
         self.trace_aux_cache.record(keys);
         Ok(output)
     }
