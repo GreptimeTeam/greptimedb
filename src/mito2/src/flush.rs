@@ -67,7 +67,7 @@ use crate::request::{
 };
 use crate::schedule::CancellableTaskState;
 use crate::schedule::scheduler::{Job, SchedulerRef};
-use crate::sst::file::{FileMeta, UncommittedSsts};
+use crate::sst::file::{FileMeta, RowSequenceProvenance, UncommittedSsts};
 use crate::sst::parquet::metadata::{extract_primary_key_range, has_deduped_sst_marker};
 use crate::sst::parquet::{
     DEFAULT_READ_BATCH_SIZE, DEFAULT_ROW_GROUP_SIZE, SstInfo, WriteOptions, flat_format,
@@ -823,7 +823,7 @@ impl MemtableSstWriter {
                 .await?;
             encoded_part_count += num_encoded;
             for (source_idx, result) in results.into_iter().enumerate() {
-                let (max_sequence, ssts_written, metrics) = result?;
+                let (max_sequence, ssts_written, metrics, original_row_sequences) = result?;
                 if ssts_written.is_empty() {
                     // No data written.
                     continue;
@@ -859,6 +859,7 @@ impl MemtableSstWriter {
                         pk_range,
                         version.options.preserve_row_sequence,
                         dedup_marker_trusted,
+                        original_row_sequences.then_some(RowSequenceProvenance::Original),
                     )?);
                 }
                 if self.hook.is_some() {
@@ -919,6 +920,10 @@ impl MemtableSstWriter {
         for (source, max_sequence) in flat_sources.sources {
             let write_request =
                 self.new_write_request(version, max_sequence, source.with_dedup_mode(dedup_mode));
+            // Flush sources are this region's own memtable rows, so their `__sequence`
+            // values are the numbers its allocator assigned. The writer keeps them only
+            // when it does not stamp a uniform sequence.
+            let original_row_sequences = write_request.keeps_source_row_sequences();
             let access_layer = self.access_layer.clone();
             let write_opts = write_opts.clone();
             let semaphore = self.write_semaphore.clone();
@@ -932,7 +937,7 @@ impl MemtableSstWriter {
                     .await?;
                 uncommitted.track(&ssts);
                 file_total.inc_by(ssts.len() as u64);
-                Ok((max_sequence, ssts, metrics))
+                Ok((max_sequence, ssts, metrics, original_row_sequences))
             });
             tasks.push(task);
         }
@@ -952,6 +957,9 @@ impl MemtableSstWriter {
                 fulltext_index_config: self.engine_config.fulltext_index.clone(),
                 bloom_filter_index_config: self.engine_config.bloom_filter_index.clone(),
             });
+            // A Parquet part is uploaded byte-for-byte, so it keeps the numbers the memtable's
+            // encoder wrote. A Narthex part folds rows into sample blocks and has no such column.
+            let original_row_sequences = matches!(&encoded.data, EncodedData::Parquet(_));
             // Index creation runs after the SST is uploaded, so cancellation can land after the
             // upload. Own the files before uploading them.
             match &encoded.data {
@@ -988,7 +996,12 @@ impl MemtableSstWriter {
                 }
                 uncommitted.track(std::slice::from_ref(&encoded.sst_info));
                 file_total.inc();
-                Ok((max_sequence, smallvec![encoded.sst_info], metrics))
+                Ok((
+                    max_sequence,
+                    smallvec![encoded.sst_info],
+                    metrics,
+                    original_row_sequences,
+                ))
             });
             tasks.push(task);
         }
@@ -1026,6 +1039,7 @@ impl MemtableSstWriter {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_file_meta(
         region_id: RegionId,
         max_sequence: u64,
@@ -1034,6 +1048,7 @@ impl MemtableSstWriter {
         primary_key_range: Option<(Bytes, Bytes)>,
         preserve_row_sequence: bool,
         dedup_marker_trusted: bool,
+        row_sequence_provenance: Option<RowSequenceProvenance>,
     ) -> Result<FileMeta> {
         let (primary_key_min, primary_key_max) = match primary_key_range {
             Some((min, max)) => (Some(min), Some(max)),
@@ -1060,6 +1075,7 @@ impl MemtableSstWriter {
             primary_key_max,
             preserve_row_sequence,
             dedup_marker_trusted,
+            row_sequence_provenance,
             format: sst_info.format.clone(),
         })
     }
@@ -1131,7 +1147,9 @@ impl MemtableSstWriter {
 struct FlushFlatMemResult {
     num_encoded: usize,
     num_sources: usize,
-    results: Vec<Result<(SequenceNumber, SstInfoArray, Metrics)>>,
+    /// Maximum input sequence, outputs, metrics, and whether the outputs keep the
+    /// source rows' own sequence numbers.
+    results: Vec<Result<(SequenceNumber, SstInfoArray, Metrics, bool)>>,
 }
 
 struct DoFlushMemtablesResult {

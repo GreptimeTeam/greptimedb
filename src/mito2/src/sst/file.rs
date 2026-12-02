@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use store_api::metadata::ColumnMetadata;
 use store_api::region_request::PathType;
-use store_api::storage::{ColumnId, FileId, IndexVersion, RegionId};
+use store_api::storage::{ColumnId, FileId, IndexVersion, RegionId, SequenceNumber};
 
 use crate::access_layer::AccessLayerRef;
 use crate::cache::CacheManagerRef;
@@ -342,6 +342,31 @@ pub struct NarthexSeriesIndexMeta {
     pub window: WindowSequence,
 }
 
+/// Provenance of the physical `__sequence` column of an immutable SST.
+///
+/// A statement about the encoded bytes, not a read guarantee. Absence means
+/// unproved, never "not original": a missing value states nothing.
+/// `FileMeta::has_original_row_sequences` is the predicate for [`Self::Original`],
+/// and [`FileMeta::preserve_row_sequence`] is the unrelated target-effective marker.
+///
+/// The statement is metadata of the file that carries it: admission keeps it for an object
+/// the region already shows, and an external caller states nothing about an unseen object,
+/// so relabelled bytes never carry one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RowSequenceProvenance {
+    /// Every encoded row keeps the sequence number that its region's allocator
+    /// assigned to it, so the file's numbers form one allocator domain.
+    Original,
+    /// Numbers above `cut` are the allocator's own; `cut` and below may be substituted:
+    /// a compaction may rewrite the column with one stamped number instead of the rows' own.
+    /// `cut == 0` is the widest bound.
+    SubstitutedUpTo {
+        /// Highest physical number a writer may have substituted.
+        cut: SequenceNumber,
+    },
+}
+
 /// Metadata of a SST file.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -448,6 +473,13 @@ pub struct FileMeta {
     /// legacy manifests and checkpoints rewritten across a downgrade fail closed.
     #[serde(default, skip_serializing_if = "is_false")]
     pub dedup_marker_trusted: bool,
+    /// Provenance of the physical `__sequence` column, present only when a producer
+    /// proved it and omitted otherwise.
+    ///
+    /// Independent of [`Self::preserve_row_sequence`], which is a target-effective
+    /// read guarantee rather than a statement about the encoded bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_sequence_provenance: Option<RowSequenceProvenance>,
     /// Physical encoding, omitted for legacy Parquet files.
     #[serde(default, skip_serializing_if = "FileFormat::is_parquet")]
     pub format: FileFormat,
@@ -531,6 +563,9 @@ impl Debug for FileMeta {
             .field("num_series", &self.num_series);
         if self.dedup_marker_trusted {
             debug_struct.field("dedup_marker_trusted", &self.dedup_marker_trusted);
+        }
+        if let Some(provenance) = &self.row_sequence_provenance {
+            debug_struct.field("row_sequence_provenance", provenance);
         }
         if self.primary_key_min.is_some() || self.primary_key_max.is_some() {
             debug_struct
@@ -701,6 +736,20 @@ impl FileMeta {
         } else {
             self.preserve_row_sequence
         }
+    }
+
+    /// Returns whether this file's encoded rows carry the sequence numbers its own
+    /// region's allocator assigned to them.
+    ///
+    /// True only for an affirmative producer statement on a Parquet encoding. It is not
+    /// [`Self::preserve_row_sequence`] and must not be derived from the target
+    /// barrier, dedup markers, or footer statistics.
+    pub(crate) fn has_original_row_sequences(&self) -> bool {
+        matches!(self.format, FileFormat::Parquet)
+            && matches!(
+                self.row_sequence_provenance,
+                Some(RowSequenceProvenance::Original)
+            )
     }
 
     /// Returns the primary key range if both min and max are present.
@@ -2066,6 +2115,75 @@ mod tests {
         let value_false: serde_json::Value = serde_json::from_str(&serialized_false).unwrap();
         assert!(value_false.get("preserve_row_sequence").is_none());
     }
+
+    #[test]
+    fn test_file_meta_row_sequence_provenance() {
+        let region_id = RegionId::from_u64(4294967297);
+        let file_id = FileId::from_str("4b220a70-2b03-4641-9687-b65d94641208").unwrap();
+        let file_meta = FileMeta {
+            region_id,
+            file_id,
+            row_sequence_provenance: Some(RowSequenceProvenance::Original),
+            ..Default::default()
+        };
+        assert!(file_meta.has_original_row_sequences());
+
+        let value = serde_json::to_value(&file_meta).unwrap();
+        assert_eq!(
+            serde_json::json!("original"),
+            value["row_sequence_provenance"]
+        );
+        assert_eq!(
+            file_meta,
+            serde_json::from_value::<FileMeta>(value).unwrap()
+        );
+
+        // A non-Parquet encoding has no sequence column this statement could describe.
+        let non_parquet = FileMeta {
+            format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
+                manifest_size: 0,
+                parts: Default::default(),
+            })),
+            ..file_meta.clone()
+        };
+        assert!(!non_parquet.has_original_row_sequences());
+
+        // Absence is omitted and never means "not original".
+        let unproved = FileMeta {
+            region_id,
+            file_id,
+            ..Default::default()
+        };
+        let value = serde_json::to_value(&unproved).unwrap();
+        assert!(value.get("row_sequence_provenance").is_none());
+        let decoded = serde_json::from_value::<FileMeta>(value).unwrap();
+        assert!(!decoded.has_original_row_sequences());
+        assert_eq!(unproved, decoded);
+    }
+
+    #[test]
+    fn test_file_meta_substituted_up_to_serde() {
+        let region_id = RegionId::from_u64(4294967297);
+        let file_id = FileId::from_str("4b220a70-2b03-4641-9687-b65d94641208").unwrap();
+        let file_meta = FileMeta {
+            region_id,
+            file_id,
+            row_sequence_provenance: Some(RowSequenceProvenance::SubstitutedUpTo { cut: 7 }),
+            ..Default::default()
+        };
+        assert!(!file_meta.has_original_row_sequences());
+
+        let value = serde_json::to_value(&file_meta).unwrap();
+        assert_eq!(
+            serde_json::json!({"substituted_up_to": {"cut": 7}}),
+            value["row_sequence_provenance"]
+        );
+        assert_eq!(
+            file_meta,
+            serde_json::from_value::<FileMeta>(value).unwrap()
+        );
+    }
+
     #[test]
     fn test_is_index_consistent_with_region() {
         fn new_column_meta(
