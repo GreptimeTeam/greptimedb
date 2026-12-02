@@ -80,9 +80,7 @@ max_batch_rows = 100000
 ```
 
 A case that measures the frontend rollup cache can add
-`[scenario.remote_write.prom_store.promql_rollup_cache]` (both targets) or
-`[scenario.remote_write.prom_store.candidate_promql_rollup_cache]` (candidate
-only); see
+`[scenario.remote_write.prom_store.candidate_promql_rollup_cache]`; see
 [Frontend rollup cache configuration](#frontend-rollup-cache-configuration).
 
 Cases can optionally add `[scenario.remote_write.value]` to control the generated
@@ -202,61 +200,34 @@ the outer driver.
 ### Frontend rollup cache configuration
 
 A remote-write case can render the frontend `[promql_rollup_cache]` section
-(`src/frontend/src/promql_query_cache.rs`) into the configs the outer driver
-writes, so one case compares an uncached and a cached frontend:
+(`src/frontend/src/promql_query_cache.rs`) into the candidate's config only, so one
+case compares an uncached base against a cached candidate:
 
 ```toml
-[scenario.remote_write.prom_store.promql_rollup_cache]           # both targets
-max_bytes = "256MB"
-chunk = "5m"
-tail = "10m"
-ttl = "1h"
-
-[scenario.remote_write.prom_store.candidate_promql_rollup_cache] # candidate only
-max_bytes = "512MB"
-chunk = "5m"
+[scenario.remote_write.prom_store.candidate_promql_rollup_cache]
 tail = "0s"
 ttl = "1h"
 ```
 
-Every field is optional. `enable` defaults to `true`, because naming the table
-means the cache is meant to be on; the other fields fall back to the values in
-`src/cmd/src/bin/query_perf_fixture/case.rs`. Values are the strings the frontend
-parses itself: `max_bytes` is a `ReadableSize` (`256MB`), and `chunk`, `tail`, and
-`ttl` are `humantime` durations (`5m`, `0s`, `1h`).
+Every field is optional and only the ones a case sets are rendered, so the
+frontend owns every default. Values are the strings the frontend parses itself:
+`max_bytes` is a `ReadableSize` (`256MB`), and `chunk`, `tail`, and `ttl` are
+`humantime` durations (`5m`, `0s`, `1h`). Rendering the table enables the cache;
+the base render writes no table at all, which leaves the frontend default
+(disabled). `query_regression_runner render-remote-config --target base|candidate`
+picks the side and defaults to `base`.
 
-The cache is read-through and bounded by `ttl` alone: the request that misses
-executes storage and stores what it read, and the entry is served until it
-reaches that age. Nothing probes the source, so there is no refresh schedule to
-configure and no separate age limit behind it — `ttl` is both the freshness rule
-and the bound on staleness. A case that wants warm measured iterations writes
-historical data (so nothing falls into the tail), sets a `tail` that keeps the
-measured range out of it, and lets the first `warmup` repetition fill.
-
-Rendering is per target: `query_regression_runner render-remote-config --target
-base|candidate` applies `promql_rollup_cache` to the base and prefers
-`candidate_promql_rollup_cache` over it for the candidate. A target with no cache
-configuration gets no `[promql_rollup_cache]` table at all, which leaves the
-frontend default (disabled). A case that sets only
-`candidate_promql_rollup_cache` therefore
-compares an uncached base against a cached candidate and cannot silently become a
-cache-against-cache comparison, and a base build that predates the option never
-sees a key it cannot parse. `--target` defaults to `base`, because rendering the
-candidate without its cache fails the case's speedup threshold loudly while the
-opposite mistake would pass quietly.
-
-The cache only serves PromQL range queries whose expression is in the
+The cache serves only PromQL range queries whose expression is in the
 `selector`/`rate`/`sum` allowlist (`src/query/src/promql/window.rs`) and whose
 points are all older than `now - tail`. `chunk` is a target rather than the length
 used: planning aligns it down to a whole number of the step and floors it at 20
-steps, so any step is served, the actual chunk is fixed for that step, and a
-coarse step is never cut into one-point chunks. A bare top-level
-selector is on that allowlist but bypasses the cache
-(`windowed_expr_is_bare_selector` in `src/frontend/src/instance/promql_rollup_cache.rs`), because
-serving it out of a cached payload measured slower than scanning it. Use
-`kind = "prom_http"` queries (the Prometheus HTTP range API marks the output
-unordered, which is the path the cache serves) and historical data so the points
-are really older than the tail.
+steps. The cache is read-through and bounded by `ttl` alone — nothing probes the
+source — so a case that wants warm measured iterations writes historical data,
+keeps the measured range out of the tail, and lets the first `warmup` repetition
+fill. A bare top-level selector is in the allowlist but bypasses the cache
+(`windowed_expr_is_bare_selector`), and so is any query that does not go through
+`kind = "prom_http"`: that endpoint marks the output unordered, which is the path
+the cache serves.
 
 Large manual remote-write cases can set `sample_chunk_size` to split ingestion by
 time. For each chunk, `prepare-remote` invokes `query_perf_fixture prom-remote-write` with the
