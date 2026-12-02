@@ -2752,6 +2752,188 @@ async fn native_tql_discovers_metrics_like_the_prometheus_handler() {
     assert_eq!(2, rows);
 }
 
+/// A selector's `or` alternatives narrow the one scan below the node.
+///
+/// The groups are row filters over one table, so a series both groups keep is read once. The existing
+/// plan pushes none of them down (`matchers_to_expr` reads only the matchers before the first `or`),
+/// so it answers every series of the table - hence `native_or_pair`'s third series, which the fixture
+/// states rather than hides.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_or_matchers_narrow_the_scan() {
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_or_matchers",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    execute_all(
+        &instance,
+        "CREATE TABLE native_or_phy (ts TIMESTAMP TIME INDEX, v DOUBLE) \
+             ENGINE=metric WITH (\"physical_metric_table\" = \"\"); \
+         CREATE TABLE native_or_pair (host STRING NULL, ts TIMESTAMP NOT NULL, v DOUBLE NULL, \
+             TIME INDEX (ts), PRIMARY KEY (host)) \
+             ENGINE=metric WITH (on_physical_table = 'native_or_phy'); \
+         CREATE TABLE native_or_overlap (host STRING NULL, ts TIMESTAMP NOT NULL, v DOUBLE NULL, \
+             TIME INDEX (ts), PRIMARY KEY (host)) \
+             ENGINE=metric WITH (on_physical_table = 'native_or_phy'); \
+         INSERT INTO native_or_pair (host, ts, v) VALUES ('a', 0, 2), ('b', 0, 4), ('c', 0, 8); \
+         INSERT INTO native_or_overlap (host, ts, v) VALUES ('a', 0, 6)",
+        QueryContext::arc(),
+    )
+    .await;
+
+    // A repeated alternative is one filter, not a second reading of the same rows.
+    for (query, expected) in [
+        (
+            r#"native_or_pair{host="a" or host="b"}"#,
+            vec![(0, "a".to_string(), 2.0), (0, "b".to_string(), 4.0)],
+        ),
+        (
+            r#"native_or_pair{host="a" or host="b" or host="a"}"#,
+            vec![(0, "a".to_string(), 2.0), (0, "b".to_string(), 4.0)],
+        ),
+    ] {
+        let sql = format!("TQL EVAL (0, 0, '1s') {query}");
+        observer.clear();
+        let native = native_result_rows(native_tql_output(&instance, &sql, true).await).await;
+        assert_native_rows_plan(&observer);
+        assert_eq!(expected, native, "{query}");
+        observer.clear();
+        let legacy = native_result_rows(native_tql_output(&instance, &sql, false).await).await;
+        assert!(
+            observer.fused().is_none(),
+            "{query} must keep the existing plan when the native route is off"
+        );
+        let mut legacy_expected = expected.clone();
+        legacy_expected.push((0, "c".to_string(), 8.0));
+        assert_eq!(
+            legacy_expected, legacy,
+            "{query}: the existing plan pushes no alternative down, so it also answers `c`"
+        );
+    }
+
+    // The one series both alternatives keep is read once, not once per alternative.
+    let query = r#"native_or_overlap{host=~"a" or host="a"}"#;
+    let sql = format!("TQL EVAL (0, 0, '1s') {query}");
+    observer.clear();
+    let native = native_result_rows(native_tql_output(&instance, &sql, true).await).await;
+    assert_native_rows_plan(&observer);
+    assert_eq!(vec![(0, "a".to_string(), 6.0)], native, "{query}");
+    observer.clear();
+    let legacy = native_result_rows(native_tql_output(&instance, &sql, false).await).await;
+    assert_eq!(native, legacy, "{query}");
+
+    // A `__field__` alternative names a column rather than a row, so the groups' selections are one
+    // selection and the scan reads the field it names.
+    let query = r#"native_or_pair{__field__="v" or __field__="v"}"#;
+    let sql = format!("TQL EVAL (0, 0, '1s') {query}");
+    observer.clear();
+    let native = native_result_rows(native_tql_output(&instance, &sql, true).await).await;
+    assert_native_rows_plan(&observer);
+    assert_eq!(
+        vec![
+            (0, "a".to_string(), 2.0),
+            (0, "b".to_string(), 4.0),
+            (0, "c".to_string(), 8.0),
+        ],
+        native,
+        "{query}: a selection of the field column keeps every series reading it"
+    );
+}
+
+/// Every sample a statement answers, as the host and the value of its one value column.
+///
+/// A statement that publishes one value column names it after the query rather than after the field,
+/// so the sample's field is the one the statement selected, not the column's name.
+async fn native_host_value_rows(output: Output) -> Vec<(String, f64)> {
+    let batches = match output.data {
+        OutputData::Stream(stream) => collect_batches(stream).await.unwrap(),
+        OutputData::RecordBatches(batches) => batches,
+        _ => unreachable!("TQL EVAL returns record batches"),
+    };
+    let mut rows = Vec::new();
+    for batch in batches.iter() {
+        let values = batch
+            .columns()
+            .iter()
+            .filter(|column| column.data_type() == &DataType::Float64)
+            .collect::<Vec<_>>();
+        assert_eq!(1, values.len(), "expected one value column");
+        let values = values[0]
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("a value column is a float");
+        let hosts = cast(
+            batch.column_by_name("host").unwrap().as_ref(),
+            &DataType::Utf8,
+        )
+        .unwrap();
+        let hosts = hosts.as_any().downcast_ref::<StringArray>().unwrap();
+        for row in 0..batch.num_rows() {
+            if !values.is_null(row) {
+                rows.push((hosts.value(row).to_string(), values.value(row)));
+            }
+        }
+    }
+    rows.sort_by(|left, right| left.0.cmp(&right.0));
+    rows
+}
+
+/// Alternatives that read their own field or name their own table are refused by the native route:
+/// a single scan carries one field list, and reads one table, for all of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_or_alternatives_with_their_own_field_or_table_are_refused() {
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_or_field_alternatives",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    execute_all(
+        &instance,
+        "CREATE TABLE native_or_field (host STRING NULL, ts TIMESTAMP NOT NULL, v DOUBLE NULL, \
+             w DOUBLE NULL, PRIMARY KEY (host), TIME INDEX (ts)); \
+         INSERT INTO native_or_field (host, ts, v, w) VALUES ('a', 0, 2, 6), ('c', 0, 4, 8)",
+        QueryContext::arc(),
+    )
+    .await;
+
+    for query in [
+        r#"native_or_field{__field__="v", host="a" or __field__="w", host="c"}"#,
+        r#"native_or_field{__field__="v", host="a" or __field__="w"}"#,
+        // A schema named by one alternative is that alternative's own: one scan would read it for
+        // the other, which never asked for it.
+        r#"native_or_field{__schema__="public", host="a" or host="b"}"#,
+    ] {
+        let sql = format!("TQL EVAL (0, 0, '1s') {query}");
+        observer.clear();
+        let _ = native_tql_output(&instance, &sql, true).await;
+        assert!(
+            observer.fused().is_none(),
+            "{query}: one scan cannot answer these alternatives as they are written"
+        );
+    }
+
+    // One alternative on its own reads its own field of its own rows: the row of `host="a"` carries
+    // `v=2` and `w=6`, and the selection answers `2` only.
+    for (query, expected) in [
+        (
+            r#"native_or_field{__field__="v", host="a"}"#,
+            vec![("a".to_string(), 2.0)],
+        ),
+        (
+            r#"native_or_field{__field__="w", host="c"}"#,
+            vec![("c".to_string(), 8.0)],
+        ),
+    ] {
+        let sql = format!("TQL EVAL (0, 0, '1s') {query}");
+        observer.clear();
+        let native = native_host_value_rows(native_tql_output(&instance, &sql, true).await).await;
+        assert_native_rows_plan(&observer);
+        assert_eq!(expected, native, "{query}");
+    }
+}
+
 /// A native rows result names each row after the metric it came from.
 ///
 /// The name is part of what the statement answers, not of how a result is displayed: `sum by
@@ -5638,6 +5820,213 @@ async fn native_promql_kind_rules_match_legacy() {
         native_rows,
         "{comparison} must answer the existing plan's rows"
     );
+}
+
+/// A scalar operand broadcasts over the vector it meets on both routes, row for row.
+///
+/// `(scalar_hist * on(job) scalar_float) * 2` composes because its selectors carry different field
+/// kinds, and its scalar right side broadcasts over the vector it meets: a histogram times a float
+/// stays a histogram, and the existing plan's rows say so.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_composed_scalar_operand_matches_legacy() {
+    use api::greptime_proto::io::prometheus::write::v2::histogram::{Count, ZeroCount};
+    use api::greptime_proto::io::prometheus::write::v2::{Histogram, Sample};
+    use axum::body::{Body, to_bytes};
+    use http::Request;
+    use prost::Message;
+    use servers::prom_remote_write::v2::test_util as remote_write_v2;
+    use servers::prom_store::snappy_compress;
+    use tower::ServiceExt;
+
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_composed_scalar",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    let server = crate::test_util::build_test_prom_server(instance.clone(), false, None).build();
+    let router = server.build(server.make_app()).unwrap();
+    // One histogram metric and one float metric, written through the remote-write endpoint so both
+    // tables carry one layout: a difference in the answers is then not a difference in the fixture.
+    for request in [
+        remote_write_v2::request_with_labels_and_histograms(
+            vec![("__name__", "scalar_hist"), ("job", "api"), ("host", "a")],
+            [600_000, 1_200_000]
+                .into_iter()
+                .map(|timestamp| Histogram {
+                    timestamp,
+                    count: Some(Count::CountInt(4)),
+                    zero_count: Some(ZeroCount::ZeroCountInt(4)),
+                    sum: 8.0,
+                    ..Default::default()
+                })
+                .collect(),
+        ),
+        remote_write_v2::request_with_labels_and_samples(
+            vec![("__name__", "scalar_float"), ("job", "api"), ("host", "a")],
+            [(600_000, 2.0), (1_200_000, 3.0)]
+                .into_iter()
+                .map(|(timestamp, value)| Sample {
+                    timestamp,
+                    value,
+                    ..Default::default()
+                })
+                .collect(),
+        ),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::post("/v1/prometheus/write")
+                    .header("Content-Encoding", "snappy")
+                    .header(
+                        "Content-Type",
+                        "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+                    )
+                    .body(Body::from(
+                        snappy_compress(&request.encode_to_vec()).unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            204,
+            "{:?}",
+            to_bytes(response.into_body(), usize::MAX).await.unwrap()
+        );
+    }
+
+    // The histogram side is `count = 4, sum = 8` and the float side `2` then `3`, so the match answers
+    // `8/16` then `12/24`, labelled by `job` alone.
+    for (expression, expected) in [
+        // A scalar scales the histogram it is broadcast over.
+        (
+            "(scalar_hist * on(job) scalar_float) * 2",
+            vec![
+                (600_000, vec!["job=api".to_string()], 16.0, 32.0),
+                (1_200_000, vec!["job=api".to_string()], 24.0, 48.0),
+            ],
+        ),
+        // `time()` is the step in seconds - `600` and `1200` here - broadcast the same way; the
+        // product is a histogram, so the divisor meets its samples one point at a time.
+        (
+            "(scalar_hist * on(job) scalar_float) / time()",
+            vec![
+                (
+                    600_000,
+                    vec!["job=api".to_string()],
+                    8.0 / 600.0,
+                    16.0 / 600.0,
+                ),
+                (
+                    1_200_000,
+                    vec!["job=api".to_string()],
+                    12.0 / 1200.0,
+                    24.0 / 1200.0,
+                ),
+            ],
+        ),
+    ] {
+        let sql = format!("TQL EVAL (600, 1200, '600s') {expression}");
+        observer.clear();
+        let native = native_tql_output(&instance, &sql, true).await;
+        assert!(
+            observer.fused().is_some(),
+            "{expression} did not run natively: {:#?}",
+            observer.root_plan()
+        );
+        let native_rows = histogram_label_rows(native).await;
+        assert_eq!(expected, native_rows, "{expression}");
+        observer.clear();
+        let legacy = native_tql_output(&instance, &sql, false).await;
+        assert!(
+            observer.fused().is_none(),
+            "{expression} must keep the existing plan when the native route is off"
+        );
+        assert_eq!(
+            histogram_label_rows(legacy).await,
+            native_rows,
+            "{expression} must answer the existing plan's rows row for row"
+        );
+    }
+
+    // A scalar over a float metric still runs natively, and a composed operand of one keeps its node.
+    let float_expression = "(scalar_float * 2) * 2";
+    let sql = format!("TQL EVAL (600, 1200, '600s') {float_expression}");
+    observer.clear();
+    let native = native_tql_output(&instance, &sql, true).await;
+    assert!(
+        observer.fused().is_some(),
+        "{float_expression} did not run natively: {:#?}",
+        observer.root_plan()
+    );
+    let native_rows = native_rows_value(native).await;
+    observer.clear();
+    let legacy = native_tql_output(&instance, &sql, false).await;
+    assert!(
+        observer.fused().is_none(),
+        "{float_expression} must keep the existing plan when the native route is off"
+    );
+    assert_eq!(
+        vec![
+            (600_000, "api".to_string(), 8.0),
+            (1_200_000, "api".to_string(), 12.0)
+        ],
+        native_rows,
+        "{float_expression}"
+    );
+    assert_eq!(
+        native_rows_value(legacy).await,
+        native_rows,
+        "{float_expression} must answer the existing plan's rows row for row"
+    );
+}
+
+/// The `(time, job, value)` rows of a labelled float answer, matched by values rather than names.
+async fn native_rows_value(output: Output) -> Vec<(i64, String, f64)> {
+    let batches = match output.data {
+        OutputData::Stream(stream) => collect_batches(stream).await.unwrap(),
+        OutputData::RecordBatches(batches) => batches,
+        _ => unreachable!("TQL EVAL returns record batches"),
+    };
+    let mut rows = Vec::new();
+    for batch in batches.iter() {
+        let time = batch
+            .columns()
+            .iter()
+            .find(|column| {
+                matches!(
+                    column.data_type(),
+                    DataType::Timestamp(TimeUnit::Millisecond, _)
+                )
+            })
+            .expect("a PromQL result carries its time index");
+        let time = cast(time.as_ref(), &DataType::Int64).unwrap();
+        let time = time.as_any().downcast_ref::<Int64Array>().unwrap();
+        let job = batch
+            .column_by_name("job")
+            .expect("the answer carries the label it matched on");
+        let job = cast(job.as_ref(), &DataType::Utf8).unwrap();
+        let job = job.as_any().downcast_ref::<StringArray>().unwrap();
+        let values = batch
+            .columns()
+            .iter()
+            .filter(|column| column.data_type() == &DataType::Float64)
+            .collect::<Vec<_>>();
+        assert_eq!(values.len(), 1, "expected one Float64 value column");
+        let values = values[0].as_any().downcast_ref::<Float64Array>().unwrap();
+        for row in 0..batch.num_rows() {
+            rows.push((
+                time.value(row),
+                job.value(row).to_string(),
+                values.value(row),
+            ));
+        }
+    }
+    rows.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+    rows
 }
 
 /// A float function above a split `sum` over native histograms runs natively and answers what the
@@ -14507,6 +14896,35 @@ async fn native_promql_answers_numeric_fields_as_float64() {
         );
     }
 
+    // A `__field__` matcher narrows what the scan reads: the selection is the scan's projection, so
+    // the statement publishes one value column.
+    for (query, fused) in [
+        (format!(r#"{TABLE}{{__field__="f"}}"#), true),
+        // Every numeric field is answered as a `Float64`, the integer one included.
+        (format!(r#"{TABLE}{{__field__="i"}}"#), true),
+    ] {
+        let sql = format!("TQL EVAL (2, 2, '1s') {query}");
+        observer.clear();
+        let native = native_answer(native_tql_output(&instance, &sql, true).await).await;
+        assert_eq!(
+            fused,
+            observer.fused().is_some(),
+            "`{query}`: {}",
+            observer.answering_node().unwrap_or_default()
+        );
+        assert_eq!(
+            vec![DataType::Float64],
+            native.value_types,
+            "`{query}`: only the selected field is a value column"
+        );
+        let legacy = native_answer(native_tql_output(&instance, &sql, false).await).await;
+        assert_eq!(
+            numeric_rows(&native),
+            numeric_rows(&legacy),
+            "`{query}`: the selected field's rows"
+        );
+    }
+
     // A field the raw series preflight refuses has no float to publish, whatever the shape is. These
     // keep the existing plan, which is where their answer comes from - for some of them an error
     // (`sum` of a string has no fold), and that error is the answer the route must not replace.
@@ -14524,35 +14942,80 @@ async fn native_promql_answers_numeric_fields_as_float64() {
     for query in [
         TEXT_TABLE.to_string(),
         format!("sum({TEXT_TABLE})"),
-        format!("{TEXT_TABLE} * 2"),
         format!("rate({TEXT_TABLE}[2s])"),
     ] {
         let sql = format!("TQL EVAL (2, 2, '1s') {query}");
         observer.clear();
-        native_run_ignoring_the_answer(&instance, &sql, true).await;
+        let native = native_text_or_error(&instance, &sql, true).await;
         assert!(
             observer.fused().is_none(),
             "`{query}`: a string field has no raw representation"
         );
+        let legacy = native_text_or_error(&instance, &sql, false).await;
+        assert_eq!(
+            native, legacy,
+            "`{query}`: a text column is the existing plan's value column, so the route answers \
+             what the existing plan answers - a table of it, or its refusal"
+        );
+    }
+
+    // A text column beside a numeric one is the same answer: no frame carries a text value.
+    const MIXED_TABLE: &str = "native_numeric_shape_mixed";
+    execute_all(
+        &instance,
+        &format!(
+            "CREATE TABLE {MIXED_TABLE} (host STRING, ts TIMESTAMP(3) TIME INDEX, l STRING, v DOUBLE, PRIMARY KEY (host)); \
+             INSERT INTO {MIXED_TABLE} (host, ts, l, v) VALUES ('a', 0, 'x', 1), ('a', 1000, 'y', 2); \
+             ADMIN FLUSH_TABLE('{MIXED_TABLE}');"
+        ),
+        QueryContext::arc(),
+    )
+    .await;
+    for query in [
+        MIXED_TABLE.to_string(),
+        format!("sum({MIXED_TABLE})"),
+        format!("rate({MIXED_TABLE}[2s])"),
+        format!(r#"{MIXED_TABLE}{{__field__="l"}}"#),
+    ] {
+        let sql = format!("TQL EVAL (2, 2, '1s') {query}");
+        observer.clear();
+        let native = native_text_or_error(&instance, &sql, true).await;
+        assert!(
+            observer.fused().is_none(),
+            "`{query}`: a text column is a value column of the existing plan, and no raw frame \
+             carries one"
+        );
+        let legacy = native_text_or_error(&instance, &sql, false).await;
+        assert_eq!(
+            native, legacy,
+            "`{query}`: the route must answer what the existing plan answers"
+        );
     }
 }
 
-/// Runs a TQL statement and drops whatever it answered.
+/// Runs a TQL statement and answers its printed table, or the error it failed with.
 ///
 /// A statement the existing planner refuses is answered by that refusal - `sum` of a string has no
 /// fold - and the route must not replace it with an answer of its own, so a test that only means to
 /// hold the route to the existing plan must not unwrap the answer.
-async fn native_run_ignoring_the_answer(instance: &Arc<Instance>, sql: &str, enabled: bool) {
-    let Ok(output) = instance
+async fn native_text_or_error(instance: &Arc<Instance>, sql: &str, enabled: bool) -> String {
+    let output = match instance
         .do_query(sql, native_query_context(enabled, 4))
         .await
         .remove(0)
-    else {
-        return;
+    {
+        Ok(output) => output,
+        Err(error) => return format!("{error:?}"),
     };
-    if let OutputData::Stream(stream) = output.data {
-        let _ = collect_batches(stream).await;
-    }
+    let batches = match output.data {
+        OutputData::Stream(stream) => match collect_batches(stream).await {
+            Ok(batches) => batches,
+            Err(error) => return format!("{error:?}"),
+        },
+        OutputData::RecordBatches(batches) => batches,
+        _ => return "the statement answered no record batches".to_string(),
+    };
+    batches.pretty_print().unwrap()
 }
 
 /// The rows of an [`Answer`] with each value read as the float it prints, so an integer column and
