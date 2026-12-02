@@ -29,7 +29,7 @@ mod opentsdb;
 mod otlp;
 pub mod prom_store;
 mod promql;
-mod promql_cache;
+mod promql_rollup_cache;
 mod region_query;
 mod schema_selection;
 
@@ -51,7 +51,7 @@ use catalog::process_manager::{
 };
 use client::OutputData;
 use common_base::Plugins;
-use common_base::cancellation::{CancellableFuture, CancellationHandle};
+use common_base::cancellation::CancellableFuture;
 use common_batcher::request_limiter::RequestLimiter;
 use common_error::ext::{BoxedError, ErrorExt};
 use common_event_recorder::EventRecorderRef;
@@ -60,10 +60,9 @@ use common_meta::cache_invalidator::CacheInvalidatorRef;
 use common_meta::key::TableMetadataManagerRef;
 use common_meta::node_manager::NodeManagerRef;
 use common_meta::procedure_executor::ProcedureExecutorRef;
-use common_query::promql_annotations::{PromqlAnnotationCollector, promql_annotation_collector};
 use common_query::{Output, OutputMeta};
+use common_recordbatch::RecordBatchStreamWrapper;
 use common_recordbatch::error::StreamTimeoutSnafu;
-use common_recordbatch::{RecordBatchStreamWrapper, RecordBatches};
 use common_telemetry::logging::SlowQueryOptions;
 use common_telemetry::{debug, error, tracing};
 use common_time::timestamp::TimeUnit;
@@ -79,18 +78,15 @@ use partition::manager::PartitionRuleManagerRef;
 use pipeline::pipeline_operator::PipelineOperator;
 use prometheus::HistogramTimer;
 // The absolute path names the `promql` crate, not this module's `promql` submodule.
-use ::promql::extension_plan::{FusedSeries, RawSeriesSource};
 use promql_parser::label::{METRIC_NAME, MatchOp, Matcher};
-use promql_parser::parser::EvalStmt;
 use promql_parser::util::{ExprVisitor, walk_expr};
 use query::QueryEngineRef;
 use query::metrics::OnDone;
 use query::parser::{PromQuery, QueryStatement};
-use query::promql::window::windowed_source_table;
 use query::query_engine::DescribeResult;
 use query::query_engine::options::{QueryOptions, validate_catalog_and_schema};
 use servers::batcher::logical_table::LogicalTablePendingRowsBatcher;
-use servers::error::{self as server_error, AuthSnafu, ExecuteQuerySnafu, UnexpectedResultSnafu};
+use servers::error::{self as server_error, AuthSnafu, ExecuteQuerySnafu};
 use servers::interceptor::{
     PromQueryInterceptor, PromQueryInterceptorRef, SqlQueryInterceptor, SqlQueryInterceptorRef,
 };
@@ -99,10 +95,7 @@ use servers::prometheus_handler::{
 };
 use servers::query_handler::sql::SqlQueryHandler;
 use servers::request_memory_limiter::ServerMemoryLimiter;
-use session::context::{
-    Channel, MetricDiscoveryScope, QueryContextRef, REMOTE_QUERY_ID_EXTENSION_KEY,
-    generate_remote_query_id,
-};
+use session::context::{Channel, MetricDiscoveryScope, QueryContextRef};
 use session::table_name::table_idents_to_full_name;
 use snafu::prelude::*;
 use sql::ast::ObjectNamePartExt;
@@ -118,7 +111,6 @@ use sql::util::{
     extract_tql_exprs_from_statement,
 };
 use sqlparser::ast::{AnalyzeFormat, ObjectName};
-use table::metadata::TableId;
 use tracing::Span;
 
 use crate::error::{
@@ -126,11 +118,9 @@ use crate::error::{
     ExternalSnafu, InvalidSqlSnafu, ParseSqlSnafu, PermissionSnafu, PlanStatementSnafu, Result,
     SqlExecInterceptedSnafu, StatementTimeoutSnafu, TableOperationSnafu,
 };
-use crate::promql_query_cache::{CachedAnnotations, PromqlRollupCache, QueryIdentity, QueryRoute};
+use crate::promql_query_cache::PromqlRollupCache;
 use crate::service_config::InfluxdbMergeMode;
 use crate::stream_wrapper::CancellableStreamWrapper;
-
-use self::promql_cache::{RangeOutcome, WindowExecutor, WindowOutput, execute_range};
 
 fn deduplicate_permission_targets(targets: PermissionTableTargets) -> PermissionTableTargets {
     let PermissionTableTargets::Resolved(mut targets) = targets else {
@@ -1969,343 +1959,6 @@ impl Instance {
     }
 }
 
-impl Instance {
-    /// Serves a PromQL range query from the rollup cache when one is installed and
-    /// the request is cacheable, or answers [`None`] to keep the original plan.
-    ///
-    /// Everything that decides whether a request is cacheable is checked here,
-    /// before a single span is executed, so a refused request never pays for a
-    /// partial chunked execution:
-    ///
-    /// - no cache installed (the default): the original path;
-    /// - an instant query (`start == end`): the original path, since the cache
-    ///   holds chunks of an evaluation grid;
-    /// - a request that demands ordered rows: the original path, because only its
-    ///   own plan knows the global ordering;
-    /// - a request with a snapshot, an SST bound, or a Flow extension: the original
-    ///   path, since the cache key encodes none of them;
-    /// - a source table that names another schema through `__schema__` or
-    ///   `__database__`: not windowable at all
-    ///   ([`query::promql::window::windowed_source_table`]), so it keeps the original
-    ///   path with every other expression outside the allowlist;
-    /// - a bare top-level selector: the original path, see
-    ///   [`Instance::windowed_expr_is_bare_selector`];
-    /// - a source table that does not resolve to an id: the original path, since a
-    ///   chunk its key cannot name could not be told apart from another table's
-    ///   either, see [`Instance::rollup_source_table_id`].
-    ///
-    /// A statement that records PromQL warnings or infos does not bypass: the
-    /// messages of a chunk travel with its rows
-    /// ([`crate::promql_query_cache::CachedAnnotations`]), so a hit reports what the read it
-    /// replaces reported, and every message of the merged answer is replayed into
-    /// the request's collector below.
-    ///
-    /// The statement itself then has to survive [`PromqlRollupCache::plan`], which refuses
-    /// anything outside the window allowlist and any grid it cannot split into whole
-    /// chunks of whole steps (`InvalidSpan` or `Overflow`).
-    #[allow(clippy::too_many_arguments)]
-    async fn cached_range_output(
-        &self,
-        query: &PromQuery,
-        eval_stmt: &EvalStmt,
-        alias: Option<String>,
-        requires_output_ordering: bool,
-        plan: &LogicalPlan,
-        query_ctx: &QueryContextRef,
-        cancellation_handle: Arc<CancellationHandle>,
-    ) -> server_error::Result<Option<RecordBatches>> {
-        let Some(cache) = self.promql_rollup_cache.as_ref() else {
-            return Ok(None);
-        };
-        if query_ctx
-            .extension(session::hints::PROMQL_ROLLUP_CACHE_NOCACHE)
-            .is_some()
-        {
-            return Ok(None);
-        }
-        // An instant query is one point, and the cache keys whole chunks of a grid.
-        if eval_stmt.start == eval_stmt.end {
-            return Ok(None);
-        }
-        // The cached path concatenates the spans of one request in time order, so it
-        // answers an unordered result only. A request that demands ordered rows keeps
-        // its own plan, which is the only one that knows the global ordering.
-        if requires_output_ordering {
-            return Ok(None);
-        }
-        // A snapshot or Flow incremental bound changes which rows a read may see.
-        // The cache key does not encode either bound, so such a request must never
-        // hit or fill the ordinary entries.
-        if !query_ctx.snapshots().is_empty()
-            || !query_ctx.sst_min_sequences().is_empty()
-            || query_ctx
-                .extensions()
-                .keys()
-                .any(|key| key.starts_with("flow."))
-        {
-            return Ok(None);
-        }
-        // Checked before the identity, so a bare selector never fills and never hits.
-        if Self::windowed_expr_is_bare_selector(&eval_stmt.expr) {
-            return Ok(None);
-        }
-        // The identity keys the request on the id the source table name resolves to
-        // now, not on the name alone: a table created again under a dropped table's
-        // name is another table, and its chunks must not answer this one's requests.
-        let Some(table_id) = self.rollup_source_table_id(eval_stmt, query_ctx).await else {
-            return Ok(None);
-        };
-        let Some(identity) =
-            Self::range_query_identity(query, eval_stmt, alias.clone(), plan, query_ctx, table_id)
-        else {
-            return Ok(None);
-        };
-        let executor = StatementWindowExecutor {
-            instance: self,
-            query_ctx: query_ctx.clone(),
-            alias,
-            cancellation_handle,
-        };
-        match execute_range(&executor, cache, identity, eval_stmt, SystemTime::now()).await? {
-            RangeOutcome::Merged { rows, annotations } => {
-                Self::record_annotations(query_ctx, &annotations);
-                Ok(Some(rows))
-            }
-            RangeOutcome::Bypassed => Ok(None),
-        }
-    }
-
-    /// Reports the merged answer's warnings and infos the way the request's response
-    /// reads them.
-    ///
-    /// The HTTP and gRPC front-ends open a collector for the request before calling
-    /// in and report it afterwards, so replaying here is what makes a message of a
-    /// chunk served from memory (or of a window read under its own collector) show
-    /// up in the response. The collector deduplicates, so replaying the same message
-    /// twice reports it once. A request without a collector has nobody to report to
-    /// and is left alone.
-    fn record_annotations(query_ctx: &QueryContextRef, annotations: &CachedAnnotations) {
-        if annotations.is_empty() {
-            return;
-        }
-        let Some(query_id) = query_ctx.remote_query_id() else {
-            return;
-        };
-        let collector = promql_annotation_collector(query_id);
-        for warning in annotations.warnings() {
-            collector.record_warning(warning.clone());
-        }
-        for info in annotations.infos() {
-            collector.record_info(info.clone());
-        }
-    }
-
-    /// Whether `expr` is a bare top-level selector, however it is parenthesised.
-    ///
-    /// Such a statement would be served by the cache, but it would be slower that way: a
-    /// selector over many series is dominated by the scan and by serializing the rows, so a
-    /// chunk served from memory trades that for a copy and a merge of the cached payload
-    /// (and the fill pays for both), which measured ~23% slower in a local benchmark on a
-    /// 2048-series selector. The window shapes the cache does help — `sum(rate(x[5m]))`
-    /// and `rate(x[5m])` — separate the scan from the answer enough for the reuse to win,
-    /// and keep the cached path.
-    ///
-    /// The bypass is a cache decision only: the statement is as valid as any other
-    /// windowable one and runs its original plan, it just does not use the cache.
-    fn windowed_expr_is_bare_selector(expr: &promql_parser::parser::Expr) -> bool {
-        use promql_parser::parser::Expr;
-
-        match expr {
-            Expr::Paren(paren) => Self::windowed_expr_is_bare_selector(&paren.expr),
-            Expr::VectorSelector(_) => true,
-            _ => false,
-        }
-    }
-
-    /// The id of the table the statement's named source resolves to.
-    ///
-    /// The identity keys chunks on it, so it is read from the catalog rather than
-    /// taken from the name: a table dropped and created again under the same name has
-    /// another id, and that is what tells its chunks apart from the old ones.
-    ///
-    /// [`None`] when the expression names no admitted table or the name resolves to
-    /// nothing this context can read: a request whose table cannot be identified keeps
-    /// its original plan, since its chunks could not be told apart from another
-    /// table's either.
-    async fn rollup_source_table_id(
-        &self,
-        eval_stmt: &EvalStmt,
-        query_ctx: &QueryContextRef,
-    ) -> Option<TableId> {
-        let source_table = windowed_source_table(&eval_stmt.expr).ok()?;
-        self.catalog_manager
-            .table_id(
-                query_ctx.current_catalog(),
-                &query_ctx.current_schema(),
-                source_table,
-                Some(query_ctx.as_ref()),
-            )
-            .await
-            .ok()?
-    }
-
-    /// The reusable half of this request: every dimension two requests must agree on
-    /// before one may answer the other's points.
-    ///
-    /// [`None`] when the expression has no admitted source table or a dimension
-    /// does not fit the identity's integer fields, because a narrowed value would
-    /// key the same span under a different grid.
-    ///
-    /// `table_id` is the id [`Instance::rollup_source_table_id`] resolved the
-    /// statement's source table to; the caller resolves it, because the name alone
-    /// does not identify the table.
-    fn range_query_identity(
-        query: &PromQuery,
-        eval_stmt: &EvalStmt,
-        alias: Option<String>,
-        plan: &LogicalPlan,
-        query_ctx: &QueryContextRef,
-        table_id: TableId,
-    ) -> Option<QueryIdentity> {
-        Some(QueryIdentity {
-            tenant: query_ctx.current_user().username().to_string(),
-            catalog: query_ctx.current_catalog().to_string(),
-            schema: query_ctx.current_schema(),
-            query: query.query.clone(),
-            source_table: windowed_source_table(&eval_stmt.expr).ok()?.to_string(),
-            table_id,
-            step_ms: i64::try_from(eval_stmt.interval.as_millis()).ok()?,
-            lookback_ms: i64::try_from(eval_stmt.lookback_delta.as_millis()).ok()?,
-            route: plan_route(plan),
-            alias,
-            read_preference: Some(query_ctx.read_preference().to_string()),
-        })
-    }
-}
-
-/// The planner that evaluated `plan`, which every cache key records.
-///
-/// Both routes evaluate the same expression on the same grid but build different
-/// plans and different row layouts, so a chunk of one must never answer the other.
-/// The native route is the one that builds a [`FusedSeries`] node; the legacy route
-/// never does, so its absence is what makes a plan the legacy one.
-fn plan_route(plan: &LogicalPlan) -> QueryRoute {
-    fn is_native(plan: &LogicalPlan) -> bool {
-        if let LogicalPlan::Extension(extension) = plan {
-            let name = extension.node.name();
-            if name == FusedSeries::name() || name == RawSeriesSource::name() {
-                return true;
-            }
-        }
-        plan.inputs().into_iter().any(is_native)
-    }
-
-    if is_native(plan) {
-        QueryRoute::Native
-    } else {
-        QueryRoute::Legacy
-    }
-}
-
-/// Executes the subwindows of one range query through the statement executor.
-///
-/// A subwindow is planned and executed exactly as the request itself would be, so
-/// route selection, planning, and execution behave the same; the request's
-/// cancellation handle covers every window, and the caller's interceptors and
-/// process-list entry stay around the whole call.
-struct StatementWindowExecutor<'a> {
-    instance: &'a Instance,
-    query_ctx: QueryContextRef,
-    alias: Option<String>,
-    cancellation_handle: Arc<CancellationHandle>,
-}
-
-impl StatementWindowExecutor<'_> {
-    /// The context the window is planned and executed under, and the collector its
-    /// annotations land in.
-    ///
-    /// The request's collector is shared by every span of the request, so a reading
-    /// of it cannot say which chunk recorded which message. A window therefore runs
-    /// under a remote query id of its own: the planner looks the collector up by that
-    /// id, so what the window records is attributable to it, and the caller replays
-    /// it into the request's collector afterwards. Every window gets one, whether or
-    /// not the request opened a collector, so a chunk filled by a request that
-    /// reports nothing still carries what its read recorded for the requests that do.
-    ///
-    /// The context is a copy of the request's: extensions are not shared by a clone, so
-    /// the window's id stays its own. The snapshot and SST-bound maps *are* shared, and
-    /// are empty here because a request that carries either bypasses the cache before
-    /// this point.
-    fn window_context(&self) -> (QueryContextRef, Option<PromqlAnnotationCollector>) {
-        let query_id = generate_remote_query_id();
-        let collector = promql_annotation_collector(&query_id);
-        let mut query_ctx = (*self.query_ctx).clone();
-        query_ctx.set_extension(REMOTE_QUERY_ID_EXTENSION_KEY, query_id);
-        (Arc::new(query_ctx), Some(collector))
-    }
-}
-
-#[async_trait]
-impl WindowExecutor for StatementWindowExecutor<'_> {
-    async fn execute_window(&self, eval_stmt: EvalStmt) -> server_error::Result<WindowOutput> {
-        let (query_ctx, collector) = self.window_context();
-        let statement = QueryStatement::Promql(eval_stmt, self.alias.clone());
-        let plan = self
-            .instance
-            .statement_executor
-            .plan(&statement, query_ctx.clone())
-            .await
-            .map_err(BoxedError::new)
-            .context(ExecuteQuerySnafu)?;
-        // The cached path answers an unordered result only, and its spans are
-        // concatenated in time order, which the sort would only undo.
-        let plan = promql::remove_output_sort(plan);
-        let output = CancellableFuture::new(
-            self.instance.statement_executor.exec_plan(plan, query_ctx),
-            self.cancellation_handle.clone(),
-        )
-        .await
-        .map_err(|_| server_error::CancelledSnafu.build())?
-        .map_err(BoxedError::new)
-        .context(ExecuteQuerySnafu)?;
-        let output = map_query_output(output)
-            .map_err(BoxedError::new)
-            .context(ExecuteQuerySnafu)?;
-        let rows = match output.data {
-            OutputData::RecordBatches(batches) => batches,
-            OutputData::Stream(stream) => {
-                // The plan future is cancellable, but consuming its stream is where
-                // most of a range query's work happens. Keep the collect future under
-                // the same handle, so cancellation drops the stream and stops the
-                // read rather than only its planning.
-                CancellableFuture::new(
-                    RecordBatches::try_collect(stream),
-                    self.cancellation_handle.clone(),
-                )
-                .await
-                .map_err(|_| server_error::CancelledSnafu.build())?
-                .map_err(BoxedError::new)
-                .context(ExecuteQuerySnafu)?
-            }
-            OutputData::AffectedRows(_) => {
-                return Err(UnexpectedResultSnafu {
-                    reason: "a PromQL range query answered with affected rows".to_string(),
-                }
-                .build());
-            }
-        };
-        let mut warnings = Vec::new();
-        let mut infos = Vec::new();
-        if let Some(collector) = &collector {
-            collector.append_to(&mut warnings, &mut infos);
-        }
-        Ok(WindowOutput {
-            rows,
-            annotations: CachedAnnotations::new(warnings, infos),
-        })
-    }
-}
-
 #[async_trait]
 impl PrometheusHandler for Instance {
     async fn query_exemplars(
@@ -2900,6 +2553,7 @@ mod tests {
     };
     use catalog::process_manager::{ProcessManager, QueryStatement, SlowQueryTimer};
     use common_base::Plugins;
+    use common_base::cancellation::CancellationHandle;
     use common_catalog::consts::DEFAULT_PRIVATE_SCHEMA_NAME;
     use common_error::ext::{BoxedError, ErrorExt, PlainError};
     use common_error::status_code::StatusCode;
@@ -2916,7 +2570,7 @@ mod tests {
     use common_query::prelude::greptime_value;
     use common_query::{Output, OutputMeta};
     use common_recordbatch::{
-        OrderOption, RecordBatch, RecordBatchStream, SendableRecordBatchStream,
+        OrderOption, RecordBatch, RecordBatchStream, RecordBatches, SendableRecordBatchStream,
     };
     use common_telemetry::logging::SlowQueriesRecordType;
     use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -2930,6 +2584,7 @@ mod tests {
         VectorRef,
     };
     use log_query::LogQuery;
+    use promql_parser::parser::EvalStmt;
     use prost::Message;
     use query::query_engine::options::QueryOptions;
     use servers::query_handler::{
@@ -2946,7 +2601,7 @@ mod tests {
     use store_api::storage::ScanRequest;
     use strfmt::Format;
     use table::metadata::{
-        FilterPushDownType, TableInfo, TableInfoBuilder, TableMetaBuilder, TableType,
+        FilterPushDownType, TableId, TableInfo, TableInfoBuilder, TableMetaBuilder, TableType,
     };
     use table::table_name::TableName;
     use table::test_util::{EmptyTable, MemTable};
