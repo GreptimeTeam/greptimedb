@@ -48,6 +48,7 @@ use auth::{
 use catalog::CatalogManagerRef;
 use catalog::process_manager::{
     ProcessManagerRef, QueryStatement as CatalogQueryStatement, SlowQueryRecorder, SlowQueryTimer,
+    Ticket,
 };
 use client::OutputData;
 use common_base::Plugins;
@@ -315,23 +316,42 @@ fn validate_analyze_stream_statement(stmt: &mut Statement) -> Result<()> {
 }
 
 impl Instance {
-    fn statement_slow_query_timer(
+    /// Creates the timer that records `statement` as a slow query, if slow-query
+    /// recording is enabled.
+    fn slow_query_timer(
         &self,
-        stmt: &Statement,
-        schema_name: String,
+        statement: CatalogQueryStatement,
+        query_ctx: &QueryContextRef,
     ) -> Option<SlowQueryTimer> {
-        if !should_track_statement_process(stmt) || !self.slow_query_options.enable {
-            return None;
-        }
+        self.slow_query_options.enable.then(|| {
+            SlowQueryTimer::new(
+                statement,
+                query_ctx.current_schema(),
+                self.slow_query_options.threshold,
+                self.slow_query_options.sample_ratio,
+                self.slow_query_options.record_type,
+                self.slow_query_recorder.clone(),
+            )
+        })
+    }
 
-        Some(SlowQueryTimer::new(
-            CatalogQueryStatement::Sql(stmt.clone()),
-            schema_name,
-            self.slow_query_options.threshold,
-            self.slow_query_options.sample_ratio,
-            self.slow_query_options.record_type,
-            self.slow_query_recorder.clone(),
-        ))
+    /// Lists a query of the session in the process list, where it can be killed,
+    /// until the returned [`Ticket`] is dropped.
+    fn register_query(
+        &self,
+        query_ctx: &QueryContextRef,
+        schemas: Vec<String>,
+        query: String,
+        slow_query_timer: Option<SlowQueryTimer>,
+    ) -> Ticket {
+        self.process_manager.register_query(
+            query_ctx.current_catalog().to_string(),
+            schemas,
+            query,
+            query_ctx.conn_info().to_string(),
+            Some(query_ctx.process_id()),
+            slow_query_timer,
+        )
     }
 
     async fn query_statement(&self, stmt: Statement, query_ctx: QueryContextRef) -> Result<Output> {
@@ -356,19 +376,15 @@ impl Instance {
         let query_interceptor = query_interceptor.as_ref();
 
         if should_track_statement_process(&stmt) {
-            let catalog_name = query_ctx.current_catalog().to_string();
-            let schema_name = query_ctx.current_schema();
-            let slow_query_timer = self.statement_slow_query_timer(&stmt, schema_name.clone());
+            let slow_query_timer =
+                self.slow_query_timer(CatalogQueryStatement::Sql(stmt.clone()), &query_ctx);
             let timeout_recorder = is_explain_analyze_verbose(&stmt)
                 .then(|| slow_query_timer.as_ref().map(SlowQueryTimer::recorder))
                 .flatten();
-
-            let ticket = self.process_manager.register_query(
-                catalog_name,
-                vec![schema_name],
+            let ticket = self.register_query(
+                &query_ctx,
+                vec![query_ctx.current_schema()],
                 stmt.to_string(),
-                query_ctx.conn_info().to_string(),
-                Some(query_ctx.process_id()),
                 slow_query_timer,
             );
 
@@ -378,20 +394,7 @@ impl Instance {
                 query_interceptor,
                 timeout_recorder,
             );
-
-            let result = CancellableFuture::new(query_fut, ticket.cancellation_handle.clone())
-                .await
-                .map_err(|_| error::CancelledSnafu.build())?;
-            result.map(|output| {
-                let Output { meta, data } = output;
-                let data = match data {
-                    OutputData::Stream(stream) => {
-                        OutputData::Stream(Box::pin(CancellableStreamWrapper::new(stream, ticket)))
-                    }
-                    other => other,
-                };
-                Output { data, meta }
-            })
+            exec_tracked(ticket, query_fut).await
         } else {
             self.exec_statement_with_timeout(stmt, query_ctx, query_interceptor, None)
                 .await
@@ -405,26 +408,13 @@ impl Instance {
         query_interceptor: Option<&SqlQueryInterceptorRef<Error>>,
         timeout_recorder: Option<SlowQueryRecorder>,
     ) -> Result<Output> {
-        let timeout = derive_timeout(&stmt, &query_ctx);
-        match timeout {
-            Some(timeout) => {
-                let start = tokio::time::Instant::now();
-                let output = tokio::time::timeout(
-                    timeout,
-                    self.exec_statement(stmt, query_ctx, query_interceptor),
-                )
-                .await
-                .map_err(|_| StatementTimeoutSnafu.build())??;
-                let output = map_query_output(output)?;
-                // compute remaining timeout
-                let remaining_timeout = timeout.checked_sub(start.elapsed()).unwrap_or_default();
-                attach_timeout(output, remaining_timeout, timeout_recorder)
-            }
-            None => self
-                .exec_statement(stmt, query_ctx, query_interceptor)
-                .await
-                .and_then(map_query_output),
-        }
+        let timeout = derive_timeout(stmt.is_readonly(), &query_ctx);
+        exec_with_timeout(
+            timeout,
+            Box::pin(self.exec_statement(stmt, query_ctx, query_interceptor)),
+            timeout_recorder,
+        )
+        .await
     }
 
     async fn exec_statement(
@@ -557,29 +547,56 @@ impl Instance {
 
 /// If the relevant variables are set, the timeout is enforced for all PostgreSQL statements.
 /// For MySQL, it applies only to read-only statements.
-fn derive_timeout(stmt: &Statement, query_ctx: &QueryContextRef) -> Option<Duration> {
+fn derive_timeout(readonly: bool, query_ctx: &QueryContextRef) -> Option<Duration> {
     let query_timeout = query_ctx.query_timeout()?;
     if query_timeout.is_zero() {
         return None;
     }
     match query_ctx.channel() {
-        Channel::Mysql if stmt.is_readonly() => Some(query_timeout),
+        Channel::Mysql if readonly => Some(query_timeout),
         Channel::Postgres => Some(query_timeout),
         _ => None,
     }
 }
 
-/// Derives timeout for plan execution.
-fn derive_timeout_for_plan(plan: &LogicalPlan, query_ctx: &QueryContextRef) -> Option<Duration> {
-    let query_timeout = query_ctx.query_timeout()?;
-    if query_timeout.is_zero() {
-        return None;
-    }
-    match query_ctx.channel() {
-        Channel::Mysql if is_readonly_plan(plan) => Some(query_timeout),
-        Channel::Postgres => Some(query_timeout),
-        _ => None,
-    }
+/// Runs `exec` within `timeout`, which also bounds reading a stream output.
+///
+/// `exec` is boxed because an async fn keeps its future argument and the awaited copy
+/// side by side, and the statement futures are large enough to overflow the stack in
+/// debug builds.
+async fn exec_with_timeout(
+    timeout: Option<Duration>,
+    exec: Pin<Box<impl Future<Output = Result<Output>>>>,
+    timeout_recorder: Option<SlowQueryRecorder>,
+) -> Result<Output> {
+    let Some(timeout) = timeout else {
+        return exec.await.and_then(map_query_output);
+    };
+    let start = tokio::time::Instant::now();
+    let output = tokio::time::timeout(timeout, exec)
+        .await
+        .map_err(|_| StatementTimeoutSnafu.build())??;
+    let output = map_query_output(output)?;
+    let remaining_timeout = timeout.checked_sub(start.elapsed()).unwrap_or_default();
+    attach_timeout(output, remaining_timeout, timeout_recorder)
+}
+
+/// Runs a query registered under `ticket` so that killing it cancels the run. A
+/// stream output takes the ticket, keeping the query listed until the stream is dropped.
+async fn exec_tracked(
+    ticket: Ticket,
+    query: impl Future<Output = Result<Output>>,
+) -> Result<Output> {
+    let Output { meta, data } = CancellableFuture::new(query, ticket.cancellation_handle.clone())
+        .await
+        .map_err(|_| error::CancelledSnafu.build())??;
+    let data = match data {
+        OutputData::Stream(stream) => {
+            OutputData::Stream(Box::pin(CancellableStreamWrapper::new(stream, ticket)))
+        }
+        other => other,
+    };
+    Ok(Output { data, meta })
 }
 
 fn record_explain_analyze_timeout(
@@ -833,15 +850,13 @@ impl Instance {
 
         let query_ctx = self.check_sql_permission(&stmt, &query_ctx).await?;
         check_permission(self.plugins.clone(), &stmt, &query_ctx)?;
-        let catalog_name = query_ctx.current_catalog().to_string();
-        let schema_name = query_ctx.current_schema();
-        let slow_query_timer = self.statement_slow_query_timer(&stmt, schema_name.clone());
-        let ticket = self.process_manager.register_query(
-            catalog_name,
-            vec![schema_name],
+        let slow_query_timer = should_track_statement_process(&stmt)
+            .then(|| self.slow_query_timer(CatalogQueryStatement::Sql(stmt.clone()), &query_ctx))
+            .flatten();
+        let ticket = self.register_query(
+            &query_ctx,
+            vec![query_ctx.current_schema()],
             stmt.to_string(),
-            query_ctx.conn_info().to_string(),
-            Some(query_ctx.process_id()),
             slow_query_timer,
         );
         let query_fut =
@@ -1027,22 +1042,13 @@ impl Instance {
         query_ctx: QueryContextRef,
         timeout_recorder: Option<SlowQueryRecorder>,
     ) -> Result<Output> {
-        let timeout = derive_timeout_for_plan(&plan, &query_ctx);
-        match timeout {
-            Some(timeout) => {
-                let start = tokio::time::Instant::now();
-                let output = tokio::time::timeout(timeout, self.exec_plan(plan, query_ctx))
-                    .await
-                    .map_err(|_| StatementTimeoutSnafu.build())??;
-                let output = map_query_output(output)?;
-                let remaining_timeout = timeout.checked_sub(start.elapsed()).unwrap_or_default();
-                attach_timeout(output, remaining_timeout, timeout_recorder)
-            }
-            None => self
-                .exec_plan(plan, query_ctx)
-                .await
-                .and_then(map_query_output),
-        }
+        let timeout = derive_timeout(is_readonly_plan(&plan), &query_ctx);
+        exec_with_timeout(
+            timeout,
+            Box::pin(self.exec_plan(plan, query_ctx)),
+            timeout_recorder,
+        )
+        .await
     }
 
     async fn do_exec_plan_inner(
@@ -1089,48 +1095,22 @@ impl Instance {
             .unwrap_or_else(|| plan.display_indent().to_string());
 
         let result = if should_track_plan_process(stmt.as_ref(), &plan) {
-            let catalog_name = query_ctx.current_catalog().to_string();
-            let schema_name = query_ctx.current_schema();
-            let slow_query_timer = self.slow_query_options.enable.then(|| {
-                SlowQueryTimer::new(
-                    CatalogQueryStatement::Plan(query.clone()),
-                    schema_name.clone(),
-                    self.slow_query_options.threshold,
-                    self.slow_query_options.sample_ratio,
-                    self.slow_query_options.record_type,
-                    self.slow_query_recorder.clone(),
-                )
-            });
-
+            let slow_query_timer =
+                self.slow_query_timer(CatalogQueryStatement::Plan(query.clone()), &query_ctx);
             let timeout_recorder = stmt
                 .as_ref()
                 .is_some_and(is_explain_analyze_verbose)
                 .then(|| slow_query_timer.as_ref().map(SlowQueryTimer::recorder))
                 .flatten();
-            let ticket = self.process_manager.register_query(
-                catalog_name,
-                vec![schema_name],
+            let ticket = self.register_query(
+                &query_ctx,
+                vec![query_ctx.current_schema()],
                 query,
-                query_ctx.conn_info().to_string(),
-                Some(query_ctx.process_id()),
                 slow_query_timer,
             );
 
             let query_fut = self.exec_plan_with_timeout(plan, query_ctx.clone(), timeout_recorder);
-
-            let result = CancellableFuture::new(query_fut, ticket.cancellation_handle.clone())
-                .await
-                .map_err(|_| error::CancelledSnafu.build())?;
-            result.map(|output| {
-                let Output { meta, data } = output;
-                let data = match data {
-                    OutputData::Stream(stream) => {
-                        OutputData::Stream(Box::pin(CancellableStreamWrapper::new(stream, ticket)))
-                    }
-                    other => other,
-                };
-                Output { data, meta }
-            })
+            exec_tracked(ticket, query_fut).await
         } else {
             self.exec_plan_with_timeout(plan, query_ctx.clone(), None)
                 .await
@@ -2048,23 +2028,11 @@ impl PrometheusHandler for Instance {
         let query_statement = CatalogQueryStatement::Promql(eval_stmt.clone(), alias.clone());
         let raw_query = query_statement.to_string();
 
-        let slow_query_timer = self.slow_query_options.enable.then(|| {
-            SlowQueryTimer::new(
-                query_statement,
-                query_ctx.current_schema(),
-                self.slow_query_options.threshold,
-                self.slow_query_options.sample_ratio,
-                self.slow_query_options.record_type,
-                self.slow_query_recorder.clone(),
-            )
-        });
-
-        let ticket = self.process_manager.register_query(
-            query_ctx.current_catalog().to_string(),
+        let slow_query_timer = self.slow_query_timer(query_statement, &query_ctx);
+        let ticket = self.register_query(
+            &query_ctx,
             vec![query_ctx.current_schema()],
             raw_query,
-            query_ctx.conn_info().to_string(),
-            Some(query_ctx.process_id()),
             slow_query_timer,
         );
 
@@ -6002,6 +5970,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_promql_slow_query() -> TestResult<()> {
+        let mut instance = metric_instance(None).await?;
+        let recorder = Arc::new(RecordingSlowQueryEventRecorder::default());
+        instance.slow_query_recorder = recorder.clone();
+        instance.slow_query_options.sample_ratio = 1.0;
+        instance.slow_query_options.record_type = SlowQueriesRecordType::SystemTable;
+        instance.slow_query_options.threshold = Duration::ZERO;
+
+        for enabled in [true, false] {
+            instance.slow_query_options.enable = enabled;
+            promql_rows(&instance, &metric_range_query("cpu"), test_query_ctx(1)).await?;
+
+            let queries = std::mem::take(&mut *recorder.queries.lock().unwrap());
+            let expected = if enabled {
+                vec!["[cpu] @ [1970-01-01T10:00:00+00:00, 1970-01-01T10:59:00+00:00, 1m, 1m]"]
+            } else {
+                vec![]
+            };
+            assert_eq!(queries, expected, "enabled={enabled}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_insert_select_slow_query() -> TestResult<()> {
         let mut instance =
             test_instance_with_tables(test_table(1024, "source")?, test_table(1025, "target")?)
@@ -6182,6 +6174,97 @@ mod tests {
             !process_list.contains(insert_sql),
             "process list still contains killed insert:\n{process_list}"
         );
+
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_insert_select_timeout_depends_on_channel() -> TestResult<()> {
+        let insert_sql = "INSERT INTO target SELECT * FROM source";
+        for prepared in [false, true] {
+            for channel in [Channel::Postgres, Channel::Mysql] {
+                let (source_polled_tx, source_polled_rx) = oneshot::channel();
+                let instance = Arc::new(
+                    test_instance_with_tables(
+                        pending_table(1024, "source", source_polled_tx)?,
+                        test_table(1025, "target")?,
+                    )
+                    .await?,
+                );
+                let query_ctx = Arc::new(
+                    QueryContextBuilder::default()
+                        .channel(channel)
+                        .conn_info(ConnInfo::new(None, channel))
+                        .process_id(4242)
+                        .build(),
+                );
+                query_ctx.set_query_timeout(Duration::from_millis(100));
+
+                let mut insert_task = tokio::spawn({
+                    let instance = instance.clone();
+                    async move {
+                        if !prepared {
+                            return execute_one_sql(&instance, insert_sql, query_ctx).await;
+                        }
+                        let stmt = parse_one_sql(insert_sql);
+                        let described = instance
+                            .do_describe_inner(stmt.clone(), query_ctx.clone())
+                            .await
+                            .context(ExecuteSqlSnafu { sql: insert_sql })?
+                            .unwrap();
+                        instance
+                            .do_exec_plan_inner(described.logical_plan, Some(stmt), query_ctx)
+                            .await
+                            .context(ExecuteSqlSnafu { sql: insert_sql })
+                    }
+                });
+                // MySQL enforces the session timeout on read-only statements only. Postgres may time
+                // out before the source is polled, so only MySQL waits for the scan to start.
+                if channel == Channel::Mysql {
+                    tokio::time::timeout(Duration::from_secs(5), source_polled_rx)
+                        .await
+                        .context(SourcePollTimeoutSnafu)?
+                        .context(SourcePollChannelClosedSnafu)?;
+                    assert!(
+                        tokio::time::timeout(Duration::from_millis(300), &mut insert_task)
+                            .await
+                            .is_err(),
+                        "prepared={prepared}: MySQL insert-select must not time out"
+                    );
+                    let output =
+                        execute_one_sql(&instance, "KILL QUERY 4242", test_query_ctx(43)).await?;
+                    assert!(matches!(output.data, OutputData::AffectedRows(1)));
+                }
+
+                let insert_result = tokio::time::timeout(Duration::from_secs(5), insert_task)
+                    .await
+                    .context(InsertTaskTimeoutSnafu)?
+                    .context(InsertTaskPanicSnafu)?;
+                let err = match insert_result {
+                    Ok(_) => return InsertSelectNotCancelledSnafu.fail(),
+                    Err(TestError::ExecuteSql { source, .. }) => source,
+                    Err(err) => return Err(err),
+                };
+                match channel {
+                    Channel::Postgres => assert!(
+                        matches!(err, Error::StatementTimeout { .. }),
+                        "prepared={prepared}: {err:?}"
+                    ),
+                    _ => assert!(
+                        matches!(err, Error::Cancelled { .. }),
+                        "prepared={prepared}: {err:?}"
+                    ),
+                }
+
+                let output =
+                    execute_one_sql(&instance, "SHOW PROCESSLIST", test_query_ctx(43)).await?;
+                let process_list = output.data.pretty_print().await;
+                assert!(
+                    !process_list.contains(insert_sql),
+                    "prepared={prepared}, channel={channel:?}: insert still listed:\n{process_list}"
+                );
+            }
+        }
 
         Ok(())
     }
