@@ -902,9 +902,12 @@ impl InstantRuntime {
     }
 
     /// Pushes the selected `row` at grid `position`. A selection of samples drops a row whose
-    /// fields are all empty; matrix rows keep it as a row of nulls.
+    /// fields are all empty; stored rows and matrix rows keep it as a row of nulls.
     fn push_row(&mut self, position: usize, row: &[Option<GridSample>]) -> Result<()> {
-        if self.selection.value == InstantValue::MatrixRows {
+        if matches!(
+            self.selection.value,
+            InstantValue::Row | InstantValue::MatrixRows
+        ) {
             self.output.push_stored_row(position, row)
         } else {
             self.output.push_samples(position, row)
@@ -915,9 +918,10 @@ impl InstantRuntime {
     fn output_metric(&self, metric: &SeriesLabels) -> Result<SeriesLabels> {
         match self.selection.value {
             InstantValue::Timestamp => drop_metric_name(metric),
-            InstantValue::Sample | InstantValue::MatrixRows | InstantValue::InfoTimestamp => {
-                Ok(metric.clone())
-            }
+            InstantValue::Sample
+            | InstantValue::Row
+            | InstantValue::MatrixRows
+            | InstantValue::InfoTimestamp => Ok(metric.clone()),
         }
     }
 
@@ -937,7 +941,7 @@ impl InstantRuntime {
             InstantValue::InfoTimestamp => {
                 info_sample_times(&self.answer, metric, time, fields, indices, timestamps)?
             }
-            InstantValue::Sample | InstantValue::MatrixRows => {
+            InstantValue::Sample | InstantValue::Row | InstantValue::MatrixRows => {
                 return Err(DataFusionError::Internal(
                     "an instant selection of samples has no sample times to project".to_string(),
                 ));

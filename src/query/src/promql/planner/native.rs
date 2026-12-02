@@ -1411,8 +1411,14 @@ impl PromPlanner {
             }
             Err(e) => return Err(e).context(DataFusionPlanningSnafu),
         };
+        // A range selector root drops rows stale in any field, so it does not also become stored
+        // rows. Rows answer the statement; a frame is a binary operand and keeps reading samples.
         if sample_window.is_some() {
             compiled.tree = matrix_rows(&compiled.tree).context(DataFusionPlanningSnafu)?;
+        } else if format == FusedOutputFormat::PlainRows
+            && let Some(tree) = stored_rows(&compiled.tree).context(DataFusionPlanningSnafu)?
+        {
+            compiled.tree = tree;
         }
         if compiled.inputs.len() != prepared.len() {
             return Err(DataFusionError::Internal(
@@ -2193,6 +2199,23 @@ fn epoch_millis(millis: i64) -> Option<SystemTime> {
     } else {
         UNIX_EPOCH.checked_add(Duration::from_millis(millis as u64))
     }
+}
+
+/// `tree` with its root instant selection reporting the selected rows as stored, `None` when the
+/// root is not a selection of samples. The existing planner answers a selected row whose fields
+/// are all null with that row; a selection of samples drops it.
+fn stored_rows(tree: &NativeTree) -> std::result::Result<Option<NativeTree>, DataFusionError> {
+    if !matches!(
+        &tree.root().expr,
+        NativeExpr::Instant { op, .. } if op.value == InstantValue::Sample
+    ) {
+        return Ok(None);
+    }
+    let mut root = tree.root().clone();
+    if let NativeExpr::Instant { op, .. } = &mut root.expr {
+        op.value = InstantValue::Row;
+    }
+    NativeTree::try_new(root).map(Some)
 }
 
 /// `tree`, a range selector root's instant selection, reporting the window's rows as the existing

@@ -76,9 +76,10 @@ pub fn fused_output_tags(node: &NativeNode, source_tags: &[Vec<String>]) -> Opti
             let tags = fused_output_tags(input, source_tags)?;
             Some(match op.value {
                 InstantValue::Timestamp => without_metadata_labels(tags),
-                InstantValue::Sample | InstantValue::MatrixRows | InstantValue::InfoTimestamp => {
-                    tags
-                }
+                InstantValue::Sample
+                | InstantValue::Row
+                | InstantValue::MatrixRows
+                | InstantValue::InfoTimestamp => tags,
             })
         }
         NativeExpr::Window { input, op } => {
@@ -506,7 +507,9 @@ impl NativeNode {
                     .or(Some(inner))
             }
             NativeExpr::Instant { input, op } => match op.value {
-                InstantValue::Sample | InstantValue::MatrixRows => kind_of(input),
+                InstantValue::Sample | InstantValue::Row | InstantValue::MatrixRows => {
+                    kind_of(input)
+                }
                 InstantValue::Timestamp | InstantValue::InfoTimestamp => Some(FieldKind::Float),
             },
             NativeExpr::Map { input, op } => {
@@ -695,16 +698,20 @@ pub enum InstantValue {
     /// The info series `info()` reads: the sample's own time in milliseconds, under all of its
     /// labels, as Prometheus' `evalSeries` records it for `info`.
     InfoTimestamp,
+    /// The selected row as stored: its samples, or a row of nulls where every field is null. A
+    /// selector at the statement root reports its rows this way, as the existing planner does.
+    Row,
     /// A range selector root's window, as the existing planner reports it: a row of nulls where
     /// every field is null is kept, and a row with a stale marker in any field is dropped
-    /// (`SeriesNormalize`). [`InstantValue::Sample`] reads the marker from the first field only.
+    /// (`SeriesNormalize`). [`InstantValue::Sample`] and [`InstantValue::Row`] read the marker
+    /// from the first field only.
     MatrixRows,
 }
 
 impl InstantValue {
     /// Whether the selection reports the selected samples rather than their times.
     pub fn reports_samples(self) -> bool {
-        matches!(self, Self::Sample | Self::MatrixRows)
+        matches!(self, Self::Sample | Self::Row | Self::MatrixRows)
     }
 }
 
