@@ -65,6 +65,7 @@ use crate::read::scan_util::PartitionMetrics;
 use crate::read::seq_scan::SeqScan;
 use crate::read::series_scan::{RawScanPreparation, raw};
 use crate::read::stream::ScanBatch;
+use crate::region::options::MergeMode;
 use crate::series_index::format::{
     self, FormatReader, MergeSamples, SamplesBatch, SamplesFormatReader, SamplesReadRequest,
     SeriesReadRequest,
