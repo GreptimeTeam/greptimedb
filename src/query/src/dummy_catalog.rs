@@ -192,12 +192,23 @@ impl TableProvider for DummyTableProvider {
             .await
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
 
-        if request.snapshot_on_scan
-            && let Some(query_ctx) = &self.query_ctx
-            && let Some(snapshot_sequence) = scanner.snapshot_sequence()
-        {
-            bind_snapshot_bound_region_seq(query_ctx, self.region_id, snapshot_sequence)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        if let Some(query_ctx) = &self.query_ctx {
+            if request.snapshot_on_scan
+                && let Some(snapshot_sequence) = scanner.snapshot_sequence()
+            {
+                bind_snapshot_bound_region_seq(query_ctx, self.region_id, snapshot_sequence)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            }
+            // The files this region had visible when the scan opened it: a read of another
+            // region's file carries that region's row numbers, so a caller that has to bound the
+            // rows of this region needs to know whose numbers its files may hold. Independent of
+            // `snapshot_on_scan`: a read at a bound the caller supplied still saw a file list.
+            if let Some(creators) = scanner
+                .snapshot_identity()
+                .and_then(|identity| identity.visible_foreign_file_creators)
+            {
+                query_ctx.bind_scan_visible_file_creators(self.region_id.as_u64(), creators);
+            }
         }
 
         let query_memory_tracker = self.engine.query_memory_tracker();

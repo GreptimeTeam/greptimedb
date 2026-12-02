@@ -89,6 +89,21 @@ pub fn generate_remote_query_id_value() -> QueryId {
     QueryId::new()
 }
 
+/// The creators of the files one query's scans saw visible when they opened one region.
+///
+/// A region states the file list of the version its scan pinned (`ScanSnapshotIdentity` in
+/// `store-api`, which this crate does not depend on); this crate only records what the scans of
+/// one query said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScanVisibleFileCreators {
+    /// The stated set, sorted and deduplicated, never containing the region itself. It may be
+    /// empty, which states "no file of another region was visible" - a positive answer.
+    Stated(Vec<u64>),
+    /// The query's scans saw two different sets, so the query states none: either set would leave
+    /// out files another scan held.
+    Conflicting,
+}
+
 #[derive(Debug, Builder, Clone)]
 #[builder(pattern = "owned")]
 #[builder(build_fn(skip))]
@@ -97,6 +112,12 @@ pub struct QueryContext {
     /// mapping of RegionId to SequenceNumber, for snapshot read, meaning that the read should only
     /// container data that was committed before(and include) the given sequence number
     snapshot_seqs: Arc<RwLock<HashMap<u64, u64>>>,
+    /// Mappings of the RegionId to the creators of the files its scans saw visible when they
+    /// opened it. Process-local: it describes what this process's scans stated, so it is never
+    /// transported and never accepted from a wire context. A region is absent until a scan states
+    /// a set.
+    #[builder(default)]
+    scan_visible_file_creators: Arc<RwLock<HashMap<u64, ScanVisibleFileCreators>>>,
     /// Mappings of the RegionId to the minimal sequence of SST file to scan.
     sst_min_sequences: Arc<RwLock<HashMap<u64, u64>>>,
     // we use Arc<RwLock>> for modifiable fields
@@ -802,6 +823,37 @@ impl QueryContext {
             .insert(region_id, sequence);
     }
 
+    /// Records the creators of the files a scan of `region_id` saw visible when it opened the
+    /// region. `creators` is sorted and deduplicated and must not contain the region itself.
+    ///
+    /// A region's first statement stands. A later scan that saw another set marks it
+    /// [`ScanVisibleFileCreators::Conflicting`]: the query then states none, because a set that
+    /// omits files another scan held would hide the regions those files' rows come from.
+    pub fn bind_scan_visible_file_creators(&self, region_id: u64, creators: Vec<u64>) {
+        let stated = ScanVisibleFileCreators::Stated(creators);
+        let mut sets = self.scan_visible_file_creators.write().unwrap();
+        match sets.get(&region_id) {
+            Some(existing) if *existing == stated => {}
+            Some(_) => {
+                sets.insert(region_id, ScanVisibleFileCreators::Conflicting);
+            }
+            None => {
+                sets.insert(region_id, stated);
+            }
+        }
+    }
+
+    /// The creators of the files the query's scans of `region_id` saw visible when they opened it,
+    /// or `None` when no scan stated a set. A caller must report "unknown" for such a region
+    /// rather than assume it holds no file of another region.
+    pub fn scan_visible_file_creators(&self, region_id: u64) -> Option<ScanVisibleFileCreators> {
+        self.scan_visible_file_creators
+            .read()
+            .unwrap()
+            .get(&region_id)
+            .cloned()
+    }
+
     /// Returns `true` if the session can cast strings to numbers in MySQL style.
     pub fn auto_string_to_numeric(&self) -> bool {
         matches!(self.channel, Channel::Mysql)
@@ -846,6 +898,7 @@ impl QueryContextBuilder {
                 .current_catalog
                 .unwrap_or_else(|| DEFAULT_CATALOG_NAME.to_string()),
             snapshot_seqs: self.snapshot_seqs.unwrap_or_default(),
+            scan_visible_file_creators: self.scan_visible_file_creators.unwrap_or_default(),
             sst_min_sequences: self.sst_min_sequences.unwrap_or_default(),
             mutable_session_data: self.mutable_session_data.unwrap_or_default(),
             mutable_query_context_data: self.mutable_query_context_data.unwrap_or_default(),

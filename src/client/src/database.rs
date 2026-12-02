@@ -190,6 +190,11 @@ impl OutputMetrics {
     /// Statements about the same slice are merged: equal proofs converge, and a differing proof
     /// is a conflict that degrades the slice to unproved. Nothing takes the `min`/`max` of two
     /// proofs.
+    ///
+    /// Each entry also carries `visible_foreign_file_creators`: the creators of the files the
+    /// region had visible when the read opened it, i.e. the other regions whose rows its files may
+    /// hold. Two statements that named different sets saw different file lists, so that merged
+    /// entry names none.
     pub fn region_watermark_entries(&self) -> Option<Vec<RegionWatermarkEntry>> {
         let mut slices = BTreeMap::<(u64, Option<String>), RegionWatermarkEntry>::new();
         for entry in self.get()?.region_watermarks {
@@ -197,6 +202,10 @@ impl OutputMetrics {
                 Entry::Occupied(mut occupied) => {
                     let merged = occupied.get_mut();
                     merged.watermark = merge_watermark_proof(merged.watermark, entry.watermark);
+                    merged.visible_foreign_file_creators = merge_visible_file_creators(
+                        merged.visible_foreign_file_creators.take(),
+                        entry.visible_foreign_file_creators,
+                    );
                 }
                 Entry::Vacant(vacant) => {
                     vacant.insert(entry);
@@ -297,6 +306,27 @@ impl OutputWithMetrics {
 /// Equal proofs converge; anything else is a slice whose bound is not provable, so the result is
 /// `None`. Not `min`/`max`: taking either would advance a cursor past a sequence one of the
 /// statements never proved.
+/// Merges two statements about the files the same `(region, partition expression)` slice had
+/// visible when it was opened.
+///
+/// A statement that names no set adds no information and leaves a named set in place. Two
+/// statements that name different sets describe file lists that were not the same, so the merged
+/// answer is unknown rather than either of them: taking one would hide the regions whose rows the
+/// other set's files hold.
+fn merge_visible_file_creators(
+    current: Option<Vec<u64>>,
+    incoming: Option<Vec<u64>>,
+) -> Option<Vec<u64>> {
+    let Some(incoming) = incoming else {
+        return current;
+    };
+    match current {
+        None => Some(incoming),
+        Some(current) if current == incoming => Some(current),
+        Some(_) => None,
+    }
+}
+
 fn merge_watermark_proof(current: Option<u64>, incoming: Option<u64>) -> Option<u64> {
     match (current, incoming) {
         (Some(current), Some(incoming)) if current == incoming => Some(current),
@@ -1193,6 +1223,7 @@ mod tests {
                 region_id: 7,
                 partition_expr: None,
                 watermark: Some(seq),
+                visible_foreign_file_creators: None,
             }],
             ..Default::default()
         })
@@ -1425,6 +1456,7 @@ mod tests {
                     region_id: 7,
                     partition_expr: None,
                     watermark: Some(42),
+                    visible_foreign_file_creators: Some(vec![9]),
                 }],
                 ..Default::default()
             },
@@ -1767,6 +1799,60 @@ mod tests {
         assert_eq!(
             metrics.region_watermark_map(),
             Some(std::collections::HashMap::new())
+        );
+    }
+
+    #[test]
+    fn test_region_watermark_entries_merge_visible_file_creators_conservatively() {
+        let metrics = OutputMetrics::default();
+        metrics.update(Some(RecordBatchMetrics {
+            region_watermarks: vec![
+                RegionWatermarkEntry {
+                    region_id: 1,
+                    partition_expr: None,
+                    watermark: Some(5),
+                    visible_foreign_file_creators: Some(vec![7]),
+                },
+                // The same slice stated again with another file list: neither set describes it.
+                RegionWatermarkEntry {
+                    region_id: 1,
+                    partition_expr: None,
+                    watermark: Some(5),
+                    visible_foreign_file_creators: Some(vec![8]),
+                },
+                // A statement that names no set adds nothing to one that does.
+                RegionWatermarkEntry {
+                    region_id: 2,
+                    partition_expr: None,
+                    watermark: Some(5),
+                    visible_foreign_file_creators: Some(vec![9]),
+                },
+                RegionWatermarkEntry {
+                    region_id: 2,
+                    partition_expr: None,
+                    watermark: Some(5),
+                    visible_foreign_file_creators: None,
+                },
+            ],
+            ..Default::default()
+        }));
+
+        assert_eq!(
+            metrics.region_watermark_entries().unwrap(),
+            vec![
+                RegionWatermarkEntry {
+                    region_id: 1,
+                    partition_expr: None,
+                    watermark: Some(5),
+                    visible_foreign_file_creators: None,
+                },
+                RegionWatermarkEntry {
+                    region_id: 2,
+                    partition_expr: None,
+                    watermark: Some(5),
+                    visible_foreign_file_creators: Some(vec![9]),
+                },
+            ]
         );
     }
 }

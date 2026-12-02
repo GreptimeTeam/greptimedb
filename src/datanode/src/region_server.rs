@@ -75,6 +75,7 @@ use servers::grpc::flight::{
 use servers::grpc::region_server::RegionServerHandler;
 use session::context::{
     FLIGHT_METRICS_HEARTBEAT_INTERVAL, QueryContext, QueryContextBuilder, QueryContextRef,
+    ScanVisibleFileCreators,
 };
 use snafu::{IntoError, OptionExt, ResultExt, ensure};
 use store_api::logstore::EntryId;
@@ -1073,13 +1074,29 @@ fn wrap_flow_region_watermark_stream(
     region_id: RegionId,
     query_ctx: &QueryContextRef,
 ) -> SendableRecordBatchStream {
-    if should_collect_region_watermark_from_extensions(&query_ctx.extensions())
-        && let Some(seq) = query_ctx.get_snapshot(region_id.as_u64())
-    {
-        Box::pin(RegionWatermarkStream::new(stream, region_id, seq)) as SendableRecordBatchStream
-    } else {
-        stream
+    if !should_collect_region_watermark_from_extensions(&query_ctx.extensions()) {
+        return stream;
     }
+    let Some(seq) = query_ctx.get_snapshot(region_id.as_u64()) else {
+        return stream;
+    };
+
+    // The file list the scan started from is a separate statement from the sequence bound: it
+    // says which other regions' rows sat in this region when it was opened, not what this read
+    // proved. The scan states it from the same version it read `seq` from, so the two describe one
+    // snapshot. A scan that stated no set - or two different ones among this query's scans -
+    // leaves the entry saying nothing, which a caller must read as unknown, not as "no file".
+    let visible_foreign_file_creators =
+        match query_ctx.scan_visible_file_creators(region_id.as_u64()) {
+            Some(ScanVisibleFileCreators::Stated(creators)) => Some(creators),
+            Some(ScanVisibleFileCreators::Conflicting) | None => None,
+        };
+    Box::pin(RegionWatermarkStream::new(
+        stream,
+        region_id,
+        seq,
+        visible_foreign_file_creators,
+    )) as SendableRecordBatchStream
 }
 
 /// Wraps a region read stream so terminal metrics can carry the scan-open watermark.
@@ -1087,15 +1104,27 @@ struct RegionWatermarkStream {
     stream: SendableRecordBatchStream,
     region_id: u64,
     snapshot_seq: u64,
+    /// The creators of the files the region had visible when this read opened it, or `None` when
+    /// this query's scans could not state them.
+    ///
+    /// Read from the same version as `snapshot_seq`, in memory, before any pruning: a creator
+    /// whose rows this read pruned away is still part of what the region holds.
+    visible_foreign_file_creators: Option<Vec<u64>>,
     finished: bool,
 }
 
 impl RegionWatermarkStream {
-    fn new(stream: SendableRecordBatchStream, region_id: RegionId, snapshot_seq: u64) -> Self {
+    fn new(
+        stream: SendableRecordBatchStream,
+        region_id: RegionId,
+        snapshot_seq: u64,
+        visible_foreign_file_creators: Option<Vec<u64>>,
+    ) -> Self {
         Self {
             stream,
             region_id: region_id.as_u64(),
             snapshot_seq,
+            visible_foreign_file_creators,
             finished: false,
         }
     }
@@ -1116,7 +1145,7 @@ impl RegionWatermarkStream {
                 // This stream proves a region-wide sequence bound, not a partition expression.
                 partition_expr: None,
                 watermark: Some(self.snapshot_seq),
-                // It says nothing about which files the region had visible.
+                visible_foreign_file_creators: self.visible_foreign_file_creators.clone(),
             });
         metrics
     }
@@ -2629,7 +2658,8 @@ mod tests {
             .as_stream();
 
         let region_id = RegionId::new(42, 7);
-        let wrapped = RegionWatermarkStream::new(stream, region_id, 99);
+        // A region holding one file another region created states the set that read saw.
+        let wrapped = RegionWatermarkStream::new(stream, region_id, 99, Some(vec![7]));
         let mut pinned = Box::pin(wrapped);
 
         assert!(pinned.as_ref().get_ref().metrics().is_none());
@@ -2642,6 +2672,7 @@ mod tests {
                 region_id: region_id.as_u64(),
                 partition_expr: None,
                 watermark: Some(99),
+                visible_foreign_file_creators: Some(vec![7]),
             }]
         );
     }
@@ -2660,12 +2691,13 @@ mod tests {
             .as_stream();
 
         let region_id = RegionId::new(42, 7);
-        let wrapped = RegionWatermarkStream::new(stream, region_id, 99);
+        let wrapped = RegionWatermarkStream::new(stream, region_id, 99, Some(vec![7]));
         let metrics = RecordBatchMetrics {
             region_watermarks: vec![RegionWatermarkEntry {
                 region_id: region_id.as_u64(),
                 partition_expr: None,
                 watermark: None,
+                visible_foreign_file_creators: None,
             }],
             ..Default::default()
         };
@@ -2677,6 +2709,7 @@ mod tests {
                 region_id: region_id.as_u64(),
                 partition_expr: None,
                 watermark: None,
+                visible_foreign_file_creators: None,
             }]
         );
     }
@@ -2706,6 +2739,73 @@ mod tests {
                 region_id: region_id.as_u64(),
                 partition_expr: None,
                 watermark: Some(99),
+                // No scan stated a file list for this region, which is unknown rather than
+                // "holds no foreign file".
+                visible_foreign_file_creators: None,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_wrap_flow_region_watermark_stream_states_the_visible_file_creators() {
+        let region_id = RegionId::new(42, 7);
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .extensions(HashMap::from([(
+                    FLOW_RETURN_REGION_SEQ.to_string(),
+                    "true".to_string(),
+                )]))
+                .build(),
+        );
+        query_ctx.set_snapshot(region_id.as_u64(), 99);
+        query_ctx.bind_scan_visible_file_creators(region_id.as_u64(), vec![3, 5]);
+
+        let wrapped =
+            wrap_flow_region_watermark_stream(single_value_stream(), region_id, &query_ctx);
+        let mut pinned = Box::pin(wrapped);
+        while pinned.next().await.is_some() {}
+
+        let metrics = pinned.as_ref().get_ref().metrics().unwrap();
+        assert_eq!(
+            metrics.region_watermarks,
+            vec![RegionWatermarkEntry {
+                region_id: region_id.as_u64(),
+                partition_expr: None,
+                watermark: Some(99),
+                visible_foreign_file_creators: Some(vec![3, 5]),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_wrap_flow_region_watermark_stream_states_nothing_for_conflicting_creators() {
+        let region_id = RegionId::new(42, 7);
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .extensions(HashMap::from([(
+                    FLOW_RETURN_REGION_SEQ.to_string(),
+                    "true".to_string(),
+                )]))
+                .build(),
+        );
+        query_ctx.set_snapshot(region_id.as_u64(), 99);
+        query_ctx.bind_scan_visible_file_creators(region_id.as_u64(), vec![3]);
+        query_ctx.bind_scan_visible_file_creators(region_id.as_u64(), vec![5]);
+
+        let wrapped =
+            wrap_flow_region_watermark_stream(single_value_stream(), region_id, &query_ctx);
+        let mut pinned = Box::pin(wrapped);
+        while pinned.next().await.is_some() {}
+
+        let metrics = pinned.as_ref().get_ref().metrics().unwrap();
+        assert_eq!(
+            metrics.region_watermarks,
+            vec![RegionWatermarkEntry {
+                region_id: region_id.as_u64(),
+                partition_expr: None,
+                watermark: Some(99),
+                // Neither set describes the file list the region was read under.
+                visible_foreign_file_creators: None,
             }]
         );
     }

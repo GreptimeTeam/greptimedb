@@ -1055,6 +1055,9 @@ mod test {
                 region_id: expected_watermark.0,
                 partition_expr: None,
                 watermark: Some(expected_watermark.1),
+                // The region held no file of another region: a positive "nothing foreign", not
+                // an unknown file list.
+                visible_foreign_file_creators: Some(Vec::new()),
             }]
         );
 

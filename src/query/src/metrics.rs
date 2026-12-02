@@ -17,7 +17,9 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use common_recordbatch::adapter::{RecordBatchMetrics, RegionWatermarkEntry};
+use common_recordbatch::adapter::{
+    ObservedPartitionExpr, RecordBatchMetrics, RegionWatermarkEntry,
+};
 use common_recordbatch::{OrderOption, RecordBatch, RecordBatchStream, SendableRecordBatchStream};
 use common_telemetry::warn;
 use datafusion::physical_plan::ExecutionPlan;
@@ -27,6 +29,7 @@ use futures_util::ready;
 use lazy_static::lazy_static;
 use prometheus::*;
 use session::context::QueryContextRef;
+use table::table::scan::RegionScanExec;
 
 use crate::dist_plan::MergeScanExec;
 use crate::error::Result;
@@ -52,11 +55,37 @@ enum MergeState {
 /// `None` being the region's complete value domain.
 type WatermarkKey = (u64, Option<String>);
 
-/// One slice's merged state: the proof of its sequence bound.
+/// One slice's merged state.
+///
+/// Two independent statements live here, because the entry states both about one region: the proof
+/// of the slice's sequence bound, and the creators of the files the region had visible when it was
+/// opened ([`RegionWatermarkEntry::visible_foreign_file_creators`]).
 #[derive(Default)]
 struct MergedWatermarkSlice {
     /// Proof state of the slice's bound; `None` until a report states one.
     proof: Option<MergeState>,
+    /// The creators of the files the region had visible when it opened the slice, or `None` when
+    /// no report stated them or two reports stated different sets (then the merged answer is
+    /// unknown, never one of them).
+    visible_foreign_file_creators: Option<Vec<u64>>,
+}
+
+impl MergedWatermarkSlice {
+    /// Merges one statement about the creators visible at open.
+    ///
+    /// A report that states nothing adds no information, so it leaves a stated set in place. Two
+    /// reports that state different sets describe file lists that were not the same, so the
+    /// merged answer is unknown rather than either set.
+    fn merge_visible_foreign_file_creators(&mut self, incoming: Option<Vec<u64>>) {
+        let Some(incoming) = incoming else {
+            return;
+        };
+        match &self.visible_foreign_file_creators {
+            None => self.visible_foreign_file_creators = Some(incoming),
+            Some(current) if *current == incoming => {}
+            Some(_) => self.visible_foreign_file_creators = None,
+        }
+    }
 }
 
 lazy_static! {
@@ -256,6 +285,15 @@ impl RecordBatchStream for RegionWatermarkMetricsStream {
         if !region_watermarks.is_empty() {
             metrics.region_watermarks = region_watermarks;
         }
+        // Which `(region, partition expression)` pairs the regions actually read travel with the
+        // same result: the owner of a `(region, slice)` cursor splits and advances its entries by
+        // exactly what this round observed.
+        metrics.observed_slices = collect_observed_slices(self.plan.clone(), &metrics);
+        // Which other regions' files the regions delivered rows from. A caller that must not count
+        // a row above its creator's proved watermark cannot recover this from the watermarks: they
+        // say what was proved, not what was read.
+        metrics.foreign_file_row_creators =
+            collect_foreign_file_row_creators(self.plan.clone(), &metrics);
         Some(metrics)
     }
 }
@@ -296,15 +334,22 @@ pub fn maybe_attach_region_watermark_metrics(
 pub fn terminal_recordbatch_metrics_from_plan(
     plan: Arc<dyn ExecutionPlan>,
 ) -> Option<RecordBatchMetrics> {
-    let region_watermarks = collect_region_watermarks(plan);
+    let region_watermarks = collect_region_watermarks(plan.clone());
+    // The facts this build adds travel with the same answer, but do not create one: a result that
+    // reports no watermark keeps reporting no metrics at all, which is the boundary every caller
+    // of this function already reads.
     if region_watermarks.is_empty() {
-        None
-    } else {
-        Some(RecordBatchMetrics {
-            region_watermarks,
-            ..Default::default()
-        })
+        return None;
     }
+    let own = RecordBatchMetrics::default();
+    let observed_slices = collect_observed_slices(plan.clone(), &own);
+    let foreign_file_row_creators = collect_foreign_file_row_creators(plan, &own);
+    Some(RecordBatchMetrics {
+        region_watermarks,
+        observed_slices,
+        foreign_file_row_creators,
+        ..Default::default()
+    })
 }
 
 /// Collects terminal record-batch metrics from `plan` only when requested.
@@ -342,6 +387,122 @@ fn collect_region_watermarks(plan: Arc<dyn ExecutionPlan>) -> Vec<RegionWatermar
     finalize_region_watermarks(merged)
 }
 
+/// Collects the `(region, partition expression)` pairs the plan's region scans read.
+///
+/// `own` carries the slices of the stream that already reported them (a local region scan
+/// in standalone mode), and every merge-scan sub-stage contributes the slices of its own
+/// regions. A slice reported by two branches is one slice, because it states what was read,
+/// not how often.
+fn collect_observed_slices(
+    plan: Arc<dyn ExecutionPlan>,
+    own: &RecordBatchMetrics,
+) -> Vec<ObservedPartitionExpr> {
+    let mut merged = BTreeSet::new();
+    merged.extend(own.observed_slices.iter().cloned());
+
+    let mut stack = vec![plan];
+    while let Some(plan) = stack.pop() {
+        if let Some(merge_scan) = plan.downcast_ref::<MergeScanExec>()
+            && !merge_scan.is_flow_sink_scan()
+        {
+            for metrics in merge_scan.sub_stage_metrics() {
+                merged.extend(metrics.observed_slices);
+            }
+        }
+        stack.extend(plan.children().into_iter().cloned());
+    }
+
+    merged.into_iter().collect()
+}
+
+/// Collects the creator regions of the adopted files the plan's region scans delivered rows
+/// from (`RecordBatchMetrics::foreign_file_row_creators`).
+///
+/// The answer is `Some` only when **every** region scan that could have read a file stated
+/// what it delivered, and the region set is then the union of their answers. A scan that
+/// reported nothing - a build that predates the field, a region whose metrics never arrived,
+/// or a plan node that never ended its stream - latches the whole answer to `None`, because an
+/// answer covering part of the read must not claim that nothing came from another region.
+/// `Some(vec![])` is an affirmative "delivered none" and survives the merge as the empty set.
+fn collect_foreign_file_row_creators(
+    plan: Arc<dyn ExecutionPlan>,
+    own: &RecordBatchMetrics,
+) -> Option<Vec<u64>> {
+    // `own` contributes when it states an answer, and is otherwise the absence of one this
+    // function cannot interpret: the stream of a distributed plan reports plan-level metrics
+    // and never a region's read, so its silence is not a scan that failed to report. A stream
+    // that *is* a region scan has a merge scan in the plan only when the plan reads a table,
+    // and then that region answers through the merge scan's sub-stage metrics.
+    let mut merged = BTreeSet::new();
+    let mut conclusive = false;
+    let mut unknown = false;
+    if let Some(creators) = own.foreign_file_row_creators.as_deref() {
+        conclusive = true;
+        merged.extend(creators.iter().copied());
+    }
+
+    let mut stack = vec![plan];
+    while let Some(plan) = stack.pop() {
+        // A region scan keeps the answer its partition streams stated when they ended, which
+        // is the only source of it once the stream of a plan that ran in this process is
+        // rebuilt from the plan's figures. Its silence is a scan that did not report, so it
+        // latches the answer unknown.
+        if let Some(region_scan) = plan.downcast_ref::<RegionScanExec>() {
+            let creators = region_scan.foreign_file_row_creators();
+            merge_foreign_file_row_creators(
+                creators.as_deref(),
+                &mut merged,
+                &mut conclusive,
+                &mut unknown,
+            );
+        }
+        if let Some(merge_scan) = plan.downcast_ref::<MergeScanExec>()
+            && !merge_scan.is_flow_sink_scan()
+        {
+            let sub_stage_metrics = merge_scan.sub_stage_metrics();
+            // A region without sub-stage metrics never reported, so the read over it is
+            // unknown even when every other region stated its answer.
+            if sub_stage_metrics.len() != merge_scan.regions().len() {
+                unknown = true;
+            }
+            for metrics in sub_stage_metrics {
+                merge_foreign_file_row_creators(
+                    metrics.foreign_file_row_creators.as_deref(),
+                    &mut merged,
+                    &mut conclusive,
+                    &mut unknown,
+                );
+            }
+        }
+        stack.extend(plan.children().into_iter().cloned());
+    }
+
+    if unknown || !conclusive {
+        None
+    } else {
+        Some(merged.into_iter().collect())
+    }
+}
+
+/// Merges one scan's answer into the plan-wide one.
+///
+/// `Some` is an answer (it accumulates and makes the merged result conclusive); `None` is the
+/// absence of one and latches the merged result to unknown.
+fn merge_foreign_file_row_creators(
+    creators: Option<&[u64]>,
+    merged: &mut BTreeSet<u64>,
+    conclusive: &mut bool,
+    unknown: &mut bool,
+) {
+    match creators {
+        Some(creators) => {
+            *conclusive = true;
+            merged.extend(creators.iter().copied());
+        }
+        None => *unknown = true,
+    }
+}
+
 /// Merge a batch of watermark entries into the global merged state.
 ///
 /// Entries are merged per `(region, partition expression)`: an entry about one expression slice
@@ -373,8 +534,10 @@ fn merge_region_watermark_entries(
             region_id,
             partition_expr,
             watermark,
+            visible_foreign_file_creators,
         } = entry;
         let slice = merged.entry((region_id, partition_expr)).or_default();
+        slice.merge_visible_foreign_file_creators(visible_foreign_file_creators);
         match &mut slice.proof {
             None => {
                 slice.proof = Some(match watermark {
@@ -440,6 +603,8 @@ fn merge_merge_scan_region_watermarks(
                 region_id,
                 partition_expr: None,
                 watermark: None,
+                // This branch exists to veto a proof, not to state a file list.
+                visible_foreign_file_creators: None,
             }),
     );
 }
@@ -464,6 +629,7 @@ fn finalize_region_watermarks(
                     }
                 },
                 partition_expr,
+                visible_foreign_file_creators: slice.visible_foreign_file_creators,
             },
         )
         .collect()
@@ -537,6 +703,7 @@ mod tests {
                     region_id: *region_id,
                     partition_expr: None,
                     watermark: *watermark,
+                    visible_foreign_file_creators: None,
                 })
                 .collect(),
             ..Default::default()
@@ -601,8 +768,123 @@ mod tests {
                 region_id: RegionId::new(43, 0).as_u64(),
                 partition_expr: None,
                 watermark: None,
+                visible_foreign_file_creators: None,
             }]
         );
+    }
+
+    /// A region the merge scan named but whose sub-stage never reported leaves the whole answer
+    /// unknown: the regions that did answer cover only part of the read, so "delivered none" would
+    /// be a claim about rows nobody looked at.
+    #[test]
+    fn terminal_metrics_state_no_foreign_row_creators_without_sub_stage_evidence() {
+        let query_ctx = flow_query_ctx_with_sink_table_id(42);
+        let plan = test_merge_scan_exec(43, query_ctx);
+
+        let metrics = terminal_recordbatch_metrics_from_plan(plan).unwrap();
+        assert_eq!(None, metrics.foreign_file_row_creators);
+        assert!(metrics.observed_slices.is_empty());
+    }
+
+    #[test]
+    fn merge_region_watermark_entries_keeps_a_stated_file_list() {
+        let mut merged = BTreeMap::new();
+        merge_region_watermark_entries(
+            &mut merged,
+            [RegionWatermarkEntry {
+                region_id: 1,
+                partition_expr: None,
+                watermark: Some(5),
+                visible_foreign_file_creators: Some(vec![7]),
+            }],
+        );
+        // A branch that states no file list is not evidence of an empty one, so it leaves the
+        // stated set in place.
+        merge_region_watermark_entries(
+            &mut merged,
+            [RegionWatermarkEntry {
+                region_id: 1,
+                partition_expr: None,
+                watermark: None,
+                visible_foreign_file_creators: None,
+            }],
+        );
+
+        assert_eq!(
+            finalize_region_watermarks(merged),
+            vec![RegionWatermarkEntry {
+                region_id: 1,
+                partition_expr: None,
+                watermark: None,
+                visible_foreign_file_creators: Some(vec![7]),
+            }]
+        );
+    }
+
+    #[test]
+    fn merge_region_watermark_entries_degrades_a_disagreement_about_files_to_unknown() {
+        let mut merged = BTreeMap::new();
+        merge_region_watermark_entries(
+            &mut merged,
+            [RegionWatermarkEntry {
+                region_id: 1,
+                partition_expr: None,
+                watermark: Some(5),
+                visible_foreign_file_creators: Some(vec![7]),
+            }],
+        );
+        // Two branches saw different file lists: neither set describes the one slice, so the
+        // merged statement names none instead of picking one.
+        merge_region_watermark_entries(
+            &mut merged,
+            [RegionWatermarkEntry {
+                region_id: 1,
+                partition_expr: None,
+                watermark: Some(5),
+                visible_foreign_file_creators: Some(vec![8]),
+            }],
+        );
+
+        assert_eq!(
+            finalize_region_watermarks(merged),
+            vec![RegionWatermarkEntry {
+                region_id: 1,
+                partition_expr: None,
+                watermark: Some(5),
+                visible_foreign_file_creators: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn merge_region_watermark_entries_keys_file_lists_by_slice() {
+        let mut merged = BTreeMap::new();
+        merge_region_watermark_entries(
+            &mut merged,
+            [
+                RegionWatermarkEntry {
+                    region_id: 1,
+                    partition_expr: None,
+                    watermark: Some(5),
+                    visible_foreign_file_creators: Some(vec![7]),
+                },
+                RegionWatermarkEntry {
+                    region_id: 1,
+                    partition_expr: Some(r#"{"op":"Eq"}"#.to_string()),
+                    watermark: Some(9),
+                    visible_foreign_file_creators: Some(vec![8]),
+                },
+            ],
+        );
+
+        let entries = finalize_region_watermarks(merged);
+        assert_eq!(2, entries.len(), "two slices, two statements: {entries:?}");
+        assert_eq!(
+            Some(r#"{"op":"Eq"}"#.to_string()),
+            entries[1].partition_expr
+        );
+        assert_eq!(Some(vec![8]), entries[1].visible_foreign_file_creators);
+        assert_eq!(Some(vec![7]), entries[0].visible_foreign_file_creators);
     }
 
     #[test]
@@ -618,11 +900,13 @@ mod tests {
                     region_id: 1,
                     partition_expr: None,
                     watermark: None,
+                    visible_foreign_file_creators: None,
                 },
                 RegionWatermarkEntry {
                     region_id: 2,
                     partition_expr: None,
                     watermark: None,
+                    visible_foreign_file_creators: None,
                 },
             ]
         );
@@ -647,6 +931,7 @@ mod tests {
                 region_id: 42,
                 partition_expr: None,
                 watermark: Some(7),
+                visible_foreign_file_creators: None,
             }]
         );
     }
@@ -670,6 +955,7 @@ mod tests {
                 region_id: 7,
                 partition_expr: None,
                 watermark: None,
+                visible_foreign_file_creators: None,
             }]
         );
     }
@@ -693,6 +979,7 @@ mod tests {
                 region_id: 9,
                 partition_expr: None,
                 watermark: None,
+                visible_foreign_file_creators: None,
             }]
         );
     }
@@ -716,6 +1003,7 @@ mod tests {
                 region_id: 9,
                 partition_expr: None,
                 watermark: None,
+                visible_foreign_file_creators: None,
             }]
         );
     }
@@ -737,6 +1025,7 @@ mod tests {
                 region_id: 9,
                 partition_expr: None,
                 watermark: None,
+                visible_foreign_file_creators: None,
             }]
         );
     }
@@ -758,6 +1047,7 @@ mod tests {
                 region_id: 9,
                 partition_expr: None,
                 watermark: None,
+                visible_foreign_file_creators: None,
             }]
         );
     }
