@@ -691,7 +691,15 @@ impl InstantRuntime {
             self.selection.lookback_ms,
             self.selection.offset_ms,
         );
-        usize::try_from(span.count).unwrap_or(usize::MAX)
+        let points = usize::try_from(span.count).unwrap_or(usize::MAX);
+        if self.selection.lookback_ms == 0 {
+            // Each point then selects a sample exactly at it, so no more points than samples.
+            let rows = series()
+                .map(|chunk| chunk.time.len())
+                .fold(0usize, usize::saturating_add);
+            return points.min(rows);
+        }
+        points
     }
 
     /// The largest histogram row of each field, `None` for a float field.
@@ -766,12 +774,16 @@ impl InstantRuntime {
             self.time_unit
                 .is_at(ticks.as_ref()[index as usize], instant_ms)
         };
-        // The existing planner's `InstantManipulate` reads a stale marker from the first field
-        // only, so a marker in another field does not suppress the row.
-        let staleness = fields
-            .get(0)
-            .cloned()
-            .map_or_else(|| fields.clone(), SeriesFields::one);
+        // Matrix rows follow `SeriesNormalize`, which drops a row stale in any field; every other
+        // selection follows `InstantManipulate`, which reads the marker from the first field only.
+        let staleness = if self.selection.value == InstantValue::MatrixRows {
+            fields.clone()
+        } else {
+            fields
+                .get(0)
+                .cloned()
+                .map_or_else(|| fields.clone(), SeriesFields::one)
+        };
         let grid = Arc::clone(&self.selection.output_grid);
         let spec = grid.spec();
         if let Some(at_ms) = self.selection.at_ms {
@@ -890,9 +902,12 @@ impl InstantRuntime {
     }
 
     /// Pushes the selected `row` at grid `position`. A selection of samples drops a row whose
-    /// fields are all empty; a selection of stored rows keeps it as a row of nulls.
+    /// fields are all empty; stored rows and matrix rows keep it as a row of nulls.
     fn push_row(&mut self, position: usize, row: &[Option<GridSample>]) -> Result<()> {
-        if self.selection.value == InstantValue::Row {
+        if matches!(
+            self.selection.value,
+            InstantValue::Row | InstantValue::MatrixRows
+        ) {
             self.output.push_stored_row(position, row)
         } else {
             self.output.push_samples(position, row)
@@ -903,7 +918,10 @@ impl InstantRuntime {
     fn output_metric(&self, metric: &SeriesLabels) -> Result<SeriesLabels> {
         match self.selection.value {
             InstantValue::Timestamp => drop_metric_name(metric),
-            InstantValue::Sample | InstantValue::Row | InstantValue::InfoTimestamp => {
+            InstantValue::Sample
+            | InstantValue::Row
+            | InstantValue::MatrixRows
+            | InstantValue::InfoTimestamp => {
                 Ok(metric.clone())
             }
         }
@@ -925,7 +943,7 @@ impl InstantRuntime {
             InstantValue::InfoTimestamp => {
                 info_sample_times(&self.answer, metric, time, fields, indices, timestamps)?
             }
-            InstantValue::Sample | InstantValue::Row => {
+            InstantValue::Sample | InstantValue::Row | InstantValue::MatrixRows => {
                 return Err(DataFusionError::Internal(
                     "an instant selection of samples has no sample times to project".to_string(),
                 ));
