@@ -2380,11 +2380,254 @@ async fn test_postgres_copy_in_prom_write_shared_receive_quota() {
     server.shutdown().await.unwrap();
 }
 
+/// CSV and JSONL reserve their decoder working set, including incomplete
+/// records, and release it on quota/parse errors, CopyFail and disconnect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_postgres_copy_in_table_memory_quota() {
+    use servers::request_memory_limiter::ServerMemoryLimiter;
+    use std::time::Duration;
+
+    init_default_ut_logging();
+    let limiter = ServerMemoryLimiter::new(
+        32 * 1024 * 1024,
+        common_memory_manager::OnExhaustedPolicy::Fail,
+    );
+    let server = quota_test_server_with_limiter("pg_copy_table_quota", limiter.clone()).await;
+    let port = server.bind_addr().unwrap().port();
+    let client = connect(port).await;
+    client
+        .simple_query("CREATE TABLE copy_quota (host STRING, ts TIMESTAMP TIME INDEX)")
+        .await
+        .unwrap();
+
+    for (format, prefix, valid, invalid) in [
+        ("csv", "\"", "a,2024-01-01\n", "a,not-a-timestamp\n"),
+        (
+            "jsonl",
+            "{\"host\":\"",
+            "{\"host\":\"a\",\"ts\":\"2024-01-01\"}\n",
+            "{\"host\":\"a\",\"ts\":\"not-a-timestamp\"}\n",
+        ),
+    ] {
+        let sql = format!("COPY copy_quota FROM STDIN WITH (FORMAT {format})");
+        // One unfinished field across many messages used to grow uncharged.
+        // Newlines in a quoted CSV field, like spaces in a JSON string, are data.
+        let retained = if format == "csv" { "\n" } else { " " };
+        let payload = format!("{prefix}{}", retained.repeat(2 * 1024 * 1024));
+        let error = feed_copy_in(
+            &client,
+            &sql,
+            payload
+                .as_bytes()
+                .chunks(4096)
+                .map(Bytes::copy_from_slice)
+                .collect(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error
+                .as_db_error()
+                .unwrap()
+                .message()
+                .to_lowercase()
+                .contains("memory"),
+            "{error}"
+        );
+        assert_eq!(error.as_db_error().unwrap().code().code(), "54000");
+        client.simple_query("SELECT 1").await.unwrap();
+        assert_eq!(limiter.used_bytes(), 0, "quota error: {format}");
+
+        let blank = if format == "csv" {
+            "\r\n\r\n"
+        } else {
+            " \t\r\n"
+        };
+        let padded = format!("{valid}{}{valid}", blank.repeat(512 * 1024));
+        assert_eq!(
+            feed_copy_in(&client, &sql, vec![Bytes::from(padded)])
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(limiter.used_bytes(), 0);
+
+        let error = feed_copy_in(
+            &client,
+            &sql,
+            vec![Bytes::copy_from_slice(invalid.as_bytes())],
+        )
+        .await
+        .unwrap_err();
+        assert!(error.as_db_error().is_some());
+        client.simple_query("SELECT 1").await.unwrap();
+        assert_eq!(limiter.used_bytes(), 0, "parse error: {format}");
+
+        // A large partial record remains charged between CopyData messages.
+        let mut first = Box::pin(client.copy_in(&sql).await.unwrap());
+        let baseline = limiter.used_bytes();
+        assert!(baseline > 0);
+        first
+            .as_mut()
+            .send(Bytes::from(format!("{prefix}{}", "x".repeat(1024 * 1024))))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while limiter.used_bytes() <= limiter.limit_bytes() - baseline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let second_client = connect(port).await;
+        let error = match second_client.copy_in::<_, Bytes>(&sql).await {
+            Ok(_) => panic!("concurrent {format} COPY must exceed the shared quota"),
+            Err(error) => error,
+        };
+        assert!(
+            error
+                .as_db_error()
+                .unwrap()
+                .message()
+                .to_lowercase()
+                .contains("memory"),
+            "{error}"
+        );
+        assert_eq!(error.as_db_error().unwrap().code().code(), "54000");
+        drop(first); // CopyFail
+        client.simple_query("SELECT 1").await.unwrap();
+        assert_eq!(limiter.used_bytes(), 0, "CopyFail: {format}");
+
+        assert_eq!(
+            feed_copy_in(
+                &client,
+                &sql,
+                vec![Bytes::copy_from_slice(valid.as_bytes())]
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        assert_eq!(limiter.used_bytes(), 0, "success: {format}");
+
+        // Abort the transport rather than sending CopyFail.
+        let (disconnect_client, connection) =
+            tokio_postgres::connect(&format!("host=127.0.0.1 port={port} dbname=public"), NoTls)
+                .await
+                .unwrap();
+        let connection = tokio::spawn(connection);
+        let sink = disconnect_client.copy_in::<_, Bytes>(&sql).await.unwrap();
+        assert!(limiter.used_bytes() > 0);
+        connection.abort();
+        let _ = connection.await;
+        drop(sink);
+        drop(disconnect_client);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while limiter.used_bytes() != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    server.shutdown().await.unwrap();
+}
+
+/// A second connection waiting to start must leave the available permits for
+/// the first connection's frame and decoder growth.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_postgres_copy_in_table_memory_waiting_connection() {
+    use common_memory_manager::OnExhaustedPolicy;
+    use servers::request_memory_limiter::ServerMemoryLimiter;
+    use std::time::Duration;
+
+    let limiter = ServerMemoryLimiter::new(32 * 1024 * 1024, OnExhaustedPolicy::default());
+    let server = quota_test_server_with_limiter("pg_copy_table_wait", limiter.clone()).await;
+    let port = server.bind_addr().unwrap().port();
+    let a = connect(port).await;
+    let b = connect(port).await;
+    a.simple_query("CREATE TABLE copy_wait (host STRING, ts TIMESTAMP TIME INDEX)")
+        .await
+        .unwrap();
+    let sql = "COPY copy_wait FROM STDIN WITH (FORMAT csv)";
+    let mut first = Box::pin(a.copy_in(sql).await.unwrap());
+    let other = limiter
+        .acquire(limiter.limit_bytes() - limiter.used_bytes() - 2 * 1024)
+        .await
+        .unwrap();
+    let second = b.copy_in::<_, Bytes>(sql);
+    tokio::pin!(second);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut second)
+            .await
+            .is_err()
+    );
+    first
+        .as_mut()
+        .send(Bytes::from_static(b"ok,2024-01-01\n"))
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), first.as_mut().finish())
+            .await
+            .unwrap()
+            .unwrap(),
+        1
+    );
+    drop(second.await.unwrap());
+    b.simple_query("SELECT 1").await.unwrap();
+    drop(other);
+    assert_eq!(limiter.used_bytes(), 0);
+    server.shutdown().await.unwrap();
+}
+
+/// A single frame can contain several batches. Admission follows the peak
+/// batch, and successful completion releases even retained decoder capacity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_postgres_copy_in_table_memory_multi_batch() {
+    use servers::request_memory_limiter::ServerMemoryLimiter;
+
+    let limiter = ServerMemoryLimiter::new(
+        64 * 1024 * 1024,
+        common_memory_manager::OnExhaustedPolicy::Fail,
+    );
+    let server = quota_test_server_with_limiter("pg_copy_table_batches", limiter.clone()).await;
+    let client = connect(server.bind_addr().unwrap().port()).await;
+    client
+        .simple_query("CREATE TABLE copy_batches (host STRING, ts TIMESTAMP TIME INDEX)")
+        .await
+        .unwrap();
+    for (format, record) in [
+        ("csv", "a,2024-01-01\n"),
+        ("jsonl", "{\"host\":\"a\",\"ts\":\"2024-01-01\"}\n"),
+    ] {
+        let sql = format!("COPY copy_batches FROM STDIN WITH (FORMAT {format})");
+        let count = 3 * 32768 + 1;
+        let rows = feed_copy_in(&client, &sql, vec![Bytes::from(record.repeat(count))])
+            .await
+            .unwrap();
+        assert_eq!(rows, count as u64);
+        assert_eq!(limiter.used_bytes(), 0);
+    }
+    server.shutdown().await.unwrap();
+}
+
 /// A pg server with a tiny shared request-memory limiter carrying the
 /// given policy, wired like the frontend does.
 async fn quota_test_server(
     name: &str,
     policy: common_memory_manager::OnExhaustedPolicy,
+) -> std::sync::Arc<Box<dyn servers::server::Server>> {
+    quota_test_server_with_limiter(
+        name,
+        servers::request_memory_limiter::ServerMemoryLimiter::new(64 * 1024, policy),
+    )
+    .await
+}
+
+async fn quota_test_server_with_limiter(
+    name: &str,
+    limiter: servers::request_memory_limiter::ServerMemoryLimiter,
 ) -> std::sync::Arc<Box<dyn servers::server::Server>> {
     let instance = crate::standalone::GreptimeDbStandaloneBuilder::new(name)
         .build()
@@ -2417,10 +2660,7 @@ async fn quota_test_server(
     )
     .with_influxdb_handler(fe.clone())
     .with_otlp_handler(fe.clone(), true)
-    .with_memory_limiter(servers::request_memory_limiter::ServerMemoryLimiter::new(
-        64 * 1024,
-        policy,
-    ))
+    .with_memory_limiter(limiter)
     .with_prom_remote_write(fe.clone(), Some(fe.clone()), true, Default::default(), None);
     use servers::server::Server;
     let mut pg_server = Box::new(pg_server) as Box<dyn Server>;
