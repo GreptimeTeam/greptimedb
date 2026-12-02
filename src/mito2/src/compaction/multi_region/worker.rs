@@ -57,6 +57,7 @@ pub(crate) async fn execute(
         let limits = source.limits.clone();
         let input_size = source.input_size;
         let proved_row_sequences = source.proves_row_sequences(id);
+        let substituted_cut = source.substituted_cut(id);
         let index_plan =
             source
                 .index_plans
@@ -89,6 +90,7 @@ pub(crate) async fn execute(
                     input_size,
                     index_plan,
                     proved_row_sequences,
+                    substituted_cut,
                 )
                 .write(input)
                 .await?;

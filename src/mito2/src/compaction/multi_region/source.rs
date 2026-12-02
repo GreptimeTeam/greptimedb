@@ -28,7 +28,7 @@ use parquet::file::metadata::PageIndexPolicy;
 use partition::PartitionRuleRef;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metadata::RegionMetadataRef;
-use store_api::storage::RegionId;
+use store_api::storage::{RegionId, SequenceNumber};
 use tokio_util::sync::CancellationToken;
 
 use crate::cache::CacheStrategy;
@@ -47,7 +47,7 @@ use crate::read::flat_projection::FlatProjectionMapper;
 use crate::read::read_columns::ReadColumns;
 use crate::read::scan_region::ScanInput;
 use crate::read::{BoxedRecordBatchStream, timestamp_array_to_i64_slice};
-use crate::sst::file::{FileHandle, FileMeta};
+use crate::sst::file::{FileHandle, FileMeta, fold_input_bound, input_substitution_bound};
 use crate::sst::file_purger::NoopFilePurger;
 use crate::sst::index::IndexBuildType;
 use crate::sst::index::handler::PlanContext;
@@ -115,6 +115,9 @@ pub(crate) struct SharedSource {
     /// Targets whose every routed row keeps the numbers their own allocator
     /// assigned, so an output of the target can state `Original` for its bytes.
     proved_row_sequences: BTreeSet<RegionId>,
+    /// Widest bound at or below which a row routed into each target may carry a number a
+    /// substitution produced, from that target's selected inputs.
+    substituted_cuts: BTreeMap<RegionId, u64>,
     /// Rows and decoded bytes of the sources, which size output row groups.
     pub(crate) input_size: (u64, u64),
     peak_group_bytes: AtomicU64,
@@ -180,6 +183,7 @@ impl SharedSource {
             .map(|footer| footer.file_metadata().num_rows())
             .collect();
         let proved_row_sequences = proved_row_sequence_targets(plan, &legacy_overrides);
+        let substituted_cuts = substituted_target_cuts(plan);
         let input_size = decoded_input_size(footers.iter().map(Arc::as_ref));
         let layouts = collect_json2_rewrite_plans_from_parquet(&metadata, &footers)?;
         let json2_targets = crate::compaction::reader::json2_rewrite_targets(&metadata, &layouts)?;
@@ -271,6 +275,7 @@ impl SharedSource {
             limits,
             index_plans,
             proved_row_sequences,
+            substituted_cuts,
             input_size,
             peak_group_bytes: AtomicU64::new(0),
             cancellation: context.cancellation.clone(),
@@ -291,6 +296,12 @@ impl SharedSource {
     /// that target's allocator.
     pub(crate) fn proves_row_sequences(&self, target: RegionId) -> bool {
         self.proved_row_sequences.contains(&target)
+    }
+
+    /// The bound at or below which a row routed into `target` may carry a number a substitution
+    /// produced, if any of its selected inputs states one.
+    pub(crate) fn substituted_cut(&self, target: RegionId) -> Option<SequenceNumber> {
+        self.substituted_cuts.get(&target).copied()
     }
 
     pub(crate) fn peak_group_bytes(&self) -> u64 {
@@ -758,6 +769,26 @@ impl KeyGroups {
 /// carries instead of the number the target's reader would assign it.
 fn keeps_physical_sequence(input: &FileMeta, owner: RegionId, legacy_override: bool) -> bool {
     input.region_id == owner && (input.preserve_row_sequence || !legacy_override)
+}
+
+/// The widest substituted bound of each target's selected inputs.
+///
+/// A target cannot attribute the rows it writes to the input they came from, so one input that may
+/// carry a substituted number bounds every object of that target: an exact read refuses them
+/// instead of guessing which of their rows a cursor already consumed.
+fn substituted_target_cuts(plan: &MultiRegionCompactionPlan) -> BTreeMap<RegionId, SequenceNumber> {
+    plan.targets
+        .iter()
+        .filter_map(|(id, target)| {
+            let mut bound = None;
+            for input in target.inputs.values() {
+                if let Some(at) = input_substitution_bound(input, *id) {
+                    bound = Some(fold_input_bound(bound, at));
+                }
+            }
+            bound.map(|cut| (*id, cut))
+        })
+        .collect()
 }
 
 /// Targets whose every possible contributor proves its own encoded numbers and

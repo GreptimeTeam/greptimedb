@@ -49,6 +49,21 @@ edit. A missing value is unproved - absence never means "not
 original" - and the statement is independent of the target-effective
 `preserve_row_sequence` marker, which says nothing about the encoded bytes.
 
+`substituted_up_to` is what a producer states when it had to substitute a number
+for a row whose own number it could not keep: every encoded number strictly above
+the cut is original in the file's own region domain, and a number at or below it
+may be a substitution. A cut of `0` is the widest bound - the column carries no
+trustworthy per-row number at all - not the least numerical cut, so it absorbs
+every other bound of a merge. The bound is conservative: it need not name every
+row a substitution produced, only that some of the file's rows may carry one.
+
+A reader that must decide an individual row's number treats the two kinds apart:
+a file stating `substituted_up_to` is refused by an exact read of the individual
+numbers, with `SequenceRangeUnsupported` naming the file, the region, the cut and
+the time range it covers, because no cursor can say which of its rows a read
+already consumed. An ordinary read is unaffected and delivers every row.
+
 The fixture is a hand-authored schema fixture, not evidence about a released
 binary. The test only establishes that a manifest without this new optional field
-still decodes and that re-encoding does not invent it.
+still decodes, that re-encoding does not invent it, and that both kinds round-trip
+in their persisted object form.
