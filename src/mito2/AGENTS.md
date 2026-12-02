@@ -193,9 +193,13 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   published conditionally and that does not await the Leader lease of a promotion by a catchup
   with the same candidate lease id (`AwaitedPromotion` from `begin_catchup`), hands the region over
   without replaying: see `hand_over` and `HANDOVER_SEQUENCE_GAP` in `region/catchup.rs`. It
-  refuses an awaiting region that is still a leader after `begin_catchup`, an instance whose
-  tail replay has not reported its end, or a region with rows in its memtable that it cannot drop
-  by reopening it from the latest manifest (`reopen_region` in `worker/handle_catchup.rs`);
+  refuses an awaiting region that is still a leader after `begin_catchup`, or an instance whose
+  tail replay has not reported its end. A Follower with rows in its memtable is reopened from the
+  latest manifest, dropping them, only if that manifest's `wal_replay_start` for this node reaches
+  the old instance's last entry id, so a restart would skip them too (and, for a takeover, is
+  the version it began from); it is refused while it skips
+  the WAL or holds rows written without it, a flush of it runs, or the node has no id
+  (`reopen_region` in `worker/handle_catchup.rs`); a leader with rows is refused;
   the worker applies the committed edit (`handle_handed_over`). A manifest sync and a
   follower's skip-WAL change are refused while the instance is in a catchup, or is fenced while
   the worker holds a catchup or reload registration for the region (`is_catching_up_or_reloading`);
