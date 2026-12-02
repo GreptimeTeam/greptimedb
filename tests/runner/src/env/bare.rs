@@ -83,6 +83,14 @@ pub struct StoreConfig {
     pub(crate) setup_mysql: Option<ServiceProvider>,
     pub enable_flat_format: bool,
     pub enable_gc: bool,
+    /// Lets all datanodes of a distributed env share one storage root (the
+    /// rendered `[storage] data_home`) while keeping WAL and logs per datanode.
+    ///
+    /// Repartition remaps SSTs by writing a staging manifest on the central
+    /// region's datanode and applying it on the target regions' datanodes, so it
+    /// needs a storage root that every datanode can read. A real deployment uses
+    /// a shared object storage; this flag makes the local `File` storage shared.
+    pub(crate) shared_datanode_storage: bool,
 }
 
 #[derive(Clone)]
@@ -1061,6 +1069,7 @@ mod tests {
                 setup_mysql: None,
                 enable_flat_format: false,
                 enable_gc: false,
+                shared_datanode_storage: false,
             },
             vec![],
         )
