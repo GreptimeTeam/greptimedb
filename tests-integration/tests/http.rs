@@ -45,6 +45,7 @@ use common_frontend::slow_query_event::{
     SLOW_QUERY_TABLE_NAME, SLOW_QUERY_TABLE_QUERY_COLUMN_NAME,
 };
 use common_memory_manager::OnExhaustedPolicy;
+use common_meta::kv_backend::memory::MemoryKvBackend;
 use common_options::plugin_options::StandaloneFlag;
 use common_query::prelude::{GREPTIME_TEMPORALITY_DELTA, OTLP_AGGREGATION_TEMPORALITY_LABEL};
 use datafusion::common::{DFSchema, ToDFSchema};
@@ -64,6 +65,9 @@ use futures::TryStreamExt;
 use log_query::{AggFunc, Context, Limit, LogExpr, LogQuery, TimeFilter};
 use loki_proto::logproto::{EntryAdapter, LabelPairAdapter, PushRequest, StreamAdapter};
 use loki_proto::prost_types::Timestamp;
+use meta_srv::bootstrap::MetasrvInstance;
+use meta_srv::metasrv::MetasrvOptions;
+use meta_srv::metasrv::builder::MetasrvBuilder;
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::metrics::v1::{
     ExportMetricsServiceRequest, ExportMetricsServiceResponse,
@@ -489,6 +493,115 @@ pub async fn test_http_auth_from_standalone_user_provider_config() {
     assert_eq!(res.status(), StatusCode::OK);
 
     guard.remove_all().await;
+}
+
+pub async fn test_metasrv_admin_http_auth_from_config() {
+    use servers::http::{ExtraHttpRouterProvider, ExtraHttpRouterProviders};
+    use servers::server::Server;
+
+    struct PluginRoutes;
+    impl ExtraHttpRouterProvider for PluginRoutes {
+        fn router(&self) -> axum::Router {
+            axum::Router::new().nest(
+                "/admin",
+                axum::Router::new()
+                    .route("/plugin", axum::routing::get(|| async { StatusCode::OK })),
+            )
+        }
+    }
+    common_telemetry::init_default_ut_logging();
+
+    for configured in [false, true] {
+        let config = tempfile::NamedTempFile::new().unwrap();
+        let contents = if configured {
+            r#"user_provider = "static_user_provider:cmd:default=secret,reader:ro=secret,writer:rw=secret,ingest:wo=secret""#
+        } else {
+            ""
+        };
+        std::fs::write(config.path(), contents).unwrap();
+        let mut options =
+            GreptimeOptions::<MetasrvOptions>::load_layered_options(config.path().to_str(), "")
+                .unwrap();
+        options.component.http.addr = "127.0.0.1:0".into();
+        options.component.grpc.bind_addr = "127.0.0.1:0".into();
+        options.component.enable_telemetry = false;
+        let mut plugins = Plugins::new();
+        plugins::setup_metasrv_plugins_pre_build(
+            &mut plugins,
+            &options.plugins,
+            &options.component,
+        )
+        .await
+        .unwrap();
+        let builder = MetasrvBuilder::new()
+            .options(options.component)
+            .kv_backend(Arc::new(MemoryKvBackend::new()));
+        plugins::setup_metasrv_plugins_post_build(&mut plugins, &options.plugins, &builder)
+            .await
+            .unwrap();
+        let metasrv = builder.plugins(plugins).build().await.unwrap();
+        let manager = metasrv.runtime_switch_manager().clone();
+        let mut instance = MetasrvInstance::new(metasrv).await.unwrap();
+        let mut providers = ExtraHttpRouterProviders::new();
+        providers.add(Arc::new(PluginRoutes));
+        instance.plugins().insert(providers);
+        instance.start().await.unwrap();
+        let server = instance.http_server().unwrap();
+        let client = TestClient::from_addr(server.bind_addr().unwrap());
+
+        for (credentials, authenticated_status) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (Some(("writer", "wrong")), StatusCode::UNAUTHORIZED),
+            (Some(("reader", "secret")), StatusCode::FORBIDDEN),
+            (Some(("default", "secret")), StatusCode::OK),
+            (Some(("writer", "secret")), StatusCode::OK),
+            (Some(("ingest", "secret")), StatusCode::OK),
+        ] {
+            let expected = if configured {
+                authenticated_status
+            } else {
+                StatusCode::OK
+            };
+            manager.unset_maintenance_mode().await.unwrap();
+            let mut request = client.post("/admin/maintenance/enable");
+            if let Some((username, password)) = credentials {
+                request = request.header("Authorization", basic_auth(username, password));
+            }
+            let response = request.send().await;
+            assert_eq!(
+                response.status(),
+                expected,
+                "configured={configured}, credentials={credentials:?}"
+            );
+            let enabled = expected == StatusCode::OK;
+            assert_eq!(manager.maintenance_mode().await.unwrap(), enabled);
+            if enabled {
+                assert_eq!(response.json::<Value>().await, json!({"enabled": true}));
+            }
+
+            for path in ["/admin/health", "/admin/plugin"] {
+                let mut request = client.get(path);
+                if let Some((username, password)) = credentials {
+                    request = request.header("Authorization", basic_auth(username, password));
+                }
+                assert_eq!(request.send().await.status(), expected);
+            }
+        }
+        assert_eq!(
+            client
+                .get("/debug/workload_scheduler")
+                .header("Authorization", basic_auth("reader", "secret"))
+                .send()
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client.get("/admin/unknown").send().await.status(),
+            StatusCode::NOT_FOUND
+        );
+        instance.shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -2535,6 +2648,38 @@ pub async fn test_prometheus_native_promql_route(store_type: StorageType) {
         .await;
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     assert!(res.text().await.contains("range vector"));
+
+    // A range selector root answers the window's samples at their own timestamps, and both routes
+    // encode the same matrix.
+    let mut answers = Vec::new();
+    for native in [false, true] {
+        let res = client
+            .get("/v1/prometheus/api/v1/query?query=native_route[5m]&time=1")
+            .header(
+                native_hint.0,
+                if native {
+                    "query.experimental_native_promql=true"
+                } else {
+                    "query.experimental_native_promql=false"
+                },
+            )
+            .send()
+            .await;
+        assert_eq!(res.status(), StatusCode::OK, "native={native}");
+        let body = serde_json::from_str::<PrometheusJsonResponse>(&res.text().await).unwrap();
+        assert_eq!(
+            executes_fused_series(&observer.take_plan()),
+            native,
+            "native={native}"
+        );
+        answers.push(serde_json::to_value(&body.data).unwrap());
+    }
+    assert_eq!(answers[0], answers[1]);
+    assert_eq!(answers[1]["resultType"], "matrix");
+    assert_eq!(
+        answers[1]["result"][0]["values"],
+        json!([[0.0, "1.0"], [1.0, "2.0"]])
+    );
 
     // The same expression over a range: a matrix carries every grid point of every series, with the
     // last sample carried forward, and both routes answer it with the same one.
@@ -4860,6 +5005,7 @@ enable = true
 addr = "127.0.0.1:4003"
 runtime_size = 2
 keep_alive = "0s"
+max_copy_in_payload = "64MiB"
 
 [postgres.tls]
 mode = "disable"
@@ -6621,39 +6767,29 @@ pub async fn test_remote_write_v2_histogram_native_composition(store_type: Stora
             );
         }
 
-        // The 121s end minus 1m reads the 61s histogram; @ start() reads the 61s float.
-        // Both are 2 after clamp, at both points. A 121s float of 9 exposes a lost @ start().
-        // The `anchor` job also exposes a lost @ end() at the first point; both jobs expose a
-        // lost offset at the second point. Neither expected series carries its metric name.
+        // The two operands of this binary read different kinds - a histogram count and a float
+        // column - so no one tree composes them. The route was asked for and refuses the statement
+        // by name; it is not planned another way.
         let query = "ceil(clamp(histogram_count(native_comp_h @ end() offset 1m), 1, 2) + on(job) native_comp_f{job=~\"api|anchor\"} @ start())";
-        let (status, body) = native_histogram_composition_query(
-            &client,
-            &observer,
-            &route,
-            query,
-            "query_range?start=61&end=121&step=60s",
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{phase}: {query}: {body}");
-        assert_eq!(body["status"], "success", "{phase}: {query}: {body}");
-        assert_eq!(
-            body["data"]["resultType"], "matrix",
+        let response = client
+            .get(&format!(
+                "/v1/prometheus/api/v1/query_range?start=61&end=121&step=60s&query={}",
+                encode(query)
+            ))
+            .header("x-greptime-hints", "query.experimental_native_promql=true")
+            .send()
+            .await;
+        let status = response.status();
+        let body: Value = response.json().await;
+        assert!(!status.is_success(), "{phase}: {query}: {body}");
+        assert_eq!(body["status"], "error", "{phase}: {query}: {body}");
+        let error = body["error"].as_str().expect("a named refusal");
+        assert!(
+            error.contains(
+                "Native PromQL route declined this expression: selectors_disagree_on_field_kind"
+            ),
             "{phase}: {query}: {body}"
         );
-        let results = body["data"]["result"].as_array().expect("range result");
-        assert_eq!(results.len(), 2, "{phase}: {query}: {body}");
-        for job in ["api", "anchor"] {
-            let expected = json!({
-                "metric": {"job": job}, "values": [[61.0, "4.0"], [121.0, "4.0"]]
-            });
-            assert_eq!(
-                results.iter().filter(|result| **result == expected).count(),
-                1,
-                "{phase}: {query}: {body}"
-            );
-        }
-        assert!(body.get("infos").is_none(), "{phase}: {query}: {body}");
-        assert!(body.get("warnings").is_none(), "{phase}: {query}: {body}");
 
         // The same two windows asked with the route explicitly off, so the legacy route answers
         // them and the observer proves it did. The engine option is a default here (this instance

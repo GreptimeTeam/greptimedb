@@ -716,7 +716,7 @@ fn assert_aggregates(
                     case.spec
                 )
             });
-            let got = match cursor.at(row).expect("the axis and the fields are aligned") {
+            let got = match cursor.at(row) {
                 SampleRef::Histogram(view) => FloatHistogram::try_from_view(&view).unwrap(),
                 SampleRef::Float(_) => panic!(
                     "case {:?}: group {labels:?} at position {position}: expected histogram, got float",
@@ -793,9 +793,7 @@ fn histogram_points(series: &Series) -> BTreeMap<usize, String> {
         .time
         .positions()
         .map(|(position, row)| {
-            let SampleRef::Histogram(view) =
-                cursor.at(row).expect("the axis and the fields are aligned")
-            else {
+            let SampleRef::Histogram(view) = cursor.at(row) else {
                 panic!("expected a histogram at position {position}");
             };
             (

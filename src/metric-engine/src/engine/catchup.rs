@@ -110,9 +110,10 @@ fn mito_catchup_requests(
                 // the request names no source, a handover fails if the source has entries the
                 // manifest does not cover. In a takeover, this catchup does not recover the
                 // source's unflushed metadata yet: it replays only this node's WAL and commits
-                // with no candidate-lease check.
+                // with no candidate-lease check. The candidate lease id tells a repeat of the
+                // migration's catchup from one of another migration.
                 source_node_id: None,
-                candidate_lease_id: None,
+                candidate_lease_id: req.candidate_lease_id,
             },
         ),
         (
@@ -152,7 +153,7 @@ mod tests {
         );
         assert_eq!(utils::to_metadata_region_id(region_id), metadata_region_id);
         assert_eq!(
-            (Some(5), None, None),
+            (Some(5), None, Some(9)),
             (
                 metadata.entry_id,
                 metadata.source_node_id,

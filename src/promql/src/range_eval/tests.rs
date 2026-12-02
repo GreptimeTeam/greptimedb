@@ -236,12 +236,9 @@ fn rows_with_a_value(series: &Series) -> usize {
         .time
         .positions()
         .filter(|&(_, row)| {
-            cursors.iter_mut().any(|field| {
-                !matches!(
-                    field.at(row).expect("the axis and the fields are aligned"),
-                    SampleRef::Missing
-                )
-            })
+            cursors
+                .iter_mut()
+                .any(|field| !matches!(field.at(row), SampleRef::Missing))
         })
         .count()
 }
@@ -323,17 +320,12 @@ fn fold_chunks(chunks: &[EvaluatedChunk], schema: &Arc<SeriesSchema>) -> Option<
         for (position, row) in rows_run {
             let values: Vec<Option<GridSample>> = fields
                 .iter_mut()
-                .map(|field| {
-                    match field
-                        .at(row)
-                        .expect("the chunk rows are aligned with its fields")
-                    {
-                        SampleRef::Missing => None,
-                        SampleRef::Float(value) => Some(GridSample::Float(value)),
-                        SampleRef::Histogram(view) => Some(GridSample::Histogram(Box::new(
-                            FloatHistogram::try_from_view(&view).unwrap(),
-                        ))),
-                    }
+                .map(|field| match field.at(row) {
+                    SampleRef::Missing => None,
+                    SampleRef::Float(value) => Some(GridSample::Float(value)),
+                    SampleRef::Histogram(view) => Some(GridSample::Histogram(Box::new(
+                        FloatHistogram::try_from_view(&view).unwrap(),
+                    ))),
                 })
                 .collect();
             if values.iter().any(|value| value.is_some()) {
@@ -1091,7 +1083,7 @@ fn a_single_histogram_with_a_start_timestamp_answers_a_rate() {
             let series = fold_chunks(&chunks, evaluator.output_schema());
             let sample = series
                 .as_ref()
-                .and_then(|series| series.fields.as_slice()[0].cursor().at(0));
+                .and_then(|series| series.fields.as_slice()[0].cursor().try_at(0));
             match (expects_value, sample) {
                 (true, Some(SampleRef::Histogram(view))) => {
                     // The increase since the synthetic zero is the whole sample, which is what
@@ -1185,7 +1177,7 @@ fn multi_sample_histogram_increase_includes_synthetic_zero() {
         ],
     );
     let series = fold_chunks(&chunks, evaluator.output_schema()).unwrap();
-    match series.fields.as_slice()[0].cursor().at(0).unwrap() {
+    match series.fields.as_slice()[0].cursor().at(0) {
         SampleRef::Histogram(histogram) => assert!((histogram.count - 4.0).abs() < 1e-12),
         other => panic!(
             "expected histogram increase, got {}",
@@ -1261,7 +1253,7 @@ fn synthetic_zero_still_extrapolates_to_the_window_end() {
             ],
         );
         let series = fold_chunks(&chunks, evaluator.output_schema()).unwrap();
-        match series.fields.as_slice()[0].cursor().at(0).unwrap() {
+        match series.fields.as_slice()[0].cursor().at(0) {
             SampleRef::Histogram(histogram) => assert!(
                 (histogram.count - expected).abs() < 1e-12,
                 "{function:?}: {} vs {expected}",
@@ -1298,7 +1290,7 @@ fn synthetic_zero_still_extrapolates_to_the_window_end() {
             ],
         );
         let series = fold_chunks(&chunks, evaluator.output_schema()).unwrap();
-        match series.fields.as_slice()[0].cursor().at(0).unwrap() {
+        match series.fields.as_slice()[0].cursor().at(0) {
             SampleRef::Histogram(histogram) => assert!(
                 (histogram.count - expected).abs() < 1e-12,
                 "{function:?} over two samples: {} vs {expected}",
@@ -1332,7 +1324,7 @@ fn single_histogram_start_timestamp_is_compared_on_shifted_axis() {
         &[histogram_chunk_from(&schema, 2, 2_000, Some(1_000), true)],
     );
     let series = fold_chunks(&chunks, evaluator.output_schema()).unwrap();
-    match series.fields.as_slice()[0].cursor().at(0).unwrap() {
+    match series.fields.as_slice()[0].cursor().at(0) {
         // Answers only if the start timestamp is compared on the shifted axis.
         SampleRef::Histogram(histogram) => {
             assert!((histogram.count - 2.0 / 3.0).abs() < 1e-12);
@@ -1371,7 +1363,7 @@ fn equal_histogram_start_timestamps_are_not_a_reset() {
             ],
         );
         let series = fold_chunks(&chunks, evaluator.output_schema()).unwrap();
-        match series.fields.as_slice()[0].cursor().at(0).unwrap() {
+        match series.fields.as_slice()[0].cursor().at(0) {
             SampleRef::Float(resets) => {
                 assert_eq!(resets, expected, "later sample has {later_buckets} buckets")
             }
@@ -1445,7 +1437,7 @@ fn a_negative_first_histogram_count_is_not_extrapolated_towards_zero() {
         &[make_chunk(2_000, -3.0, false), make_chunk(5_000, 9.0, true)],
     );
     let series = fold_chunks(&chunks, evaluator.output_schema()).unwrap();
-    match series.fields.as_slice()[0].cursor().at(0).unwrap() {
+    match series.fields.as_slice()[0].cursor().at(0) {
         // 9 - (-3) = 12 over the 3000ms between the samples, extrapolated 1500ms to the window's
         // open end and 1500ms past the last sample: 12 * 2.
         SampleRef::Histogram(histogram) => assert!(
@@ -1504,7 +1496,7 @@ fn a_selected_histogram_keeps_its_start_timestamp() {
         for chunk in &out {
             let mut cursor = chunk.series.fields.as_slice()[0].cursor();
             for (position, row) in chunk.series.time.positions() {
-                match cursor.at(row).expect("the axis and the fields are aligned") {
+                match cursor.at(row) {
                     SampleRef::Histogram(view) => {
                         picked.push((position, view.count, view.start_timestamp));
                     }
@@ -1556,7 +1548,7 @@ fn a_computed_histogram_drops_its_start_timestamp() {
     for chunk in &out {
         let mut cursor = chunk.series.fields.as_slice()[0].cursor();
         for (position, row) in chunk.series.time.positions() {
-            match cursor.at(row).expect("the axis and the fields are aligned") {
+            match cursor.at(row) {
                 SampleRef::Histogram(view) => {
                     computed.push((position, view.count, view.start_timestamp));
                 }
@@ -3599,7 +3591,7 @@ fn histogram_range_functions_match_prometheus() {
                 // The axis says where each row sits, so a result of several runs compares right.
                 let mut cursor = series.fields.as_slice()[0].cursor();
                 for (point, row) in series.time.positions() {
-                    let sample = cursor.at(row).expect("the axis and the fields are aligned");
+                    let sample = cursor.at(row);
                     match sample {
                         SampleRef::Missing => continue,
                         SampleRef::Float(value) => {
@@ -4538,7 +4530,7 @@ fn offset_does_not_change_the_counter_reset_a_window_reports() {
             ],
         );
         let series = fold_chunks(&chunks, evaluator.output_schema()).unwrap();
-        match series.fields.as_slice()[0].cursor().at(0).unwrap() {
+        match series.fields.as_slice()[0].cursor().at(0) {
             SampleRef::Histogram(histogram) => histogram.count,
             other => panic!("expected a histogram, got {}", describe_sample(Some(other))),
         }
@@ -4574,7 +4566,7 @@ fn resets_counts_a_start_timestamp_restart_the_counts_do_not_show() {
         .unwrap();
         let chunks = collect_chunks(&mut evaluator, chunks);
         let series = fold_chunks(&chunks, evaluator.output_schema()).unwrap();
-        match series.fields.as_slice()[0].cursor().at(0).unwrap() {
+        match series.fields.as_slice()[0].cursor().at(0) {
             SampleRef::Float(value) => value,
             other => panic!("expected a float, got {}", describe_sample(Some(other))),
         }
@@ -4660,7 +4652,7 @@ fn an_offset_that_cancels_a_start_timestamp_still_reads_it_as_a_reset() {
             ],
         );
         let series = fold_chunks(&chunks, evaluator.output_schema()).unwrap();
-        match series.fields.as_slice()[0].cursor().at(0).unwrap() {
+        match series.fields.as_slice()[0].cursor().at(0) {
             SampleRef::Histogram(histogram) => histogram.count,
             other => panic!("expected a histogram, got {}", describe_sample(Some(other))),
         }
@@ -4701,7 +4693,7 @@ fn irate_reads_a_reset_the_start_timestamp_witnesses() {
         ],
     );
     let series = fold_chunks(&chunks, evaluator.output_schema()).unwrap();
-    match series.fields.as_slice()[0].cursor().at(0).unwrap() {
+    match series.fields.as_slice()[0].cursor().at(0) {
         // The reset makes the last sample the whole answer: 7 over a one second interval.
         SampleRef::Histogram(histogram) => assert!(
             (histogram.count - 7.0).abs() < 1e-12,

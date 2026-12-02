@@ -1395,7 +1395,7 @@ impl EventListener for UnitFailureGate {
 
 /// Distinguishes a rejected write from a lost reply after persistence.
 #[derive(Clone, Copy)]
-enum ManifestWriteFailure {
+pub(super) enum ManifestWriteFailure {
     BeforeWrite,
     AfterWrite,
 }
@@ -1404,6 +1404,18 @@ enum ManifestWriteFailure {
 struct FailingManifestWriter {
     inner: object_store::layers::mock::Writer,
     failure: ManifestWriteFailure,
+}
+
+impl ManifestWriteFailure {
+    pub(super) fn writer(
+        self,
+        inner: object_store::layers::mock::Writer,
+    ) -> object_store::layers::mock::Writer {
+        Box::new(FailingManifestWriter {
+            inner,
+            failure: self,
+        })
+    }
 }
 
 impl object_store::layers::mock::Write for FailingManifestWriter {
@@ -1454,7 +1466,7 @@ async fn test_compaction_unit_manifest_failure_preserves_outputs(
             if path.contains("/manifest/") && path.contains(".json") {
                 writes.fetch_add(1, Ordering::SeqCst);
                 if inject.swap(false, Ordering::SeqCst) {
-                    return Box::new(FailingManifestWriter { inner, failure });
+                    return failure.writer(inner);
                 }
             }
             inner

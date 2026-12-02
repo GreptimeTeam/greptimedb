@@ -304,11 +304,13 @@ pub fn pack_evaluated_series(
         SeriesFrameBuilder::DEFAULT_MAX_BYTES,
     )
     .map_err(codec_error)?;
-    Ok(Box::pin(PackEvaluatedStream {
+    Ok(Box::pin(PackChunkStream {
         source: Some(source),
-        schema,
+        chunks: EvaluatedChunks {
+            schema,
+            validator: EvaluatedSequenceValidator::new(),
+        },
         batches: PackBatches::new(builder, frame_schema),
-        validator: EvaluatedSequenceValidator::new(),
     }))
 }
 
@@ -353,10 +355,9 @@ pub fn pack_aggregate_state(
     decoder
         .decode_aggregate_state(&DfRecordBatch::new_empty(frame_schema.clone()))
         .map_err(codec_error)?;
-    Ok(Box::pin(PackStateStream {
+    Ok(Box::pin(PackChunkStream {
         source: Some(source),
-        state,
-        schema,
+        chunks: StateChunks { state, schema },
         batches: PackBatches::new(builder, frame_schema),
     }))
 }
@@ -878,6 +879,18 @@ impl PackBatches {
             }
         }
     }
+
+    /// Publishes the final flush of a stream that has already been finished.
+    fn declare_last(
+        &mut self,
+        flushed: datatypes::error::Result<Option<DfRecordBatch>>,
+    ) -> Poll<Option<datafusion_common::Result<DfRecordBatch>>> {
+        match flushed {
+            Ok(Some(batch)) => self.declare(batch),
+            Ok(None) => Poll::Ready(None),
+            Err(error) => Poll::Ready(Some(Err(codec_error(error)))),
+        }
+    }
 }
 
 /// How long a pending source may keep buffered rows before they are published as a batch of their
@@ -1171,20 +1184,8 @@ impl Stream for PackStream {
                         return Poll::Ready(Some(Err(error)));
                     }
                     let flushed = this.batches.flush();
-                    // The declared schema is read before the release below, so the last batch is
-                    // published under the same schema as every batch before it.
-                    let declared = this.batches.frame_schema.clone();
                     this.finish();
-                    return match flushed {
-                        Ok(Some(batch)) => {
-                            match DfRecordBatch::try_new(declared, batch.columns().to_vec()) {
-                                Ok(batch) => Poll::Ready(Some(Ok(batch))),
-                                Err(error) => Poll::Ready(Some(Err(DataFusionError::from(error)))),
-                            }
-                        }
-                        Ok(None) => Poll::Ready(None),
-                        Err(error) => Poll::Ready(Some(Err(codec_error(error)))),
-                    };
+                    return this.batches.declare_last(flushed);
                 }
                 Poll::Ready(Some(Err(error))) => {
                     this.finish();
@@ -1217,22 +1218,97 @@ impl datafusion::physical_plan::RecordBatchStream for PackStream {
     }
 }
 
-/// The pack stream of [`pack_aggregate_state`].
-struct PackStateStream {
-    source: Option<SendableStateSeriesStream>,
-    state: Arc<AggregateStateSchema>,
-    schema: Arc<SeriesSchema>,
-    batches: PackBatches,
+/// How a grid-addressed pack stream checks and columnarises the chunks it reads; the evaluated and
+/// aggregate-state streams differ only here.
+trait PackChunks: Send + Unpin + 'static {
+    type Chunk: Send + 'static;
+
+    /// Checks one chunk against the stream so far and builds its cursor.
+    fn cursor(
+        &mut self,
+        chunk: Self::Chunk,
+        is_last: bool,
+    ) -> datafusion_common::Result<SeriesFrameCursor>;
+
+    /// Checks that the source ended where a stream may end.
+    fn end(&mut self) -> datafusion_common::Result<()>;
+
+    /// Drops the sequence state of a stream that has finished.
+    fn release(&mut self);
 }
 
-impl PackStateStream {
-    fn finish(&mut self) {
-        self.source = None;
-        self.batches.release();
+/// The chunks of [`pack_evaluated_series`].
+struct EvaluatedChunks {
+    schema: Arc<SeriesSchema>,
+    validator: EvaluatedSequenceValidator,
+}
+
+impl PackChunks for EvaluatedChunks {
+    type Chunk = Series;
+
+    fn cursor(
+        &mut self,
+        series: Series,
+        is_last: bool,
+    ) -> datafusion_common::Result<SeriesFrameCursor> {
+        self.validator.validate(&series, is_last)?;
+        SeriesFrameCursor::try_new_evaluated(&self.schema, series, is_last).map_err(codec_error)
+    }
+
+    fn end(&mut self) -> datafusion_common::Result<()> {
+        self.validator.finish()
+    }
+
+    fn release(&mut self) {
+        self.validator = EvaluatedSequenceValidator::new();
     }
 }
 
-impl Stream for PackStateStream {
+/// The chunks of [`pack_aggregate_state`].
+struct StateChunks {
+    state: Arc<AggregateStateSchema>,
+    schema: Arc<SeriesSchema>,
+}
+
+impl PackChunks for StateChunks {
+    type Chunk = StateSeries;
+
+    fn cursor(
+        &mut self,
+        series: StateSeries,
+        is_last: bool,
+    ) -> datafusion_common::Result<SeriesFrameCursor> {
+        SeriesFrameCursor::try_new_aggregate_state(&self.state, &self.schema, series, is_last)
+            .map_err(codec_error)
+    }
+
+    fn end(&mut self) -> datafusion_common::Result<()> {
+        Ok(())
+    }
+
+    fn release(&mut self) {}
+}
+
+/// A stream of chunks and their finality.
+type SendableChunkStream<T> = Pin<Box<dyn Stream<Item = Result<(T, bool), BoxedError>> + Send>>;
+
+/// The pack stream of [`pack_evaluated_series`] and [`pack_aggregate_state`].
+struct PackChunkStream<C: PackChunks> {
+    source: Option<SendableChunkStream<C::Chunk>>,
+    chunks: C,
+    batches: PackBatches,
+}
+
+impl<C: PackChunks> PackChunkStream<C> {
+    /// Releases the source and drops every buffered owner, leaving the stream terminal.
+    fn finish(&mut self) {
+        self.source = None;
+        self.batches.release();
+        self.chunks.release();
+    }
+}
+
+impl<C: PackChunks> Stream for PackChunkStream<C> {
     type Item = datafusion_common::Result<DfRecordBatch>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
@@ -1262,35 +1338,24 @@ impl Stream for PackStateStream {
                     };
                 }
                 Poll::Ready(None) => {
+                    if let Err(error) = this.chunks.end() {
+                        this.finish();
+                        return Poll::Ready(Some(Err(error)));
+                    }
                     let flushed = this.batches.flush();
-                    let declared = this.batches.frame_schema.clone();
                     this.finish();
-                    return match flushed {
-                        Ok(Some(batch)) => {
-                            match DfRecordBatch::try_new(declared, batch.columns().to_vec()) {
-                                Ok(batch) => Poll::Ready(Some(Ok(batch))),
-                                Err(error) => Poll::Ready(Some(Err(DataFusionError::from(error)))),
-                            }
-                        }
-                        Ok(None) => Poll::Ready(None),
-                        Err(error) => Poll::Ready(Some(Err(codec_error(error)))),
-                    };
+                    return this.batches.declare_last(flushed);
                 }
                 Poll::Ready(Some(Err(error))) => {
                     this.finish();
                     return Poll::Ready(Some(Err(upstream_error(error))));
                 }
-                Poll::Ready(Some(Ok((series, is_last)))) => {
-                    match SeriesFrameCursor::try_new_aggregate_state(
-                        &this.state,
-                        &this.schema,
-                        series,
-                        is_last,
-                    ) {
+                Poll::Ready(Some(Ok((chunk, is_last)))) => {
+                    match this.chunks.cursor(chunk, is_last) {
                         Ok(cursor) => this.batches.install(cursor),
                         Err(error) => {
                             this.finish();
-                            return Poll::Ready(Some(Err(codec_error(error))));
+                            return Poll::Ready(Some(Err(error)));
                         }
                     }
                 }
@@ -1299,7 +1364,7 @@ impl Stream for PackStateStream {
     }
 }
 
-impl datafusion::physical_plan::RecordBatchStream for PackStateStream {
+impl<C: PackChunks> datafusion::physical_plan::RecordBatchStream for PackChunkStream<C> {
     fn schema(&self) -> ArrowSchemaRef {
         self.batches.frame_schema.clone()
     }
@@ -1342,12 +1407,7 @@ impl Stream for UnpackStateStream {
                 }
                 Poll::Ready(Some(Err(error))) => {
                     this.finish();
-                    return Poll::Ready(Some(Err(BoxedError::new(
-                        crate::error::Error::GeneralDataFusion {
-                            error,
-                            location: snafu::Location::default(),
-                        },
-                    ))));
+                    return Poll::Ready(Some(Err(unpack_error(error))));
                 }
                 Poll::Ready(Some(Ok(batch))) => {
                     let result = if batch.schema() != this.frame_schema {
@@ -1359,9 +1419,7 @@ impl Stream for UnpackStateStream {
                     };
                     match result {
                         Ok(rows) if rows.is_empty() => {
-                            empty_batches += 1;
-                            if empty_batches == MAX_EMPTY_BATCHES_PER_POLL {
-                                cx.waker().wake_by_ref();
+                            if yield_after_empty_batches(&mut empty_batches, cx) {
                                 return Poll::Pending;
                             }
                         }
@@ -1374,102 +1432,6 @@ impl Stream for UnpackStateStream {
                 }
             }
         }
-    }
-}
-
-/// The pack stream of [`pack_evaluated_series`].
-struct PackEvaluatedStream {
-    source: Option<SendableEvaluatedSeriesStream>,
-    schema: Arc<SeriesSchema>,
-    batches: PackBatches,
-    validator: EvaluatedSequenceValidator,
-}
-
-impl PackEvaluatedStream {
-    /// Releases the source and drops every buffered owner, leaving the stream terminal.
-    fn finish(&mut self) {
-        self.source = None;
-        self.batches.release();
-        self.validator = EvaluatedSequenceValidator::new();
-    }
-}
-
-impl Stream for PackEvaluatedStream {
-    type Item = datafusion_common::Result<DfRecordBatch>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = &mut *self;
-        loop {
-            match this.batches.advance() {
-                Ok(Some(batch)) => return this.batches.declare(batch),
-                Ok(None) => {}
-                Err(error) => {
-                    this.finish();
-                    return Poll::Ready(Some(Err(codec_error(error))));
-                }
-            }
-            let polled = match this.source.as_mut() {
-                Some(source) => source.as_mut().poll_next(cx),
-                None => return Poll::Ready(None),
-            };
-            match polled {
-                Poll::Pending => {
-                    let flushed = this.batches.flush();
-                    return match flushed {
-                        Ok(Some(batch)) => this.batches.declare(batch),
-                        Ok(None) => Poll::Pending,
-                        Err(error) => {
-                            this.finish();
-                            Poll::Ready(Some(Err(codec_error(error))))
-                        }
-                    };
-                }
-                Poll::Ready(None) => {
-                    if let Err(error) = this.validator.finish() {
-                        this.finish();
-                        return Poll::Ready(Some(Err(error)));
-                    }
-                    let flushed = this.batches.flush();
-                    // The declared schema is read before the release below, so the last batch is
-                    // published under the same schema as every batch before it.
-                    let declared = this.batches.frame_schema.clone();
-                    this.finish();
-                    return match flushed {
-                        Ok(Some(batch)) => {
-                            match DfRecordBatch::try_new(declared, batch.columns().to_vec()) {
-                                Ok(batch) => Poll::Ready(Some(Ok(batch))),
-                                Err(error) => Poll::Ready(Some(Err(DataFusionError::from(error)))),
-                            }
-                        }
-                        Ok(None) => Poll::Ready(None),
-                        Err(error) => Poll::Ready(Some(Err(codec_error(error)))),
-                    };
-                }
-                Poll::Ready(Some(Err(error))) => {
-                    this.finish();
-                    return Poll::Ready(Some(Err(upstream_error(error))));
-                }
-                Poll::Ready(Some(Ok((series, is_last)))) => {
-                    if let Err(error) = this.validator.validate(&series, is_last) {
-                        this.finish();
-                        return Poll::Ready(Some(Err(error)));
-                    }
-                    match SeriesFrameCursor::try_new_evaluated(&this.schema, series, is_last) {
-                        Ok(cursor) => this.batches.install(cursor),
-                        Err(error) => {
-                            this.finish();
-                            return Poll::Ready(Some(Err(codec_error(error))));
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-impl datafusion::physical_plan::RecordBatchStream for PackEvaluatedStream {
-    fn schema(&self) -> ArrowSchemaRef {
-        self.batches.frame_schema.clone()
     }
 }
 
@@ -1540,12 +1502,7 @@ impl Stream for UnpackStream {
                 }
                 Poll::Ready(Some(Err(error))) => {
                     this.finish();
-                    return Poll::Ready(Some(Err(BoxedError::new(
-                        crate::error::Error::GeneralDataFusion {
-                            error,
-                            location: snafu::Location::default(),
-                        },
-                    ))));
+                    return Poll::Ready(Some(Err(unpack_error(error))));
                 }
                 Poll::Ready(Some(Ok(batch))) => {
                     let result = (|| {
@@ -1563,17 +1520,12 @@ impl Stream for UnpackStream {
                             })
                     })();
                     match result {
-                        Ok(chunks) => {
-                            if chunks.is_empty() {
-                                empty_batches += 1;
-                                if empty_batches == MAX_EMPTY_BATCHES_PER_POLL {
-                                    cx.waker().wake_by_ref();
-                                    return Poll::Pending;
-                                }
-                            } else {
-                                this.pending = chunks.into_iter();
+                        Ok(chunks) if chunks.is_empty() => {
+                            if yield_after_empty_batches(&mut empty_batches, cx) {
+                                return Poll::Pending;
                             }
                         }
+                        Ok(chunks) => this.pending = chunks.into_iter(),
                         Err(error) => {
                             this.finish();
                             return Poll::Ready(Some(Err(unpack_error(error))));
@@ -1625,12 +1577,7 @@ impl Stream for UnpackEvaluatedStream {
                 }
                 Poll::Ready(Some(Err(error))) => {
                     this.finish();
-                    return Poll::Ready(Some(Err(BoxedError::new(
-                        crate::error::Error::GeneralDataFusion {
-                            error,
-                            location: snafu::Location::default(),
-                        },
-                    ))));
+                    return Poll::Ready(Some(Err(unpack_error(error))));
                 }
                 Poll::Ready(Some(Ok(batch))) => {
                     let result = (|| {
@@ -1648,17 +1595,12 @@ impl Stream for UnpackEvaluatedStream {
                             })
                     })();
                     match result {
-                        Ok(chunks) => {
-                            if chunks.is_empty() {
-                                empty_batches += 1;
-                                if empty_batches == MAX_EMPTY_BATCHES_PER_POLL {
-                                    cx.waker().wake_by_ref();
-                                    return Poll::Pending;
-                                }
-                            } else {
-                                this.pending = chunks.into_iter();
+                        Ok(chunks) if chunks.is_empty() => {
+                            if yield_after_empty_batches(&mut empty_batches, cx) {
+                                return Poll::Pending;
                             }
                         }
+                        Ok(chunks) => this.pending = chunks.into_iter(),
                         Err(error) => {
                             this.finish();
                             return Poll::Ready(Some(Err(unpack_error(error))));
@@ -1672,6 +1614,17 @@ impl Stream for UnpackEvaluatedStream {
 
 /// How many empty batches one poll reads before yielding, so a stream of them cannot hold the task.
 const MAX_EMPTY_BATCHES_PER_POLL: usize = 32;
+
+/// Counts one empty batch read by the current poll, and once the poll has read
+/// [`MAX_EMPTY_BATCHES_PER_POLL`] of them, wakes the task and tells the caller to yield.
+fn yield_after_empty_batches(empty_batches: &mut usize, cx: &Context<'_>) -> bool {
+    *empty_batches += 1;
+    if *empty_batches == MAX_EMPTY_BATCHES_PER_POLL {
+        cx.waker().wake_by_ref();
+        return true;
+    }
+    false
+}
 
 /// Wraps a decode or validation error as the boxed error an unpack stream reports.
 fn unpack_error(error: DataFusionError) -> BoxedError {

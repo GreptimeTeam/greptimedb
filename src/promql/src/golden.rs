@@ -258,7 +258,7 @@ pub(crate) fn assert_result(case: &Case, actual: impl IntoIterator<Item = Series
             .collect::<Vec<_>>();
         for (point, row) in actual.time.positions() {
             for cursor in &mut cursors {
-                match cursor.at(row).expect("the axis and the fields are aligned") {
+                match cursor.at(row) {
                     SampleRef::Float(value) => present.push((point, value)),
                     SampleRef::Missing => {}
                     _ => panic!("{}: non-float output", context()),
@@ -326,13 +326,11 @@ fn fold_one(pieces: Vec<Series>) -> Series {
         for (position, row) in piece.time.positions() {
             let values: Vec<Option<f64>> = cursors
                 .iter_mut()
-                .map(
-                    |field| match field.at(row).expect("the axis and the fields are aligned") {
-                        SampleRef::Float(value) => Some(value),
-                        SampleRef::Missing => None,
-                        _ => panic!("a fixture only pins float outputs"),
-                    },
-                )
+                .map(|field| match field.at(row) {
+                    SampleRef::Float(value) => Some(value),
+                    SampleRef::Missing => None,
+                    _ => panic!("a fixture only pins float outputs"),
+                })
                 .collect();
             if values.iter().any(Option::is_some) {
                 assert!(

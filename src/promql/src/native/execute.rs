@@ -691,7 +691,15 @@ impl InstantRuntime {
             self.selection.lookback_ms,
             self.selection.offset_ms,
         );
-        usize::try_from(span.count).unwrap_or(usize::MAX)
+        let points = usize::try_from(span.count).unwrap_or(usize::MAX);
+        if self.selection.lookback_ms == 0 {
+            // Each point then selects a sample exactly at it, so no more points than samples.
+            let rows = series()
+                .map(|chunk| chunk.time.len())
+                .fold(0usize, usize::saturating_add);
+            return points.min(rows);
+        }
+        points
     }
 
     /// The largest histogram row of each field, `None` for a float field.
@@ -766,12 +774,16 @@ impl InstantRuntime {
             self.time_unit
                 .is_at(ticks.as_ref()[index as usize], instant_ms)
         };
-        // The existing planner's `InstantManipulate` reads a stale marker from the first field
-        // only, so a marker in another field does not suppress the row.
-        let staleness = fields
-            .get(0)
-            .cloned()
-            .map_or_else(|| fields.clone(), SeriesFields::one);
+        // Matrix rows follow `SeriesNormalize`, which drops a row stale in any field; every other
+        // selection follows `InstantManipulate`, which reads the marker from the first field only.
+        let staleness = if self.selection.value == InstantValue::MatrixRows {
+            fields.clone()
+        } else {
+            fields
+                .get(0)
+                .cloned()
+                .map_or_else(|| fields.clone(), SeriesFields::one)
+        };
         let grid = Arc::clone(&self.selection.output_grid);
         let spec = grid.spec();
         if let Some(at_ms) = self.selection.at_ms {
@@ -819,7 +831,7 @@ impl InstantRuntime {
                 return no_row_chunk(&self.answer, self.output_metric(&metric)?);
             };
             let grid_len = usize::try_from(spec.len).unwrap_or(usize::MAX);
-            if self.selection.value != InstantValue::Sample {
+            if !self.selection.value.reports_samples() {
                 let indices = vec![index; grid_len];
                 let timestamps = grid
                     .timestamps()
@@ -833,12 +845,12 @@ impl InstantRuntime {
             for cursor in &mut cursors {
                 row.push(owned(
                     cursor
-                        .at(index as usize)
+                        .try_at(index as usize)
                         .ok_or_else(|| missing_row(index as usize))?,
                 )?);
             }
             for position in 0..grid_len {
-                self.output.push_samples(position, &row)?;
+                self.push_row(position, &row)?;
             }
             return match self.output.finish(metric.clone())? {
                 Some(series) => EvaluatedChunk::try_new(series, true),
@@ -861,7 +873,7 @@ impl InstantRuntime {
                 .filter(|&(index, timestamp)| at_instant(index, i128::from(timestamp) - offset_ms))
                 .unzip();
         }
-        if self.selection.value != InstantValue::Sample {
+        if !self.selection.value.reports_samples() {
             return self.project(&metric, time, &fields, &indices, &timestamps);
         }
         self.output.begin_series();
@@ -876,13 +888,12 @@ impl InstantRuntime {
             // Consecutive grid points can select the same source row.
             if read != Some(index) {
                 for (slot, cursor) in row.iter_mut().zip(&mut cursors) {
-                    let sample = cursor.at(index).ok_or_else(|| missing_row(index))?;
+                    let sample = cursor.try_at(index).ok_or_else(|| missing_row(index))?;
                     *slot = owned(sample)?;
                 }
                 read = Some(index);
             }
-            // The builder drops a position where every field is empty.
-            self.output.push_samples(position, &row)?;
+            self.push_row(position, &row)?;
         }
         match self.output.finish(metric.clone())? {
             Some(series) => EvaluatedChunk::try_new(series, true),
@@ -890,11 +901,27 @@ impl InstantRuntime {
         }
     }
 
+    /// Pushes the selected `row` at grid `position`. A selection of samples drops a row whose
+    /// fields are all empty; stored rows and matrix rows keep it as a row of nulls.
+    fn push_row(&mut self, position: usize, row: &[Option<GridSample>]) -> Result<()> {
+        if matches!(
+            self.selection.value,
+            InstantValue::Row | InstantValue::MatrixRows
+        ) {
+            self.output.push_stored_row(position, row)
+        } else {
+            self.output.push_samples(position, row)
+        }
+    }
+
     /// The labels this selection reports a series under: `timestamp(x)` drops the metric name.
     fn output_metric(&self, metric: &SeriesLabels) -> Result<SeriesLabels> {
         match self.selection.value {
             InstantValue::Timestamp => drop_metric_name(metric),
-            InstantValue::Sample | InstantValue::InfoTimestamp => Ok(metric.clone()),
+            InstantValue::Sample
+            | InstantValue::Row
+            | InstantValue::MatrixRows
+            | InstantValue::InfoTimestamp => Ok(metric.clone()),
         }
     }
 
@@ -914,7 +941,7 @@ impl InstantRuntime {
             InstantValue::InfoTimestamp => {
                 info_sample_times(&self.answer, metric, time, fields, indices, timestamps)?
             }
-            InstantValue::Sample => {
+            InstantValue::Sample | InstantValue::Row | InstantValue::MatrixRows => {
                 return Err(DataFusionError::Internal(
                     "an instant selection of samples has no sample times to project".to_string(),
                 ));
@@ -3857,7 +3884,7 @@ impl RuntimeNode {
                     {
                         let mut cursor = series.fields.as_slice()[0].cursor();
                         for row in 0..len {
-                            values.push(match cursor.at(row) {
+                            values.push(match cursor.try_at(row) {
                                 Some(SampleRef::Float(value)) => Some(value),
                                 _ => None,
                             });
@@ -3951,7 +3978,7 @@ impl RuntimeNode {
                         let collected = {
                             let mut cursor = series.fields.as_slice()[0].cursor();
                             (0..len)
-                                .map(|row| match cursor.at(row) {
+                                .map(|row| match cursor.try_at(row) {
                                     Some(SampleRef::Float(v)) => Some(v),
                                     _ => None,
                                 })
@@ -4922,7 +4949,7 @@ impl NodeState {
         };
         let (positions, closing) = (chunk.time.len(), chunk.is_last);
         // A timestamp selection materializes the grid's timestamps.
-        if instant.selection.value != InstantValue::Sample {
+        if !instant.selection.value.reports_samples() {
             self.buffer.reserve_grid(&instant.selection.output_grid)?;
         }
         self.buffer.grow(raw_bytes(&chunk))?;

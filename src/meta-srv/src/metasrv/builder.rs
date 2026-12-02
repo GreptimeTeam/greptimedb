@@ -232,6 +232,23 @@ impl MetasrvBuilder {
 
         let options = options.unwrap_or_default();
         options.gc.validate()?;
+        if let Some(plugins) = &plugins
+            && plugins.get::<auth::UserProviderRef>().is_some()
+        {
+            ensure!(
+                plugins.get::<auth::PermissionCheckerRef>().is_some(),
+                error::InvalidArgumentsSnafu {
+                    err_msg: "A metasrv user provider requires a permission checker",
+                }
+            );
+        } else {
+            ensure!(
+                options.user_provider.is_none(),
+                error::InvalidArgumentsSnafu {
+                    err_msg: "No metasrv user provider registered for the configured user_provider",
+                }
+            );
+        }
 
         let kv_backend = kv_backend.unwrap_or_else(|| Arc::new(MemoryKvBackend::new()));
         let in_memory = in_memory.unwrap_or_else(|| Arc::new(MemoryKvBackend::new()));
@@ -851,6 +868,39 @@ pub struct DdlManagerConfigureContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn test_configured_user_provider_requires_registered_provider() {
+        let options = MetasrvOptions {
+            user_provider: Some("static_user_provider:cmd:user=secret".to_string().into()),
+            ..Default::default()
+        };
+        for builder in [
+            MetasrvBuilder::new(),
+            MetasrvBuilder::new().plugins(Plugins::new()),
+        ] {
+            let result = builder.options(options.clone()).build().await;
+            assert!(matches!(
+                result,
+                Err(error::Error::InvalidArguments { err_msg, .. })
+                    if err_msg == "No metasrv user provider registered for the configured user_provider"
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_user_provider_requires_permission_checker() {
+        let plugins = Plugins::new();
+        plugins.insert::<auth::UserProviderRef>(
+            auth::user_provider_from_option("static_user_provider:cmd:user=secret").unwrap(),
+        );
+        let result = MetasrvBuilder::new().plugins(plugins).build().await;
+        assert!(matches!(
+            result,
+            Err(error::Error::InvalidArguments { err_msg, .. })
+                if err_msg == "A metasrv user provider requires a permission checker"
+        ));
+    }
 
     #[tokio::test]
     async fn test_migration_factory_is_resolved_during_construction() {

@@ -459,7 +459,7 @@ fn a_multi_run_series_keeps_one_row_per_value() {
     let read: Vec<(usize, f64)> = series
         .time
         .positions()
-        .map(|(position, row)| match cursor.at(row).expect("aligned") {
+        .map(|(position, row)| match cursor.at(row) {
             SampleRef::Float(value) => (position, value),
             _ => panic!("expected a float"),
         })
@@ -959,13 +959,7 @@ mod acceptance {
                     SampleRef::Missing => None,
                     SampleRef::Histogram(_) => panic!("unexpected histogram"),
                 };
-                (
-                    position,
-                    vec![
-                        read(a.at(row).expect("field a is aligned")),
-                        read(b.at(row).expect("field b is aligned")),
-                    ],
-                )
+                (position, vec![read(a.at(row)), read(b.at(row))])
             })
             .collect();
         assert_eq!(
@@ -1048,7 +1042,7 @@ mod acceptance {
         let mut histograms = series.fields.as_slice()[1].cursor();
         for &(position, has_float, has_histogram) in &expected_rows {
             let row = series.time.row_of(position).expect("a carried position");
-            match (floats.at(row).expect("aligned"), has_float) {
+            match (floats.at(row), has_float) {
                 (SampleRef::Float(value), true) => {
                     assert_eq!(value, position as f64);
                 }
@@ -1063,7 +1057,7 @@ mod acceptance {
                     }
                 ),
             }
-            match (histograms.at(row).expect("aligned"), has_histogram) {
+            match (histograms.at(row), has_histogram) {
                 (SampleRef::Histogram(view), true) => {
                     assert_eq!(view.count, 1.0, "the histogram kept its count");
                 }
@@ -1211,7 +1205,7 @@ mod acceptance {
             series
                 .time
                 .positions()
-                .map(|(_, row)| match cursor.at(row).expect("aligned") {
+                .map(|(_, row)| match cursor.at(row) {
                     SampleRef::Float(value) => Some(value),
                     SampleRef::Missing => None,
                     SampleRef::Histogram(_) => panic!("unexpected histogram"),

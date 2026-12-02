@@ -29,7 +29,7 @@ use object_store::ObjectStore;
 use object_store::layers::mock::{self, MockLayerBuilder, oio};
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::RegionMetadataRef;
-use store_api::storage::FileId;
+use store_api::storage::{FileId, RegionId};
 
 use super::metadata::{Bounds, FOOTER_SIZE, Group, HEADER_SIZE, Page, PayloadReference};
 use super::*;
@@ -97,6 +97,39 @@ fn test_narthex_requires_one_value_field() {
         };
         parquet_options.validate_schema(&metadata).unwrap();
     }
+}
+
+#[test]
+fn memory_block_keeps_one_large_primary_key() {
+    use datatypes::arrow::array::{DictionaryArray, UInt32Array};
+    use datatypes::arrow::compute::take_record_batch;
+
+    let metadata = metadata();
+    let tag = "x".repeat(256 * 1024);
+    let key = new_sparse_primary_key(&[&tag, "b"], &metadata, 1, 42);
+    let row = keyed_batch(&metadata, std::slice::from_ref(&key), &[0], true);
+    let half = take_record_batch(&row, &UInt32Array::from(vec![0; 4096])).unwrap();
+    let mut writer = writer::SamplesWriter::memory(metadata, Default::default()).unwrap();
+    writer.push_memory(&half).unwrap();
+    writer.push_memory(&half).unwrap();
+    let part = writer.finish_memory().unwrap();
+    let batches = part.read(row.schema()).collect::<Result<Vec<_>>>().unwrap();
+    let [block] = batches.as_slice() else {
+        panic!("expected one block");
+    };
+    let keys = block
+        .column(2)
+        .as_any()
+        .downcast_ref::<DictionaryArray<UInt32Type>>()
+        .unwrap();
+    assert_eq!(8192, keys.len());
+    let values = keys
+        .values()
+        .as_any()
+        .downcast_ref::<BinaryArray>()
+        .unwrap();
+    assert_eq!(1, values.len());
+    assert_eq!(key.as_slice(), values.value(0));
 }
 
 fn store() -> ObjectStore {
@@ -273,6 +306,21 @@ async fn build(
         parts.iter().map(|part| part.file_size),
     )
 }
+
+async fn upload_memory_part(
+    store: &ObjectStore,
+    region_id: RegionId,
+    part: &super::bulk::NarthexBulkPart,
+) -> FileHandle {
+    let prefix = location::narthex_file_dir(REGION_DIR, part.file_id());
+    part.upload(store, &prefix, region_id, None).await.unwrap();
+    samples_handle(
+        RegionFileId::new(region_id, part.file_id()),
+        part.manifest().len() as u64,
+        part.parts().iter().map(|p| p.len() as u64),
+    )
+}
+
 /// Replaces a single part and updates the manifest and SST sizes to match.
 async fn rewrite_part(
     store: &ObjectStore,
@@ -482,8 +530,9 @@ fn sample_codecs_preserve_bits_and_reject_corruption() {
         );
     }
 }
+#[rstest::rstest]
 #[tokio::test]
-async fn lossless_round_trip_all_units_and_input_batches() {
+async fn lossless_round_trip_all_units_and_input_batches(#[values(false, true)] direct: bool) {
     for timestamp_type in [
         ConcreteDataType::timestamp_second_datatype(),
         ConcreteDataType::timestamp_millisecond_datatype(),
@@ -510,13 +559,32 @@ async fn lossless_round_trip_all_units_and_input_batches() {
             (1, 42, 0, 7, 1, Some(u64::MAX)),
             (2, 42, 5, u64::MAX, 1, None),
         ];
-        let handle = build(
-            &format,
-            &store,
-            m.clone(),
-            &[batch(&m, &rows[..2], false), batch(&m, &rows[2..], true)],
-        )
-        .await;
+        let batches = [batch(&m, &rows[..2], false), batch(&m, &rows[2..], true)];
+        let handle = if direct {
+            let mut writer = super::writer::SamplesWriter::memory(
+                m.clone(),
+                ColumnarSamplesFormat {
+                    part_bytes: 1,
+                    ..format.clone()
+                },
+            )
+            .unwrap();
+            for batch in &batches {
+                writer.push_memory(batch).unwrap();
+            }
+            let part = writer.finish_memory().unwrap();
+            assert!(part.parts().len() > 1);
+            let mut keys = part.primary_keys().collect::<Vec<_>>();
+            keys.dedup();
+            let expected: Vec<Bytes> = [1, 2]
+                .into_iter()
+                .map(|table_id| new_sparse_primary_key(&["a", "b"], &m, table_id, 42).into())
+                .collect();
+            assert_eq!(expected, keys);
+            upload_memory_part(&store, m.region_id, &part).await
+        } else {
+            build(&format, &store, m.clone(), &batches).await
+        };
         let reader = format.reader(store.clone(), handle.clone()).await.unwrap();
         let result = reader
             .read(full_request())
@@ -996,8 +1064,11 @@ impl mock::Read for RecordingRead {
         self.inner.read(range).await
     }
 }
+#[rstest::rstest]
+#[case::object_store(false)]
+#[case::direct_upload(true)]
 #[tokio::test]
-async fn group_pruning_preserves_colliding_keys_and_skips_unselected_ranges() {
+async fn group_pruning_preserves_colliding_keys_and_skips_unselected_ranges(#[case] direct: bool) {
     let store = store();
     let meta = metadata();
     let format = ColumnarSamplesFormat {
@@ -1009,13 +1080,15 @@ async fn group_pruning_preserves_colliding_keys_and_skips_unselected_ranges() {
     let partner = exact(&meta, &["a", "c"], 1, 7);
     let other = exact(&meta, &["a", "d"], 1, 8);
     let keys = [&selected, &selected, &partner, &other].map(|key| key.bytes().to_vec());
-    let handle = build(
-        &format,
-        &store,
-        meta.clone(),
-        &[keyed_batch(&meta, &keys, &[10, 50, 50, 50], true)],
-    )
-    .await;
+    let batch = keyed_batch(&meta, &keys, &[10, 50, 50, 50], true);
+    let handle = if direct {
+        let mut writer = writer::SamplesWriter::memory(meta.clone(), format.clone()).unwrap();
+        writer.push_memory(&batch).unwrap();
+        let part = writer.finish_memory().unwrap();
+        upload_memory_part(&store, meta.region_id, &part).await
+    } else {
+        build(&format, &store, meta, &[batch]).await
+    };
     let manifest = manifest(&store, &handle).await;
     assert_eq!(1, manifest.files.len());
     let path = manifest.part_path(0);
@@ -1049,7 +1122,9 @@ async fn group_pruning_preserves_colliding_keys_and_skips_unselected_ranges() {
         .unwrap();
     assert_eq!(batches.len(), 1);
     assert_eq!(batches[0].key, selected);
-    assert_eq!(collect_rows(&batches)[0].2, 50);
+    let rows = collect_rows(&batches);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].2, 50);
     // Group 0 misses on time and group 3 misses on ID. Group 2 shares both
     // coarse bounds with the match, so only its exact key can disqualify it.
     {
@@ -1636,8 +1711,9 @@ impl mock::Write for FaultyWriter {
         self.inner.abort().await
     }
 }
+#[rstest::rstest]
 #[tokio::test]
-async fn output_failures_and_cancelled_finish_clean_up() {
+async fn output_failures_and_cancelled_finish_clean_up(#[values(false, true)] direct: bool) {
     let m = metadata();
     let format = ColumnarSamplesFormat::default();
     for (manifest_only, fail_write, cancel) in [
@@ -1645,6 +1721,7 @@ async fn output_failures_and_cancelled_finish_clean_up() {
         (false, false, false),
         (true, false, false),
         (false, false, true),
+        (true, false, true),
     ] {
         let store = store();
         let closing = Arc::new(tokio::sync::Notify::new());
@@ -1666,28 +1743,50 @@ async fn output_failures_and_cancelled_finish_clean_up() {
         let id = FileId::random();
         let generation = FileId::random();
         let prefix = format!("{}/samples/{generation}/", m.region_id.as_u64());
-        let mut writer = format
-            .writer(
-                m.clone(),
-                store.clone().layer(layer),
-                &prefix,
-                id,
-                generation,
-            )
-            .unwrap();
-        writer
-            .write(&batch(&m, &[(1, 1, 0, 1, 1, Some(7))], false))
-            .await
-            .unwrap();
+        let target = store.clone().layer(layer);
+        let batch = batch(
+            &m,
+            &[(1, 1, 0, 1, 1, Some(7)), (1, 2, 0, 2, 0, None)],
+            false,
+        );
+        let prefix_for_write = prefix.clone();
+        let metadata = m.clone();
+        let format = format.clone();
+        let write = async move {
+            if direct {
+                let region_id = metadata.region_id;
+                let mut writer = super::writer::SamplesWriter::memory(
+                    metadata,
+                    ColumnarSamplesFormat {
+                        part_bytes: 1,
+                        ..Default::default()
+                    },
+                )?;
+                writer.push_memory(&batch)?;
+                let part = writer.finish_memory()?;
+                assert_eq!(part.parts().len(), 2);
+                part.upload(&target, &prefix_for_write, region_id, None)
+                    .await
+            } else {
+                let mut writer =
+                    format.writer(metadata, target, &prefix_for_write, id, generation)?;
+                writer.write(&batch).await?;
+                writer.finish().await.map(|_| ())
+            }
+        };
         if cancel {
-            let task = tokio::spawn(async move { writer.finish().await });
+            let task = tokio::spawn(write);
             tokio::time::timeout(Duration::from_secs(5), closing.notified())
                 .await
                 .unwrap();
             task.abort();
             assert!(task.await.unwrap_err().is_cancelled());
+            if direct {
+                // Flush owns the final objects when it cancels a direct upload.
+                continue;
+            }
         } else {
-            assert!(writer.finish().await.is_err());
+            assert!(write.await.is_err());
         }
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -2703,6 +2802,17 @@ async fn native_histogram_fields_round_trip_and_split_by_chunk_limit() {
         ],
     )
     .unwrap();
+    let mut bulk = super::writer::SamplesWriter::memory(m.clone(), Default::default()).unwrap();
+    bulk.push_memory(&input).unwrap();
+    let encoded = bulk.finish_memory().unwrap();
+    let batches = encoded
+        .read(input.schema())
+        .collect::<crate::error::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(
+        input,
+        datatypes::arrow::compute::concat_batches(&input.schema(), &batches).unwrap()
+    );
     let store = store();
     let format = ColumnarSamplesFormat::default();
     // Two input batches, so a block also concatenates rows borrowed from different batches.
