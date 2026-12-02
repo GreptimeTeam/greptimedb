@@ -18,7 +18,7 @@
 //! one tree builds independent executions. A caller registers the tree's per-node metric handles
 //! into its own metrics set once, before the execution starts.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use common_query::promql_annotations::PromqlAnnotationCollector;
@@ -200,86 +200,62 @@ fn sample_slice_bytes(fields: &SeriesFields) -> usize {
         .fold(0usize, usize::saturating_add)
 }
 
-/// The Arrow allocations (values and validity bitmaps) `series`' samples live in that neither
-/// `billed` nor this chunk has already listed, with their bytes: full capacity plus one identity
-/// slot each. A retained slice keeps its whole allocation resident, so it is billed in full, once.
+/// Every Arrow allocation (values and validity bitmaps) `series`' samples live in, once, with its
+/// bytes: full capacity plus one identity slot. A retained slice keeps its whole allocation
+/// resident, so it is billed in full.
 ///
 /// The identity is [`Buffer::data_ptr`], shared by every slice of one allocation; it stays unique
-/// while remembered because the retained chunk keeps the allocation alive. The caller adds the
-/// returned identities to `billed` after retaining the chunk.
-pub(crate) fn unbilled_sample_buffers(
-    series: &Series,
-    billed: &HashSet<usize>,
-) -> (Vec<usize>, usize) {
-    let mut fresh: Vec<usize> = Vec::new();
-    let mut bytes = 0usize;
+/// while remembered because the retained chunk keeps the allocation alive.
+fn sample_allocations(series: &Series) -> Vec<(usize, usize)> {
+    let mut allocations = Vec::new();
     for field in series.fields.iter() {
         for segment in field.segments() {
             match segment.dense() {
-                Some(DenseSamplesRef::Float(values)) => {
-                    unbilled_array_buffers(values, &mut fresh, billed, &mut bytes)
-                }
+                Some(DenseSamplesRef::Float(values)) => array_allocations(values, &mut allocations),
                 Some(DenseSamplesRef::Histogram(histograms)) => {
-                    unbilled_array_buffers(histograms.indices(), &mut fresh, billed, &mut bytes)
+                    array_allocations(histograms.indices(), &mut allocations)
                 }
                 Some(DenseSamplesRef::Mixed(mixed)) => {
-                    unbilled_array_buffers(mixed.floats(), &mut fresh, billed, &mut bytes);
-                    unbilled_array_buffers(
-                        mixed.histograms().indices(),
-                        &mut fresh,
-                        billed,
-                        &mut bytes,
-                    );
+                    array_allocations(mixed.floats(), &mut allocations);
+                    array_allocations(mixed.histograms().indices(), &mut allocations);
                 }
                 // `segments` hands out dense segments only, so a nested chunk never reaches here.
                 None => {}
             }
         }
     }
-    (fresh, bytes)
+    allocations
 }
 
-/// [`unbilled_buffer`] for a sample array's values and validity bitmap.
-fn unbilled_array_buffers<T: ArrowPrimitiveType>(
+/// [`sample_allocations`] for a sample array's values and validity bitmap.
+fn array_allocations<T: ArrowPrimitiveType>(
     values: &PrimitiveArray<T>,
-    fresh: &mut Vec<usize>,
-    billed: &HashSet<usize>,
-    bytes: &mut usize,
+    allocations: &mut Vec<(usize, usize)>,
 ) {
-    unbilled_buffer(values.values().inner(), fresh, billed, bytes);
+    buffer_allocation(values.values().inner(), allocations);
     if let Some(nulls) = values.nulls() {
-        unbilled_buffer(nulls.buffer(), fresh, billed, bytes);
+        buffer_allocation(nulls.buffer(), allocations);
     }
 }
 
-/// Adds the allocation `buffer` is a slice of to `fresh` and `bytes`, once.
-fn unbilled_buffer(
-    buffer: &Buffer,
-    fresh: &mut Vec<usize>,
-    billed: &HashSet<usize>,
-    bytes: &mut usize,
-) {
+/// Adds the allocation `buffer` is a slice of to `allocations`, once.
+fn buffer_allocation(buffer: &Buffer, allocations: &mut Vec<(usize, usize)>) {
     let held = buffer_bytes(buffer);
     if held == 0 {
         return;
     }
     let identity = buffer.data_ptr().as_ptr() as usize;
-    if billed.contains(&identity) || fresh.contains(&identity) {
+    if allocations.iter().any(|(seen, _)| *seen == identity) {
         return;
     }
-    fresh.push(identity);
-    *bytes = bytes
-        .saturating_add(held)
-        .saturating_add(std::mem::size_of::<usize>());
+    allocations.push((identity, held.saturating_add(std::mem::size_of::<usize>())));
 }
 
-/// The histogram tables `series` references that neither `billed` nor this chunk has already
-/// listed, with their [`table_bytes`] plus one identity slot each. The identity is the `Arc`'s
-/// address, unique while the retained chunk keeps the table alive. The caller adds the identities
-/// to `billed` after retaining the chunk.
-pub(crate) fn unbilled_tables(series: &Series, billed: &HashSet<usize>) -> (Vec<usize>, usize) {
-    let mut fresh: Vec<usize> = Vec::new();
-    let mut bytes = 0usize;
+/// Every histogram table `series` references, once, with its [`table_bytes`] plus one identity
+/// slot. The identity is the `Arc`'s address, unique while the retained chunk keeps the table
+/// alive.
+fn table_allocations(series: &Series) -> Vec<(usize, usize)> {
+    let mut tables: Vec<(usize, usize)> = Vec::new();
     for field in series.fields.iter() {
         for segment in field.segments() {
             let table = match segment.dense() {
@@ -288,16 +264,45 @@ pub(crate) fn unbilled_tables(series: &Series, billed: &HashSet<usize>) -> (Vec<
                 _ => continue,
             };
             let identity = Arc::as_ptr(table) as usize;
-            if billed.contains(&identity) || fresh.contains(&identity) {
+            if tables.iter().any(|(seen, _)| *seen == identity) {
                 continue;
             }
-            fresh.push(identity);
-            bytes = bytes
-                .saturating_add(table_bytes(table))
-                .saturating_add(std::mem::size_of::<usize>());
+            tables.push((
+                identity,
+                table_bytes(table).saturating_add(std::mem::size_of::<usize>()),
+            ));
         }
     }
+    tables
+}
+
+/// The entries of `allocations` not in `billed`, with their total bytes.
+fn unbilled(allocations: Vec<(usize, usize)>, billed: &HashSet<usize>) -> (Vec<usize>, usize) {
+    let mut bytes = 0usize;
+    let fresh = allocations
+        .into_iter()
+        .filter(|(identity, _)| !billed.contains(identity))
+        .map(|(identity, held)| {
+            bytes = bytes.saturating_add(held);
+            identity
+        })
+        .collect();
     (fresh, bytes)
+}
+
+/// The [`sample_allocations`] of `series` that `billed` does not list, with their bytes. The
+/// caller adds the returned identities to `billed` after retaining the chunk.
+pub(crate) fn unbilled_sample_buffers(
+    series: &Series,
+    billed: &HashSet<usize>,
+) -> (Vec<usize>, usize) {
+    unbilled(sample_allocations(series), billed)
+}
+
+/// The [`table_allocations`] of `series` that `billed` does not list, with their bytes. The caller
+/// adds the returned identities to `billed` after retaining the chunk.
+pub(crate) fn unbilled_tables(series: &Series, billed: &HashSet<usize>) -> (Vec<usize>, usize) {
+    unbilled(table_allocations(series), billed)
 }
 
 /// A rough workspace estimate for merging fragments that hold `rows` rows between them. Values
@@ -945,6 +950,98 @@ impl InstantRuntime {
     }
 }
 
+/// The chunks a streaming node pulls while a dynamic scalar it needs is still pending. Queued at
+/// the source, every slice would be billed its whole allocation; here each allocation is billed
+/// once, and released when the last held chunk referencing it is handed on.
+#[derive(Default)]
+struct HeldInput {
+    /// In arrival order.
+    chunks: VecDeque<HeldChunk>,
+    /// Per sample allocation and histogram table: its bytes and how many held chunks reference it.
+    allocations: HashMap<usize, (usize, usize)>,
+    /// The deque's slots plus what each held chunk and each referenced allocation is billed.
+    bytes: usize,
+}
+
+struct HeldChunk {
+    chunk: EvaluatedChunk,
+    /// The allocations and tables the chunk references.
+    references: Vec<usize>,
+    /// [`chunk_bytes_beside_samples`] plus the `references` list.
+    beside: usize,
+}
+
+impl HeldInput {
+    /// Holds `chunk`, growing `buffer` first so a refused chunk leaves nothing behind.
+    fn hold(&mut self, chunk: EvaluatedChunk, buffer: &mut NodeBuffer) -> Result<()> {
+        let mut allocations = sample_allocations(&chunk.series);
+        allocations.extend(table_allocations(&chunk.series));
+        let beside = chunk_bytes_beside_samples(&chunk.series).saturating_add(
+            allocations
+                .len()
+                .saturating_mul(std::mem::size_of::<usize>()),
+        );
+        let fresh = allocations
+            .iter()
+            .filter(|(identity, _)| !self.allocations.contains_key(identity))
+            .fold(0usize, |total, (_, held)| total.saturating_add(*held));
+        let capacity = self.chunks.capacity();
+        let target = if self.chunks.len() == capacity {
+            capacity.saturating_mul(2).max(4)
+        } else {
+            capacity
+        };
+        let bytes = beside.saturating_add(fresh).saturating_add(
+            target
+                .saturating_sub(capacity)
+                .saturating_mul(std::mem::size_of::<HeldChunk>()),
+        );
+        buffer.grow(bytes)?;
+        self.chunks
+            .try_reserve_exact(target.saturating_sub(self.chunks.len()))
+            .map_err(|error| {
+                DataFusionError::Execution(format!("cannot hold a pending input chunk: {error}"))
+            })?;
+        let mut references = Vec::with_capacity(allocations.len());
+        for (identity, held) in allocations {
+            self.allocations.entry(identity).or_insert((held, 0)).1 += 1;
+            references.push(identity);
+        }
+        self.chunks.push_back(HeldChunk {
+            chunk,
+            references,
+            beside,
+        });
+        self.bytes = self.bytes.saturating_add(bytes);
+        Ok(())
+    }
+
+    /// Hands out the oldest held chunk and stops billing it, and every allocation no other held
+    /// chunk references. Once the last one is out, [`Self::bytes`] is zero.
+    fn pop(&mut self) -> Option<EvaluatedChunk> {
+        let held = self.chunks.pop_front()?;
+        let mut released = held.beside;
+        for identity in held.references {
+            if let Some((bytes, count)) = self.allocations.get_mut(&identity) {
+                *count -= 1;
+                if *count == 0 {
+                    released = released.saturating_add(*bytes);
+                    self.allocations.remove(&identity);
+                }
+            }
+        }
+        self.bytes = self.bytes.saturating_sub(released);
+        if self.chunks.is_empty() {
+            *self = Self::default();
+        }
+        Some(held.chunk)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
+}
+
 /// An input a node reads whole before it computes (a binary operand, or the input of a vector
 /// operation). Chunks are assembled into one series per logical series once the input ends.
 #[derive(Default)]
@@ -1195,17 +1292,25 @@ impl PairKernel {
     }
 }
 
-fn side_name(index: usize) -> &'static str {
-    match index {
-        0 => "left",
-        _ => "right",
+#[derive(Clone, Copy)]
+enum Side {
+    Left,
+    Right,
+}
+
+impl Side {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+        }
     }
 }
 
 /// The owner of a [`RetainedInput`], named in its errors.
 #[derive(Clone, Copy)]
 enum Reader {
-    Operand { side: usize, node: &'static str },
+    Operand { side: Side, node: &'static str },
     Vector,
 }
 
@@ -1219,18 +1324,13 @@ impl Reader {
 
     fn input(self) -> String {
         match self {
-            Self::Operand { side, .. } => format!("its {} operand", side_name(side)),
+            Self::Operand { side, .. } => format!("its {} operand", side.name()),
             Self::Vector => "its input".to_string(),
         }
     }
 }
 
 impl BinaryRuntime {
-    /// This node's evidence slot for a field.
-    fn slot(&self, field: usize) -> (usize, usize) {
-        (self.node_index, field)
-    }
-
     fn new(
         kernel: PairKernel,
         schemas: [Arc<SeriesSchema>; 2],
@@ -1248,7 +1348,7 @@ impl BinaryRuntime {
         }
     }
 
-    fn reader(&self, side: usize) -> Reader {
+    fn reader(&self, side: Side) -> Reader {
         Reader::Operand {
             side,
             node: self.kernel.node(),
@@ -1273,23 +1373,20 @@ impl BinaryRuntime {
         let [left, right] = &self.operands;
         let [left_schema, right_schema] = &self.schemas;
         Ok([
-            left.assemble(left_schema, self.reader(0))?,
-            right.assemble(right_schema, self.reader(1))?,
+            left.assemble(left_schema, self.reader(Side::Left))?,
+            right.assemble(right_schema, self.reader(Side::Right))?,
         ])
     }
 
     /// The bytes the chunk of `side` would add to that operand; see [`RetainedInput::pending`].
-    fn pending(&self, side: usize, chunk: &EvaluatedChunk) -> Result<usize> {
-        self.operands
-            .get(side)
-            .map(|operand| operand.pending(chunk))
-            .ok_or_else(invalid_binary_operand)
+    fn pending(&self, side: Side, chunk: &EvaluatedChunk) -> usize {
+        self.operands[side as usize].pending(chunk)
     }
 
     /// Refuses an operand that ended with a series still open.
     fn closed(&self) -> Result<()> {
-        for (side, operand) in self.operands.iter().enumerate() {
-            operand.ensure_closed(self.reader(side))?;
+        for side in [Side::Left, Side::Right] {
+            self.operands[side as usize].ensure_closed(self.reader(side))?;
         }
         Ok(())
     }
@@ -1297,24 +1394,20 @@ impl BinaryRuntime {
     /// Retains one chunk of the operand at `side`, after the kernel's own operand check. The bound
     /// tree is no proof of what a chunk carries: `Series` fields are public, so a struct-literal
     /// chunk can carry another field count or fewer samples than its axis places rows.
-    fn retain(&mut self, side: usize, chunk: EvaluatedChunk) -> Result<()> {
-        let Some(schema) = self.schemas.get(side) else {
-            return Err(invalid_binary_operand());
-        };
-        validate_binary_operand(schema.as_ref(), std::slice::from_ref(&chunk.series)).map_err(
-            |error| {
-                DataFusionError::Execution(format!(
-                    "{} rejected its {} operand: {error}",
-                    self.kernel.node(),
-                    side_name(side)
-                ))
-            },
-        )?;
+    fn retain(&mut self, side: Side, chunk: EvaluatedChunk) -> Result<()> {
+        validate_binary_operand(
+            self.schemas[side as usize].as_ref(),
+            std::slice::from_ref(&chunk.series),
+        )
+        .map_err(|error| {
+            DataFusionError::Execution(format!(
+                "{} rejected its {} operand: {error}",
+                self.kernel.node(),
+                side.name()
+            ))
+        })?;
         let reader = self.reader(side);
-        let Some(operand) = self.operands.get_mut(side) else {
-            return Err(invalid_binary_operand());
-        };
-        operand.retain(chunk, reader)
+        self.operands[side as usize].retain(chunk, reader)
     }
 
     /// Runs the kernel over both assembled operands, or returns `None` if it already ran.
@@ -1362,7 +1455,7 @@ impl BinaryRuntime {
                         right_schema,
                         right,
                         evidence.map(|evidence| crate::vector_match::NodeEvidence {
-                            node: self.slot(0).0,
+                            node: self.node_index,
                             evidence,
                         }),
                         self.annotations.as_ref(),
@@ -1472,8 +1565,7 @@ impl VectorRuntime {
                 return Err(error);
             }
         };
-        // `limitk` keeps series in input order, as Prometheus does; pieces of one label set are one
-        // series there, so they are merged first.
+        // Pieces of one label set are one series to `limitk`, so they are merged first.
         let assembled = if self.merge_input {
             let rows = assembled.iter().map(|series| series.time.len()).sum();
             buffer.grow(merge_workspace_bytes(
@@ -1772,6 +1864,8 @@ struct BroadcastRuntime {
     sample_schema: Arc<SeriesSchema>,
     /// The bytes charged for a [`BroadcastScalar::Dynamic`] value.
     scalar_bytes: usize,
+    /// Vector chunks pulled before the dynamic value arrived.
+    held: HeldInput,
     annotations: Option<PromqlAnnotationCollector>,
 }
 
@@ -1790,6 +1884,8 @@ struct ParameterizedMapRuntime {
     values: Vec<Option<Series>>,
     /// The bytes charged for `values` and for the constant input's chunk.
     parameter_bytes: usize,
+    /// Input chunks pulled before every parameter arrived.
+    held: HeldInput,
 }
 
 impl ParameterizedMapRuntime {
@@ -2547,7 +2643,7 @@ impl NodeState {
     }
 }
 
-/// Remaining stack below which [`RuntimeNode::build`] and [`RuntimeNode::pull`] grow it. Both
+/// Remaining stack below which [`TreeBuilder::build`] and [`RuntimeNode::pull`] grow it. Both
 /// recurse once per tree level with large debug-build frames (about 140 KiB and 80 KiB, measured on
 /// a 100-term chain), and the tree has no depth limit, so an 8 MiB worker stack can overflow.
 const NATIVE_STACK_RED_ZONE: usize = 512 * 1024;
@@ -2555,41 +2651,60 @@ const NATIVE_STACK_RED_ZONE: usize = 512 * 1024;
 /// Stack added per growth; holds several levels.
 const NATIVE_STACK_GROWTH: usize = 4 * 1024 * 1024;
 
-impl RuntimeNode {
+/// Builds the runtime nodes of one tree, numbering its inputs and pair nodes as it goes.
+struct TreeBuilder<'a> {
+    pool: &'a Arc<dyn MemoryPool>,
+    duplicate_evidence: Option<Arc<DuplicateEvidence>>,
+    sources: &'a SourceFacts,
+    inputs: Vec<InputSlot>,
+    pairs: usize,
+}
+
+impl<'a> TreeBuilder<'a> {
+    fn new(
+        pool: &'a Arc<dyn MemoryPool>,
+        duplicate_evidence: Option<Arc<DuplicateEvidence>>,
+        sources: &'a SourceFacts,
+    ) -> Self {
+        Self {
+            pool,
+            duplicate_evidence,
+            sources,
+            inputs: Vec::new(),
+            pairs: 0,
+        }
+    }
+
     /// Builds the runtime node for `node` and, recursively, for its inputs, growing the stack as it
     /// descends.
-    fn build(
-        node: &NativeNode,
-        pool: &Arc<dyn MemoryPool>,
-        inputs: &mut Vec<InputSlot>,
-        binary_before: &mut usize,
-        location: String,
-        duplicate_evidence: Option<Arc<DuplicateEvidence>>,
-        sources: &SourceFacts,
-    ) -> Result<Self> {
+    fn build(&mut self, node: &NativeNode, location: String) -> Result<RuntimeNode> {
         stacker::maybe_grow(NATIVE_STACK_RED_ZONE, NATIVE_STACK_GROWTH, || {
-            Self::build_within_stack(
-                node,
-                pool,
-                inputs,
-                binary_before,
-                location,
-                duplicate_evidence,
-                sources,
-            )
+            self.build_within_stack(node, location)
         })
     }
 
-    fn build_within_stack(
-        node: &NativeNode,
-        pool: &Arc<dyn MemoryPool>,
-        inputs: &mut Vec<InputSlot>,
-        binary_before: &mut usize,
-        location: String,
-        duplicate_evidence: Option<Arc<DuplicateEvidence>>,
-        sources: &SourceFacts,
-    ) -> Result<Self> {
+    fn pair(&mut self, kernel: PairKernel, schemas: [&Arc<SeriesSchema>; 2]) -> BinaryRuntime {
+        let node_index = self.pairs;
+        self.pairs += 1;
+        BinaryRuntime::new(
+            kernel,
+            schemas.map(Arc::clone),
+            node_index,
+            self.duplicate_evidence.clone(),
+        )
+    }
+
+    fn build_within_stack(&mut self, node: &NativeNode, location: String) -> Result<RuntimeNode> {
         let metrics = Arc::new(NodeMetrics::default());
+        let pool = self.pool;
+        let new_state = |kind: &str| {
+            NodeState::new(
+                format!("native.{kind} at {location}"),
+                Arc::clone(&metrics),
+                pool,
+            )
+        };
+        let at = |role: &str| format!("{location}.{role}");
         let op = match &node.expr {
             NativeExpr::Input(bound) => {
                 if bound.ordering == SeriesOrdering::Interleaved {
@@ -2598,8 +2713,8 @@ impl RuntimeNode {
                         bound.ordering
                     )));
                 }
-                let id = InputId(inputs.len());
-                inputs.push(InputSlot {
+                let id = InputId(self.inputs.len());
+                self.inputs.push(InputSlot {
                     source_index: bound.source_index,
                     kind: LeafKind::of(&node.output)?,
                     open_source_series: false,
@@ -2617,9 +2732,7 @@ impl RuntimeNode {
             }
             NativeExpr::Scalar(_) => RuntimeOp::Scalar,
             NativeExpr::ScalarOf { input } => {
-                let input_schema = input.output.samples().cloned().ok_or_else(|| {
-                    DataFusionError::Execution("scalar() consumes non-sample input".to_string())
-                })?;
+                let input_schema = samples_of(&input.output, "scalar() consumes non-sample input")?;
                 if input_schema.fields.len() != 1 {
                     return Err(DataFusionError::NotImplemented(
                         "the native runtime does not execute multi-field scalar()".into(),
@@ -2628,26 +2741,13 @@ impl RuntimeNode {
                 let grid = input_schema.eval_grid.clone().ok_or_else(|| {
                     DataFusionError::Execution("scalar() consumes raw samples".to_string())
                 })?;
-                let child = Self::build(
-                    input,
-                    pool,
-                    inputs,
-                    binary_before,
-                    format!("{location}.input"),
-                    duplicate_evidence.clone(),
-                    sources,
-                )?;
                 RuntimeOp::ScalarOf {
-                    input: Box::new(child),
+                    input: Box::new(self.build(input, at("input"))?),
                     input_schema,
                     grid,
                     retained: RetainedInput::default(),
                     produced: false,
-                    state: NodeState::new(
-                        format!("native.scalar_of at {location}"),
-                        Arc::clone(&metrics),
-                        pool,
-                    ),
+                    state: new_state("scalar_of"),
                 }
             }
             NativeExpr::EvalTime { date } => {
@@ -2660,62 +2760,22 @@ impl RuntimeNode {
                     grid: Arc::clone(grid),
                     date: *date,
                     produced: false,
-                    state: NodeState::new(
-                        format!("native.time at {location}"),
-                        Arc::clone(&metrics),
-                        pool,
-                    ),
+                    state: new_state("time"),
                 }
             }
-            NativeExpr::VectorOf { input } => {
-                let schema = node.output.samples().cloned().ok_or_else(|| {
-                    DataFusionError::Execution("vector() does not produce samples".to_string())
-                })?;
-                let literal = match &input.expr {
-                    NativeExpr::Scalar(BoundScalar { value }) => Some(*value),
-                    _ => None,
-                };
-                let child = Self::build(
-                    input,
-                    pool,
-                    inputs,
-                    binary_before,
-                    format!("{location}.input"),
-                    duplicate_evidence.clone(),
-                    sources,
-                )?;
-                RuntimeOp::VectorOf {
-                    input: Box::new(child),
-                    literal,
-                    produced: false,
-                    schema,
-                    state: NodeState::new(
-                        format!("native.vector_of at {location}"),
-                        Arc::clone(&metrics),
-                        pool,
-                    ),
-                }
-            }
+            NativeExpr::VectorOf { input } => RuntimeOp::VectorOf {
+                schema: samples_of(&node.output, "vector() does not produce samples")?,
+                literal: literal(input),
+                input: Box::new(self.build(input, at("input"))?),
+                produced: false,
+                state: new_state("vector_of"),
+            },
             NativeExpr::Instant { input, op } => {
-                let child = Self::build(
-                    input,
-                    pool,
-                    inputs,
-                    binary_before,
-                    format!("{location}.input"),
-                    duplicate_evidence.clone(),
-                    sources,
-                )?;
-                let input_schema = input.output.samples().cloned().ok_or_else(|| {
-                    DataFusionError::Execution(
-                        "instant selection consumes non-sample input".to_string(),
-                    )
-                })?;
-                let output_schema = node.output.samples().cloned().ok_or_else(|| {
-                    DataFusionError::Execution(
-                        "instant selection does not produce samples".to_string(),
-                    )
-                })?;
+                let child = self.build(input, at("input"))?;
+                let input_schema =
+                    samples_of(&input.output, "instant selection consumes non-sample input")?;
+                let output_schema =
+                    samples_of(&node.output, "instant selection does not produce samples")?;
                 RuntimeOp::Instant {
                     input: Box::new(child),
                     instant: InstantRuntime::try_new(
@@ -2724,63 +2784,26 @@ impl RuntimeNode {
                         op,
                         input_time_unit(input),
                     )?,
-                    state: {
-                        NodeState::new(
-                            format!("native.instant at {location}"),
-                            Arc::clone(&metrics),
-                            pool,
-                        )
-                    },
+                    state: new_state("instant"),
                 }
             }
-            NativeExpr::Merge { input } => {
-                let child = Self::build(
-                    input,
-                    pool,
-                    inputs,
-                    binary_before,
-                    format!("{location}.input"),
-                    duplicate_evidence.clone(),
-                    sources,
-                )?;
-                let schema = node.output.samples().cloned().ok_or_else(|| {
-                    DataFusionError::Execution("merge does not produce samples".to_string())
-                })?;
-                let state = NodeState::new(
-                    format!("native.merge at {location}"),
-                    Arc::clone(&metrics),
-                    pool,
-                );
-                RuntimeOp::Merge {
-                    input: Box::new(child),
-                    merge: Some(MergeInput::new(schema)),
-                    state,
-                }
-            }
+            NativeExpr::Merge { input } => RuntimeOp::Merge {
+                input: Box::new(self.build(input, at("input"))?),
+                merge: Some(MergeInput::new(samples_of(
+                    &node.output,
+                    "merge does not produce samples",
+                )?)),
+                state: new_state("merge"),
+            },
             NativeExpr::Window { input, op } => {
-                let child = Self::build(
-                    input,
-                    pool,
-                    inputs,
-                    binary_before,
-                    format!("{location}.input"),
-                    duplicate_evidence.clone(),
-                    sources,
-                )?;
-                let input_schema = input.output.samples().cloned().ok_or_else(|| {
-                    DataFusionError::Execution("window consumes non-sample input".to_string())
-                })?;
+                let child = self.build(input, at("input"))?;
+                let input_schema = samples_of(&input.output, "window consumes non-sample input")?;
                 // Collect and merge fragments only when the input cannot prove its series keep
                 // distinct label sets: the same check the canonical pass uses to place merges.
                 let unification =
-                    unifies_its_own_contributions(input, &sources.tags, &sources.metrics);
+                    unifies_its_own_contributions(input, &self.sources.tags, &self.sources.metrics);
                 let merge = matches!(unification, Some(false))
                     .then(|| MergeInput::new(Arc::clone(&input_schema)));
-                let state = NodeState::new(
-                    format!("native.window at {location}"),
-                    Arc::clone(&metrics),
-                    pool,
-                );
                 RuntimeOp::Window {
                     input: Box::new(child),
                     window: Some(
@@ -2793,50 +2816,23 @@ impl RuntimeNode {
                         .with_raw_time_unit(input_time_unit(input)),
                     ),
                     merge,
-                    state,
+                    state: new_state("window"),
                 }
             }
-            NativeExpr::Map { input, op } => {
-                let child = Self::build(
-                    input,
-                    pool,
-                    inputs,
-                    binary_before,
-                    format!("{location}.input"),
-                    duplicate_evidence.clone(),
-                    sources,
-                )?;
-                let schema = node.output.samples().cloned().ok_or_else(|| {
-                    DataFusionError::Execution("map does not produce samples".to_string())
-                })?;
-                let state = NodeState::new(
-                    format!("native.map at {location}"),
-                    Arc::clone(&metrics),
-                    pool,
-                );
-                RuntimeOp::Map {
-                    input: Box::new(child),
-                    map: MapRuntime {
-                        ops: Arc::clone(&op.ops),
-                        schema,
-                    },
-                    state,
-                }
-            }
+            NativeExpr::Map { input, op } => RuntimeOp::Map {
+                input: Box::new(self.build(input, at("input"))?),
+                map: MapRuntime {
+                    ops: Arc::clone(&op.ops),
+                    schema: samples_of(&node.output, "map does not produce samples")?,
+                },
+                state: new_state("map"),
+            },
             NativeExpr::ParameterizedMap {
                 input,
                 op,
                 parameters,
             } => {
-                let child = Self::build(
-                    input,
-                    pool,
-                    inputs,
-                    binary_before,
-                    format!("{location}.input"),
-                    duplicate_evidence.clone(),
-                    sources,
-                )?;
+                let child = self.build(input, at("input"))?;
                 let schema = match &node.output {
                     NativeType::Samples(schema) => Arc::clone(schema),
                     NativeType::Scalar(grid) => Arc::new(scalar_schema(Arc::clone(grid))),
@@ -2847,150 +2843,63 @@ impl RuntimeNode {
                         ));
                     }
                 };
-                let literals = parameters
-                    .iter()
-                    .map(|parameter| match &parameter.expr {
-                        NativeExpr::Scalar(BoundScalar { value }) => Some(*value),
-                        _ => None,
-                    })
-                    .collect();
-                let input_literal = match &input.expr {
-                    NativeExpr::Scalar(BoundScalar { value }) => Some(*value),
-                    _ => None,
-                };
                 let nodes = parameters
                     .iter()
                     .enumerate()
                     .map(|(index, parameter)| {
-                        Self::build(
-                            parameter,
-                            pool,
-                            inputs,
-                            binary_before,
-                            format!("{location}.parameter{index}"),
-                            duplicate_evidence.clone(),
-                            sources,
-                        )
+                        self.build(parameter, format!("{location}.parameter{index}"))
                     })
                     .collect::<Result<Vec<_>>>()?;
-                let state = NodeState::new(
-                    format!("native.map at {location}"),
-                    Arc::clone(&metrics),
-                    pool,
-                );
                 RuntimeOp::ParameterizedMap {
                     input: Box::new(child),
                     parameters: nodes,
                     map: ParameterizedMapRuntime {
                         op: *op,
                         schema,
-                        input_literal,
+                        input_literal: literal(input),
                         input_produced: false,
-                        literals,
+                        literals: parameters.iter().map(literal).collect(),
                         values: vec![None; parameters.len()],
                         parameter_bytes: 0,
+                        held: HeldInput::default(),
                     },
-                    state,
+                    state: new_state("map"),
                 }
             }
-            NativeExpr::Timestamp { input } => {
-                let child = Self::build(
-                    input,
-                    pool,
-                    inputs,
-                    binary_before,
-                    format!("{location}.input"),
-                    duplicate_evidence.clone(),
-                    sources,
-                )?;
-                let schema = node.output.samples().cloned().ok_or_else(|| {
-                    DataFusionError::Execution("timestamp does not produce samples".to_string())
-                })?;
-                let state = NodeState::new(
-                    format!("native.timestamp at {location}"),
-                    Arc::clone(&metrics),
-                    pool,
-                );
-                RuntimeOp::Timestamp {
-                    input: Box::new(child),
-                    schema,
-                    state,
-                }
-            }
+            NativeExpr::Timestamp { input } => RuntimeOp::Timestamp {
+                input: Box::new(self.build(input, at("input"))?),
+                schema: samples_of(&node.output, "timestamp does not produce samples")?,
+                state: new_state("timestamp"),
+            },
             NativeExpr::Binary {
                 left,
                 right,
                 matching,
-            } => {
-                let left_schema = left.output.samples();
-                let right_schema = right.output.samples();
-                let (binary, broadcast) = match (left_schema, right_schema) {
-                    (Some(left_schema), Some(right_schema))
-                        if left_schema.eval_grid.is_some() && right_schema.eval_grid.is_some() =>
-                    {
-                        let node_index = *binary_before;
-                        *binary_before += 1;
-                        (
-                            Some(BinaryRuntime::new(
-                                PairKernel::Binary(Arc::new(matching.clone())),
-                                [Arc::clone(left_schema), Arc::clone(right_schema)],
-                                node_index,
-                                duplicate_evidence.clone(),
-                            )),
-                            None,
-                        )
-                    }
-                    _ => (None, Some(broadcast_runtime(left, right, matching)?)),
-                };
-                let left_node = Self::build(
-                    left,
-                    pool,
-                    inputs,
-                    binary_before,
-                    format!("{location}.left"),
-                    duplicate_evidence.clone(),
-                    sources,
-                )?;
-                let right_node = Self::build(
-                    right,
-                    pool,
-                    inputs,
-                    binary_before,
-                    format!("{location}.right"),
-                    duplicate_evidence.clone(),
-                    sources,
-                )?;
-                match (binary, broadcast) {
-                    (Some(binary), None) => RuntimeOp::Binary {
-                        left: Box::new(left_node),
-                        right: Box::new(right_node),
+            } => match (left.output.samples(), right.output.samples()) {
+                (Some(left_schema), Some(right_schema))
+                    if left_schema.eval_grid.is_some() && right_schema.eval_grid.is_some() =>
+                {
+                    let binary = self.pair(
+                        PairKernel::Binary(Arc::new(matching.clone())),
+                        [left_schema, right_schema],
+                    );
+                    RuntimeOp::Binary {
+                        left: Box::new(self.build(left, at("left"))?),
+                        right: Box::new(self.build(right, at("right"))?),
                         binary,
-                        state: NodeState::new(
-                            format!("native.binary at {location}"),
-                            Arc::clone(&metrics),
-                            pool,
-                        ),
-                    },
-                    (None, Some(broadcast)) => {
-                        let state = NodeState::new(
-                            format!("native.binary at {location}"),
-                            Arc::clone(&metrics),
-                            pool,
-                        );
-                        RuntimeOp::Broadcast {
-                            left: Box::new(left_node),
-                            right: Box::new(right_node),
-                            broadcast,
-                            state,
-                        }
-                    }
-                    _ => {
-                        return Err(DataFusionError::Internal(
-                            "binary runtime build selected conflicting operation modes".to_string(),
-                        ));
+                        state: new_state("binary"),
                     }
                 }
-            }
+                _ => {
+                    let broadcast = broadcast_runtime(left, right, matching)?;
+                    RuntimeOp::Broadcast {
+                        left: Box::new(self.build(left, at("left"))?),
+                        right: Box::new(self.build(right, at("right"))?),
+                        broadcast,
+                        state: new_state("binary"),
+                    }
+                }
+            },
             NativeExpr::Set { left, right, op } => {
                 let (Some(left_schema), Some(right_schema)) =
                     (left.output.samples(), right.output.samples())
@@ -2999,41 +2908,12 @@ impl RuntimeNode {
                         "a set operation consumes two vectors".to_string(),
                     ));
                 };
-                let node_index = *binary_before;
-                *binary_before += 1;
-                let set = BinaryRuntime::new(
-                    PairKernel::Set(op.clone()),
-                    [Arc::clone(left_schema), Arc::clone(right_schema)],
-                    node_index,
-                    duplicate_evidence.clone(),
-                );
-                let left_node = Self::build(
-                    left,
-                    pool,
-                    inputs,
-                    binary_before,
-                    format!("{location}.left"),
-                    duplicate_evidence.clone(),
-                    sources,
-                )?;
-                let right_node = Self::build(
-                    right,
-                    pool,
-                    inputs,
-                    binary_before,
-                    format!("{location}.right"),
-                    duplicate_evidence.clone(),
-                    sources,
-                )?;
+                let binary = self.pair(PairKernel::Set(op.clone()), [left_schema, right_schema]);
                 RuntimeOp::Binary {
-                    left: Box::new(left_node),
-                    right: Box::new(right_node),
-                    binary: set,
-                    state: NodeState::new(
-                        format!("native.set at {location}"),
-                        Arc::clone(&metrics),
-                        pool,
-                    ),
+                    left: Box::new(self.build(left, at("left"))?),
+                    right: Box::new(self.build(right, at("right"))?),
+                    binary,
+                    state: new_state("set"),
                 }
             }
             NativeExpr::Info {
@@ -3048,41 +2928,15 @@ impl RuntimeNode {
                         "info consumes two vectors".to_string(),
                     ));
                 };
-                let node_index = *binary_before;
-                *binary_before += 1;
-                let runtime = BinaryRuntime::new(
+                let binary = self.pair(
                     PairKernel::Info(selector.clone()),
-                    [Arc::clone(base_schema), Arc::clone(info_schema)],
-                    node_index,
-                    duplicate_evidence.clone(),
+                    [base_schema, info_schema],
                 );
-                let base_node = Self::build(
-                    base,
-                    pool,
-                    inputs,
-                    binary_before,
-                    format!("{location}.base"),
-                    duplicate_evidence.clone(),
-                    sources,
-                )?;
-                let info_node = Self::build(
-                    info,
-                    pool,
-                    inputs,
-                    binary_before,
-                    format!("{location}.info"),
-                    duplicate_evidence.clone(),
-                    sources,
-                )?;
                 RuntimeOp::Binary {
-                    left: Box::new(base_node),
-                    right: Box::new(info_node),
-                    binary: runtime,
-                    state: NodeState::new(
-                        format!("native.info at {location}"),
-                        Arc::clone(&metrics),
-                        pool,
-                    ),
+                    left: Box::new(self.build(base, at("base"))?),
+                    right: Box::new(self.build(info, at("info"))?),
+                    binary,
+                    state: new_state("info"),
                 }
             }
             NativeExpr::Aggregate { input, op } => {
@@ -3094,23 +2948,10 @@ impl RuntimeNode {
                     .ok_or_else(|| {
                         DataFusionError::Execution("aggregate does not produce samples".to_string())
                     })?;
-                let mut state = NodeState::new(
-                    format!("native.aggregate at {location}"),
-                    Arc::clone(&metrics),
-                    pool,
-                );
+                let mut state = new_state("aggregate");
                 let aggregate = AggregateRuntime::new(op.clone(), schema, &mut state.buffer)?;
-                let child = Self::build(
-                    input,
-                    pool,
-                    inputs,
-                    binary_before,
-                    format!("{location}.input"),
-                    duplicate_evidence.clone(),
-                    sources,
-                )?;
                 RuntimeOp::Aggregate {
-                    input: Box::new(child),
+                    input: Box::new(self.build(input, at("input"))?),
                     aggregate,
                     state,
                 }
@@ -3130,32 +2971,12 @@ impl RuntimeNode {
                             "a parameterized aggregate does not produce samples".into(),
                         )
                     })?;
-                let mut state = NodeState::new(
-                    format!("native.aggregate at {location}"),
-                    Arc::clone(&metrics),
-                    pool,
-                );
+                let mut state = new_state("aggregate");
                 let aggregate =
                     AggregateRuntime::new_parameterized(op.clone(), schema, &mut state.buffer)?;
-                let child = Self::build(
-                    input,
-                    pool,
-                    inputs,
-                    binary_before,
-                    format!("{location}.input"),
-                    duplicate_evidence.clone(),
-                    sources,
-                )?;
+                let child = self.build(input, at("input"))?;
                 // Input before parameter: the order the selector walk binds the two sources in.
-                let parameter = Self::build(
-                    parameter,
-                    pool,
-                    inputs,
-                    binary_before,
-                    format!("{location}.parameter"),
-                    duplicate_evidence.clone(),
-                    sources,
-                )?;
+                let parameter = self.build(parameter, at("parameter"))?;
                 RuntimeOp::ParameterizedAggregate {
                     input: Box::new(child),
                     parameter: Some(Box::new(parameter)),
@@ -3168,44 +2989,21 @@ impl RuntimeNode {
                 op,
                 parameter,
             } => {
-                let schema = node.output.samples().cloned().ok_or_else(|| {
-                    DataFusionError::Execution("parameterized topk does not produce samples".into())
-                })?;
-                let one_field = schema.fields.len() == 1;
-                if !one_field {
+                let schema =
+                    samples_of(&node.output, "parameterized topk does not produce samples")?;
+                if schema.fields.len() != 1 {
                     return Err(DataFusionError::NotImplemented(
                         "the native runtime does not execute multi-field vector operations".into(),
                     ));
                 }
                 let vector = VectorRuntime::try_new(op.clone(), schema)?;
-                let child = Self::build(
-                    input,
-                    pool,
-                    inputs,
-                    binary_before,
-                    format!("{location}.input"),
-                    duplicate_evidence.clone(),
-                    sources,
-                )?;
-                let parameter = Self::build(
-                    parameter,
-                    pool,
-                    inputs,
-                    binary_before,
-                    format!("{location}.parameter"),
-                    duplicate_evidence.clone(),
-                    sources,
-                )?;
-                let state = NodeState::new(
-                    format!("native.vector at {location}"),
-                    Arc::clone(&metrics),
-                    pool,
-                );
+                let child = self.build(input, at("input"))?;
+                let parameter = self.build(parameter, at("parameter"))?;
                 RuntimeOp::ParameterizedTopK {
                     input: Box::new(child),
                     parameter: Some(Box::new(parameter)),
                     vector,
-                    state,
+                    state: new_state("vector"),
                 }
             }
             NativeExpr::ParameterizedHistogram {
@@ -3229,61 +3027,32 @@ impl RuntimeNode {
                         "parameterized histogram has the wrong arity".into(),
                     ));
                 }
-                let literals = parameters
-                    .iter()
-                    .map(|parameter| match &parameter.expr {
-                        NativeExpr::Scalar(BoundScalar { value }) => Some(*value),
-                        _ => None,
-                    })
-                    .collect();
-                let schema = node.output.samples().cloned().ok_or_else(|| {
-                    DataFusionError::Execution(
-                        "parameterized histogram does not produce samples".into(),
-                    )
-                })?;
-                let vector = VectorRuntime::try_new(op.clone(), schema)?;
-                let child = Self::build(
-                    input,
-                    pool,
-                    inputs,
-                    binary_before,
-                    format!("{location}.input"),
-                    duplicate_evidence.clone(),
-                    sources,
+                let schema = samples_of(
+                    &node.output,
+                    "parameterized histogram does not produce samples",
                 )?;
-                let mut built = Vec::with_capacity(parameters.len());
-                for (index, parameter) in parameters.iter().enumerate() {
-                    let runtime = Self::build(
-                        parameter,
-                        pool,
-                        inputs,
-                        binary_before,
-                        format!("{location}.parameter{index}"),
-                        duplicate_evidence.clone(),
-                        sources,
-                    )?;
-                    built.push(Some(runtime));
-                }
+                let vector = VectorRuntime::try_new(op.clone(), schema)?;
+                let child = self.build(input, at("input"))?;
+                let built = parameters
+                    .iter()
+                    .enumerate()
+                    .map(|(index, parameter)| {
+                        self.build(parameter, format!("{location}.parameter{index}"))
+                            .map(Some)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
                 RuntimeOp::ParameterizedHistogram {
                     input: Box::new(child),
                     parameter_bytes: vec![0; built.len()],
                     values: vec![None; built.len()],
                     parameters: built,
-                    literals,
+                    literals: parameters.iter().map(literal).collect(),
                     vector,
-                    state: NodeState::new(
-                        format!("native.vector at {location}"),
-                        Arc::clone(&metrics),
-                        pool,
-                    ),
+                    state: new_state("vector"),
                 }
             }
             NativeExpr::Vector { input, op } => {
-                let schema = node.output.samples().cloned().ok_or_else(|| {
-                    DataFusionError::Execution(
-                        "vector operation does not produce samples".to_string(),
-                    )
-                })?;
+                let schema = samples_of(&node.output, "vector operation does not produce samples")?;
                 let one_field = matches!(
                     op,
                     BoundVectorOp::TopK { .. }
@@ -3297,38 +3066,44 @@ impl RuntimeNode {
                     ));
                 }
                 let mut vector = VectorRuntime::try_new(op.clone(), schema)?;
-                let child = Self::build(
-                    input,
-                    pool,
-                    inputs,
-                    binary_before,
-                    format!("{location}.input"),
-                    duplicate_evidence.clone(),
-                    sources,
-                )?;
-                let limitk = matches!(op, BoundVectorOp::LimitK { .. });
-                if limitk
+                let child = self.build(input, at("input"))?;
+                vector.merge_input = matches!(op, BoundVectorOp::LimitK { .. })
                     && matches!(
-                        unifies_its_own_contributions(input, &sources.tags, &sources.metrics),
+                        unifies_its_own_contributions(
+                            input,
+                            &self.sources.tags,
+                            &self.sources.metrics
+                        ),
                         Some(false)
-                    )
-                {
-                    vector.merge_input = true;
-                }
+                    );
                 RuntimeOp::Vector {
                     input: Box::new(child),
                     vector,
-                    state: NodeState::new(
-                        format!("native.vector at {location}"),
-                        Arc::clone(&metrics),
-                        pool,
-                    ),
+                    state: new_state("vector"),
                 }
             }
         };
-        Ok(Self { metrics, op })
+        Ok(RuntimeNode { metrics, op })
     }
+}
 
+/// The sample schema of `output`, or an execution error saying `message`.
+fn samples_of(output: &NativeType, message: &str) -> Result<Arc<SeriesSchema>> {
+    output
+        .samples()
+        .cloned()
+        .ok_or_else(|| DataFusionError::Execution(message.to_string()))
+}
+
+/// The value of a constant scalar node.
+fn literal(node: &NativeNode) -> Option<f64> {
+    match &node.expr {
+        NativeExpr::Scalar(BoundScalar { value }) => Some(*value),
+        _ => None,
+    }
+}
+
+impl RuntimeNode {
     /// The node's direct children, each with the role its metrics are named by. `children_mut`
     /// yields the same nodes in the same order.
     fn children(&self) -> impl Iterator<Item = (ChildRole, &RuntimeNode)> {
@@ -3801,6 +3576,13 @@ impl RuntimeNode {
                     }
                 }
                 if !operation.ready() {
+                    while let Some(chunk) = input.pull(inputs, inputs_finished)? {
+                        let chunk = expect_evaluated(chunk, "the map node reads")?;
+                        operation
+                            .held
+                            .hold(chunk, &mut state.buffer)
+                            .map_err(|error| state.context(error))?;
+                    }
                     // A parameter like `scalar(selector)` answers only after its input ends.
                     if !inputs_finished
                         || !parameters.iter().all(|parameter| parameter.settled(inputs))
@@ -3831,6 +3613,14 @@ impl RuntimeNode {
                         .parameterized_map(operation, chunk)
                         .map_err(|error| state.context(error))
                         .map(|output| output.map(NativeChunk::Evaluated));
+                }
+                while let Some(chunk) = operation.held.pop() {
+                    if let Some(output) = state
+                        .parameterized_map(operation, chunk)
+                        .map_err(|error| state.context(error))?
+                    {
+                        return Ok(Some(NativeChunk::Evaluated(output)));
+                    }
                 }
                 loop {
                     let chunk = match input.pull(inputs, inputs_finished)? {
@@ -3888,12 +3678,12 @@ impl RuntimeNode {
                 // whole.
                 while let Some(chunk) = left.pull(inputs, inputs_finished)? {
                     state
-                        .retain_binary(operation, 0, chunk)
+                        .retain_binary(operation, Side::Left, chunk)
                         .map_err(|error| state.context(error))?;
                 }
                 while let Some(chunk) = right.pull(inputs, inputs_finished)? {
                     state
-                        .retain_binary(operation, 1, chunk)
+                        .retain_binary(operation, Side::Right, chunk)
                         .map_err(|error| state.context(error))?;
                 }
                 // An empty pull is not the end: a collecting window below may not have flushed.
@@ -3929,12 +3719,27 @@ impl RuntimeNode {
                     }
                 }
                 if operation.awaits_scalar() {
+                    while let Some(chunk) = vector.pull(inputs, inputs_finished)? {
+                        let chunk = expect_evaluated(chunk, "the binary node broadcasts over")?;
+                        operation
+                            .held
+                            .hold(chunk, &mut state.buffer)
+                            .map_err(|error| state.context(error))?;
+                    }
                     if !inputs_finished || !scalar.settled(inputs) {
                         return Ok(None);
                     }
                     return Err(DataFusionError::Execution(
                         "a broadcast scalar did not hand over its value".to_string(),
                     ));
+                }
+                while let Some(chunk) = operation.held.pop() {
+                    if let Some(output) = state
+                        .broadcast(operation, NativeChunk::Evaluated(chunk))
+                        .map_err(|error| state.context(error))?
+                    {
+                        return Ok(Some(NativeChunk::Evaluated(output)));
+                    }
                 }
                 // A chunk the operation empties entirely yields nothing; keep pulling.
                 loop {
@@ -4041,7 +3846,14 @@ impl RuntimeNode {
                             .map_err(|error| state.context(error))?;
                     }
                     let series = {
+                        // While the parameter is pending, retain the input anyway: queued at the
+                        // source, each slice is billed its whole allocation.
                         if !parameter_node.settled(inputs) {
+                            while let Some(chunk) = input.pull(inputs, inputs_finished)? {
+                                state
+                                    .retain_vector(operation, chunk)
+                                    .map_err(|error| state.context(error))?;
+                            }
                             return Ok(None);
                         }
                         slot.ok_or_else(|| {
@@ -4110,6 +3922,7 @@ impl RuntimeNode {
                 state,
             } => {
                 let operation = vector;
+                let mut pending = false;
                 for index in 0..parameters.len() {
                     if values[index].is_none() {
                         let mut slot = None;
@@ -4133,7 +3946,8 @@ impl RuntimeNode {
                                 state.hold_scalar(&mut parameter_bytes[index], &mut slot, chunk)?;
                             }
                             if !parameter.settled(inputs) {
-                                return Ok(None);
+                                pending = true;
+                                continue;
                             }
                         }
                         let series = slot.ok_or_else(|| {
@@ -4180,10 +3994,17 @@ impl RuntimeNode {
                         parameters[index] = None;
                     }
                 }
+                // A pending parameter's bytes are already reserved; `retain_vector` settles on
+                // `parameter_bytes`, so it must count them.
+                operation.parameter_bytes = parameter_bytes
+                    .iter()
+                    .copied()
+                    .fold(0usize, usize::saturating_add);
+                // While a parameter is pending, retain the input anyway, as `ParameterizedTopK` does.
                 while let Some(chunk) = input.pull(inputs, inputs_finished)? {
                     state.retain_vector(operation, chunk)?;
                 }
-                if !inputs_finished || !input.settled(inputs) {
+                if pending || !inputs_finished || !input.settled(inputs) {
                     return Ok(None);
                 }
                 let collected = values
@@ -4261,11 +4082,15 @@ impl RuntimeNode {
             }
             // What one side of a vector match answers at a point depends on the other side.
             RuntimeOp::Binary { binary, state, .. } => state.queued.is_empty() && binary.computed,
+            RuntimeOp::ParameterizedMap { map, state, .. } => {
+                state.queued.is_empty() && map.held.is_empty()
+            }
+            RuntimeOp::Broadcast {
+                broadcast, state, ..
+            } => state.queued.is_empty() && broadcast.held.is_empty(),
             RuntimeOp::Instant { state, .. }
             | RuntimeOp::Map { state, .. }
-            | RuntimeOp::ParameterizedMap { state, .. }
-            | RuntimeOp::Timestamp { state, .. }
-            | RuntimeOp::Broadcast { state, .. } => state.queued.is_empty(),
+            | RuntimeOp::Timestamp { state, .. } => state.queued.is_empty(),
         };
         own && self.children().all(|(_, child)| child.settled(inputs))
     }
@@ -4412,17 +4237,9 @@ impl NativeExecutionState {
         duplicate_evidence: Option<Arc<DuplicateEvidence>>,
         sources: &SourceFacts,
     ) -> Result<Self> {
-        let mut inputs = Vec::new();
-        let mut binary_before = 0usize;
-        let root = RuntimeNode::build(
-            tree.root(),
-            &pool,
-            &mut inputs,
-            &mut binary_before,
-            "root".to_string(),
-            duplicate_evidence.clone(),
-            sources,
-        )?;
+        let mut builder = TreeBuilder::new(&pool, duplicate_evidence, sources);
+        let root = builder.build(tree.root(), "root".to_string())?;
+        let inputs = builder.inputs;
         let scalar_root = match (&tree.root().expr, &tree.root().output) {
             (NativeExpr::Scalar(BoundScalar { value }), NativeType::Scalar(grid)) => Some((
                 Arc::clone(grid),
@@ -4642,7 +4459,8 @@ impl NodeState {
         let outcome = match outcome {
             Ok(outcome) => outcome,
             Err(error) => {
-                self.buffer.resize(map.parameter_bytes)?;
+                self.buffer
+                    .resize(map.parameter_bytes.saturating_add(map.held.bytes))?;
                 return Err(error);
             }
         };
@@ -4660,7 +4478,8 @@ impl NodeState {
             metrics.record_grid_points(output.series.time.len());
             metrics.record_output(1, valid_values(output));
         }
-        self.buffer.resize(map.parameter_bytes)?;
+        self.buffer
+            .resize(map.parameter_bytes.saturating_add(map.held.bytes))?;
         Ok(output)
     }
 
@@ -4743,7 +4562,8 @@ impl NodeState {
         let output = match outcome {
             Ok(output) => output,
             Err(error) => {
-                self.buffer.resize(broadcast.scalar_bytes)?;
+                self.buffer
+                    .resize(broadcast.scalar_bytes.saturating_add(broadcast.held.bytes))?;
                 return Err(error);
             }
         };
@@ -4755,7 +4575,8 @@ impl NodeState {
             metrics.record_grid_points(output.series.time.len());
             metrics.record_output(1, valid_values(output));
         }
-        self.buffer.resize(broadcast.scalar_bytes)?;
+        self.buffer
+            .resize(broadcast.scalar_bytes.saturating_add(broadcast.held.bytes))?;
         Ok(output)
     }
 
@@ -4887,7 +4708,7 @@ impl NodeState {
     fn retain_binary(
         &mut self,
         binary: &mut BinaryRuntime,
-        side: usize,
+        side: Side,
         chunk: NativeChunk,
     ) -> Result<()> {
         let NativeChunk::Evaluated(chunk) = chunk else {
@@ -4896,7 +4717,7 @@ impl NodeState {
                 binary.kernel.node()
             )));
         };
-        let pending = binary.pending(side, &chunk)?;
+        let pending = binary.pending(side, &chunk);
         let positions = chunk.series.time.len();
         self.buffer.grow(pending)?;
         let metrics = Arc::clone(&self.buffer.metrics);
@@ -5702,13 +5523,19 @@ fn no_input(inputs: usize, input: InputId) -> DataFusionError {
     ))
 }
 
-/// A binary operation was asked to read an operand other than its two inputs.
-fn invalid_binary_operand() -> DataFusionError {
-    DataFusionError::Internal("invalid binary operand index".to_string())
-}
-
 fn no_live_execution() -> DataFusionError {
     DataFusionError::Internal("the running native execution has no state".to_string())
+}
+
+/// The evaluated chunk a streaming node reads; `reader` names the node in the error.
+fn expect_evaluated(chunk: NativeChunk, reader: &str) -> Result<EvaluatedChunk> {
+    match chunk {
+        NativeChunk::Evaluated(chunk) => Ok(chunk),
+        other => Err(DataFusionError::Execution(format!(
+            "{reader} evaluated chunks, not {}",
+            other.describe()
+        ))),
+    }
 }
 
 /// The error for a node asked to evaluate a window without its evaluator.
@@ -5743,10 +5570,6 @@ fn broadcast_runtime(
     right: &NativeNode,
     matching: &BinaryMatching,
 ) -> Result<BroadcastRuntime> {
-    let literal = |node: &NativeNode| match &node.expr {
-        NativeExpr::Scalar(BoundScalar { value }) => Some(*value),
-        _ => None,
-    };
     let (vector_left, sample_schema) = match (&left.output, &right.output) {
         (NativeType::Samples(vector), NativeType::Scalar(_)) if vector.eval_grid.is_some() => {
             (true, Arc::clone(vector))
@@ -5795,6 +5618,7 @@ fn broadcast_runtime(
         op: broadcast_op(matching)?,
         sample_schema,
         scalar_bytes: 0,
+        held: HeldInput::default(),
         annotations: None,
     })
 }
