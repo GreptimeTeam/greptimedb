@@ -35,20 +35,6 @@ use crate::dist_plan::analyzer::AliasMapping;
 use crate::dist_plan::merge_sort::{MergeSortLogicalPlan, merge_sort_transformer};
 use crate::promql::planner::native::{independent_scan_pair, pointwise_operand, same_table_scans};
 
-/// Whether `node` is a node the analyzer runs where the scan it reads is planned.
-///
-/// A region only ever runs a fused node over its own scan, and the analyzer puts one there by
-/// classifying it as commutative - which is also the only placement a node over a bare scan has,
-/// because a bare scan is never shipped across a region boundary. A planner that has to commit to
-/// a plan before the analyzer runs asks this to know whether that placement exists: `false` says
-/// every input of this node has to be a source that names its region.
-pub(crate) fn region_local_node(node: &dyn UserDefinedLogicalNode) -> bool {
-    matches!(
-        Categorizer::check_extension_plan(node, &AliasMapping::default()),
-        Commutativity::Commutative
-    )
-}
-
 pub struct StepTransformAction {
     extra_parent_plans: Vec<LogicalPlan>,
     new_child_plan: Option<LogicalPlan>,
@@ -647,6 +633,7 @@ mod tests {
                         output: evaluated.clone(),
                         source_index: 0,
                         ordering: SeriesOrdering::KeyThenTime,
+                        time_unit: Default::default(),
                     }),
                     output: evaluated.clone(),
                 }),
@@ -900,6 +887,7 @@ mod tests {
                 output: raw.clone(),
                 source_index: 0,
                 ordering: SeriesOrdering::KeyThenTime,
+                time_unit: Default::default(),
             }),
             output: raw,
         };

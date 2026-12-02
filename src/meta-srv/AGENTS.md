@@ -56,7 +56,11 @@ abstraction, election, key encoding, and the DDL manager live in `common-meta`;
 - **DDL**: `service/procedure.rs` (`ddl`) is leader-only and hands off to
   `common-meta`'s `DdlManager`, executed via `common-procedure`.
 - **Region migration**: `procedure/region_migration/manager.rs` plus per-step
-  files; triggered by failover or an explicit command.
+  files; triggered by failover or an explicit command. Single-region submissions
+  dispatch source followers through the optional `RegionFollowerMigrationProcedureFactory` trait; without
+  a factory they return no procedure. Drain skips followers unless a factory is installed.
+  With a factory, it batches both roles and excludes existing peers when choosing destinations.
+  The configurator registers the follower recovery loader during construction.
 - **HTTP drain administration**: `service/admin/datanode.rs` checks the same leader
   predicate as gRPC procedure submission. Drain submissions and restoring scheduling
   wait for procedure recovery and share admission control in `procedure/drain_datanode/manager.rs`; retain both
@@ -70,7 +74,9 @@ abstraction, election, key encoding, and the DDL manager live in `common-meta`;
 
 Clients use the `meta-client` crate (`MetaClient`). On the server side the entry
 points are the gRPC services under `src/meta-srv/src/service/` and the HTTP admin
-API under `src/meta-srv/src/service/admin/`.
+API under `src/meta-srv/src/service/admin/`. Both HTTP and legacy RPC admin
+entry points require authentication and the `metasrv.admin` permission action when a user
+provider is configured; retain the cross-entry-point rejection/state tests.
 
 ## When you change X, also touch Y
 

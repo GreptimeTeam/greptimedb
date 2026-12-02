@@ -372,8 +372,8 @@ impl PromPlanner {
     /// Plans a PromQL statement and passes the optional collector to histogram UDFs.
     ///
     /// `native_fused` enables the native fused-series route: the statement is offered to
-    /// [`compile`](crate::promql::native_compile::compile) first, and whatever that compiler does
-    /// not accept is planned by the existing path, unchanged. See
+    /// [`compile`](crate::promql::native_compile::compile) first, and a statement that compiler
+    /// declines fails with the cause it recorded instead of being planned another way. See
     /// [`Self::try_plan_native_fused`].
     pub async fn stmt_to_plan_with_annotations(
         table_provider: DfTableSourceProvider,
@@ -395,13 +395,14 @@ impl PromPlanner {
         // The whole statement is offered to the native compiler first, because that compiler folds
         // a range function and the math functions over it into one tree: offered any later, the
         // expression has already been split into the nodes those functions would have shared. A
-        // shape it does not accept is planned by the existing path exactly as if it were not here.
+        // statement the route does not accept fails with the cause it recorded.
         if let Some(plan) = planner
             .try_plan_native_statement(&stmt.expr, query_engine_state)
             .await?
         {
             return planner.strip_tsid_column(plan);
         }
+        // Reached only when the route was never requested, or for a wrapper.
         let plan = planner
             .prom_root_expr_to_plan(&stmt.expr, query_engine_state)
             .await?;
@@ -2603,6 +2604,20 @@ impl PromPlanner {
         // let promql_parser::parser::ast::Extension { expr } = ext_expr;
         let expr = &ext_expr.expr;
         let children = expr.children();
+        if self.native_fused
+            && !matches!(
+                expr.name(),
+                ANALYZE_NODE_NAME
+                    | ANALYZE_VERBOSE_NODE_NAME
+                    | EXPLAIN_NODE_NAME
+                    | EXPLAIN_VERBOSE_NODE_NAME
+                    | ALIAS_NODE_NAME
+            )
+        {
+            return Err(native::declined_statement(
+                "unsupported_statement_extension",
+            ));
+        }
         let native_plan = match expr.name() {
             ANALYZE_NODE_NAME
             | ANALYZE_VERBOSE_NODE_NAME
@@ -2615,6 +2630,7 @@ impl PromPlanner {
         };
         let plan = match native_plan {
             Some(plan) => plan,
+            // Only a route that was never requested answers `None` here; a refusal raised above.
             None => {
                 self.prom_root_expr_to_plan(&children[0], query_engine_state)
                     .await?

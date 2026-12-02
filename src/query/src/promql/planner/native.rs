@@ -18,7 +18,8 @@
 //! when it is accepted, plans it as [`FusedSeries`] nodes over the selectors' table scans.
 //! For splittable aggregates, a `Partial` producer sends state through `SeriesRepartitionExec`
 //! to a `Final` consumer. Aggregates without mergeable state, such as `quantile`, can still be
-//! planned over segments. If the native route declines the statement, the existing planner handles it.
+//! planned over segments. A statement the native route declines is not planned at all: the offer
+//! fails with the cause the route recorded.
 //!
 //! The row output schema is the time index, then the value fields, then the tags: the same shape a
 //! `SeriesNormalize` output has. A statement that reads no data is planned as one node without a
@@ -32,7 +33,7 @@ use common_catalog::consts::{FILE_ENGINE, METRIC_ENGINE, MITO_ENGINE, MITO2_ENGI
 use common_query::native_histogram::native_histogram_value_type;
 use common_query::series_frame::raw_series_frame_schema_with_ordering;
 use common_telemetry::debug;
-use datafusion::arrow::datatypes::DataType as ArrowDataType;
+use datafusion::arrow::datatypes::{DataType as ArrowDataType, TimeUnit as ArrowTimeUnit};
 use datafusion::common::{Column, DFSchema, DFSchemaRef};
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::UserDefinedLogicalNode;
@@ -53,9 +54,9 @@ use promql::extension_plan::{
     matching_operands_drop_key,
 };
 use promql::native::plan::{
-    AggregateKind, BoundAggregate, BoundInput, BoundVectorOp, NativeExpr, NativeNode, NativeTree,
-    NativeType, aggregate_state_binding, binary_output_field_kind, fused_output_tags,
-    native_tree_supported, uniform_field_kind,
+    BoundAggregate, BoundInput, InstantValue, NativeExpr, NativeNode, NativeTree, NativeType,
+    aggregate_state_binding, binary_output_field_kind, fused_output_tags, native_tree_supported,
+    uniform_field_kind,
 };
 use promql::native::segment::{
     self, NATIVE_ORDERING, canonical_boundary_stages, canonical_local_prefix,
@@ -66,6 +67,7 @@ use promql::native::segment::{
 pub(crate) use promql::native::segment::{
     independent_scan_pair, is_empty_discovered_input, pointwise_operand,
 };
+use promql::raw_time::RawTimeUnit;
 use promql_parser::label::{METRIC_NAME, MatchOp, Matcher, Matchers};
 use promql_parser::parser::value::ValueType;
 use promql_parser::parser::{
@@ -73,12 +75,15 @@ use promql_parser::parser::{
 };
 use session::context::{MetricDiscoveryScope, QueryContextRef};
 use snafu::{OptionExt, ResultExt, ensure};
-use store_api::metric_engine_consts::{DATA_SCHEMA_TABLE_ID_COLUMN_NAME, METRIC_ENGINE_NAME};
+use store_api::metric_engine_consts::{
+    DATA_SCHEMA_TABLE_ID_COLUMN_NAME, METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY,
+};
 use store_api::region_engine::RawLabelSource;
 
 use crate::parser::AliasExpr;
 use crate::promql::error::{
-    DataFusionPlanningSnafu, Result, TimeIndexNotFoundSnafu, UnsupportedExprSnafu,
+    DataFusionPlanningSnafu, NativeDeclinedSnafu, Result, TimeIndexNotFoundSnafu,
+    UnsupportedExprSnafu,
 };
 use crate::promql::native_compile::{
     InfoInput, bind_evaluated_binary, compile_selectors_with_grid, compile_statement_with_grid,
@@ -245,7 +250,7 @@ const NATIVE_DECLINE_UNRECORDED: &str = "cause_not_recorded";
 /// another, which the drop merges into one label set.
 const UNPROVED_LABELSET_CHECK_NULLABLE_KEY: &str = "nullable_key";
 
-/// Returns `None` to hand the expression to the existing planner, recording `reason`.
+/// Refuses the expression, recording `reason` as the cause the offer will fail with.
 fn declined<T>(reason: &'static str) -> Option<T> {
     NATIVE_DECLINE.with(|record| record.set(Some(reason)));
     None
@@ -254,6 +259,20 @@ fn declined<T>(reason: &'static str) -> Option<T> {
 /// Takes the cause the last refusal recorded, if it recorded one.
 fn take_native_decline() -> Option<&'static str> {
     NATIVE_DECLINE.with(|record| record.replace(None))
+}
+
+/// The refusal of a statement the route was offered and cannot plan, reported with `reason`.
+pub(super) fn declined_statement(reason: &'static str) -> crate::promql::error::Error {
+    debug!("Native PromQL route declined this expression ({reason})");
+    crate::metrics::NATIVE_PROMQL_DECLINED_TOTAL
+        .with_label_values(&[reason])
+        .inc();
+    #[cfg(test)]
+    REPORTED_DECLINE.with(|reported| reported.set(Some(reason)));
+    NativeDeclinedSnafu {
+        reason: reason.to_string(),
+    }
+    .build()
 }
 
 /// Clears the attempt count and answers how many attempts this thread made since the last call.
@@ -342,17 +361,20 @@ impl PromPlanner {
                 input = LogicalPlan::TableScan(scan.clone());
                 scan
             }
-            None => match &input {
-                LogicalPlan::TableScan(scan) => scan.clone(),
-                // A second-precision time index is read through a projection that casts it to
-                // milliseconds. Only a row source reads that projection; the engine check below
-                // declines it for any other engine.
-                LogicalPlan::Projection(projection) => match projection.input.as_ref() {
+            None => {
+                // The existing plan reads a time index in another unit than milliseconds under a
+                // projection that casts or reorders it. The raw series scan and a row source read
+                // the column as stored, so this route takes the scan below it.
+                if let LogicalPlan::Projection(projection) = &input
+                    && let LogicalPlan::TableScan(scan) = projection.input.as_ref()
+                {
+                    input = LogicalPlan::TableScan(scan.clone());
+                }
+                match &input {
                     LogicalPlan::TableScan(scan) => scan.clone(),
                     _ => return Ok(declined("selector_plan_is_not_a_table_scan")),
-                },
-                _ => return Ok(declined("selector_plan_is_not_a_table_scan")),
-            },
+                }
+            }
         };
         let table = self.table_from_source(&scan.source)?;
         let table_meta = &table.table_info().meta;
@@ -368,41 +390,46 @@ impl PromPlanner {
         );
         // Checked here because a physical-planning refusal is an error, not a fallback. A
         // file-engine table reads through a `RowSeriesSource`, which sorts its rows into series; a
-        // metric-engine selector needs its verified logical rewrite.
+        // metric-engine selector needs its verified logical rewrite or names the physical table.
+        //
+        // A physical table keys series by `__table_id` and `__tsid`, which are not labels, so two
+        // logical tables with equal labels store two series under one label set. Prometheus answers
+        // one series per label set, so such a selector reads through a source that merges them. A
+        // logical selector's scan is already rewritten to the physical table, so only a scan
+        // without that rewrite names it.
         let reads_rows = table_meta.engine == FILE_ENGINE;
+        let physical_metric_table = !has_verified_metric_rewrite
+            && table_meta.engine == METRIC_ENGINE_NAME
+            && table_meta
+                .options
+                .extra_options
+                .contains_key(PHYSICAL_TABLE_METADATA_KEY);
         if !reads_rows
             && (!supports_native_raw_series(&table_meta.engine)
-                || (table_meta.engine == METRIC_ENGINE_NAME && !has_verified_metric_rewrite))
+                || (table_meta.engine == METRIC_ENGINE_NAME
+                    && !has_verified_metric_rewrite
+                    && !physical_metric_table))
         {
             return Ok(declined("engine_without_raw_series_scanner"));
         }
-        // A row source names its series by its tag columns and the metric name by the table, so a tag
-        // column named `__name__` has no label to be read as, and dropping it would merge the series
-        // it tells apart.
-        if reads_rows && tags.iter().any(|tag| tag == METRIC_NAME) {
-            return Ok(declined("row_source_tag_named_metric_name"));
+        // This route names every series it reads by the table, so a tag column named `__name__` has no
+        // label to be read as, and dropping it would merge the series it tells apart.
+        if tags.iter().any(|tag| tag == METRIC_NAME) {
+            return Ok(declined("tag_named_metric_name"));
         }
-        // The region's raw-series preflight refuses these, and the physical layer turns that
-        // refusal into an error, so decline this route here instead.
-        let time_index_type = table_meta
+        let sub_millisecond_time_index = table_meta
             .schema
             .timestamp_column()
-            .map(|column| &column.data_type);
-        // A row source reads a second-precision time index as the milliseconds it is exactly.
-        let readable_time_index = time_index_type
-            == Some(&datatypes::prelude::ConcreteDataType::timestamp_millisecond_datatype())
-            || (reads_rows
-                && time_index_type
-                    == Some(&datatypes::prelude::ConcreteDataType::timestamp_second_datatype()));
-        if !readable_time_index
-            || table_meta
-                .options
-                .extra_options
-                .get(store_api::mito_engine_options::APPEND_MODE_KEY)
-                .is_some_and(|value| value.eq_ignore_ascii_case("true"))
-        {
-            return Ok(declined("unsupported_time_index_type_or_append_mode"));
-        }
+            .map(|column| column.data_type.as_arrow_type())
+            .is_some_and(|data_type| {
+                matches!(
+                    data_type,
+                    ArrowDataType::Timestamp(
+                        ArrowTimeUnit::Microsecond | ArrowTimeUnit::Nanosecond,
+                        _
+                    )
+                )
+            });
         // Admitted: such inputs are read through a raw source, which reconciles the fragments.
         let split_series = !table_meta
             .partition_column_names()
@@ -422,6 +449,11 @@ impl PromPlanner {
         };
         if statement_kind.is_some_and(|kind| kind != field_kind) {
             return Ok(declined("selectors_disagree_on_field_kind"));
+        }
+        // A histogram window keeps one time per sample, where a time index finer than milliseconds
+        // needs the window time beside the payload (`promql::raw_time`).
+        if field_kind == FieldKind::Histogram && sub_millisecond_time_index {
+            return Ok(declined("histogram_over_a_sub_millisecond_time_index"));
         }
         *statement_kind = Some(field_kind);
         let series_schema = Arc::new(SeriesSchema {
@@ -457,6 +489,19 @@ impl PromPlanner {
             if let LogicalPlan::TableScan(table_scan) = &mut input {
                 table_scan.filters.append(&mut filters);
             }
+            if physical_metric_table {
+                let source = RawSeriesSource::try_new(
+                    Arc::from(metric.as_str()),
+                    tags.clone(),
+                    fields.clone(),
+                    input,
+                )
+                .context(DataFusionPlanningSnafu)?
+                .with_label_set_merge();
+                input = LogicalPlan::Extension(Extension {
+                    node: Arc::new(source),
+                });
+            }
         }
         // A row source reads every key column as a label value with no null, so two rows that differ
         // only by `NULL` against `''` are already one series there.
@@ -473,6 +518,22 @@ impl PromPlanner {
         )))
     }
 
+    /// The unit of the time index `scan` reads.
+    fn scan_time_unit(&self, scan: &datafusion::logical_expr::TableScan) -> Result<ArrowTimeUnit> {
+        let table = self.table_from_source(&scan.source)?;
+        match table
+            .schema()
+            .timestamp_column()
+            .map(|column| column.data_type.as_arrow_type())
+        {
+            Some(ArrowDataType::Timestamp(unit, _)) => Ok(unit),
+            _ => TimeIndexNotFoundSnafu {
+                table: scan.table_name.to_string(),
+            }
+            .fail(),
+        }
+    }
+
     /// Offers a statement root to the native route, including a TQL `AS` alias over the expression
     /// it names.
     ///
@@ -485,14 +546,15 @@ impl PromPlanner {
         prom_expr: &PromExpr,
         query_engine_state: &QueryEngineState,
     ) -> Result<Option<LogicalPlan>> {
-        let alias = match prom_expr {
-            PromExpr::Extension(extension) => extension.expr.as_any().downcast_ref::<AliasExpr>(),
-            _ => None,
-        };
-        let Some(alias) = alias else {
+        let PromExpr::Extension(extension) = prom_expr else {
             return self
                 .try_plan_native_fused(prom_expr, query_engine_state)
                 .await;
+        };
+        let Some(alias) = extension.expr.as_any().downcast_ref::<AliasExpr>() else {
+            // A wrapper such as `EXPLAIN` is not a native expression: the existing planner plans it
+            // and offers what it wraps below.
+            return Ok(None);
         };
         let statement_ctx = self.ctx.clone();
         let Some(plan) = self
@@ -533,20 +595,26 @@ impl PromPlanner {
         match aliased_rows(plan, &alias.alias, &labels, &time)? {
             Some(plan) => Ok(Some(plan)),
             None => {
-                // The existing plan reports a different label set, so only it can answer in its own
-                // layout.
+                // The existing plan reports a different label set, so this route cannot publish the
+                // alias in that layout, and a statement it was offered is not planned another way.
                 self.ctx = statement_ctx;
                 let reason = "alias_labels_differ_from_existing_plan";
+                debug!("Native PromQL route declined this expression ({reason})");
                 crate::metrics::NATIVE_PROMQL_DECLINED_TOTAL
                     .with_label_values(&[reason])
                     .inc();
                 #[cfg(test)]
                 REPORTED_DECLINE.with(|reported| reported.set(Some(reason)));
-                Ok(None)
+                Err(NativeDeclinedSnafu {
+                    reason: reason.to_string(),
+                }
+                .build())
             }
         }
     }
 
+    /// Plans `prom_expr` natively, or fails with the cause it recorded; `Ok(None)` means the route
+    /// was never requested.
     pub(super) async fn try_plan_native_fused(
         &mut self,
         prom_expr: &PromExpr,
@@ -556,6 +624,8 @@ impl PromPlanner {
         if !self.native_fused {
             return Ok(None);
         }
+        // A cause recorded before this offer cannot describe it.
+        let _ = take_native_decline();
         let planned = self
             .try_plan_native(prom_expr, query_engine_state, FusedOutputFormat::PlainRows)
             .await?;
@@ -575,16 +645,16 @@ impl PromPlanner {
             }
             _ => {
                 let reason = take_native_decline().unwrap_or(NATIVE_DECLINE_UNRECORDED);
-                debug!(
-                    "Native PromQL route declined this expression ({reason}); \
-                     the existing planner answers it"
-                );
+                debug!("Native PromQL route declined this expression ({reason})");
                 crate::metrics::NATIVE_PROMQL_DECLINED_TOTAL
                     .with_label_values(&[reason])
                     .inc();
                 #[cfg(test)]
                 REPORTED_DECLINE.with(|reported| reported.set(Some(reason)));
-                Ok(None)
+                Err(NativeDeclinedSnafu {
+                    reason: reason.to_string(),
+                }
+                .build())
             }
         }
     }
@@ -651,6 +721,7 @@ impl PromPlanner {
             return Ok(None);
         };
         let saved = self.ctx.clone();
+        let _ = take_native_decline();
         let left = self
             .try_plan_native(
                 &binary.lhs,
@@ -658,10 +729,14 @@ impl PromPlanner {
                 FusedOutputFormat::SeriesFrame,
             )
             .await;
+        let left_cause = take_native_decline();
         self.ctx = saved.clone();
         let Some(NativePlanned::Frame(left)) = left? else {
-            return Ok(declined("left_operand_is_not_a_frame"));
+            return Ok(declined(
+                left_cause.unwrap_or("left_operand_is_not_a_frame"),
+            ));
         };
+        let _ = take_native_decline();
         let right = self
             .try_plan_native(
                 &binary.rhs,
@@ -669,9 +744,12 @@ impl PromPlanner {
                 FusedOutputFormat::SeriesFrame,
             )
             .await;
+        let right_cause = take_native_decline();
         self.ctx = saved;
         let Some(NativePlanned::Frame(right)) = right? else {
-            return Ok(declined("right_operand_is_not_a_frame"));
+            return Ok(declined(
+                right_cause.unwrap_or("right_operand_is_not_a_frame"),
+            ));
         };
         if left.grid.spec() != right.grid.spec() {
             return Ok(declined("operand_grids_differ"));
@@ -697,6 +775,7 @@ impl PromPlanner {
                 source_index,
                 output: output.clone(),
                 ordering: SeriesOrdering::Contiguous,
+                time_unit: Default::default(),
             }),
             output: output.clone(),
         };
@@ -801,8 +880,29 @@ impl PromPlanner {
         }
         // The whole expression, even when a subquery root compiles only its inner one.
         let expression = prom_expr.to_string();
-        // A matrix root is planned only as an instant-query subquery, on its child grid.
-        let subquery_root = root_subquery(prom_expr);
+        // A matrix root is planned only as an instant-query subquery, on its child grid. A range
+        // selector root is planned as the one-millisecond subquery over its window, whose bare
+        // selector, read with no lookback, finds exactly the window's samples.
+        let sample_window = root_matrix_selector(prom_expr).map(|selector| SubqueryExpr {
+            expr: Box::new(PromExpr::VectorSelector(VectorSelector {
+                offset: None,
+                at: None,
+                ..selector.vs.clone()
+            })),
+            offset: selector.vs.offset.clone(),
+            at: selector.vs.at.clone(),
+            range: selector.range,
+            step: Some(Duration::from_millis(1)),
+        });
+        // The existing planner reads a window under a millisecond as 0 ms, the samples exactly at
+        // the evaluation time; a subquery grid needs a positive range.
+        if sample_window
+            .as_ref()
+            .is_some_and(|window| window.range.as_millis() == 0)
+        {
+            return Ok(declined("range_selector_window_under_a_millisecond"));
+        }
+        let subquery_root = root_subquery(prom_expr).or(sample_window.as_ref());
         if prom_expr.value_type() == ValueType::Matrix
             && (subquery_root.is_none() || self.ctx.start != self.ctx.end)
         {
@@ -851,6 +951,9 @@ impl PromPlanner {
         if selectors.is_empty() {
             let mut compile_stmt = stmt.clone();
             compile_stmt.expr = effective_expr.clone();
+            if sample_window.is_some() {
+                compile_stmt.lookback_delta = Duration::ZERO;
+            }
             let tree = match compile_statement_with_grid(&compile_stmt, Arc::clone(&grid)) {
                 Ok(tree) => tree,
                 Err(DataFusionError::NotImplemented(_)) => {
@@ -1269,7 +1372,10 @@ impl PromPlanner {
         let bind_index = std::cell::Cell::new(0usize);
         let mut compile_stmt = stmt.clone();
         compile_stmt.expr = effective_expr.clone();
-        let compiled = match compile_selectors_with_grid(
+        if sample_window.is_some() {
+            compile_stmt.lookback_delta = Duration::ZERO;
+        }
+        let mut compiled = match compile_selectors_with_grid(
             &compile_stmt,
             &|req| {
                 let i = bind_index.get();
@@ -1305,6 +1411,15 @@ impl PromPlanner {
             }
             Err(e) => return Err(e).context(DataFusionPlanningSnafu),
         };
+        // A range selector root drops rows stale in any field, so it does not also become stored
+        // rows. Rows answer the statement; a frame is a binary operand and keeps reading samples.
+        if sample_window.is_some() {
+            compiled.tree = matrix_rows(&compiled.tree).context(DataFusionPlanningSnafu)?;
+        } else if format == FusedOutputFormat::PlainRows
+            && let Some(tree) = stored_rows(&compiled.tree).context(DataFusionPlanningSnafu)?
+        {
+            compiled.tree = tree;
+        }
         if compiled.inputs.len() != prepared.len() {
             return Err(DataFusionError::Internal(
                 "the compiled tree reads a different number of inputs than the planner prepared"
@@ -1312,6 +1427,8 @@ impl PromPlanner {
             ))
             .context(DataFusionPlanningSnafu);
         }
+        // The unit each input hands its timestamps over in, which its evaluation is bound to.
+        let mut input_time_units = Vec::with_capacity(prepared.len());
         for (index, (compiled_input, (scan, _, _, time, _, _, _, _))) in
             compiled.inputs.iter().zip(prepared.iter_mut()).enumerate()
         {
@@ -1322,7 +1439,6 @@ impl PromPlanner {
                 .requirement
                 .raw_scan_bounds()
                 .context(DataFusionPlanningSnafu)?;
-            let filter = scan_time_filter(start, end, inclusive, time);
             if let LogicalPlan::Extension(extension) = scan
                 && extension.node.as_any().is::<RawSeriesSource>()
             {
@@ -1338,7 +1454,11 @@ impl PromPlanner {
                     ))
                     .context(DataFusionPlanningSnafu);
                 };
-                table_scan.filters.push(filter);
+                let unit = self.scan_time_unit(table_scan)?;
+                table_scan
+                    .filters
+                    .push(scan_time_filter(start, end, inclusive, time, unit));
+                input_time_units.push(RawTimeUnit::from(unit));
                 let replacement = extension
                     .node
                     .with_exprs_and_inputs(vec![], inputs)
@@ -1347,6 +1467,7 @@ impl PromPlanner {
             } else if let LogicalPlan::Union(union) = scan {
                 // Discovered metrics may name their time columns differently, so each source is
                 // bounded on its own column.
+                let mut union_unit = None;
                 for child in &mut union.inputs {
                     let LogicalPlan::Extension(extension) = child.as_ref() else {
                         return Err(DataFusionError::Internal(format!(
@@ -1388,7 +1509,14 @@ impl PromPlanner {
                         )))
                         .context(DataFusionPlanningSnafu);
                     };
-                    let source_filter = scan_time_filter(start, end, inclusive, &source_time);
+                    // Logical metrics on different physical tables may disagree on the unit, and
+                    // the union is one input read in one unit. Answering needs a per-source
+                    // rescale, which the planned fix puts on the wire (#10767).
+                    let unit = self.scan_time_unit(table_scan)?;
+                    if *union_unit.get_or_insert(unit) != unit {
+                        return Ok(declined("discovered_metrics_disagree_on_time_unit"));
+                    }
+                    let source_filter = scan_time_filter(start, end, inclusive, &source_time, unit);
                     table_scan.filters.push(source_filter);
                     let replacement = extension
                         .node
@@ -1396,20 +1524,54 @@ impl PromPlanner {
                         .context(DataFusionPlanningSnafu)?;
                     *child = Arc::new(LogicalPlan::Extension(Extension { node: replacement }));
                 }
+                input_time_units
+                    .push(union_unit.map_or(RawTimeUnit::Millisecond, RawTimeUnit::from));
             } else if let LogicalPlan::Extension(extension) = scan
                 && let Some(source) = extension.node.as_any().downcast_ref::<RowSeriesSource>()
             {
-                *scan = bind_row_source_filters(source, filter, time)
+                let (bound, unit) = bind_row_source_filters(source, start, end, inclusive, time)
                     .context(DataFusionPlanningSnafu)?;
+                *scan = bound;
+                input_time_units.push(RawTimeUnit::from(unit));
             } else if let LogicalPlan::TableScan(table_scan) = scan {
-                table_scan.filters.push(filter);
+                let unit = self.scan_time_unit(table_scan)?;
+                table_scan
+                    .filters
+                    .push(scan_time_filter(start, end, inclusive, time, unit));
+                input_time_units.push(RawTimeUnit::from(unit));
             } else if let LogicalPlan::EmptyRelation(_) = scan {
+                // The typed empty input hands over no timestamps.
+                input_time_units.push(RawTimeUnit::Millisecond);
             } else {
                 return Err(DataFusionError::Internal(format!(
                     "the child at {index} is not the table scan this route prepared"
                 )))
                 .context(DataFusionPlanningSnafu);
             }
+        }
+        compiled.tree = NativeTree::try_new(
+            compiled
+                .tree
+                .root()
+                .with_input_time_units(&input_time_units),
+        )
+        .context(DataFusionPlanningSnafu)?;
+        // A range modifier reads the samples around its window, which this route only places on a
+        // millisecond timeline.
+        if compiled.tree.root().any(&|node| {
+            matches!(&node.expr, NativeExpr::Window { input, op }
+                if op.window.modifier.is_some()
+                    && matches!(&input.expr, NativeExpr::Input(input)
+                        if !input.time_unit.is_whole_millis()))
+        }) {
+            return Ok(declined("range_modifier_over_a_sub_millisecond_time_index"));
+        }
+        // A range selector root reads its window on a one-millisecond grid with no lookback, which
+        // selects only the samples exactly on a grid point and would drop those between two.
+        if sample_window.is_some() && input_time_units.iter().any(|unit| !unit.is_whole_millis()) {
+            return Ok(declined(
+                "range_selector_root_over_a_sub_millisecond_time_index",
+            ));
         }
         let multi_input = selectors.len() > 1;
         // The tags each input declares for the output layout. With several inputs, `__name__` is
@@ -1550,20 +1712,26 @@ impl PromPlanner {
         } else {
             None
         };
-        // A tree over several inputs folds every partition in one node above them, histograms
-        // included. The kind entering each aggregate decides, not the root's shape: `sum(h) * 2` has
-        // a binary root.
-        if let Some(kind @ FieldKind::Histogram) = statement_kind
-            && aggregate_reads_histogram(root, kind)
-        {
-            return Ok(declined("histogram_aggregate_needs_state_this_route_lacks"));
-        }
-        // A node over several inputs reads their partitions in arrival order.
-        if multi_input && depends_on_input_order(root) {
-            return Ok(declined("answer_depends_on_input_order"));
-        }
-        // Physical planning cannot fall back, so runtime shape refusals are checked here for plans
-        // that commit to one fused node.
+        // A tree over more than one input reads its inputs' partitions in the order they became
+        // ready, which decides nothing: `limitk` picks its members by the hash of their labels, so
+        // a group gathered in any order keeps the same ones. No other operation is left to that
+        // order: a shape whose own selection or fold would be is refused where it is bound, by
+        // `native_tree_supported` or by its node's `validate`.
+        //
+        // The native output schema can name only compiled value fields, the time index and the tag
+        // columns a source declares, and `source_tags` declares the metric name of every occurrence of
+        // a statement reading more than one input - the label a grouping by `__name__` keeps, so that
+        // the groups two metrics form stay apart. A discovered source declares `__name__` because the
+        // name tells two metrics with equal labels apart (#10106); a named source needs the column for
+        // the same reason, so it is declared rather than refused. A statement reading one input binds
+        // one metric, whose grouping by that name cannot separate two rows it names alike; there the
+        // column is the appended one, and no shape needs refusing.
+        //
+        // Catch the shape refusals before choosing native execution: errors raised during physical
+        // planning cannot fall back. This includes unsupported aggregates and `topk`, `limitk` or
+        // CountValues groupings; it does not cover data-dependent errors raised while executing the
+        // tree. A plan split over regions commits to the fused node without the split or a segment
+        // above it, so it checks itself the same way before that choice.
         if (multi_input || per_source_inputs) && !native_tree_supported(&tree) {
             return Ok(declined("runtime_refuses_the_tree"));
         }
@@ -1666,7 +1834,7 @@ impl PromPlanner {
         };
         // With only empty inputs, the time index is the synthetic `time` column
         // (`setup_context_for_empty_metric`); a value of the same name moves it to the first free
-        // `native_time_N`. A value colliding with a tag keeps the existing plan.
+        // `native_time_N`. A value colliding with a tag cannot be declared by this layout.
         let time = if named_by_a_real_input {
             time
         } else {
@@ -1675,7 +1843,7 @@ impl PromPlanner {
                 .iter()
                 .any(|name| output_tags.iter().any(|tag| tag == name))
             {
-                return Ok(None);
+                return Ok(declined("value_column_collides_with_a_tag"));
             }
             free_time_index(&time, &value_names, &output_tags)
         };
@@ -1972,27 +2140,37 @@ fn row_source_input(
         .context(DataFusionPlanningSnafu)
 }
 
-/// Filters a row source by the selector's time range, also pushed into a scan whose time index is
-/// in milliseconds so the file engine can prune files and row groups.
+/// Filters a row source by the selector's time range, in milliseconds, and returns the source with
+/// the unit of its time index. The range is also pushed into the scan so the file engine can prune
+/// files and row groups.
 fn bind_row_source_filters(
     source: &RowSeriesSource,
-    time_filter: DfExpr,
+    start: i64,
+    end: i64,
+    inclusive: bool,
     time: &str,
-) -> std::result::Result<LogicalPlan, DataFusionError> {
+) -> std::result::Result<(LogicalPlan, ArrowTimeUnit), DataFusionError> {
     use datafusion::common::tree_node::{Transformed, TreeNode};
 
-    let millis =
-        ArrowDataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Millisecond, None);
+    let unit = match source
+        .input()
+        .schema()
+        .field_with_unqualified_name(time)?
+        .data_type()
+    {
+        ArrowDataType::Timestamp(unit, _) => *unit,
+        other => {
+            return Err(DataFusionError::Internal(format!(
+                "row source time index {time:?} is {other}, not a timestamp"
+            )));
+        }
+    };
+    let time_filter = scan_time_filter(start, end, inclusive, time, unit);
     let input = source
         .input()
         .clone()
         .transform_down(|plan| match plan {
-            LogicalPlan::TableScan(mut scan)
-                if scan
-                    .projected_schema
-                    .field_with_unqualified_name(time)
-                    .is_ok_and(|field| field.data_type() == &millis) =>
-            {
+            LogicalPlan::TableScan(mut scan) => {
                 scan.filters.push(time_filter.clone());
                 Ok(Transformed::yes(LogicalPlan::TableScan(scan)))
             }
@@ -2002,7 +2180,7 @@ fn bind_row_source_filters(
     let input = LogicalPlanBuilder::from(input)
         .filter(time_filter)?
         .build()?;
-    Ok(LogicalPlan::Extension(Extension {
+    let source = LogicalPlan::Extension(Extension {
         node: Arc::new(
             datafusion::logical_expr::UserDefinedLogicalNodeCore::with_exprs_and_inputs(
                 source,
@@ -2010,7 +2188,8 @@ fn bind_row_source_filters(
                 vec![input],
             )?,
         ),
-    }))
+    });
+    Ok((source, unit))
 }
 
 /// `millis` from the Unix epoch, negative included; `None` when [`SystemTime`] cannot represent it.
@@ -2019,6 +2198,45 @@ fn epoch_millis(millis: i64) -> Option<SystemTime> {
         UNIX_EPOCH.checked_sub(Duration::from_millis(millis.unsigned_abs()))
     } else {
         UNIX_EPOCH.checked_add(Duration::from_millis(millis as u64))
+    }
+}
+
+/// `tree` with its root instant selection reporting the selected rows as stored, `None` when the
+/// root is not a selection of samples. The existing planner answers a selected row whose fields
+/// are all null with that row; a selection of samples drops it.
+fn stored_rows(tree: &NativeTree) -> std::result::Result<Option<NativeTree>, DataFusionError> {
+    if !matches!(
+        &tree.root().expr,
+        NativeExpr::Instant { op, .. } if op.value == InstantValue::Sample
+    ) {
+        return Ok(None);
+    }
+    let mut root = tree.root().clone();
+    if let NativeExpr::Instant { op, .. } = &mut root.expr {
+        op.value = InstantValue::Row;
+    }
+    NativeTree::try_new(root).map(Some)
+}
+
+/// `tree`, a range selector root's instant selection, reporting the window's rows as the existing
+/// planner does; see [`InstantValue::MatrixRows`].
+fn matrix_rows(tree: &NativeTree) -> std::result::Result<NativeTree, DataFusionError> {
+    let mut root = tree.root().clone();
+    let NativeExpr::Instant { op, .. } = &mut root.expr else {
+        return Err(DataFusionError::Internal(
+            "a range selector root compiles to an instant selection".to_string(),
+        ));
+    };
+    op.value = InstantValue::MatrixRows;
+    NativeTree::try_new(root)
+}
+
+/// Finds a range selector at the statement root, treating parentheses as transparent.
+fn root_matrix_selector(expr: &PromExpr) -> Option<&MatrixSelector> {
+    match expr {
+        PromExpr::MatrixSelector(selector) => Some(selector),
+        PromExpr::Paren(paren) => root_matrix_selector(&paren.expr),
+        _ => None,
     }
 }
 
@@ -2233,47 +2451,60 @@ fn plan_split_aggregate(
     .context(DataFusionPlanningSnafu)
 }
 
-/// The time-range filter a selector's scan reads, from the bounds its compiled requirement names.
-fn scan_time_filter(start: i64, end: i64, inclusive: bool, time_column: &str) -> DfExpr {
-    let column = DfExpr::Column(datafusion::common::Column::from_name(time_column));
-    let lower = DfExpr::Literal(
-        datafusion::scalar::ScalarValue::TimestampMillisecond(Some(start), None),
-        None,
-    );
-    let upper = DfExpr::Literal(
-        datafusion::scalar::ScalarValue::TimestampMillisecond(Some(end), None),
-        None,
-    );
-    let lower = if inclusive {
-        column.clone().gt_eq(lower)
-    } else {
-        column.clone().gt(lower)
-    };
-    lower.and(column.lt_eq(upper))
-}
+/// The time-range filter a selector's scan reads, from the millisecond bounds its compiled
+/// requirement names, over a time index stored in `unit`.
+fn scan_time_filter(
+    start: i64,
+    end: i64,
+    inclusive: bool,
+    time_column: &str,
+    unit: ArrowTimeUnit,
+) -> DfExpr {
+    use datafusion::scalar::ScalarValue;
 
-/// Whether any aggregate in `node` consumes histogram samples, wherever it sits in the tree.
-///
-/// Only `sum` and `avg` fold a histogram payload; they are admitted when they bind histogram state.
-/// An input whose kind cannot be named (e.g. through a canonical merge or a set operation) counts
-/// as a histogram.
-fn aggregate_reads_histogram(node: &NativeNode, input_kind: FieldKind) -> bool {
-    // `count` and `group` count a histogram as one sample; `min`, `max`, `stddev`, `stdvar` and
-    // `quantile` skip it as Prometheus does (legacy: `create_native_histogram_aggregate_expr`).
-    // `sum` and `avg` fold the payload only when they bind histogram state. A kind the walk cannot
-    // name, such as a set operation whose sides disagree, is refused.
-    node.any(&|node| {
-        matches!(
-            &node.expr,
-            NativeExpr::Aggregate { input, op }
-                if matches!(op.kind, AggregateKind::Sum | AggregateKind::Avg)
-                    && !matches!(
-                        input.output_field_kind(Some(input_kind)),
-                        Some(FieldKind::Float)
-                    )
-                    && !binds_histogram_state(op)
-        )
-    })
+    let column = DfExpr::Column(datafusion::common::Column::from_name(time_column));
+    if unit == ArrowTimeUnit::Millisecond {
+        let lower = DfExpr::Literal(ScalarValue::TimestampMillisecond(Some(start), None), None);
+        let upper = DfExpr::Literal(ScalarValue::TimestampMillisecond(Some(end), None), None);
+        let lower = if inclusive {
+            column.clone().gt_eq(lower)
+        } else {
+            column.clone().gt(lower)
+        };
+        return lower.and(column.lt_eq(upper));
+    }
+    // The bounds are on the window time `ceil(s)` the evaluation places a sample at
+    // (`promql::raw_time`): `ceil(s) >= start` holds iff `s > start - 1ms`, `ceil(s) > start` iff
+    // `s > start`, and `ceil(s) <= end` iff `s <= end`. In ticks, `s > l` iff
+    // `tick > floor(l / tick)` and `s <= e` iff `tick <= floor(e / tick)`.
+    let nanos_per_tick: i128 = match unit {
+        ArrowTimeUnit::Second => 1_000_000_000,
+        ArrowTimeUnit::Millisecond => 1_000_000,
+        ArrowTimeUnit::Microsecond => 1_000,
+        ArrowTimeUnit::Nanosecond => 1,
+    };
+    let ticks = |millis: i128| (millis * 1_000_000).div_euclid(nanos_per_tick);
+    let literal = |tick: i64| {
+        let value = match unit {
+            ArrowTimeUnit::Second => ScalarValue::TimestampSecond(Some(tick), None),
+            ArrowTimeUnit::Millisecond => ScalarValue::TimestampMillisecond(Some(tick), None),
+            ArrowTimeUnit::Microsecond => ScalarValue::TimestampMicrosecond(Some(tick), None),
+            ArrowTimeUnit::Nanosecond => ScalarValue::TimestampNanosecond(Some(tick), None),
+        };
+        DfExpr::Literal(value, None)
+    };
+    let lower = ticks(i128::from(start) - i128::from(inclusive));
+    let upper = ticks(i128::from(end));
+    if lower >= i128::from(i64::MAX) || upper < i128::from(i64::MIN) {
+        return datafusion::prelude::lit(false);
+    }
+    let lower = (lower >= i128::from(i64::MIN)).then(|| column.clone().gt(literal(lower as i64)));
+    let upper = (upper <= i128::from(i64::MAX)).then(|| column.lt_eq(literal(upper as i64)));
+    match (lower, upper) {
+        (Some(lower), Some(upper)) => lower.and(upper),
+        (Some(bound), None) | (None, Some(bound)) => bound,
+        (None, None) => datafusion::prelude::lit(true),
+    }
 }
 
 /// Whether this aggregate's state carries a native histogram, per [`aggregate_state_binding`], the
@@ -2326,48 +2557,9 @@ pub fn discovers_metric_name(selector: &VectorSelector) -> bool {
             }))
 }
 
-/// Whether `node` holds an operation whose answer depends on the order its input arrives in.
+/// One side of a set operation, as the slice of the pre-order selector list it reads.
 ///
-/// Only `limitk`, which keeps the first `k` series in input order ([`promql::select::limitk`]).
-/// `topk` breaks ties by label and `limit_ratio` selects by label hash.
-fn depends_on_input_order(node: &NativeNode) -> bool {
-    match &node.expr {
-        NativeExpr::Input(_) | NativeExpr::Scalar(_) | NativeExpr::EvalTime { .. } => false,
-        NativeExpr::Instant { input, .. }
-        | NativeExpr::Merge { input }
-        | NativeExpr::Window { input, .. }
-        | NativeExpr::Map { input, .. }
-        | NativeExpr::Timestamp { input }
-        | NativeExpr::Aggregate { input, .. }
-        // e.g. `vector(scalar(limitk(1, a)))`.
-        | NativeExpr::VectorOf { input }
-        | NativeExpr::ScalarOf { input } => depends_on_input_order(input),
-        NativeExpr::ParameterizedMap {
-            input, parameters, ..
-        } => depends_on_input_order(input) || parameters.iter().any(depends_on_input_order),
-        NativeExpr::ParameterizedTopK {
-            input, parameter, ..
-        } => depends_on_input_order(input) || depends_on_input_order(parameter),
-        // e.g. `quantile(scalar(limitk(1, a)), b)`.
-        NativeExpr::ParameterizedAggregate {
-            input, parameter, ..
-        } => depends_on_input_order(input) || depends_on_input_order(parameter),
-        NativeExpr::ParameterizedHistogram {
-            input, parameters, ..
-        } => depends_on_input_order(input) || parameters.iter().any(depends_on_input_order),
-        NativeExpr::Vector { input, op } => {
-            matches!(op, BoundVectorOp::LimitK { .. }) || depends_on_input_order(input)
-        }
-        NativeExpr::Binary { left, right, .. } | NativeExpr::Set { left, right, .. } => {
-            depends_on_input_order(left) || depends_on_input_order(right)
-        }
-        NativeExpr::Info { base, info, .. } => {
-            depends_on_input_order(base) || depends_on_input_order(info)
-        }
-    }
-}
-
-/// One side of a set operation, as its range in the pre-order selector list.
+/// The slice is the side's whole subtree, so it also says whether the side reads a table at all.
 #[derive(Clone, Copy, Debug)]
 struct SetOperand {
     start: usize,
@@ -2625,9 +2817,9 @@ mod tests {
 
     use super::{
         ArrowDataType, FieldKind, METRIC_NAME, NATIVE_PROMQL_EXTENSION_KEY, NativeType,
-        PromPlanner, aggregate_reads_histogram, collect_selectors_with_set_operations,
-        fused_output_schema, independent_scan_pair, native_promql_requested,
-        native_promql_resolved, native_raw_plan_bounds_region_reads, scan_time_filter,
+        PromPlanner, collect_selectors_with_set_operations, fused_output_schema,
+        independent_scan_pair, native_promql_requested, native_promql_resolved,
+        native_raw_plan_bounds_region_reads, scan_time_filter,
     };
 
     /// The switch resolves from the two sources planning reads: what the query states (a request
@@ -2719,14 +2911,6 @@ mod tests {
         )
         .unwrap()
         .tree
-    }
-
-    #[test]
-    fn aggregate_histogram_walk_descends_through_scalar_vector_wrappers() {
-        let tree = compiled_test_tree("scalar(vector(scalar(sum(some_metric))))");
-        assert_eq!(input_sources(tree.root()), vec![0]);
-        assert!(aggregate_reads_histogram(tree.root(), FieldKind::Histogram));
-        assert!(!aggregate_reads_histogram(tree.root(), FieldKind::Float));
     }
 
     fn input_sources(root: &NativeNode) -> Vec<usize> {
@@ -3549,16 +3733,18 @@ mod tests {
 
     #[test]
     fn millisecond_scan_bounds_preserve_open_closed_and_maximum_edges() {
-        let inclusive = scan_time_filter(0, 10, true, "ts").to_string();
+        let inclusive = scan_time_filter(0, 10, true, "ts", ArrowTimeUnit::Millisecond).to_string();
         assert!(inclusive.contains(">="), "{inclusive}");
         assert!(inclusive.contains("<="), "{inclusive}");
 
-        let exclusive = scan_time_filter(0, 10, false, "ts").to_string();
+        let exclusive =
+            scan_time_filter(0, 10, false, "ts", ArrowTimeUnit::Millisecond).to_string();
         assert!(exclusive.contains("> "), "{exclusive}");
         assert!(!exclusive.contains(">="), "{exclusive}");
         assert!(exclusive.contains("<="), "{exclusive}");
 
-        let maximum = scan_time_filter(i64::MAX, i64::MAX, false, "ts").to_string();
+        let maximum = scan_time_filter(i64::MAX, i64::MAX, false, "ts", ArrowTimeUnit::Millisecond)
+            .to_string();
         assert!(maximum.contains("> "), "{maximum}");
         assert!(!maximum.contains(">="), "{maximum}");
         assert!(maximum.contains("<="), "{maximum}");

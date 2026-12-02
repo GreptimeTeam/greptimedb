@@ -14,12 +14,10 @@
 
 use std::any::Any;
 
-use common_meta::key::table_route::TableRouteValue;
 use common_meta::peer::Peer;
 use common_procedure::{Context as ProcedureContext, Status};
 use common_telemetry::info;
 use serde::{Deserialize, Serialize};
-use snafu::ResultExt;
 use store_api::storage::RegionId;
 
 use crate::error::{self, Result};
@@ -50,7 +48,7 @@ pub(crate) struct DrainDatanodeCursor {
 impl DrainDatanodeCursor {
     /// Starts a fresh scan of the authoritative table routes.
     ///
-    /// Scans are bounded by [`MAX_RESCAN_ROUNDS`]: a datanode whose leader regions keep
+    /// Scans are bounded by [`MAX_RESCAN_ROUNDS`]: a datanode whose regions keep
     /// coming back must not be rescanned forever.
     fn start_scan(&mut self, ctx: &mut Context) -> Result<()> {
         let node_id = ctx.persistent_ctx.node_id;
@@ -86,9 +84,9 @@ impl DrainDatanodeCursor {
         };
         let mut next = scan
             .next_group(
-                |region_id| {
-                    ctx.volatile_ctx.failed_regions.contains(&region_id)
-                        || ctx.region_migration_manager.tracker().contains(region_id)
+                |region_id, role| {
+                    !ctx.region_migration_manager.supports_region_role(role)
+                        || ctx.volatile_ctx.failed_regions.contains(&region_id)
                 },
                 max_regions,
             )
@@ -146,6 +144,7 @@ impl DrainDatanodeCursor {
         let regions = self.region_group.clone();
         let mut tasks = Vec::new();
         for region_id in regions {
+            // The scan emitted this group, so busy regions will be revisited on its confirmation scan.
             if ctx.volatile_ctx.failed_regions.contains(&region_id)
                 || ctx.region_migration_manager.tracker().contains(region_id)
             {
@@ -182,36 +181,14 @@ impl DrainDatanodeCursor {
         region_id: RegionId,
     ) -> Result<Option<RegionMigrationProcedureTask>> {
         let node_id = ctx.persistent_ctx.node_id;
-        let Some(table_route) = ctx
-            .table_metadata_manager
-            .table_route_manager()
-            .table_route_storage()
-            .get(region_id.table_id())
-            .await
-            .context(error::TableMetadataManagerSnafu)?
-        else {
+        let Some(region_route) = utils::region_to_drain(ctx, region_id).await? else {
             return Ok(None);
         };
-        let TableRouteValue::Physical(table_route) = table_route else {
-            return Ok(None);
-        };
-        let Some(region_route) = table_route
-            .region_routes
-            .iter()
-            .find(|region_route| region_route.region.id == region_id)
-        else {
-            return Ok(None);
-        };
-        if region_route.leader_peer.as_ref().map(|peer| peer.id) != Some(node_id) {
-            return Ok(None);
-        }
-
         let to_peer = utils::select_migration_target(
             &ctx.selector_ctx,
             node_id,
             ctx.persistent_ctx.target_node_id,
-            region_id,
-            &region_route.follower_peers,
+            &region_route,
         )
         .await?;
 
@@ -249,10 +226,8 @@ impl State for DrainDatanodeCursor {
                 continue;
             }
             info!(
-                "No more migrations to dispatch for datanode {}, migrated regions: {}, follower regions: {}",
-                ctx.persistent_ctx.node_id,
-                ctx.volatile_ctx.migrated,
-                ctx.volatile_ctx.follower_count
+                "No more migrations to dispatch for datanode {}, followers seen in this scan: {}",
+                ctx.persistent_ctx.node_id, ctx.volatile_ctx.follower_count
             );
             return Ok((Box::new(DrainDatanodeEnd), Status::executing(false)));
         }
@@ -287,7 +262,8 @@ mod tests {
     use crate::procedure::drain_datanode::dispatch::Dispatch;
     use crate::procedure::drain_datanode::drain_datanode_end::DrainDatanodeEnd;
     use crate::procedure::drain_datanode::test_util::{
-        TestEnv, create_kafka_table, leader_region, new_persistent_context,
+        TestEnv, assert_migrated_regions, create_kafka_table, follower_region, leader_region,
+        new_persistent_context,
     };
     use crate::procedure::drain_datanode::{DrainDatanodeStrategy, MAX_RESCAN_ROUNDS, State};
     use crate::procedure::region_migration::DEFAULT_REGION_MIGRATION_TIMEOUT;
@@ -349,6 +325,124 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_cursor_batches_followers_with_shared_topic() {
+        let env = TestEnv::new().await.with_follower_migration();
+        let ids = (0..4).map(|n| RegionId::new(1024, n)).collect::<Vec<_>>();
+        env.table_metadata_manager
+            .create_table_metadata(
+                new_test_table_info(1024),
+                TableRouteValue::physical(
+                    ids.iter().map(|id| follower_region(*id, 2, 1)).collect(),
+                ),
+                ids.iter()
+                    .map(|id| {
+                        (
+                            id.region_number(),
+                            WalOptions::Kafka(KafkaWalOptions::new("topic".into())),
+                        )
+                    })
+                    .collect(),
+            )
+            .await
+            .unwrap();
+        let mut persistent = new_persistent_context(Some(3), DrainDatanodeStrategy::FailFast);
+        persistent.parallelism = 3;
+        let mut ctx = env.context(persistent);
+        let (state, _) = DrainDatanodeCursor::default()
+            .next(&mut ctx, &TestingEnv::procedure_context())
+            .await
+            .unwrap();
+        let dispatch = state.as_any().downcast_ref::<Dispatch>().unwrap();
+        assert_eq!(1, dispatch.batches.len());
+        assert_eq!(&ids[..3], dispatch.batches[0].region_ids);
+    }
+
+    #[tokio::test]
+    async fn test_cursor_dispatches_followers_only_with_plugin() {
+        for installed in [false, true] {
+            let env = TestEnv::new().await;
+            let env = if installed {
+                env.with_follower_migration()
+            } else {
+                env
+            };
+            let leader = RegionId::new(1024, 1);
+            let follower = RegionId::new(1024, 2);
+            env.create_table(vec![
+                leader_region(leader, 1),
+                follower_region(follower, 2, 1),
+            ])
+            .await;
+            let mut persistent = new_persistent_context(None, DrainDatanodeStrategy::FailFast);
+            persistent.parallelism = 2;
+            let mut ctx = env.context(persistent);
+            let (state, _) = DrainDatanodeCursor::default()
+                .next(&mut ctx, &TestingEnv::procedure_context())
+                .await
+                .unwrap();
+            let dispatch = state.as_any().downcast_ref::<Dispatch>().unwrap();
+            let expected = if installed {
+                vec![leader, follower]
+            } else {
+                vec![leader]
+            };
+            assert_eq!(expected, dispatch_regions(state.as_ref()));
+            assert_eq!(1, ctx.volatile_ctx.follower_count);
+            if installed {
+                let task = dispatch
+                    .batches
+                    .iter()
+                    .find(|task| task.region_ids.contains(&follower))
+                    .unwrap();
+                assert_eq!(vec![follower], task.region_ids);
+                assert_eq!(1, task.from_peer.id);
+                assert_eq!(3, task.to_peer.id); // The leader on node 2 is excluded.
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cursor_rejects_existing_region_peer() {
+        for target in [2, 3] {
+            let env = TestEnv::new().await.with_follower_migration();
+            let region = RegionId::new(1024, 1);
+            let mut route = follower_region(region, 2, 1);
+            route.follower_peers.push(Peer::empty(3));
+            env.create_table(vec![route]).await;
+            let mut ctx = env.context(new_persistent_context(
+                Some(target),
+                DrainDatanodeStrategy::TryAll,
+            ));
+            let (state, _) = DrainDatanodeCursor::default()
+                .next(&mut ctx, &TestingEnv::procedure_context())
+                .await
+                .unwrap();
+            assert!(state.as_any().is::<DrainDatanodeEnd>());
+            assert_eq!(vec![region], ctx.volatile_ctx.failed_regions);
+            assert_migrated_regions(&ctx, 0, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cursor_without_plugin_finishes_follower_only_scan() {
+        let env = TestEnv::new().await;
+        let region = RegionId::new(1024, 1);
+        env.create_table(vec![follower_region(region, 2, 1)]).await;
+        let mut ctx = env.context(new_persistent_context(
+            None,
+            DrainDatanodeStrategy::FailFast,
+        ));
+        let (state, _) = DrainDatanodeCursor::default()
+            .next(&mut ctx, &TestingEnv::procedure_context())
+            .await
+            .unwrap();
+        assert!(state.as_any().is::<DrainDatanodeEnd>());
+        assert_eq!(1, ctx.volatile_ctx.rescan_round);
+        assert_eq!(1, ctx.volatile_ctx.follower_count);
+        assert_migrated_regions(&ctx, 0, 0);
+    }
+
+    #[tokio::test]
     async fn test_cursor_checks_deadline_after_preparation_failures() {
         let env = TestEnv::new().await;
         let regions = (0..4).map(|i| RegionId::new(1024, i)).collect::<Vec<_>>();
@@ -370,7 +464,7 @@ mod tests {
         assert!(matches!(error, error::Error::ExceededDeadline { .. }));
         assert_eq!(2, discovery.calls.load(Ordering::Relaxed));
         assert_eq!(&regions[..2], ctx.volatile_ctx.failed_regions);
-        assert_eq!(0, ctx.volatile_ctx.migrated);
+        assert_migrated_regions(&ctx, 0, 0);
     }
 
     #[tokio::test]
@@ -406,6 +500,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_cursor_rescans_follower_after_leader_migration() {
+        let env = TestEnv::new().await.with_follower_migration();
+        let id = RegionId::new(1024, 1);
+        env.create_table(vec![follower_region(id, 2, 1)]).await;
+        let guard = env
+            .region_migration_manager
+            .tracker()
+            .insert_running_procedure(&RegionMigrationProcedureTask::new(
+                id,
+                Peer::empty(2),
+                Peer::empty(3),
+                Duration::from_secs(10),
+                RegionMigrationTriggerReason::Manual,
+            ))
+            .unwrap();
+        let mut ctx = env.context(new_persistent_context(
+            None,
+            DrainDatanodeStrategy::FailFast,
+        ));
+        let procedure_ctx = TestingEnv::procedure_context();
+        let mut cursor = DrainDatanodeCursor::default();
+        cursor.prepare_batches(&mut ctx).await.unwrap();
+        assert!(cursor.batches.is_empty());
+        assert_eq!(1, ctx.volatile_ctx.rescan_round);
+        drop(guard);
+        let (next, _) = cursor.next(&mut ctx, &procedure_ctx).await.unwrap();
+        assert_eq!(vec![id], dispatch_regions(next.as_ref()));
+        assert_eq!(2, ctx.volatile_ctx.rescan_round);
+    }
+
+    #[tokio::test]
     async fn test_drain_datanode_cursor_excludes_running_migrations() {
         for has_pending_region in [false, true] {
             let env = TestEnv::new().await;
@@ -435,18 +560,21 @@ mod tests {
             ctx.volatile_ctx.failed_regions.push(failed);
             let procedure_ctx = TestingEnv::procedure_context();
 
-            let (next, status) = DrainDatanodeCursor::default()
+            let result = DrainDatanodeCursor::default()
                 .next(&mut ctx, &procedure_ctx)
-                .await
-                .unwrap();
-            assert!(matches!(status, Status::Executing { persist: false, .. }));
+                .await;
             assert_eq!(vec![failed], ctx.volatile_ctx.failed_regions);
-            assert_eq!(0, ctx.volatile_ctx.migrated);
+            assert_migrated_regions(&ctx, 0, 0);
             if has_pending_region {
-                assert!(next.as_any().is::<Dispatch>());
+                let (next, _) = result.unwrap();
                 assert_eq!(vec![pending], dispatch_regions(next.as_ref()));
             } else {
-                assert!(next.as_any().is::<DrainDatanodeEnd>());
+                assert!(matches!(
+                    result.unwrap_err(),
+                    error::Error::DrainDatanodeRescanExceeded { .. }
+                ));
+                assert_eq!(MAX_RESCAN_ROUNDS, ctx.volatile_ctx.rescan_round);
+                continue;
             }
 
             // Once the migration releases its guard, an unchanged route needs a new child.
@@ -458,12 +586,7 @@ mod tests {
                 .await
                 .unwrap();
             assert!(next.as_any().is::<Dispatch>());
-            let expected = if has_pending_region {
-                vec![running, pending]
-            } else {
-                vec![running]
-            };
-            assert_eq!(expected, dispatch_regions(next.as_ref()));
+            assert_eq!(vec![running, pending], dispatch_regions(next.as_ref()));
         }
     }
 
@@ -613,14 +736,14 @@ mod tests {
                 .await
                 .expect("the manual migration should be buildable");
 
-            let (next, status) = cursor.next(&mut ctx, &procedure_ctx).await.unwrap();
-
-            // Both scanning and preparation skip regions owned by another migration.
-            assert!(matches!(status, Status::Executing { .. }));
-            assert!(next.as_any().is::<DrainDatanodeEnd>());
-
+            let error = cursor.next(&mut ctx, &procedure_ctx).await.unwrap_err();
+            assert!(matches!(
+                error,
+                error::Error::DrainDatanodeRescanExceeded { .. }
+            ));
+            assert_eq!(MAX_RESCAN_ROUNDS, ctx.volatile_ctx.rescan_round);
             assert!(ctx.volatile_ctx.failed_regions.is_empty());
-            assert_eq!(0, ctx.volatile_ctx.migrated);
+            assert_migrated_regions(&ctx, 0, 0);
             assert!(env.region_migration_manager.tracker().contains(region_id));
         }
     }
@@ -702,6 +825,7 @@ mod tests {
         let mut ctx = env.context(persistent);
         let first = RegionId::new(1024, 0);
         let mut cursor = DrainDatanodeCursor {
+            region_group: vec![],
             batches: vec![RegionMigrationTaskBatch {
                 region_ids: vec![first],
                 from_peer: Peer::empty(1),
@@ -709,7 +833,6 @@ mod tests {
                 timeout: Duration::from_secs(10),
                 trigger_reason: RegionMigrationTriggerReason::Manual,
             }],
-            ..Default::default()
         };
         ctx.table_metadata_manager = Arc::new(TableMetadataManager::new(Arc::new(
             MockKvBackendBuilder::default()

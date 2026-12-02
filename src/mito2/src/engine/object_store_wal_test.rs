@@ -857,6 +857,9 @@ pub(crate) async fn put_range(
     put_rows(engine, region_id, rows).await;
 }
 
+/// The candidate lease id of the test catchups, all of one migration unless a test says otherwise.
+pub(crate) const CANDIDATE_LEASE_ID: u64 = 7;
+
 pub(crate) async fn wait_until(condition: impl Fn() -> bool) {
     tokio::time::timeout(Duration::from_secs(10), async {
         while !condition() {
@@ -1154,6 +1157,7 @@ async fn test_fenced_region_refuses_upgrade() {
 
     let catchup = RegionRequest::Catchup(RegionCatchupRequest {
         set_writable: true,
+        candidate_lease_id: Some(CANDIDATE_LEASE_ID),
         ..Default::default()
     });
     let error = engine.handle_request(region_id, catchup).await.unwrap_err();
@@ -1193,6 +1197,7 @@ async fn test_fence_or_lease_during_catchup_reopen(#[case] lease: bool) {
         let engine = engine.clone();
         let request = RegionRequest::Catchup(RegionCatchupRequest {
             set_writable: true,
+            candidate_lease_id: Some(CANDIDATE_LEASE_ID),
             ..Default::default()
         });
         tokio::spawn(async move { engine.handle_request(region_id, request).await })
@@ -1263,6 +1268,7 @@ async fn test_leader_lease_during_handoff_does_not_promote() {
         let engine = engine.clone();
         let request = RegionRequest::Catchup(RegionCatchupRequest {
             set_writable: true,
+            candidate_lease_id: Some(CANDIDATE_LEASE_ID),
             entry_id: Some(reported_entry_id),
             ..Default::default()
         });
@@ -1315,6 +1321,7 @@ async fn test_catchup_commits_the_next_version_before_it_promotes() {
 
     let catchup = RegionRequest::Catchup(RegionCatchupRequest {
         set_writable: true,
+        candidate_lease_id: Some(CANDIDATE_LEASE_ID),
         ..Default::default()
     });
     engine.handle_request(region_id, catchup).await.unwrap();
@@ -1362,6 +1369,7 @@ async fn test_catchup_commit_conflict_keeps_the_region_a_follower() {
 
     let catchup = RegionRequest::Catchup(RegionCatchupRequest {
         set_writable: true,
+        candidate_lease_id: Some(CANDIDATE_LEASE_ID),
         ..Default::default()
     });
     engine.handle_request(region_id, catchup).await.unwrap();
@@ -1437,6 +1445,7 @@ async fn test_catchup_whose_handoff_fails_can_be_retried() {
     let catchup = || {
         RegionRequest::Catchup(RegionCatchupRequest {
             set_writable: true,
+            candidate_lease_id: Some(CANDIDATE_LEASE_ID),
             entry_id: Some(region.version().flushed_entry_id),
             ..Default::default()
         })
@@ -1482,6 +1491,7 @@ async fn test_catchup_of_a_region_promoted_meanwhile_commits_nothing() {
         let engine = engine.clone();
         let request = RegionRequest::Catchup(RegionCatchupRequest {
             set_writable: true,
+            candidate_lease_id: Some(CANDIDATE_LEASE_ID),
             entry_id: Some(region.version().flushed_entry_id),
             ..Default::default()
         });
@@ -1519,6 +1529,7 @@ async fn test_catchup_without_conditional_publication_commits_nothing() {
 
     let catchup = RegionRequest::Catchup(RegionCatchupRequest {
         set_writable: true,
+        candidate_lease_id: Some(CANDIDATE_LEASE_ID),
         ..Default::default()
     });
     engine.handle_request(region_id, catchup).await.unwrap();
@@ -1585,6 +1596,7 @@ async fn test_leader_lease_after_catchup_without_promotion_promotes(#[case] end:
     let flushed_entry_id = region.version().flushed_entry_id;
     let request = RegionCatchupRequest {
         set_writable: end != CatchupEnd::NotSetWritable,
+        candidate_lease_id: Some(CANDIDATE_LEASE_ID),
         entry_id: match end {
             // The catchup cannot hand over the entry its unknown source reported.
             CatchupEnd::Failed => Some(flushed_entry_id + 1),
@@ -1929,6 +1941,7 @@ async fn test_catchup_commit_fires_the_hook_after_unlocking(#[case] close: bool)
         // The closed case hands the region over, with a reported entry.
         let request = RegionRequest::Catchup(RegionCatchupRequest {
             set_writable: true,
+            candidate_lease_id: Some(CANDIDATE_LEASE_ID),
             entry_id: close.then_some(0),
             ..Default::default()
         });
@@ -2047,6 +2060,7 @@ async fn test_catchup_again_fires_the_hook_without_manifest_locks() {
         let engine = engine.clone();
         let request = RegionRequest::Catchup(RegionCatchupRequest {
             set_writable: true,
+            candidate_lease_id: Some(CANDIDATE_LEASE_ID),
             ..Default::default()
         });
         tokio::spawn(async move { engine.handle_request(region_id, request).await })

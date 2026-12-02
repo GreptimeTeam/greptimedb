@@ -428,8 +428,8 @@ impl ExactSizeIterator for SamplesIter<'_> {
 /// ])
 /// .unwrap();
 /// let mut cursor = samples.cursor();
-/// assert!(matches!(cursor.at(2), Some(SampleRef::Float(3.0))));
-/// assert!(cursor.at(0).is_none(), "a cursor never goes back");
+/// assert!(matches!(cursor.at(2), SampleRef::Float(3.0)));
+/// assert!(cursor.try_at(0).is_none(), "a cursor never goes back");
 /// ```
 pub struct RowCursor<'a> {
     iter: SamplesIter<'a>,
@@ -437,12 +437,30 @@ pub struct RowCursor<'a> {
     row: usize,
 }
 impl<'a> RowCursor<'a> {
-    /// Reads the sample at compact `row`, which must not be behind the previous read.
+    /// Reads the sample at compact `row`, which must be past the previous read's row.
     ///
-    /// Returns `None` when the row is behind the cursor's position or at or past the field's end.
-    /// Such a call leaves the cursor where it was, so one out-of-range row does not consume the
+    /// # Panics
+    ///
+    /// If `row` is at or before the previous read's row, or at or past the field's end: the
+    /// caller walked its axis out of order or the axis is longer than the field. Use
+    /// [`RowCursor::try_at`] where that is an input error rather than a bug.
+    #[track_caller]
+    pub fn at(&mut self, row: usize) -> SampleRef<'a> {
+        let next = self.row;
+        match self.try_at(row) {
+            Some(sample) => sample,
+            None => panic!(
+                "row {row} is behind the cursor's next row {next} or past the field's end; rows \
+                 must ascend within the field"
+            ),
+        }
+    }
+
+    /// [`RowCursor::at`], returning `None` instead of panicking.
+    ///
+    /// A `None` call leaves the cursor where it was, so one out-of-range row does not consume the
     /// rows after it.
-    pub fn at(&mut self, row: usize) -> Option<SampleRef<'a>> {
+    pub fn try_at(&mut self, row: usize) -> Option<SampleRef<'a>> {
         if row < self.row {
             return None;
         }

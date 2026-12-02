@@ -2049,8 +2049,15 @@ pub struct RegionCatchupRequest {
     pub metadata_entry_id: Option<entry::Id>,
     /// Replay checkpoint.
     pub checkpoint: Option<ReplayCheckpoint>,
-    /// Id of the datanode that led the region before and reported `entry_id`.
+    /// Id of the datanode that led the region before: the one that reported `entry_id`, or,
+    /// without `entry_id`, the one a takeover takes the region over from.
     pub source_node_id: Option<u64>,
+    /// The candidate lease id of the migration's registration of this region, which a takeover
+    /// waits for before it commits: a catchup with `set_writable`, `source_node_id` and no
+    /// `entry_id`, of a region whose manifest is published conditionally. Only a catchup with the
+    /// id of the catchup that promoted a region awaiting its Leader lease repeats it; a catchup
+    /// without an id never does.
+    pub candidate_lease_id: Option<u64>,
 }
 
 #[derive(Debug, Clone)]

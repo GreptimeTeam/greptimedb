@@ -76,6 +76,11 @@ async fn test_http_auth_from_standalone_user_provider_config() {
     http::test_http_auth_from_standalone_user_provider_config().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn test_metasrv_admin_http_auth_from_config() {
+    http::test_metasrv_admin_http_auth_from_config().await;
+}
+
 sql_tests!(File);
 
 region_migration_tests!(File);
