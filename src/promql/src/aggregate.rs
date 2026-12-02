@@ -809,7 +809,7 @@ pub fn aggregate_quantile(
             for field in &mut cursors {
                 values.clear();
                 for &(member, member_row) in &present {
-                    if let Some(SampleRef::Float(value)) = field[member].at(member_row) {
+                    if let Some(SampleRef::Float(value)) = field[member].try_at(member_row) {
                         values.push(value);
                     }
                 }
