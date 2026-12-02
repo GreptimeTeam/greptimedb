@@ -14,8 +14,10 @@
 
 use serde_json::json;
 
-use crate::manifest::action::{RegionCheckpoint, RegionMetaAction, RegionMetaActionList};
-use crate::sst::file::FileMeta;
+use crate::manifest::action::{
+    RegionCheckpoint, RegionManifest, RegionMetaAction, RegionMetaActionList,
+};
+use crate::sst::file::{FileMeta, RowSequenceProvenance};
 
 const EDIT: &str =
     include_str!("../../../../../tests/compatibility/manifest/region_edit/legacy-edit.json");
