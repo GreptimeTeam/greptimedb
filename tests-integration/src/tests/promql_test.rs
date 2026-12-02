@@ -3767,6 +3767,9 @@ async fn native_promql_range_selector_root_answers_like_legacy() {
 /// A time index in seconds, microseconds or nanoseconds is read natively with the existing route's
 /// semantics: windows and lookbacks are decided on the stored ticks, a kernel reads the time
 /// truncated to milliseconds, and samples less than a millisecond apart stay distinct samples.
+///
+/// A native histogram column over a microsecond time index is read natively too as long as no
+/// window retains a sample at the time it was read: `avg` merges the series at every step.
 #[tokio::test(flavor = "multi_thread")]
 async fn native_promql_non_millisecond_time_index_answers_like_legacy() {
     let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
@@ -3879,6 +3882,139 @@ async fn native_promql_non_millisecond_time_index_answers_like_legacy() {
             assert_text_rows_close(&legacy, &native, &format!("flushed={flushed}: {sql}"));
         }
     }
+
+    // A histogram sample read without a window keeps its own time, so `avg` over a microsecond
+    // histogram column runs natively. The physical table is created up front: remote write creates
+    // one with a float value field.
+    use api::greptime_proto::io::prometheus::write::v2::histogram::Count;
+    use api::greptime_proto::io::prometheus::write::v2::{BucketSpan, Histogram};
+    use api::helper::ColumnDataTypeWrapper;
+    use api::v1::ddl_request::Expr as DdlExpr;
+    use api::v1::greptime_request::Request as GrpcRequest;
+    use api::v1::{ColumnDef, CreateTableExpr, DdlRequest};
+    use axum::body::{Body, to_bytes};
+    use common_query::native_histogram::native_histogram_value_type;
+    use common_query::prelude::{greptime_native_histogram, greptime_timestamp};
+    use http::Request as HttpRequest;
+    use prost::Message;
+    use servers::prom_remote_write::v2::test_util as remote_write_v2;
+    use servers::prom_store::snappy_compress;
+    use servers::query_handler::grpc::GrpcQueryHandler;
+    use tower::ServiceExt;
+
+    let (data_type, datatype_extension) =
+        ColumnDataTypeWrapper::try_from(native_histogram_value_type().clone())
+            .unwrap()
+            .into_parts();
+    GrpcQueryHandler::do_query(
+        instance.as_ref(),
+        GrpcRequest::Ddl(DdlRequest {
+            expr: Some(DdlExpr::CreateTable(CreateTableExpr {
+                catalog_name: DEFAULT_CATALOG_NAME.to_string(),
+                schema_name: DEFAULT_SCHEMA_NAME.to_string(),
+                table_name: "native_hist_us_phy".to_string(),
+                column_defs: vec![
+                    ColumnDef {
+                        name: greptime_timestamp().to_string(),
+                        data_type: ColumnDataType::TimestampMicrosecond as i32,
+                        semantic_type: SemanticType::Timestamp as i32,
+                        ..Default::default()
+                    },
+                    ColumnDef {
+                        name: greptime_native_histogram().to_string(),
+                        data_type: data_type as i32,
+                        is_nullable: true,
+                        semantic_type: SemanticType::Field as i32,
+                        datatype_extension,
+                        ..Default::default()
+                    },
+                ],
+                time_index: greptime_timestamp().to_string(),
+                table_options: [("physical_metric_table".to_string(), "true".to_string())].into(),
+                engine: "metric".to_string(),
+                ..Default::default()
+            })),
+        }),
+        QueryContext::arc(),
+    )
+    .await
+    .unwrap();
+    // `b` counts and sums twice what `a` does at both steps, and each sample splits its count
+    // evenly over the schema-0 buckets `(0.5, 1]` and `(1, 2]`.
+    let server = crate::test_util::build_test_prom_server(instance.clone(), false, None).build();
+    let router = server.build(server.make_app()).unwrap();
+    for (job, steps) in [
+        ("a", [(4_u64, 8.0), (6_u64, 12.0)]),
+        ("b", [(8_u64, 16.0), (10_u64, 20.0)]),
+    ] {
+        let request = remote_write_v2::request_with_labels_and_histograms(
+            vec![
+                ("__name__", "native_hist_us"),
+                ("job", job),
+                ("__physical_table__", "native_hist_us_phy"),
+            ],
+            steps
+                .iter()
+                .enumerate()
+                .map(|(step, &(count, sum))| Histogram {
+                    timestamp: (step as i64 + 1) * 1_000,
+                    count: Some(Count::CountInt(count)),
+                    sum,
+                    schema: 0,
+                    positive_spans: vec![BucketSpan {
+                        offset: 0,
+                        length: 2,
+                    }],
+                    positive_deltas: vec![(count / 2) as i64, 0],
+                    ..Default::default()
+                })
+                .collect(),
+        );
+        let response = router
+            .clone()
+            .oneshot(
+                HttpRequest::post("/v1/prometheus/write")
+                    .header("Content-Encoding", "snappy")
+                    .header(
+                        "Content-Type",
+                        "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+                    )
+                    .body(Body::from(
+                        snappy_compress(&request.encode_to_vec()).unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            204,
+            "{:?}",
+            to_bytes(response.into_body(), usize::MAX).await.unwrap()
+        );
+    }
+    // `avg` sums the series and divides by the two of them: (4 + 8) / 2 = 6 observations and
+    // (8 + 16) / 2 = 12 at the first step, (6 + 10) / 2 = 8 and (12 + 20) / 2 = 16 at the second.
+    let sql = "TQL EVAL (1, 2, '1s') avg(native_hist_us)";
+    let expected = vec![
+        (1_000, Vec::new(), 6.0, 12.0),
+        (2_000, Vec::new(), 8.0, 16.0),
+    ];
+    observer.clear();
+    let native = histogram_label_rows(native_tql_output(&instance, sql, true).await).await;
+    assert!(
+        observer.fused().is_some(),
+        "{sql} was answered without a fused node: {}",
+        display_plan_tree(&observer.root_plan())
+    );
+    assert_eq!(native, expected, "{sql}");
+    observer.clear();
+    let legacy = histogram_label_rows(native_tql_output(&instance, sql, false).await).await;
+    assert!(
+        observer.fused().is_none(),
+        "{sql} must keep the existing plan when the native route is off"
+    );
+    assert_eq!(legacy, expected, "{sql}");
 }
 
 /// Discovery across physical tables whose time indexes differ in unit is deliberately unsupported:
