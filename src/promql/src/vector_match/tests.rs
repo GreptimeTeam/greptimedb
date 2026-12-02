@@ -27,8 +27,9 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
 use super::{
-    BinaryMatching, BinaryOp, Cardinality, FillValues, MatchingLabels, SetOp, binary_vectors,
-    binary_vectors_with_reservation, set_vectors, set_vectors_with_reservation,
+    BinaryMatching, BinaryOp, Budget, Cardinality, FillValues, MatchingLabels, ResultRows, Results,
+    SetOp, binary_vectors, binary_vectors_with_reservation, key_of, merge_fields,
+    merge_multi_field, merge_single_field, set_vectors, set_vectors_with_reservation,
 };
 use crate::grid_series::reference::{
     Dense, Labels, OwnedHistogram, Points, assert_histogram_close, assert_result_eq,
@@ -422,7 +423,7 @@ fn random_grid(rng: &mut StdRng) -> Arc<EvalGrid> {
 
 #[test]
 fn binary_vectors_match_prometheus_reference() {
-    let (mut matched, mut failed) = (0, 0);
+    let (mut answers, mut errors) = (0, 0);
     for seed in 0..3_000 {
         let mut rng = StdRng::seed_from_u64(seed);
         let grid = random_grid(&mut rng);
@@ -457,9 +458,9 @@ fn binary_vectors_match_prometheus_reference() {
             )
         });
         if expected.is_ok() {
-            matched += 1;
+            answers += 1;
         } else {
-            failed += 1;
+            errors += 1;
         }
         let actual = binary_vectors(
             &matching,
@@ -503,10 +504,8 @@ fn binary_vectors_match_prometheus_reference() {
         assert_output(reserved, expected.clone(), seed);
         assert_output(actual, expected, seed);
     }
-    assert!(
-        matched > 1_000 && failed > 100,
-        "{matched} matched, {failed} failed"
-    );
+    // The counts follow the `StdRng` stream, which rand does not keep across versions.
+    assert!(answers > 1_000 && errors > 100, "{answers} {errors}");
 }
 
 #[test]
@@ -636,22 +635,14 @@ fn reports_the_earliest_failing_point() {
 /// `prometheus_cases.txt`.
 #[test]
 fn vector_operations_match_prometheus() {
-    let (matched, failed) = check_cases(include_str!("prometheus_cases.txt"));
-    assert!(
-        matched > 100 && failed > 20,
-        "{matched} matched, {failed} failed"
-    );
+    assert_eq!(check_cases(include_str!("prometheus_cases.txt")), (156, 24));
 }
 
 /// Binary operations with fill modifiers, evaluated by the Prometheus engine named in the header of
 /// `fill_cases.txt`.
 #[test]
 fn fill_modifiers_match_prometheus() {
-    let (matched, failed) = check_cases(include_str!("fill_cases.txt"));
-    assert!(
-        matched > 100 && failed > 20,
-        "{matched} matched, {failed} failed"
-    );
+    assert_eq!(check_cases(include_str!("fill_cases.txt")), (134, 66));
 }
 
 fn binary_op(symbol: &str) -> BinaryOp {
@@ -673,7 +664,7 @@ fn binary_op(symbol: &str) -> BinaryOp {
     }
 }
 
-/// Checks each case of a fixture and returns how many matched results and how many failed.
+/// Checks each case of a fixture and returns how many compared an answer and how many an error.
 fn check_cases(text: &str) -> (usize, usize) {
     let names = |list: &str| -> Vec<Arc<str>> {
         list.split(',')
@@ -681,7 +672,7 @@ fn check_cases(text: &str) -> (usize, usize) {
             .map(Arc::from)
             .collect()
     };
-    let (mut matched, mut failed) = (0, 0);
+    let (mut answers, mut errors) = (0, 0);
     for case in vector_golden_cases(text) {
         let spec: Vec<&str> = case.spec.iter().map(String::as_str).collect();
         let schema = field_schema(1, &case.grid);
@@ -764,7 +755,7 @@ fn check_cases(text: &str) -> (usize, usize) {
                     }
                 }
                 assert_close(&folded, &expected, &case_name);
-                matched += 1;
+                answers += 1;
             }
             (Err(actual), Err(expected)) => {
                 let class = |message: &str| {
@@ -777,12 +768,12 @@ fn check_cases(text: &str) -> (usize, usize) {
                     .find(|class| message.contains(class))
                 };
                 assert_eq!(class(&actual.to_string()), class(&expected), "{case_name}");
-                failed += 1;
+                errors += 1;
             }
             (actual, expected) => panic!("{case_name}\ngot {actual:?}, expected {expected:?}"),
         }
     }
-    (matched, failed)
+    (answers, errors)
 }
 
 /// Results that share a label set once `__type__` is dropped fail as a grouping violation within
@@ -895,7 +886,7 @@ fn pow_and_atan2_match_go() {
 /// bucket.
 #[test]
 fn histogram_operators_match_prometheus() {
-    let (mut matched, mut failed, mut histograms) = (0, 0, 0);
+    let (mut answers, mut errors, mut histograms) = (0, 0, 0);
     for case in golden_cases(include_str!("histogram_cases.txt")) {
         let schema = Arc::new(SeriesSchema {
             fields: vec![FieldSpec {
@@ -962,7 +953,7 @@ fn histogram_operators_match_prometheus() {
                     .find(|class| message.contains(class))
                 };
                 assert_eq!(class(&actual.to_string()), class(expected), "{context}");
-                failed += 1;
+                errors += 1;
                 continue;
             }
             (Ok(expected), Ok(actual)) => (expected, actual),
@@ -1021,12 +1012,9 @@ fn histogram_operators_match_prometheus() {
             let wanted: BTreeSet<usize> = floats.keys().chain(texts.keys()).copied().collect();
             assert_eq!(seen, wanted, "{context}");
         }
-        matched += 1;
+        answers += 1;
     }
-    assert!(
-        matched > 150 && failed > 30 && histograms > 100,
-        "{matched} matched, {failed} failed, {histograms} histograms"
-    );
+    assert_eq!((answers, errors, histograms), (134, 65, 100));
 }
 
 /// A pair dropped for contradictory reset hints is not a match: another sample of its group can
@@ -3624,5 +3612,116 @@ fn duplicate_evidence_filling_uses_published_gate_and_rejects_disagreement() {
         non_filling
             .publish(0, 0, &[false, false], &[false, false], true)
             .is_err()
+    );
+}
+
+/// One field's result table: a label set with holes and a filtered sample, one starting late, and
+/// one whose every sample was filtered.
+fn merge_input() -> Results {
+    let mut results = Results::default();
+    let label_sets = [
+        (
+            "m1",
+            vec![
+                (0, Some(1.5)),
+                (1, None),
+                (3, Some(3.5)),
+                (4, Some(4.5)),
+                (7, Some(7.5)),
+            ],
+        ),
+        ("m2", vec![(2, Some(2.5)), (5, Some(5.5)), (6, None)]),
+        ("m3", vec![(0, None), (2, None)]),
+    ];
+    for (name, rows) in label_sets {
+        let metric = metric_of(&Labels::from([("__name__".to_string(), name.to_string())]));
+        results.totals.rows += rows.len();
+        results.totals.kept += rows.iter().filter(|(_, value)| value.is_some()).count();
+        let filed = ResultRows {
+            metric: metric.clone(),
+            points: rows.iter().map(|(point, _)| *point).collect(),
+            groups: vec![0; rows.len()],
+            values: rows
+                .iter()
+                .map(|(_, value)| value.map(GridSample::Float))
+                .collect(),
+        };
+        results.series.insert(key_of(&metric), filed);
+    }
+    results
+}
+
+type Merge =
+    fn(Vec<Results>, Arc<SeriesSchema>, &mut Budget<'_>) -> Result<Vec<Series>, DataFusionError>;
+
+/// The last figure a merge of [`merge_input`] handed its budget.
+fn merge_reservation(merge: Merge) -> usize {
+    let reserved = std::cell::Cell::new(0usize);
+    let mut reserve = |bytes: usize| {
+        reserved.set(bytes);
+        Ok(())
+    };
+    let mut budget = Budget::new(&mut reserve);
+    merge(
+        vec![merge_input()],
+        field_schema(1, &budget_grid(12)),
+        &mut budget,
+    )
+    .expect("the merge of one field");
+    reserved.get()
+}
+
+#[test]
+fn the_one_field_merge_bills_the_rows_the_multi_field_merge_bills() {
+    let multi = merge_reservation(merge_multi_field);
+    let single = merge_reservation(merge_single_field);
+    assert!(single > 0, "the one-field merge reserved nothing");
+    assert_eq!(
+        multi, single,
+        "the one-field merge reserved {single} bytes, the multi-field merge {multi}"
+    );
+}
+
+#[test]
+fn a_column_reservation_over_the_limit_reaches_the_caller() {
+    let schema = field_schema(1, &budget_grid(12));
+    // The first figure the merge asks for is its phase.
+    let entry = std::cell::Cell::new(None);
+    let mut record = |total: usize| {
+        if entry.get().is_none() {
+            entry.set(Some(total));
+        }
+        Ok(())
+    };
+    let merged = merge_fields(
+        vec![merge_input()],
+        schema.clone(),
+        &mut Budget::new(&mut record),
+    )
+    .expect("the merge of one field under an unbounded budget");
+    assert!(!merged.is_empty(), "the fixture writes series");
+    let limit = entry.get().expect("the merge enters its phase figure");
+    assert!(limit > 0, "the phase figure is what the fixture holds");
+
+    // A limit at the phase figure admits the entry and refuses the columns reserved after it.
+    let mut refused = Vec::new();
+    let mut reserve = |total: usize| {
+        if total > limit {
+            refused.push(total);
+            return Err(DataFusionError::ResourcesExhausted(format!(
+                "the one-field merge needs {total} bytes, more than the {limit} admitted"
+            )));
+        }
+        Ok(())
+    };
+    let error = merge_fields(vec![merge_input()], schema, &mut Budget::new(&mut reserve))
+        .expect_err("a column reservation over the limit is refused");
+    assert!(
+        matches!(error, DataFusionError::ResourcesExhausted(_)),
+        "{error}"
+    );
+    assert!(
+        !refused.is_empty(),
+        "the refusal is a reservation past the phase figure"
     );
 }

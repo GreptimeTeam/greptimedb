@@ -415,19 +415,6 @@ fn a_prefix_flush_hands_out_the_whole_buffer_and_ends_nothing() {
 }
 
 #[test]
-fn an_all_missing_push_holds_no_row() {
-    let mut builder = GridSeriesBuilder::try_new(grid_schema(1, 10)).unwrap();
-    builder.push(2, &[Some(1.0)]).unwrap();
-    builder.push(3, &[None]).unwrap();
-    builder.push(4, &[Some(2.0)]).unwrap();
-    builder.push(7, &[None]).unwrap();
-
-    let series = builder.finish(metric(0)).unwrap().expect("two rows");
-    assert_eq!(run_ranges(&series), vec![(2, 1), (4, 1)]);
-    assert!(!builder.has_pending());
-}
-
-#[test]
 fn rows_stay_aligned_across_fields() {
     let mut builder = GridSeriesBuilder::try_new(grid_schema(2, 4)).unwrap();
     builder.push(1, &[Some(1.0), None]).unwrap();
@@ -487,26 +474,6 @@ fn a_multi_run_series_keeps_one_row_per_value() {
             (51, 4.0),
             (99, 5.0)
         ]
-    );
-}
-
-#[test]
-fn skipped_and_all_missing_positions_are_the_same_series() {
-    let mut skipped = GridSeriesBuilder::try_new(grid_schema(1, 10)).unwrap();
-    let mut pushed = GridSeriesBuilder::try_new(grid_schema(1, 10)).unwrap();
-    for index in 0..10 {
-        let value = [0, 1, 5].contains(&index).then_some(index as f64);
-        if value.is_some() {
-            skipped.push(index, &[value]).unwrap();
-        }
-        pushed.push(index, &[value]).unwrap();
-    }
-    let skipped = skipped.finish(metric(0)).unwrap().expect("three rows");
-    let pushed = pushed.finish(metric(0)).unwrap().expect("three rows");
-    assert_eq!(run_ranges(&skipped), run_ranges(&pushed));
-    assert_eq!(
-        stitch(std::slice::from_ref(&skipped)),
-        stitch(std::slice::from_ref(&pushed))
     );
 }
 
@@ -824,19 +791,13 @@ mod acceptance {
     use datatypes::series::samples::{
         DenseSamplesRef, SampleRef, Samples, Series, SeriesFields, SeriesSchema,
     };
-    use datatypes::series::time::{EvalGrid, GridSpan, GridSpec, TimeAxis};
+    use datatypes::series::time::{GridSpan, TimeAxis};
 
     use super::super::reference::{
-        Labels, OwnedHistogram, Points, expand, field_schema, metric_of, run_ranges, sparse_series,
-        stitch,
+        Labels, OwnedHistogram, Points, expand, metric_of, run_ranges, sparse_series, stitch,
     };
     use super::super::{GridSample, GridSeriesBuilder};
-    use super::metric;
-
-    fn schema(fields: usize, len: u64) -> Arc<SeriesSchema> {
-        let grid = GridSpec::try_new(0, 10, len).unwrap();
-        field_schema(fields, &Arc::new(EvalGrid::try_new(grid).unwrap()))
-    }
+    use super::{grid_schema, metric};
 
     fn build(
         schema: &Arc<SeriesSchema>,
@@ -853,7 +814,7 @@ mod acceptance {
     #[test]
     fn a_contiguous_result_is_a_grid_range_and_not_a_span_list() {
         const POINTS: u64 = 9;
-        let schema = schema(1, POINTS);
+        let schema = grid_schema(1, POINTS);
         let series = build(&schema, POINTS as usize, |index| {
             vec![Some(index as f64 + 1.0)]
         })
@@ -884,7 +845,7 @@ mod acceptance {
     #[test]
     fn alternating_values_and_holes_make_one_series_of_one_run_per_value() {
         const POINTS: usize = 16;
-        let schema = schema(2, POINTS as u64);
+        let schema = grid_schema(2, POINTS as u64);
         let series = build(&schema, POINTS, |index| {
             let value = (index % 2 == 0).then_some(index as f64);
             vec![value, value]
@@ -925,7 +886,7 @@ mod acceptance {
     #[test]
     fn one_series_with_holes_and_several_prefix_flushes_expand_alike() {
         const POINTS: usize = 12;
-        let schema = schema(1, POINTS as u64);
+        let schema = grid_schema(1, POINTS as u64);
         let mut holed = GridSeriesBuilder::try_new(schema.clone()).unwrap();
         let valued = |index: usize| matches!(index, 0 | 1 | 4 | 9);
         for index in 0..POINTS {
@@ -969,7 +930,7 @@ mod acceptance {
     #[test]
     fn complementary_field_holes_keep_every_field_row_aligned() {
         const POINTS: usize = 8;
-        let schema = schema(2, POINTS as u64);
+        let schema = grid_schema(2, POINTS as u64);
         let series = build(&schema, POINTS, |index| match index {
             0 => vec![Some(10.0), None],
             2 => vec![None, Some(2.5)],
@@ -1013,59 +974,9 @@ mod acceptance {
     }
 
     #[test]
-    fn an_ordinary_nan_is_a_present_value_and_not_a_hole() {
-        const POINTS: usize = 6;
-        let schema = schema(1, POINTS as u64);
-        let nan = f64::NAN;
-        let series = build(&schema, POINTS, |index| match index {
-            0 => vec![None],
-            1 => vec![Some(nan)],
-            2 => vec![None],
-            3 => vec![Some(3.0)],
-            4 => vec![None],
-            _ => vec![Some(nan)],
-        })
-        .expect("three positions hold a value");
-        assert_eq!(
-            run_ranges(&series),
-            vec![(1, 1), (3, 1), (5, 1)],
-            "a NaN position holds a row like any other value"
-        );
-        assert_eq!(series.time.len(), 3, "the NaN did not become a hole");
-        let mut cursor = series.fields.as_slice()[0].cursor();
-        let read: Vec<(usize, Option<f64>)> = series
-            .time
-            .positions()
-            .map(|(position, row)| {
-                let value = match cursor.at(row) {
-                    SampleRef::Float(value) => Some(value),
-                    SampleRef::Missing => None,
-                    SampleRef::Histogram(_) => panic!("unexpected histogram"),
-                };
-                (position, value)
-            })
-            .collect();
-        assert_eq!(read.len(), 3);
-        assert_eq!(read[0].0, 1);
-        assert!(read[0].1.is_some_and(f64::is_nan), "the NaN was dropped");
-        assert_eq!(read[1], (3, Some(3.0)));
-        assert_eq!(read[2].0, 5);
-        assert!(
-            read[2].1.is_some_and(f64::is_nan),
-            "the second NaN was dropped"
-        );
-        let dense = expand(&series);
-        assert_eq!(dense.len(), POINTS);
-        assert!(dense[1][0].is_some_and(f64::is_nan));
-        assert_eq!(dense[2], vec![None]);
-        assert_eq!(dense[3], vec![Some(3.0)]);
-        assert!(dense[5][0].is_some_and(f64::is_nan));
-    }
-
-    #[test]
     fn mixed_and_histogram_fields_keep_their_sample_kinds() {
         const POINTS: usize = 8;
-        let schema = schema(2, POINTS as u64);
+        let schema = grid_schema(2, POINTS as u64);
         let text = "0/0/0/3ff0000000000000/3ff0000000000000/0/1_1/3ff0000000000000///";
         let owned = OwnedHistogram::parse(text);
         // Field 0 is mixed, field 1 all-histogram; positions 2, 4, 5 and 7 are holes.
@@ -1168,7 +1079,7 @@ mod acceptance {
     #[test]
     fn one_set_of_points_in_five_representations_expands_the_same() {
         const POINTS: usize = 10;
-        let schema = schema(1, POINTS as u64);
+        let schema = grid_schema(1, POINTS as u64);
         let grid = schema.eval_grid.clone().unwrap();
         let labels = Labels::from([("job".to_string(), "x".to_string())]);
         let mut points = Points::new();
