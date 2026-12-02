@@ -68,7 +68,9 @@ use crate::error::{
 use crate::memtable::bulk::context::{BulkIterContext, BulkIterContextRef};
 use crate::memtable::bulk::part_reader::ParquetBulkPartIter;
 use crate::memtable::time_series::{ValueBuilder, Values};
-use crate::memtable::{BoxedRecordBatchIterator, EncodedData, MemScanMetrics, MemtableStats};
+use crate::memtable::{
+    BoxedRecordBatchIterator, EncodedData, MemScanMetrics, MemtableStats, RegionPieceCursors,
+};
 use crate::region::options::MergeMode;
 use crate::sst::SeriesEstimator;
 use crate::sst::file::{FileFormat, NarthexSamplePartMeta, NarthexSamplesMeta};
@@ -1417,6 +1419,7 @@ impl EncodedBulkPart {
         &self,
         context: BulkIterContextRef,
         sequence: Option<SequenceRange>,
+        creator_slices: Option<RegionPieceCursors>,
         mem_scan_metrics: Option<MemScanMetrics>,
     ) -> Result<Option<BoxedRecordBatchIterator>> {
         let parquet_part = match &self.payload {
@@ -1425,15 +1428,16 @@ impl EncodedBulkPart {
                 let iter = part.read(self.schema.clone()).flat_map(
                     move |batch| -> BoxedRecordBatchIterator {
                         match batch {
-                            Ok(batch) => {
-                                Box::new(super::part_reader::BulkPartBatchIter::from_single(
+                            Ok(batch) => Box::new(
+                                super::part_reader::BulkPartBatchIter::from_single(
                                     batch,
                                     context.clone(),
                                     sequence,
                                     1,
                                     mem_scan_metrics.clone(),
-                                ))
-                            }
+                                )
+                                .with_creator_slices(creator_slices.clone()),
+                            ),
                             Err(error) => Box::new(std::iter::once(Err(error))),
                         }
                     },
@@ -1461,7 +1465,8 @@ impl EncodedBulkPart {
             row_groups_to_read,
             sequence,
             mem_scan_metrics,
-        )?;
+        )?
+        .with_creator_slices(creator_slices);
         Ok(Some(Box::new(iter) as BoxedRecordBatchIterator))
     }
 }
@@ -2101,6 +2106,7 @@ impl MultiBulkPart {
         &self,
         context: BulkIterContextRef,
         sequence: Option<SequenceRange>,
+        creator_slices: Option<RegionPieceCursors>,
         mem_scan_metrics: Option<MemScanMetrics>,
     ) -> Result<Option<BoxedRecordBatchIterator>> {
         if self.batches.is_empty() {
@@ -2119,7 +2125,8 @@ impl MultiBulkPart {
             sequence,
             self.series_count,
             mem_scan_metrics,
-        );
+        )
+        .with_creator_slices(creator_slices);
         Ok(Some(Box::new(iter) as BoxedRecordBatchIterator))
     }
 
@@ -2466,6 +2473,7 @@ mod tests {
                 ),
                 None,
                 None,
+                None,
             )
             .unwrap()
             .expect("expect at least one row group");
@@ -2526,7 +2534,7 @@ mod tests {
             .unwrap(),
         );
         let reader = part
-            .read(context, None, None)
+            .read(context, None, None, None)
             .unwrap()
             .expect("expect at least one row group");
         let mut total_rows_read = 0;
@@ -2560,7 +2568,7 @@ mod tests {
             )
             .unwrap(),
         );
-        assert!(part.read(context, None, None).unwrap().is_none());
+        assert!(part.read(context, None, None, None).unwrap().is_none());
 
         check_prune_row_group(&part, None, 310);
 
@@ -3822,7 +3830,7 @@ mod tests {
             .unwrap(),
         );
         let reader = multi
-            .read(context, None, None)
+            .read(context, None, None, None)
             .unwrap()
             .expect("should have results");
         let total_rows: usize = reader.map(|r| r.unwrap().num_rows()).sum();
@@ -3841,7 +3849,7 @@ mod tests {
             )
             .unwrap(),
         );
-        assert!(multi.read(context, None, None).unwrap().is_none());
+        assert!(multi.read(context, None, None, None).unwrap().is_none());
 
         // No predicate => all 6 rows.
         let context = Arc::new(
@@ -3855,7 +3863,7 @@ mod tests {
             .unwrap(),
         );
         let reader = multi
-            .read(context, None, None)
+            .read(context, None, None, None)
             .unwrap()
             .expect("should have results");
         let total_rows: usize = reader.map(|r| r.unwrap().num_rows()).sum();
