@@ -485,9 +485,11 @@ impl MitoRegion {
         self.is_staging() || self.manifest_ctx.awaits_leader_lease()
     }
 
-    /// Returns whether a downgrade has to flush the region. The next leader of a region whose
-    /// manifest is published conditionally recovers the rows logged in this node's WAL from the
-    /// tail a handover or takeover records, but not the rows written without the WAL.
+    /// Returns whether a downgrade's flush has to write the region's memtable. It may skip the
+    /// rows logged in this node's WAL only where the next leader's handover or takeover records a
+    /// tail of this node, as the catchup of a conditionally published region that names its
+    /// source does; a caller whose catchup names no source, such as the metric engine's metadata
+    /// region, asks for a full flush instead.
     pub(crate) fn downgrade_needs_flush(&self) -> bool {
         !self.manifest_ctx.is_conditional_publication()
             || self.version().memtables.has_skip_wal_writes()
