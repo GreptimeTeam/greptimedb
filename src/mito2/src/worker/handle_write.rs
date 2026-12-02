@@ -19,14 +19,21 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use api::v1::OpType;
+use api::v1::value::ValueData;
+use api::v1::{OpType, Rows};
+use common_recordbatch::DfRecordBatch;
 use common_telemetry::{debug, error};
+use datatypes::arrow::array::{Array, BinaryArray};
+use datatypes::arrow::datatypes::DataType as ArrowDataType;
 use futures::FutureExt;
+use mito_codec::row_converter::sparse::SparsePrimaryKeyValidator;
 use prometheus::IntGauge;
 use snafu::ensure;
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::logstore::{AppendBatchResponse, LogStore};
+use store_api::metadata::RegionMetadata;
 use store_api::storage::RegionId;
+use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
 
 use crate::error::{
     Error, InvalidRequestSnafu, RegionLeaseExpiredSnafu, RegionNotFoundSnafu, RegionStateSnafu,
@@ -44,6 +51,7 @@ use crate::request::{
     SenderBulkRequest, SenderWriteRequest, WriteRequest, check_bulk_insert_batch,
 };
 use crate::sst::FormatType;
+use crate::sst::parquet::format::PrimaryKeyArray;
 use crate::wal::{Wal, WalTicket};
 use crate::worker::{RegionWorkerLoop, WorkerId};
 
@@ -617,6 +625,16 @@ impl<S> RegionWorkerLoop<S> {
                 sender_req.sender.send(Err(e));
                 continue;
             }
+            if region_ctx.version().options.sst_format == Some(FormatType::Narthex)
+                && let Err(e) = check_sparse_label_order_rows(
+                    region_id,
+                    &region_ctx.version().metadata,
+                    &sender_req.request.rows,
+                )
+            {
+                sender_req.sender.send(Err(e));
+                continue;
+            }
 
             // Double check the request schema
             let need_fill_missing_columns =
@@ -796,6 +814,16 @@ impl<S> RegionWorkerLoop<S> {
             if region_ctx.version().options.sst_format == Some(FormatType::Narthex)
                 && let Err(e) =
                     crate::series_index::samples::check_histogram_batch(&bulk_req.request.batch)
+            {
+                bulk_req.sender.send(Err(e));
+                continue;
+            }
+            if region_ctx.version().options.sst_format == Some(FormatType::Narthex)
+                && let Err(e) = check_sparse_label_order_batch(
+                    region_id,
+                    &region_ctx.version().metadata,
+                    &bulk_req.request.batch,
+                )
             {
                 bulk_req.sender.send(Err(e));
                 continue;
@@ -1181,6 +1209,84 @@ fn check_op_type(append_mode: bool, request: &WriteRequest) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Rejects pre-encoded sparse keys whose labels are not in label-name order.
+///
+/// Narthex series discovery re-encodes a series' labels in name order and compares the bytes, so
+/// a key that stores them in another order writes a series no reader can find again.
+fn check_sparse_label_order_rows(
+    region_id: RegionId,
+    metadata: &RegionMetadata,
+    rows: &Rows,
+) -> Result<()> {
+    let Some(index) = rows
+        .schema
+        .iter()
+        .position(|column| column.column_name == PRIMARY_KEY_COLUMN_NAME)
+    else {
+        return Ok(());
+    };
+    let mut validator = SparsePrimaryKeyValidator::default();
+    rows.rows
+        .iter()
+        .filter_map(|row| row.values.get(index)?.value_data.as_ref())
+        .filter_map(|value| match value {
+            ValueData::BinaryValue(key) => Some(key.as_slice()),
+            _ => None,
+        })
+        .try_for_each(|key| check_sparse_label_order(region_id, metadata, &mut validator, key))
+}
+
+/// [`check_sparse_label_order_rows`] for a bulk write batch.
+fn check_sparse_label_order_batch(
+    region_id: RegionId,
+    metadata: &RegionMetadata,
+    batch: &DfRecordBatch,
+) -> Result<()> {
+    let Some((index, _)) = batch.schema().column_with_name(PRIMARY_KEY_COLUMN_NAME) else {
+        return Ok(());
+    };
+    let mut validator = SparsePrimaryKeyValidator::default();
+    let mut check = |keys: &BinaryArray| {
+        keys.iter()
+            .flatten()
+            .try_for_each(|key| check_sparse_label_order(region_id, metadata, &mut validator, key))
+    };
+    let column = batch.column(index);
+    match column.data_type() {
+        ArrowDataType::Binary => match column.as_any().downcast_ref::<BinaryArray>() {
+            Some(keys) => check(keys),
+            None => Ok(()),
+        },
+        ArrowDataType::Dictionary(_, value) if value.as_ref() == &ArrowDataType::Binary => {
+            let Some(dictionary) = column.as_any().downcast_ref::<PrimaryKeyArray>() else {
+                return Ok(());
+            };
+            match dictionary.values().as_any().downcast_ref::<BinaryArray>() {
+                Some(keys) => check(keys),
+                None => Ok(()),
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+fn check_sparse_label_order(
+    region_id: RegionId,
+    metadata: &RegionMetadata,
+    validator: &mut SparsePrimaryKeyValidator,
+    key: &[u8],
+) -> Result<()> {
+    validator
+        .validate_name_order(key, metadata)
+        .map_err(|error| {
+            InvalidRequestSnafu {
+                region_id,
+                reason: error.to_string(),
+            }
+            .build()
+        })
 }
 
 /// Test-only hooks to observe what happens while writes are in flight.
