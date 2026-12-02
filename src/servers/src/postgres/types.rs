@@ -2610,6 +2610,245 @@ mod test {
         assert!(result.is_err());
     }
 
+    /// Pins the conversion of each client parameter type, with and without an inferred server
+    /// type, including the server types it rejects.
+    #[test]
+    fn test_parameter_conversion_by_type() {
+        let list = |item: DataType| DataType::List(Arc::new(Field::new("item", item, true)));
+        let cases: Vec<(Type, Option<DataType>, &str, Result<ScalarValue, &str>)> = vec![
+            (Type::INT2, None, "7", Ok(ScalarValue::Int16(Some(7)))),
+            (Type::INT4, None, "7", Ok(ScalarValue::Int32(Some(7)))),
+            (Type::INT8, None, "7", Ok(ScalarValue::Int64(Some(7)))),
+            (
+                Type::INT4,
+                Some(DataType::Float64),
+                "7",
+                Err("invalid_parameter_type"),
+            ),
+            (
+                Type::INT4,
+                Some(DataType::Utf8),
+                "7",
+                Err("invalid_parameter_type"),
+            ),
+            (
+                Type::INT8,
+                Some(DataType::Timestamp(TimeUnit::Millisecond, None)),
+                "1000",
+                Ok(ScalarValue::TimestampMillisecond(Some(1000), None)),
+            ),
+            (
+                Type::INT2,
+                Some(DataType::Timestamp(TimeUnit::Second, None)),
+                "7",
+                Ok(ScalarValue::TimestampSecond(Some(7), None)),
+            ),
+            (
+                Type::FLOAT4,
+                None,
+                "1.5",
+                Ok(ScalarValue::Float32(Some(1.5))),
+            ),
+            (
+                Type::FLOAT8,
+                None,
+                "1.5",
+                Ok(ScalarValue::Float64(Some(1.5))),
+            ),
+            (
+                Type::FLOAT8,
+                Some(DataType::Int32),
+                "2.7",
+                Ok(ScalarValue::Int32(Some(2))),
+            ),
+            (
+                Type::FLOAT8,
+                Some(DataType::Timestamp(TimeUnit::Millisecond, None)),
+                "1",
+                Err("invalid_parameter_type"),
+            ),
+            (
+                Type::FLOAT4,
+                Some(DataType::Utf8),
+                "1",
+                Err("invalid_parameter_type"),
+            ),
+            (Type::BOOL, None, "t", Ok(ScalarValue::Boolean(Some(true)))),
+            (
+                Type::BOOL,
+                Some(DataType::Boolean),
+                "f",
+                Ok(ScalarValue::Boolean(Some(false))),
+            ),
+            (
+                Type::BOOL,
+                Some(DataType::Int32),
+                "t",
+                Err("invalid_parameter_type"),
+            ),
+            (Type::TEXT, None, "a", Ok(ScalarValue::Utf8(s("a")))),
+            (
+                Type::VARCHAR,
+                Some(DataType::LargeUtf8),
+                "a",
+                Ok(ScalarValue::LargeUtf8(s("a"))),
+            ),
+            (
+                Type::TEXT,
+                Some(DataType::Int32),
+                "1",
+                Err("invalid_parameter_type"),
+            ),
+            (
+                Type::DATE,
+                None,
+                "1970-01-11",
+                Ok(ScalarValue::Date32(Some(10))),
+            ),
+            (
+                Type::DATE,
+                Some(DataType::Date32),
+                "1970-01-11",
+                Ok(ScalarValue::Date32(Some(10))),
+            ),
+            (
+                Type::DATE,
+                Some(DataType::Int32),
+                "1970-01-11",
+                Err("invalid_parameter_type"),
+            ),
+            (
+                Type::BYTEA,
+                None,
+                "\\x6869",
+                Ok(ScalarValue::Binary(Some(b"hi".to_vec()))),
+            ),
+            (
+                Type::BYTEA,
+                Some(DataType::Utf8),
+                "\\x6869",
+                Ok(ScalarValue::Utf8(s("hi"))),
+            ),
+            (
+                Type::BYTEA,
+                Some(DataType::Int32),
+                "\\x6869",
+                Err("invalid_parameter_type"),
+            ),
+            (
+                Type::JSONB,
+                None,
+                r#"{"a":1}"#,
+                Ok(ScalarValue::Binary(Some(br#"{"a":1}"#.to_vec()))),
+            ),
+            (
+                Type::JSONB,
+                Some(DataType::Binary),
+                r#"{"a":1}"#,
+                Ok(ScalarValue::Binary(Some(br#"{"a":1}"#.to_vec()))),
+            ),
+            (
+                Type::JSONB,
+                Some(DataType::Utf8),
+                r#"{"a":1}"#,
+                Err("invalid_parameter_type"),
+            ),
+            (
+                Type::INT4_ARRAY,
+                Some(list(DataType::Int32)),
+                "{1,NULL}",
+                Ok(ScalarValue::List(ScalarValue::new_list(
+                    &[ScalarValue::Int32(Some(1)), ScalarValue::Int32(None)],
+                    &ArrowDataType::Int32,
+                    true,
+                ))),
+            ),
+            (
+                Type::INT8_ARRAY,
+                None,
+                "{1}",
+                Ok(ScalarValue::List(ScalarValue::new_list(
+                    &[ScalarValue::Int64(Some(1))],
+                    &ArrowDataType::Int64,
+                    true,
+                ))),
+            ),
+            (
+                Type::TEXT_ARRAY,
+                None,
+                "{a,b}",
+                Ok(ScalarValue::List(ScalarValue::new_list(
+                    &[ScalarValue::Utf8(s("a")), ScalarValue::Utf8(s("b"))],
+                    &ArrowDataType::Utf8,
+                    true,
+                ))),
+            ),
+            (
+                Type::INTERVAL,
+                None,
+                "1 mon 2 days 00:00:00.003",
+                Ok(ScalarValue::IntervalMonthDayNano(Some(
+                    IntervalMonthDayNano::new(1, 2, 3_000_000).into(),
+                ))),
+            ),
+            (
+                Type::INTERVAL,
+                Some(DataType::Interval(IntervalUnit::YearMonth)),
+                "1 year 2 mons",
+                Ok(ScalarValue::IntervalYearMonth(Some(14))),
+            ),
+            (
+                Type::INTERVAL,
+                Some(DataType::Interval(IntervalUnit::YearMonth)),
+                "1 mon 1 day",
+                Err("invalid_parameter_type"),
+            ),
+            (
+                Type::INTERVAL,
+                Some(DataType::Interval(IntervalUnit::DayTime)),
+                "2 days 00:00:00.003",
+                Ok(ScalarValue::IntervalDayTime(Some(
+                    IntervalDayTime::new(2, 3).into(),
+                ))),
+            ),
+            (
+                Type::INTERVAL,
+                Some(DataType::Interval(IntervalUnit::DayTime)),
+                "00:00:00.000001",
+                Err("invalid_parameter_type"),
+            ),
+            (
+                Type::INTERVAL,
+                Some(DataType::Int32),
+                "1 day",
+                Err("invalid_parameter_type"),
+            ),
+            (
+                Type::UUID,
+                None,
+                "00000000-0000-0000-0000-000000000000",
+                Err("unsupported_parameter_value"),
+            ),
+        ];
+
+        for (client_type, server_type, value, expected) in cases {
+            let plan = match &server_type {
+                Some(server_type) => build_plan_with_params(vec![("$1", server_type.clone())]),
+                None => LogicalPlanBuilder::empty(true).build().unwrap(),
+            };
+            let portal = make_portal(vec![Some(client_type.clone())], vec![s(value)]);
+            let result = parameters_to_scalar_values(&plan, &portal);
+            let case = format!("{client_type} -> {server_type:?}: {value}");
+            match (result, expected) {
+                (Ok(values), Ok(expected)) => assert_eq!(vec![expected], values, "{case}"),
+                (Err(PgWireError::UserError(error)), Err(message)) => {
+                    assert_eq!(message, error.message, "{case}")
+                }
+                (result, expected) => panic!("{case}: expected {expected:?}, got {result:?}"),
+            }
+        }
+    }
+
     #[test]
     fn test_null_parameter() {
         let plan = build_plan_with_params(vec![("$1", DataType::Int8)]);
