@@ -48,9 +48,7 @@ use crate::dist_plan::analyzer::utils::{
     PatchOptimizerContext, PlanTreeExpressionSimplifier, aliased_columns_for,
     rewrite_merge_sort_exprs,
 };
-use crate::dist_plan::commutativity::{
-    Categorizer, Commutativity, partial_commutative_transformer,
-};
+use crate::dist_plan::commutativity::{Categorizer, Commutativity};
 use crate::dist_plan::merge_scan::MergeScanLogicalPlan;
 use crate::dist_plan::merge_sort::MergeSortLogicalPlan;
 use crate::metrics::PUSH_DOWN_FALLBACK_ERRORS_TOTAL;
@@ -629,12 +627,10 @@ impl PlanRewriter {
                 }
             }
             Commutativity::PartialCommutative => {
-                if let Some(plan) = partial_commutative_transformer(plan) {
-                    // notice this plan is parent of current node, so `self.level - 1` when updating column requirements
-                    self.update_column_requirements(&plan, self.level - 1);
-                    self.expand_on_next_part_cond_trans_commutative = true;
-                    self.stage.push(plan)
-                }
+                // notice this plan is parent of current node, so `self.level - 1` when updating column requirements
+                self.update_column_requirements(plan, self.level - 1);
+                self.expand_on_next_part_cond_trans_commutative = true;
+                self.stage.push(plan.clone())
             }
             Commutativity::ConditionalCommutative(transformer) => {
                 if let Some(transformer) = transformer
@@ -647,34 +643,32 @@ impl PlanRewriter {
                 }
             }
             Commutativity::TransformedCommutative { transformer } => {
-                if let Some(transformer) = transformer {
-                    let transformer_actions = transformer(plan)?;
-                    debug!(
-                        "PlanRewriter: transformed plan: {}\n from {plan}",
-                        transformer_actions
-                            .extra_parent_plans
-                            .iter()
-                            .enumerate()
-                            .map(|(i, p)| format!(
-                                "Extra {i}-th parent plan from parent to child = {}",
-                                p.display()
-                            ))
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    );
-                    if let Some(new_child_plan) = &transformer_actions.new_child_plan {
-                        debug!("PlanRewriter: new child plan: {}", new_child_plan);
-                    }
-                    if let Some(last_stage) = transformer_actions.extra_parent_plans.last() {
-                        // update the column requirements from the last stage
-                        // notice current plan's parent plan is where we need to apply the column requirements
-                        self.update_column_requirements(last_stage, self.level - 1);
-                    }
-                    self.stage
-                        .extend(transformer_actions.extra_parent_plans.into_iter().rev());
-                    self.expand_on_next_call = true;
-                    self.new_child_plan = transformer_actions.new_child_plan;
+                let transformer_actions = transformer(plan)?;
+                debug!(
+                    "PlanRewriter: transformed plan: {}\n from {plan}",
+                    transformer_actions
+                        .extra_parent_plans
+                        .iter()
+                        .enumerate()
+                        .map(|(i, p)| format!(
+                            "Extra {i}-th parent plan from parent to child = {}",
+                            p.display()
+                        ))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                );
+                if let Some(new_child_plan) = &transformer_actions.new_child_plan {
+                    debug!("PlanRewriter: new child plan: {}", new_child_plan);
                 }
+                if let Some(last_stage) = transformer_actions.extra_parent_plans.last() {
+                    // update the column requirements from the last stage
+                    // notice current plan's parent plan is where we need to apply the column requirements
+                    self.update_column_requirements(last_stage, self.level - 1);
+                }
+                self.stage
+                    .extend(transformer_actions.extra_parent_plans.into_iter().rev());
+                self.expand_on_next_call = true;
+                self.new_child_plan = transformer_actions.new_child_plan;
             }
             Commutativity::NonCommutative
             | Commutativity::Unimplemented
