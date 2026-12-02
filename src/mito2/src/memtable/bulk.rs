@@ -1093,7 +1093,7 @@ impl IterBuilder for EncodedBulkRangeIterBuilder {
 
     fn encoded_range(&self) -> Option<EncodedRange> {
         Some(EncodedRange {
-            data: self.part.data()?.clone(),
+            data: self.part.encoded_data(),
             sst_info: self.part.to_sst_info(self.file_id)?,
             _charges: self.charges.clone(),
         })
