@@ -46,6 +46,7 @@ mod native_prefix;
 mod object_store_authority;
 mod object_store_wal;
 mod reconciliation_event;
+mod relational_external_table;
 mod view_ddl_event;
 mod wal_prune_event;
 
