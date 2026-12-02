@@ -21,32 +21,18 @@
 //! materialization is part of the plan tree that only the frontend executes.
 
 use std::cmp::Ordering;
-use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use datafusion_common::{DFSchemaRef, Result};
 use datafusion_expr::{Expr, Extension, LogicalPlan, UserDefinedLogicalNodeCore};
 
 /// Marks the frontend stage that materializes the build side of a remote join.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub struct MaterializeLogicalPlan {
     /// The build side, evaluated by the frontend.
     input: LogicalPlan,
     /// Schema of `input`, i.e. the schema of the materialized batches.
     schema: DFSchemaRef,
-}
-
-impl PartialEq for MaterializeLogicalPlan {
-    fn eq(&self, other: &Self) -> bool {
-        self.input == other.input
-    }
-}
-impl Eq for MaterializeLogicalPlan {}
-
-impl Hash for MaterializeLogicalPlan {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.input.hash(state);
-    }
 }
 
 impl PartialOrd for MaterializeLogicalPlan {
