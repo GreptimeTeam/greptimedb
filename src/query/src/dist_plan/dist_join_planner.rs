@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Nested broadcast join rewrite for `INNER` joins of two distributed scans.
+//! Materialized broadcast join rewrite for `INNER` joins of two distributed scans.
 //!
 //! The cost heuristic is enabled per query when the session sets `experimental_dist_join`:
 //! [`DatafusionQueryEngine::create_physical_plan`](crate::datafusion::DatafusionQueryEngine)
@@ -100,7 +100,8 @@ impl ExtensionOptions for DistJoinStats {
 pub(crate) const MAX_BROADCAST_BUILD_BYTES: u64 = 64 * 1024 * 1024;
 
 impl DistJoinStats {
-    /// Whether `build` should be the nested build side of a join whose probe side is `probe`.
+    /// Whether `build` should be the build side of a materialized broadcast join whose probe side
+    /// is `probe`.
     ///
     /// The probe side selects the regions the join runs on, and the build side is read from
     /// every one of them. The heuristic compares the disk bytes of the build table per probe

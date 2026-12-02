@@ -1041,7 +1041,7 @@ impl ConfigurationVariables {
         self.query_options.read().unwrap().clone()
     }
 
-    /// Whether the session opted into the cost heuristic of the nested broadcast join
+    /// Whether the session opted into the cost heuristic of the materialized broadcast join
     /// rewrite (`SET experimental_dist_join = true`).
     pub fn experimental_dist_join(&self) -> bool {
         **self.experimental_dist_join.load()

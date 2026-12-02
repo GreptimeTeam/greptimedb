@@ -46,8 +46,9 @@ const NATIVE_PROMQL_OPERATORS: [&str; 2] = ["FusedSeries", "FusedSeriesExec"];
 /// Datanodes report the role and the size of their regions on every heartbeat (`interval` of the
 /// heartbeat options, three seconds by default) and a region is reported as a leader with a
 /// non-zero size only after the metasrv granted its lease and the datanode applied the reported
-/// role. A rewrite that prices tables by those statistics, like the nested broadcast join, sees
-/// nothing before that, so a case would measure the un-rewritten plan without noticing.
+/// role. A rewrite that prices tables by those statistics, like the materialized broadcast
+/// join, sees nothing before that, so a case would measure the un-rewritten plan without
+/// noticing.
 const REGION_STATS_TIMEOUT: Duration = Duration::from_secs(60);
 /// Poll interval of [`wait_for_region_statistics`].
 const REGION_STATS_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -216,8 +217,8 @@ fn waits_for_region_statistics(_candidate: bool, direct_fixture: bool, queries: 
 /// ordinary leader report with a non-zero disk size.
 ///
 /// This is the shape a rewrite that prices tables by region statistics needs, e.g. the cost
-/// heuristic of the nested broadcast join: a region that has not reported, reports zero bytes, or
-/// is not served by a leader makes the statistics of its table unusable.
+/// heuristic of the materialized broadcast join: a region that has not reported, reports zero
+/// bytes, or is not served by a leader makes the statistics of its table unusable.
 async fn region_statistics(client: &Client, port: u16, db: &str, table: &str) -> Value {
     let sql = format!(
         "SELECT count(*) AS regions, \
