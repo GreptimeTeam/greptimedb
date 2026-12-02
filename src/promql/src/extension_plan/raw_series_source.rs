@@ -384,18 +384,39 @@ impl RawSeriesStream for DeclaredSeries {
 /// That rule wraps the scan and rebuilds this node over the wrapper, which forwards each partition
 /// unchanged, so the scan's partition-per-identity guarantee still holds behind it.
 fn is_series_scan(plan: &dyn ExecutionPlan) -> bool {
+    series_scan(plan).is_some()
+}
+
+fn series_scan(plan: &dyn ExecutionPlan) -> Option<&SeriesScanExec> {
     match plan.downcast_ref::<CooperativeExec>() {
-        Some(cooperative) => is_series_scan(cooperative.input().as_ref()),
-        None => plan.downcast_ref::<SeriesScanExec>().is_some(),
+        Some(cooperative) => series_scan(cooperative.input().as_ref()),
+        None => plan.downcast_ref::<SeriesScanExec>(),
     }
+}
+
+pub(super) fn typed_scan_chunks(
+    plan: &dyn ExecutionPlan,
+    partition: usize,
+    context: &TaskContext,
+) -> DataFusionResult<Option<SendableSeriesStream>> {
+    let Some(scan) = series_scan(plan) else {
+        return Ok(None);
+    };
+    let Some(raw) = scan.execute_raw_series(partition, context)? else {
+        return Ok(None);
+    };
+    let raw =
+        materialize_raw_labels(raw).map_err(|error| DataFusionError::External(Box::new(error)))?;
+    Ok(Some(
+        raw.map(|chunk| chunk.map(|chunk| HandedSeriesChunk::uncharged(SeriesChunk::Raw(chunk))))
+            .boxed(),
+    ))
 }
 
 /// The physical node: the region's raw-series leaf, re-labelling each scan partition in place.
 ///
-/// It decodes the scan's frames once. A consumer behind a boundary reads the frames it publishes; a
-/// consumer in this process asks for the chunks instead
-/// ([`SeriesExecutionPlan::execute_series`]),
-/// which is that same decode without the encode on the way out.
+/// Local consumers can hand over the scan's validated chunks directly. Frame inputs are decoded
+/// when the child requires frame execution.
 #[derive(Debug)]
 pub struct RawSeriesSourceExec {
     input: Arc<dyn ExecutionPlan>,
@@ -642,17 +663,16 @@ impl SeriesExecutionPlan for RawSeriesSourceExec {
         self
     }
 
-    /// The child's frames decoded once, named by their complete labels, and handed over as the
-    /// chunks they are.
-    ///
-    /// [`ExecutionPlan::execute`] packs exactly this stream when its consumer reads frames, so the two
-    /// entry points cannot decode differently: there is one decode, and the in-process one skips
-    /// only the encode at the end of it.
+    /// Hands over validated raw chunks with complete labels. Frame inputs use the same label
+    /// materialization after decoding.
     fn execute_series(
         &self,
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableSeriesStream> {
+        if let Some(chunks) = typed_scan_chunks(self.input.as_ref(), partition, &context)? {
+            return Ok(chunks);
+        }
         let frames = self.child_frames(partition, context)?;
         let raw = unpack_raw_series(frames, Some(Arc::clone(&self.series_schema)))?;
         let relabelled = materialize_raw_labels(raw)
@@ -1363,6 +1383,27 @@ pub(crate) mod tests {
             published,
             "forwarding re-declares a batch, it never rewrites one"
         );
+    }
+
+    #[tokio::test]
+    async fn a_cooperative_scan_hands_over_the_original_timestamp_buffer() {
+        let input = series_chunk("a", &[1000, 2000], true);
+        let timestamps = input.time.as_buffer().clone();
+        let scan = per_series_scan_with(1, vec![input], true, SeriesOrdering::KeyThenTime);
+        let root = raw_source(Arc::new(CooperativeExec::new(scan)));
+        let raw_source = root.downcast_ref::<RawSeriesSourceExec>().unwrap();
+        let mut chunks = raw_source
+            .execute_series(0, SessionContext::new().task_ctx())
+            .unwrap();
+
+        let first = chunks.next().await.unwrap().unwrap();
+        let SeriesChunk::Raw(raw) = first.chunk() else {
+            panic!("expected raw series");
+        };
+        assert_eq!(raw.time.as_buffer().as_ptr(), timestamps.as_ptr());
+        assert_eq!(raw.time.as_buffer(), &timestamps);
+        assert!(raw.is_last);
+        assert!(chunks.next().await.is_none());
     }
 
     /// A child whose frame is this node's own is still decoded when nothing vouches for it.
