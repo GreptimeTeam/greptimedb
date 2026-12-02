@@ -342,6 +342,7 @@ fn parse_cases(
             let mut floats = Points::new();
             let mut histogram_points = BTreeMap::new();
             for &(index, value) in &line.points {
+                let index = crate::golden::grid_index(index);
                 match value.strip_prefix('H') {
                     Some(histogram) => {
                         histogram_points.insert(index, histogram.to_string());

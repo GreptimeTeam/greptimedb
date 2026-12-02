@@ -50,9 +50,9 @@ pub(crate) struct Line<'a> {
     pub(crate) kind: &'a str,
     /// Label pairs joined by the fixture's separator; `-` or empty for none.
     pub(crate) label_text: &'a str,
-    /// `index:value` pairs: a grid index (or a timestamp) and hex bits, or `H` and a native
-    /// histogram.
-    pub(crate) points: Vec<(usize, &'a str)>,
+    /// `index:value` pairs in ascending order: a grid index (or a millisecond timestamp) and hex
+    /// bits, or `H` and a native histogram.
+    pub(crate) points: Vec<(i64, &'a str)>,
 }
 
 impl Line<'_> {
@@ -61,12 +61,17 @@ impl Line<'_> {
         parse_labels(self.label_text, separator)
     }
 
+    /// The points keyed by grid index.
     pub(crate) fn float_points(&self) -> crate::grid_series::reference::Points {
         self.points
             .iter()
-            .map(|&(index, bits)| (index, u64::from_str_radix(bits, 16).unwrap()))
+            .map(|&(index, bits)| (grid_index(index), u64::from_str_radix(bits, 16).unwrap()))
             .collect()
     }
+}
+
+pub(crate) fn grid_index(index: i64) -> usize {
+    usize::try_from(index).expect("a grid index is not negative")
 }
 
 /// Splits a fixture into its `case` ... `end` blocks, skipping `#` comment lines.
@@ -92,13 +97,17 @@ pub(crate) fn blocks(text: &str) -> Vec<Block<'_>> {
                 let (head, points) = line.split_once(';').unwrap();
                 let head = head.trim_end();
                 let (kind, label_text) = head.split_once(' ').unwrap_or((head, ""));
-                let points = points
+                let points: Vec<(i64, &str)> = points
                     .split_whitespace()
                     .map(|point| {
                         let (index, value) = point.split_once(':').unwrap();
                         (index.parse().unwrap(), value)
                     })
                     .collect();
+                assert!(
+                    points.is_sorted_by(|(a, _), (b, _)| a < b),
+                    "{header}: points must strictly ascend: {line}"
+                );
                 block_lines.push(Line {
                     kind,
                     label_text,

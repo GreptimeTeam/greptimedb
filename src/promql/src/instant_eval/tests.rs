@@ -360,14 +360,15 @@ fn timestamp_matches_prometheus() {
         let mut expected = BTreeMap::new();
         for line in &case.lines {
             let labels = line.labels(',');
-            let points = line.float_points();
             match line.kind {
                 "raw" => {
-                    let times: Vec<i64> = points.keys().map(|&at| at as i64).collect();
+                    let times: Vec<i64> = line.points.iter().map(|&(at, _)| at).collect();
                     let fields = SeriesFields::one(Samples::from_float(Float64Array::from(
-                        points
-                            .values()
-                            .map(|bits| f64::from_bits(*bits))
+                        line.points
+                            .iter()
+                            .map(|&(_, bits)| {
+                                f64::from_bits(u64::from_str_radix(bits, 16).unwrap())
+                            })
                             .collect::<Vec<_>>(),
                     )));
                     let time = axis(&times);
@@ -403,7 +404,8 @@ fn timestamp_matches_prometheus() {
                     }
                 }
                 "result" => {
-                    let values = points
+                    let values = line
+                        .float_points()
                         .into_iter()
                         .map(|(position, bits)| (position, vec![Some(bits)]))
                         .collect::<Vec<_>>();
