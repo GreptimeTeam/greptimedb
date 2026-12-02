@@ -164,30 +164,32 @@ impl UserDefinedLogicalNodeCore for MaterializedInput {
     }
 }
 
+/// The first data slot anywhere in `plan`.
+#[cfg(test)]
+pub(crate) fn find_slot(plan: &LogicalPlan) -> Option<&MaterializedInput> {
+    use datafusion_common::tree_node::TreeNodeRecursion;
+
+    let mut slots = Vec::new();
+    let _ = plan.apply(|node| {
+        if let LogicalPlan::Extension(extension) = node
+            && let Some(slot) = extension.node.as_any().downcast_ref::<MaterializedInput>()
+        {
+            slots.push(slot);
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    slots.into_iter().next()
+}
+
 #[cfg(test)]
 mod tests {
     use arrow::array::{Int64Array, StringArray};
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion_common::DFSchema;
-    use datafusion_common::tree_node::TreeNodeRecursion;
     use datafusion_expr::{JoinType, LogicalPlanBuilder, col, lit};
 
     use super::*;
-
-    /// The first data slot anywhere in `plan`.
-    fn find_slot(plan: &LogicalPlan) -> Option<&MaterializedInput> {
-        let mut slots = Vec::new();
-        let _ = plan.apply(|node| {
-            if let LogicalPlan::Extension(extension) = node
-                && let Some(slot) = extension.node.as_any().downcast_ref::<MaterializedInput>()
-            {
-                slots.push(slot);
-                return Ok(TreeNodeRecursion::Stop);
-            }
-            Ok(TreeNodeRecursion::Continue)
-        });
-        slots.into_iter().next()
-    }
 
     #[test]
     fn ipc_round_trip_preserves_schema_and_data() {
@@ -237,11 +239,6 @@ mod tests {
             remote_input.schema(),
             bound.schema(),
             "the shape is unchanged"
-        );
-        assert!(
-            !bound.display_indent().to_string().contains("rows=0"),
-            "the data slot is filled: {}",
-            bound.display_indent()
         );
         let bound_slot = find_slot(&bound).expect("the slot survives binding");
         assert_eq!(&[batch], bound_slot.batches());
