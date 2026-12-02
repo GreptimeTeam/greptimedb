@@ -1054,7 +1054,7 @@ mod tests {
     async fn test_downgrade_that_uses_up_the_deadline_rolls_back_without_upgrade() {
         let mut state = Box::new(DowngradeLeaderRegion {
             optimistic_retry: 1,
-            retry_initial_interval: Duration::from_millis(10),
+            ..Default::default()
         });
         let persistent_context = new_persistent_context();
         let from_peer_id = persistent_context.from_peer.id;
