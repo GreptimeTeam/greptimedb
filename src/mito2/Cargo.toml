@@ -171,3 +171,8 @@ required-features = ["test"]
 [[bench]]
 name = "bench_sparse_write"
 harness = false
+
+[[bench]]
+name = "bench_dense_read_ahead"
+harness = false
+required-features = ["test"]

@@ -312,3 +312,176 @@ pub fn cpu_metadata() -> RegionMetadata {
     builder.primary_key(vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     builder.build().unwrap()
 }
+
+/// Runs the production Narthex sample reader against generated dense SST blocks.
+pub struct DenseReadAheadBench {
+    reader: crate::series_index::samples::reader::SamplesReader,
+    request: crate::series_index::format::SamplesReadRequest,
+}
+
+impl DenseReadAheadBench {
+    /// Writes a fixture to an in-memory store and verifies the selected samples.
+    pub async fn new(scattered: bool) -> Self {
+        use std::collections::BTreeSet;
+        use std::sync::Arc;
+
+        use datatypes::arrow::array::{
+            BinaryArray, Float64Array, TimestampMillisecondArray, UInt8Array, UInt64Array,
+        };
+        use datatypes::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+        use datatypes::arrow::record_batch::RecordBatch;
+        use datatypes::prelude::ConcreteDataType;
+        use futures::TryStreamExt;
+        use mito_codec::row_converter::SparseOffsetsCache;
+        use object_store::ObjectStore;
+        use store_api::codec::PrimaryKeyEncoding;
+        use store_api::storage::FileId;
+
+        use crate::series_index::format::{FormatWriter, SamplesFormatReader, SamplesReadRequest};
+        use crate::series_index::identity::ExactSeriesKey;
+        use crate::series_index::samples::reader::SamplesReader;
+        use crate::series_index::samples::writer::SamplesWriter;
+        use crate::sst::file::{
+            FileFormat, FileHandle, FileMeta, NarthexPartMeta, NarthexSamplesMeta,
+        };
+        use crate::test_util::{new_noop_file_purger, sst_util};
+
+        const REGION_DIR: &str = "table/region/";
+        const SERIES: u64 = 260;
+        const POINTS: usize = 32;
+
+        let mut meta = sst_util::sst_region_metadata_with_encoding(PrimaryKeyEncoding::Sparse);
+        meta.column_metadatas
+            .iter_mut()
+            .find(|c| c.column_id == 2)
+            .unwrap()
+            .column_schema
+            .data_type = ConcreteDataType::float64_datatype();
+        let meta = Arc::new(meta);
+        let store = ObjectStore::new(object_store::services::Memory::default()).unwrap();
+        let file_id = FileId::random();
+        let prefix = crate::sst::location::narthex_file_dir(REGION_DIR, file_id);
+        let mut writer = SamplesWriter::new(
+            Default::default(),
+            meta.clone(),
+            store.clone(),
+            &prefix,
+            file_id,
+            file_id,
+        )
+        .unwrap();
+        let input_schema = Arc::new(Schema::new(vec![
+            Field::new("field_0", DataType::Float64, true),
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                false,
+            ),
+            Field::new("__primary_key", DataType::Binary, false),
+            Field::new("__sequence", DataType::UInt64, false),
+            Field::new("__op_type", DataType::UInt8, false),
+        ]));
+        let times = Arc::new(TimestampMillisecondArray::from_iter_values(
+            0..POINTS as i64,
+        ));
+        let seq = Arc::new(UInt64Array::from(vec![1; POINTS]));
+        let op = Arc::new(UInt8Array::from(vec![0; POINTS]));
+        let mut expected = Vec::new();
+        let mut offsets = SparseOffsetsCache::new();
+        for id in 0..SERIES {
+            let key = sst_util::new_sparse_primary_key(&["a", "b"], &meta, 1, id);
+            let values = Arc::new(Float64Array::from_iter_values(
+                (0..POINTS).map(|point| id as f64 + point as f64 * 0.25),
+            ));
+            let keys = Arc::new(BinaryArray::from_iter_values(std::iter::repeat_n(
+                key.as_slice(),
+                POINTS,
+            )));
+            let batch = RecordBatch::try_new(
+                input_schema.clone(),
+                vec![values.clone(), times.clone(), keys, seq.clone(), op.clone()],
+            )
+            .unwrap();
+            writer.write(&batch).await.unwrap();
+            if !scattered || id % 7 == 0 {
+                expected.push((
+                    ExactSeriesKey::from_sparse_key(&key, &mut offsets).unwrap(),
+                    values,
+                ));
+            }
+        }
+        let artifact = Box::new(writer).finish().await.unwrap();
+        let (manifest, parts) = artifact.objects.split_first().unwrap();
+        let handle = FileHandle::new(
+            FileMeta {
+                region_id: meta.region_id,
+                file_id,
+                file_size: manifest.file_size + parts.iter().map(|p| p.file_size).sum::<u64>(),
+                format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
+                    manifest_size: manifest.file_size,
+                    parts: parts
+                        .iter()
+                        .map(|p| NarthexPartMeta {
+                            file_size: p.file_size,
+                        })
+                        .collect(),
+                })),
+                ..Default::default()
+            },
+            new_noop_file_purger(),
+        );
+        let reader = SamplesReader::open_cached(store, handle, REGION_DIR, None)
+            .await
+            .unwrap();
+        let request = SamplesReadRequest {
+            projection: ["ts", "__sequence", "__op_type", "field_0"]
+                .map(str::to_owned)
+                .to_vec(),
+            keys: scattered.then(|| {
+                expected
+                    .iter()
+                    .map(|(key, _)| key.clone())
+                    .collect::<BTreeSet<_>>()
+            }),
+            ..Default::default()
+        };
+        let batches: Vec<_> = reader
+            .read(request.clone())
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(batches.len(), expected.len());
+        for (batch, (key, values)) in batches.iter().zip(expected) {
+            assert_eq!(batch.key, key);
+            assert_eq!(
+                batch.column(0).as_ref(),
+                times.as_ref() as &dyn datatypes::arrow::array::Array
+            );
+            assert_eq!(
+                batch.column(1).as_ref(),
+                seq.as_ref() as &dyn datatypes::arrow::array::Array
+            );
+            assert_eq!(
+                batch.column(2).as_ref(),
+                op.as_ref() as &dyn datatypes::arrow::array::Array
+            );
+            assert_eq!(
+                batch.column(3).as_ref(),
+                values.as_ref() as &dyn datatypes::arrow::array::Array
+            );
+        }
+        Self { reader, request }
+    }
+
+    /// Drains one scan of the selected sample blocks.
+    pub async fn read(&self) {
+        use futures::TryStreamExt;
+
+        use crate::series_index::format::SamplesFormatReader;
+        let mut stream = self.reader.read(self.request.clone()).unwrap();
+        while let Some(batch) = stream.try_next().await.unwrap() {
+            std::hint::black_box(batch);
+        }
+    }
+}
