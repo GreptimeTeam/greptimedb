@@ -3649,6 +3649,117 @@ async fn native_promql_otlp_delta_histogram_rates_match_legacy() {
             }
         }
     }
+
+    // A range selector reports its samples at their stored times, also under `offset` and `@`, so
+    // each keeps its stored start: 60s before the sample. The existing plan shifts the start by the
+    // effective offset.
+    for sql in [
+        "TQL EVAL (240, 240, '1m') otlp_delta_h[2m] offset 1m",
+        "TQL EVAL (240, 240, '1m') otlp_delta_h[2m] @ 180",
+    ] {
+        observer.clear();
+        let output = collected(native_tql_output(&instance, sql, true).await).await;
+        assert!(observer.fused().is_some(), "{sql}");
+        let native = eval_text_rows(output, ReportedName::Metric("otlp_delta_h"));
+        let mut starts = native
+            .lines()
+            .filter_map(|line| {
+                let (time, rest) = line.split_once(" | ")?;
+                let start = rest.split_once("start_timestamp: ")?.1.split(',').next()?;
+                Some((time.to_string(), start.to_string()))
+            })
+            .collect::<Vec<_>>();
+        starts.sort();
+        assert_eq!(
+            starts,
+            [
+                ("1970-01-01T00:02:00", "1970-01-01T00:01:00"),
+                ("1970-01-01T00:03:00", "1970-01-01T00:02:00"),
+            ]
+            .map(|(time, start)| (time.to_string(), start.to_string())),
+            "{sql}: {native}"
+        );
+    }
+}
+
+/// An instant query of a range selector answers the samples of its window with their own
+/// timestamps, as the existing route and Prometheus do; the cases are `range_vector_result.sql`'s.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_range_selector_root_answers_like_legacy() {
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_range_selector_root",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    execute_all(
+        &instance,
+        "CREATE TABLE range_root (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY); \
+         INSERT INTO range_root VALUES (0, 1.0, 'a'), (10000, 2.0, 'a'), (20000, 3.0, 'a'), \
+         (30000, 4.0, 'a'), (0, 10.0, 'b'), (20000, 30.0, 'b'); \
+         CREATE TABLE range_root_null (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY); \
+         INSERT INTO range_root_null VALUES (20000, NULL, 'a'), (30000, 4.0, 'a'), (20000, NULL, 'b'); \
+         CREATE TABLE range_root_us (ts TIMESTAMP(6) TIME INDEX, val DOUBLE, host STRING PRIMARY KEY); \
+         INSERT INTO range_root_us VALUES (20000000, 2.5, 'a'), (29999500, 3.5, 'a')",
+        QueryContext::arc(),
+    )
+    .await;
+    for (metric, sql) in [
+        // A row whose value is null is a row of the window, and a series of only such rows is
+        // reported too.
+        (
+            "range_root_null",
+            "TQL EVAL (30, 30, '1s') range_root_null[15s]",
+        ),
+        ("range_root", "TQL EVAL (30, 30, '1s') range_root[20s]"),
+        // `b` holds no sample in (25s, 30s] and is omitted.
+        ("range_root", "TQL EVAL (30, 30, '1s') range_root[5s]"),
+        (
+            "range_root",
+            "TQL EVAL (30, 30, '1s') range_root[20s] offset 10s",
+        ),
+        ("range_root", "TQL EVAL (30, 30, '1s') range_root[15s] @ 20"),
+        (
+            "range_root",
+            "TQL EVAL (30, 30, '1s') (range_root{host=\"a\"}[1h])",
+        ),
+    ] {
+        observer.clear();
+        let output = native_tql_output(&instance, sql, true).await;
+        let native = eval_text_rows(collected(output).await, ReportedName::Metric(metric));
+        assert_native_rows_plan(&observer);
+        let legacy = eval_text(collected(native_tql_output(&instance, sql, false).await).await);
+        assert_eq!(legacy, native, "{sql}");
+    }
+    // A window under a millisecond is 0 ms on the existing route, the sample exactly at the
+    // evaluation time; the native route declines it.
+    let sql = "TQL EVAL (30, 30, '1s') range_root[0.0001]";
+    assert_native_decline(
+        &instance,
+        sql,
+        "range_selector_window_under_a_millisecond",
+        sql,
+    )
+    .await;
+    // The one-millisecond grid with no lookback selects only samples on a millisecond, so a window
+    // over a microsecond table, here with a sample at 29.9995s, is declined.
+    let sql = "TQL EVAL (30, 30, '1s') range_root_us[15s]";
+    assert_native_decline(
+        &instance,
+        sql,
+        "range_selector_root_over_a_sub_millisecond_time_index",
+        sql,
+    )
+    .await;
+
+    // A range query of a range vector is refused by both routes, as Prometheus refuses it.
+    let sql = "TQL EVAL (0, 30, '10s') range_root[20s]";
+    for native in [true, false] {
+        let error = instance
+            .do_query(sql, native_query_context(native, 4))
+            .await
+            .remove(0);
+        assert!(error.is_err(), "native={native}");
+    }
 }
 
 /// A time index in seconds, microseconds or nanoseconds is read natively with the existing route's
@@ -14689,6 +14800,20 @@ async fn native_promql_answers_timestamp_over_a_multi_field_table() {
         assert_eq!(vec!["b_stale"], hosts, "`{query}`");
     }
 
+    // A range selector's window drops a sample stale in any field, as the existing plan's
+    // `SeriesNormalize` does, so neither host has a sample in it.
+    let sql = "TQL EVAL (0, 0, '1s') timestamp_stale[1s]";
+    observer.clear();
+    let native = native_answer(native_tql_output(&instance, sql, true).await).await;
+    assert_eq!(
+        Some("FusedSeriesExec".to_string()),
+        observer.answering_node(),
+        "the range selector must answer from the fused node, not the existing plan"
+    );
+    let legacy = native_answer(native_tql_output(&instance, sql, false).await).await;
+    assert_eq!(native, legacy);
+    assert!(native.rows.is_empty(), "{:?}", native.rows);
+
     for query in [
         "timestamp(timestamp_null)",
         "timestamp(-timestamp_null)",
@@ -19457,10 +19582,15 @@ async fn native_promql_matrix_root_matches_legacy() {
     )
     .await;
 
-    // A raw-sample matrix has no evaluation grid to bind either, so the route refuses it instead of
-    // planning the existing plan for it.
+    // A raw-sample matrix is answered on a one-millisecond grid over its window.
     let sql = "TQL EVAL (600, 600, '1m') native_matrix_root[5m]";
-    assert_native_decline(&instance, sql, "matrix_root_without_a_grid", sql).await;
+    let native = run(&instance, &observer, sql, true).await;
+    assert!(
+        observer.fused().is_some(),
+        "a range selector root did not run natively"
+    );
+    let legacy = run(&instance, &observer, sql, false).await;
+    assert_eq!(native, legacy);
 }
 
 /// Creates `split_a` and `split_b` in `db` on one physical metric table. With `narthex`, the

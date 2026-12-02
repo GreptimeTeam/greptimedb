@@ -54,7 +54,7 @@ use promql::extension_plan::{
     matching_operands_drop_key,
 };
 use promql::native::plan::{
-    BoundAggregate, BoundInput, NativeExpr, NativeNode, NativeTree, NativeType,
+    BoundAggregate, BoundInput, InstantValue, NativeExpr, NativeNode, NativeTree, NativeType,
     aggregate_state_binding, binary_output_field_kind, fused_output_tags, native_tree_supported,
     uniform_field_kind,
 };
@@ -895,8 +895,29 @@ impl PromPlanner {
         }
         // The whole expression, even when a subquery root compiles only its inner one.
         let expression = prom_expr.to_string();
-        // A matrix root is planned only as an instant-query subquery, on its child grid.
-        let subquery_root = root_subquery(prom_expr);
+        // A matrix root is planned only as an instant-query subquery, on its child grid. A range
+        // selector root is planned as the one-millisecond subquery over its window, whose bare
+        // selector, read with no lookback, finds exactly the window's samples.
+        let sample_window = root_matrix_selector(prom_expr).map(|selector| SubqueryExpr {
+            expr: Box::new(PromExpr::VectorSelector(VectorSelector {
+                offset: None,
+                at: None,
+                ..selector.vs.clone()
+            })),
+            offset: selector.vs.offset.clone(),
+            at: selector.vs.at.clone(),
+            range: selector.range,
+            step: Some(Duration::from_millis(1)),
+        });
+        // The existing planner reads a window under a millisecond as 0 ms, the samples exactly at
+        // the evaluation time; a subquery grid needs a positive range.
+        if sample_window
+            .as_ref()
+            .is_some_and(|window| window.range.as_millis() == 0)
+        {
+            return Ok(declined("range_selector_window_under_a_millisecond"));
+        }
+        let subquery_root = root_subquery(prom_expr).or(sample_window.as_ref());
         if prom_expr.value_type() == ValueType::Matrix
             && (subquery_root.is_none() || self.ctx.start != self.ctx.end)
         {
@@ -945,6 +966,9 @@ impl PromPlanner {
         if selectors.is_empty() {
             let mut compile_stmt = stmt.clone();
             compile_stmt.expr = effective_expr.clone();
+            if sample_window.is_some() {
+                compile_stmt.lookback_delta = Duration::ZERO;
+            }
             let tree = match compile_statement_with_grid(&compile_stmt, Arc::clone(&grid)) {
                 Ok(tree) => tree,
                 Err(DataFusionError::NotImplemented(_)) => {
@@ -1363,6 +1387,9 @@ impl PromPlanner {
         let bind_index = std::cell::Cell::new(0usize);
         let mut compile_stmt = stmt.clone();
         compile_stmt.expr = effective_expr.clone();
+        if sample_window.is_some() {
+            compile_stmt.lookback_delta = Duration::ZERO;
+        }
         let mut compiled = match compile_selectors_with_grid(
             &compile_stmt,
             &|req| {
@@ -1399,6 +1426,9 @@ impl PromPlanner {
             }
             Err(e) => return Err(e).context(DataFusionPlanningSnafu),
         };
+        if sample_window.is_some() {
+            compiled.tree = matrix_rows(&compiled.tree).context(DataFusionPlanningSnafu)?;
+        }
         if compiled.inputs.len() != prepared.len() {
             return Err(DataFusionError::Internal(
                 "the compiled tree reads a different number of inputs than the planner prepared"
@@ -1546,6 +1576,13 @@ impl PromPlanner {
                         if !input.time_unit.is_whole_millis()))
         }) {
             return Ok(declined("range_modifier_over_a_sub_millisecond_time_index"));
+        }
+        // A range selector root reads its window on a one-millisecond grid with no lookback, which
+        // selects only the samples exactly on a grid point and would drop those between two.
+        if sample_window.is_some() && input_time_units.iter().any(|unit| !unit.is_whole_millis()) {
+            return Ok(declined(
+                "range_selector_root_over_a_sub_millisecond_time_index",
+            ));
         }
         let multi_input = selectors.len() > 1;
         // The tags each input declares for the output layout. With several inputs, `__name__` is
@@ -2161,6 +2198,28 @@ fn epoch_millis(millis: i64) -> Option<SystemTime> {
         UNIX_EPOCH.checked_sub(Duration::from_millis(millis.unsigned_abs()))
     } else {
         UNIX_EPOCH.checked_add(Duration::from_millis(millis as u64))
+    }
+}
+
+/// `tree`, a range selector root's instant selection, reporting the window's rows as the existing
+/// planner does; see [`InstantValue::MatrixRows`].
+fn matrix_rows(tree: &NativeTree) -> std::result::Result<NativeTree, DataFusionError> {
+    let mut root = tree.root().clone();
+    let NativeExpr::Instant { op, .. } = &mut root.expr else {
+        return Err(DataFusionError::Internal(
+            "a range selector root compiles to an instant selection".to_string(),
+        ));
+    };
+    op.value = InstantValue::MatrixRows;
+    NativeTree::try_new(root)
+}
+
+/// Finds a range selector at the statement root, treating parentheses as transparent.
+fn root_matrix_selector(expr: &PromExpr) -> Option<&MatrixSelector> {
+    match expr {
+        PromExpr::MatrixSelector(selector) => Some(selector),
+        PromExpr::Paren(paren) => root_matrix_selector(&paren.expr),
+        _ => None,
     }
 }
 
