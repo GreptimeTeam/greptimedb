@@ -610,7 +610,7 @@ async fn check_sparse_upsert_after_adding_nullable_tag(format: &str) -> Whatever
                     .await
                     .unwrap()
                     .to_bytes(),
-                part
+                &part.bytes
             );
         }
     }
@@ -744,7 +744,7 @@ async fn test_narthex_index_counts_rows_across_flushes() -> WhateverResult<()> {
                 .await
                 .expect("Narthex write-through");
             if key.file_id == encoded.file_id() {
-                let bytes = &encoded.parts()[i];
+                let bytes = &encoded.parts()[i].bytes;
                 assert_eq!(&cached[0], bytes);
             }
             assert_eq!(

@@ -26,8 +26,7 @@ use crate::cache::file_cache::{FileType, IndexKey};
 use crate::cache::write_cache::{UploadOptions, WriteCache};
 use crate::error::{OpenDalSnafu, Result};
 use crate::series_index::samples::metadata::{Block, Column};
-use crate::series_index::samples::{MemoryArtifact, ValueColumn};
-use crate::sst::file::NarthexSamplePartMeta;
+use crate::series_index::samples::{MemoryArtifact, MemorySamplePart, ValueColumn};
 use crate::sst::location::narthex_part_path;
 use crate::sst::{DEFAULT_WRITE_BUFFER_SIZE, DEFAULT_WRITE_CONCURRENCY};
 
@@ -37,14 +36,13 @@ pub(crate) struct NarthexBulkPart(pub(super) Arc<MemoryArtifact>, usize);
 impl NarthexBulkPart {
     pub(super) fn new(artifact: MemoryArtifact) -> Self {
         let retained_bytes = size_of::<MemoryArtifact>()
-            + artifact
-                .part_metadata
-                .spilled()
-                .then(|| artifact.part_metadata.capacity() * size_of::<NarthexSamplePartMeta>())
-                .unwrap_or(0)
             + artifact.keys.len()
-            + artifact.parts.capacity() * size_of::<Bytes>()
-            + artifact.parts.iter().map(Bytes::len).sum::<usize>()
+            + artifact.parts.capacity() * size_of::<MemorySamplePart>()
+            + artifact
+                .parts
+                .iter()
+                .map(|part| part.bytes.len())
+                .sum::<usize>()
             + artifact.blocks.capacity() * size_of::<(usize, Block)>()
             + artifact
                 .blocks
@@ -67,7 +65,8 @@ impl NarthexBulkPart {
         region_id: RegionId,
         cache: Option<&WriteCache>,
     ) -> Result<()> {
-        for (index, bytes) in self.0.parts.iter().enumerate() {
+        for (index, sample_part) in self.parts().iter().enumerate() {
+            let bytes = &sample_part.bytes;
             let path = narthex_part_path(prefix, index, "samples");
             let part = Some(index as u32);
             if let Some(cache) = cache {
@@ -112,11 +111,7 @@ impl NarthexBulkPart {
     pub(crate) fn file_id(&self) -> FileId {
         self.0.file_id
     }
-    pub(crate) fn part_metadata(&self) -> &smallvec::SmallVec<[NarthexSamplePartMeta; 1]> {
-        &self.0.part_metadata
-    }
-    #[cfg(test)]
-    pub(crate) fn parts(&self) -> &[Bytes] {
+    pub(crate) fn parts(&self) -> &[MemorySamplePart] {
         &self.0.parts
     }
     pub(crate) fn size_bytes(&self) -> usize {

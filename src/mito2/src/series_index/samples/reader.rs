@@ -124,7 +124,7 @@ impl NarthexBulkPart {
                     };
                     let payload = col.payload;
                     let bytes = payload.unpack(
-                        &part.0.parts[*i][payload.offset as usize..payload.end()? as usize],
+                        &part.0.parts[*i].bytes[payload.offset as usize..payload.end()? as usize],
                     )?;
                     match role {
                         1 => {

@@ -71,7 +71,7 @@ use crate::memtable::time_series::{ValueBuilder, Values};
 use crate::memtable::{BoxedRecordBatchIterator, EncodedData, MemScanMetrics, MemtableStats};
 use crate::region::options::MergeMode;
 use crate::sst::SeriesEstimator;
-use crate::sst::file::{FileFormat, NarthexSamplesMeta};
+use crate::sst::file::{FileFormat, NarthexSamplePartMeta, NarthexSamplesMeta};
 use crate::sst::index::IndexOutput;
 use crate::sst::parquet::flat_format::primary_key_column_index;
 use crate::sst::parquet::format::{PrimaryKeyArray, PrimaryKeyArrayBuilder};
@@ -1365,6 +1365,11 @@ impl EncodedBulkPart {
     pub(crate) fn to_sst_info(&self, file_id: FileId) -> Option<SstInfo> {
         if let EncodedBulkPayload::Narthex(part) = &self.payload {
             let unit = self.metadata.region_metadata.time_index_type().unit();
+            let parts = part
+                .parts()
+                .iter()
+                .map(NarthexSamplePartMeta::from)
+                .collect::<smallvec::SmallVec<[_; 1]>>();
 
             return Some(SstInfo {
                 file_id: part.file_id(),
@@ -1372,12 +1377,10 @@ impl EncodedBulkPart {
                     Timestamp::new(self.metadata.min_timestamp, unit),
                     Timestamp::new(self.metadata.max_timestamp, unit),
                 ),
-                file_size: part.part_metadata().iter().map(|part| part.file_size).sum(),
+                file_size: parts.iter().map(|part| part.file_size).sum(),
                 num_rows: self.metadata.num_rows,
                 num_series: self.metadata.num_series,
-                format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
-                    parts: part.part_metadata().clone(),
-                })),
+                format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta { parts })),
                 ..Default::default()
             });
         }

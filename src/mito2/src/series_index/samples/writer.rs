@@ -44,8 +44,8 @@ use crate::series_index::samples::ipc_pages;
 use crate::series_index::samples::metadata::{self, Block, Column, KeyRef, Page, PageReference};
 use crate::series_index::samples::{
     ColumnarSamplesFormat, FLOAT64_ENCODING, MANIFEST_LIMIT, MAX_ROWS, Manifest, MemoryArtifact,
-    MetricSeriesId, Part, SamplesLayout, TimestampColumn, TimestampUnit, ValueColumn, codec,
-    histogram, invalid, require, valid_rows, validate_narthex_metadata,
+    MemorySamplePart, MetricSeriesId, Part, SamplesLayout, TimestampColumn, TimestampUnit,
+    ValueColumn, codec, histogram, invalid, require, valid_rows, validate_narthex_metadata,
 };
 use crate::sst::file::NarthexSamplePartMeta;
 use crate::sst::location::narthex_part_path;
@@ -54,10 +54,13 @@ use crate::sst::DEFAULT_WRITE_BUFFER_SIZE;
 
 /// Both destinations receive exactly the same file framing and codec output.
 enum Destination {
-    Store(Outputs),
+    Store {
+        outputs: Outputs,
+        parts: smallvec::SmallVec<[NarthexSamplePartMeta; 1]>,
+    },
     Memory {
         current: Option<Vec<u8>>,
-        objects: Vec<Bytes>,
+        parts: Vec<MemorySamplePart>,
         blocks: Vec<(usize, Block)>,
         keys: Vec<u8>,
     },
@@ -66,14 +69,21 @@ enum Destination {
 impl Destination {
     fn is_open(&self) -> bool {
         match self {
-            Self::Store(outputs) => outputs.active.is_some(),
+            Self::Store { outputs, .. } => outputs.active.is_some(),
             Self::Memory { current, .. } => current.is_some(),
+        }
+    }
+
+    fn part_count(&self) -> usize {
+        match self {
+            Self::Store { parts, .. } => parts.len(),
+            Self::Memory { parts, .. } => parts.len(),
         }
     }
 
     async fn open(&mut self, path: String) -> Result<()> {
         match self {
-            Self::Store(outputs) => outputs.open(path).await,
+            Self::Store { outputs, .. } => outputs.open(path).await,
             Self::Memory { current, .. } => {
                 *current = Some(Vec::new());
                 Ok(())
@@ -83,7 +93,7 @@ impl Destination {
 
     async fn write(&mut self, bytes: Vec<u8>) -> Result<()> {
         match self {
-            Self::Store(outputs) => outputs.write(bytes).await,
+            Self::Store { outputs, .. } => outputs.write(bytes).await,
             Self::Memory { current, .. } => {
                 current.as_mut().expect("open memory object").extend(bytes);
                 Ok(())
@@ -91,25 +101,30 @@ impl Destination {
         }
     }
 
-    async fn close(&mut self) -> Result<()> {
+    async fn close(&mut self, file_size: u64, tail_size: u64) -> Result<()> {
         match self {
-            Self::Store(outputs) => outputs.close().await,
-            Self::Memory {
-                current, objects, ..
-            } => {
-                objects.push(Bytes::from(
+            Self::Store { outputs, parts } => {
+                outputs.close().await?;
+                parts.push(NarthexSamplePartMeta {
+                    file_size,
+                    tail_size,
+                });
+            }
+            Self::Memory { current, parts, .. } => {
+                let bytes = Bytes::from(
                     current
                         .take()
                         .expect("open memory object")
                         .into_boxed_slice(),
-                ));
-                Ok(())
+                );
+                parts.push(MemorySamplePart { bytes, tail_size });
             }
         }
+        Ok(())
     }
 
     async fn cleanup(&mut self) -> Result<()> {
-        if let Self::Store(outputs) = self {
+        if let Self::Store { outputs, .. } = self {
             outputs.cleanup().await?;
         }
         Ok(())
@@ -213,7 +228,6 @@ enum FieldInput<'a> {
 }
 pub(crate) struct SamplesWriter {
     ipc_encoder: Option<ipc_pages::Encoder>,
-    parts: smallvec::SmallVec<[NarthexSamplePartMeta; 1]>,
     options: ColumnarSamplesFormat,
     manifest: Manifest,
     prefix: String,
@@ -243,7 +257,7 @@ pub(crate) struct SamplesWriter {
 }
 impl SamplesWriter {
     pub(crate) fn set_upload(&mut self, upload: crate::cache::write_cache::NarthexUpload) {
-        if let Destination::Store(outputs) = &mut self.outputs {
+        if let Destination::Store { outputs, .. } = &mut self.outputs {
             outputs.upload = Some(upload);
         }
     }
@@ -259,13 +273,16 @@ impl SamplesWriter {
         Self::with_destination(
             options,
             metadata,
-            Destination::Store(Outputs {
-                store,
-                active: None,
-                paths: Vec::new(),
-                committed: false,
-                upload: None,
-            }),
+            Destination::Store {
+                outputs: Outputs {
+                    store,
+                    active: None,
+                    paths: Vec::new(),
+                    committed: false,
+                    upload: None,
+                },
+                parts: Default::default(),
+            },
             prefix,
             source_file_id,
             generation,
@@ -328,7 +345,6 @@ impl SamplesWriter {
         )?;
         Ok(Self {
             ipc_encoder,
-            parts: Default::default(),
             options,
             manifest,
             prefix: prefix.to_owned(),
@@ -364,7 +380,7 @@ impl SamplesWriter {
             metadata,
             Destination::Memory {
                 current: None,
-                objects: Vec::new(),
+                parts: Vec::new(),
                 blocks: Vec::new(),
                 keys: Vec::new(),
             },
@@ -386,7 +402,7 @@ impl SamplesWriter {
             .now_or_never()
             .expect("memory writer is synchronous")?;
         let Destination::Memory {
-            objects,
+            parts,
             keys,
             blocks,
             ..
@@ -396,8 +412,7 @@ impl SamplesWriter {
         };
         Ok(NarthexBulkPart::new(MemoryArtifact {
             file_id: self.manifest.source_file_id,
-            part_metadata: self.parts,
-            parts: objects,
+            parts,
             keys: Bytes::from(keys.into_boxed_slice()),
             blocks,
             fields: self.manifest.fields,
@@ -412,7 +427,7 @@ impl SamplesWriter {
         let page_rows = ipc_pages::Encoder::page_rows(&samples);
         for offset in (0..samples.num_rows()).step_by(page_rows) {
             if !self.outputs.is_open() {
-                let id = u32::try_from(self.parts.len())
+                let id = u32::try_from(self.outputs.part_count())
                     .map_err(|_| invalid("too many sample parts"))?;
                 self.outputs
                     .open(narthex_part_path(&self.prefix, id as usize, "samples"))
@@ -676,8 +691,8 @@ impl SamplesWriter {
             }
         }
         if !self.outputs.is_open() {
-            let id =
-                u32::try_from(self.parts.len()).map_err(|_| invalid("too many sample parts"))?;
+            let id = u32::try_from(self.outputs.part_count())
+                .map_err(|_| invalid("too many sample parts"))?;
             self.outputs
                 .open(narthex_part_path(&self.prefix, id as usize, "samples"))
                 .await?;
@@ -748,7 +763,7 @@ impl SamplesWriter {
         let frames = super::key_pages::encode(&self.keys, &mut self.compressor)?;
         if let Destination::Memory {
             blocks,
-            objects,
+            parts,
             keys,
             ..
         } = &mut self.outputs
@@ -758,7 +773,7 @@ impl SamplesWriter {
             keys.extend_from_slice(&self.keys);
             blocks.extend(self.leaves.iter().flatten().cloned().map(|mut block| {
                 block.key.offset += base;
-                (objects.len(), block)
+                (parts.len(), block)
             }));
         }
         self.keys.clear();
@@ -807,8 +822,8 @@ impl SamplesWriter {
         if groups.is_empty() {
             return Ok(());
         }
-        let part_id =
-            u32::try_from(self.parts.len()).map_err(|_| invalid("too many sample parts"))?;
+        let part_id = u32::try_from(self.outputs.part_count())
+            .map_err(|_| invalid("too many sample parts"))?;
         self.manifest
             .files
             .push(Part::from_groups(part_id, &groups)?);
@@ -826,11 +841,7 @@ impl SamplesWriter {
             .ok_or_else(|| invalid("sample part length overflow"))?;
         self.output_buffer.write(&mut self.outputs, &bytes).await?;
         self.output_buffer.flush(&mut self.outputs).await?;
-        self.outputs.close().await?;
-        self.parts.push(NarthexSamplePartMeta {
-            file_size,
-            tail_size,
-        });
+        self.outputs.close(file_size, tail_size).await?;
         self.position = 0;
         Ok(())
     }
@@ -842,9 +853,12 @@ impl SamplesWriter {
 
     async fn complete(&mut self) -> Result<ArtifactMetadata> {
         self.finish_parts().await?;
+        let Destination::Store { outputs, parts } = &mut self.outputs else {
+            return Err(invalid("expected samples object store writer"));
+        };
         let mut file_size = 0u64;
-        let mut objects = Vec::with_capacity(self.parts.len());
-        for (index, part) in self.parts.iter().enumerate() {
+        let mut objects = Vec::with_capacity(parts.len());
+        for (index, part) in parts.iter().enumerate() {
             file_size = file_size
                 .checked_add(part.file_size)
                 .ok_or_else(|| invalid("sample artifact size overflow"))?;
@@ -854,9 +868,7 @@ impl SamplesWriter {
                 tail_size: Some(part.tail_size),
             });
         }
-        if let Destination::Store(outputs) = &mut self.outputs {
-            outputs.commit().await;
-        }
+        outputs.commit().await;
         Ok(ArtifactMetadata {
             format: ArtifactFormat::ColumnarSamples,
             generation: self.manifest.generation,
@@ -878,7 +890,7 @@ impl SamplesWriter {
             self.position,
             self.keys.len() as u64,
             self.group_blocks,
-            self.parts.len(),
+            self.outputs.part_count(),
         )
     }
 }
@@ -1044,13 +1056,16 @@ mod tests {
     fn outputs() -> (Destination, ObjectStore) {
         let store = ObjectStore::new(object_store::services::Memory::default()).unwrap();
         (
-            Destination::Store(Outputs {
-                store: store.clone(),
-                active: None,
-                paths: Vec::new(),
-                committed: false,
-                upload: None,
-            }),
+            Destination::Store {
+                outputs: Outputs {
+                    store: store.clone(),
+                    active: None,
+                    paths: Vec::new(),
+                    committed: false,
+                    upload: None,
+                },
+                parts: Default::default(),
+            },
             store,
         )
     }
@@ -1072,7 +1087,7 @@ mod tests {
             buffer.write(&mut outputs, &bytes[split..]).await.unwrap();
             assert_eq!(buffer.bytes.len(), size % capacity);
             buffer.flush(&mut outputs).await.unwrap();
-            outputs.close().await.unwrap();
+            outputs.close(0, 0).await.unwrap();
             assert!(buffer.bytes.is_empty());
             assert_eq!(store.read(&path).await.unwrap().to_vec(), bytes);
         }
@@ -1111,7 +1126,7 @@ mod tests {
                 }
             }
             buffer.flush(&mut outputs).await.unwrap();
-            outputs.close().await.unwrap();
+            outputs.close(0, 0).await.unwrap();
             common_telemetry::info!(
                 "buffered={buffered}, elapsed={:?}, submitted_fragments={}",
                 started.elapsed(),

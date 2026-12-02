@@ -43,6 +43,7 @@ use crate::series_index::artifact::ArtifactFormat;
 use crate::series_index::columnar::{invalid, require, unsupported};
 use crate::series_index::identity::IdentityEncoding;
 use crate::series_index::{MetricSeriesId, TABLE_ID_COLUMN, TSID_COLUMN};
+use crate::sst::file::NarthexSamplePartMeta;
 
 /// Reject unsupported narthex schemas before accepting mutations that cannot flush.
 pub(crate) fn validate_narthex_metadata(
@@ -293,10 +294,24 @@ struct Manifest {
     files: Vec<Part>,
 }
 #[derive(Debug)]
+pub(crate) struct MemorySamplePart {
+    pub(crate) bytes: Bytes,
+    pub(crate) tail_size: u64,
+}
+
+impl From<&MemorySamplePart> for NarthexSamplePartMeta {
+    fn from(part: &MemorySamplePart) -> Self {
+        Self {
+            file_size: part.bytes.len() as u64,
+            tail_size: part.tail_size,
+        }
+    }
+}
+
+#[derive(Debug)]
 struct MemoryArtifact {
     file_id: FileId,
-    part_metadata: smallvec::SmallVec<[crate::sst::file::NarthexSamplePartMeta; 1]>,
-    parts: Vec<Bytes>,
+    parts: Vec<MemorySamplePart>,
     /// Decoded keys addressed by the resident block descriptors.
     keys: Bytes,
     blocks: Vec<(usize, metadata::Block)>,

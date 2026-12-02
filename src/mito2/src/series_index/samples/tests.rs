@@ -320,7 +320,10 @@ async fn upload_memory_part(
     part.upload(store, &prefix, region_id, None).await.unwrap();
     samples_handle(
         RegionFileId::new(region_id, part.file_id()),
-        part.part_metadata().clone(),
+        part.parts()
+            .iter()
+            .map(NarthexSamplePartMeta::from)
+            .collect(),
     )
 }
 
