@@ -92,6 +92,83 @@ pub(super) fn propagate(
     }
 }
 
+/// Finds scan-only matchers for a native tree with two selector occurrences.
+/// The outer aggregations are unaffected because the binary result is unchanged.
+pub(super) fn native_scan_matchers(
+    expr: &Expr,
+    left_source_tags: &[String],
+    right_source_tags: &[String],
+) -> Option<[Vec<Matcher>; 2]> {
+    let binary = match expr {
+        Expr::Paren(paren) => {
+            return native_scan_matchers(&paren.expr, left_source_tags, right_source_tags);
+        }
+        Expr::Aggregate(aggregate)
+            if partitions_by_grouping_labels(aggregate) || ranks_by_grouping_labels(aggregate) =>
+        {
+            return native_scan_matchers(&aggregate.expr, left_source_tags, right_source_tags);
+        }
+        Expr::Binary(binary) => binary,
+        _ => return None,
+    };
+    let modifier = binary.modifier.as_ref()?;
+    let Some(LabelModifier::Include(on)) = modifier.matching.as_ref() else {
+        return None;
+    };
+    let (tags, one_side) = match &modifier.card {
+        VectorMatchCardinality::OneToMany(_) => (left_source_tags, binary.lhs.as_ref()),
+        VectorMatchCardinality::ManyToOne(_) => (right_source_tags, binary.rhs.as_ref()),
+        _ => return None,
+    };
+    let one_tags = explicit_unique_output_labels(one_side)?;
+    if one_tags
+        .iter()
+        .any(|tag| !tags.contains(tag) || !on.labels.contains(tag))
+        || on.labels.iter().any(|tag| !one_tags.contains(tag))
+    {
+        return None;
+    }
+    let (left_tags, right_tags) = match &modifier.card {
+        VectorMatchCardinality::OneToMany(_) => (one_tags, right_source_tags),
+        _ => (left_source_tags, one_tags),
+    };
+    let mut original = binary.clone();
+    let mut rewritten = propagate(binary, left_tags, right_tags, &[], &[])?;
+    let additions = |before: &mut Expr, after: &mut Expr| {
+        let before = selector_matchers(before)?;
+        let after = selector_matchers(after)?;
+        Some(
+            after
+                .matchers
+                .iter()
+                .filter(|matcher| !before.matchers.contains(matcher))
+                .cloned()
+                .collect(),
+        )
+    };
+    Some([
+        additions(&mut original.lhs, &mut rewritten.lhs)?,
+        additions(&mut original.rhs, &mut rewritten.rhs)?,
+    ])
+}
+
+/// Proves that a grouped operand's output labels are exactly its explicit grouping set.
+fn explicit_unique_output_labels(expr: &Expr) -> Option<&[String]> {
+    match expr {
+        Expr::Paren(paren) => explicit_unique_output_labels(&paren.expr),
+        Expr::Aggregate(aggregate) if partitions_by_grouping_labels(aggregate) => {
+            let Some(LabelModifier::Include(labels)) = &aggregate.modifier else {
+                return None;
+            };
+            Some(&labels.labels)
+        }
+        Expr::Aggregate(aggregate) if ranks_by_grouping_labels(aggregate) => {
+            explicit_unique_output_labels(&aggregate.expr)
+        }
+        _ => None,
+    }
+}
+
 /// `Err` carries why the rewrite does not apply, for [`propagate`] to log.
 fn try_propagate(
     binary: &BinaryExpr,
@@ -353,6 +430,27 @@ mod tests {
         assert_eq!(rewrite(query).unwrap(), parse(expected).unwrap(), "{query}");
         // Re-running the rewrite must be a no-op, including one-way propagation.
         assert!(rewrite(expected).is_none(), "{expected}");
+    }
+
+    #[test]
+    fn native_grouped_join_adds_only_missing_scan_matchers() {
+        let expr = parse(
+            r#"sum by (pod) ((8 * rate(a{cluster="qa",namespace=~"app"}[5m])) * on (cluster, namespace, pod) group_left() topk by (cluster, namespace, pod) (1, max by (cluster, namespace, pod) (b{host_network="false"})))"#,
+        )
+        .unwrap();
+        let names = |tags: &[&str]| tags.iter().map(|tag| tag.to_string()).collect::<Vec<_>>();
+        let left = names(&["cluster", "namespace", "pod", "container"]);
+        let right = names(&["cluster", "namespace", "pod", "host_network"]);
+        let [left_extra, right_extra] = native_scan_matchers(&expr, &left, &right).unwrap();
+        assert!(left_extra.is_empty());
+        assert_eq!(
+            vec!["cluster", "namespace"],
+            right_extra
+                .iter()
+                .map(|matcher| matcher.name.as_str())
+                .collect::<Vec<_>>(),
+        );
+        assert!(native_scan_matchers(&expr, &left, &names(&["cluster", "namespace"])).is_none());
     }
 
     #[test]
