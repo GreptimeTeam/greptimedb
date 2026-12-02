@@ -28,6 +28,7 @@ use common_base::readable_size::ReadableSize;
 use common_error::ext::{BoxedError, ErrorExt};
 use common_error::status_code::StatusCode;
 use common_recordbatch::RecordBatches;
+use common_test_util::temp_dir::create_temp_dir;
 use common_wal::config::object_store::FIXED_DIRECTORY_GENERATION;
 use common_wal::options::{ObjectStoreWalOptions, WAL_OPTIONS_KEY, WalOptions};
 use datatypes::arrow::array::Array;
@@ -58,6 +59,7 @@ use store_api::storage::{RegionId, ScanRequest};
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
+use crate::cache::file_cache::{FileType, IndexKey};
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
 use crate::engine::flush_test::MockRegionHook;
@@ -77,6 +79,7 @@ use crate::manifest::action::{
 };
 use crate::manifest::storage::delta_file;
 use crate::region::catchup::TakeoverPrepared;
+use crate::region::opener::RegionLoadCacheTask;
 use crate::region::version::VersionRef;
 use crate::region::{MitoRegion, RegionLeaderState, RegionRoleState};
 use crate::request::{BackgroundNotify, WorkerRequest};
@@ -89,6 +92,7 @@ use crate::test_util::{
 };
 use crate::time_provider::StdTimeProvider;
 use crate::wal::{EntryId, Wal};
+use crate::worker::WorkerListener;
 
 /// The node the engine's object store WAL runs as.
 const NODE_ID: u64 = 0;
@@ -3195,17 +3199,18 @@ impl TestRegion {
     /// recording this node's rows `[0, 6)` as its listed tail, without the region installing it.
     async fn publish_own_tail(&self) {
         let tail = own_tail(0, self.entries[1], UptoKind::Listed);
-        self.publish_edit(pending_tails_edit(vec![tail])).await;
+        let edit = pending_tails_edit(vec![tail]);
+        self.publish_edit(self.region_id, edit).await;
     }
 
-    /// Publishes `edit` as the next manifest version, as another writer does, without the region
-    /// installing it.
-    async fn publish_edit(&self, edit: RegionEdit) {
-        let mito_region = self.engine.get_region(self.region_id).unwrap();
+    /// Publishes `edit` as the next manifest version of `region_id` in the table of the region,
+    /// as another writer does, without the region installing it.
+    async fn publish_edit(&self, region_id: RegionId, edit: RegionEdit) {
+        let mito_region = self.engine.get_region(region_id).unwrap();
         let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit));
         publish_delta(
             &self.env.get_object_store().unwrap(),
-            &self.region_dir(),
+            &region_dir_from_table_dir(&self.table_dir, region_id, PathType::Bare),
             next_manifest_version(&mito_region).await,
             encode_delta(action_list).await,
         )
@@ -3476,6 +3481,97 @@ async fn test_handover_refused_while_flush_runs() {
     assert!(is_replaced(&region.engine, &mito_region));
 }
 
+/// A handover that refuses the instance it reopened preloads no cache for it, and one that keeps
+/// the reopened instance preloads its index cache.
+#[tokio::test]
+async fn test_handover_preloads_caches_of_kept_reopen_only() {
+    let cache_dir = create_temp_dir("handover-preload-caches");
+    let cache_path = cache_dir.path().to_string_lossy().into_owned();
+    let config = MitoConfig::default().enable_write_cache(cache_path, ReadableSize::mb(64), None);
+    let prefix = "handover-preload-caches";
+    let region = TestRegion::build(prefix, true, None, None, config, Some(NODE_ID)).await;
+    let (engine, region_id) = (&region.engine, RegionId::new(1, 2));
+    let request = CreateRequestBuilder::new()
+        .insert_option(WAL_OPTIONS_KEY, &wal_options()[WAL_OPTIONS_KEY])
+        .build_with_index();
+    let schema = rows_schema(&request);
+    let create = RegionRequest::Create(request);
+    engine.handle_request(region_id, create).await.unwrap();
+    let now = Instant::now();
+    let deadline = now + Duration::from_secs(10);
+    engine
+        .set_region_role_with_lease(region_id, RegionRole::Leader, now, deadline, None)
+        .unwrap();
+    put_range(engine, region_id, &schema, 0, 3).await;
+    flush_region(engine, region_id, None).await;
+    put_range(engine, region_id, &schema, 3, 6).await;
+    engine
+        .set_region_role(region_id, RegionRole::Follower)
+        .unwrap();
+    let old = engine.get_region(region_id).unwrap();
+    let current = old.version_control.current();
+    let file = current.version.ssts.levels()[0]
+        .files
+        .values()
+        .next()
+        .unwrap();
+    let file = file.meta_ref();
+    assert!(file.has_downloadable_index());
+    let key = IndexKey::new(
+        region_id,
+        file.file_id,
+        FileType::Puffin(file.index_version),
+    );
+    let file_cache = engine.cache_manager().write_cache().unwrap().file_cache();
+    file_cache.remove(key).await;
+    let last = region
+        .write_remote_rows_after(region_id, 6, 9, Some(current.last_entry_id))
+        .await;
+    let catchup = || {
+        RegionRequest::Catchup(RegionCatchupRequest {
+            set_writable: true,
+            entry_id: Some(last),
+            source_node_id: Some(REMOTE_NODE_ID),
+            candidate_lease_id: Some(CANDIDATE_LEASE_ID),
+            ..Default::default()
+        })
+    };
+    engine.renew_node_lease(Instant::now() + Duration::from_secs(10));
+
+    let error = engine
+        .handle_request(region_id, catchup())
+        .await
+        .unwrap_err();
+
+    assert_eq!(StatusCode::RegionBusy, error.status_code(), "{error:?}");
+    wait_for_queued_cache_tasks(engine, &old).await;
+    assert!(!file_cache.contains_key(&key));
+    let flushed = current.version.flushed_entry_id;
+    let tail = own_tail(flushed, current.last_entry_id, UptoKind::Listed);
+    let edit = pending_tails_edit(vec![tail]);
+    region.publish_edit(region_id, edit).await;
+    engine.handle_request(region_id, catchup()).await.unwrap();
+    assert!(is_replaced(engine, &old));
+    wait_for_queued_cache_tasks(engine, &old).await;
+    assert!(file_cache.contains_key(&key));
+}
+
+/// Waits until the write cache of `engine` has run the region cache tasks queued so far, which it
+/// runs one at a time in order, by queueing one that `region` holds no file of.
+async fn wait_for_queued_cache_tasks(engine: &MitoEngine, region: &MitoRegion) {
+    let queued = Arc::new(Semaphore::new(1));
+    let task = RegionLoadCacheTask::NarthexEdit {
+        permit: queued.clone().acquire_owned().await.unwrap(),
+        layer: region.access_layer.clone(),
+        files: vec![],
+        listener: WorkerListener::default(),
+    };
+    let write_cache = engine.cache_manager().write_cache().unwrap().clone();
+    write_cache.load_region_cache(task);
+    let ran = tokio::time::timeout(Duration::from_secs(10), queued.acquire());
+    drop(ran.await.unwrap().unwrap());
+}
+
 /// Why a handover candidate keeps rows that the latest manifest covers.
 #[derive(Clone, Copy, PartialEq)]
 enum CoveredRowsKept {
@@ -3521,7 +3617,7 @@ async fn test_handover_keeps_covered_rows(#[case] kept: CoveredRowsKept) {
                 flushed_entry_id: Some(region.entries[1]),
                 ..Default::default()
             };
-            region.publish_edit(edit).await;
+            region.publish_edit(region.region_id, edit).await;
         }
     }
     let state = mito_region.state();
@@ -4721,7 +4817,8 @@ async fn test_takeover_of_follower_keeping_rows_is_busy(#[case] latest: Takeover
     let version = match latest {
         TakeoverManifest::Installed => installed,
         TakeoverManifest::Behind => {
-            region.publish_edit(RegionEdit::default()).await;
+            let edit = RegionEdit::default();
+            region.publish_edit(region.region_id, edit).await;
             installed + 1
         }
         TakeoverManifest::PastCovering => {

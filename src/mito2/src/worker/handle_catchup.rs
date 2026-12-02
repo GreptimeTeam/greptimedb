@@ -33,7 +33,7 @@ use crate::manifest::action::RegionEdit;
 use crate::region::catchup::{
     CandidateLease, RegionCatchupTask, TakeoverPrepared, hand_over, takeover_source,
 };
-use crate::region::opener::RegionOpener;
+use crate::region::opener::{RegionOpener, maybe_preload_caches};
 use crate::region::{
     AwaitedPromotion, CatchupRegionsRef, MitoRegion, MitoRegionRef, RegionLeaderState,
     RegionRoleState,
@@ -628,9 +628,11 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         info!(
             "Reopening the region: {region_id}, manifest version: {manifest_version}, flushed entry id: {flushed_entry_id}"
         );
+        // A handover or takeover may still refuse the reopened instance below.
         let reopened_region = self
             .region_reopener(region)?
             .skip_wal_replay(true)
+            .defer_cache_preload(reopen_for != ReopenFor::Catchup)
             .open(&self.config, &self.wal)
             .await?;
         if reopen_for != ReopenFor::Catchup && !region.version().memtables.is_empty() {
@@ -649,6 +651,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             }
         }
         debug_assert!(!reopened_region.is_writable());
+        if reopen_for != ReopenFor::Catchup {
+            let cache_manager = Some(self.cache_manager.clone());
+            maybe_preload_caches(&reopened_region, &self.config, &cache_manager);
+        }
         // Registered below, where a Leader lease can reach it before the catchup ends.
         let begun = reopened_region
             .manifest_ctx
