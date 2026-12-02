@@ -272,8 +272,7 @@ impl ExtensionPlanner for DistExtensionPlanner {
                 .unwrap_or_else(QueryContext::arc);
 
             // The `Materialize` logical child is planned before this node, so the build side
-            // is evaluated by exactly one `MaterializeExec`. The fallback keeps the contract
-            // if a planner ever hands over no physical input.
+            // is evaluated by exactly one `MaterializeExec`.
             let materialize = match physical_inputs.first() {
                 Some(input) => input
                     .downcast_ref::<MaterializeExec>()
@@ -284,9 +283,13 @@ impl ExtensionPlanner for DistExtensionPlanner {
                             input.name()
                         ))
                     })?,
-                None => Arc::new(MaterializeExec::new(
-                    session.create_physical_plan(broadcast_join.build_input()).await?,
-                )),
+                // The physical planner plans `inputs()` as the children unconditionally, and
+                // `inputs()` of this node is the single build child.
+                None => {
+                    return Err(DataFusionError::Internal(
+                        "MaterializeBroadcastJoin expects one physical input".to_string(),
+                    ));
+                }
             };
 
             let merge_scan_plan = MergeScanExec::new(
