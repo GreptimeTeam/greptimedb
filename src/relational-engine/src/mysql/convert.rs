@@ -24,11 +24,11 @@ use crate::error::{Result, decode_err};
 /// Normalizes a wire-reported MySQL column into a [`MySqlType`].
 ///
 /// The text/binary distinction for string columns is recovered from the
-/// column's `BINARY_FLAG` (equivalent to a binary charset), matching the
-/// `CHARACTER_SET_NAME` the creation side reads from `INFORMATION_SCHEMA`.
+/// column's character set id (63 = binary), matching the `CHARACTER_SET_NAME`
+/// the creation side reads from `INFORMATION_SCHEMA`.
 pub(crate) fn from_column(column: &mysql_async::Column) -> Option<MySqlType> {
     let unsigned = column.flags().contains(ColumnFlags::UNSIGNED_FLAG);
-    let binary = column.flags().contains(ColumnFlags::BINARY_FLAG);
+    let binary = column.character_set() == 63;
     Some(match column.column_type() {
         ColumnType::MYSQL_TYPE_TINY => MySqlType::TinyInt { unsigned },
         ColumnType::MYSQL_TYPE_SHORT => MySqlType::SmallInt { unsigned },
@@ -143,27 +143,31 @@ mod tests {
     }
 
     #[test]
-    fn test_from_column_string_binary_flag() {
-        // VARCHAR without BINARY_FLAG is text.
+    fn test_from_column_string_binary_charset() {
         assert_eq!(
             from_column(&col(ColumnType::MYSQL_TYPE_VAR_STRING)),
             Some(MySqlType::Text)
         );
-        // VARBINARY/BINARY carry BINARY_FLAG.
+        // A `_bin` collation keeps a text charset, so BINARY_FLAG must not make it binary.
         assert_eq!(
             from_column(
-                &col(ColumnType::MYSQL_TYPE_VAR_STRING).with_flags(ColumnFlags::BINARY_FLAG)
+                &col(ColumnType::MYSQL_TYPE_VAR_STRING)
+                    .with_character_set(255)
+                    .with_flags(ColumnFlags::BINARY_FLAG)
             ),
+            Some(MySqlType::Text)
+        );
+        // Charset 63 (binary) maps to Binary.
+        assert_eq!(
+            from_column(&col(ColumnType::MYSQL_TYPE_VAR_STRING).with_character_set(63)),
             Some(MySqlType::Binary)
         );
-        // TEXT reports as the BLOB column type without BINARY_FLAG.
         assert_eq!(
             from_column(&col(ColumnType::MYSQL_TYPE_BLOB)),
             Some(MySqlType::Text)
         );
-        // BLOB reports as the BLOB column type with BINARY_FLAG.
         assert_eq!(
-            from_column(&col(ColumnType::MYSQL_TYPE_BLOB).with_flags(ColumnFlags::BINARY_FLAG)),
+            from_column(&col(ColumnType::MYSQL_TYPE_BLOB).with_character_set(63)),
             Some(MySqlType::Binary)
         );
         // ENUM/SET are always text.
@@ -236,7 +240,7 @@ mod tests {
     fn test_validate_column_binary_drift() {
         // A VARBINARY frozen as Binary must not match a drifted VARCHAR (text).
         let binary_frozen = ConcreteDataType::binary_datatype();
-        let varbinary = col(ColumnType::MYSQL_TYPE_VAR_STRING).with_flags(ColumnFlags::BINARY_FLAG);
+        let varbinary = col(ColumnType::MYSQL_TYPE_VAR_STRING).with_character_set(63);
         assert!(validate_column(&varbinary, &binary_frozen, "c").is_ok());
         let varchar = col(ColumnType::MYSQL_TYPE_VAR_STRING);
         assert!(validate_column(&varchar, &binary_frozen, "c").is_err());
