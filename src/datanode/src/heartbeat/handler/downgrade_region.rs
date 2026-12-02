@@ -155,19 +155,21 @@ impl InstructionHandler for DowngradeRegionsHandler {
                 // One bound, no shorter than the metasrv's, covers the flush and the change to
                 // Follower, so an abandoned downgrade stops waiting for either.
                 let reply = match flush_timeout {
-                    Some(timeout) => tokio::time::timeout(timeout, downgrade)
-                        .await
-                        .unwrap_or_else(|_| {
+                    Some(timeout) => match tokio::time::timeout(timeout, downgrade).await {
+                        Ok(reply) => reply,
+                        Err(_) => {
                             warn!("Downgrade region {region_id} timed out after {timeout:?}");
-                            DowngradeRegionReply {
-                            region_id,
-                            exists: true,
-                            error: Some(InstructionError::legacy_internal_retryable(format!(
+                            let reason = format!(
                                 "Downgrade region timeout, region: {region_id}, timeout: {timeout:?}"
-                            ))),
-                            ..Default::default()
+                            );
+                            DowngradeRegionReply {
+                                region_id,
+                                exists: true,
+                                error: Some(InstructionError::legacy_internal_retryable(reason)),
+                                ..Default::default()
+                            }
                         }
-                        }),
+                    },
                     None => downgrade.await,
                 };
                 // Read after the downgrade, whose flush persists such rows, and whatever its
@@ -755,7 +757,8 @@ mod tests {
     }
 
     /// A downgrade whose change to Follower cannot finish before its timeout, since the upload of
-    /// its last entry never completes, replies with a retryable error and drops the wait.
+    /// its last entry never completes, replies with a retryable error that still reports the
+    /// skip-WAL rows, and drops the wait.
     #[tokio::test]
     async fn test_downgrade_timeout_releases_the_durability_wait() {
         let config = ObjectStoreWalConfig {
@@ -791,21 +794,23 @@ mod tests {
             .handle_request(region_id, RegionRequest::Create(request))
             .await
             .unwrap();
-        // The put is acknowledged once enqueued; its upload never completes.
+        // The logged put is acknowledged once enqueued; its upload never completes.
         log_store.hold_creates();
-        let put = RegionPutRequest {
-            skip_wal: false,
-            rows: Rows {
-                schema,
-                rows: build_rows(0, 3),
-            },
-            hint: None,
-            partition_expr_version: None,
-        };
-        region_server
-            .handle_request(region_id, RegionRequest::Put(put))
-            .await
-            .unwrap();
+        for (skip_wal, start) in [(false, 0), (true, 3)] {
+            let put = RegionPutRequest {
+                skip_wal,
+                rows: Rows {
+                    schema: schema.clone(),
+                    rows: build_rows(start, start + 3),
+                },
+                hint: None,
+                partition_expr_version: None,
+            };
+            region_server
+                .handle_request(region_id, RegionRequest::Put(put))
+                .await
+                .unwrap();
+        }
         engine
             .set_region_role(region_id, RegionRole::Follower)
             .unwrap();
@@ -829,6 +834,7 @@ mod tests {
         let error = reply.error.as_ref().unwrap();
         assert_eq!(RetryHint::Retryable, error.retry_hint, "{error:?}");
         assert!(error.message.contains("timeout"), "{error:?}");
+        assert!(reply.has_skip_wal_writes);
         tokio::time::timeout(Duration::from_secs(10), async {
             while Arc::strong_count(&log_store) > references {
                 tokio::time::sleep(Duration::from_millis(10)).await;

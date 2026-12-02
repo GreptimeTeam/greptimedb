@@ -1049,7 +1049,7 @@ mod tests {
 
     /// A last downgrade attempt that gets no reply until its mailbox expiry uses up the procedure's
     /// time sends the migration through the slow path to the candidate upgrade, which then rolls
-    /// the migration back without sending the candidate anything.
+    /// the migration back without sending the candidate anything and aborts as a failed upgrade.
     #[tokio::test]
     async fn test_downgrade_that_uses_up_the_deadline_rolls_back_without_upgrade() {
         let mut state = Box::new(DowngradeLeaderRegion {
@@ -1101,9 +1101,15 @@ mod tests {
         assert!(ctx.next_operation_timeout().is_none());
         assert!(next.as_any().is::<UpgradeCandidateRegion>());
 
-        let (next, _) = next.next(&mut ctx, &procedure_ctx).await.unwrap();
+        let (mut next, _) = next.next(&mut ctx, &procedure_ctx).await.unwrap();
         let update_metadata = next.as_any().downcast_ref::<UpdateMetadata>().unwrap();
         assert_matches!(update_metadata, UpdateMetadata::Rollback);
         assert_matches!(candidate_rx.try_recv(), Err(TryRecvError::Empty));
+        let (mut abort, _) = next.next(&mut ctx, &procedure_ctx).await.unwrap();
+        let error = abort.next(&mut ctx, &procedure_ctx).await.unwrap_err();
+        assert_matches!(
+            error,
+            Error::MigrationAbort { reason, .. } if reason == "Failed to upgrade the candidate region."
+        );
     }
 }

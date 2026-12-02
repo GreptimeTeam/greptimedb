@@ -2572,6 +2572,54 @@ async fn test_follower_change_fails_if_its_last_entry_cannot_become_durable() {
     assert_eq!(Some(RegionRole::Follower), engine.role(region_id));
 }
 
+/// A downgrade's flush of a memtable that holds logged and skip-WAL rows persists both.
+#[tokio::test]
+async fn test_downgrade_flush_persists_logged_and_skip_wal_rows() {
+    let mut env = TestEnv::with_prefix("downgrade-flush-mixed-rows").await;
+    let (engine, _log_store) = new_engine(&mut env).await;
+    let region_id = RegionId::new(1, 1);
+    let (_, schema, _) = create_leased_region_on(&engine, region_id).await;
+    for (skip_wal, start) in [(false, 0), (true, 3)] {
+        let put = RegionPutRequest {
+            skip_wal,
+            rows: Rows {
+                schema: schema.clone(),
+                rows: build_rows(start, start + 3),
+            },
+            hint: None,
+            partition_expr_version: None,
+        };
+        engine
+            .handle_request(region_id, RegionRequest::Put(put))
+            .await
+            .unwrap();
+    }
+
+    let response = engine
+        .set_region_role_state_gracefully(region_id, SettableRegionRoleState::DowngradingLeader)
+        .await
+        .unwrap();
+    assert!(
+        matches!(response, SetRegionRoleStateResponse::Success(_)),
+        "{response:?}"
+    );
+    let flush = RegionFlushRequest {
+        reason: Some(RegionFlushReason::Downgrading),
+        ..Default::default()
+    };
+    engine
+        .handle_request(region_id, RegionRequest::Flush(flush))
+        .await
+        .unwrap();
+    let version = engine.get_region(region_id).unwrap().version();
+    assert!(version.memtables.is_empty());
+    let rows: u64 = version.ssts.levels()[0]
+        .files()
+        .map(|file| file.meta_ref().num_rows)
+        .sum();
+    assert_eq!(6, rows);
+}
+
 /// A region on the object store WAL whose writes need no lease publishes its manifest
 /// unconditionally, so its downgrade still flushes the rows it logged.
 #[tokio::test]
