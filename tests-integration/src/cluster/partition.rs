@@ -34,6 +34,7 @@ ORDER BY partition_ordinal_position;",
     )
 }
 
+/// Creates a Mito table with three partitions on `id`.
 pub async fn create_on_columns_test_table(instance: &Arc<Instance>, table_name: &str) {
     let sql = format!(
         r#"
@@ -52,20 +53,7 @@ pub async fn create_on_columns_test_table(instance: &Arc<Instance>, table_name: 
     execute_sql(instance, &sql).await;
 }
 
-async fn insert_on_columns_old_rows(instance: &Arc<Instance>, table_name: &str) {
-    let sql = format!(
-        r#"
-        INSERT INTO `{table_name}` VALUES
-          (1, 'London', '2022-01-01 00:00:00'),
-          (5, 'New York', '2022-01-01 00:00:00'),
-          (10, 'Paris', '2022-01-01 00:00:00'),
-          (15, 'Tokyo', '2022-01-01 00:00:00'),
-          (20, 'Beijing', '2022-01-01 00:00:00');
-        "#
-    );
-    execute_sql(instance, &sql).await;
-}
-
+/// Runs a synchronous partition ALTER and verifies both existing rows and subsequent writes.
 pub async fn check_partition_column_change(
     instance: &Arc<Instance>,
     table_name: &str,
@@ -129,6 +117,7 @@ pub async fn assert_partition_column_rows(instance: &Arc<Instance>, table_name: 
     check_output_stream(result.data, expected).await;
 }
 
+/// Builds a REPARTITION statement that splits the lowest ID range by city.
 pub fn repartition_on_columns_sql(table_name: &str) -> String {
     format!(
         r#"
@@ -142,6 +131,7 @@ pub fn repartition_on_columns_sql(table_name: &str) -> String {
     )
 }
 
+/// Builds a SPLIT PARTITION statement that splits the lowest ID range by city.
 pub fn split_on_columns_sql(table_name: &str) -> String {
     format!(
         r#"
@@ -155,6 +145,7 @@ pub fn split_on_columns_sql(table_name: &str) -> String {
     )
 }
 
+/// Checks the partition expression reported for every partition of the table.
 pub async fn assert_partition_expression(
     instance: &Arc<Instance>,
     table_name: &str,
@@ -176,4 +167,18 @@ pub async fn assert_partition_expression(
 +----------------------+"
     );
     check_output_stream(result.data, &expected).await;
+}
+
+async fn insert_on_columns_old_rows(instance: &Arc<Instance>, table_name: &str) {
+    let sql = format!(
+        r#"
+        INSERT INTO `{table_name}` VALUES
+          (1, 'London', '2022-01-01 00:00:00'),
+          (5, 'New York', '2022-01-01 00:00:00'),
+          (10, 'Paris', '2022-01-01 00:00:00'),
+          (15, 'Tokyo', '2022-01-01 00:00:00'),
+          (20, 'Beijing', '2022-01-01 00:00:00');
+        "#
+    );
+    execute_sql(instance, &sql).await;
 }

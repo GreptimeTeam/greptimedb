@@ -16,9 +16,6 @@ pub mod migration;
 pub mod partition;
 mod transport;
 
-pub use transport::DatanodeRpcStats;
-use transport::{ActiveDoGet, build_datanode_clients, create_datanode_client};
-
 use std::collections::{BTreeSet, HashMap};
 use std::env;
 use std::future::Future;
@@ -75,14 +72,15 @@ use store_api::storage::RegionId;
 use tempfile::TempDir;
 use uuid::Uuid;
 
+pub use self::transport::DatanodeRpcStats;
+use crate::cluster::transport::{ActiveDoGet, build_datanode_clients, create_datanode_client};
 use crate::test_util::{
     self, FileDirGuard, StorageType, TestGuard, create_datanode_opts,
     create_tmp_dir_and_datanode_opts,
 };
 
-/// Starts the metadata service, starts each configured datanode against it, then
-/// connects the nodes and starts the frontend. The caller owns the service types,
-/// transport, and lifetime guards used by its distribution.
+/// Awaits the metadata service, starts each datanode with `start_node`, then passes
+/// the service and nodes to `connect`.
 pub async fn start_cluster<M, O, N, C, NodeFuture, ClusterFuture>(
     metadata: impl Future<Output = M>,
     options: impl IntoIterator<Item = O>,
@@ -842,6 +840,8 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use api::v1::flow::FlowRequest;
+    use api::v1::health_check_server::HealthCheckServer;
+    use api::v1::region::region_server::RegionServer;
     use api::v1::region::{
         ListMetadataRequest, RegionRequest, RegionRequestHeader, region_request,
     };
@@ -849,21 +849,18 @@ mod tests {
     use client::Client;
     use common_error::ext::ErrorExt;
     use common_error::status_code::StatusCode;
+    use common_grpc::channel_manager::ChannelManager;
     use common_meta::ddl_manager::{DdlManager, DdlManagerConfigurator, DdlManagerConfiguratorRef};
     use common_meta::key::TableMetadataManager;
     use common_meta::key::flow::FlowMetadataManager;
     use common_meta::kv_backend::memory::MemoryKvBackend;
     use common_meta::node_manager::{DatanodeManager, FlownodeManager};
     use common_meta::peer::Peer;
-    use flow::{FlownodeBuilder, FlownodeOptions, FlownodeServiceBuilder, FrontendClient};
-    use meta_srv::metasrv::builder::DdlManagerConfigureContext;
-
-    use api::v1::health_check_server::HealthCheckServer;
-    use api::v1::region::region_server::RegionServer;
-    use common_grpc::channel_manager::ChannelManager;
     use common_runtime::Builder as RuntimeBuilder;
     use common_runtime::runtime::BuilderBuild;
+    use flow::{FlownodeBuilder, FlownodeOptions, FlownodeServiceBuilder, FrontendClient};
     use hyper_util::rt::TokioIo;
+    use meta_srv::metasrv::builder::DdlManagerConfigureContext;
     use servers::grpc::HealthCheckHandler;
     use servers::grpc::region_server::RegionServerRequestHandler;
     use tonic::transport::Server;

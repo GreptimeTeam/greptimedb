@@ -60,7 +60,7 @@ use servers::query_handler::sql::SqlQueryHandler;
 use session::context::{QueryContext, QueryContextRef};
 use store_api::storage::RegionId;
 use table::metadata::TableId;
-use tests_integration::cluster::migration::wait_for_migration;
+use tests_integration::cluster::migration;
 use tests_integration::cluster::{GreptimeDbCluster, GreptimeDbClusterBuilder};
 use tests_integration::test_util::{
     PEER_PLACEHOLDER_ADDR, StorageType, get_test_store_config, setup_authenticated_grpc_database,
@@ -362,7 +362,7 @@ pub async fn test_metric_table_region_migration_by_sql(
     info!("Started region procedure: {}!", procedure_id);
 
     // Waits condition by checking procedure state
-    wait_for_migration(
+    migration::wait_for_migration(
         cluster.fe_instance(),
         &procedure_id,
         Duration::from_secs(10),
@@ -511,18 +511,13 @@ async fn test_region_migration_by_sql_inner(
 
     let region_id = RegionId::new(table_id, from_regions.leader_regions[0]);
     // Trigger region migration.
-    let procedure_id = tests_integration::cluster::migration::migrate_region(
-        &actor_db,
-        region_id.as_u64(),
-        from_peer_id,
-        to_peer_id,
-    )
-    .await;
+    let procedure_id =
+        migration::migrate_region(&actor_db, region_id.as_u64(), from_peer_id, to_peer_id).await;
 
     info!("Started region procedure: {}!", procedure_id);
 
     // Waits condition by checking procedure state
-    wait_for_migration(
+    migration::wait_for_migration(
         cluster.fe_instance(),
         &procedure_id,
         Duration::from_secs(10),
@@ -592,7 +587,7 @@ async fn test_region_migration_by_sql_inner(
             from_peer_id,
         )
         .await;
-        wait_for_migration(
+        migration::wait_for_migration(
             cluster.fe_instance(),
             &offline_procedure_id,
             default_distributed_time_constants().region_lease + Duration::from_secs(10),

@@ -20,9 +20,8 @@ use common_meta::DatanodeId;
 use common_meta::key::table_route::TableRouteManager;
 use common_recordbatch::RecordBatches;
 use datatypes::arrow::array::AsArray;
-use store_api::storage::RegionId;
-
 use frontend::instance::Instance;
+use store_api::storage::RegionId;
 
 use crate::test_util::execute_sql;
 
@@ -69,21 +68,6 @@ pub async fn wait_for_migration(instance: &Arc<Instance>, pid: &str, timeout: Du
     .unwrap_or_else(|_| panic!("migration {pid} timed out, last state: {state}"));
 }
 
-async fn query_procedure_by_sql(instance: &Arc<Instance>, pid: &str) -> String {
-    let OutputData::RecordBatches(recordbatches) =
-        execute_sql(instance, &format!("admin procedure_state('{pid}')"))
-            .await
-            .data
-    else {
-        unreachable!();
-    };
-
-    let record_batch = &recordbatches.take()[0];
-    let column = record_batch.column(0);
-    let column = column.as_string::<i32>();
-    column.value(0).to_string()
-}
-
 /// Returns the new leader of this region once the route has switched away from the source.
 pub async fn wait_for_region_leader_change(
     routes: &TableRouteManager,
@@ -111,4 +95,19 @@ pub async fn wait_for_region_leader_change(
     })
     .await
     .unwrap_or_else(|_| panic!("region {region} did not move away from datanode {source}"))
+}
+
+async fn query_procedure_by_sql(instance: &Arc<Instance>, pid: &str) -> String {
+    let OutputData::RecordBatches(recordbatches) =
+        execute_sql(instance, &format!("admin procedure_state('{pid}')"))
+            .await
+            .data
+    else {
+        unreachable!();
+    };
+
+    let record_batch = &recordbatches.take()[0];
+    let column = record_batch.column(0);
+    let column = column.as_string::<i32>();
+    column.value(0).to_string()
 }

@@ -12,7 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::test_util;
+use std::collections::HashMap;
+use std::future::Future;
+use std::ops::{Deref, DerefMut};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+
 use api::v1::health_check_server::HealthCheckServer;
 use api::v1::region::region_server::RegionServer;
 use arrow_flight::flight_service_server::FlightServiceServer;
@@ -29,18 +36,13 @@ use hyper_util::rt::TokioIo;
 use servers::grpc::HealthCheckHandler;
 use servers::grpc::flight::FlightCraftWrapper;
 use servers::grpc::region_server::RegionServerRequestHandler;
-use std::collections::HashMap;
-use std::future::Future;
-use std::ops::{Deref, DerefMut};
-use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tonic::codec::CompressionEncoding;
 use tonic::transport::Server;
 use tonic::transport::server::Connected;
 use tower::{Layer, Service, service_fn};
+
+use crate::test_util;
 
 /// Flight `DoGet` requests sent to a datanode over its network address (see
 /// [`crate::cluster::GreptimeDbClusterBuilder::with_real_datanode_grpc_addr`]). In-process duplex requests are not
@@ -63,9 +65,11 @@ impl ActiveDoGet {
     pub(crate) fn current(&self) -> usize {
         self.current
     }
+
     pub(crate) fn peak(&self) -> usize {
         self.peak
     }
+
     pub(crate) fn reset_peak(&mut self) {
         self.peak = self.current;
     }
@@ -318,6 +322,7 @@ impl<S> Layer<S> for CountRequestsLayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[tokio::test]
     async fn test_do_get_stats_follow_response_body_lifetime() {
         let stats = Arc::new(DatanodeRpcStats::default());
