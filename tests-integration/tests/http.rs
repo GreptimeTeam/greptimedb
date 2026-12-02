@@ -6621,39 +6621,29 @@ pub async fn test_remote_write_v2_histogram_native_composition(store_type: Stora
             );
         }
 
-        // The 121s end minus 1m reads the 61s histogram; @ start() reads the 61s float.
-        // Both are 2 after clamp, at both points. A 121s float of 9 exposes a lost @ start().
-        // The `anchor` job also exposes a lost @ end() at the first point; both jobs expose a
-        // lost offset at the second point. Neither expected series carries its metric name.
+        // The two operands of this binary read different kinds - a histogram count and a float
+        // column - so no one tree composes them. The route was asked for and refuses the statement
+        // by name; it is not planned another way.
         let query = "ceil(clamp(histogram_count(native_comp_h @ end() offset 1m), 1, 2) + on(job) native_comp_f{job=~\"api|anchor\"} @ start())";
-        let (status, body) = native_histogram_composition_query(
-            &client,
-            &observer,
-            &route,
-            query,
-            "query_range?start=61&end=121&step=60s",
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{phase}: {query}: {body}");
-        assert_eq!(body["status"], "success", "{phase}: {query}: {body}");
-        assert_eq!(
-            body["data"]["resultType"], "matrix",
+        let response = client
+            .get(&format!(
+                "/v1/prometheus/api/v1/query_range?start=61&end=121&step=60s&query={}",
+                encode(query)
+            ))
+            .header("x-greptime-hints", "query.experimental_native_promql=true")
+            .send()
+            .await;
+        let status = response.status();
+        let body: Value = response.json().await;
+        assert!(!status.is_success(), "{phase}: {query}: {body}");
+        assert_eq!(body["status"], "error", "{phase}: {query}: {body}");
+        let error = body["error"].as_str().expect("a named refusal");
+        assert!(
+            error.contains(
+                "Native PromQL route declined this expression: selectors_disagree_on_field_kind"
+            ),
             "{phase}: {query}: {body}"
         );
-        let results = body["data"]["result"].as_array().expect("range result");
-        assert_eq!(results.len(), 2, "{phase}: {query}: {body}");
-        for job in ["api", "anchor"] {
-            let expected = json!({
-                "metric": {"job": job}, "values": [[61.0, "4.0"], [121.0, "4.0"]]
-            });
-            assert_eq!(
-                results.iter().filter(|result| **result == expected).count(),
-                1,
-                "{phase}: {query}: {body}"
-            );
-        }
-        assert!(body.get("infos").is_none(), "{phase}: {query}: {body}");
-        assert!(body.get("warnings").is_none(), "{phase}: {query}: {body}");
 
         // The same two windows asked with the route explicitly off, so the legacy route answers
         // them and the observer proves it did. The engine option is a default here (this instance

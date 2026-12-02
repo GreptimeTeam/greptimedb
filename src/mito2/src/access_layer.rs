@@ -45,6 +45,7 @@ use crate::error::{
 use crate::metrics::{COMPACTION_STAGE_ELAPSED, FLUSH_ELAPSED, TAIL_REPLAY_ELAPSED};
 use crate::read::FlatSource;
 use crate::region::options::IndexOptions;
+use crate::series_index::samples::bulk::NarthexBulkPart;
 use crate::sst::file::{FileHandle, RegionFileId, RegionIndexId};
 use crate::sst::index::build::IndexBuildInputs;
 use crate::sst::index::intermediate::IntermediateManager;
@@ -581,6 +582,27 @@ impl AccessLayer {
         }
 
         Ok(sst_info)
+    }
+
+    /// Uploads the complete sample parts before making their codec manifest available.
+    pub(crate) async fn put_narthex_part(
+        &self,
+        region: RegionId,
+        artifact: &NarthexBulkPart,
+        cache_manager: &CacheManagerRef,
+    ) -> Result<()> {
+        let prefix = crate::sst::location::narthex_file_dir(
+            &self.build_region_dir(region),
+            artifact.file_id(),
+        );
+        artifact
+            .upload(
+                &self.object_store,
+                &prefix,
+                region,
+                cache_manager.write_cache().map(Arc::as_ref),
+            )
+            .await
     }
 
     /// Puts encoded SST bytes to the write cache (if enabled) and uploads it to the object store.

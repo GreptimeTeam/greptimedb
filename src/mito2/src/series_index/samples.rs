@@ -27,6 +27,7 @@ pub(crate) mod reader;
 mod tests;
 pub(crate) mod writer;
 
+use bytes::Bytes;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -291,6 +292,17 @@ struct Manifest {
     fields: Vec<ValueColumn>,
     files: Vec<Part>,
 }
+#[derive(Debug)]
+struct MemoryArtifact {
+    file_id: FileId,
+    manifest: Bytes,
+    parts: Vec<Bytes>,
+    /// Decoded keys addressed by the resident block descriptors.
+    keys: Bytes,
+    blocks: Vec<(usize, metadata::Block)>,
+    fields: Vec<ValueColumn>,
+}
+
 impl Manifest {
     fn retained_size(&self) -> usize {
         std::mem::size_of::<Self>()
@@ -309,7 +321,7 @@ impl Manifest {
         location::narthex_manifest_path(&self.prefix)
     }
     fn part_path(&self, id: u32) -> String {
-        format!("{}part-{id}.samples", self.prefix)
+        location::narthex_part_path(&self.prefix, id as usize, "samples")
     }
     fn validate_schema(&self) -> Result<()> {
         require(
