@@ -168,6 +168,66 @@ async fn advance(node: &mut RawNode) -> Result<Option<RawInput>> {
     Ok(None)
 }
 
+struct RawRun<'a> {
+    source_id: usize,
+    start: usize,
+    count: usize,
+    remain: usize,
+    retry_at: usize,
+    keys: &'a super::SortKeys,
+}
+
+fn select_run(algo: &MergeAlgo<RawNode>) -> Result<RawRun<'_>> {
+    let (winner, second) = algo.hot.winner_and_second_best();
+    let winner = winner.ok_or_else(|| invalid("missing raw merge winner"))?;
+    let cursor = winner.current_cursor();
+    let remain = cursor.columns.num_rows() - cursor.offset;
+    let mut retry_at = cursor.next_run_probe;
+    let count = if algo.can_fetch_batch() {
+        remain
+    } else if cursor.offset >= retry_at {
+        let second = second
+            .ok_or_else(|| invalid("missing raw merge competitor"))?
+            .current_cursor();
+        let mut low = cursor.offset;
+        let mut high = cursor.columns.num_rows();
+        while low < high {
+            let mid = low + (high - low) / 2;
+            let before = cursor
+                .columns
+                .primary_key_at(mid)
+                .cmp(second.first_primary_key())
+                .then_with(|| {
+                    cursor
+                        .columns
+                        .timestamp_at(mid)
+                        .cmp(&second.first_timestamp())
+                })
+                .is_lt();
+            if before {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        let count = low - cursor.offset;
+        if count == 0 {
+            retry_at = cursor.offset.saturating_add(16);
+        }
+        count.max(1)
+    } else {
+        1
+    };
+    Ok(RawRun {
+        source_id: winner.node_index,
+        start: cursor.offset,
+        count,
+        remain,
+        retry_at,
+        keys: &cursor.columns.keys,
+    })
+}
+
 /// Emits the visible typed rows of a prepared single-float LastRow scan.
 pub(crate) fn merge_raw_float(
     inputs: Vec<RawInputStream>,
@@ -195,39 +255,8 @@ pub(crate) fn merge_raw_float(
         let mut algo = MergeAlgo::new(nodes);
         let mut output = RawFloatOutput::new(batch_size);
         while algo.has_rows() {
-            let (source_id, start, count, remain, retry_at, keys) = {
-                let (winner, second) = algo.hot.winner_and_second_best();
-                let winner = winner.ok_or_else(|| invalid("missing raw merge winner"))?;
-                let cursor = winner.current_cursor();
-                let remain = cursor.columns.num_rows() - cursor.offset;
-                let mut retry_at = cursor.next_run_probe;
-                let count = if algo.can_fetch_batch() {
-                    remain
-                } else if cursor.offset >= retry_at {
-                    let second = second.ok_or_else(|| invalid("missing raw merge competitor"))?.current_cursor();
-                    let mut low = cursor.offset;
-                    let mut high = cursor.columns.num_rows();
-                    while low < high {
-                        let mid = low + (high - low) / 2;
-                        let before = cursor.columns.primary_key_at(mid).cmp(second.first_primary_key())
-                            .then_with(|| cursor.columns.timestamp_at(mid).cmp(&second.first_timestamp()))
-                            .is_lt();
-                        if before {
-                            low = mid + 1;
-                        } else {
-                            high = mid;
-                        }
-                    }
-                    let count = low - cursor.offset;
-                    if count == 0 {
-                        retry_at = cursor.offset.saturating_add(16);
-                    }
-                    count.max(1)
-                } else {
-                    1
-                };
-                (winner.node_index, cursor.offset, count, remain, retry_at, &cursor.columns.keys)
-            };
+            let selected = select_run(&algo);
+            let RawRun { source_id, start, count, remain, retry_at, keys } = selected?;
             let FloatRows { time, values, nullable_values, operations } =
                 pages[source_id].as_ref().ok_or_else(|| invalid("missing raw merge input"))?.float_rows()?;
             let mut row = start;
