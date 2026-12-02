@@ -622,7 +622,7 @@ impl FileMeta {
         let mut objects = Vec::with_capacity(parts.len() + 1);
         for (id, part) in parts.iter().enumerate() {
             objects.push(ArtifactObject {
-                path: format!("{dir}part-{id}.{extension}"),
+                path: location::narthex_part_path(&dir, id, extension),
                 file_size: part.file_size,
             });
         }
@@ -1228,7 +1228,7 @@ pub async fn delete_files(
 #[derive(Clone, Copy)]
 enum UncommittedFile {
     Parquet { index_version: u64, has_index: bool },
-    Narthex,
+    Narthex { samples_parts: Option<usize> },
 }
 
 /// Tracks SSTs from creation until their manifest edit is committed.
@@ -1246,10 +1246,12 @@ pub(crate) struct UncommittedSsts {
 #[async_trait::async_trait]
 impl SstWriteGuard for UncommittedSsts {
     async fn before_create_narthex(&self, file_id: RegionFileId) -> crate::error::Result<()> {
-        self.files
-            .lock()
-            .unwrap()
-            .insert(file_id.file_id(), UncommittedFile::Narthex);
+        self.files.lock().unwrap().insert(
+            file_id.file_id(),
+            UncommittedFile::Narthex {
+                samples_parts: None,
+            },
+        );
         Ok(())
     }
 
@@ -1280,12 +1282,17 @@ impl UncommittedSsts {
         for sst in ssts {
             files.insert(
                 sst.file_id,
-                match sst.format {
+                match &sst.format {
                     FileFormat::Parquet => UncommittedFile::Parquet {
                         index_version: sst.index_metadata.version,
                         has_index: sst.index_metadata.file_size > 0,
                     },
-                    _ => UncommittedFile::Narthex,
+                    FileFormat::NarthexSamples(samples) => UncommittedFile::Narthex {
+                        samples_parts: Some(samples.parts.len()),
+                    },
+                    FileFormat::NarthexSeriesIndex(_) => UncommittedFile::Narthex {
+                        samples_parts: None,
+                    },
                 },
             );
         }
@@ -1341,7 +1348,21 @@ impl UncommittedSsts {
                     file_ids.push((id, index_version));
                     delete_index |= has_index;
                 }
-                UncommittedFile::Narthex => {
+                UncommittedFile::Narthex { samples_parts } => {
+                    if let Some(parts) = samples_parts
+                        && let Some(cache) =
+                            self.cache_manager.as_ref().and_then(|c| c.write_cache())
+                    {
+                        for part in (0..parts)
+                            .map(|i| Some(i as u32))
+                            .chain(std::iter::once(None))
+                        {
+                            cache
+                                .remove(IndexKey::new(self.region_id, id, FileType::Samples(part)))
+                                .await;
+                        }
+                    }
+
                     if let Err(error) = self
                         .access_layer
                         .delete_narthex_artifact(self.region_id, id)

@@ -27,6 +27,7 @@ pub(super) fn unzig(x: u64) -> u64 {
     (x >> 1) ^ (0u64.wrapping_sub(x & 1))
 }
 
+#[cfg(test)]
 pub(super) fn encode_time(values: &[i64]) -> (u16, Vec<u8>) {
     let mut out = Vec::new();
     let encoding = append_time(values, &mut out);
@@ -65,6 +66,7 @@ pub(super) fn append_time(values: &[i64], out: &mut Vec<u8>) -> u16 {
         2
     }
 }
+#[cfg(test)]
 pub(super) fn encode_sequence(values: &[u64]) -> (u16, Vec<u8>) {
     let mut out = Vec::new();
     let encoding = append_sequence(values, &mut out);
@@ -223,6 +225,7 @@ pub(super) fn decode_xor(bytes: &[u8], rows: usize, nulls: usize) -> Result<Vec<
     c.end()?;
     Ok(out)
 }
+#[cfg(test)]
 pub(super) fn encode_operations(values: &[u8]) -> (u16, Vec<u8>) {
     let mut out = Vec::new();
     let encoding = append_operations(values, &mut out);
