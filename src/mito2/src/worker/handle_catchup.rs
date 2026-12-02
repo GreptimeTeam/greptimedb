@@ -59,12 +59,12 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     /// awaits the Leader lease of a promotion by a catchup with the same candidate lease id (a
     /// repeat of that migration's catchup) is caught up again into a replacement instance, which
     /// replaces it only if the replay succeeds, see [Self::catch_up_again]. The replacement holds
-    /// only the rows its WAL replays: unflushed rows written with `skip_wal`, and unflushed rows
-    /// under a local WAL, are dropped, while flushed rows stay in its SSTs. Any other catchup with
-    /// `set_writable` of a region that awaits its Leader lease, as one of a migration after a
-    /// rolled-back one, or one without a candidate lease id, takes the path of a region that awaits
-    /// none. Only a catchup with `set_writable` promotes the region again. The replay of a remote WAL first waits until
-    /// the entries the region acknowledged are durable.
+    /// only the rows its WAL replays and the rows in its SSTs. Unflushed rows written with
+    /// `skip_wal` are lost on replacement. A promoting catchup from a different or unknown
+    /// migration can proceed once the awaiting region is a Follower. A transitional leader
+    /// returns RegionBusy so its downgrade flush or edit can finish under the original promotion.
+    /// Only a catchup with `set_writable` promotes the region again. Remote WAL replay first
+    /// waits until the entries the region acknowledged are durable.
     ///
     /// A catchup that makes such a region writable and names its source but no reported entry is a
     /// takeover. `takeover` carries what the engine prepared for it (see [TakeoverPrepared]): the
@@ -122,17 +122,22 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             }
         };
         match awaited {
-            AwaitedPromotion::NotAwaiting => {}
-            // A Follower replays no tail, so the replay of the earlier promotion's tails is asked
-            // to end; a handover or takeover is refused below until it has.
-            AwaitedPromotion::NotRepeat if request.set_writable => {
-                self.cancel_tail_replay(region_id)
+            AwaitedPromotion::NoPendingPromotion => {}
+            AwaitedPromotion::OtherOrUnknownMigration if request.set_writable => {
+                if !region.is_follower() {
+                    region.manifest_ctx.end_catchup();
+                    sender.send(Err(error::RegionBusySnafu { region_id }.build()));
+                    return;
+                }
+                // A Follower replays no tail. A handover or takeover is refused below until the
+                // replay started by the earlier promotion ends.
+                self.cancel_tail_replay(region_id);
             }
             // A catchup of this migration promoted the region and no Leader lease followed, so the
             // region may lack what the leader has written since, also when a failed catchup again
             // demoted it. A catchup that does not make the region writable is caught up again too,
             // keeping the region if its replay fails.
-            AwaitedPromotion::Repeat | AwaitedPromotion::NotRepeat => {
+            AwaitedPromotion::SameMigration | AwaitedPromotion::OtherOrUnknownMigration => {
                 self.catch_up_again(region, request, entry_receiver, takeover, sender)
                     .await;
                 return;
@@ -143,7 +148,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // carries the last entry its source reported, hands the region over from that source,
         // replaying nothing. Its memtable must be empty: the hand-off floor would skip the entries
         // of the rows it holds, and a reopen would drop them, which for rows written without the
-        // WAL is their only copy. The refused region keeps its rows as a Follower; a retry succeeds
+        // WAL is their only copy. A demoted Follower keeps those rows when refused. A retry succeeds
         // once a Leader lease has made it writable again (the catchup is then skipped) or it was
         // reopened without those rows. Rows written while the region awaited another promotion's
         // Leader lease keep it refused until it is closed. A takeover is a handover whose source
@@ -340,9 +345,6 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     RegionCatchupTask::new(replacement.clone(), wal, config.allow_stale_entries)
                         .with_entry_receiver(entry_receiver)
                         .with_node_id(node_id)
-                        // The replay starts at or above this node's handoff floor, so a repeat that
-                        // carries the entry the promoting catchup reached reaches it again; the
-                        // entry this request carries is still checked.
                         .with_expected_last_entry_id(request.entry_id)
                         .with_set_writable(request.set_writable)
                         .with_replay_checkpoint_entry_id(request.checkpoint.map(|c| c.entry_id))
@@ -473,7 +475,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             let begun = replacement
                 .manifest_ctx
                 .begin_catchup(region_id, candidate_lease_id);
-            debug_assert_eq!(begun, Some(AwaitedPromotion::NotAwaiting));
+            debug_assert_eq!(begun, Some(AwaitedPromotion::NoPendingPromotion));
         }
         self.register_region(replacement.clone());
         drop(manager);
@@ -602,7 +604,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         let begun = reopened_region
             .manifest_ctx
             .begin_catchup(region.region_id, None);
-        debug_assert_eq!(begun, Some(AwaitedPromotion::NotAwaiting));
+        debug_assert_eq!(begun, Some(AwaitedPromotion::NoPendingPromotion));
         // Preserve allocated sequences without publishing the old memtables.
         reopened_region
             .version_control

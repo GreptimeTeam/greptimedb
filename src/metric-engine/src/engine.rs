@@ -1253,6 +1253,7 @@ mod test {
         }
         let catchup = RegionCatchupRequest {
             set_writable: true,
+            candidate_lease_id: Some(7),
             ..Default::default()
         };
         engine
@@ -1336,6 +1337,7 @@ mod test {
         // The data region's catchup sets its deadline to the node lease's.
         let catchup = RegionCatchupRequest {
             set_writable: true,
+            candidate_lease_id: Some(7),
             ..Default::default()
         };
         mito.handle_request(data_region_id, RegionRequest::Catchup(catchup))
@@ -1627,6 +1629,7 @@ mod test {
                     *region_id,
                     RegionCatchupRequest {
                         set_writable: true,
+                        candidate_lease_id: Some(7),
                         ..Default::default()
                     },
                 )

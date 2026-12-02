@@ -2537,15 +2537,14 @@ impl ManifestContext {
             fence.downgrade_started_at = Instant::now();
             self.set_role(RegionRole::Follower, region_id);
         }
-        // Every migration registers its target with a new id, so only a catchup of the migration
-        // whose catchup promoted the region carries the same one. A recovered migration
-        // registers a new one, so its catchup is handled as another migration's.
+        // Registration generates a random nonzero candidate lease id. A matching id signals a
+        // retry of the migration whose catchup promoted the region.
         Some(if !awaits_leader_lease {
-            AwaitedPromotion::NotAwaiting
+            AwaitedPromotion::NoPendingPromotion
         } else if candidate_lease_id.is_some() && candidate_lease_id == fence.promoted_by {
-            AwaitedPromotion::Repeat
+            AwaitedPromotion::SameMigration
         } else {
-            AwaitedPromotion::NotRepeat
+            AwaitedPromotion::OtherOrUnknownMigration
         })
     }
 
@@ -2939,13 +2938,12 @@ struct PromotionFence {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AwaitedPromotion {
     /// The region awaits no Leader lease.
-    NotAwaiting,
-    /// The catchup carries the candidate lease id of the catchup that promoted the region, so it
-    /// repeats that migration's.
-    Repeat,
+    NoPendingPromotion,
+    /// The catchup carries the candidate lease id recorded by the pending promotion.
+    SameMigration,
     /// The catchup carries another id or none: one of a migration after a rolled-back one, or of
     /// a migration recovered after a metasrv leader change, which registers a new id.
-    NotRepeat,
+    OtherOrUnknownMigration,
 }
 
 /// Regions indexed by ids.
