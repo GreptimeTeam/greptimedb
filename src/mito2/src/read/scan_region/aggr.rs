@@ -258,14 +258,14 @@ impl AggrFilters {
 }
 
 /// The leftmost primary key column. Sparse keys are not supported yet.
-fn leftmost_primary_key(metadata: &RegionMetadata) -> Option<&ColumnMetadata> {
+pub(crate) fn leftmost_primary_key(metadata: &RegionMetadata) -> Option<&ColumnMetadata> {
     match metadata.primary_key_encoding {
         PrimaryKeyEncoding::Sparse => None,
         PrimaryKeyEncoding::Dense => metadata.primary_key_columns().next(),
     }
 }
 
-fn split_and<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+pub(crate) fn split_and<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
     match expr {
         Expr::BinaryExpr(binary) if binary.op == Operator::And => {
             split_and(&binary.left, out);
@@ -276,7 +276,7 @@ fn split_and<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
 }
 
 /// Returns the literal of a non-null, same-type `column = literal` equality.
-fn eq_literal<'a>(
+pub(crate) fn eq_literal<'a>(
     expr: &'a Expr,
     name: &str,
     data_type: &datatypes::arrow::datatypes::DataType,

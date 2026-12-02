@@ -1001,45 +1001,49 @@ impl ExecutionPlan for RegionScanExec {
         _input_stats: &[Arc<Statistics>],
         args: &StatisticsArgs,
     ) -> DfResult<Arc<Statistics>> {
-        if args.partition().is_some() {
+        if args.partition().is_some() || !self.pushed_dyn_filters.lock().unwrap().is_empty() {
             return Ok(Arc::new(Statistics::new_unknown(self.schema().as_ref())));
         }
 
         let scanner = self.scanner.lock().unwrap();
-        let rows = scanner.properties().exact_num_rows().or_else(|| {
+        let props = scanner.properties();
+        let exact_rows = props.exact_num_rows().or_else(|| {
             (self.append_mode
-                && scanner.properties().total_rows_is_exact()
+                && props.total_rows_is_exact()
                 && !scanner.has_predicate_without_region())
             .then_some(self.total_rows)
         });
-        let statistics = if let Some(rows) = rows {
-            // Only the row count is known. DataFusion answers `count(col)` as
-            // `num_rows - null_count` and `count(DISTINCT col)` as `distinct_count`
-            // without scanning, so these must stay absent unless the schema
-            // guarantees them. Non-nullable columns (including the time index that
-            // `count(*)` is rewritten to) keep an exact zero null count.
-            let column_statistics = self
-                .arrow_schema
-                .fields
-                .iter()
-                .map(|field| ColumnStatistics {
-                    null_count: if field.is_nullable() {
-                        Precision::Absent
-                    } else {
-                        Precision::Exact(0)
-                    },
-                    ..Default::default()
-                })
-                .collect();
-            Statistics {
-                num_rows: Precision::Exact(rows),
-                total_byte_size: Default::default(),
-                column_statistics,
-            }
+        let num_rows = if let Some(rows) = exact_rows {
+            Precision::Exact(rows)
+        } else if let Some(rows) = props.estimated_num_rows() {
+            Precision::Inexact(rows)
         } else {
-            Statistics::new_unknown(&self.arrow_schema)
+            return Ok(Arc::new(Statistics::new_unknown(&self.arrow_schema)));
         };
-        Ok(Arc::new(statistics))
+
+        // Only the row count is known. DataFusion answers `count(col)` as
+        // `num_rows - null_count` and `count(DISTINCT col)` as `distinct_count`
+        // without scanning, so these must stay absent unless the schema
+        // guarantees them. Non-nullable columns (including the time index that
+        // `count(*)` is rewritten to) keep an exact zero null count.
+        let column_statistics = self
+            .arrow_schema
+            .fields
+            .iter()
+            .map(|field| ColumnStatistics {
+                null_count: if field.is_nullable() {
+                    Precision::Absent
+                } else {
+                    Precision::Exact(0)
+                },
+                ..Default::default()
+            })
+            .collect();
+        Ok(Arc::new(Statistics {
+            num_rows,
+            total_byte_size: Precision::Absent,
+            column_statistics,
+        }))
     }
 
     fn name(&self) -> &str {
@@ -1288,7 +1292,7 @@ mod test {
             filters: Vec<Arc<dyn PhysicalExpr>>,
         ) -> Vec<bool> {
             let mut dynamic_filters = self.dynamic_filters.lock().unwrap();
-            filters
+            let matched: Vec<bool> = filters
                 .into_iter()
                 .map(|filter| {
                     if let Ok(filter) = (filter as Arc<dyn Any + Send + Sync>)
@@ -1300,7 +1304,12 @@ mod test {
                         false
                     }
                 })
-                .collect()
+                .collect();
+            if matched.iter().any(|&m| m) {
+                self.properties.clear_exact_num_rows();
+                self.properties.clear_estimated_num_rows();
+            }
+            matched
         }
 
         fn set_logical_region(&mut self, logical_region: bool) {
@@ -1870,11 +1879,14 @@ mod test {
 
     #[test]
     fn test_count_statistics_require_exact_source_rows() {
-        for (append_mode, exact, prepared, expected) in [
-            (true, false, None, Precision::Absent),
-            (true, true, None, Precision::Exact(3)),
-            (false, true, None, Precision::Absent),
-            (false, false, Some(2), Precision::Exact(2)),
+        for (append_mode, exact, prepared, estimated, expected) in [
+            (true, false, None, None, Precision::Absent),
+            (true, true, None, None, Precision::Exact(3)),
+            (false, true, None, None, Precision::Absent),
+            (false, false, Some(2), Some(9), Precision::Exact(2)),
+            (true, true, None, Some(9), Precision::Exact(3)),
+            (true, false, None, Some(7), Precision::Inexact(7)),
+            (true, false, None, Some(0), Precision::Inexact(0)),
         ] {
             // Column `a` is nullable and `ts` is not.
             let (schema, batch, metadata) = dynamic_filter_test_data(5685, true);
@@ -1884,7 +1896,8 @@ mod test {
                     .with_append_mode(append_mode)
                     .with_total_rows(3)
                     .with_total_rows_is_exact(exact)
-                    .with_exact_num_rows(prepared),
+                    .with_exact_num_rows(prepared)
+                    .with_estimated_num_rows(estimated),
                 metadata,
                 dynamic_filters: Arc::new(Mutex::new(Vec::new())),
                 observed_pool: Default::default(),
@@ -1894,6 +1907,7 @@ mod test {
                 .compute(&plan, &StatisticsArgs::new())
                 .unwrap();
             assert_eq!(stats.num_rows, expected);
+            assert_eq!(stats.total_byte_size, Precision::Absent);
             if expected != Precision::Absent {
                 let [a, ts] = stats.column_statistics.as_slice() else {
                     panic!("unexpected column statistics: {stats:?}");
@@ -1911,6 +1925,121 @@ mod test {
                 Precision::Absent,
             );
         }
+    }
+
+    #[test]
+    fn test_estimated_statistics_invalidation_on_filters_and_ranges() {
+        let (schema, batch, metadata) = dynamic_filter_test_data(5687, true);
+        let r0 = PartitionRange {
+            start: common_time::Timestamp::new_millisecond(0),
+            end: common_time::Timestamp::new_millisecond(10),
+            num_rows: 5,
+            identifier: 0,
+        };
+        let r1 = PartitionRange {
+            start: common_time::Timestamp::new_millisecond(10),
+            end: common_time::Timestamp::new_millisecond(20),
+            num_rows: 5,
+            identifier: 1,
+        };
+        let scanner = Box::new(RepeatableScanner {
+            batches: RecordBatches::try_new(schema, vec![batch]).unwrap(),
+            properties: ScannerProperties::new(vec![vec![r0, r1]], true, 10)
+                .with_estimated_num_rows(Some(8)),
+            metadata,
+            dynamic_filters: Arc::new(Mutex::new(Vec::new())),
+            observed_pool: Default::default(),
+        });
+        let plan = RegionScanExec::new(scanner, ScanRequest::default(), None).unwrap();
+
+        // Reordering the same ranges across partitions preserves the whole-scan estimate.
+        let reordered = plan
+            .with_new_partitions(vec![vec![r1], vec![r0]], 2)
+            .unwrap();
+        assert_eq!(
+            StatisticsContext::new()
+                .compute(&reordered, &StatisticsArgs::new())
+                .unwrap()
+                .num_rows,
+            Precision::Inexact(8)
+        );
+
+        // Rejected static filter preserves the scan's statistics.
+        let static_filter = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("a", 0)),
+            Operator::Gt,
+            lit(0_i32),
+        ));
+        let propagation = reordered
+            .handle_child_pushdown_result(
+                FilterPushdownPhase::Pre,
+                ChildPushdownResult {
+                    parent_filters: vec![ChildFilterPushdownResult {
+                        filter: static_filter,
+                        child_results: vec![PushedDown::No],
+                    }],
+                    self_filters: vec![],
+                },
+                &datafusion::config::ConfigOptions::default(),
+            )
+            .unwrap();
+        assert!(matches!(propagation.filters.as_slice(), [PushedDown::No]));
+        let after_static = propagation.updated_node.unwrap();
+        assert_eq!(
+            StatisticsContext::new()
+                .compute(after_static.as_ref(), &StatisticsArgs::new())
+                .unwrap()
+                .num_rows,
+            Precision::Inexact(8)
+        );
+
+        // Accepted dynamic filter invalidates the scan's statistics.
+        let dyn_filter = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::new(Column::new("a", 0))],
+            lit(true),
+        ));
+        let propagation = after_static
+            .handle_child_pushdown_result(
+                FilterPushdownPhase::Post,
+                ChildPushdownResult {
+                    parent_filters: vec![ChildFilterPushdownResult {
+                        filter: dyn_filter,
+                        child_results: vec![PushedDown::No],
+                    }],
+                    self_filters: vec![],
+                },
+                &datafusion::config::ConfigOptions::default(),
+            )
+            .unwrap();
+        assert!(matches!(propagation.filters.as_slice(), [PushedDown::Yes]));
+        let after_dyn = propagation.updated_node.unwrap();
+        assert_eq!(
+            StatisticsContext::new()
+                .compute(after_dyn.as_ref(), &StatisticsArgs::new())
+                .unwrap()
+                .num_rows,
+            Precision::Absent
+        );
+
+        // Range subsetting also invalidates the whole-scan estimate.
+        let (schema, batch, metadata) = dynamic_filter_test_data(5688, true);
+        let scanner = Box::new(RepeatableScanner {
+            batches: RecordBatches::try_new(schema, vec![batch]).unwrap(),
+            properties: ScannerProperties::new(vec![vec![r0, r1]], true, 10)
+                .with_estimated_num_rows(Some(8)),
+            metadata,
+            dynamic_filters: Arc::new(Mutex::new(Vec::new())),
+            observed_pool: Default::default(),
+        });
+        let plan = RegionScanExec::new(scanner, ScanRequest::default(), None).unwrap();
+        let subset = plan.with_new_partitions(vec![vec![r0]], 1).unwrap();
+        assert_eq!(
+            StatisticsContext::new()
+                .compute(&subset, &StatisticsArgs::new())
+                .unwrap()
+                .num_rows,
+            Precision::Absent
+        );
     }
 
     #[tokio::test]

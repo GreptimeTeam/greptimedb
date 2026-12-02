@@ -15,6 +15,7 @@
 //! Scans a region according to the scan request.
 
 mod aggr;
+pub(crate) mod estimate;
 #[cfg(any(test, feature = "test", feature = "testing"))]
 pub use aggr::overlap as metadata_aggr_overlap;
 
@@ -260,6 +261,8 @@ pub(crate) struct ScanRegion {
     /// Whether to filter out the deleted rows.
     /// Usually true for normal read, and false for scan for compaction.
     filter_deleted: bool,
+    /// Whether the region snapshot was marked as dropped/dropping.
+    is_dropped: bool,
     /// Files and exact sequence capability selected together by the engine.
     exact_selection: Option<(Vec<FileHandle>, Option<SequenceRange>)>,
     /// Counters that should receive query-load metrics.
@@ -289,6 +292,7 @@ impl ScanRegion {
             ignore_bloom_filter: false,
             start_time: None,
             filter_deleted: true,
+            is_dropped: false,
             exact_selection: None,
             query_stat_counters: None,
             #[cfg(feature = "enterprise")]
@@ -353,6 +357,12 @@ impl ScanRegion {
 
     pub(crate) fn set_filter_deleted(&mut self, filter_deleted: bool) {
         self.filter_deleted = filter_deleted;
+    }
+
+    #[must_use]
+    pub(crate) fn with_is_dropped(mut self, is_dropped: bool) -> Self {
+        self.is_dropped = is_dropped;
+        self
     }
 
     pub(crate) fn with_exact_selection(
@@ -512,6 +522,7 @@ impl ScanRegion {
                 )
             };
 
+        let mut has_time_intersecting_memtable = false;
         for m in memtables {
             // check if memtable is empty by reading stats.
             let Some((start, end)) = m.stats().time_range() else {
@@ -522,6 +533,7 @@ impl ScanRegion {
             if !memtable_range.intersects(&time_range) {
                 continue;
             }
+            has_time_intersecting_memtable = true;
             let ranges_in_memtable = m.ranges(
                 Some(&read_col_ids),
                 RangesOptions::default()
@@ -632,11 +644,31 @@ impl ScanRegion {
             input
         };
         let mut input = input.build();
-        input.row_preserving_request = request_preserves_rows(&self.request);
-        if self.experimental_metadata_aggr && self.request.metadata_aggr_hint {
-            // Reuse the scan's manifest time pruning. Footer checks apply only to
-            // files in the read set, even for manifests from older offline tools.
-            input.exact_num_rows = aggr::prepare(&input, &self.request).boxed().await;
+        input.row_preserving_request = !self.is_dropped
+            && !self.version.has_pending_tails()
+            && request_preserves_rows(&self.request);
+        if !self.is_dropped && !self.version.has_pending_tails() {
+            if self.experimental_metadata_aggr && self.request.metadata_aggr_hint {
+                // Reuse the scan's manifest time pruning. Footer checks apply only to
+                // files in the read set, even for manifests from older offline tools.
+                input.exact_num_rows = aggr::prepare(&input, &self.request).boxed().await;
+            }
+            if input.exact_num_rows.is_none()
+                && input.files.is_empty()
+                && input.memtables.is_empty()
+                && !has_time_intersecting_memtable
+                && input.allows_exact_row_count()
+            {
+                input.exact_num_rows = Some(0);
+            }
+            if input.exact_num_rows.is_none() {
+                input.estimated_num_rows = estimate::estimate_scan_input(
+                    &input,
+                    &self.request,
+                    has_time_intersecting_memtable,
+                )
+                .await;
+            }
         }
         Ok(input)
     }
@@ -935,6 +967,8 @@ fn time_range_covers_file(time_range: Option<&TimestampRange>, file: &FileHandle
 pub struct ScanInput {
     /// Count proven against this read view and the complete static predicate.
     pub(crate) exact_num_rows: Option<usize>,
+    /// Expected output rows estimated from resident metadata when no exact proof applies.
+    pub(crate) estimated_num_rows: Option<usize>,
     /// Whether the request leaves the source rows visible before predicates.
     row_preserving_request: bool,
     /// Pinned series-index snapshot and its storage, when configured.
@@ -1042,6 +1076,7 @@ impl ScanInput {
         ScanInputBuilder {
             input: ScanInput {
                 exact_num_rows: None,
+                estimated_num_rows: None,
                 row_preserving_request: true,
                 page_index_policy: None,
                 access_layer,
@@ -1860,7 +1895,8 @@ impl ScanInput {
             .with_append_mode(self.append_mode)
             .with_total_rows(rows.unwrap_or(usize::MAX))
             .with_total_rows_is_exact(exact)
-            .with_exact_num_rows(self.exact_num_rows);
+            .with_exact_num_rows(self.exact_num_rows)
+            .with_estimated_num_rows(self.estimated_num_rows);
         if let Some(counters) = self.query_stat_counters.clone() {
             properties.set_query_stat_counters(counters);
         }
