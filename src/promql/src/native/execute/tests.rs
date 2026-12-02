@@ -1614,6 +1614,60 @@ fn a_varying_scalar_is_broadcast_on_its_side() {
     }
 }
 
+/// A per-point scalar reaches native histogram samples with the forms a constant scalar has, where
+/// the dynamic kernel used to refuse every histogram vector.
+#[test]
+fn a_varying_scalar_scales_native_histograms() {
+    let grid = grid(600_000, 600_000, 2);
+    let schema = evaluated_schema(Arc::clone(&grid));
+    let tree = NativeTree::try_new(scalar_binary(
+        evaluated_input(Arc::clone(&grid)),
+        eval_time(None, Arc::clone(&grid)),
+        binary_matching(BinaryOp::Mul),
+    ))
+    .unwrap();
+    let mut execution = executor(&tree, pool());
+    let input = execution.state().input_ids(0).next().unwrap();
+    let table = histogram_table(1, 4);
+    execution
+        .push_evaluated(
+            input,
+            evaluated_histogram_chunk_of(
+                &schema,
+                metric(),
+                0,
+                vec![Some(0), Some(0)],
+                &table,
+                true,
+            ),
+        )
+        .unwrap();
+    let chunks = run(&mut execution);
+    assert_eq!(chunks.len(), 1);
+    assert!(
+        chunks[0].series.metric.name().is_none(),
+        "the name is dropped"
+    );
+    let field = chunks[0].series.fields.get(0).expect("one field");
+    let scaled = chunks[0]
+        .series
+        .time
+        .positions()
+        .map(|(position, row)| match field.sample(row) {
+            SampleRef::Histogram(view) => (position, view.count, view.sum),
+            SampleRef::Missing => panic!("position {position} of the answer holds no sample"),
+            SampleRef::Float(value) => {
+                panic!("position {position} of the answer is the float {value}")
+            }
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        scaled,
+        vec![(0, 2_400.0, 2_400.0), (1, 4_800.0, 4_800.0)],
+        "each histogram is scaled by its own evaluation time in seconds"
+    );
+}
+
 #[test]
 fn scalars_combine_point_by_point_when_one_varies() {
     let grid = grid(10_000, 10_000, 2);

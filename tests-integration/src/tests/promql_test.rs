@@ -15388,6 +15388,93 @@ async fn native_promql_dynamic_scalars_match_prometheus_and_legacy() {
     );
 }
 
+/// A native histogram scaled by a per-point scalar runs natively: `time()` reaches each histogram
+/// sample with the forms a constant scalar has, and the existing plan answers the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_dynamic_scalar_scales_native_histograms() {
+    use api::greptime_proto::io::prometheus::write::v2::Histogram;
+    use api::greptime_proto::io::prometheus::write::v2::histogram::{Count, ZeroCount};
+    use axum::body::{Body, to_bytes};
+    use http::Request;
+    use prost::Message;
+    use servers::prom_remote_write::v2::test_util as remote_write_v2;
+    use servers::prom_store::snappy_compress;
+    use tower::ServiceExt;
+
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_dynamic_scalar_histogram",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    let server = crate::test_util::build_test_prom_server(instance.clone(), false, None).build();
+    let router = server.build(server.make_app()).unwrap();
+    let request = remote_write_v2::request_with_labels_and_histograms(
+        vec![("__name__", "dyn_hist"), ("job", "api"), ("host", "a")],
+        [600_000, 1_200_000]
+            .into_iter()
+            .map(|timestamp| Histogram {
+                timestamp,
+                count: Some(Count::CountInt(4)),
+                zero_count: Some(ZeroCount::ZeroCountInt(4)),
+                sum: 8.0,
+                ..Default::default()
+            })
+            .collect(),
+    );
+    let response = router
+        .oneshot(
+            Request::post("/v1/prometheus/write")
+                .header("Content-Encoding", "snappy")
+                .header(
+                    "Content-Type",
+                    "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+                )
+                .body(Body::from(
+                    snappy_compress(&request.encode_to_vec()).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        204,
+        "{:?}",
+        to_bytes(response.into_body(), usize::MAX).await.unwrap()
+    );
+
+    let sql = "TQL EVAL (600, 1200, '600s') dyn_hist * time()";
+    let labels = vec!["host=a".to_string(), "job=api".to_string()];
+    observer.clear();
+    let native = native_tql_output(&instance, sql, true).await;
+    assert!(
+        observer.fused().is_some(),
+        "{sql} did not run natively: {:#?}",
+        observer.root_plan()
+    );
+    let native_rows = histogram_label_rows(native).await;
+    assert_eq!(
+        native_rows,
+        vec![
+            (600_000, labels.clone(), 2_400.0, 4_800.0),
+            (1_200_000, labels, 4_800.0, 9_600.0),
+        ],
+        "{sql}: every histogram is scaled by its own evaluation time in seconds"
+    );
+
+    observer.clear();
+    let legacy = histogram_label_rows(native_tql_output(&instance, sql, false).await).await;
+    assert!(
+        observer.fused().is_none(),
+        "{sql} must keep the existing plan when the native route is off"
+    );
+    assert_eq!(
+        native_rows, legacy,
+        "{sql} must answer the existing plan's rows"
+    );
+}
+
 /// A same-table scalar broadcast gathers simultaneous series from distinct physical regions.
 /// `scalar(m)` is NaN for two series, so `m == bool scalar(m)` answers zero for both. Evaluating
 /// the scalar separately in each region would instead compare each series to itself and answer one.

@@ -19,10 +19,10 @@ use datatypes::series::SeriesLabels;
 use datatypes::series::samples::{FieldSpec, SampleRef, Series, SeriesSchema};
 use datatypes::series::time::TimeAxis;
 
-use crate::grid_series::GridSeriesBuilder;
+use crate::grid_series::{GridSample, GridSeriesBuilder};
 use crate::map::{
     ArithmeticOp, Comparison, MathOp, drop_metric_name, float_sample, go_max, go_min,
-    validate_float_series, validate_grid_series,
+    histogram_arith, is_float_series, validate_float_series, validate_grid_series,
 };
 
 /// A time-varying, unlabelled single-field scalar, with explicit operand direction.
@@ -55,6 +55,99 @@ pub fn map_arithmetic_series(
         |left, right, _| Some(op.calculate(left, right)),
     )?;
     Ok(output)
+}
+
+/// Applies arithmetic between vector fields and a time-varying scalar to float **and** histogram
+/// samples, a float one taking [`map_arithmetic_series`] unchanged and aligning as it does.
+///
+/// A histogram follows Prometheus: a sample under an operator with no histogram form for it is
+/// dropped rather than failing the query, and the second element says whether one was.
+pub fn map_arithmetic_series_with_histograms(
+    schema: &Arc<SeriesSchema>,
+    vector: &Series,
+    op: ArithmeticOp,
+    scalar: ScalarSeriesOperand<'_>,
+) -> Result<(Option<Series>, bool)> {
+    if is_float_series(vector) {
+        return Ok((map_arithmetic_series(schema, vector, op, scalar)?, false));
+    }
+    let vector_time = validate_grid_series(schema, vector)?;
+    let (scalar_series, scalar_left) = match scalar {
+        ScalarSeriesOperand::Left(scalar) => (scalar, true),
+        ScalarSeriesOperand::Right(scalar) => (scalar, false),
+    };
+    let scalar_time = validate_scalar(schema, scalar_series)?;
+    let metric = drop_metric_name(&vector.metric)?;
+    let mut builder = GridSeriesBuilder::try_new(schema.clone())?;
+    let mut scalar_samples = scalar_series.fields.as_slice()[0].cursor();
+    let mut field_samples = vector
+        .fields
+        .iter()
+        .map(|field| field.cursor())
+        .collect::<Vec<_>>();
+    let mut row = Vec::with_capacity(field_samples.len());
+    let mut dropped_histogram = false;
+    for pair in vector_time.intersect_runs(scalar_time) {
+        for offset in 0..pair.len {
+            let scalar = float_sample(
+                scalar_samples
+                    .at(pair.other_row + offset)
+                    .expect("the shared run lies inside the scalar axis"),
+            );
+            row.clear();
+            for field in &mut field_samples {
+                let sample = field
+                    .at(pair.row + offset)
+                    .expect("the shared run lies inside the vector axis");
+                row.push(scale_by_scalar(
+                    sample,
+                    scalar,
+                    op,
+                    scalar_left,
+                    &mut dropped_histogram,
+                )?);
+            }
+            builder.push_samples(pair.position + offset, &row)?;
+        }
+    }
+    Ok((builder.finish(metric)?, dropped_histogram))
+}
+
+/// One sample of a mixed vector met by a time-varying scalar.
+///
+/// A histogram takes the forms [`map_arithmetic_literal`](crate::map::map_arithmetic_literal)
+/// answers: scaled by a factor on either side, divided by a divisor on its right.
+fn scale_by_scalar(
+    sample: SampleRef<'_>,
+    scalar: Option<f64>,
+    op: ArithmeticOp,
+    scalar_left: bool,
+    dropped: &mut bool,
+) -> Result<Option<GridSample>> {
+    let Some(scalar) = scalar else {
+        return Ok(None);
+    };
+    Ok(match sample {
+        SampleRef::Missing => None,
+        SampleRef::Float(value) => Some(GridSample::Float(if scalar_left {
+            op.calculate(scalar, value)
+        } else {
+            op.calculate(value, scalar)
+        })),
+        SampleRef::Histogram(view) => {
+            let scaled = histogram_arith(&view, op, scalar_left, scalar)?;
+            match scaled {
+                Some(mut histogram) => {
+                    histogram.compact();
+                    Some(GridSample::Histogram(Box::new(histogram)))
+                }
+                None => {
+                    *dropped = true;
+                    None
+                }
+            }
+        }
+    })
 }
 
 /// Compares against a time-varying scalar. Filter keeps vector values and labels; bool emits
