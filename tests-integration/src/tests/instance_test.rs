@@ -48,17 +48,11 @@ use crate::tests::test_util::{
     standalone_with_rollup_cache_options,
 };
 
-/// The timestamps a rollup cache test's rows are written at, in milliseconds past
-/// the epoch: one point per minute from 20 to 65 minutes.
+/// One point per minute from 20 to 65 minutes past the epoch, in milliseconds.
 ///
-/// The window starts at 20 minutes because chunk bounds are canonical: the chunk
-/// is twenty steps of the one-minute query step, so its bounds are multiples of
-/// twenty minutes, and a window that does not start at one holds no whole chunk.
-///
-/// They are fixed rather than relative to the wall clock, so the points a query
-/// evaluates and the classification the tail gives them do not move between runs.
-/// The tail is what is configured relative to the wall clock instead (see
-/// [`cache_tail_ending_at_4330`]).
+/// The window starts on a chunk bound because chunk bounds are canonical: a chunk
+/// is twenty steps, so its bounds are multiples of twenty minutes and a window
+/// that does not start on one holds no whole chunk.
 fn cache_ts_ms() -> Vec<i64> {
     (20..=65).map(|minute| minute * 60_000).collect()
 }
@@ -79,15 +73,10 @@ fn cache_answer(default: f64, overrides: &[(i64, f64)]) -> Vec<(i64, f64)> {
         .collect()
 }
 
-/// The tail an end-to-end test configures so that the tail lands inside the fixed
-/// data window.
-///
-/// The tail is measured from the wall clock and the test's data is in 1970, so a
-/// recorded duration would leave every point on the cacheable side. Stating it as
-/// "from now back to 43:30 past the epoch" instead puts the cutoff between the
-/// 43rd and the 44th minute: the 44th minute on are inside the tail and are
-/// therefore executed by every request, and the 20..39 minute chunk before them is
-/// cacheable.
+/// A tail that lands inside the fixed data window: the tail is measured from the
+/// wall clock and the data is in 1970, so a recorded duration would leave every
+/// point cacheable. "From now back to 43:30 past the epoch" puts the cutoff between
+/// the 43rd and the 44th minute.
 fn cache_tail_ending_at_4330() -> Duration {
     const CUTOFF_MS: u128 = 2_610_000;
     let now_ms = SystemTime::now()
@@ -144,26 +133,18 @@ async fn stored_cache_point(frontend: &Arc<Instance>, table: &str, minute: i64) 
     output.data.pretty_print().await
 }
 
-/// The range the cache tests query: every point from 20 to 65 minutes, one per
-/// minute, folding one minute of lookback each.
+/// The range a cache test queries: every point from 20 to 65 minutes, folding one
+/// minute of lookback each.
 fn cache_range_query(query: &str) -> PromRangeQuery<'_> {
     PromRangeQuery::new(query, "1200", "3900", "60", "60")
 }
 
-/// The rollup cache serves a repeated range from memory, and re-executes the part
-/// of it that is inside the tail.
+/// A repeated range is served from memory, except the part inside the tail: the
+/// 20..39 minute points are one whole chunk, 40..43 the partial chunk that is never
+/// keyed as a whole one, and 44..65 the tail.
 ///
-/// The cache is read-through, so nothing has to run between the requests: the
-/// first one misses the chunk, executes it and stores it, and the second one is
-/// served from memory. The chunk is twenty steps — twenty minutes at the
-/// one-minute step — and the tail lands at 43:30, so the 20..39 minute points are
-/// one whole cacheable chunk, 40..43 are the partial chunk that may never be
-/// keyed as a whole one, and 44..65 are inside the tail; every request executes
-/// the latter two.
-///
-/// A row written after the fill is what separates the two: the tail re-reads
-/// storage and reports it immediately, while the cached chunk keeps answering what
-/// it read (the staleness `ttl` bounds) instead of executing again.
+/// A row written after the fill separates the two paths: the tail re-reads storage
+/// and reports it, the cached chunk keeps answering what it read.
 #[tokio::test]
 async fn test_rollup_cache_ttl_hit_and_tail_bypass() {
     let instance =
@@ -218,13 +199,9 @@ async fn test_rollup_cache_ttl_hit_and_tail_bypass() {
     assert_eq!(1, cache.entry_count(), "the tail filled nothing");
 }
 
-/// The internal reset drops every entry, so the next request reads storage again,
-/// and `nocache=1` leaves the cache alone.
-///
-/// Both are stated against a moved row. The reset makes the request after it report
-/// the write, and `nocache=1` reports a second write without advancing the hit
-/// count; the request after that still answers from the entry the reset's request
-/// filled, which is what shows `nocache=1` neither served nor replaced anything.
+/// The internal reset drops every entry, so the next request reads storage again;
+/// `nocache=1` reads storage without touching the cache, which the request after it
+/// shows by still answering from the entry the reset's request filled.
 #[tokio::test]
 async fn test_rollup_cache_reset_and_nocache() {
     let instance = standalone_with_rollup_cache().await;

@@ -1,45 +1,16 @@
 # Frontend rollup cache: warm historical range against an uncached base.
 #
-# The cache is a frontend-local, PromQL-range-only cache
-# (src/frontend/src/promql_query_cache.rs). It is read-through — the request that
-# misses executes storage and stores what it read — and it serves a canonical
-# chunk until the chunk reaches `ttl`; nothing probes the source. It refuses
-# expressions outside the `selector`/`rate`/`sum` allowlist
-# (src/query/src/promql/window.rs). This case therefore:
-#
-# - writes historical data in 2024, so every evaluated point is older than the
-#   wall clock and `tail = "0s"` puts no point in the tail;
-# - evaluates a 6h range at a 5m step, 02:00–08:00 inclusive, which is 73
-#   points; a chunk is at least 20 steps wide, so the 5m target plans a 20-step
-#   chunk, 100 minutes, and the canonical bounds put three whole chunks at
-#   03:00–07:55: 60 of the 73 points are cacheable and the 02:00–02:55 head and
-#   the 08:00 point are direct spans;
-# - queries the Prometheus HTTP range API (`kind = "prom_http"`), the path that
-#   marks the output unordered and is therefore the one the cache serves, with
-#   `rate(...)` and a `sum` fold of `rate(...)`, both cacheable;
-# - keeps the bare named selector as a no-regression control: a bare top-level
-#   selector bypasses the cache on the candidate, so that query measures the same
-#   path on both targets and only guards against a slowdown;
-# - configures the cache for the candidate only. The shared `prom_store` renders
-#   no `[promql_rollup_cache]` table at all, so the base frontend keeps the
-#   default (cache disabled) and the case compares "cached candidate" with
-#   "uncached base" instead of a cache against itself.
-#
-# The fill happens on the request path, so there is no warm round and nothing to
-# wait for: the first `warmup` repetition of each query executes and fills, the
-# remaining ones hit, and the measured iterations hit. `ttl` is the cache's whole
-# freshness rule, and an hour is far longer than this run, so no entry ages out
-# between the fill and the measurements. Every measured repetition hits all three
-# chunks, which is why the chunk count does not enter the thresholds: the same 13
-# direct points are executed on both targets either way.
-#
-# `min_candidate_latency_speedup_pct` on the two cached shapes is what keeps this
-# case honest: a candidate whose cache did not take effect (option ignored,
-# expression outside the allowlist, ttl too short to serve the second request)
-# measures the same latency as the base and fails the threshold instead of
-# passing quietly. The selector query and the TQL control carry
-# `max_candidate_latency_regression_pct` instead, because neither is expected to
-# be faster than the base.
+# - A chunk is at least 20 query steps and its bounds are canonical multiples, so
+#   this 6h range at a 5m step plans three 100-minute chunks: 60 of its 73 points
+#   are cacheable and 13 are read directly (02:00-02:55 plus 08:00).
+# - The tail is measured from the wall clock and this data is from 2024, so
+#   `tail = "0s"` puts every point on the cacheable side.
+# - The cache is candidate-only: the base renders no `[promql_rollup_cache]` table
+#   at all and runs the frontend default (disabled), so this compares an uncached
+#   base against a cached candidate.
+# - `min_candidate_latency_speedup_pct` on the two cached shapes is what catches a
+#   cache that silently did not take effect: such a candidate measures base-equal
+#   latency and fails instead of passing quietly.
 
 [case]
 name = "prom_rollup_cache_warm_range"
@@ -85,12 +56,10 @@ max_bytes = "256MB"
 tail = "0s"
 ttl = "1h"
 
-# Control: a bare top-level selector bypasses the cache on the candidate
-# (`windowed_expr_is_bare_selector`), because serving 2048 series x 73 points out
-# of a cached payload measured slower than scanning them. Both targets therefore
-# run the same path, so this query is a no-regression control rather than a
-# speedup query: it catches a cache that slowed the selector down, not one that
-# failed to cache it.
+# Control: a bare top-level selector bypasses the cache
+# (`windowed_expr_is_bare_selector`), because serving 2048 series x 73 points from
+# a cached payload measured slower than scanning them. Both targets run the same
+# path, so it guards against a cache that slowed the selector down.
 [[scenario.queries]]
 name = "prom_range_selector_6h_5m_bypass_control"
 kind = "prom_http"
@@ -139,10 +108,8 @@ iterations = 7
 min_candidate_latency_speedup_pct = 25
 
 # Control: `TQL` never consults the rollup cache, so both targets run the same
-# storage path. It is where an ordinary scan/execution regression shows up, and it
-# protects the speedup thresholds above from being satisfied by a slower base. The
-# gate is 50% rather than 25% only because that path is noisy run to run on a
-# shared runner; it is still tight enough to catch a real scan regression.
+# storage path, where an ordinary scan regression shows up. The gate is 50% rather
+# than 25% only because that path is noisy on a shared runner.
 [[scenario.queries]]
 name = "tql_rate_5m_1h_uncached_control"
 kind = "tql"

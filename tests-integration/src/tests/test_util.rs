@@ -235,16 +235,9 @@ pub(crate) async fn standalone() -> Arc<dyn MockInstance> {
     Arc::new(instance)
 }
 
-/// The rollup cache options an end-to-end test runs with.
-///
-/// The cache is read-through, so nothing has to run for it between requests and
-/// these bounds are the whole configuration. The chunk is stated as twenty minutes
-/// because a chunk is at least twenty steps wide and the tests query at a
-/// one-minute step: twenty minutes is that floor, and stating it keeps the
-/// geometry a test describes independent of it. The ten-minute tail is older than
-/// every fixed point of a historical test range, and the frontend's hour-long ttl
-/// is far longer than a test, so a chunk a request filled is still served by the
-/// next request.
+/// Twenty-minute chunks at the tests' one-minute step, a ten-minute tail older
+/// than every fixed test point, and an hour-long ttl so a filled chunk outlives
+/// the test.
 pub(crate) fn rollup_cache_options() -> PromqlRollupCacheOptions {
     PromqlRollupCacheOptions {
         enable: true,
@@ -270,14 +263,11 @@ pub(crate) async fn standalone_with_rollup_cache_options(
     Arc::new(instance)
 }
 
-/// The HTTP application of `frontend`, wired the way the frontend serves it.
-///
-/// A test reads its answers through this because the HTTP range endpoint is the user
-/// entry that marks its result order irrelevant to the caller
-/// ([`servers::http::prometheus::range_query`] runs the statement as unordered). A
-/// direct `PrometheusHandler::do_query` builds an ordered statement, and an ordered
-/// request keeps its own plan and never reaches the rollup cache, so it cannot show
-/// a hit or a fill.
+/// The HTTP application of `frontend`, with its result order marked irrelevant
+/// ([`servers::http::prometheus::range_query`] runs the statement as unordered),
+/// which is the path the rollup cache serves. A direct
+/// `PrometheusHandler::do_query` builds an ordered statement and never reaches the
+/// cache.
 pub(crate) fn prometheus_http_app(frontend: &Arc<Instance>) -> Router {
     let server = crate::test_util::build_test_prom_server(frontend.clone(), false, None).build();
     server.build(server.make_app()).unwrap()
@@ -322,11 +312,8 @@ impl<'a> PromRangeQuery<'a> {
     }
 }
 
-/// The `(timestamp_ms, value)` points of the PromQL range answer of `app`.
-///
-/// `request` is what a Prometheus client sends; the answer is read out of the JSON
-/// the API returns, so the test states the numbers the user sees rather than the
-/// layout of a batch.
+/// The `(timestamp_ms, value)` points of the PromQL range answer of `app`, read
+/// out of the JSON a Prometheus client sees.
 pub(crate) async fn promql_range_points(
     app: &Router,
     request: &PromRangeQuery<'_>,

@@ -134,11 +134,8 @@ impl GreptimeDbStandaloneBuilder {
         }
     }
 
-    /// Installs the frontend rollup cache with these options.
-    ///
-    /// The cache is disabled unless this is called; the options are the whole
-    /// configuration, so a test states the bounds it needs (the chunk it is cut
-    /// into, the tail it leaves out, and the `ttl` it serves for) here.
+    /// Installs the frontend rollup cache with these options; it is disabled
+    /// unless this is called.
     #[must_use]
     pub fn with_promql_rollup_cache(mut self, options: PromqlRollupCacheOptions) -> Self {
         self.promql_rollup_cache = Some(options);

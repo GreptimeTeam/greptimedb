@@ -286,46 +286,14 @@ float selective controls over a 262144-row direct SST fixture.
 ### Rollup cache case
 
 `tests/perf/query_cases/prom_rollup_cache_warm_range/case.toml` measures the
-frontend rollup cache serving warm historical PromQL ranges. It writes 2048
-series × 720 one-minute samples starting 2024-01-01 through remote-write, then
-evaluates 2024-01-01T02:00Z–08:00Z at a `5m` step through the Prometheus HTTP
-range API with `rate(...)`, `sum by (host) (rate(...))`, and a bare named
-selector. The range is six hours inclusive, so it is 73 points; a chunk is at
-least 20 steps, so the `5m` target plans a 100-minute chunk, and the canonical
-bounds put three whole chunks at 03:00–07:55: 60 of the 73 points are cacheable,
-and the 02:00–02:55 head and the 08:00 point are direct spans. The data is
-historical and `tail = "0s"`, so nothing falls into the tail either.
+frontend rollup cache serving warm historical PromQL ranges against an uncached
+base. The header of that file states the chunk geometry and what each query is
+there for; [Query repetitions and latency thresholds](#query-repetitions-and-latency-thresholds)
+covers how `warmup` fills the cache and how a speedup gate fails a no-op cache.
 
-The cache is configured for the candidate only
-(`candidate_promql_rollup_cache`), so the base runs the same build's uncached
-path. Because the cache fills on the request path, the first `warmup` repetition
-of each query is the fill and the rest, including every measured iteration, hits:
-there is no warm round to wait for, and `ttl = "1h"` is far longer than the run,
-so nothing ages out mid-measurement. Every measured iteration hits all three
-chunks, so the chunk count does not move the thresholds: the 13 direct points are
-executed on both targets either way. The two cached shapes carry
-`min_candidate_latency_speedup_pct` — 10% for `rate`, whose first measurement was
-18.5%, and 25% for the `sum` fold, whose first measurement was 58% — so a
-candidate whose cache did not take effect fails instead of passing with
-base-equal latency.
-
-The bare selector does not exercise the cache: a bare top-level selector bypasses
-it, because serving 2048 series × 73 points from a cached payload measured slower
-than scanning them. It stays in the case as
-`prom_range_selector_6h_5m_bypass_control`, a no-regression control carrying
-`max_candidate_latency_regression_pct = 25`: both targets run the same path, so
-it catches a cache that slowed the selector down, not one that failed to cache
-it. The TQL `rate` control is likewise uncached on both targets and carries
-`max_candidate_latency_regression_pct = 50`, which is loose only because that
-path is noisy run to run.
-
-The case is in the `heavy` group, not in the routine `all` default set: it is a
-feature-presence measurement of a candidate-only capability rather than a
-routine scan-path gate, so it runs on demand. A `heavy` dispatch (the
-`/query-regression heavy` command or manual workflow dispatch with the `heavy`
-token) runs it together with `prom_remote_write_7913` and the high-cardinality
-`promql_constant_tag_concat_ms_*` cases; a routine `/query-regression` run keeps
-the nine default cases.
+The case is in the `heavy` group rather than the routine `all` set: it measures a
+candidate-only feature instead of gating a routine scan path, so it runs on demand
+with `--cases heavy`, or on its own when given its path.
 
 ```bash
 uv run --no-project python .github/scripts/query-regression-run.py \
@@ -335,9 +303,8 @@ uv run --no-project python .github/scripts/query-regression-run.py \
   --work-dir "$WORK_DIR"
 ```
 
-Pass the case path instead of `heavy` to run it alone. The base build may predate
-the `[promql_rollup_cache]` option: the base render never emits it, so such a
-build only ever sees keys it can parse.
+The base build may predate the `[promql_rollup_cache]` option: the base render
+never emits it, so such a build only ever sees keys it can parse.
 
 ## OTLP trace load scenario
 

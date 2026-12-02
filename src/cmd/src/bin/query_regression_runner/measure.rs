@@ -574,10 +574,9 @@ pub(super) fn round_ties_even(value: f64) -> isize {
     }
 }
 
-/// The threshold that requires the candidate to be faster than the base: the
-/// share of the base median latency the candidate has to save. `50` requires a
-/// candidate at least twice as fast, so a case that enables a cache cannot pass
-/// when the cache did not take effect.
+/// The threshold that requires the candidate to be faster: the share of the base
+/// median latency it has to save. A feature case sets it so a feature that did not
+/// take effect fails instead of passing with base-equal latency.
 const MIN_CANDIDATE_LATENCY_SPEEDUP_PCT: &str = "min_candidate_latency_speedup_pct";
 
 fn enforce_thresholds(
