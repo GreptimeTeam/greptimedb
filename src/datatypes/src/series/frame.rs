@@ -2756,9 +2756,8 @@ impl SeriesFrameDecoder {
         })
     }
 
-    /// Reads only the explicit labels of each aggregate-state row.
-    ///
-    /// This validates the declared frame schema and label columns without inspecting time or state.
+    /// Reads only the explicit labels of each aggregate-state row, without inspecting time or
+    /// state. The caller checks the batch schema against the declared frame first.
     pub fn decode_aggregate_state_labels(&self, batch: &RecordBatch) -> Result<Vec<SeriesLabels>> {
         if self.shape.labels != FrameLabelMode::Explicit {
             return invalid_series("aggregate state routing requires explicit labels");
