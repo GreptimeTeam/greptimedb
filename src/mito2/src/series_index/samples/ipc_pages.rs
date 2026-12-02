@@ -34,13 +34,13 @@ use mito_codec::row_converter::sparse::read_prevalidated_series_ids;
 use snafu::ResultExt;
 use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
 
-use super::metadata::{self, Bounds, Group, PageReference};
-use super::{Manifest, MetricSeriesId, codec, invalid, require};
 use crate::cache::columnar::ObjectReader;
 use crate::error::{OpenDalSnafu, Result};
 use crate::metrics::ColumnarReadMetrics;
 use crate::series_index::format::{SamplesBatch, SamplesReadRequest};
 use crate::series_index::identity::ExactSeriesKey;
+use crate::series_index::samples::metadata::{self, Bounds, Group, PageReference};
+use crate::series_index::samples::{Manifest, MetricSeriesId, codec, invalid, require};
 
 pub(super) const PAGE_ROWS: usize = 1024;
 const KEY_BYTES: usize = 64 * 1024;
