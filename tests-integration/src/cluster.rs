@@ -19,6 +19,7 @@ use transport::{ActiveDoGet, build_datanode_clients, create_datanode_client};
 
 use std::collections::{BTreeSet, HashMap};
 use std::env;
+use std::future::Future;
 use std::net::TcpListener;
 use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex};
@@ -76,6 +77,27 @@ use crate::test_util::{
     self, FileDirGuard, StorageType, TestGuard, create_datanode_opts,
     create_tmp_dir_and_datanode_opts,
 };
+
+/// Starts the metadata service, starts each configured datanode against it, then
+/// connects the nodes and starts the frontend. The caller owns the service types,
+/// transport, and lifetime guards used by its distribution.
+pub async fn start_cluster<M, O, N, C, NodeFuture, ClusterFuture>(
+    metadata: impl Future<Output = M>,
+    options: impl IntoIterator<Item = O>,
+    mut start_node: impl FnMut(&M, O) -> NodeFuture,
+    connect: impl FnOnce(M, Vec<N>) -> ClusterFuture,
+) -> C
+where
+    NodeFuture: Future<Output = N>,
+    ClusterFuture: Future<Output = C>,
+{
+    let metadata = metadata.await;
+    let mut nodes = Vec::new();
+    for options in options {
+        nodes.push(start_node(&metadata, options).await);
+    }
+    connect(metadata, nodes).await
+}
 
 pub struct GreptimeDbCluster {
     pub guards: Vec<TestGuard>,
@@ -419,71 +441,81 @@ impl GreptimeDbClusterBuilder {
         test_util::prepare_another_catalog_and_schema_with_kv_backend(self.kv_backend.clone())
             .await;
 
-        let metasrv = meta_srv::mocks::mock_with_plugins(
+        let metadata = meta_srv::mocks::mock_with_plugins(
             opt,
             self.kv_backend.clone(),
             self.meta_selector.clone(),
             Some(datanode_clients.clone()),
             None,
             self.plugins.clone(),
+        );
+        start_cluster(
+            metadata,
+            datanode_options.clone(),
+            |meta, options: DatanodeOptions| {
+                let meta = meta.clone();
+                async move {
+                    let id = options.node_id.unwrap();
+                    (id, self.create_datanode(options, meta).await)
+                }
+            },
+            move |metasrv: MockInfo, nodes| async move {
+                let datanode_instances = nodes.into_iter().collect();
+                let network_do_get = Arc::new(Mutex::new(ActiveDoGet::default()));
+                let datanode_rpc_stats = if self.real_datanode_grpc_addr {
+                    datanode_options
+                        .iter()
+                        .map(|opts| {
+                            (
+                                opts.node_id.unwrap(),
+                                Arc::new(DatanodeRpcStats::with_active(network_do_get.clone())),
+                            )
+                        })
+                        .collect::<HashMap<_, _>>()
+                } else {
+                    HashMap::new()
+                };
+
+                build_datanode_clients(
+                    datanode_clients.clone(),
+                    &datanode_instances,
+                    &datanode_options,
+                    &datanode_rpc_stats,
+                )
+                .await;
+
+                self.wait_datanodes_alive(metasrv.metasrv.meta_peer_client(), datanodes)
+                    .await;
+
+                // Metasrv keeps its duplex clients; the frontend gets an empty cache so its misses
+                // construct TCP clients using the addresses registered by the datanodes.
+                let frontend_clients =
+                    if self.real_datanode_grpc_addr && self.frontend_real_datanode_grpc {
+                        Arc::new(NodeClients::new(channel_config))
+                    } else {
+                        datanode_clients.clone()
+                    };
+                let mut frontend = self
+                    .build_frontend(metasrv.clone(), frontend_clients, start_frontend_servers)
+                    .await;
+
+                frontend.start().await.unwrap();
+
+                GreptimeDbCluster {
+                    datanode_options,
+                    guards,
+                    datanode_instances,
+                    datanode_rpc_stats,
+                    network_do_get,
+                    kv_backend: self.kv_backend.clone(),
+                    metasrv: metasrv.metasrv.clone(),
+                    metasrv_connection: metasrv,
+                    datanode_clients,
+                    frontend: Arc::new(frontend),
+                }
+            },
         )
-        .await;
-
-        let datanode_instances = self
-            .build_datanodes_with_options(&metasrv, &datanode_options)
-            .await;
-
-        let network_do_get = Arc::new(Mutex::new(ActiveDoGet::default()));
-        let datanode_rpc_stats = if self.real_datanode_grpc_addr {
-            datanode_options
-                .iter()
-                .map(|opts| {
-                    (
-                        opts.node_id.unwrap(),
-                        Arc::new(DatanodeRpcStats::with_active(network_do_get.clone())),
-                    )
-                })
-                .collect::<HashMap<_, _>>()
-        } else {
-            HashMap::new()
-        };
-
-        build_datanode_clients(
-            datanode_clients.clone(),
-            &datanode_instances,
-            &datanode_options,
-            &datanode_rpc_stats,
-        )
-        .await;
-
-        self.wait_datanodes_alive(metasrv.metasrv.meta_peer_client(), datanodes)
-            .await;
-
-        // Metasrv keeps its duplex clients; the frontend gets an empty cache so its misses
-        // construct TCP clients using the addresses registered by the datanodes.
-        let frontend_clients = if self.real_datanode_grpc_addr && self.frontend_real_datanode_grpc {
-            Arc::new(NodeClients::new(channel_config))
-        } else {
-            datanode_clients.clone()
-        };
-        let mut frontend = self
-            .build_frontend(metasrv.clone(), frontend_clients, start_frontend_servers)
-            .await;
-
-        frontend.start().await.unwrap();
-
-        GreptimeDbCluster {
-            datanode_options,
-            guards,
-            datanode_instances,
-            datanode_rpc_stats,
-            network_do_get,
-            kv_backend: self.kv_backend.clone(),
-            metasrv: metasrv.metasrv.clone(),
-            metasrv_connection: metasrv,
-            datanode_clients,
-            frontend: Arc::new(frontend),
-        }
+        .await
     }
 
     /// Creates a fresh plugin registry for each datanode start, including restarts.
@@ -612,22 +644,6 @@ impl GreptimeDbClusterBuilder {
         let localhost = "127.0.0.1";
         let port = self.choose_random_unused_port(24000..=34000, 20, localhost);
         format!("{}:{}", localhost, port)
-    }
-
-    async fn build_datanodes_with_options(
-        &self,
-        metasrv: &MockInfo,
-        options: &[DatanodeOptions],
-    ) -> HashMap<DatanodeId, Datanode> {
-        let mut instances = HashMap::with_capacity(options.len());
-
-        for opts in options {
-            let datanode = self.create_datanode(opts.clone(), metasrv.clone()).await;
-            let datanode_id = opts.node_id.unwrap();
-            instances.insert(datanode_id, datanode);
-        }
-
-        instances
     }
 
     async fn wait_datanodes_alive(
