@@ -704,7 +704,12 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     ) -> Result<Arc<MitoRegion>> {
         let region_id = region.region_id;
         let installed = region.manifest_ctx.manifest_version().await;
-        ensure!(installed <= version, error::RegionBusySnafu { region_id });
+        if installed > version {
+            warn!(
+                "Region {region_id} has manifest version {installed}, past the version {version} its takeover began from, refusing to take it over"
+            );
+            return error::RegionBusySnafu { region_id }.fail();
+        }
         if installed == version && region.version().memtables.is_empty() {
             return Ok(region);
         }

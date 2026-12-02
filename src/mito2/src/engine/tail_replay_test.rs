@@ -3240,7 +3240,14 @@ impl TestRegion {
 | 7     | 7.0     | 1970-01-01T00:00:07 |
 | 8     | 8.0     | 1970-01-01T00:00:08 |
 +-------+---------+---------------------+";
-        assert_eq!(expected, batches.pretty_print().unwrap());
+        // A scan does not order its output, so the lines are compared as a multiset.
+        let sorted_lines = |table: &str| {
+            let mut lines = table.lines().map(str::to_string).collect::<Vec<_>>();
+            lines.sort_unstable();
+            lines
+        };
+        let scanned = batches.pretty_print().unwrap();
+        assert_eq!(sorted_lines(expected), sorted_lines(&scanned));
     }
 }
 
