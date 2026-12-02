@@ -116,7 +116,7 @@ impl Event for ProcedureEvent {
             | ProcedureState::PrepareRollback { error }
             | ProcedureState::RollingBack { error }
             | ProcedureState::Retrying { error }
-            | ProcedureState::Poisoned { error, .. } => format!("{error:?}"),
+            | ProcedureState::Poisoned { error, .. } => bounded_error_message(format!("{error:?}")),
             _ => String::new(),
         };
         let trigger = serde_json::to_value(&self.trigger).context(SerializeEventSnafu)?;
@@ -148,6 +148,28 @@ impl Event for ProcedureEvent {
     fn as_any(&self) -> &dyn Any {
         self
     }
+}
+
+/// The most bytes of a procedure's error that each row of its event keeps.
+///
+/// An event has one row per affected table and every row carries the error, so
+/// a large error on a procedure that touches many tables is copied many times.
+const MAX_ERROR_MESSAGE_BYTES: usize = 4096;
+
+/// Truncates `error` to [`MAX_ERROR_MESSAGE_BYTES`] on a character boundary and
+/// notes how long the full message was.
+fn bounded_error_message(mut error: String) -> String {
+    if error.len() <= MAX_ERROR_MESSAGE_BYTES {
+        return error;
+    }
+    let total = error.len();
+    let mut end = MAX_ERROR_MESSAGE_BYTES;
+    while !error.is_char_boundary(end) {
+        end -= 1;
+    }
+    error.truncate(end);
+    error.push_str(&format!("... (truncated, {total} bytes in total)"));
+    error
 }
 
 #[cfg(test)]
@@ -280,6 +302,59 @@ mod tests {
         assert_eq!(
             procedure_event_extra_rows[0].values[3],
             jsonb_value(&json!({"type": "Failed"}))
+        );
+    }
+
+    #[test]
+    fn procedure_event_extra_rows_bound_a_large_error() {
+        let error = Arc::new(
+            crate::error::LoaderConflictSnafu {
+                name: "x".repeat(super::MAX_ERROR_MESSAGE_BYTES * 10),
+            }
+            .build(),
+        );
+        let full = format!("{error:?}");
+        let procedure_event = ProcedureEvent::new(
+            ProcedureId::parse_str("00000000-0000-0000-0000-000000000001").unwrap(),
+            Box::new(TestEvent {}),
+            ProcedureState::failed(error),
+            EventTrigger::Failed,
+        );
+
+        let rows = procedure_event.extra_rows().unwrap();
+
+        assert_eq!(rows.len(), 3);
+        let expected = format!(
+            "{}... (truncated, {} bytes in total)",
+            &full[..super::MAX_ERROR_MESSAGE_BYTES],
+            full.len()
+        );
+        for row in &rows {
+            assert_eq!(
+                row.values[2],
+                ValueData::StringValue(expected.clone()).into()
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_error_message_cuts_on_a_character_boundary() {
+        let short = "short error".to_string();
+        assert_eq!(super::bounded_error_message(short.clone()), short);
+
+        let exact = "x".repeat(super::MAX_ERROR_MESSAGE_BYTES);
+        assert_eq!(super::bounded_error_message(exact.clone()), exact);
+
+        // The limit falls inside the last character, which takes three bytes.
+        let message = format!("{}€", "x".repeat(super::MAX_ERROR_MESSAGE_BYTES - 1));
+        let bounded = super::bounded_error_message(message.clone());
+        assert_eq!(
+            bounded,
+            format!(
+                "{}... (truncated, {} bytes in total)",
+                "x".repeat(super::MAX_ERROR_MESSAGE_BYTES - 1),
+                message.len()
+            )
         );
     }
 
