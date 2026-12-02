@@ -100,7 +100,7 @@ impl SamplesBatch {
         }
     }
 
-    #[cfg(any(test, feature = "test"))]
+    #[cfg(test)]
     pub(crate) fn key(&self) -> &ExactSeriesKey {
         match self {
             Self::Series { key, .. } => key,
