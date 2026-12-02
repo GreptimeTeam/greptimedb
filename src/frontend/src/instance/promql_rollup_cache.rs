@@ -70,9 +70,9 @@ use common_query::promql_annotations::{PromqlAnnotationCollector, promql_annotat
 use common_recordbatch::{RecordBatch, RecordBatches};
 use datafusion::logical_expr::LogicalPlan;
 use datatypes::schema::{Schema, SchemaRef};
-use promql::extension_plan::{FusedSeries, RawSeriesSource};
 use promql_parser::parser::EvalStmt;
 use query::parser::{PromQuery, QueryStatement};
+use query::promql::planner::plan_is_native;
 use query::promql::window::{WindowGrid, windowed_eval_stmt, windowed_source_table};
 use servers::error::{self as server_error, ExecuteQuerySnafu, UnexpectedResultSnafu};
 use session::context::{QueryContextRef, REMOTE_QUERY_ID_EXTENSION_KEY, generate_remote_query_id};
@@ -306,20 +306,8 @@ impl Instance {
 ///
 /// Both routes evaluate the same expression on the same grid but build different
 /// plans and different row layouts, so a chunk of one must never answer the other.
-/// The native route is the one that builds a [`FusedSeries`] node; the legacy route
-/// never does, so its absence is what makes a plan the legacy one.
 fn plan_route(plan: &LogicalPlan) -> QueryRoute {
-    fn is_native(plan: &LogicalPlan) -> bool {
-        if let LogicalPlan::Extension(extension) = plan {
-            let name = extension.node.name();
-            if name == FusedSeries::name() || name == RawSeriesSource::name() {
-                return true;
-            }
-        }
-        plan.inputs().into_iter().any(is_native)
-    }
-
-    if is_native(plan) {
+    if plan_is_native(plan) {
         QueryRoute::Native
     } else {
         QueryRoute::Legacy

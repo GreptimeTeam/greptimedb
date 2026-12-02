@@ -17,7 +17,9 @@ mod function_plans;
 mod island;
 mod matching_filters;
 pub(crate) mod native;
-pub use native::{NATIVE_PROMQL_EXTENSION_KEY, discovers_metric_name, native_promql_resolved};
+pub use native::{
+    NATIVE_PROMQL_EXTENSION_KEY, discovers_metric_name, native_promql_resolved, plan_is_native,
+};
 
 mod set_operator;
 
