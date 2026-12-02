@@ -251,15 +251,16 @@ impl RegionWatermarkSample {
                         _ => None,
                     };
                     // Two statements that named different file sets saw different file lists, so
-                    // neither set is the one the slice was read under.
+                    // neither set is the one the slice was read under. A statement that names no
+                    // set says the file list is unknown, not that it has nothing to add, so the
+                    // merged answer is unknown too - and stays unknown, however many statements
+                    // follow.
                     merged.visible_foreign_file_creators = match (
-                        &merged.visible_foreign_file_creators,
+                        merged.visible_foreign_file_creators.take(),
                         entry.visible_foreign_file_creators,
                     ) {
-                        (Some(current), Some(incoming)) if *current == incoming => Some(incoming),
-                        (Some(_), Some(_)) => None,
-                        (Some(current), None) => Some(current.clone()),
-                        (None, incoming) => incoming,
+                        (Some(current), Some(incoming)) if current == incoming => Some(current),
+                        _ => None,
                     };
                 }
                 Entry::Vacant(vacant) => {

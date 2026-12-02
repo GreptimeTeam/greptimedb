@@ -102,6 +102,9 @@ pub enum ScanVisibleFileCreators {
     /// The query's scans saw two different sets, so the query states none: either set would leave
     /// out files another scan held.
     Conflicting,
+    /// A scan could not state the files it saw visible, so the query states none: a set would
+    /// claim an answer the scans never gave.
+    Unknown,
 }
 
 #[derive(Debug, Builder, Clone)]
@@ -824,18 +827,32 @@ impl QueryContext {
     }
 
     /// Records the creators of the files a scan of `region_id` saw visible when it opened the
-    /// region. `creators` is sorted and deduplicated and must not contain the region itself.
+    /// region, or that a scan could not state them. `Some(creators)` is sorted and deduplicated
+    /// and must not contain the region itself; `None` states that the scan could not say which
+    /// files were visible, which is not the same as naming an empty set.
     ///
     /// A region's first statement stands. A later scan that saw another set marks it
-    /// [`ScanVisibleFileCreators::Conflicting`]: the query then states none, because a set that
-    /// omits files another scan held would hide the regions those files' rows come from.
-    pub fn bind_scan_visible_file_creators(&self, region_id: u64, creators: Vec<u64>) {
-        let stated = ScanVisibleFileCreators::Stated(creators);
+    /// [`ScanVisibleFileCreators::Conflicting`], and one that could not state a set marks it
+    /// [`ScanVisibleFileCreators::Unknown`]: the query then states none, because a set that omits
+    /// files another scan held - or one written off a file list no scan could state - would hide
+    /// the regions those files' rows come from. Neither degrades back to a set.
+    pub fn bind_scan_visible_file_creators(&self, region_id: u64, creators: Option<Vec<u64>>) {
+        let stated = match creators {
+            Some(creators) => ScanVisibleFileCreators::Stated(creators),
+            None => ScanVisibleFileCreators::Unknown,
+        };
         let mut sets = self.scan_visible_file_creators.write().unwrap();
         match sets.get(&region_id) {
             Some(existing) if *existing == stated => {}
+            Some(ScanVisibleFileCreators::Unknown) => {}
             Some(_) => {
-                sets.insert(region_id, ScanVisibleFileCreators::Conflicting);
+                // A differing set is a conflict; a scan that could not state a set leaves the
+                // query unable to state one at all.
+                let merged = match stated {
+                    ScanVisibleFileCreators::Unknown => ScanVisibleFileCreators::Unknown,
+                    _ => ScanVisibleFileCreators::Conflicting,
+                };
+                sets.insert(region_id, merged);
             }
             None => {
                 sets.insert(region_id, stated);

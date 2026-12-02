@@ -1986,6 +1986,65 @@ fn test_region_watermark_sample_degrades_differing_file_creator_sets_to_unknown(
     );
 }
 
+#[test]
+fn test_region_watermark_sample_latches_an_unstated_file_creator_list() {
+    // A statement that names no set says the file list is unknown, not that it has nothing to
+    // add: neither the set stated before it nor one stated after it is the list this slice was
+    // read under.
+    for file_lists in [
+        vec![Some(vec![7_u64]), None],
+        vec![None, Some(vec![7_u64])],
+        vec![Some(vec![7_u64]), Some(vec![8_u64]), Some(vec![7_u64])],
+    ] {
+        let sample = RegionWatermarkSample::new(
+            BTreeSet::from([1_u64]),
+            file_lists
+                .into_iter()
+                .map(|visible_foreign_file_creators| RegionWatermarkEntry {
+                    region_id: 1,
+                    partition_expr: None,
+                    watermark: Some(5),
+                    visible_foreign_file_creators,
+                }),
+        );
+
+        assert_eq!(
+            sample.slices(),
+            &[RegionWatermarkEntry {
+                region_id: 1,
+                partition_expr: None,
+                watermark: Some(5),
+                visible_foreign_file_creators: None,
+            }]
+        );
+    }
+}
+
+#[test]
+fn test_region_watermark_sample_keeps_an_agreed_file_creator_list() {
+    let sample = RegionWatermarkSample::new(
+        BTreeSet::from([1_u64]),
+        [Some(vec![7_u64]), Some(vec![7_u64])]
+            .into_iter()
+            .map(|visible_foreign_file_creators| RegionWatermarkEntry {
+                region_id: 1,
+                partition_expr: None,
+                watermark: Some(5),
+                visible_foreign_file_creators,
+            }),
+    );
+
+    assert_eq!(
+        sample.slices(),
+        &[RegionWatermarkEntry {
+            region_id: 1,
+            partition_expr: None,
+            watermark: Some(5),
+            visible_foreign_file_creators: Some(vec![7]),
+        }]
+    );
+}
+
 fn output_with_region_watermarks(
     watermarks: impl IntoIterator<Item = (u64, Option<u64>)>,
 ) -> OutputWithMetrics {

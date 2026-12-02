@@ -203,9 +203,11 @@ impl TableProvider for DummyTableProvider {
             // region's file carries that region's row numbers, so a caller that has to bound the
             // rows of this region needs to know whose numbers its files may hold. Independent of
             // `snapshot_on_scan`: a read at a bound the caller supplied still saw a file list.
+            // A scan that stated an identity but no file list stated no answer, which is bound
+            // too: an unknown file list must not leave an earlier scan's set standing.
             if let Some(creators) = scanner
                 .snapshot_identity()
-                .and_then(|identity| identity.visible_foreign_file_creators)
+                .map(|identity| identity.visible_foreign_file_creators)
             {
                 query_ctx.bind_scan_visible_file_creators(self.region_id.as_u64(), creators);
             }

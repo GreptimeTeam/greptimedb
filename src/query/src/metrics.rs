@@ -64,27 +64,35 @@ type WatermarkKey = (u64, Option<String>);
 struct MergedWatermarkSlice {
     /// Proof state of the slice's bound; `None` until a report states one.
     proof: Option<MergeState>,
-    /// The creators of the files the region had visible when it opened the slice, or `None` when
-    /// no report stated them or two reports stated different sets (then the merged answer is
-    /// unknown, never one of them).
+    /// Whether a report stated the visible file list at all, i.e. whether
+    /// [`Self::visible_foreign_file_creators`] is a statement rather than "nothing reported yet".
+    visible_foreign_file_creators_reported: bool,
+    /// The creators of the files the region had visible when it opened the slice. `None` is
+    /// unknown: no report stated the list yet, or a report stated that it could not state one, or
+    /// two reports stated different sets. Unknown never degrades to a set again.
     visible_foreign_file_creators: Option<Vec<u64>>,
 }
 
 impl MergedWatermarkSlice {
     /// Merges one statement about the creators visible at open.
     ///
-    /// A report that states nothing adds no information, so it leaves a stated set in place. Two
-    /// reports that state different sets describe file lists that were not the same, so the
-    /// merged answer is unknown rather than either set.
+    /// The first report initializes the merged statement, naming a set or stating that the answer
+    /// is unknown. After that, the merged answer is a set only while both sides state the same
+    /// one: a report that names no set says the file list is unknown, not that it has nothing to
+    /// add, and two different sets describe file lists that were not the same. Either way the
+    /// answer is unknown, and it stays unknown however many reports follow - a caller that must
+    /// not count a row above its creator's proved watermark reads an unknown answer as "could
+    /// have been visible".
     fn merge_visible_foreign_file_creators(&mut self, incoming: Option<Vec<u64>>) {
-        let Some(incoming) = incoming else {
+        if !std::mem::replace(&mut self.visible_foreign_file_creators_reported, true) {
+            self.visible_foreign_file_creators = incoming;
             return;
-        };
-        match &self.visible_foreign_file_creators {
-            None => self.visible_foreign_file_creators = Some(incoming),
-            Some(current) if *current == incoming => {}
-            Some(_) => self.visible_foreign_file_creators = None,
         }
+        self.visible_foreign_file_creators =
+            match (self.visible_foreign_file_creators.take(), incoming) {
+                (Some(current), Some(incoming)) if current == incoming => Some(current),
+                _ => None,
+            };
     }
 }
 
@@ -786,37 +794,77 @@ mod tests {
         assert!(metrics.observed_slices.is_empty());
     }
 
-    #[test]
-    fn merge_region_watermark_entries_keeps_a_stated_file_list() {
+    fn merge_region_watermark_entries_file_lists(
+        file_lists: impl IntoIterator<Item = Option<Vec<u64>>>,
+    ) -> Vec<RegionWatermarkEntry> {
         let mut merged = BTreeMap::new();
         merge_region_watermark_entries(
             &mut merged,
-            [RegionWatermarkEntry {
+            file_lists
+                .into_iter()
+                .map(|visible_foreign_file_creators| RegionWatermarkEntry {
+                    region_id: 1,
+                    partition_expr: None,
+                    watermark: Some(5),
+                    visible_foreign_file_creators,
+                }),
+        );
+        finalize_region_watermarks(merged)
+    }
+
+    #[test]
+    fn merge_region_watermark_entries_latches_an_unstated_file_list_to_unknown() {
+        // A branch that cannot state which files the region held makes the merged answer unknown:
+        // the set the other branch named does not describe what this one read.
+        assert_eq!(
+            merge_region_watermark_entries_file_lists([Some(vec![7]), None]),
+            vec![RegionWatermarkEntry {
+                region_id: 1,
+                partition_expr: None,
+                watermark: Some(5),
+                visible_foreign_file_creators: None,
+            }]
+        );
+        // Unknown first is unknown last: a later set never turns it into an answer.
+        assert_eq!(
+            merge_region_watermark_entries_file_lists([None, Some(vec![7])]),
+            vec![RegionWatermarkEntry {
+                region_id: 1,
+                partition_expr: None,
+                watermark: Some(5),
+                visible_foreign_file_creators: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn merge_region_watermark_entries_keeps_an_agreed_file_list() {
+        assert_eq!(
+            merge_region_watermark_entries_file_lists([Some(vec![7]), Some(vec![7])]),
+            vec![RegionWatermarkEntry {
                 region_id: 1,
                 partition_expr: None,
                 watermark: Some(5),
                 visible_foreign_file_creators: Some(vec![7]),
-            }],
+            }]
         );
-        // A branch that states no file list is not evidence of an empty one, so it leaves the
-        // stated set in place.
-        merge_region_watermark_entries(
-            &mut merged,
-            [RegionWatermarkEntry {
-                region_id: 1,
-                partition_expr: None,
-                watermark: None,
-                visible_foreign_file_creators: None,
-            }],
-        );
+    }
 
+    #[test]
+    fn merge_region_watermark_entries_does_not_resurrect_a_conflicted_file_list() {
+        // The disagreement leaves the answer unknown, and a third report that repeats the first
+        // set does not make it an answer again.
         assert_eq!(
-            finalize_region_watermarks(merged),
+            merge_region_watermark_entries_file_lists([
+                Some(vec![7]),
+                Some(vec![8]),
+                Some(vec![7])
+            ]),
             vec![RegionWatermarkEntry {
                 region_id: 1,
                 partition_expr: None,
-                watermark: None,
-                visible_foreign_file_creators: Some(vec![7]),
+                watermark: Some(5),
+                visible_foreign_file_creators: None,
             }]
         );
     }
