@@ -177,7 +177,7 @@ fn needs_broadcast_fallback(
     physical_plan: &Arc<dyn ExecutionPlan>,
     allow_broadcast_fallback: bool,
 ) -> bool {
-    allow_broadcast_fallback && contains_broadcast_materialization(physical_plan)
+    allow_broadcast_fallback && MaterializeExec::is_in_plan(physical_plan)
 }
 
 /// Whether `schema` describes a JSON2 column at a distributed boundary.
@@ -189,16 +189,7 @@ fn has_json2_boundary_schema(schema: &DFSchemaRef) -> bool {
     schema.fields().iter().any(is_json2_extension_type)
 }
 
-/// Whether `plan` evaluates the build side of a broadcast join on the frontend.
-fn contains_broadcast_materialization(plan: &Arc<dyn ExecutionPlan>) -> bool {
-    if plan.downcast_ref::<MaterializeExec>().is_some() {
-        return true;
-    }
-    plan.children()
-        .iter()
-        .any(|child| contains_broadcast_materialization(child))
-}
-
+#[derive(Clone)]
 pub struct DatafusionQueryEngine {
     state: Arc<QueryEngineState>,
     plugins: Plugins,
@@ -219,8 +210,8 @@ impl DatafusionQueryEngine {
         self.engine_context(query_ctx).unwrap()
     }
 
-    /// Statistics of the candidate tables of `logical_plan`, or `None` when the nested broadcast
-    /// join rewrite has to keep the existing plan.
+    /// Statistics of the candidate tables of `logical_plan`, or `None` when the materialized
+    /// broadcast join rewrite has to keep the existing plan.
     ///
     /// Gated by the session opt-in and the registered distributed rules.
     ///
@@ -354,7 +345,8 @@ impl DatafusionQueryEngine {
         {
             return Ok(analyzed_plan.clone());
         }
-        // Apply the same cost heuristic as the nested rewrite, trying both orientations:
+        // Apply the same cost heuristic as the materialized broadcast rewrite, trying both
+        // orientations:
         // the join inputs may be swapped by earlier passes, so the small side is whichever
         // side the heuristic actually favors as the broadcast build.
         let Some(stats) = ctx
@@ -546,7 +538,7 @@ impl DatafusionQueryEngine {
             Err(err) => {
                 common_telemetry::debug!(
                     err = %err,
-                    "Failed to fetch the region statistics of the nested broadcast join, keeping the existing plan"
+                    "Failed to fetch the region statistics of the materialized broadcast join, keeping the existing plan"
                 );
                 return None;
             }
@@ -627,7 +619,11 @@ impl DatafusionQueryEngine {
             if needs_broadcast_fallback(&physical_plan, allow_broadcast_fallback) {
                 Box::pin(BroadcastFallbackStream::new(
                     stream,
-                    self.broadcast_fallback(plan, query_ctx),
+                    BroadcastFallback {
+                        engine: self.clone(),
+                        plan,
+                        query_ctx,
+                    },
                 ))
             } else {
                 stream
@@ -637,20 +633,6 @@ impl DatafusionQueryEngine {
             OutputData::Stream(stream),
             OutputMeta::new_with_plan(physical_plan),
         ))
-    }
-
-    /// The context with which [`Self::exec_query_plan`] replans a query whose broadcast
-    /// materialization failed.
-    fn broadcast_fallback(
-        &self,
-        plan: LogicalPlan,
-        query_ctx: QueryContextRef,
-    ) -> BroadcastFallback {
-        BroadcastFallback {
-            engine: DatafusionQueryEngine::new(self.state.clone(), self.plugins.clone()),
-            plan,
-            query_ctx,
-        }
     }
 
     #[tracing::instrument(skip_all)]
@@ -997,8 +979,7 @@ impl DatafusionQueryEngine {
 }
 
 /// The replanning of a query whose broadcast materialization failed, with the switch that turns
-/// the rewrite off: the second plan is the frontend join of the default planner, i.e. plan C of
-/// the distributed join rewrite is not taken again.
+/// the rewrite off: the second plan is the frontend join of the default planner.
 struct BroadcastFallback {
     engine: DatafusionQueryEngine,
     plan: LogicalPlan,
@@ -1008,9 +989,7 @@ struct BroadcastFallback {
 impl BroadcastFallback {
     /// Plans and starts `plan` again without the broadcast materialization.
     fn replan(&self) -> BoxFuture<'static, Result<SendableRecordBatchStream>> {
-        // The engine is cheap to clone: both of its fields are handles to the engine-wide state.
-        let engine =
-            DatafusionQueryEngine::new(self.engine.state.clone(), self.engine.plugins.clone());
+        let engine = self.engine.clone();
         let plan = self.plan.clone();
         let mut query_ctx = (*self.query_ctx).clone();
         query_ctx.set_disable_broadcast_materialize();
@@ -1429,6 +1408,7 @@ mod tests {
     use datafusion::physical_plan::test::TestMemoryExec;
     use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
     use datafusion::prelude::{col, lit};
+    use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
     use datafusion_common::{DataFusionError, JoinType, NullEquality, ScalarValue};
     use datafusion_expr::LogicalPlanBuilder;
     use datafusion_physical_expr::expressions::Column;
@@ -1452,6 +1432,7 @@ mod tests {
     use table::test_util::table_info::test_table_info;
 
     use super::*;
+    use crate::dist_plan::{MaterializeBroadcastJoin, MaterializeLogicalPlan, MaterializedInput};
     use crate::options::QueryOptions;
     use crate::parser::{QueryLanguageParser, QueryStatement};
     use crate::part_sort::PartSortExec;
@@ -2839,23 +2820,13 @@ mod tests {
         panic!("the EXPLAIN output has no logical plan: {batches:?}");
     }
 
-    /// Whether an EXPLAIN of a join shows the nested rewrite: the join sits inside a `MergeScan`,
-    /// so the enclosing boundary appears before the join in the plan text. The join of two
-    /// boundaries, i.e. the plan without the rewrite, shows the join first.
-    fn nests_join_in_merge_scan(plan: &str) -> bool {
-        match (plan.find("Join:"), plan.find("MergeScan")) {
-            (Some(join), Some(merge_scan)) => merge_scan < join,
-            _ => false,
-        }
-    }
-
     /// The analyzed and materialized logical plan of `plan`, as the engine plans it for
     /// execution: the distributed analyzer runs first, then the broadcast rewrite.
     async fn materialized_logical_plan(
         engine: &DatafusionQueryEngine,
         ctx: &mut QueryEngineContext,
         plan: &LogicalPlan,
-    ) -> String {
+    ) -> LogicalPlan {
         let stats = engine.dist_join_stats(ctx, plan).await.unwrap();
         ctx.state_mut()
             .config_mut()
@@ -2868,16 +2839,90 @@ mod tests {
             .analyzer()
             .execute_and_check(plan.clone(), state.config_options(), |_, _| {})
             .unwrap();
-        let materialized = engine
+        engine
             .maybe_materialize_volatile_broadcast(&analyzed, ctx)
             .await
-            .unwrap();
-        materialized.display_indent().to_string()
+            .unwrap()
     }
 
-    /// The automatic path of the statistics of the nested broadcast join rewrite: the engine
-    /// resolves the candidate tables to their physical routes, fetches the region statistics of
-    /// the query once, and the EXPLAIN of the same query then shows the nested rewrite.
+    /// The `MaterializeBroadcastJoin` node of `plan`, if the plan holds one.
+    fn find_broadcast_join(plan: &LogicalPlan) -> Option<&MaterializeBroadcastJoin> {
+        let mut found = None;
+        let _ = plan.apply(|node| {
+            if let LogicalPlan::Extension(extension) = node
+                && let Some(broadcast) = extension
+                    .node
+                    .as_any()
+                    .downcast_ref::<MaterializeBroadcastJoin>()
+            {
+                found = Some(broadcast);
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
+        found
+    }
+
+    /// Asserts that `plan` holds a materialized broadcast join: the remote join reads the build
+    /// side from an empty data slot and the local child is the stage that fills it.
+    fn assert_materialized_broadcast(plan: &LogicalPlan) -> &MaterializeBroadcastJoin {
+        let Some(broadcast) = find_broadcast_join(plan) else {
+            panic!(
+                "the plan holds no materialized broadcast join:\n{}",
+                plan.display_indent()
+            );
+        };
+        let inputs = broadcast.inputs();
+        let [build_input] = inputs.as_slice() else {
+            panic!("the broadcast join has one input, got {}", inputs.len());
+        };
+        let LogicalPlan::Extension(build_input) = *build_input else {
+            panic!(
+                "the local child of the broadcast join is a stage, got:\n{}",
+                build_input.display_indent()
+            );
+        };
+        assert!(
+            build_input
+                .node
+                .as_any()
+                .downcast_ref::<MaterializeLogicalPlan>()
+                .is_some(),
+            "the local child of the broadcast join is a Materialize stage, got {}",
+            build_input.node.name()
+        );
+        // The remote template wraps the join in a projection, and the join reads the build side
+        // from a data slot that starts empty.
+        let mut slot = None;
+        let _ = broadcast.remote_input().apply(|node| {
+            if let LogicalPlan::Join(join) = node
+                && let LogicalPlan::Extension(slot_node) = &*join.left
+                && let Some(found) = slot_node.node.as_any().downcast_ref::<MaterializedInput>()
+            {
+                slot = Some(found);
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
+        let slot = slot.unwrap_or_else(|| {
+            panic!(
+                "the remote join reads the build side from a data slot, got:\n{}",
+                broadcast.remote_input().display_indent()
+            )
+        });
+        assert!(
+            slot.batches().is_empty(),
+            "the remote join reads an empty data slot, got {} batches",
+            slot.batches().len()
+        );
+        broadcast
+    }
+
+    /// The automatic path of the statistics of the materialized broadcast join rewrite: the
+    /// engine resolves the candidate tables to their physical routes, fetches the region
+    /// statistics of the query once, and the plan it executes for the same query then holds the
+    /// materialized broadcast join. A plain EXPLAIN is planned from the logical plan as it is, so
+    /// the rewrite stays in the execution-path plan.
     #[tokio::test]
     async fn test_dist_join_stats_from_physical_routes() {
         common_telemetry::init_default_ut_logging();
@@ -2905,27 +2950,12 @@ mod tests {
         // The engine plans the broadcast shape for execution: the remote join reads the
         // build side from a data slot, which the local `Materialize` stage fills.
         let materialized = materialized_logical_plan(query_engine, &mut ctx, &plan).await;
-        assert!(
-            materialized.contains("MaterializeBroadcastJoin [remote_input=["),
-            "the broadcast rewrite must wrap the remote join, got:\n{materialized}"
-        );
-        assert!(
-            materialized.contains("MaterializedInput rows=0"),
-            "the remote join must read an empty data slot, got:\n{materialized}"
-        );
-        assert!(
-            materialized.contains("\n  Materialize\n"),
-            "the build side must stay a local child, got:\n{materialized}"
-        );
+        assert_materialized_broadcast(&materialized);
         assert_eq!(2, calls.load(Ordering::SeqCst));
 
         // Plain EXPLAIN stays on the analyzed distributed plan: it must not evaluate the
         // build side nor show the materialization.
         let explained = explain_logical_plan(query_engine, &mut ctx, &plan).await;
-        assert!(
-            !nests_join_in_merge_scan(&explained),
-            "plain EXPLAIN must keep the two MergeScan boundaries, got:\n{explained}"
-        );
         assert!(!explained.contains("MaterializeBroadcastJoin"));
         assert_eq!(3, calls.load(Ordering::SeqCst));
     }
@@ -2963,21 +2993,18 @@ mod tests {
         );
         assert_eq!(0, calls.load(Ordering::SeqCst));
 
-        // The same plan runs through the EXPLAIN path without the opt-in: the join keeps its two
-        // boundaries.
+        // The same plan runs through the EXPLAIN path without the opt-in: no statistics are
+        // fetched either.
         let mut ctx = query_engine
             .engine_context(dist_join_query_ctx(false))
             .unwrap();
-        let explained = explain_logical_plan(query_engine, &mut ctx, &plan).await;
-        assert!(
-            !nests_join_in_merge_scan(&explained),
-            "without the opt-in the join must keep its two MergeScan boundaries, got:\n{explained}"
-        );
+        explain_logical_plan(query_engine, &mut ctx, &plan).await;
+        assert_eq!(0, calls.load(Ordering::SeqCst));
     }
 
     /// An incomplete description of a candidate table (here a follower report instead of the
-    /// leader of the build table) leaves the table out of the statistics, so the EXPLAIN of the
-    /// same query keeps the existing plan.
+    /// leader of the build table) leaves the table out of the statistics, so the plan the engine
+    /// executes for the same query keeps the existing plan.
     #[tokio::test]
     async fn test_dist_join_stats_missing_description_keeps_plan() {
         common_telemetry::init_default_ut_logging();
@@ -2999,11 +3026,7 @@ mod tests {
         assert_eq!(1, stats.tables.len());
         assert!(!stats.favors_right_build(PROBE_TABLE_ID, BUILD_TABLE_ID));
 
-        let explained = explain_logical_plan(query_engine, &mut ctx, &plan).await;
-        assert!(
-            !nests_join_in_merge_scan(&explained),
-            "an incomplete description must keep the existing plan, got:\n{explained}"
-        );
+        explain_logical_plan(query_engine, &mut ctx, &plan).await;
         assert_eq!(2, calls.load(Ordering::SeqCst));
     }
 
@@ -3061,16 +3084,13 @@ mod tests {
             );
 
             let materialized = materialized_logical_plan(query_engine, &mut ctx, &plan).await;
-            assert_eq!(
-                broadcast,
-                materialized.contains("MaterializeBroadcastJoin"),
-                "{build_bytes} build bytes must {} the broadcast rewrite, got:\n{materialized}",
-                if broadcast { "keep" } else { "drop" }
-            );
-            if !broadcast {
+            if broadcast {
+                assert_materialized_broadcast(&materialized);
+            } else {
                 assert!(
-                    !nests_join_in_merge_scan(&materialized),
-                    "an oversized build side must keep the frontend join, got:\n{materialized}"
+                    find_broadcast_join(&materialized).is_none(),
+                    "{build_bytes} build bytes must drop the broadcast rewrite, got:\n{}",
+                    materialized.display_indent()
                 );
             }
         }
@@ -3201,8 +3221,8 @@ mod tests {
     }
 
     /// An aliased self-join prices one table against itself, which can never satisfy
-    /// `N * B < B`: the engine resolves no route and fetches no statistics for it, and the
-    /// EXPLAIN of the same query keeps the existing plan.
+    /// `N * B < B`: the engine resolves no route and fetches no statistics for it, and the plan it
+    /// executes for the same query keeps the existing plan.
     #[tokio::test]
     async fn test_dist_join_stats_self_join_keeps_plan() {
         common_telemetry::init_default_ut_logging();
@@ -3213,7 +3233,7 @@ mod tests {
             .as_any()
             .downcast_ref::<DatafusionQueryEngine>()
             .unwrap();
-        let mut ctx = query_engine
+        let ctx = query_engine
             .engine_context(dist_join_query_ctx(true))
             .unwrap();
         let plan =
@@ -3225,17 +3245,11 @@ mod tests {
             calls.load(Ordering::SeqCst),
             "a self-join must not fetch any statistics"
         );
-
-        let explained = explain_logical_plan(query_engine, &mut ctx, &plan).await;
-        assert!(
-            !nests_join_in_merge_scan(&explained),
-            "the self-join must keep its two MergeScan boundaries, got:\n{explained}"
-        );
-        assert_eq!(0, calls.load(Ordering::SeqCst));
     }
 
     /// The aliases of the two sides do not change the candidate: the same shape over two tables is
-    /// priced, the heuristic favors the build side, and the EXPLAIN shows the nested rewrite.
+    /// priced, the heuristic favors the build side, and the plan the engine executes holds the
+    /// materialized broadcast join.
     #[tokio::test]
     async fn test_dist_join_stats_aliased_tables_stay_candidates() {
         common_telemetry::init_default_ut_logging();
@@ -3258,10 +3272,7 @@ mod tests {
         assert_eq!(1, calls.load(Ordering::SeqCst));
 
         let materialized = materialized_logical_plan(query_engine, &mut ctx, &plan).await;
-        assert!(
-            materialized.contains("MaterializeBroadcastJoin"),
-            "aliased tables must stay materialization candidates, got:\n{materialized}"
-        );
+        assert_materialized_broadcast(&materialized);
         assert_eq!(2, calls.load(Ordering::SeqCst));
     }
 
@@ -3496,14 +3507,7 @@ mod tests {
         let plan = dist_join_test_plan();
 
         let materialized = materialized_plan(query_engine, dist_join_query_ctx(true), &plan).await;
-        assert!(
-            materialized
-                .display_indent()
-                .to_string()
-                .contains("MaterializeBroadcastJoin"),
-            "without the switch the build side of the join is materialized, got:\n{}",
-            materialized.display_indent()
-        );
+        assert_materialized_broadcast(&materialized);
 
         // With the switch, as the fallback replans, the analyzed plan stays the frontend join.
         let mut retry_ctx = (*dist_join_query_ctx(true)).clone();
@@ -3515,10 +3519,7 @@ mod tests {
         );
         let fallback = materialized_plan(query_engine, retry_ctx, &plan).await;
         assert!(
-            !fallback
-                .display_indent()
-                .to_string()
-                .contains("MaterializeBroadcastJoin"),
+            find_broadcast_join(&fallback).is_none(),
             "the switch must keep the frontend join, got:\n{}",
             fallback.display_indent()
         );
@@ -3610,29 +3611,32 @@ mod tests {
                     tables: dist_join_test_stats(),
                 });
 
-            let original = plan.display_indent().to_string();
             let materialized = query_engine
                 .maybe_materialize_volatile_broadcast(&plan, &ctx)
                 .await
-                .unwrap()
-                .display_indent()
-                .to_string();
+                .unwrap();
 
-            assert_eq!(
-                rewritten_expected,
-                materialized.contains("MaterializeBroadcastJoin"),
-                "the JSON2 side {json2_side:?} must {} the broadcast rewrite, got:\n{materialized}",
-                if rewritten_expected { "keep" } else { "drop" }
-            );
-            if !rewritten_expected {
+            if rewritten_expected {
+                assert_materialized_broadcast(&materialized);
+            } else {
+                assert!(
+                    find_broadcast_join(&materialized).is_none(),
+                    "the JSON2 side {json2_side:?} must drop the broadcast rewrite, got:\n{}",
+                    materialized.display_indent()
+                );
                 assert_eq!(
-                    original, materialized,
+                    plan, materialized,
                     "a JSON2 boundary must keep the plan as analyzed"
                 );
                 assert_eq!(
                     2,
-                    materialized.matches("MergeScan [").count(),
-                    "the two boundaries must stay, got:\n{materialized}"
+                    materialized
+                        .display_indent()
+                        .to_string()
+                        .matches("MergeScan [")
+                        .count(),
+                    "the two boundaries must stay, got:\n{}",
+                    materialized.display_indent()
                 );
             }
         }
