@@ -80,8 +80,9 @@ max_batch_rows = 100000
 ```
 
 A case that measures the frontend rollup cache can add
-`[scenario.remote_write.prom_store.rollup_cache]` (both targets) or
-`[scenario.remote_write.prom_store.candidate_rollup_cache]` (candidate only); see
+`[scenario.remote_write.prom_store.promql_rollup_cache]` (both targets) or
+`[scenario.remote_write.prom_store.candidate_promql_rollup_cache]` (candidate
+only); see
 [Frontend rollup cache configuration](#frontend-rollup-cache-configuration).
 
 Cases can optionally add `[scenario.remote_write.value]` to control the generated
@@ -200,18 +201,18 @@ the outer driver.
 
 ### Frontend rollup cache configuration
 
-A remote-write case can render the frontend `[rollup_cache]` section
-(`src/frontend/src/query_cache.rs`) into the configs the outer driver writes, so
-one case compares an uncached and a cached frontend:
+A remote-write case can render the frontend `[promql_rollup_cache]` section
+(`src/frontend/src/promql_query_cache.rs`) into the configs the outer driver
+writes, so one case compares an uncached and a cached frontend:
 
 ```toml
-[scenario.remote_write.prom_store.rollup_cache]           # both targets
+[scenario.remote_write.prom_store.promql_rollup_cache]           # both targets
 max_bytes = "256MB"
 chunk = "5m"
 tail = "10m"
 ttl = "1h"
 
-[scenario.remote_write.prom_store.candidate_rollup_cache] # candidate only
+[scenario.remote_write.prom_store.candidate_promql_rollup_cache] # candidate only
 max_bytes = "512MB"
 chunk = "5m"
 tail = "0s"
@@ -233,10 +234,11 @@ historical data (so nothing falls into the tail), sets a `tail` that keeps the
 measured range out of it, and lets the first `warmup` repetition fill.
 
 Rendering is per target: `query_regression_runner render-remote-config --target
-base|candidate` applies `rollup_cache` to the base and prefers
-`candidate_rollup_cache` over it for the candidate. A target with no cache
-configuration gets no `[rollup_cache]` table at all, which leaves the frontend
-default (disabled). A case that sets only `candidate_rollup_cache` therefore
+base|candidate` applies `promql_rollup_cache` to the base and prefers
+`candidate_promql_rollup_cache` over it for the candidate. A target with no cache
+configuration gets no `[promql_rollup_cache]` table at all, which leaves the
+frontend default (disabled). A case that sets only
+`candidate_promql_rollup_cache` therefore
 compares an uncached base against a cached candidate and cannot silently become a
 cache-against-cache comparison, and a base build that predates the option never
 sees a key it cannot parse. `--target` defaults to `base`, because rendering the
@@ -246,10 +248,11 @@ opposite mistake would pass quietly.
 The cache only serves PromQL range queries whose expression is in the
 `selector`/`rate`/`sum` allowlist (`src/query/src/promql/window.rs`) and whose
 points are all older than `now - tail`. `chunk` is a target rather than the length
-used: planning aligns it down to a whole number of the step, at least one step, so
-any step is served and the actual chunk is fixed for that step. A bare top-level
+used: planning aligns it down to a whole number of the step and floors it at 20
+steps, so any step is served, the actual chunk is fixed for that step, and a
+coarse step is never cut into one-point chunks. A bare top-level
 selector is on that allowlist but bypasses the cache
-(`windowed_expr_is_bare_selector` in `src/frontend/src/instance.rs`), because
+(`windowed_expr_is_bare_selector` in `src/frontend/src/instance/promql_rollup_cache.rs`), because
 serving it out of a cached payload measured slower than scanning it. Use
 `kind = "prom_http"` queries (the Prometheus HTTP range API marks the output
 unordered, which is the path the cache serves) and historical data so the points
@@ -316,20 +319,24 @@ frontend rollup cache serving warm historical PromQL ranges. It writes 2048
 series × 720 one-minute samples starting 2024-01-01 through remote-write, then
 evaluates 2024-01-01T02:00Z–08:00Z at a `5m` step through the Prometheus HTTP
 range API with `rate(...)`, `sum by (host) (rate(...))`, and a bare named
-selector. The range is six hours inclusive, so it is 73 points; the `5m`
-target aligns with the `5m` step, one step per chunk, so all 73 points are
-cacheable and the request has zero direct spans. The data is historical and
-`tail = "0s"`, so nothing falls into the tail either.
+selector. The range is six hours inclusive, so it is 73 points; a chunk is at
+least 20 steps, so the `5m` target plans a 100-minute chunk, and the canonical
+bounds put three whole chunks at 03:00–07:55: 60 of the 73 points are cacheable,
+and the 02:00–02:55 head and the 08:00 point are direct spans. The data is
+historical and `tail = "0s"`, so nothing falls into the tail either.
 
-The cache is configured for the candidate only (`candidate_rollup_cache`), so the
-base runs the same build's uncached path. Because the cache fills on the request
-path, the first `warmup` repetition of each query is the fill and the rest,
-including every measured iteration, hits: there is no warm round to wait for, and
-`ttl = "1h"` is far longer than the run, so nothing ages out mid-measurement. The
-two cached shapes carry `min_candidate_latency_speedup_pct` — 10% for `rate`,
-whose first measurement was 18.5%, and 25% for the `sum` fold, whose first
-measurement was 58% — so a candidate whose cache did not take effect fails
-instead of passing with base-equal latency.
+The cache is configured for the candidate only
+(`candidate_promql_rollup_cache`), so the base runs the same build's uncached
+path. Because the cache fills on the request path, the first `warmup` repetition
+of each query is the fill and the rest, including every measured iteration, hits:
+there is no warm round to wait for, and `ttl = "1h"` is far longer than the run,
+so nothing ages out mid-measurement. Every measured iteration hits all three
+chunks, so the chunk count does not move the thresholds: the 13 direct points are
+executed on both targets either way. The two cached shapes carry
+`min_candidate_latency_speedup_pct` — 10% for `rate`, whose first measurement was
+18.5%, and 25% for the `sum` fold, whose first measurement was 58% — so a
+candidate whose cache did not take effect fails instead of passing with
+base-equal latency.
 
 The bare selector does not exercise the cache: a bare top-level selector bypasses
 it, because serving 2048 series × 73 points from a cached payload measured slower
@@ -358,8 +365,8 @@ uv run --no-project python .github/scripts/query-regression-run.py \
 ```
 
 Pass the case path instead of `heavy` to run it alone. The base build may predate
-the `[rollup_cache]` option: the base render never emits it, so such a build only
-ever sees keys it can parse.
+the `[promql_rollup_cache]` option: the base render never emits it, so such a
+build only ever sees keys it can parse.
 
 ## OTLP trace load scenario
 

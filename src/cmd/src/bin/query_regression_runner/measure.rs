@@ -640,8 +640,6 @@ fn enforce_thresholds(
                     json!({"query": candidate_measurement.name, "threshold": MIN_CANDIDATE_LATENCY_SPEEDUP_PCT, "status": "failed", "reason": "missing candidate measurement"})
                 }
                 Some(base) => {
-                    // The share of the base latency the candidate saved: 50 means the
-                    // candidate has to be at least twice as fast as the base.
                     let actual = (base.latency_ms_median.unwrap()
                         - candidate_measurement.latency_ms_median.unwrap())
                         / base.latency_ms_median.unwrap()

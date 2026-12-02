@@ -98,9 +98,9 @@ struct RenderRemoteConfigArgs {
     #[arg(long, value_name = "PATH")]
     fixture_generator: PathBuf,
     /// Which target's frontend configuration to render. The candidate render
-    /// prefers `candidate_rollup_cache` over `rollup_cache`; the base render
-    /// applies `rollup_cache` only, so a case cannot silently compare a cached
-    /// base against a cached candidate. The default renders the base side,
+    /// prefers `candidate_promql_rollup_cache` over `promql_rollup_cache`; the
+    /// base render applies `promql_rollup_cache` only, so a case cannot silently
+    /// compare a cached base against a cached candidate. The default renders the base side,
     /// because a candidate rendered without its cache fails its thresholds
     /// loudly while the opposite mistake passes quietly.
     #[arg(long, value_enum, default_value_t = RemoteTarget::Base)]

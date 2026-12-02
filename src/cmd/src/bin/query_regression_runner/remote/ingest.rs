@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use reqwest::Client;
 use serde_json::{Value, json};
 
-use crate::query_regression_runner::model::{PromStore, RemoteWrite, RollupCache};
+use crate::query_regression_runner::model::{PromStore, PromqlRollupCache, RemoteWrite};
 use crate::query_regression_runner::plan::normalized_remote_write;
 use crate::query_regression_runner::sql::{
     extract_count_value, http_post_sql, sql_ident, sql_string, value_f64, value_u64,
@@ -41,11 +41,11 @@ pub(super) async fn run_render_remote_config(args: RenderRemoteConfigArgs) -> Re
 /// Renders the frontend configuration of one target.
 ///
 /// `[prom_store]` is identical for both targets, because both ingest the same
-/// case. `[rollup_cache]` is not: the base render applies the shared
-/// `rollup_cache` only, while the candidate render prefers
-/// `candidate_rollup_cache`, so a case that configures only the candidate side
+/// case. `[promql_rollup_cache]` is not: the base render applies the shared
+/// `promql_rollup_cache` only, while the candidate render prefers
+/// `candidate_promql_rollup_cache`, so a case that configures only the candidate side
 /// compares an uncached base against a cached candidate. A target with no cache
-/// configuration gets no `[rollup_cache]` table at all, which leaves the
+/// configuration gets no `[promql_rollup_cache]` table at all, which leaves the
 /// frontend default: disabled.
 fn frontend_prom_config(prom: &PromStore, target: RemoteTarget) -> Result<String> {
     let mut text = format!(
@@ -56,31 +56,28 @@ fn frontend_prom_config(prom: &PromStore, target: RemoteTarget) -> Result<String
         prom.worker_channel_capacity,
         prom.max_inflight_requests,
     );
-    let rollup_cache = match target {
-        RemoteTarget::Base => prom.rollup_cache.as_ref(),
+    let promql_rollup_cache = match target {
+        RemoteTarget::Base => prom.promql_rollup_cache.as_ref(),
         RemoteTarget::Candidate => prom
-            .candidate_rollup_cache
+            .candidate_promql_rollup_cache
             .as_ref()
-            .or(prom.rollup_cache.as_ref()),
+            .or(prom.promql_rollup_cache.as_ref()),
     };
-    if let Some(rollup_cache) = rollup_cache {
-        text.push_str(&render_rollup_cache(rollup_cache)?);
+    if let Some(promql_rollup_cache) = promql_rollup_cache {
+        text.push_str(&render_promql_rollup_cache(promql_rollup_cache)?);
     }
     Ok(text)
 }
 
-/// Renders the `[rollup_cache]` table with the units the frontend parses.
-///
-/// The four bounds are the whole configuration: the cache is read-through and
-/// bounded by `ttl`, so there is no refresh schedule and no separate age limit.
-fn render_rollup_cache(rollup_cache: &RollupCache) -> Result<String> {
+/// Renders the `[promql_rollup_cache]` table with the units the frontend parses.
+fn render_promql_rollup_cache(promql_rollup_cache: &PromqlRollupCache) -> Result<String> {
     Ok(format!(
-        "\n[rollup_cache]\nenable = {}\nmax_bytes = {}\nchunk = {}\ntail = {}\nttl = {}\n",
-        rollup_cache.enable,
-        serde_json::to_string(&rollup_cache.max_bytes)?,
-        serde_json::to_string(&rollup_cache.chunk)?,
-        serde_json::to_string(&rollup_cache.tail)?,
-        serde_json::to_string(&rollup_cache.ttl)?,
+        "\n[promql_rollup_cache]\nenable = {}\nmax_bytes = {}\nchunk = {}\ntail = {}\nttl = {}\n",
+        promql_rollup_cache.enable,
+        serde_json::to_string(&promql_rollup_cache.max_bytes)?,
+        serde_json::to_string(&promql_rollup_cache.chunk)?,
+        serde_json::to_string(&promql_rollup_cache.tail)?,
+        serde_json::to_string(&promql_rollup_cache.ttl)?,
     ))
 }
 
@@ -508,8 +505,8 @@ mod tests {
     use crate::query_regression_runner::model::{PromStore, RemoteValue};
 
     fn prom_store(
-        rollup_cache: Option<RollupCache>,
-        candidate_rollup_cache: Option<RollupCache>,
+        promql_rollup_cache: Option<PromqlRollupCache>,
+        candidate_promql_rollup_cache: Option<PromqlRollupCache>,
     ) -> PromStore {
         PromStore {
             pending_rows_flush_interval: "1s".to_string(),
@@ -517,13 +514,18 @@ mod tests {
             max_concurrent_flushes: 256,
             worker_channel_capacity: 65_536,
             max_inflight_requests: 3_000,
-            rollup_cache,
-            candidate_rollup_cache,
+            promql_rollup_cache,
+            candidate_promql_rollup_cache,
         }
     }
 
-    fn rollup_cache(max_bytes: &str, chunk: &str, tail: &str, ttl: &str) -> RollupCache {
-        RollupCache {
+    fn promql_rollup_cache(
+        max_bytes: &str,
+        chunk: &str,
+        tail: &str,
+        ttl: &str,
+    ) -> PromqlRollupCache {
+        PromqlRollupCache {
             enable: true,
             max_bytes: max_bytes.to_string(),
             chunk: chunk.to_string(),
@@ -550,14 +552,14 @@ mod tests {
 
     #[test]
     fn base_render_omits_the_candidate_only_rollup_cache() {
-        let store = prom_store(None, Some(rollup_cache("256MB", "5m", "10m", "1h")));
+        let store = prom_store(None, Some(promql_rollup_cache("256MB", "5m", "10m", "1h")));
         let base = frontend_prom_config(&store, RemoteTarget::Base).unwrap();
-        assert!(!base.contains("[rollup_cache]"));
+        assert!(!base.contains("[promql_rollup_cache]"));
 
         let candidate = frontend_prom_config(&store, RemoteTarget::Candidate).unwrap();
         assert!(
             candidate.ends_with(
-                "\n[rollup_cache]\nenable = true\nmax_bytes = \"256MB\"\nchunk = \"5m\"\n\
+                "\n[promql_rollup_cache]\nenable = true\nmax_bytes = \"256MB\"\nchunk = \"5m\"\n\
                  tail = \"10m\"\nttl = \"1h\"\n"
             ),
             "{candidate}"
@@ -567,11 +569,11 @@ mod tests {
     #[test]
     fn candidate_render_prefers_the_candidate_cache_over_the_shared_one() {
         let store = prom_store(
-            Some(rollup_cache("64MB", "1m", "1h", "5m")),
-            Some(rollup_cache("512MB", "5m", "10m", "1h")),
+            Some(promql_rollup_cache("64MB", "1m", "1h", "5m")),
+            Some(promql_rollup_cache("512MB", "5m", "10m", "1h")),
         );
         let base = frontend_prom_config(&store, RemoteTarget::Base).unwrap();
-        assert!(base.contains("[rollup_cache]"));
+        assert!(base.contains("[promql_rollup_cache]"));
         assert!(base.contains("max_bytes = \"64MB\""));
         assert!(!base.contains("512MB"));
 
@@ -582,7 +584,7 @@ mod tests {
 
     #[test]
     fn shared_rollup_cache_applies_to_the_candidate_without_an_override() {
-        let store = prom_store(Some(rollup_cache("64MB", "1m", "1h", "5m")), None);
+        let store = prom_store(Some(promql_rollup_cache("64MB", "1m", "1h", "5m")), None);
         let candidate = frontend_prom_config(&store, RemoteTarget::Candidate).unwrap();
         assert!(candidate.contains("max_bytes = \"64MB\""));
     }
@@ -708,8 +710,8 @@ mod tests {
                 max_concurrent_flushes: 1,
                 worker_channel_capacity: 1,
                 max_inflight_requests: 1,
-                rollup_cache: None,
-                candidate_rollup_cache: None,
+                promql_rollup_cache: None,
+                candidate_promql_rollup_cache: None,
             },
             value: RemoteValue {
                 pattern: "linear".to_string(),

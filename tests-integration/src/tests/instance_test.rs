@@ -29,7 +29,7 @@ use datatypes::arrow::array::{
 };
 use frontend::error::Error;
 use frontend::instance::Instance;
-use frontend::service_config::RollupCacheOptions;
+use frontend::service_config::PromqlRollupCacheOptions;
 use operator::error::Error as OperatorError;
 use query::datafusion::QUERY_PARALLELISM_HINT;
 use query::options::QUERY_ENABLE_REMOTE_DYNAMIC_FILTER_PUSHDOWN;
@@ -49,14 +49,18 @@ use crate::tests::test_util::{
 };
 
 /// The timestamps a rollup cache test's rows are written at, in milliseconds past
-/// the epoch: one point per minute from 15 to 25 minutes.
+/// the epoch: one point per minute from 20 to 65 minutes.
+///
+/// The window starts at 20 minutes because chunk bounds are canonical: the chunk
+/// is twenty steps of the one-minute query step, so its bounds are multiples of
+/// twenty minutes, and a window that does not start at one holds no whole chunk.
 ///
 /// They are fixed rather than relative to the wall clock, so the points a query
 /// evaluates and the classification the tail gives them do not move between runs.
 /// The tail is what is configured relative to the wall clock instead (see
-/// [`cache_tail_ending_at_2330`]).
+/// [`cache_tail_ending_at_4330`]).
 fn cache_ts_ms() -> Vec<i64> {
-    (15..=25).map(|minute| minute * 60_000).collect()
+    (20..=65).map(|minute| minute * 60_000).collect()
 }
 
 /// The answer of a cache test's range query: every point reads `default`, except
@@ -80,13 +84,13 @@ fn cache_answer(default: f64, overrides: &[(i64, f64)]) -> Vec<(i64, f64)> {
 ///
 /// The tail is measured from the wall clock and the test's data is in 1970, so a
 /// recorded duration would leave every point on the cacheable side. Stating it as
-/// "from now back to 23:30 past the epoch" instead puts the cutoff between the
-/// 23rd and the 24th minute: the 24th and 25th minutes are inside the tail and are
-/// therefore executed by every request, and everything before them is cacheable.
-/// Half a minute separates the cutoff from the nearest point on either side, so
-/// the wall clock cannot move it across a point while a test runs.
-fn cache_tail_ending_at_2330() -> Duration {
-    const CUTOFF_MS: u128 = 1_410_000;
+/// "from now back to 43:30 past the epoch" instead puts the cutoff between the
+/// 43rd and the 44th minute: the 44th minute on are inside the tail and are
+/// therefore executed by every request, and the 20..39 minute chunk before them is
+/// cacheable. Half a minute separates the cutoff from the nearest point on either
+/// side, so the wall clock cannot move it across a point while a test runs.
+fn cache_tail_ending_at_4330() -> Duration {
+    const CUTOFF_MS: u128 = 2_610_000;
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("the test clock is past the epoch")
@@ -94,25 +98,20 @@ fn cache_tail_ending_at_2330() -> Duration {
     Duration::from_millis(u64::try_from(now_ms - CUTOFF_MS).expect("the test clock is past 1970"))
 }
 
-/// [`rollup_cache_options`] with the tail ending at 23:30 past the epoch, which is
-/// what puts the tail inside the fixed data window (see
-/// [`cache_tail_ending_at_2330`]).
-fn cache_options_with_tail(tail: Duration) -> RollupCacheOptions {
-    RollupCacheOptions {
+fn cache_options_with_tail(tail: Duration) -> PromqlRollupCacheOptions {
+    PromqlRollupCacheOptions {
         tail,
         ..rollup_cache_options()
     }
 }
 
-/// [`rollup_cache_options`] with a `ttl` short enough for a test to outlive it.
-fn cache_options_with_ttl(ttl: Duration) -> RollupCacheOptions {
-    RollupCacheOptions {
+fn cache_options_with_ttl(ttl: Duration) -> PromqlRollupCacheOptions {
+    PromqlRollupCacheOptions {
         ttl,
         ..rollup_cache_options()
     }
 }
 
-/// Creates the cache test's table and writes its 11 fixed points, all reading 1.0.
 async fn create_cache_table(frontend: &Arc<Instance>, table: &str) {
     execute_sql(
         frontend,
@@ -133,8 +132,6 @@ async fn create_cache_table(frontend: &Arc<Instance>, table: &str) {
     .await;
 }
 
-/// Overwrites the row at `minute`, so stored data moves while a cached payload
-/// still holds what it read.
 async fn write_cache_point(frontend: &Arc<Instance>, table: &str, minute: i64, value: f64) {
     execute_sql(
         frontend,
@@ -146,8 +143,6 @@ async fn write_cache_point(frontend: &Arc<Instance>, table: &str, minute: i64, v
     .await;
 }
 
-/// Reads the value stored at `minute` back, so a test can state that the source
-/// moved before it states what a request answered.
 async fn stored_cache_point(frontend: &Arc<Instance>, table: &str, minute: i64) -> String {
     let output = execute_sql(
         frontend,
@@ -157,20 +152,22 @@ async fn stored_cache_point(frontend: &Arc<Instance>, table: &str, minute: i64) 
     output.data.pretty_print().await
 }
 
-/// The range the cache tests query: every point from 15 to 25 minutes, one per
+/// The range the cache tests query: every point from 20 to 65 minutes, one per
 /// minute, folding one minute of lookback each.
 fn cache_range_query(query: &str) -> PromRangeQuery<'_> {
-    PromRangeQuery::new(query, "900", "1500", "60", "60")
+    PromRangeQuery::new(query, "1200", "3900", "60", "60")
 }
 
 /// The rollup cache serves a repeated range from memory, and re-executes the part
 /// of it that is inside the tail.
 ///
 /// The cache is read-through, so nothing has to run between the requests: the
-/// first one misses every chunk, executes it and stores it, and the second one is
-/// served from memory. With five-minute chunks and the tail landing at 23:30, the
-/// 15..19 minute points are one whole cacheable chunk, the 24th and 25th minutes
-/// are inside the tail, and every request executes them.
+/// first one misses the chunk, executes it and stores it, and the second one is
+/// served from memory. The chunk is twenty steps — twenty minutes at the
+/// one-minute step — and the tail lands at 43:30, so the 20..39 minute points are
+/// one whole cacheable chunk, 40..43 are the partial chunk that may never be
+/// keyed as a whole one, and 44..65 are inside the tail; every request executes
+/// the latter two.
 ///
 /// A row written after the fill is what separates the two: the tail re-reads
 /// storage and reports it immediately, while the cached chunk keeps answering what
@@ -178,19 +175,17 @@ fn cache_range_query(query: &str) -> PromRangeQuery<'_> {
 #[tokio::test]
 async fn test_rollup_cache_ttl_hit_and_tail_bypass() {
     let instance =
-        standalone_with_rollup_cache_options(cache_options_with_tail(cache_tail_ending_at_2330()))
+        standalone_with_rollup_cache_options(cache_options_with_tail(cache_tail_ending_at_4330()))
             .await;
     let frontend = instance.frontend();
     create_cache_table(&frontend, "cache_hit").await;
     let cache = frontend
-        .rollup_cache()
+        .promql_rollup_cache()
         .expect("the test instance installs the cache")
         .clone();
     let app = prometheus_http_app(&frontend);
     let query = cache_range_query("sum(cache_hit)");
 
-    // Nothing is resident yet: the request executes every span and fills the one
-    // whole chunk of the range.
     let cold = promql_range_points(&app, &query).await;
     assert_eq!(cache_answer(1.0, &[]), cold, "one point per minute");
     assert_eq!(0, cache.hit_count(), "a cold request serves nothing");
@@ -201,17 +196,17 @@ async fn test_rollup_cache_ttl_hit_and_tail_bypass() {
     );
 
     // The same range again: the whole chunk is served from memory, and the spans
-    // outside it (the 20..23 minute edge and the 24..25 minute tail) are executed.
+    // outside it (the 40..43 minute edge and the 44..65 minute tail) are executed.
     let warm = promql_range_points(&app, &query).await;
     assert_eq!(cache_answer(1.0, &[]), warm);
     assert_eq!(1, cache.hit_count(), "the repeat hit the one chunk");
     assert_eq!(1, cache.entry_count(), "a hit stores nothing new");
 
     // Two rows move: one inside the cached chunk, one inside the tail.
-    write_cache_point(&frontend, "cache_hit", 16, 2.5).await;
-    write_cache_point(&frontend, "cache_hit", 24, 2.5).await;
+    write_cache_point(&frontend, "cache_hit", 30, 2.5).await;
+    write_cache_point(&frontend, "cache_hit", 44, 2.5).await;
     assert!(
-        stored_cache_point(&frontend, "cache_hit", 16)
+        stored_cache_point(&frontend, "cache_hit", 30)
             .await
             .contains("2.5"),
         "the write reached storage"
@@ -219,7 +214,7 @@ async fn test_rollup_cache_ttl_hit_and_tail_bypass() {
 
     let after_write = promql_range_points(&app, &query).await;
     assert_eq!(
-        cache_answer(1.0, &[(24, 2.5)]),
+        cache_answer(1.0, &[(44, 2.5)]),
         after_write,
         "the tail re-read storage, the cached chunk answered what it read"
     );
@@ -244,14 +239,14 @@ async fn test_rollup_cache_reset_and_nocache() {
     let frontend = instance.frontend();
     create_cache_table(&frontend, "cache_reset").await;
     let cache = frontend
-        .rollup_cache()
+        .promql_rollup_cache()
         .expect("the test instance installs the cache")
         .clone();
     let app = prometheus_http_app(&frontend);
     let query = cache_range_query("sum(cache_reset)");
 
-    // Two whole chunks cover 15..24 minutes, and the 25th minute starts a third one
-    // the request does not fill, so it is read directly.
+    // Two whole chunks cover 20..59 minutes, and the 60th minute starts a third
+    // one the request does not fill, so 60..65 are read directly.
     let chunks = 2;
     let cold = promql_range_points(&app, &query).await;
     assert_eq!(cache_answer(1.0, &[]), cold, "one point per minute");
@@ -269,21 +264,19 @@ async fn test_rollup_cache_reset_and_nocache() {
 
     // Move a row of the cached chunk, so a request that reads storage can be told
     // apart from one that answers from memory.
-    write_cache_point(&frontend, "cache_reset", 16, 2.5).await;
+    write_cache_point(&frontend, "cache_reset", 30, 2.5).await;
     assert!(
-        stored_cache_point(&frontend, "cache_reset", 16)
+        stored_cache_point(&frontend, "cache_reset", 30)
             .await
             .contains("2.5"),
         "the write reached storage"
     );
 
-    // The reset drops every entry, so the next request misses, reads storage and
-    // fills again; the unchanged hit count is what says it served nothing.
-    frontend.clear_rollup_cache();
+    frontend.clear_promql_rollup_cache();
     assert_eq!(0, cache.entry_count(), "the reset drops every entry");
     let refilled = promql_range_points(&app, &query).await;
     assert_eq!(
-        cache_answer(1.0, &[(16, 2.5)]),
+        cache_answer(1.0, &[(30, 2.5)]),
         refilled,
         "the request after the reset reports what storage holds now"
     );
@@ -294,11 +287,9 @@ async fn test_rollup_cache_reset_and_nocache() {
     );
     assert_eq!(chunks, cache.entry_count(), "and filled the chunks again");
 
-    // A second write, then `nocache=1`: the request must read storage and leave the
-    // entry the reset's request filled untouched.
-    write_cache_point(&frontend, "cache_reset", 16, 3.5).await;
+    write_cache_point(&frontend, "cache_reset", 30, 3.5).await;
     assert!(
-        stored_cache_point(&frontend, "cache_reset", 16)
+        stored_cache_point(&frontend, "cache_reset", 30)
             .await
             .contains("3.5"),
         "the second write reached storage"
@@ -306,17 +297,16 @@ async fn test_rollup_cache_reset_and_nocache() {
     let bypassed =
         promql_range_points(&app, &cache_range_query("sum(cache_reset)").without_cache()).await;
     assert_eq!(
-        cache_answer(1.0, &[(16, 3.5)]),
+        cache_answer(1.0, &[(30, 3.5)]),
         bypassed,
         "nocache=1 reads storage instead of the entry"
     );
     assert_eq!(chunks, cache.hit_count(), "nocache=1 hit neither chunk");
     assert_eq!(chunks, cache.entry_count(), "and left both chunks in place");
 
-    // The entry survived `nocache=1` and still holds what the reset's request read.
     let served = promql_range_points(&app, &query).await;
     assert_eq!(
-        cache_answer(1.0, &[(16, 2.5)]),
+        cache_answer(1.0, &[(30, 2.5)]),
         served,
         "the entry outlived the bypassing request"
     );
@@ -335,7 +325,7 @@ async fn test_rollup_cache_reset_and_nocache() {
 /// storage holds now. It deliberately does not state a hit before the sleep — that
 /// would be a question about how fast a request is, not about the cache. The age
 /// boundary itself is stated deterministically by the frontend unit test
-/// `query_cache::tests::an_entry_older_than_the_ttl_never_serves`, and
+/// `promql_query_cache::tests::an_entry_older_than_the_ttl_never_serves`, and
 /// [`test_rollup_cache_ttl_hit_and_tail_bypass`] states the hit.
 #[tokio::test]
 async fn test_rollup_cache_ttl_expiry_refills() {
@@ -344,7 +334,7 @@ async fn test_rollup_cache_ttl_expiry_refills() {
     let frontend = instance.frontend();
     create_cache_table(&frontend, "cache_expiry").await;
     let cache = frontend
-        .rollup_cache()
+        .promql_rollup_cache()
         .expect("the test instance installs the cache")
         .clone();
     let app = prometheus_http_app(&frontend);
@@ -359,19 +349,18 @@ async fn test_rollup_cache_ttl_expiry_refills() {
         "the cold request filled both chunks"
     );
 
-    write_cache_point(&frontend, "cache_expiry", 16, 2.5).await;
+    write_cache_point(&frontend, "cache_expiry", 30, 2.5).await;
     assert!(
-        stored_cache_point(&frontend, "cache_expiry", 16)
+        stored_cache_point(&frontend, "cache_expiry", 30)
             .await
             .contains("2.5"),
         "the write reached storage"
     );
 
-    // Past the ttl, so the resident entry may not answer: the request reads storage.
     tokio::time::sleep(ttl + Duration::from_millis(500)).await;
     let after_ttl = promql_range_points(&app, &query).await;
     assert_eq!(
-        cache_answer(1.0, &[(16, 2.5)]),
+        cache_answer(1.0, &[(30, 2.5)]),
         after_ttl,
         "the request after the ttl read storage instead of the aged entry"
     );

@@ -162,16 +162,16 @@ pub(super) struct PromStoreConfig {
     #[serde(default = "default_max_inflight_requests")]
     pub(super) max_inflight_requests: u64,
     /// Rollup cache rendered into both frontend configurations. `None` renders
-    /// no `[rollup_cache]` table at all, which leaves the frontend default
-    /// (disabled).
+    /// no `[promql_rollup_cache]` table at all, which leaves the frontend
+    /// default (disabled).
     #[serde(default)]
-    pub(super) rollup_cache: Option<RollupCacheConfig>,
+    pub(super) promql_rollup_cache: Option<PromqlRollupCacheConfig>,
     /// Rollup cache rendered only into the candidate frontend configuration.
-    /// It takes precedence over `rollup_cache` there, so a case that sets only
-    /// this one compares an uncached base against a cached candidate instead of
-    /// a cache against a cache.
+    /// It takes precedence over `promql_rollup_cache` there, so a case that sets
+    /// only this one compares an uncached base against a cached candidate
+    /// instead of a cache against a cache.
     #[serde(default)]
-    pub(super) candidate_rollup_cache: Option<RollupCacheConfig>,
+    pub(super) candidate_promql_rollup_cache: Option<PromqlRollupCacheConfig>,
 }
 
 impl Default for PromStoreConfig {
@@ -182,22 +182,22 @@ impl Default for PromStoreConfig {
             max_concurrent_flushes: default_max_concurrent_flushes(),
             worker_channel_capacity: default_worker_channel_capacity(),
             max_inflight_requests: default_max_inflight_requests(),
-            rollup_cache: None,
-            candidate_rollup_cache: None,
+            promql_rollup_cache: None,
+            candidate_promql_rollup_cache: None,
         }
     }
 }
 
-/// The frontend `[rollup_cache]` section, as the strings the frontend parses
-/// itself.
+/// The frontend `[promql_rollup_cache]` section, as the strings the frontend
+/// parses itself.
 ///
 /// `max_bytes` is a `ReadableSize` (`256MB`) and the three durations are
 /// `humantime` (`5m`, `10m`, `1h`), so a case can express any value the
 /// frontend accepts without this schema re-implementing its parsers. The
-/// defaults mirror `RollupCacheOptions::default()`, except `enable`: naming the
-/// table at all means the cache is meant to be on.
+/// defaults mirror `PromqlRollupCacheOptions::default()`, except `enable`:
+/// naming the table at all means the cache is meant to be on.
 #[derive(Debug, Deserialize, Serialize)]
-pub(super) struct RollupCacheConfig {
+pub(super) struct PromqlRollupCacheConfig {
     #[serde(default = "default_true")]
     pub(super) enable: bool,
     #[serde(default = "default_rollup_max_bytes")]
@@ -210,7 +210,7 @@ pub(super) struct RollupCacheConfig {
     pub(super) ttl: String,
 }
 
-impl Default for RollupCacheConfig {
+impl Default for PromqlRollupCacheConfig {
     fn default() -> Self {
         Self {
             enable: default_true(),
@@ -572,12 +572,18 @@ metric = "metric"
         let Scenario::PromRemoteWriteThenQuery(scenario) = case.scenario else {
             panic!("expected prom_remote_write_then_query scenario");
         };
-        assert!(scenario.remote_write.prom_store.rollup_cache.is_none());
         assert!(
             scenario
                 .remote_write
                 .prom_store
-                .candidate_rollup_cache
+                .promql_rollup_cache
+                .is_none()
+        );
+        assert!(
+            scenario
+                .remote_write
+                .prom_store
+                .candidate_promql_rollup_cache
                 .is_none()
         );
 
@@ -589,7 +595,7 @@ kind = "prom_remote_write_then_query"
 [scenario.remote_write]
 metric = "metric"
 
-[scenario.remote_write.prom_store.candidate_rollup_cache]
+[scenario.remote_write.prom_store.candidate_promql_rollup_cache]
 chunk = "5m"
 tail = "0s"
 ttl = "10m"
@@ -600,8 +606,8 @@ ttl = "10m"
             panic!("expected prom_remote_write_then_query scenario");
         };
         let prom_store = scenario.remote_write.prom_store;
-        assert!(prom_store.rollup_cache.is_none());
-        let cache = prom_store.candidate_rollup_cache.unwrap();
+        assert!(prom_store.promql_rollup_cache.is_none());
+        let cache = prom_store.candidate_promql_rollup_cache.unwrap();
         assert!(cache.enable);
         assert_eq!("256MB", cache.max_bytes);
         assert_eq!("5m", cache.chunk);
@@ -619,11 +625,11 @@ kind = "prom_remote_write_then_query"
 [scenario.remote_write]
 metric = "metric"
 
-[scenario.remote_write.prom_store.rollup_cache]
+[scenario.remote_write.prom_store.promql_rollup_cache]
 enable = false
 max_bytes = "64MB"
 
-[scenario.remote_write.prom_store.candidate_rollup_cache]
+[scenario.remote_write.prom_store.candidate_promql_rollup_cache]
 max_bytes = "1GB"
 tail = "15m"
 "#,
@@ -636,13 +642,13 @@ tail = "15m"
             panic!("expected prom_remote_write_then_query scenario");
         };
         let prom_store = scenario.remote_write.prom_store;
-        let shared = prom_store.rollup_cache.unwrap();
+        let shared = prom_store.promql_rollup_cache.unwrap();
         assert!(!shared.enable);
         assert_eq!("64MB", shared.max_bytes);
         assert_eq!("5m", shared.chunk);
         assert_eq!("10m", shared.tail);
         assert_eq!("1h", shared.ttl);
-        let candidate = prom_store.candidate_rollup_cache.unwrap();
+        let candidate = prom_store.candidate_promql_rollup_cache.unwrap();
         assert!(candidate.enable);
         assert_eq!("1GB", candidate.max_bytes);
         assert_eq!("15m", candidate.tail);

@@ -37,7 +37,7 @@ use common_wal::config::kafka::{DatanodeKafkaConfig, MetasrvKafkaConfig};
 use common_wal::config::{DatanodeWalConfig, MetasrvWalConfig};
 use datanode::datanode::Datanode;
 use frontend::instance::Instance;
-use frontend::service_config::RollupCacheOptions;
+use frontend::service_config::PromqlRollupCacheOptions;
 use futures::TryStreamExt;
 use meta_srv::metasrv::Metasrv;
 use rstest_reuse::{self, template};
@@ -238,35 +238,33 @@ pub(crate) async fn standalone() -> Arc<dyn MockInstance> {
 /// The rollup cache options an end-to-end test runs with.
 ///
 /// The cache is read-through, so nothing has to run for it between requests and
-/// these bounds are the whole configuration: five-minute chunks, so a ten-minute
-/// range is cut into whole chunks; a ten-minute tail, which every fixed point of a
-/// historical test range is older than; and the frontend's hour-long ttl, far
-/// longer than a test, so a chunk a request filled is still served by the next
-/// request. A test that needs a different bound (a short ttl, say) states it with
-/// [`standalone_with_rollup_cache_options`].
-pub(crate) fn rollup_cache_options() -> RollupCacheOptions {
-    RollupCacheOptions {
+/// these bounds are the whole configuration. The chunk is stated as twenty minutes
+/// because a chunk is at least twenty steps wide and the tests query at a
+/// one-minute step: twenty minutes is that floor, and stating it keeps the
+/// geometry a test describes independent of it. The ten-minute tail is older than
+/// every fixed point of a historical test range, and the frontend's hour-long ttl
+/// is far longer than a test, so a chunk a request filled is still served by the
+/// next request.
+pub(crate) fn rollup_cache_options() -> PromqlRollupCacheOptions {
+    PromqlRollupCacheOptions {
         enable: true,
         max_bytes: ReadableSize::mb(256),
-        chunk: Duration::from_secs(300),
+        chunk: Duration::from_secs(1_200),
         tail: Duration::from_secs(600),
         ttl: Duration::from_secs(3_600),
     }
 }
 
-/// A standalone instance whose frontend installs the rollup cache with
-/// [`rollup_cache_options`].
 pub(crate) async fn standalone_with_rollup_cache() -> Arc<dyn MockInstance> {
     standalone_with_rollup_cache_options(rollup_cache_options()).await
 }
 
-/// A standalone instance whose frontend installs the rollup cache with `options`.
 pub(crate) async fn standalone_with_rollup_cache_options(
-    options: RollupCacheOptions,
+    options: PromqlRollupCacheOptions,
 ) -> Arc<dyn MockInstance> {
     let test_name = uuid::Uuid::new_v4().to_string();
     let instance = GreptimeDbStandaloneBuilder::new(&test_name)
-        .with_rollup_cache(options)
+        .with_promql_rollup_cache(options)
         .build()
         .await;
     Arc::new(instance)

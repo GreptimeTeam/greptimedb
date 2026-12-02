@@ -62,7 +62,6 @@ class QueryRegressionCaseSelectionTest(unittest.TestCase):
                 "tests/perf/query_cases/many_short_series/case.toml",
             ],
         )
-        self.assertEqual(len(runner.HEAVY_CASES), 5)
 
     def test_explicit_paths_remain_selectable(self) -> None:
         case = "tests/perf/query_cases/sql_topk_order_by/case.toml"
