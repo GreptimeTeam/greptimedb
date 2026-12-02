@@ -160,6 +160,8 @@ fn describe(node: &NativeNode) -> String {
             }
             match op.value {
                 InstantValue::Sample => {}
+                InstantValue::Row => text.push_str(" stored rows"),
+                InstantValue::MatrixRows => text.push_str(" matrix rows"),
                 InstantValue::Timestamp => text.push_str(" timestamp"),
                 InstantValue::InfoTimestamp => text.push_str(" info timestamp"),
             }
@@ -336,35 +338,14 @@ fn window(op: &BoundWindow) -> String {
 
 /// The PromQL name of a range function, with the constant argument it was bound to.
 fn function(function: RangeFunction) -> String {
+    let name = function.name();
     match function {
-        RangeFunction::Rate => "rate".to_string(),
-        RangeFunction::Increase => "increase".to_string(),
-        RangeFunction::Delta => "delta".to_string(),
-        RangeFunction::Irate => "irate".to_string(),
-        RangeFunction::Idelta => "idelta".to_string(),
-        RangeFunction::AvgOverTime => "avg_over_time".to_string(),
-        RangeFunction::MinOverTime => "min_over_time".to_string(),
-        RangeFunction::MaxOverTime => "max_over_time".to_string(),
-        RangeFunction::SumOverTime => "sum_over_time".to_string(),
-        RangeFunction::CountOverTime => "count_over_time".to_string(),
-        RangeFunction::LastOverTime => "last_over_time".to_string(),
-        RangeFunction::PresentOverTime => "present_over_time".to_string(),
-        RangeFunction::StddevOverTime => "stddev_over_time".to_string(),
-        RangeFunction::StdvarOverTime => "stdvar_over_time".to_string(),
-        RangeFunction::QuantileOverTime(quantile) => format!("quantile_over_time {quantile}"),
-        RangeFunction::Resets => "resets".to_string(),
-        RangeFunction::Changes => "changes".to_string(),
-        RangeFunction::Deriv => "deriv".to_string(),
-        RangeFunction::PredictLinear(seconds) => format!("predict_linear {seconds}"),
+        RangeFunction::QuantileOverTime(quantile) => format!("{name} {quantile}"),
+        RangeFunction::PredictLinear(seconds) => format!("{name} {seconds}"),
         RangeFunction::DoubleExponentialSmoothing { smoothing, trend } => {
-            format!("double_exponential_smoothing {smoothing} {trend}")
+            format!("{name} {smoothing} {trend}")
         }
-        RangeFunction::FirstOverTime => "first_over_time".to_string(),
-        RangeFunction::MadOverTime => "mad_over_time".to_string(),
-        RangeFunction::TsOfFirstOverTime => "ts_of_first_over_time".to_string(),
-        RangeFunction::TsOfLastOverTime => "ts_of_last_over_time".to_string(),
-        RangeFunction::TsOfMinOverTime => "ts_of_min_over_time".to_string(),
-        RangeFunction::TsOfMaxOverTime => "ts_of_max_over_time".to_string(),
+        _ => name.to_string(),
     }
 }
 

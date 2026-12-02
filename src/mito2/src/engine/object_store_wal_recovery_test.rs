@@ -58,10 +58,8 @@ use store_api::storage::{RegionId, ScanRequest};
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
 use crate::engine::lease_test::promote_to_await_leader_lease;
-use crate::engine::object_store_wal_test::{
-    encode_delta, is_replaced, next_manifest_version, publish_delta, wait_until,
-};
-use crate::engine::pending_tail_test::{set_pending_tails, tail};
+use crate::engine::object_store_wal_test::{is_replaced, next_manifest_version, wait_until};
+use crate::engine::pending_tail_test::set_pending_tails;
 use crate::manifest::action::{
     PendingTail, RegionEdit, RegionMetaAction, RegionMetaActionList, UptoKind,
 };
@@ -69,8 +67,8 @@ use crate::region::{MitoRegionRef, RegionLeaderState, RegionRoleState};
 use crate::request::WorkerRequest;
 use crate::sst::location::region_dir_from_table_dir;
 use crate::test_util::{
-    CreateRequestBuilder, TestEnv, build_rows, build_rows_for_key, flush_region, nop_action,
-    put_rows, rows_schema,
+    CreateRequestBuilder, TestEnv, build_rows, build_rows_for_key, encode_delta, flush_region,
+    nop_action, publish_delta, put_rows, rows_schema, tail,
 };
 use crate::wal::entry_distributor::WalEntryReceiver;
 
@@ -2084,6 +2082,7 @@ async fn test_catchup_again_failed_replay_keeps_rows(#[case] empty_replay: bool)
                 ..Default::default()
             },
             Some(WalEntryReceiver::new(entry_receiver, start_sender)),
+            None,
         );
         // The replay reads no entry.
         drop(entry_sender);

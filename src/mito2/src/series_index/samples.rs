@@ -17,29 +17,29 @@
 pub(crate) mod bulk;
 mod codec;
 mod histogram;
+mod key_pages;
 mod metadata;
 #[cfg(test)]
 pub(crate) use histogram::tests::{TestHistogram, histogram_array};
+pub(crate) use metadata::{Group, Page, PageReference};
 pub(crate) mod reader;
 #[cfg(test)]
 mod tests;
-mod writer;
+pub(crate) mod writer;
 
+use bytes::Bytes;
 use std::collections::HashSet;
 use std::sync::Arc;
 
 use common_query::native_histogram::{is_native_histogram_value_type, native_histogram_value_type};
 use datatypes::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use datatypes::data_type::DataType as _;
-use object_store::ObjectStore;
 use serde::{Deserialize, Serialize};
-use store_api::metadata::RegionMetadataRef;
 use store_api::storage::FileId;
 
 use crate::error::Result;
 use crate::series_index::artifact::ArtifactFormat;
 use crate::series_index::columnar::{invalid, require, unsupported};
-use crate::series_index::format::FormatWriter;
 use crate::series_index::identity::IdentityEncoding;
 use crate::series_index::{MetricSeriesId, TABLE_ID_COLUMN, TSID_COLUMN};
 use crate::sst::location;
@@ -141,29 +141,10 @@ impl Default for ColumnarSamplesFormat {
         Self {
             block_rows: MAX_ROWS,
             part_bytes: 512 * 1024 * 1024,
-            metadata_bytes: 8 * 1024 * 1024,
+            metadata_bytes: 4 * 1024 * 1024,
             page_bytes: metadata::PAGE_LIMIT,
             root_capacity: metadata::ROOT_CAPACITY,
         }
-    }
-}
-impl ColumnarSamplesFormat {
-    pub(crate) fn writer(
-        &self,
-        metadata: RegionMetadataRef,
-        store: ObjectStore,
-        prefix: &str,
-        source_file_id: FileId,
-        generation: FileId,
-    ) -> Result<Box<dyn FormatWriter>> {
-        Ok(Box::new(writer::SamplesWriter::new(
-            self.clone(),
-            metadata,
-            store,
-            prefix,
-            source_file_id,
-            generation,
-        )?))
     }
 }
 
@@ -252,9 +233,10 @@ impl ValueColumn {
         }
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Part {
     part_id: u32,
+    directory_bytes: u64,
     file_size: u64,
     num_rows: u64,
     num_blocks: u64,
@@ -262,6 +244,37 @@ struct Part {
     last: MetricSeriesId,
     min_timestamp: i64,
     max_timestamp: i64,
+}
+impl Part {
+    fn from_groups(part_id: u32, file_size: u64, groups: &[metadata::Group]) -> Result<Self> {
+        let mut bounds = groups
+            .first()
+            .ok_or_else(|| invalid("empty sample part"))?
+            .root
+            .bounds;
+        let mut rows = 0u64;
+        let mut blocks = 0u64;
+        for group in groups {
+            bounds.extend(group.root.bounds);
+            rows = rows
+                .checked_add(group.rows)
+                .ok_or_else(|| invalid("sample part row count overflow"))?;
+            blocks = blocks
+                .checked_add(group.blocks)
+                .ok_or_else(|| invalid("sample part block count overflow"))?;
+        }
+        Ok(Self {
+            part_id,
+            file_size,
+            directory_bytes: (groups.len() * metadata::GROUP_BYTES) as u64,
+            num_rows: rows,
+            num_blocks: blocks,
+            first: bounds.first,
+            last: bounds.last,
+            min_timestamp: bounds.min,
+            max_timestamp: bounds.max,
+        })
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Manifest {
@@ -279,6 +292,17 @@ struct Manifest {
     fields: Vec<ValueColumn>,
     files: Vec<Part>,
 }
+#[derive(Debug)]
+struct MemoryArtifact {
+    file_id: FileId,
+    manifest: Bytes,
+    parts: Vec<Bytes>,
+    /// Decoded keys addressed by the resident block descriptors.
+    keys: Bytes,
+    blocks: Vec<(usize, metadata::Block)>,
+    fields: Vec<ValueColumn>,
+}
+
 impl Manifest {
     fn retained_size(&self) -> usize {
         std::mem::size_of::<Self>()
@@ -297,7 +321,7 @@ impl Manifest {
         location::narthex_manifest_path(&self.prefix)
     }
     fn part_path(&self, id: u32) -> String {
-        format!("{}part-{id}.samples", self.prefix)
+        location::narthex_part_path(&self.prefix, id as usize, "samples")
     }
     fn validate_schema(&self) -> Result<()> {
         require(

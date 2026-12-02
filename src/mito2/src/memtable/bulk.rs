@@ -1093,7 +1093,7 @@ impl IterBuilder for EncodedBulkRangeIterBuilder {
 
     fn encoded_range(&self) -> Option<EncodedRange> {
         Some(EncodedRange {
-            data: self.part.data()?.clone(),
+            data: self.part.encoded_data(),
             sst_info: self.part.to_sst_info(self.file_id)?,
             _charges: self.charges.clone(),
         })
@@ -1577,7 +1577,8 @@ impl MemtableCompactor {
                 ),
                 float_field_encoding,
             )?
-            .with_narthex_format(narthex_format);
+            .with_narthex_format(narthex_format)
+            .with_dedup_mode(dedup.then_some(merge_mode));
             let mut metrics = BulkPartEncodeMetrics::default();
             let encoded_part = encoder.encode_record_batch_iter(
                 boxed_iter,

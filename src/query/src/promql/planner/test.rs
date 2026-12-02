@@ -2555,9 +2555,7 @@ async fn native_metric_discovery_without_a_matching_metric_answers_absent_and_or
 /// vector, with the layout any one-field selection publishes: the time index, the value named after
 /// the expression, and the labels. The frame is what the matcher decides, not the answer.
 ///
-/// A matcher whose answer is a set over a table's field columns - `!=`, `=~`, `!~` - has no such
-/// columns to read here, so that selection keeps the existing plan rather than claiming a layout
-/// nothing decided; `native_empty_discovery_keeps_a_field_operator_it_cannot_apply` holds that.
+/// A `!=`, `=~` or `!~` matcher states no name of its own: it keeps or drops the default field.
 #[tokio::test]
 async fn native_empty_discovery_declares_the_field_its_matcher_names() {
     let layout = |plan: &LogicalPlan| {
@@ -2613,60 +2611,79 @@ async fn native_empty_discovery_declares_the_field_its_matcher_names() {
     }
 }
 
-/// The zero-match answer of a `__field__` operator this route cannot apply keeps the existing plan.
+/// A zero-match `__field__` operator this route cannot apply is refused, naming the layout it
+/// cannot state.
 ///
 /// The field operators other than `=` keep or drop columns by a rule over every field a table
 /// carries, and an input that reads no table has none: there is no layout to state, so the
-/// selection is not one this route answers and the statement is planned the way it was without the
-/// route - the existing planner's own answer, including the refusal it raises when it has no table
-/// to bind.
+/// selection is not one this route answers.
 #[tokio::test]
-async fn native_empty_discovery_keeps_a_field_operator_it_cannot_apply() {
+async fn native_empty_discovery_declines_a_field_operator_it_cannot_apply() {
     for query in [
         r#"{__field__=~"field.*", job="api"}"#,
-        r#"{__field__!="field_0", job="api"}"#,
+        r#"{__field__!="value", job="api"}"#,
+        r#"{__field__!~"value", job="api"}"#,
     ] {
-        let native = PromPlanner::stmt_to_plan_with_annotations(
-            metric_discovery_provider(&["alpha_total", "beta_total"]).await,
-            &build_eval_stmt(query),
-            &build_query_engine_state(),
-            None,
-            true,
-        )
-        .await;
-        let without_flag = PromPlanner::stmt_to_plan_with_annotations(
-            metric_discovery_provider(&["alpha_total", "beta_total"]).await,
-            &build_eval_stmt(query),
-            &build_query_engine_state(),
-            None,
-            false,
-        )
-        .await;
-        match (native, without_flag) {
-            (Ok(native), Ok(without_flag)) => {
-                assert!(
-                    find_fused_series(&native).is_none(),
-                    "`{query}` claimed a field layout nothing decided: {}",
-                    native.display_indent()
-                );
-                assert_eq!(
-                    without_flag.display_indent().to_string(),
-                    native.display_indent().to_string(),
-                    "`{query}` must keep the existing plan"
-                );
-            }
-            // The existing planner has no table to bind, which is the answer this route leaves it.
-            (Err(native), Err(without_flag)) => assert_eq!(
-                without_flag.to_string(),
-                native.to_string(),
-                "`{query}` reports the existing planner's own refusal"
-            ),
-            (native, without_flag) => panic!(
-                "`{query}`: the route answered {} where the existing planner answered {}",
-                native.is_ok(),
-                without_flag.is_ok()
-            ),
-        }
+        assert_eq!(
+            "field_matcher_has_no_empty_layout",
+            native_decline_reason(
+                query,
+                metric_discovery_provider(&["alpha_total", "beta_total"]).await
+            )
+            .await,
+            "`{query}` has no table whose fields the operator could rule over"
+        );
+    }
+}
+
+#[tokio::test]
+async fn native_empty_discovery_applies_a_field_operator_to_the_default_field() {
+    // The value column is named after the expression, so the layouts are compared by type.
+    let (plain, _) = execute_no_match_discovery(r#"{job="api"}"#).await;
+    let layout = |plan: &LogicalPlan| {
+        plan.schema()
+            .fields()
+            .iter()
+            .map(|field| field.data_type().clone())
+            .collect::<Vec<_>>()
+    };
+    for query in [
+        r#"{__field__!="field_0", job="api"}"#,
+        r#"{__field__!~"field.*", job="api"}"#,
+        r#"{__field__=~"value", job="api"}"#,
+        r#"{__field__=~".*", job="api"}"#,
+    ] {
+        let (plan, batches) = execute_no_match_discovery(query).await;
+        assert!(
+            find_fused_series(&plan).is_some(),
+            "`{query}` left the native route: {plan:?}"
+        );
+        assert_eq!(
+            0,
+            batch_rows(&batches),
+            "`{query}` answered rows over a selection that matches no metric: {plan:?}"
+        );
+        let fused = find_fused_series(&plan).expect("the plan is the native one");
+        let [LogicalPlan::EmptyRelation(relation)] = fused.children() else {
+            panic!("`{query}`: the empty input is the node's only child: {plan:?}");
+        };
+        let declaration = SeriesFrameDeclaration::parse(relation.schema.as_arrow())
+            .unwrap_or_else(|error| panic!("`{query}` declares no raw series frame: {error}"));
+        assert_eq!(
+            vec!["value".to_string()],
+            declaration
+                .series()
+                .fields
+                .iter()
+                .map(|field| field.name.to_string())
+                .collect::<Vec<_>>(),
+            "`{query}`: the empty frame declares the one field the rule kept"
+        );
+        assert_eq!(
+            layout(&plain),
+            layout(&plan),
+            "`{query}` publishes the layout a selection of one field publishes: {plan:?}"
+        );
     }
 }
 
@@ -2820,18 +2837,16 @@ async fn native_named_selector_over_a_missing_table_plans_as_an_empty_input() {
         }
     }
 
-    // A `__field__` matcher still declines over a table this route can read: the matcher narrows the
+    // A `__field__` matcher is refused over a table this route can read: the matcher narrows the
     // field set of the scan below the node, and the raw series scan reports every field the scan
     // carries. That refusal is about the scan, not about the table existing - a missing table has no
     // field set to narrow and is admitted as the empty input, which
     // `native_missing_table_with_a_field_matcher_answers_the_empty_vector` asserts beside its rows.
     let query = r#"x{__field__="field_0"}"#;
-    let plan =
-        build_native_fused_plan_with_provider(query, true, named_missing_table_provider().await)
-            .await;
-    assert!(
-        find_fused_series(&plan).is_none(),
-        "`{query}` claimed a field layout its scan does not report: {plan:?}"
+    assert_eq!(
+        "field_selector_without_raw_series_equivalent",
+        native_decline_reason(query, named_missing_table_provider().await).await,
+        "`{query}` narrows a field set the raw series scan reports in full"
     );
 }
 
@@ -3481,8 +3496,9 @@ fn fused_trees(plan: &LogicalPlan) -> Vec<String> {
     trees
 }
 
-async fn build_native_fused_plan(query: &str, native_fused: bool) -> LogicalPlan {
-    let table_provider = build_test_table_provider_with_options(
+/// The fixture `build_native_fused_plan` plans against, for tests that state the outcome themselves.
+async fn build_native_fused_table_provider() -> DfTableSourceProvider {
+    build_test_table_provider_with_options(
         &[(DEFAULT_SCHEMA_NAME.to_string(), "some_metric".to_string())],
         1,
         1,
@@ -3492,7 +3508,11 @@ async fn build_native_fused_plan(query: &str, native_fused: bool) -> LogicalPlan
         ConcreteDataType::float64_datatype(),
         NATIVE_ENGINE,
     )
-    .await;
+    .await
+}
+
+async fn build_native_fused_plan(query: &str, native_fused: bool) -> LogicalPlan {
+    let table_provider = build_native_fused_table_provider().await;
     build_native_fused_plan_with_provider(query, native_fused, table_provider).await
 }
 
@@ -3591,8 +3611,9 @@ async fn native_fused_timestamp_admits_raw_and_evaluated_vectors() {
     }
 }
 
+/// A multi-field row is one sample, so `timestamp` over it answers one value column natively.
 #[tokio::test]
-async fn native_fused_timestamp_with_multiple_fields_keeps_legacy_plan() {
+async fn native_fused_timestamp_over_multiple_fields_answers_one_value() {
     for query in ["timestamp(some_metric)", "timestamp(abs(some_metric))"] {
         let provider = build_test_table_provider_with_options(
             &[(DEFAULT_SCHEMA_NAME.to_string(), "some_metric".to_string())],
@@ -3606,13 +3627,9 @@ async fn native_fused_timestamp_with_multiple_fields_keeps_legacy_plan() {
         )
         .await;
         let plan = build_native_fused_plan_with_provider(query, true, provider).await;
-        assert!(find_fused_series(&plan).is_none(), "{query}");
-        assert!(
-            plan.display_indent()
-                .to_string()
-                .contains("PromInstantManipulate"),
-            "{query}"
-        );
+        let fused = find_fused_series(&plan)
+            .unwrap_or_else(|| panic!("{query}: {}", plan.display_indent_schema()));
+        native_value_field(fused, query);
     }
 }
 
@@ -4207,44 +4224,52 @@ async fn native_fused_time_partitioned_table_reads_through_a_raw_source() {
     );
 }
 
+/// A time index stored in seconds, microseconds or nanoseconds is read as stored, and the scan is
+/// bounded by literals in that unit rather than by a cast of the column.
 #[tokio::test]
-async fn native_fused_non_millisecond_time_index_falls_back() {
-    let table_provider = build_test_table_provider_with_options(
-        &[(DEFAULT_SCHEMA_NAME.to_string(), "some_metric".to_string())],
-        1,
-        1,
-        vec![],
-        ConcreteDataType::timestamp_microsecond_datatype(),
-        false,
-        ConcreteDataType::float64_datatype(),
-        NATIVE_ENGINE,
-    )
-    .await;
-    let native =
-        build_native_fused_plan_with_provider("rate(some_metric[5m])", true, table_provider).await;
-    let fallback_provider = build_test_table_provider_with_options(
-        &[(DEFAULT_SCHEMA_NAME.to_string(), "some_metric".to_string())],
-        1,
-        1,
-        vec![],
-        ConcreteDataType::timestamp_microsecond_datatype(),
-        false,
-        ConcreteDataType::float64_datatype(),
-        NATIVE_ENGINE,
-    )
-    .await;
-    let without_flag =
-        build_native_fused_plan_with_provider("rate(some_metric[5m])", false, fallback_provider)
-            .await;
-    assert!(!native.display_indent().to_string().contains("FusedSeries"));
-    assert_eq!(
-        native.display_indent().to_string(),
-        without_flag.display_indent().to_string()
-    );
+async fn native_fused_reads_a_non_millisecond_time_index() {
+    for (time_index, literal) in [
+        (
+            ConcreteDataType::timestamp_second_datatype(),
+            "TimestampSecond(",
+        ),
+        (
+            ConcreteDataType::timestamp_microsecond_datatype(),
+            "TimestampMicrosecond(",
+        ),
+        (
+            ConcreteDataType::timestamp_nanosecond_datatype(),
+            "TimestampNanosecond(",
+        ),
+    ] {
+        let table_provider = build_test_table_provider_with_options(
+            &[(DEFAULT_SCHEMA_NAME.to_string(), "some_metric".to_string())],
+            1,
+            1,
+            vec![],
+            time_index.clone(),
+            false,
+            ConcreteDataType::float64_datatype(),
+            NATIVE_ENGINE,
+        )
+        .await;
+        let native =
+            build_native_fused_plan_with_provider("rate(some_metric[5m])", true, table_provider)
+                .await;
+        let display = native.display_indent().to_string();
+        assert!(
+            find_fused_series(&native).is_some(),
+            "{time_index:?}: {display}"
+        );
+        assert_eq!(take_reported_decline(), None, "{time_index:?}: {display}");
+        assert!(display.contains(literal), "{time_index:?}: {display}");
+    }
 }
 
+/// An append-mode table is served by the fused node, not handed back to the existing plan: its raw
+/// series stream collapses a repeated timestamp to the row the existing plan reads, so both agree.
 #[tokio::test]
-async fn native_fused_append_mode_table_falls_back() {
+async fn native_fused_append_mode_table_still_plans_fused_series() {
     let table_provider = build_test_table_provider_with_options(
         &[(DEFAULT_SCHEMA_NAME.to_string(), "some_metric".to_string())],
         1,
@@ -4272,8 +4297,8 @@ async fn native_fused_append_mode_table_falls_back() {
     let without_flag =
         build_native_fused_plan_with_provider("rate(some_metric[5m])", false, fallback_provider)
             .await;
-    assert!(!native.display_indent().to_string().contains("FusedSeries"));
-    assert_eq!(
+    assert!(native.display_indent().to_string().contains("FusedSeries"));
+    assert_ne!(
         native.display_indent().to_string(),
         without_flag.display_indent().to_string()
     );
@@ -4386,30 +4411,16 @@ async fn native_fused_partitioned_table_label_rewrite_plans_a_canonical_boundary
     );
 }
 
-/// A `predict_linear` horizon whose instants do not fit keeps the existing plan.
-///
-/// A window folds its `@` anchor into an offset from the grid's first point, and `predict_linear`
-/// is the one range function that adds that offset to a point of the grid as well. `@` is the epoch
-/// and the statement starts 5e18 ms later, so the fold offset is that same 5e18 ms and the sum the
-/// horizon reads is 1e19 ms - not an instant an `i64` holds. The runtime refuses the window while
-/// it builds it.
+/// A `predict_linear` horizon whose instant leaves `i64` keeps the native route: the regression
+/// reads only how far each sample is from it, so the kernel takes the shift widened.
 ///
 /// The window is wrapped in `topk`, a whole-vector consumer: it makes the route cut the window as a
-/// segment and decide the statement's plan from that segment while planning, which is the moment
-/// the refusal cannot be left to the executor - a native plan that fails while its physical plan is
-/// built has none to fall back to. Deciding this during planning is what the route did while it
-/// decided admission by building the runtime and dropping it, and it is what the admission
-/// predicate decides now: every site that commits to a tree asks `native_tree_supported` and builds
-/// no runtime, so `window_instants_fit` is the only thing that keeps this query off the native
-/// route, and dropping it from the predicate makes this test fail. (The `@` half of the same
-/// arithmetic is pinned one level down, in `native::plan::tests`, because a statement whose anchor
-/// and start are that far apart is refused by the planner's own at-modifier rewrite first.)
+/// segment and decide the statement's plan while planning.
 ///
-/// A platform whose `SystemTime` cannot represent the `5e18 ms` start skips the high-level
-/// shape; the platform-independent `native_tree_supported_declines_the_instants_that_overflow`
-/// still covers the admission predicate there.
+/// A platform whose `SystemTime` cannot represent the `5e18 ms` start skips the shape;
+/// `native_tree_supported_declines_the_fold_offsets_that_overflow` covers admission there.
 #[tokio::test]
-async fn native_fused_windows_whose_instants_overflow_fall_back() {
+async fn native_fused_predict_linear_horizon_past_i64_keeps_the_native_route() {
     // The far end of the `i64` millisecond range, one step apart. Windows' `SystemTime` and
     // 32-bit `time_t` targets cannot represent it, so they cannot build this statement.
     let Some(far_start) = UNIX_EPOCH.checked_add(Duration::from_millis(5_000_000_000_000_000_000))
@@ -4450,16 +4461,16 @@ async fn native_fused_windows_whose_instants_overflow_fall_back() {
     // `@ 0` folds to the grid's own start, which the horizon then adds to a point of the grid.
     let query = "topk(1, predict_linear(some_metric[1m] @ 0, 60))";
     let native = plan_for(query, true).await;
-    let fallback = plan_for(query, false).await;
     assert!(
-        find_fused_series(&native).is_none(),
-        "{query} reads an instant the runtime cannot compute and must keep the existing plan: {}",
+        find_fused_series(&native).is_some(),
+        "{query} reads an instant the runtime computes and must take the native route: {}",
         native.display_indent()
     );
-    assert_eq!(
-        native.display_indent().to_string(),
-        fallback.display_indent().to_string(),
-        "{query}: the native setting must plan exactly what the existing planner plans"
+    let fallback = plan_for(query, false).await;
+    assert!(
+        find_fused_series(&fallback).is_none(),
+        "{query}: the existing planner reads no native tree: {}",
+        fallback.display_indent()
     );
     // The same shape over a statement near the epoch fits, so the route is not narrowed.
     let near = plan_for("topk(1, rate(some_metric[5m]))", true).await;
@@ -4821,24 +4832,21 @@ async fn native_offer_counts_a_propagated_operand_once() {
     let mut counts = Vec::new();
     for query in [shallow, deep] {
         let _ = take_native_attempts();
-        let plan = build_native_fused_plan(query, true).await;
-        let display = plan.display_indent().to_string();
-        // The count below is only a bound if the matcher really crossed to the other operand.
-        assert!(
-            display.contains("some_metric.tag_0 = Utf8(\"x\")"),
-            "{query}: the matcher reached the other operand's scan: {display}"
+        assert_eq!(
+            "field_selector_without_raw_series_equivalent",
+            native_decline_reason(query, build_native_fused_table_provider().await).await,
+            "{query}: the propagated `__field__` operand narrows a field set the raw scan reports"
         );
         counts.push(take_native_attempts());
     }
-    // Seven offers either way: the statement, its root's own retry under the legacy-only
-    // `__field__` matcher, the frame operands the composed attempts beside those two read, and the
-    // propagated operand itself. The four operators that make the deep statement deeper are inside
+    // Three offers either way: the statement, the frame operand the whole attempt reads, and the
+    // composition's own retry. The four operators that make the deep statement deeper are inside
     // that operand's subtree, so they buy no offer of their own - an offer that was not spent again
     // by the rewrite would compile each of them, and the deep statement would cost four more.
     assert_eq!(
-        (7, 7),
+        (3, 3),
         (counts[0], counts[1]),
-        "a propagated operand is offered once whatever its depth: seven offers at both depths"
+        "a propagated operand is offered once whatever its depth: three offers at both depths"
     );
 }
 
@@ -4850,15 +4858,13 @@ fn propagation_query(depth: usize) -> String {
     format!("{operand} / on(tag_0) some_metric{{tag_0=\"x\",__field__=\"field_0\"}}")
 }
 
-/// How a statement of [`propagation_query`] plans: whether a native node answers the rewritten
-/// operand, and whether the propagated matcher reached the other operand's scan.
-async fn propagation_route(depth: usize) -> (bool, bool) {
-    let plan = build_native_fused_plan(&propagation_query(depth), true).await;
-    let display = plan.display_indent().to_string();
-    (
-        find_fused_series(&plan).is_some(),
-        display.contains("some_metric.tag_0 = Utf8(\"x\")"),
+/// How a statement of [`propagation_query`] is answered: with the cause the route refuses it for.
+async fn propagation_route(depth: usize) -> String {
+    native_decline_reason(
+        &propagation_query(depth),
+        build_native_fused_table_provider().await,
     )
+    .await
 }
 
 /// A chain under a propagated matcher plans on the stack a query worker has, however deep it is.
@@ -4894,64 +4900,94 @@ fn a_deep_propagated_operand_plans_within_a_worker_stack() {
         .join()
         .expect("operands 2, 8, 10 and 12 operators deep plan on a two-megabyte stack");
     assert_eq!(
-        (true, true),
-        route,
-        "the rewritten operand is native and the matcher reached the other operand's scan"
+        "field_selector_without_raw_series_equivalent", route,
+        "the propagated `__field__` operand narrows a field set at any depth"
     );
 }
 
-/// A metric table without logical-table metadata declines to the legacy plan.
+/// A metric table without logical-table metadata is refused, naming the missing scanner.
 #[tokio::test]
-async fn native_fused_metric_table_without_logical_metadata_falls_back() {
-    let native = build_native_fused_plan_with_provider(
-        "rate(some_metric[5m])",
-        true,
-        build_test_table_provider_with_options(
-            &[(DEFAULT_SCHEMA_NAME.to_string(), "some_metric".to_string())],
-            1,
-            1,
-            vec![],
-            ConcreteDataType::timestamp_millisecond_datatype(),
-            false,
-            ConcreteDataType::float64_datatype(),
-            METRIC_ENGINE,
-        )
-        .await,
-    )
-    .await;
-    let legacy = build_native_fused_plan_with_provider(
-        "rate(some_metric[5m])",
+async fn native_fused_metric_table_without_logical_metadata_is_declined() {
+    let table_provider = build_test_table_provider_with_options(
+        &[(DEFAULT_SCHEMA_NAME.to_string(), "some_metric".to_string())],
+        1,
+        1,
+        vec![],
+        ConcreteDataType::timestamp_millisecond_datatype(),
         false,
-        build_test_table_provider_with_options(
-            &[(DEFAULT_SCHEMA_NAME.to_string(), "some_metric".to_string())],
-            1,
-            1,
-            vec![],
-            ConcreteDataType::timestamp_millisecond_datatype(),
-            false,
-            ConcreteDataType::float64_datatype(),
-            METRIC_ENGINE,
-        )
-        .await,
+        ConcreteDataType::float64_datatype(),
+        METRIC_ENGINE,
     )
     .await;
-    assert!(find_fused_series(&native).is_none());
     assert_eq!(
-        native.display_indent().to_string(),
-        legacy.display_indent().to_string()
+        "engine_without_raw_series_scanner",
+        native_decline_reason("rate(some_metric[5m])", table_provider).await,
+        "a metric table with no logical table behind it has no raw series scanner"
     );
 }
 
-/// A table whose engine has no raw-series scanner keeps the existing plan.
-///
-/// A file-engine table answers an ordinary read with a `SinglePartitionScanner`, whose
-/// `raw_series_schema` is the trait's default `None`. Offering the native route to such a table
-/// would build the node and then fail in physical planning, because the logical plan is fixed by
-/// then; declining here is what keeps the query answering.
+/// A selector naming a metric-engine physical table runs natively, reading the table through a
+/// source that answers each label set once: the logical tables on it key their series by
+/// `__table_id` and `__tsid`, which are not labels.
 #[tokio::test]
-async fn native_fused_engine_without_raw_series_falls_back() {
+async fn native_physical_metric_table_reads_through_a_label_set_merge() {
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+
+    for query in ["phy", "rate(phy[5m])", "sum by (tag_0) (phy)"] {
+        let plan = build_native_fused_plan_with_provider(
+            query,
+            true,
+            metric_discovery_provider(&["a", "b"]).await,
+        )
+        .await;
+        assert_eq!(None, take_reported_decline(), "{query}: {plan}");
+        assert!(find_fused_series(&plan).is_some(), "{query}: {plan}");
+        // Every read of the table, including the partial half of a split aggregate, goes through
+        // the merging source: a bare scan would hand the node one stored series per logical table.
+        let mut sources = Vec::new();
+        plan.apply(|node| {
+            if let LogicalPlan::Extension(extension) = node
+                && let Some(source) = extension.node.as_any().downcast_ref::<RawSeriesSource>()
+            {
+                sources.push(source.merges_label_sets());
+            }
+            if let LogicalPlan::Extension(extension) = node
+                && let Some(fused) = extension.node.as_any().downcast_ref::<FusedSeries>()
+            {
+                assert!(
+                    !fused
+                        .inputs()
+                        .iter()
+                        .any(|input| matches!(input, LogicalPlan::TableScan(_))),
+                    "{query}: {plan}"
+                );
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        assert_eq!(sources, vec![true], "{query}: {plan}");
+    }
+    // A logical table on the same physical table keeps its own scan: its series are unique per
+    // label set already.
+    let plan = build_native_fused_plan_with_provider(
+        "rate(a[5m])",
+        true,
+        metric_discovery_provider(&["a", "b"]).await,
+    )
+    .await;
+    assert!(find_metric_physical_scan(&plan).is_some(), "{plan}");
+}
+
+/// A file-engine table has no raw-series scanner, so each selector reads it through a
+/// `RowSeriesSource`, which sorts the table's rows into series.
+///
+/// The source reads every tag as text with `NULL` as `''`, as Prometheus labels are, and applies the
+/// matchers and the time range to those rows itself: a file-engine scan only prunes with its
+/// filters. The time range is also pushed into the scan for that pruning.
+#[tokio::test]
+async fn native_fused_file_engine_reads_through_a_row_source() {
     let native = build_native_fused_plan_with_provider(
-        "rate(some_metric[5m])",
+        "rate(some_metric{tag_0=\"a\"}[5m])",
         true,
         build_test_table_provider_with_options(
             &[(DEFAULT_SCHEMA_NAME.to_string(), "some_metric".to_string())],
@@ -4966,70 +5002,149 @@ async fn native_fused_engine_without_raw_series_falls_back() {
         .await,
     )
     .await;
-    let without_flag = build_native_fused_plan_with_provider(
-        "rate(some_metric[5m])",
-        false,
-        build_test_table_provider_with_options(
-            &[(DEFAULT_SCHEMA_NAME.to_string(), "some_metric".to_string())],
-            1,
-            1,
-            vec![],
-            ConcreteDataType::timestamp_millisecond_datatype(),
-            false,
-            ConcreteDataType::float64_datatype(),
-            FILE_ENGINE,
-        )
-        .await,
-    )
-    .await;
+    let fused = find_fused_series(&native).expect("a file-engine table runs natively");
+    let [LogicalPlan::Extension(source)] = fused.inputs().as_slice() else {
+        panic!("expected one row source below the fused node: {native}");
+    };
+    let source = source
+        .node
+        .as_any()
+        .downcast_ref::<promql::extension_plan::RowSeriesSource>()
+        .unwrap_or_else(|| panic!("expected a RowSeriesSource: {native}"));
+    let LogicalPlan::Filter(time) = source.input() else {
+        panic!("the row source must filter its rows by time: {native}");
+    };
     assert!(
-        find_fused_series(&native).is_none(),
-        "a file-engine table must not reach the native route"
+        time.predicate.to_string().contains("timestamp <="),
+        "{native}"
     );
-    assert_eq!(
-        native.display_indent().to_string(),
-        without_flag.display_indent().to_string(),
-        "a file-engine table must keep the existing plan"
+    let LogicalPlan::Filter(matchers) = time.input.as_ref() else {
+        panic!("the row source must filter its rows by the matchers: {native}");
+    };
+    assert!(
+        matchers
+            .predicate
+            .to_string()
+            .contains("tag_0 = Utf8(\"a\")"),
+        "{native}"
     );
-    // The refusal is reported with its cause, not a bare Ok(None).
-    assert_eq!(
-        take_reported_decline(),
-        Some("engine_without_raw_series_scanner"),
-        "the refusal names the engine's missing raw-series scanner"
+    let LogicalPlan::Projection(labels) = matchers.input.as_ref() else {
+        panic!("the row source must read its tags as label values: {native}");
+    };
+    assert!(
+        labels.expr[0].to_string().starts_with("coalesce("),
+        "{}",
+        labels.expr[0]
     );
+    let LogicalPlan::TableScan(scan) = labels.input.as_ref() else {
+        panic!("{native}");
+    };
+    assert_eq!(scan.filters.len(), 1, "only the time range prunes the scan");
 }
 
-/// The plan `query` gets, or `None` when the planner refuses it.
+/// The cause a declined offer reports.
+fn decline_reason(error: &crate::promql::error::Error) -> &str {
+    match error {
+        crate::promql::error::Error::NativeDeclined { reason, .. } => reason,
+        other => panic!("expected a native decline, got {other:?}"),
+    }
+}
+
+/// The cause the native route refuses `query` with, for a route the query asked for.
 ///
-/// A field the raw series scan cannot read must not change what the statement answers, and some of
-/// these statements the existing planner refuses outright: that refusal is its answer, so a test has
-/// to be able to hold the route to it instead of unwrapping a plan.
-async fn plan_or_refusal(
-    query: &str,
-    native_fused: bool,
-    table_provider: DfTableSourceProvider,
-) -> Option<LogicalPlan> {
-    PromPlanner::stmt_to_plan_with_annotations(
+/// The offer answers a statement or fails with the cause it recorded, so a test holds the route to
+/// that cause instead of to a plan some other route would have built.
+async fn native_decline_reason(query: &str, table_provider: DfTableSourceProvider) -> String {
+    let error = PromPlanner::stmt_to_plan_with_annotations(
         table_provider,
         &build_eval_stmt(query),
         &build_query_engine_state(),
         None,
-        native_fused,
+        true,
     )
     .await
-    .ok()
+    .expect_err("the native route answered this statement");
+    decline_reason(&error).to_string()
 }
 
-/// A value field the raw-series readers cannot serve keeps the existing plan.
+/// A statement shell no parser builds, standing for an extension this planner does not know.
+#[derive(Debug)]
+struct ForeignExtension(parser::Expr);
+
+impl promql_parser::parser::ast::ExtensionExpr for ForeignExtension {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn name(&self) -> &str {
+        "FOREIGN"
+    }
+
+    fn value_type(&self) -> promql_parser::parser::value::ValueType {
+        self.0.value_type()
+    }
+
+    fn children(&self) -> &[parser::Expr] {
+        std::slice::from_ref(&self.0)
+    }
+
+    fn with_new_children(
+        &self,
+        children: Vec<parser::Expr>,
+    ) -> Arc<dyn promql_parser::parser::ast::ExtensionExpr> {
+        Arc::new(Self(
+            children
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| self.0.clone()),
+        ))
+    }
+}
+
+/// A statement shell this planner does not know is refused by name when the route is asked for,
+/// and keeps the plan the existing route builds when it is not.
+#[tokio::test]
+async fn native_fused_refuses_an_unknown_statement_extension() {
+    let mut stmt = build_eval_stmt("time()");
+    let inner = stmt.expr.clone();
+    stmt.expr = parser::Expr::Extension(promql_parser::parser::ast::Extension {
+        expr: Arc::new(ForeignExtension(inner)),
+    });
+    let error = PromPlanner::stmt_to_plan_with_annotations(
+        native_mixed_kind_provider().await,
+        &stmt,
+        &build_query_engine_state(),
+        None,
+        true,
+    )
+    .await
+    .expect_err("the native route answered an extension it does not know");
+    assert_eq!("unsupported_statement_extension", decline_reason(&error));
+
+    let plan = PromPlanner::stmt_to_plan_with_annotations(
+        native_mixed_kind_provider().await,
+        &stmt,
+        &build_query_engine_state(),
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(plan, LogicalPlan::EmptyRelation(_)),
+        "a route that was never asked for keeps the existing plan: {plan:?}"
+    );
+}
+
+/// A value field the raw-series readers cannot serve is refused, whatever the shape.
 ///
 /// The route admits two kinds: a `Float64`, which every reader serves, and the canonical native
 /// histogram struct, which the ordinary scan reads while the columnar samples - `Float64` only -
 /// are skipped for that selection. Everything else - a string, a boolean, a decimal - has no raw
-/// representation and keeps the existing plan whatever the shape of the statement, including the
-/// shapes that publish a `Float64` for a numeric field: `some_metric * 2` casts a string as readily
-/// as an integer, and the route still refuses it because no raw frame can hold the values.
+/// representation, including the shapes that publish a `Float64` for a numeric field: `some_metric
+/// * 2` casts a string as readily as an integer, and no raw frame can hold the values.
 #[tokio::test]
-async fn native_fused_unsupported_field_type_falls_back() {
+async fn native_fused_unsupported_field_type_is_declined() {
     for field_type in [
         ConcreteDataType::string_datatype(),
         ConcreteDataType::boolean_datatype(),
@@ -5037,148 +5152,29 @@ async fn native_fused_unsupported_field_type_falls_back() {
         // the route's own numeric set leaves the decimals out; asking Arrow would let it through.
         ConcreteDataType::decimal128_datatype(10, 2),
     ] {
-        for query in [
-            "some_metric",
-            "some_metric * 2",
-            "sum(some_metric)",
-            "min(some_metric)",
-            "rate(some_metric[5m])",
+        for (query, reason) in [
+            ("some_metric", "mixed_field_kinds"),
+            // The scalar operand has no raw kind at all, so the pair is refused before the kinds
+            // are compared.
+            ("some_metric * 2", "mixed_field_kinds"),
+            ("sum(some_metric)", "mixed_field_kinds"),
+            ("min(some_metric)", "mixed_field_kinds"),
+            ("rate(some_metric[5m])", "mixed_field_kinds"),
         ] {
-            let native = plan_or_refusal(
-                query,
-                true,
-                build_test_table_provider_with_field_type(field_type.clone()).await,
-            )
-            .await;
-            let without_flag = plan_or_refusal(
-                query,
-                false,
-                build_test_table_provider_with_field_type(field_type.clone()).await,
-            )
-            .await;
-            match (&native, &without_flag) {
-                (Some(native_plan), Some(legacy_plan)) => {
-                    assert!(
-                        find_fused_series(native_plan).is_none(),
-                        "{field_type} must not reach the native route: {query}"
-                    );
-                    assert_eq!(
-                        native_plan.display_indent().to_string(),
-                        legacy_plan.display_indent().to_string(),
-                        "{field_type} must keep the existing plan: {query}"
-                    );
-                }
-                _ => assert_eq!(
-                    native.is_some(),
-                    without_flag.is_some(),
-                    "{field_type}: the route must answer what the existing planner answers for \
-                     {query}"
-                ),
-            }
-        }
-    }
-}
-
-/// A numeric field the raw scan casts is admitted only under the shapes whose existing plan
-/// publishes a `Float64` for it too.
-///
-/// The scan hands the node a `Float64` (`series_scan/raw.rs` casts every numeric field), while the
-/// fused node declares one `Float64` value column per field. The existing planner publishes that same
-/// float for an arithmetic argument, for `min`/`max`/`avg`/`stddev`/`stdvar`/`quantile`/`group` and for
-/// a range function, but copies the field's own type through a bare selector, `sum` over an integer,
-/// `count`, `count_values`, `abs` and the other math functions. Admission therefore follows the shape,
-/// and a shape whose existing plan publishes the field's own type keeps that plan.
-#[tokio::test]
-async fn native_fused_numeric_field_admission_follows_the_shape() {
-    use ConcreteDataType as Dt;
-
-    for (field_type, query, admitted) in [
-        // A bare selector reports the field's own type, so it keeps the existing plan.
-        (Dt::int64_datatype(), "some_metric", false),
-        (Dt::float32_datatype(), "some_metric", false),
-        (Dt::uint64_datatype(), "some_metric", false),
-        // Arithmetic casts both operands, so the answer is a float under either route.
-        (Dt::int64_datatype(), "some_metric * 2", true),
-        (Dt::int64_datatype(), "some_metric + some_metric", true),
-        (Dt::float32_datatype(), "some_metric * 2", true),
-        (Dt::uint64_datatype(), "some_metric + some_metric", true),
-        // An aggregate whose UDAF answers a float for every numeric input.
-        (Dt::int64_datatype(), "min(some_metric)", true),
-        (Dt::int64_datatype(), "max(some_metric)", true),
-        (Dt::int64_datatype(), "avg(some_metric)", true),
-        (Dt::int64_datatype(), "stddev(some_metric)", true),
-        (Dt::uint64_datatype(), "quantile(0.5, some_metric)", true),
-        (Dt::int64_datatype(), "group(some_metric)", true),
-        // `sum` folds a float as a `Float64` and keeps an integer's own type.
-        (Dt::float32_datatype(), "sum(some_metric)", true),
-        (Dt::int64_datatype(), "sum(some_metric)", false),
-        (Dt::uint64_datatype(), "sum(some_metric)", false),
-        // `sum` publishes what it folds, so an integer answer one level down stays out as well.
-        (
-            Dt::float32_datatype(),
-            r#"sum(count_values("v", some_metric))"#,
-            false,
-        ),
-        // A range function answers a `Float64` for every numeric input.
-        (Dt::int64_datatype(), "rate(some_metric[5m])", true),
-        (Dt::int64_datatype(), "increase(some_metric[5m])", true),
-        (Dt::int64_datatype(), "sum_over_time(some_metric[5m])", true),
-        (Dt::uint64_datatype(), "changes(some_metric[5m])", true),
-        (Dt::float32_datatype(), "rate(some_metric[5m])", true),
-        // A count is an `Int64` whatever the field holds.
-        (Dt::int64_datatype(), "count(some_metric)", false),
-        (
-            Dt::float32_datatype(),
-            r#"count_values("v", some_metric)"#,
-            false,
-        ),
-        // A math function keeps the type it is given, and so does a negation.
-        (Dt::int64_datatype(), "abs(some_metric)", false),
-        (Dt::int64_datatype(), "-some_metric", false),
-        // A comparison without `bool` filters on the field's own column.
-        (Dt::int64_datatype(), "some_metric > 2", false),
-    ] {
-        let native = build_native_fused_plan_with_provider(
-            query,
-            true,
-            build_test_table_provider_with_field_type(field_type.clone()).await,
-        )
-        .await;
-        if admitted {
-            let fused = find_fused_series(&native).unwrap_or_else(|| {
-                panic!(
-                    "{query} over {field_type} must reach the native route: {}",
-                    native.display_indent_schema()
+            assert_eq!(
+                reason,
+                native_decline_reason(
+                    query,
+                    build_test_table_provider_with_field_type(field_type.clone()).await
                 )
-            });
-            // The value column is the one kind the node publishes, which is what the existing plan
-            // publishes for this shape too.
-            assert_eq!(
-                &ArrowDataType::Float64,
-                native_value_field(fused, query).data_type(),
-                "{query} over {field_type} publishes a float"
-            );
-        } else {
-            let without_flag = build_native_fused_plan_with_provider(
-                query,
-                false,
-                build_test_table_provider_with_field_type(field_type.clone()).await,
-            )
-            .await;
-            assert!(
-                find_fused_series(&native).is_none(),
-                "{query} over {field_type} must not reach the native route"
-            );
-            assert_eq!(
-                native.display_indent().to_string(),
-                without_flag.display_indent().to_string(),
-                "{query} over {field_type} must keep the existing plan"
+                .await,
+                "{field_type} has no raw series representation: {query}"
             );
         }
     }
 }
 
-/// The `Float64` field every raw reader serves controls the field-type decline above.
+/// The `Float64` field every raw reader serves is admitted whichever shape reads it.
 #[tokio::test]
 async fn native_fused_float64_field_is_accepted() {
     let plan = build_native_fused_plan_with_provider(
@@ -5195,88 +5191,82 @@ async fn native_fused_float64_field_is_accepted() {
     );
 }
 
-/// Alternative (`or`) matchers keep the existing plan.
+/// Alternative (`or`) matchers are refused, naming the one scan they cannot share.
 ///
 /// `a{x="1" or x="2"}` names alternative matchers, which the one scan below the node cannot
-/// represent. These queries are only asserted to fall back: what the existing plan answers for
-/// them is its own question, not one this route claims to have fixed.
+/// represent. These queries are only asserted to be refused: what another planner answers for them
+/// is its own question, not one this route claims to have fixed.
 #[tokio::test]
-async fn native_fused_or_matchers_fall_back() {
+async fn native_fused_or_matchers_are_declined() {
     for query in [
         r#"some_metric{tag_0="a" or tag_0="b"}"#,
         r#"rate(some_metric{tag_0="a" or tag_0="b"}[5m])"#,
     ] {
-        let native = build_native_fused_plan(query, true).await;
-        let without_flag = build_native_fused_plan(query, false).await;
-        assert!(
-            find_fused_series(&native).is_none(),
-            "`{query}` names alternative matchers: {}",
-            native.display_indent()
-        );
         assert_eq!(
-            native.display_indent().to_string(),
-            without_flag.display_indent().to_string(),
-            "`{query}` must keep the existing plan"
+            "or_matchers_have_no_single_raw_scan",
+            native_decline_reason(query, build_native_fused_table_provider().await).await,
+            "`{query}` names alternative matchers"
         );
     }
 }
 
-/// A `rate`/`increase` over a delta-temporality table keeps the existing plan, which sums each
-/// series' increments.
-///
-/// The samples of a series tagged `delta` are increments, which the existing planner sums over the
-/// window for `increase` and divides by the range for `rate`, while a cumulative series is rated
-/// from its counter; it picks that per series. A compiled tree rates every series the same way, so
-/// these queries fall back. The same queries over a table without the marker still fold, which is
-/// what makes the decline the marker's doing rather than the shape's.
+/// `rate` and `increase` over a table carrying the OTLP temporality marker run natively, also
+/// through a subquery: the window picks the delta math per series from the labels that reach it,
+/// as the existing planner does.
 #[tokio::test]
-async fn native_fused_delta_temporality_rates_fall_back() {
+async fn native_fused_delta_temporality_rates_run_natively() {
     for query in [
         "rate(some_metric[5m])",
         "increase(some_metric[5m])",
-        // Below another call and inside parentheses, which are the same decline one level down.
         "abs(rate(some_metric[5m]))",
-        "abs(increase(some_metric[5m]))",
         "(rate(some_metric[5m]))",
-        // An aggregate is admitted by descending into its input, so the guard has to see a
-        // `rate`/`increase` under one: the split would fold counters a delta series does not have.
         "sum(rate(some_metric[5m]))",
         "sum(increase(some_metric[5m]))",
+        "max_over_time(rate(some_metric[5m])[10m:1m])",
+        "rate((some_metric)[5m:1m])",
+        "increase(some_metric[5m:1m])",
     ] {
-        let marked = build_native_fused_plan_with_provider(
+        let plan = build_native_fused_plan_with_provider(
             query,
             true,
             native_engine_temporality_marker_provider().await,
         )
         .await;
-        let marked_without_flag = build_native_fused_plan_with_provider(
-            query,
-            false,
-            native_engine_temporality_marker_provider().await,
-        )
-        .await;
         assert!(
-            find_fused_series(&marked).is_none(),
-            "`{query}` needs the per-series delta math: {}",
-            marked.display_indent()
+            find_fused_series(&plan).is_some(),
+            "`{query}`: {}",
+            plan.display_indent()
         );
-        assert_eq!(
-            marked.display_indent().to_string(),
-            marked_without_flag.display_indent().to_string(),
-            "`{query}` must keep the existing plan, not the counter form for every series"
-        );
+        assert_eq!(take_reported_decline(), None, "`{query}`");
+    }
+}
 
-        let unmarked = build_native_fused_plan_with_provider(
+/// `rate` and `increase` over native histograms marked as delta temporality run natively.
+///
+/// The existing plan picks the delta math only for float samples and rates a native histogram as a
+/// counter whatever its marker says, so a native histogram window ignores the marker too, even
+/// through a subquery.
+#[tokio::test]
+async fn native_fused_delta_temporality_histogram_rates_run_natively() {
+    for query in [
+        "rate(some_metric[5m])",
+        "increase(some_metric[5m])",
+        "histogram_count(rate(some_metric[5m]))",
+        "sum(rate(some_metric[5m]))",
+        "rate((some_metric)[5m:1m])",
+    ] {
+        let plan = build_native_fused_plan_with_provider(
             query,
             true,
-            native_engine_provider(vec![]).await,
+            build_test_native_histogram_table_provider_with_marker("some_metric", true).await,
         )
         .await;
         assert!(
-            find_fused_series(&unmarked).is_some(),
-            "`{query}` over a table without the marker must still fold: {}",
-            unmarked.display_indent()
+            find_fused_series(&plan).is_some(),
+            "`{query}`: {}",
+            plan.display_indent()
         );
+        assert_eq!(take_reported_decline(), None, "`{query}`");
     }
 }
 
@@ -5503,7 +5493,6 @@ async fn native_fused_composes_independent_histogram_binary_frames() {
         "hist * on(tag_0) floats",
         "floats * on(tag_0) hist",
         "hist / on(tag_0) floats",
-        "hist - on(tag_0) other_hist",
         "clamp(floats, 1, 2) * on(tag_0) hist",
     ] {
         let plan =
@@ -5537,13 +5526,86 @@ async fn native_fused_composes_independent_histogram_binary_frames() {
     }
 }
 
+/// A pair of two histogram metrics runs in one native node over both sources.
+///
+/// `histogram - histogram` and a filled `*` answer histograms; an unfilled `histogram * histogram`
+/// answers nothing, which keeps the legacy float layout.
+#[tokio::test]
+async fn a_pair_of_histogram_metrics_runs_natively() {
+    for (query, fills_left, fills_right, histogram) in [
+        ("hist - on(tag_0) other_hist", false, false, true),
+        ("hist * on(tag_0) other_hist", false, false, false),
+        ("hist * on(tag_0) fill(0) other_hist", true, true, true),
+        (
+            "hist * on(tag_0) fill_left(0) other_hist",
+            true,
+            false,
+            true,
+        ),
+    ] {
+        let plan =
+            build_native_fused_plan_with_provider(query, true, native_mixed_kind_provider().await)
+                .await;
+        let display = plan.display_indent().to_string();
+        assert_eq!(None, take_reported_decline(), "{query}: {display}");
+        let fused = find_fused_series(&plan).unwrap_or_else(|| panic!("{query}: {display}"));
+        let NativeExpr::Binary {
+            left,
+            right,
+            matching,
+        } = &fused.tree().root().expr
+        else {
+            panic!("expected Binary for {query}: {display}");
+        };
+        assert_eq!(
+            (fills_left, fills_right),
+            (matching.fill.lhs.is_some(), matching.fill.rhs.is_some()),
+            "{query}: {display}"
+        );
+        assert!(!display.contains("Join:"), "{display}");
+        // The composed route also roots a Binary, but over bare `Input`s reading one evaluated
+        // frame per operand; this route selects each operand itself, straight from its raw source.
+        for side in [left, right] {
+            assert!(
+                matches!(&side.expr, NativeExpr::Instant { input, .. }
+                    if matches!(input.expr, NativeExpr::Input(_))),
+                "{query}: {display}"
+            );
+        }
+        assert_eq!(2, fused.inputs().len(), "{query}: {display}");
+        for input in fused.inputs() {
+            assert!(
+                matches!(input, LogicalPlan::Extension(extension)
+                    if extension.node.as_any().is::<RawSeriesSource>()),
+                "{query}: {display}"
+            );
+        }
+        let expression = parser::parse(query).unwrap().to_string();
+        let fields = plan.schema().fields();
+        let field = fields
+            .iter()
+            .find(|field| field.name() == &expression)
+            .unwrap_or_else(|| panic!("`{query}` names its value after the statement: {display}"));
+        let expected = if histogram {
+            native_histogram_value_type().as_arrow_type()
+        } else {
+            ArrowDataType::Float64
+        };
+        assert_eq!(field.data_type(), &expected, "{query}: {display}");
+        assert_eq!(
+            expected_native_column_names(query, &["tag_0", "__name__"]),
+            sorted_column_names(&plan),
+            "{display}"
+        );
+    }
+}
+
 /// Unsupported histogram arithmetic still runs the native matcher and declares an empty float.
 #[tokio::test]
 async fn native_composed_invalid_histogram_arithmetic_declares_float() {
     for query in [
         "clamp(floats, 1, 2) + on(tag_0) hist",
         "hist + on(tag_0) clamp(floats, 1, 2)",
-        "hist * on(tag_0) other_hist",
     ] {
         let plan =
             build_native_fused_plan_with_provider(query, true, native_mixed_kind_provider().await)
@@ -5581,9 +5643,6 @@ async fn native_composed_binary_admits_fill() {
         // A filled right side is a float meeting a histogram here, and `histogram * float` answers a
         // histogram: the same column carries the matched rows and the filled ones.
         ("hist * on(tag_0) fill_right(0) floats", false, true),
-        // Both sides carry a histogram, so either fill keeps the column a histogram.
-        ("hist * on(tag_0) fill(0) other_hist", true, true),
-        ("hist * on(tag_0) fill_left(0) other_hist", true, false),
     ] {
         let plan =
             build_native_fused_plan_with_provider(query, true, native_mixed_kind_provider().await)
@@ -5634,29 +5693,16 @@ async fn native_composed_binary_admits_fill() {
 
     // A filled left side meets the right side alone, and `float * float` is a float: with a
     // histogram on the right, one column would have to carry a histogram row and a float row. The
-    // kind walk refuses that shape, so the statement keeps the existing plan, which answers no fill
-    // at all - the two refusals are the type's, not a whitelist's.
+    // kind walk refuses that shape, so the route refuses the statement - the two refusals are the
+    // type's, not a whitelist's.
     for query in [
         "hist * on(tag_0) fill_left(0) floats",
         "hist * on(tag_0) fill(0) floats",
     ] {
-        let stmt = build_eval_stmt(query);
-        let error = PromPlanner::stmt_to_plan_with_annotations(
-            native_mixed_kind_provider().await,
-            &stmt,
-            &build_query_engine_state(),
-            None,
-            true,
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(
-                &error,
-                crate::promql::error::Error::UnsupportedExpr { name, .. }
-                    if name == "PromQL fill modifiers"
-            ),
-            "{query}: {error}"
+        assert_eq!(
+            "no_output_kind_for_the_pair",
+            native_decline_reason(query, native_mixed_kind_provider().await).await,
+            "{query}: no single column carries a histogram row and a float row"
         );
     }
 
@@ -6024,7 +6070,7 @@ async fn native_composed_binary_admits_complex_operands() {
         assert!(!display.contains("Join:"), "{query}: {display}");
     }
 
-    // An operand that folds a histogram column composes too, even when the pair itself answers
+    // An operand that folds a histogram column runs natively too, even when the pair itself answers
     // nothing: `histogram * histogram` is not an error in Prometheus. The operator is restricted
     // to `+` and `-`, and any other one removes the element and files an info annotation
     // (`vector_match::unsupported_histogram_arithmetic`), which is what the native matcher answers
@@ -6045,22 +6091,9 @@ async fn native_composed_binary_admits_complex_operands() {
     let fused = find_fused_series(&plan).unwrap_or_else(|| panic!("{fused_query}: {display}"));
     assert!(
         matches!(fused.tree().root().expr, NativeExpr::Binary { .. }),
-        "{fused_query}: the statement root matches two frames: {display}"
+        "{fused_query}: the statement root is the pairing: {display}"
     );
-    assert_eq!(2, fused.children().len(), "{fused_query}: {display}");
     assert!(!display.contains("Join:"), "{fused_query}: {display}");
-    let operand = find_fused_series(&fused.children()[1])
-        .unwrap_or_else(|| panic!("{fused_query}: missing aggregate operand frame: {display}"));
-    assert_eq!(
-        promql::extension_plan::FusedOutputFormat::SeriesFrame,
-        operand.format(),
-        "{fused_query}: {display}"
-    );
-    // The operand is the split's `Final` half: it merges the state the `Partial` half exported.
-    assert!(
-        operand.reads_aggregate_state(),
-        "{fused_query}: the operand must be the Final half: {display}"
-    );
     // Both operands answer histograms - `hist` is one and `sum` folds one - so a float column here
     // is the empty layout itself rather than a float sample: a pair that answered a histogram would
     // declare the histogram struct instead.
@@ -6070,52 +6103,31 @@ async fn native_composed_binary_admits_complex_operands() {
         "{fused_query}: the empty answer keeps the legacy float layout: {display}"
     );
 
-    // A fold above a fold is still refused, and not because the inner one has no histogram state:
-    // `sum(sum(hist))` is an aggregate over a split aggregate, which the split declines
-    // ("an aggregate above a split aggregate"), so the state that inner fold exports cannot cross
-    // the boundary. A tree that binds histogram state anywhere and whose split declined keeps the
-    // existing plan, so the whole statement is answered there rather than segmented.
-    let refused_query = "hist * on(tag_0) sum by (tag_0) (sum(hist))";
+    // A fold above a fold runs natively too: the split declines `sum(sum(hist))`, so the tree is
+    // segmented and the outer fold runs once over the inner one's frames.
+    let segmented_query = "hist * on(tag_0) sum by (tag_0) (sum(hist))";
     let plan = build_native_fused_plan_with_provider(
-        refused_query,
+        segmented_query,
         true,
         native_mixed_kind_provider().await,
     )
     .await;
     let display = plan.display_indent().to_string();
+    let fused = find_fused_series(&plan).unwrap_or_else(|| panic!("{segmented_query}: {display}"));
     assert!(
-        find_fused_series(&plan).is_none(),
-        "`{refused_query}` has no composed answer: {display}"
+        matches!(fused.tree().root().expr, NativeExpr::Binary { .. }),
+        "{segmented_query}: the statement root is the pairing: {display}"
     );
-    let legacy = PromPlanner::stmt_to_plan_with_annotations(
-        native_mixed_kind_provider().await,
-        &build_eval_stmt(refused_query),
-        &build_query_engine_state(),
-        None,
-        false,
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        legacy.display_indent().to_string(),
-        display,
-        "`{refused_query}` must keep the existing plan"
-    );
+    assert!(!display.contains("Join:"), "{segmented_query}: {display}");
 }
 
-/// A composed binary that meets a shape its kernels refuse keeps the existing plan.
+/// A composed binary that meets a shape its kernels refuse is refused with that cause.
 ///
 /// Admission is the composition's own: an operand the native compiler cannot bind, a value that is
 /// not a frame, or a pair whose output column cannot carry both operands' kinds declines here
-/// exactly as it would on the whole statement. None of these may turn into a planning error,
-/// because the existing route answers them.
+/// exactly as it would on the whole statement - and a declined offer is the statement's answer.
 #[tokio::test]
-async fn native_composed_binary_declines_to_the_existing_plan() {
-    // An operand that is not a frame leaves the statement's own wrapper in place: the pair is
-    // refused, so the existing plan answers the statement. The offer is the statement's, and the
-    // binary that makes it spends it for the whole subtree below: the operand is planned by the
-    // existing path too, because a refused chain of n operators would otherwise compile its
-    // subtrees again at every operator.
+async fn native_composed_binary_declines_with_its_cause() {
     for query in [
         // A scalar root is not a frame: composing it by vector matching would broadcast it as if it
         // were a one-series vector, which is not what the query asked for.
@@ -6128,31 +6140,10 @@ async fn native_composed_binary_declines_to_the_existing_plan() {
         // `native_promql_kind_rules_match_legacy` (tests-integration) holds both routes' rows to
         // the same empty answer.
     ] {
-        let plan =
-            build_native_fused_plan_with_provider(query, true, native_mixed_kind_provider().await)
-                .await;
-        let display = plan.display_indent().to_string();
-        assert!(
-            !is_fused_series(&plan),
-            "`{query}` has no composed answer: {display}"
-        );
-        assert!(
-            find_fused_series(&plan).is_none(),
-            "`{query}` spends its one offer above the operand: {display}"
-        );
-        let legacy = PromPlanner::stmt_to_plan_with_annotations(
-            native_mixed_kind_provider().await,
-            &build_eval_stmt(query),
-            &build_query_engine_state(),
-            None,
-            false,
-        )
-        .await
-        .unwrap_or_else(|error| panic!("`{query}`: the existing route must answer it: {error}"));
         assert_eq!(
-            legacy.display_indent().to_string(),
-            display,
-            "`{query}` must keep the existing plan"
+            "frame_operand_is_not_evaluated",
+            native_decline_reason(query, native_mixed_kind_provider().await).await,
+            "`{query}`: the scalar operand has no evaluated frame"
         );
     }
 }
@@ -6303,61 +6294,19 @@ async fn native_histogram_binary_fill_declares_possible_payload_kind() {
     }
 }
 
-/// A legacy-only outer function reaches a composed native binary, including statement anchors.
+/// A pair of selectors that answer different kinds is refused, whatever the wrapper above it.
 #[tokio::test]
-async fn native_fused_binary_inside_legacy_math_preserves_anchors() {
+async fn native_fused_binary_inside_legacy_math_is_declined() {
     for query in [
         "ceil(clamp(histogram_count(hist), 1, 2) + on(tag_0) floats)",
         "ceil((clamp(histogram_count(hist @ end() offset 1m), 1, 2) + on(tag_0) floats @ start()))",
     ] {
-        let plan =
-            build_native_fused_plan_with_provider(query, true, native_mixed_kind_provider().await)
-                .await;
-        let display = plan.display_indent().to_string();
-        let fused = find_fused_series(&plan).unwrap_or_else(|| panic!("{query}: {display}"));
-        let NativeExpr::Binary { left, right, .. } = &fused.tree().root().expr else {
-            panic!("expected composed Binary for {query}: {display}");
-        };
-        assert!(
-            matches!(left.expr, NativeExpr::Input(_)) && matches!(right.expr, NativeExpr::Input(_)),
-            "{display}"
+        // The two selectors answer different kinds, so the statement is not one this route reads.
+        assert_eq!(
+            "selectors_disagree_on_field_kind",
+            native_decline_reason(query, native_mixed_kind_provider().await).await,
+            "{query}"
         );
-        assert_eq!(2, fused.children().len(), "{display}");
-        assert!(!display.contains("Join:"), "{display}");
-        let expected_value = match query {
-            "ceil(clamp(histogram_count(hist), 1, 2) + on(tag_0) floats)" => {
-                "ceil(clamp(histogram_count(hist), 1, 2) + on (tag_0) floats)"
-            }
-            "ceil((clamp(histogram_count(hist @ end() offset 1m), 1, 2) + on(tag_0) floats @ start()))" => {
-                "ceil(clamp(histogram_count(hist @ end() offset 1m), 1, 2) + on (tag_0) floats @ start())"
-            }
-            _ => unreachable!("the test lists every query"),
-        };
-        // The value is named after the statement, and the rows layout declares the per-row name
-        // column last.
-        let mut expected = vec![
-            expected_value.to_string(),
-            "tag_0".to_string(),
-            "timestamp".to_string(),
-            "__name__".to_string(),
-        ];
-        expected.sort();
-        assert_eq!(expected, sorted_column_names(&plan), "{display}");
-        if query.contains("@ end()") {
-            let left_tree = find_fused_series(&fused.children()[0])
-                .unwrap()
-                .tree()
-                .to_string();
-            let right_tree = find_fused_series(&fused.children()[1])
-                .unwrap()
-                .tree()
-                .to_string();
-            assert!(
-                left_tree.contains("@ 100000000ms") && left_tree.contains("offset 60000"),
-                "{left_tree}"
-            );
-            assert!(right_tree.contains("@ 0ms"), "{right_tree}");
-        }
     }
 }
 
@@ -6392,6 +6341,8 @@ async fn native_matrix_root_names_its_value_after_the_statement() {
     for query in [
         "sum(some_metric)[5m:1m]",
         "sum by (tag_0) (rate(some_metric[2m]))[5m:1m]",
+        "some_metric[5m]",
+        "(some_metric[5m] offset 1m)",
     ] {
         let table_provider = build_test_table_provider_with_options(
             &[(DEFAULT_SCHEMA_NAME.to_string(), "some_metric".to_string())],
@@ -7005,36 +6956,24 @@ async fn native_fused_cross_table_union_with_a_colliding_column_stays_native() {
     assert!(find_fused_series(&plan).is_some(), "{plan}");
 }
 
+/// A value is named after the expression, so a bare selector whose metric shares the time index's or
+/// a tag's name is refused, naming the collision the row layout cannot state.
 #[tokio::test]
-async fn native_fused_rejects_expression_names_that_collide_with_time_or_tag() {
-    for (table, tags, time, field, query, column) in [
-        ("ts", Vec::<&str>::new(), "ts", "val", "ts", "ts"),
-        ("host", vec!["host"], "timestamp", "val", "host", "host"),
+async fn native_fused_declines_expression_names_that_collide_with_time_or_tag() {
+    for (table, tags, time, field, query) in [
+        ("ts", Vec::<&str>::new(), "ts", "val", "ts"),
+        ("host", vec!["host"], "timestamp", "val", "host"),
     ] {
         let provider = native_tables_provider(&[(table, &tags, time, field)]);
-        let error = PromPlanner::stmt_to_plan_with_annotations(
-            provider,
-            &build_eval_stmt(query),
-            &build_query_engine_state(),
-            None,
-            true,
-        )
-        .await
-        .expect_err("the expression-derived value name collides with an output column");
-        let message = error.to_string();
-        // The collision is reported by name, not through the wrapped `DFSchema` refusal, whose
-        // display says only that building the plan failed.
-        assert!(
-            !message.contains("Internal error"),
-            "`{query}`: the error names the collision: {message}"
+        assert_eq!(
+            "output_column_names_collide",
+            native_decline_reason(query, provider).await,
+            "`{query}`"
         );
-        assert!(
-            message.to_lowercase().contains("duplicate"),
-            "`{query}`: {message}"
-        );
-        assert!(
-            message.contains(column),
-            "`{query}`: the error names the colliding column `{column}`: {message}"
+        assert_eq!(
+            Some("output_column_names_collide"),
+            take_reported_decline(),
+            "`{query}`"
         );
     }
 
@@ -7617,26 +7556,63 @@ async fn native_fused_whole_vector_nodes_over_a_bare_scan_stay_native() {
     }
 }
 
-/// `topk` over a split aggregate needs a whole-vector boundary whether its `k` is bound or answered
-/// per point, so the two forms take the same route: native, and not split.
+/// A ranking above the split reads the merged vector as a whole - `topk(k, A ∪ B)` is
+/// `topk(k, topk(k, A) ∪ topk(k, B))` - so it is carried above the `Final` in every form of `k`.
 #[tokio::test]
-async fn native_fused_topk_above_aggregate_declines_the_split_in_every_form() {
-    for query in [
-        // The literal `k` binds a constant `TopK` op, which `split` refuses above the cut.
-        "topk(3, sum(some_metric))",
-        // A per-point `k` ranks the same whole vector, so it refuses for the same reason rather
-        // than becoming the one admitted form.
-        "topk(time() / 1000, sum(some_metric))",
+async fn native_fused_topk_above_aggregate_splits_in_every_form() {
+    for (query, per_point) in [
+        ("topk(3, sum(some_metric))", false),
+        ("bottomk(2, avg(some_metric))", false),
+        ("topk(time() / 1000, sum(some_metric))", true),
     ] {
         let plan = build_native_fused_plan(query, true).await;
         let display = plan.display_indent().to_string();
+        let final_node = find_final_split(&plan)
+            .unwrap_or_else(|| panic!("`{query}` must split into Partial and Final: {display}"));
+        let ranking_reads_final = match &final_node.tree().root().expr {
+            NativeExpr::Vector {
+                input,
+                op: BoundVectorOp::TopK { top, group, .. },
+            } if !per_point => {
+                assert_eq!(
+                    query.starts_with("bottomk"),
+                    !*top,
+                    "`{query}`: the ranking keeps the direction the query wrote: {display}"
+                );
+                assert!(
+                    matches!(group, Grouping::By(labels) if labels.is_empty()),
+                    "`{query}`: the ranking keeps the grouping the query wrote: {display}"
+                );
+                matches!(
+                    &input.expr,
+                    NativeExpr::Aggregate { op, .. } if op.stage == AggregateStage::Final
+                )
+            }
+            NativeExpr::ParameterizedTopK { input, .. } if per_point => matches!(
+                &input.expr,
+                NativeExpr::Aggregate { op, .. } if op.stage == AggregateStage::Final
+            ),
+            root => {
+                panic!("`{query}`: the ranking must run above the Final, got {root:?}: {display}")
+            }
+        };
         assert!(
-            find_fused_series(&plan).is_some(),
-            "`{query}` must stay native: {display}"
+            ranking_reads_final,
+            "`{query}`: the ranking must read the Final fold: {display}"
+        );
+        let partial = partial_below(final_node)
+            .unwrap_or_else(|| panic!("`{query}`: Final must read a Partial producer: {display}"));
+        assert!(
+            matches!(&partial.tree().root().expr, NativeExpr::Aggregate { op, .. } if op.stage == AggregateStage::Partial),
+            "`{query}`: the producer must export Partial state: {display}"
         );
         assert!(
-            find_final_split(&plan).is_none(),
-            "`{query}` must not split: {display}"
+            !partial.tree().root().inputs().is_empty()
+                && partial.tree().root().inputs().iter().all(|input| input
+                    .output
+                    .samples()
+                    .is_some_and(|schema| schema.eval_grid.is_none())),
+            "`{query}`: the producer must read the raw series: {display}"
         );
     }
 }
@@ -7644,17 +7620,17 @@ async fn native_fused_topk_above_aggregate_declines_the_split_in_every_form() {
 /// A whole-vector operator standing on an evaluated aggregate is the shape it is over a bare scan:
 /// it reads the whole vector at a point, so it runs in the one node above the cut and the fold
 /// below it is that node's own input rather than a split boundary.
+///
+/// `topk`/`bottomk` are the exception: they compose over the merged groups
+/// (`native_fused_topk_above_aggregate_splits_in_every_form`), the operators here do not.
 #[tokio::test]
 async fn native_fused_whole_vector_operators_over_an_aggregate_stay_native() {
     for query in [
-        "topk(1, sum(some_metric))",
-        "bottomk(2, avg(some_metric))",
         // The two rankings the existing planner cannot answer at all are admitted here too: the
         // shape is the operator, not the ranking it computes.
         "limitk(2, sum(some_metric))",
         "limit_ratio(0.5, sum(some_metric))",
         "sort(sum by (tag_0) (some_metric))",
-        // The same ranking over a bare scan, which was never the refused shape.
         "topk(1, some_metric)",
     ] {
         let plan = build_native_fused_plan(query, true).await;
@@ -8473,24 +8449,12 @@ async fn native_fused_binary_inside_scalar_and_quantile() {
 /// `Complete` one is a node this runtime computes - the names in this list are the shapes even that
 /// node cannot answer.
 #[tokio::test]
-async fn native_fused_unsplittable_aggregate_falls_back() {
+async fn native_fused_unsplittable_aggregate_is_declined() {
     for query in ["sum by (field_0) (some_metric)"] {
-        let native = build_native_fused_plan(query, true).await;
-        let without_flag = build_native_fused_plan(query, false).await;
-        assert!(
-            find_fused_series(&native).is_none(),
-            "`{query}`: {}",
-            native.display_indent()
-        );
-        assert!(
-            find_final_split(&native).is_none(),
-            "`{query}`: {}",
-            native.display_indent()
-        );
         assert_eq!(
-            native.display_indent().to_string(),
-            without_flag.display_indent().to_string(),
-            "`{query}` must keep the existing plan"
+            "cross_series_consumer_over_one_scan",
+            native_decline_reason(query, build_native_fused_table_provider().await).await,
+            "`{query}` groups by a value field, which no state row names"
         );
     }
 }
@@ -8768,36 +8732,26 @@ async fn native_fused_quantile_parameter_over_a_second_table() {
     assert!(find_final_split(&plan).is_none(), "`{query}`: {display}");
 }
 
-/// An argument that ranks its series in input order is refused by the native route.
+/// An argument that ranks its series plans natively.
 ///
 /// `scalar()` hands the fold one value per grid point, so the `limitk` inside the argument ranks the
-/// argument's own source, and a tree over more than one input reads its inputs in whichever order the
-/// gather finishes them: which series the ranking keeps would be the schedule's answer rather than the
-/// statement's. The gate that refuses such a tree reads the fold's argument as well as the vector it
-/// folds, and the argument is the only place an order-dependent selection sits here - the same
-/// statement with an order-independent argument plans natively in
-/// [`native_fused_quantile_parameter_over_a_second_table`].
+/// argument's own source. Its members follow the label hash, not the order a tree over more than
+/// one input gathers them in, so the argument below pins that the old gate is gone rather than
+/// bypassed.
 ///
-/// The refusal is asserted on the native attempt alone rather than on the plan the statement gets: the
-/// existing planner binds a `quantile` argument only as a literal and answers a per-point one with
-/// `Invalid function argument for quantile`, so a tree this gate refuses has no other route - the
-/// statement is answered natively or not at all.
+/// The plan is asserted on the native attempt alone: the existing planner binds a `quantile`
+/// argument only as a literal, so these trees have no other route - the statement is answered
+/// natively or not at all.
 #[tokio::test]
-async fn native_fused_declines_an_order_dependent_quantile_argument() {
+async fn native_fused_plans_a_quantile_over_a_ranked_argument() {
     let state = build_query_engine_state();
-    for (query, native) in [
-        // The argument keeps the first series `limitk` is handed, so which one survives two gathered
-        // inputs is the schedule's answer.
-        (
-            "quantile(scalar(limitk(1, some_metric)), other_metric)",
-            false,
-        ),
-        // Neither fold reads its source in arrival order, so the argument is what the refusal turns
-        // on rather than the two-table shape or a per-point argument as such.
-        (
-            "quantile(scalar(max by (tag_0) (some_metric)), other_metric)",
-            true,
-        ),
+    for query in [
+        // The argument keeps the series its label hash ranks first, the same one however two
+        // gathered inputs arrive - and a statement Prometheus leaves to the engine.
+        "quantile(scalar(limitk(1, some_metric)), other_metric)",
+        // Neither fold reads its source in arrival order, so this shape was never the refusal's
+        // subject: it is here to show the two are answered alike.
+        "quantile(scalar(max by (tag_0) (some_metric)), other_metric)",
     ] {
         let tables = [
             (DEFAULT_SCHEMA_NAME.to_string(), "some_metric".to_string()),
@@ -8815,10 +8769,9 @@ async fn native_fused_declines_an_order_dependent_quantile_argument() {
             .try_plan_native_fused(&stmt.expr, &state)
             .await
             .unwrap();
-        assert_eq!(
-            native,
+        assert!(
             planned.is_some(),
-            "`{query}`: the gate must read the fold's argument as well as its vector: {}",
+            "`{query}`: a selection the statement leaves to the engine is not refused: {}",
             planned
                 .map(|plan| plan.display_indent().to_string())
                 .unwrap_or_default()
@@ -9013,25 +8966,30 @@ async fn native_fused_aggregate_above_an_independent_selector_is_admitted() {
 
 /// Suffixes whose answers need the whole vector cannot fuse into a partition-local `Final`, so
 /// the split declines them: it neither exports aggregate state nor runs a `Final` aggregate.
-/// Ranking (`topk`) and a second aggregate cannot be answered from a partition's groups alone.
-/// Classic histogram functions, by contrast, route all buckets of a histogram to the same owner.
+/// A second aggregate, and a selection whose answer is an order or a first-`k` of the whole
+/// evaluated vector, cannot be answered from a partition's groups alone. Classic histogram
+/// functions, by contrast, route all buckets of a histogram to the same owner.
 ///
 /// What they fall back to is not asserted: the segmentation route answers some of them, and the
 /// point is only that none of them becomes a split.
 #[tokio::test]
 async fn native_fused_split_declines_a_whole_vector_suffix() {
     for (suffix, declined, splits) in [
-        // Ranks the whole vector: the winner may be in a group this partition does not own.
-        (
-            "topk",
-            "topk(1, sum by (tag_0) (some_metric))",
-            "sum by (tag_0) (some_metric)",
-        ),
         // A second fold over the merged values would have to become its own state split.
         (
             "a second aggregate",
             "sum(avg(some_metric) by (tag_0))",
             "avg(some_metric) by (tag_0)",
+        ),
+        (
+            "limitk",
+            "limitk(1, sum by (tag_0) (some_metric))",
+            "sum by (tag_0) (some_metric)",
+        ),
+        (
+            "sort",
+            "sort(sum by (tag_0) (some_metric))",
+            "sum by (tag_0) (some_metric)",
         ),
     ] {
         // The control first: the same fold without the suffix is a split, so the refusal below is
@@ -9089,6 +9047,49 @@ async fn native_fused_histogram_above_aggregate_splits_with_bucket_routing() {
     assert!(
         matches!(&partial.tree().root().expr, NativeExpr::Aggregate { op, .. } if op.stage == AggregateStage::Partial),
         "`{query}`: producer must export Partial state: {display}"
+    );
+}
+
+#[tokio::test]
+async fn native_fused_label_rewrite_above_a_histogram_fold_splits() {
+    let fold = "sum without (host) (rate(m[5m]))";
+    let above =
+        format!(r#"label_replace(histogram_quantile(0.99, {fold}), "route", "$1", "le", "(.*)")"#);
+    let plan = build_native_fused_plan_with_provider(
+        &above,
+        true,
+        native_classic_histogram_provider().await,
+    )
+    .await;
+    let display = plan.display_indent().to_string();
+    let final_node =
+        find_final_split(&plan).unwrap_or_else(|| panic!("`{above}` must split: {display}"));
+    let NativeExpr::Map { input, .. } = &final_node.tree().root().expr else {
+        panic!("`{above}`: the rewrite runs above the folded answer: {display}");
+    };
+    assert!(
+        matches!(
+            &input.expr,
+            NativeExpr::Vector {
+                op: BoundVectorOp::Histogram(_),
+                ..
+            }
+        ),
+        "`{above}`: the rewrite reads the histogram function: {display}"
+    );
+
+    let below =
+        format!(r#"histogram_quantile(0.99, label_replace({fold}, "route", "$1", "le", "(.*)"))"#);
+    let plan = build_native_fused_plan_with_provider(
+        &below,
+        true,
+        native_classic_histogram_provider().await,
+    )
+    .await;
+    assert!(
+        find_final_split(&plan).is_none(),
+        "`{below}` must not split: {}",
+        plan.display_indent()
     );
 }
 
@@ -9320,27 +9321,22 @@ async fn native_metric_discovery_name_rewrite_canonicalizes_by_name() {
 /// output name includes the matcher it now carries. The outer legacy binary must read the field
 /// columns the re-planned operand publishes, not the ones captured before propagation.
 #[tokio::test]
-async fn native_fused_rewritten_scalar_operand_uses_rewritten_field_columns() {
+async fn native_fused_rewritten_scalar_operand_is_refused_with_the_statement() {
     let query = r#"(some_metric * 2) / on(tag_0) some_metric{tag_0="x",__field__="field_0"}"#;
-    let plan = build_native_fused_plan(query, true).await;
-    let display = plan.display_indent().to_string();
-    assert!(
-        display.contains(r#"some_metric{tag_0="x"} * 2"#),
-        "the re-planned scalar operand publishes its rewritten expression name: {display}"
+    assert_eq!(
+        "field_selector_without_raw_series_equivalent",
+        native_decline_reason(query, build_native_fused_table_provider().await).await,
+        "the propagated `__field__` operand narrows a field set the raw scan reports"
     );
 }
 
 #[tokio::test]
-async fn native_fused_preparation_decline_preserves_legacy_plan() {
+async fn native_fused_preparation_decline_is_an_error() {
     let query = "absent(vector(1)) + on(tag_0) some_metric{tag_0=\"x\",__field__=\"field_0\"}";
-    let native = build_native_fused_plan(query, true).await;
-    let legacy = build_native_fused_plan(query, false).await;
-
-    assert!(!native.display_indent().to_string().contains("FusedSeries"));
     assert_eq!(
-        native.display_indent_schema().to_string(),
-        legacy.display_indent_schema().to_string(),
-        "a native preparation decline must leave legacy planning context unchanged"
+        "field_selector_without_raw_series_equivalent",
+        native_decline_reason(query, build_native_fused_table_provider().await).await,
+        "the `__field__` operand narrows a field set the raw scan reports"
     );
 }
 
@@ -12288,13 +12284,12 @@ async fn native_histogram_plan(query: &str) -> String {
     plan.display_indent_schema().to_string()
 }
 
-/// A histogram-consuming aggregate remains a legacy fold even if its child is native.
+/// A histogram fold over a set operation or a collapsing rewrite runs natively.
 ///
-/// A label rewrite or a set expression can pass histograms to the aggregate. Admitting that fold
-/// natively would send histograms into a float-only kernel, but independently supported child
-/// expressions may still have their own native producers below the legacy histogram aggregate.
+/// A set operation hands its fold histograms of a kind its two sides agree on, so the fold binds
+/// histogram state and runs once above the set's frames.
 #[tokio::test]
-async fn an_aggregate_over_an_unnamed_kind_keeps_the_existing_plan() {
+async fn histogram_folds_over_sets_and_collected_rewrites() {
     for query in [
         "sum(some_metric or some_metric)",
         "sum(some_metric and some_metric)",
@@ -12304,39 +12299,23 @@ async fn an_aggregate_over_an_unnamed_kind_keeps_the_existing_plan() {
         let plan = build_native_fused_plan_with_provider(query, true, table_provider).await;
         let display = plan.display_indent_schema().to_string();
         assert!(
-            display.contains("Aggregate: groupBy=")
-                && display.contains("prom_native_histogram_agg_sum("),
-            "{query} did not retain the legacy histogram aggregate: {display}"
+            !display.contains("prom_native_histogram_agg_sum("),
+            "{query} kept the legacy histogram aggregate: {display}"
         );
-        // Inspect every fused node's complete native tree, not just its root: a set child and its
-        // frame producers may be native, but none may perform this histogram fold.
-        let mut pending = vec![&plan];
-        while let Some(node) = pending.pop() {
-            if let LogicalPlan::Extension(Extension { node }) = node
-                && let Some(fused) = node.as_any().downcast_ref::<FusedSeries>()
-            {
-                let tree = fused.tree().to_string();
-                assert!(
-                    !tree
-                        .lines()
-                        .any(|line| line.split_whitespace().nth(1) == Some("Aggregate")),
-                    "{query} ran a native aggregate: {tree}\n{display}"
-                );
-            }
-            pending.extend(node.inputs());
-        }
+        let fused = find_fused_series(&plan)
+            .unwrap_or_else(|| panic!("{query} left the native route: {display}"));
+        assert!(
+            matches!(fused.tree().root().expr, NativeExpr::Aggregate { .. }),
+            "{query} does not fold natively: {display}"
+        );
+        assert_eq!(
+            &native_histogram_value_type().as_arrow_type(),
+            native_value_field(fused, query).data_type(),
+            "{query} answers the histograms it folded: {display}"
+        );
     }
-    // `sum(label_replace(...))` is one of the shapes above. The rewrite collapses every series onto
-    // one `tag_0`, so the canonical pass collects it with a `Merge` on the fold's own input side -
-    // and a split keeps that merge inside its per-partition prefix, where the pieces of one label
-    // set are collected a partition at a time: two colliding series that landed in different
-    // partitions are each folded apart, their states are added above the router, and the statement
-    // answers a value where Prometheus reports `vector cannot contain metrics with the same
-    // labelset`. The split therefore refuses a merge, and no other execution of this route folds a
-    // histogram state: the chain built above a boundary folds floats, and what carries a histogram
-    // fold across a partition boundary is the split's state alone. So the statement keeps the
-    // existing plan - the plan it had before the split carried a merge - and the collision is the
-    // existing route's to report.
+    // A fold over a collapsing rewrite reads what the canonical merge collected from every
+    // partition: the merge is a segment boundary, and the fold runs once above it natively.
     let table_provider =
         build_test_native_histogram_table_provider_with_stable_keys("some_metric").await;
     let plan = build_native_fused_plan_with_provider(
@@ -12347,13 +12326,12 @@ async fn an_aggregate_over_an_unnamed_kind_keeps_the_existing_plan() {
     .await;
     let display = plan.display_indent_schema().to_string();
     assert!(
-        display.contains("Aggregate: groupBy=")
-            && display.contains("prom_native_histogram_agg_sum("),
+        !display.contains("prom_native_histogram_agg_sum("),
         "the collected histogram fold kept the existing plan: {display}"
     );
     assert!(
-        find_fused_series(&plan).is_none(),
-        "the collected histogram fold ran a native fold per segment: {display}"
+        find_fused_series(&plan).is_some(),
+        "the collected histogram fold left the route: {display}"
     );
 
     // A float-producing window still answers on the route: its count, not the input histogram,
@@ -12699,9 +12677,8 @@ async fn a_segmented_histogram_answer_crosses_its_collected_boundary() {
 /// The gate cannot look at the root alone: `sum(h) * 2` has a binary root and the fold sits below
 /// it, so the value entering each aggregate is what decides. A scalar multiple of a histogram - a
 /// negation included - is a histogram, which this route's binary kernel answers, so those
-/// statements run and publish the histogram column. The shapes whose state cannot cross keep the
-/// existing plan instead, which `a_histogram_aggregate_the_split_declines_keeps_the_existing_plan`
-/// pins.
+/// statements run and publish the histogram column. The shapes the split declines are segmented
+/// instead, which `a_histogram_fold_the_split_declines_is_segmented` pins.
 #[tokio::test]
 async fn a_histogram_fold_is_admitted_below_a_pointwise_operator() {
     for query in [
@@ -12794,27 +12771,19 @@ async fn presence_and_order_aggregates_fold_histograms_natively() {
             "{query} answers a count or a `1`, not a histogram: {display}"
         );
     }
-    for query in [
-        // A skipping or counting aggregate at the root does not excuse the payload-folding one
-        // below it: the split cannot carry an aggregate above an aggregate, and a segmented tree
-        // would fold each segment's histograms into an answer no segment owns.
-        "count(sum(some_metric))",
-        "min(sum(some_metric))",
-    ] {
+    // A skipping or counting aggregate above the payload-folding one is two cuts, which the split
+    // declines; the statement is segmented and the outer aggregate reads the folded histograms.
+    for query in ["count(sum(some_metric))", "min(sum(some_metric))"] {
         let table_provider = build_test_native_histogram_table_provider("some_metric").await;
         let plan = build_native_fused_plan_with_provider(query, true, table_provider).await;
-        assert!(
-            find_fused_series(&plan).is_none(),
-            "{query} ran a native fold over histograms: {}",
-            plan.display_indent_schema()
-        );
-        // The two-aggregate cut declines the split, and a tree that folds histogram state has no
-        // segment execution here, so this is the refusal that answers it - recorded, not silent.
+        let display = plan.display_indent_schema().to_string();
+        let fused =
+            find_fused_series(&plan).unwrap_or_else(|| panic!("{query} left the route: {display}"));
+        assert_eq!(None, take_reported_decline(), "{query}: {display}");
         assert_eq!(
-            Some("histogram_state_above_a_segment_boundary"),
-            take_reported_decline(),
-            "{query}: {}",
-            plan.display_indent_schema()
+            &ArrowDataType::Float64,
+            native_value_field(fused, query).data_type(),
+            "{query} answers a count or nothing, not a histogram: {display}"
         );
     }
 }
@@ -12851,7 +12820,10 @@ async fn a_histogram_sum_over_stable_keys_keeps_its_split() {
 async fn a_float_function_over_a_split_histogram_fold_publishes_floats() {
     for query in [
         "histogram_count(sum(some_metric))",
+        "histogram_sum(sum(some_metric))",
+        "histogram_avg(sum(some_metric))",
         "histogram_quantile(0.9, sum(rate(some_metric[2m])))",
+        "histogram_fraction(0, 1, sum(some_metric))",
     ] {
         let table_provider =
             build_test_native_histogram_table_provider_with_stable_keys("some_metric").await;
@@ -12910,8 +12882,8 @@ async fn histogram_statements_run_natively_until_an_aggregate_folds_them() {
     }
     // An aggregate over a histogram now folds it natively - `sum(some_metric)` and
     // `sum(rate(some_metric[5m]))` - which is what `a_histogram_sum_or_avg_folds_natively`
-    // covers; the histogram shapes the split still declines are pinned by
-    // `a_histogram_aggregate_the_split_declines_keeps_the_existing_plan`.
+    // covers; the histogram shapes the split declines are pinned by
+    // `a_histogram_fold_the_split_declines_is_segmented`.
 }
 
 /// An instant selection over a native histogram keeps the histogram, so its output column stays the
@@ -18203,10 +18175,11 @@ async fn native_composed_binary_restores_the_context_after_a_refused_operand() {
     let refused = planner
         .try_plan_native_fused(&stmt.expr, &state)
         .await
-        .unwrap();
-    assert!(
-        refused.is_none(),
-        "a scalar operand is no frame, so the pair declines"
+        .expect_err("a scalar operand has no evaluated frame, so the pair declines");
+    assert_eq!(
+        "frame_operand_is_not_evaluated",
+        decline_reason(&refused),
+        "a scalar operand has no evaluated frame, so the pair declines"
     );
     assert_eq!(
         before,
@@ -18225,76 +18198,136 @@ async fn native_composed_binary_restores_the_context_after_a_refused_operand() {
     );
 }
 
-/// A histogram aggregate the split cannot carry keeps the existing plan instead of being segmented.
+/// A histogram fold the split cannot carry is segmented.
 ///
-/// Segmentation answers a group by folding each segment's samples and appending the pieces, so a
-/// histogram point whose contributions are spread over partitions would be folded once per segment:
-/// a sum would merge histograms that never met, and an average would average averages. Neither an
-/// aggregate above another aggregate nor a whole-vector ranking is a shape the split can move across
-/// the boundary, so the whole statement falls back rather than being cut.
+/// Neither an aggregate above another aggregate nor a whole-vector consumer is a shape the split can
+/// move across the boundary, so the per-series prefix is cut into its own segment and everything
+/// above it, the histogram fold included, runs once over every segment's frames.
 #[tokio::test]
-async fn a_histogram_aggregate_the_split_declines_keeps_the_existing_plan() {
+async fn a_histogram_fold_the_split_declines_is_segmented() {
     for query in [
         "sum(sum(some_metric))",
         "count(sum(some_metric))",
         "min(sum(some_metric))",
         "avg(sum(some_metric))",
-        "topk(1, sum(some_metric))",
+        "sort(sum(some_metric))",
+        "scalar(sum(some_metric))",
+        "absent(sum(some_metric))",
+        "sum(sort(some_metric))",
     ] {
         let table_provider = build_test_native_histogram_table_provider("some_metric").await;
         let plan = build_native_fused_plan_with_provider(query, true, table_provider).await;
         let display = plan.display_indent_schema().to_string();
+        assert_eq!(None, take_reported_decline(), "{query}: {display}");
+        let fused =
+            find_fused_series(&plan).unwrap_or_else(|| panic!("{query} left the route: {display}"));
         assert!(
-            find_fused_series(&plan).is_none(),
-            "{query} ran a histogram fold per segment: {display}"
+            fused
+                .tree()
+                .root()
+                .any(&|node| matches!(node.expr, NativeExpr::Aggregate { .. })),
+            "{query} does not fold above its segment: {display}"
         );
-        // The fallback is the legacy plan, not a native segment above a missing partial.
         assert!(
-            !display.contains("FusedSeriesExec"),
-            "{query} was segmented instead of kept: {display}"
+            find_final_split(&plan).is_none(),
+            "{query} was split instead of segmented: {display}"
         );
     }
 }
 
-/// The gates that admit a histogram fold do not admit the shapes whose histogram state has no
-/// execution: a canonical merge carrying histograms.
+/// A ranking ranks a series' float samples and skips its histograms, so neither plan answers
+/// anything here, and the split is taken over the histogram `Final` fold regardless.
 #[tokio::test]
-async fn histogram_state_stays_out_of_the_shapes_it_cannot_cross() {
-    // A `Merge` on the aggregate's own input side is such a shape. The merge answers one series per
-    // label set from pieces that are spread over the scan's partitions, and a split keeps it in the
-    // per-partition prefix, where two colliding pieces from different partitions are folded apart
-    // instead of reported. A histogram fold has no execution above a boundary either - the chain
-    // this route builds there folds floats - so the statement keeps the existing plan.
+async fn a_ranking_above_a_histogram_fold_splits_without_ranking_a_histogram() {
     let table_provider = build_test_native_histogram_table_provider("some_metric").await;
-    let plan = build_native_fused_plan_with_provider(
+    let plan =
+        build_native_fused_plan_with_provider("topk(1, sum(some_metric))", true, table_provider)
+            .await;
+    let display = plan.display_indent().to_string();
+    let finalize = find_final_split(&plan)
+        .unwrap_or_else(|| panic!("the ranking must split into a Partial and a Final: {display}"));
+    let NativeExpr::Vector {
+        input,
+        op: BoundVectorOp::TopK { k, top, group },
+    } = &finalize.tree().root().expr
+    else {
+        panic!("the Final node's root must be the ranking: {display}");
+    };
+    assert_eq!(
+        (1.0, true),
+        (*k, *top),
+        "the ranking keeps the query's own `k` and direction: {display}"
+    );
+    assert!(
+        matches!(group, Grouping::By(labels) if labels.is_empty()),
+        "the ranking keeps the grouping the query wrote: {display}"
+    );
+    assert!(
+        matches!(
+            &input.expr,
+            NativeExpr::Aggregate { op, .. }
+                if op.stage == AggregateStage::Final
+                    && op.field_kind == FieldKind::Histogram
+        ),
+        "the ranking must read the Final fold of a histogram state: {display}"
+    );
+    let partial = partial_below(finalize)
+        .unwrap_or_else(|| panic!("the Final must read a Partial producer: {display}"));
+    let NativeExpr::Aggregate { input, op } = &partial.tree().root().expr else {
+        panic!("the producer must be the fold of the state: {display}");
+    };
+    assert_eq!(
+        (AggregateStage::Partial, FieldKind::Histogram),
+        (op.stage, op.field_kind),
+        "the producer must export Partial histogram state: {display}"
+    );
+    assert!(
+        !input.inputs().is_empty()
+            && input.inputs().iter().all(|input| input
+                .output
+                .samples()
+                .is_some_and(|schema| schema.eval_grid.is_none())),
+        "the producer must fold the raw series it read: {display}"
+    );
+    assert_eq!(
+        Some(FieldKind::Histogram),
+        finalize
+            .tree()
+            .root()
+            .output_field_kind(Some(FieldKind::Histogram)),
+        "the ranking hands on the histogram column it read: {display}"
+    );
+}
+
+/// A histogram fold above a canonical merge runs natively.
+///
+/// The split refuses a merge on the fold's input side, because the merge has to collect each label
+/// set from every partition. The merge is therefore a segment boundary of its own, and the fold
+/// runs once above what it collected, so two colliding series are reported rather than folded apart.
+#[tokio::test]
+async fn histogram_state_crosses_a_canonical_merge() {
+    for query in [
         "sum(label_replace(some_metric, \"tag_0\", \"x\", \"tag_0\", \".*\"))",
-        true,
-        table_provider,
-    )
-    .await;
-    let display = plan.display_indent_schema().to_string();
-    assert!(
-        find_fused_series(&plan).is_none(),
-        "the collected histogram fold ran a native fold: {display}"
-    );
-    // Two aggregates are two cuts, which this split still cannot carry: the inner one would have to
-    // be replanned as its own pair above the outer one's answer.
-    let table_provider = build_test_native_histogram_table_provider("some_metric").await;
-    let plan = build_native_fused_plan_with_provider(
         "sum(sum(label_replace(some_metric, \"tag_0\", \"x\", \"tag_0\", \".*\")))",
-        true,
-        table_provider,
-    )
-    .await;
-    assert!(
-        find_fused_series(&plan).is_none(),
-        "the two-aggregate shape ran a native fold: {}",
-        plan.display_indent_schema()
-    );
+    ] {
+        let table_provider = build_test_native_histogram_table_provider("some_metric").await;
+        let plan = build_native_fused_plan_with_provider(query, true, table_provider).await;
+        let display = plan.display_indent_schema().to_string();
+        assert_eq!(None, take_reported_decline(), "{query}: {display}");
+        let fused =
+            find_fused_series(&plan).unwrap_or_else(|| panic!("{query} left the route: {display}"));
+        assert!(
+            matches!(fused.tree().root().expr, NativeExpr::Aggregate { .. }),
+            "{query} does not fold natively: {display}"
+        );
+        assert!(
+            find_final_split(&plan).is_none(),
+            "{query} split across the merge: {display}"
+        );
+    }
     // Two histogram tables are a multi-input tree, but each fold is its own subtree: the binary
     // above them combines two already-folded histograms, so no aggregate state crosses the pairing
-    // and the statement runs. The state gate is about an aggregate reading several inputs, not
-    // about a value built from two of them.
+    // and the statement runs.
     let provider = build_test_native_histogram_tables(&["some_metric", "other_metric"]).await;
     let plan = build_native_fused_plan_with_provider(
         "sum(some_metric) + sum(other_metric)",
@@ -18339,53 +18372,128 @@ async fn a_float_tree_still_segments_next_to_the_histogram_gates() {
     }
 }
 
-/// A statement named after the column its own layout publishes keeps the answer it owes.
+/// A statement named after the column its own layout publishes takes a free grid name, or is
+/// refused when the name it would need is one a tag already holds.
 ///
 /// A table that does not exist has no column of its own to name the grid after, so the planner
 /// fabricates the existing planner's synthetic `time` column for it. `time` is therefore both the
-/// metric's name - which names the value column - and that grid, and `__name__` is both a metric
-/// name and the row-name column every samples layout publishes. Prometheus answers both statements
-/// with the empty vector: the first publishes its grid under a free synthetic name, and the second
-/// is a layout the rows contract cannot name, so it keeps the existing plan, which answers empty.
+/// metric's name - which names the value column - and that grid, so the grid moves to a free
+/// synthetic name. `__name__` would have to publish the row-name column as its value column: no
+/// layout here can declare that, so the route refuses the statement with that cause.
 #[tokio::test]
-async fn native_missing_table_named_after_its_own_columns_answers_the_empty_vector() {
-    for (query, native) in [("time", true), ("__name__", false)] {
-        let plan = build_native_fused_plan_with_provider(
-            query,
-            true,
-            named_missing_table_provider().await,
+async fn native_missing_table_named_after_its_own_columns_takes_a_free_grid_name() {
+    let plan =
+        build_native_fused_plan_with_provider("time", true, named_missing_table_provider().await)
+            .await;
+    assert!(find_fused_series(&plan).is_some(), "{plan:?}");
+    let columns = plan
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| field.name().as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        vec!["native_time_0", "time", METRIC_NAME],
+        columns,
+        "the grid takes a free synthetic name"
+    );
+    assert_eq!(
+        "value_column_collides_with_a_tag",
+        native_decline_reason("__name__", named_missing_table_provider().await).await,
+        "`__name__` names both the value column and a tag"
+    );
+}
+
+/// A fold over a pairing of two histogram metrics runs natively.
+///
+/// The pairing is segmented into a frame of its own and the fold runs once above it, so every
+/// contribution meets in one execution.
+#[tokio::test]
+async fn a_histogram_fold_over_several_inputs_runs_natively() {
+    for query in [
+        "sum(some_metric + other_metric)",
+        "avg by (tag_0) (some_metric - other_metric)",
+        "count(some_metric + other_metric)",
+        "histogram_count(sum(some_metric + other_metric))",
+        "sum without (tag_0) (some_metric or other_metric)",
+    ] {
+        let provider = build_test_native_histogram_tables(&["some_metric", "other_metric"]).await;
+        let plan = build_native_fused_plan_with_provider(query, true, provider).await;
+        let display = plan.display_indent_schema().to_string();
+        assert_eq!(None, take_reported_decline(), "{query}: {display}");
+        let LogicalPlan::Extension(Extension { node }) = &plan else {
+            panic!("{query} is not answered by a native node: {display}");
+        };
+        let fused = node
+            .as_any()
+            .downcast_ref::<FusedSeries>()
+            .unwrap_or_else(|| panic!("{query} is not answered by a native node: {display}"));
+        assert!(
+            fused
+                .tree()
+                .root()
+                .any(&|node| matches!(node.expr, NativeExpr::Aggregate { .. })),
+            "{query} left its fold to the existing plan: {display}"
+        );
+    }
+}
+
+/// An empty destination is not a label name, so both routes reject it at evaluation, as
+/// Prometheus does.
+#[tokio::test]
+async fn count_values_with_an_empty_destination_is_rejected_on_both_routes() {
+    async fn plan(query: &str, native: bool) -> crate::promql::error::Result<LogicalPlan> {
+        let table_provider = build_test_table_provider_with_options(
+            &[(DEFAULT_SCHEMA_NAME.to_string(), "some_metric".to_string())],
+            1,
+            1,
+            vec![],
+            ConcreteDataType::timestamp_millisecond_datatype(),
+            false,
+            ConcreteDataType::float64_datatype(),
+            NATIVE_ENGINE,
         )
         .await;
-        assert_eq!(
-            native,
-            find_fused_series(&plan).is_some(),
-            "`{query}`: {plan:?}"
-        );
-        let columns = plan
-            .schema()
-            .fields()
-            .iter()
-            .map(|field| field.name().as_str())
-            .collect::<Vec<_>>();
-        if native {
-            assert_eq!(
-                vec!["native_time_0", query, METRIC_NAME],
-                columns,
-                "`{query}`: the grid takes a free synthetic name"
-            );
-        }
-        let stmt = build_eval_stmt(query);
-        let state = build_query_engine_state();
-        let plan = PromPlanner::stmt_to_plan_with_annotations(
-            named_missing_table_provider().await,
-            &stmt,
-            &state,
+        PromPlanner::stmt_to_plan_with_annotations(
+            table_provider,
+            &build_eval_stmt(query),
+            &build_query_engine_state(),
             None,
-            true,
+            native,
         )
         .await
-        .unwrap_or_else(|error| panic!("`{query}` is not planned at all: {error}"));
-        let (_, batches) = execute(plan, &state).await;
-        assert_eq!(0, batch_rows(&batches), "`{query}`: {batches:?}");
+    }
+
+    for (query, reason) in [
+        (
+            "count_values(\"\", vector(1))",
+            "data_free_root_has_no_labels",
+        ),
+        (
+            "count_values(\"\", some_metric)",
+            "root_has_no_output_labels",
+        ),
+    ] {
+        let error = plan(query, false)
+            .await
+            .expect_err("an empty destination is not a label name");
+        assert!(
+            matches!(
+                &error,
+                crate::promql::error::Error::InvalidLabelName { label_name, .. }
+                    if label_name.is_empty()
+            ),
+            "`{query}`: {error}"
+        );
+        assert!(
+            error.to_string().contains("invalid label name \"\""),
+            "`{query}` names the empty destination: {error}"
+        );
+        // The destination is what this route reads its output labels from, so an empty one is
+        // refused before the label name is read.
+        let native = plan(query, true)
+            .await
+            .expect_err("an empty destination leaves the route no output label");
+        assert_eq!(reason, decline_reason(&native), "`{query}`: {native}");
     }
 }

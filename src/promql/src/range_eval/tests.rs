@@ -53,6 +53,7 @@ use crate::grid_series::reference::{
 use crate::grid_series::{GridSample, GridSeriesBuilder};
 use crate::histogram_eval::float_histogram::FloatHistogram;
 use crate::range_array::RangeArray;
+use crate::raw_time::RawTimeUnit;
 use crate::select::{LabelMatcher, MatchOp, absent, absent_labels};
 
 /// One raw row: source timestamp and a value per field, `None` when missing.
@@ -1961,6 +1962,46 @@ fn a_series_that_ends_early_still_closes() {
     assert_eq!(rows_with_a_value(&closed.series), 0);
 }
 
+/// Two microsecond samples in one millisecond share a window time, so a chunk ending on the first
+/// one has not settled the window ending at that millisecond: the second may arrive next.
+#[test]
+fn samples_of_one_millisecond_split_across_chunks_stay_in_one_window() {
+    let window = RangeWindow {
+        range_ms: 1,
+        offset_ms: 0,
+        anchor_ms: None,
+        modifier: None,
+    };
+    let rows: Vec<Row> = vec![(1_001, vec![Some(1.0)]), (1_500, vec![Some(2.0)])];
+    for pieces in [
+        vec![chunk(&rows, 1, 0, true)],
+        vec![
+            chunk(&rows[..1], 1, 0, false),
+            chunk(&rows[1..], 1, 0, true),
+        ],
+    ] {
+        let mut evaluator = RangeEvaluator::try_new(
+            &raw_schema(1),
+            grid(2, 1, 1),
+            window,
+            RangeFunction::CountOverTime,
+        )
+        .unwrap()
+        .with_raw_time_unit(RawTimeUnit::Microsecond);
+        let chunks = collect_chunks(&mut evaluator, &pieces);
+        let series =
+            fold_chunks(&chunks, evaluator.output_schema()).expect("the window has samples");
+        let counts: Vec<_> = series.fields.as_slice()[0]
+            .iter()
+            .filter_map(|sample| match sample {
+                SampleRef::Float(value) => Some(value),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(counts, [2.0], "{} chunks", pieces.len());
+    }
+}
+
 /// An empty closing chunk drops `__name__` like the chunks before it.
 #[test]
 fn the_closing_chunk_is_labelled_like_the_chunks_before_it() {
@@ -2323,15 +2364,16 @@ fn rejects_invalid_parameters() {
         anchor_ms: None,
         modifier: None,
     };
-    assert!(matches!(
+    assert!(
         RangeEvaluator::try_new(
             &raw_schema(1),
             grid(0, 10, 4),
             far_offset,
             RangeFunction::PredictLinear(0.0)
-        ),
-        Err(DataFusionError::Plan(_))
-    ));
+        )
+        .is_ok(),
+        "a predict_linear horizon past i64 is read widened, not refused"
+    );
 
     let unrepresentable_anchor = RangeWindow {
         range_ms: 10,
@@ -2899,36 +2941,14 @@ fn rejects_input_of_the_other_kind() {
 /// The range function a golden fixture names, with its constant arguments.
 fn range_function(name: &str, params: &[f64]) -> RangeFunction {
     match name {
-        "rate" => RangeFunction::Rate,
-        "increase" => RangeFunction::Increase,
-        "delta" => RangeFunction::Delta,
-        "irate" => RangeFunction::Irate,
-        "idelta" => RangeFunction::Idelta,
-        "avg_over_time" => RangeFunction::AvgOverTime,
-        "min_over_time" => RangeFunction::MinOverTime,
-        "max_over_time" => RangeFunction::MaxOverTime,
-        "sum_over_time" => RangeFunction::SumOverTime,
-        "count_over_time" => RangeFunction::CountOverTime,
-        "last_over_time" => RangeFunction::LastOverTime,
-        "present_over_time" => RangeFunction::PresentOverTime,
-        "stddev_over_time" => RangeFunction::StddevOverTime,
-        "stdvar_over_time" => RangeFunction::StdvarOverTime,
         "quantile_over_time" => RangeFunction::QuantileOverTime(params[0]),
-        "resets" => RangeFunction::Resets,
-        "changes" => RangeFunction::Changes,
-        "deriv" => RangeFunction::Deriv,
         "predict_linear" => RangeFunction::PredictLinear(params[0]),
         "double_exponential_smoothing" => RangeFunction::DoubleExponentialSmoothing {
             smoothing: params[0],
             trend: params[1],
         },
-        "first_over_time" => RangeFunction::FirstOverTime,
-        "mad_over_time" => RangeFunction::MadOverTime,
-        "ts_of_first_over_time" => RangeFunction::TsOfFirstOverTime,
-        "ts_of_last_over_time" => RangeFunction::TsOfLastOverTime,
-        "ts_of_min_over_time" => RangeFunction::TsOfMinOverTime,
-        "ts_of_max_over_time" => RangeFunction::TsOfMaxOverTime,
-        other => panic!("unknown function {other}"),
+        other => RangeFunction::without_arguments(other)
+            .unwrap_or_else(|| panic!("unknown function {other}")),
     }
 }
 

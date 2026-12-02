@@ -436,6 +436,11 @@ pub struct FileMeta {
     /// restore this capability for untrusted inputs.
     #[serde(default, skip_serializing_if = "is_false")]
     pub preserve_row_sequence: bool,
+    /// Whether `greptimedb.deduped` in this file's Parquet footer was emitted
+    /// by an engine writer that folded row versions. Defaults to `false` so
+    /// legacy manifests and checkpoints rewritten across a downgrade fail closed.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dedup_marker_trusted: bool,
     /// Physical encoding, omitted for legacy Parquet files.
     #[serde(default, skip_serializing_if = "FileFormat::is_parquet")]
     pub format: FileFormat,
@@ -517,6 +522,9 @@ impl Debug for FileMeta {
             )
             .field("partition_expr", &self.partition_expr)
             .field("num_series", &self.num_series);
+        if self.dedup_marker_trusted {
+            debug_struct.field("dedup_marker_trusted", &self.dedup_marker_trusted);
+        }
         if self.primary_key_min.is_some() || self.primary_key_max.is_some() {
             debug_struct
                 .field(
@@ -614,7 +622,7 @@ impl FileMeta {
         let mut objects = Vec::with_capacity(parts.len() + 1);
         for (id, part) in parts.iter().enumerate() {
             objects.push(ArtifactObject {
-                path: format!("{dir}part-{id}.{extension}"),
+                path: location::narthex_part_path(&dir, id, extension),
                 file_size: part.file_size,
             });
         }
@@ -944,6 +952,10 @@ impl FileHandle {
         self.inner.meta.num_rows as usize
     }
 
+    pub fn dedup_marker_trusted(&self) -> bool {
+        self.inner.meta.dedup_marker_trusted
+    }
+
     pub fn level(&self) -> Level {
         self.inner.meta.level
     }
@@ -1216,7 +1228,7 @@ pub async fn delete_files(
 #[derive(Clone, Copy)]
 enum UncommittedFile {
     Parquet { index_version: u64, has_index: bool },
-    Narthex,
+    Narthex { samples_parts: Option<usize> },
 }
 
 /// Tracks SSTs from creation until their manifest edit is committed.
@@ -1234,10 +1246,12 @@ pub(crate) struct UncommittedSsts {
 #[async_trait::async_trait]
 impl SstWriteGuard for UncommittedSsts {
     async fn before_create_narthex(&self, file_id: RegionFileId) -> crate::error::Result<()> {
-        self.files
-            .lock()
-            .unwrap()
-            .insert(file_id.file_id(), UncommittedFile::Narthex);
+        self.files.lock().unwrap().insert(
+            file_id.file_id(),
+            UncommittedFile::Narthex {
+                samples_parts: None,
+            },
+        );
         Ok(())
     }
 
@@ -1268,12 +1282,17 @@ impl UncommittedSsts {
         for sst in ssts {
             files.insert(
                 sst.file_id,
-                match sst.format {
+                match &sst.format {
                     FileFormat::Parquet => UncommittedFile::Parquet {
                         index_version: sst.index_metadata.version,
                         has_index: sst.index_metadata.file_size > 0,
                     },
-                    _ => UncommittedFile::Narthex,
+                    FileFormat::NarthexSamples(samples) => UncommittedFile::Narthex {
+                        samples_parts: Some(samples.parts.len()),
+                    },
+                    FileFormat::NarthexSeriesIndex(_) => UncommittedFile::Narthex {
+                        samples_parts: None,
+                    },
                 },
             );
         }
@@ -1329,7 +1348,21 @@ impl UncommittedSsts {
                     file_ids.push((id, index_version));
                     delete_index |= has_index;
                 }
-                UncommittedFile::Narthex => {
+                UncommittedFile::Narthex { samples_parts } => {
+                    if let Some(parts) = samples_parts
+                        && let Some(cache) =
+                            self.cache_manager.as_ref().and_then(|c| c.write_cache())
+                    {
+                        for part in (0..parts)
+                            .map(|i| Some(i as u32))
+                            .chain(std::iter::once(None))
+                        {
+                            cache
+                                .remove(IndexKey::new(self.region_id, id, FileType::Samples(part)))
+                                .await;
+                        }
+                    }
+
                     if let Err(error) = self
                         .access_layer
                         .delete_narthex_artifact(self.region_id, id)

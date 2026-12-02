@@ -68,11 +68,14 @@ use crate::error::{
 use crate::memtable::bulk::context::{BulkIterContext, BulkIterContextRef};
 use crate::memtable::bulk::part_reader::ParquetBulkPartIter;
 use crate::memtable::time_series::{ValueBuilder, Values};
-use crate::memtable::{BoxedRecordBatchIterator, MemScanMetrics, MemtableStats};
+use crate::memtable::{BoxedRecordBatchIterator, EncodedData, MemScanMetrics, MemtableStats};
+use crate::region::options::MergeMode;
 use crate::sst::SeriesEstimator;
+use crate::sst::file::{FileFormat, NarthexPartMeta, NarthexSamplesMeta};
 use crate::sst::index::IndexOutput;
 use crate::sst::parquet::flat_format::primary_key_column_index;
 use crate::sst::parquet::format::{PrimaryKeyArray, PrimaryKeyArrayBuilder};
+use crate::sst::parquet::metadata::deduped_sst_marker;
 use crate::sst::parquet::{
     COLUMN_INDEX_TRUNCATE_LENGTH, PARQUET_METADATA_KEY, RowGroupValueBytes, SstInfo,
     apply_column_compression, apply_float_field_encoding, apply_internal_column_encoding,
@@ -1325,7 +1328,7 @@ impl EncodedBulkPart {
         }
     }
 
-    /// Only Parquet parts can use the existing direct-upload shortcut.
+    /// Returns the single encoded object for a Parquet part.
     pub fn data(&self) -> Option<&Bytes> {
         match &self.payload {
             EncodedBulkPayload::Parquet(part) => Some(&part.data),
@@ -1352,16 +1355,39 @@ impl EncodedBulkPart {
         }
     }
 
-    /// Returns SST metadata for an encoded Parquet part that can be uploaded directly.
-    /// Narthex parts return `None`: they contain in-memory sample blocks rather than
-    /// a complete persisted artifact and currently require decoding and re-encoding on flush.
-    ///
-    /// # Arguments
-    /// * `file_id` - The SST file ID to assign to this part
+    pub(crate) fn encoded_data(&self) -> EncodedData {
+        match &self.payload {
+            EncodedBulkPayload::Parquet(part) => EncodedData::Parquet(part.data.clone()),
+            EncodedBulkPayload::Narthex(part) => EncodedData::Narthex(part.clone()),
+        }
+    }
+
     pub(crate) fn to_sst_info(&self, file_id: FileId) -> Option<SstInfo> {
-        // TODO(yingwen): Support direct flush of encoded Narthex parts by assembling
-        // the persisted manifest/parts inventory and SST metadata without decoding
-        // and re-encoding their sample columns.
+        if let EncodedBulkPayload::Narthex(part) = &self.payload {
+            let unit = self.metadata.region_metadata.time_index_type().unit();
+            let manifest_size = part.manifest().len() as u64;
+            return Some(SstInfo {
+                file_id: part.file_id(),
+                time_range: (
+                    Timestamp::new(self.metadata.min_timestamp, unit),
+                    Timestamp::new(self.metadata.max_timestamp, unit),
+                ),
+                file_size: manifest_size + part.parts().iter().map(|p| p.len() as u64).sum::<u64>(),
+                num_rows: self.metadata.num_rows,
+                num_series: self.metadata.num_series,
+                format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
+                    manifest_size,
+                    parts: part
+                        .parts()
+                        .iter()
+                        .map(|p| NarthexPartMeta {
+                            file_size: p.len() as u64,
+                        })
+                        .collect(),
+                })),
+                ..Default::default()
+            });
+        }
         let parquet_metadata = self.parquet_metadata()?;
         let unit = self.metadata.region_metadata.time_index_type().unit();
         let max_row_group_uncompressed_size = max_row_group_uncompressed_size(parquet_metadata);
@@ -1484,6 +1510,7 @@ pub struct BulkPartEncoder {
     metadata: RegionMetadataRef,
     writer_props: Option<WriterProperties>,
     narthex_format: bool,
+    dedup_mode: Option<MergeMode>,
 }
 
 impl BulkPartEncoder {
@@ -1517,11 +1544,17 @@ impl BulkPartEncoder {
             metadata,
             writer_props,
             narthex_format: false,
+            dedup_mode: None,
         })
     }
 }
 
 impl BulkPartEncoder {
+    pub(crate) fn with_dedup_mode(mut self, mode: Option<MergeMode>) -> Self {
+        self.dedup_mode = mode;
+        self
+    }
+
     pub(crate) fn with_narthex_format(mut self, narthex_format: bool) -> Self {
         self.narthex_format = narthex_format;
         self
@@ -1559,10 +1592,12 @@ impl BulkPartEncoder {
         metrics: &mut BulkPartEncodeMetrics,
     ) -> Result<Option<EncodedBulkPart>> {
         if self.narthex_format {
-            let mut part = crate::series_index::samples::bulk::NarthexBulkPart::default();
+            let mut part = crate::series_index::samples::writer::SamplesWriter::memory(
+                self.metadata.clone(),
+                Default::default(),
+            )?;
             let mut total_rows = 0;
             let mut var_len_bytes = 0;
-            let mut series_estimator = SeriesEstimator::default();
             for batch in iter {
                 let batch = batch?;
                 if batch.num_rows() == 0 {
@@ -1570,15 +1605,18 @@ impl BulkPartEncoder {
                 }
                 metrics.raw_size += record_batch_estimated_size(&batch);
                 var_len_bytes += var_len_value_bytes(&batch);
-                series_estimator.update_flat(&batch);
                 total_rows += batch.num_rows();
                 let start = Instant::now();
-                part.push(&batch)?;
+                part.push_memory(&batch)?;
                 metrics.write_cost += start.elapsed();
             }
             if total_rows == 0 {
                 return Ok(None);
             }
+            let start = Instant::now();
+            let part = part.finish_memory()?;
+            metrics.write_cost += start.elapsed();
+            let num_series = part.series_count();
             metrics.encoded_size += part.size_bytes();
             metrics.num_rows += total_rows;
             return Ok(Some(EncodedBulkPart {
@@ -1589,7 +1627,7 @@ impl BulkPartEncoder {
                     min_timestamp,
                     max_timestamp,
                     region_metadata: self.metadata.clone(),
-                    num_series: series_estimator.finish(),
+                    num_series,
                     min_sequence: *sequence_bounds.start(),
                     max_sequence: *sequence_bounds.end(),
                 },
@@ -1640,6 +1678,13 @@ impl BulkPartEncoder {
         let close_start = Instant::now();
         for kv in row_group_value_bytes.into_key_values() {
             writer.append_key_value_metadata(kv);
+        }
+        if self.dedup_mode == Some(MergeMode::LastNonNull) {
+            // The final row group must also participate in the delete check.
+            writer.flush().context(EncodeMemtableSnafu)?;
+        }
+        if let Some(marker) = deduped_sst_marker(self.dedup_mode, writer.flushed_row_groups()) {
+            writer.append_key_value_metadata(marker);
         }
         let file_metadata = writer.close().context(EncodeMemtableSnafu)?;
         metrics.write_cost += close_start.elapsed();

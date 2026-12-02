@@ -107,6 +107,9 @@ impl Display for PkSample {
 
 #[derive(Default, Clone, Debug, PartialEq)]
 pub struct ScanRequest {
+    /// Requests bounded asynchronous exact-count preparation for a scalar COUNT.
+    /// This is an optimization hint; unsupported scans retain normal execution.
+    pub metadata_aggr_hint: bool,
     /// Optional projection information for the scan. `None` reads all root
     /// columns.
     pub projection: Option<Vec<usize>>,

@@ -48,8 +48,8 @@ use crate::error::{
 use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
 use crate::memtable::bulk::ENCODE_ROW_THRESHOLD;
 use crate::memtable::{
-    BoxedRecordBatchIterator, EncodedRange, MemtableRange, MemtableRanges, RangesOptions,
-    group_by_sequence,
+    BoxedRecordBatchIterator, EncodedData, EncodedRange, MemtableRange, MemtableRanges,
+    RangesOptions, group_by_sequence,
 };
 use crate::metrics::{
     FLUSH_BYTES_TOTAL, FLUSH_ELAPSED, FLUSH_FAILURE_TOTAL, FLUSH_FILE_TOTAL, FLUSH_REQUESTS_TOTAL,
@@ -68,7 +68,7 @@ use crate::request::{
 use crate::schedule::CancellableTaskState;
 use crate::schedule::scheduler::{Job, SchedulerRef};
 use crate::sst::file::{FileMeta, UncommittedSsts};
-use crate::sst::parquet::metadata::extract_primary_key_range;
+use crate::sst::parquet::metadata::{extract_primary_key_range, has_deduped_sst_marker};
 use crate::sst::parquet::{
     DEFAULT_READ_BATCH_SIZE, DEFAULT_ROW_GROUP_SIZE, SstInfo, WriteOptions, flat_format,
     row_group_size_for,
@@ -846,6 +846,11 @@ impl MemtableSstWriter {
                         .file_metadata
                         .as_ref()
                         .and_then(|meta| extract_primary_key_range(meta, &version.metadata));
+                    let dedup_marker_trusted = matches!(self.kind, MemtableWriteKind::Flush(_))
+                        && sst_info
+                            .file_metadata
+                            .as_deref()
+                            .is_some_and(has_deduped_sst_marker);
                     file_metas.push(Self::new_file_meta(
                         self.region_id,
                         max_sequence,
@@ -854,6 +859,7 @@ impl MemtableSstWriter {
                         pk_range,
                         version.options.preserve_row_sequence
                             || version.options.sst_format == Some(FormatType::Narthex),
+                        dedup_marker_trusted,
                     )?);
                 }
                 if self.hook.is_some() {
@@ -908,8 +914,12 @@ impl MemtableSstWriter {
         let file_total = self.file_total();
         let mut tasks = Vec::with_capacity(flat_sources.encoded.len() + flat_sources.sources.len());
         let num_encoded = flat_sources.encoded.len();
+        let dedup_mode = (matches!(self.kind, MemtableWriteKind::Flush(_))
+            && !version.options.append_mode)
+            .then(|| version.options.merge_mode());
         for (source, max_sequence) in flat_sources.sources {
-            let write_request = self.new_write_request(version, max_sequence, source);
+            let write_request =
+                self.new_write_request(version, max_sequence, source.with_dedup_mode(dedup_mode));
             let access_layer = self.access_layer.clone();
             let write_opts = write_opts.clone();
             let semaphore = self.write_semaphore.clone();
@@ -945,21 +955,38 @@ impl MemtableSstWriter {
             });
             // Index creation runs after the SST is uploaded, so cancellation can land after the
             // upload. Own the files before uploading them.
-            uncommitted.track_before_upload(encoded.sst_info.file_id, index_build_params.is_some());
+            match &encoded.data {
+                EncodedData::Parquet(_) => uncommitted
+                    .track_before_upload(encoded.sst_info.file_id, index_build_params.is_some()),
+                EncodedData::Narthex(..) => {
+                    uncommitted.track(std::slice::from_ref(&encoded.sst_info))
+                }
+            }
             let task = common_runtime::spawn_global(async move {
                 let _permit = semaphore.acquire().await.unwrap();
                 let mut metrics = Metrics::new(write_type);
-                access_layer
-                    .put_sst(
-                        &encoded.data,
-                        region_id,
-                        &mut encoded.sst_info,
-                        &cache_manager,
-                        write_buffer_size,
-                        index_build_params,
-                        &mut metrics,
-                    )
-                    .await?;
+                match &encoded.data {
+                    EncodedData::Narthex(part) => {
+                        let start = Instant::now();
+                        access_layer
+                            .put_narthex_part(region_id, part, &cache_manager)
+                            .await?;
+                        metrics.write_batch = start.elapsed();
+                    }
+                    EncodedData::Parquet(data) => {
+                        access_layer
+                            .put_sst(
+                                data,
+                                region_id,
+                                &mut encoded.sst_info,
+                                &cache_manager,
+                                write_buffer_size,
+                                index_build_params,
+                                &mut metrics,
+                            )
+                            .await?
+                    }
+                }
                 uncommitted.track(std::slice::from_ref(&encoded.sst_info));
                 file_total.inc();
                 Ok((max_sequence, smallvec![encoded.sst_info], metrics))
@@ -1007,6 +1034,7 @@ impl MemtableSstWriter {
         partition_expr: Option<PartitionExpr>,
         primary_key_range: Option<(Bytes, Bytes)>,
         preserve_row_sequence: bool,
+        dedup_marker_trusted: bool,
     ) -> Result<FileMeta> {
         let (primary_key_min, primary_key_max) = match primary_key_range {
             Some((min, max)) => (Some(min), Some(max)),
@@ -1032,6 +1060,7 @@ impl MemtableSstWriter {
             primary_key_min,
             primary_key_max,
             preserve_row_sequence,
+            dedup_marker_trusted,
             format: sst_info.format.clone(),
         })
     }
@@ -1139,25 +1168,31 @@ fn memtable_flat_sources(
         sources: SmallVec::new(),
         encoded: SmallVec::new(),
     };
+    let components: Vec<_> = components
+        .into_iter()
+        .map(|component| {
+            let direct = match component.as_slice() {
+                [range] => range.encoded().filter(|encoded| match &encoded.data {
+                    EncodedData::Parquet(_) => options.sst_format != Some(FormatType::Narthex),
+                    // Schema-changing ALTER flushes before replacing the memtables. Tail
+                    // replay builds and flushes each chunk with one metadata snapshot.
+                    EncodedData::Narthex(_) => options.sst_format == Some(FormatType::Narthex),
+                }),
+                _ => None,
+            };
+            (component, direct)
+        })
+        .collect();
     let mut rows_remaining = components
         .iter()
-        .filter(|component| {
-            options.sst_format == Some(FormatType::Narthex)
-                || component.len() != 1
-                || component[0].encoded().is_none()
-        })
-        .flatten()
+        .filter(|(_, direct)| direct.is_none())
+        .flat_map(|(component, _)| component.iter())
         .map(MemtableRange::num_rows)
         .sum::<usize>();
     let mut pending = Vec::new();
     let mut pending_rows = 0;
-    for component in components {
-        // A standalone encoded component is an ordering barrier. Do not merge
-        // raw ranges on either side while uploading the intervening rows as-is.
-        if options.sst_format != Some(FormatType::Narthex)
-            && component.len() == 1
-            && let Some(encoded) = component[0].encoded()
-        {
+    for (component, direct) in components {
+        if let Some(encoded) = direct {
             if !pending.is_empty() {
                 flat_sources.sources.push(build_flush_source(
                     &schema,
@@ -2603,6 +2638,84 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn test_tail_replay_does_not_trust_a_preencoded_bulk_marker() {
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        use store_api::region_engine::RegionEngine;
+        use store_api::region_request::RegionRequest;
+
+        use crate::test_util::{
+            CreateRequestBuilder, TestEnv, build_rows_for_key, put_rows, rows_schema,
+        };
+
+        let mut env = TestEnv::new().await;
+        let config = Arc::new(MitoConfig::default());
+        let engine = env.create_engine(config.as_ref().clone()).await;
+        let region_id = RegionId::new(1, 1);
+        let create = CreateRequestBuilder::new()
+            .insert_option("memtable.type", "bulk")
+            .insert_option("memtable.bulk.merge_threshold", "2")
+            .insert_option("memtable.bulk.encode_row_threshold", "1")
+            .insert_option("memtable.bulk.encode_bytes_threshold", "1")
+            .build();
+        let schema = rows_schema(&create);
+        engine
+            .handle_request(region_id, RegionRequest::Create(create))
+            .await
+            .unwrap();
+        for (start, end) in [(0, 3), (3, 6)] {
+            put_rows(
+                &engine,
+                region_id,
+                Rows {
+                    schema: schema.clone(),
+                    rows: build_rows_for_key("a", start, end, 0),
+                },
+            )
+            .await;
+        }
+        let region = engine.get_region(region_id).unwrap();
+        for memtable in region.version().memtables.list_memtables() {
+            memtable.compact(false).unwrap();
+        }
+        region.version_control.freeze_mutable().unwrap();
+
+        let cache = Arc::new(CacheManager::default());
+        let writer = MemtableSstWriter::new_tail_replay(
+            &region,
+            config,
+            cache.clone(),
+            Arc::new(Semaphore::new(1)),
+        );
+        let uncommitted = UncommittedSsts::new(region_id, region.access_layer.clone(), Some(cache));
+        let written = writer
+            .do_flush_memtables(
+                &region.version(),
+                WriteOptions::default(),
+                &CancellableTaskState::new(),
+                &uncommitted,
+            )
+            .await
+            .unwrap();
+        assert_eq!(written.encoded_part_count, 1);
+        let [file] = written.file_metas.as_slice() else {
+            panic!("expected one SST");
+        };
+        assert_eq!(file.num_rows, 6);
+        assert!(!file.dedup_marker_trusted);
+        let bytes = region
+            .access_layer
+            .object_store()
+            .read(&file.file_path(region.table_dir(), region.path_type()))
+            .await
+            .unwrap()
+            .to_bytes();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
+        assert!(has_deduped_sst_marker(reader.metadata()));
+        uncommitted.cleanup().await;
+        engine.stop().await.unwrap();
+    }
+
     #[test]
     fn test_memtable_flat_sources_uses_non_encoded_schema() -> Result<()> {
         struct TestIterBuilder {
@@ -2639,7 +2752,7 @@ mod tests {
 
             fn encoded_range(&self) -> Option<EncodedRange> {
                 self.batch.is_none().then(|| EncodedRange {
-                    data: Bytes::new(),
+                    data: EncodedData::Parquet(Bytes::new()),
                     sst_info: SstInfo::default(),
                     _charges: Vec::new(),
                 })

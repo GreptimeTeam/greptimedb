@@ -548,6 +548,8 @@ async fn check_sparse_upsert_after_adding_nullable_tag(format: &str) -> Whatever
     let engine = env.create_engine(MitoConfig::default()).await;
     let region_id = RegionId::new(1024, 0);
     let request = sparse_metric_create_request(format);
+    let table_dir = request.table_dir.clone();
+    let mut encoded = None;
     engine
         .handle_request(region_id, RegionRequest::Create(request))
         .await?;
@@ -568,9 +570,10 @@ async fn check_sparse_upsert_after_adding_nullable_tag(format: &str) -> Whatever
             let ranges = memtable.ranges(None, crate::memtable::RangesOptions::default())?;
             assert_eq!(ranges.ranges.len(), 1);
             let range = ranges.ranges.values().next().unwrap();
-            // Two input parts were merged and encoded, but narthex parts cannot
-            // use the Parquet direct-upload shortcut.
-            assert!(range.encoded().is_none());
+            let crate::memtable::EncodedData::Narthex(part) = range.encoded().unwrap().data else {
+                panic!("expected a native encoded range");
+            };
+            encoded = Some(part);
             let decoded = range
                 .build_record_batch_iter(None, None)?
                 .collect::<crate::error::Result<Vec<_>>>()?;
@@ -588,6 +591,37 @@ async fn check_sparse_upsert_after_adding_nullable_tag(format: &str) -> Whatever
         assert!(batches.pretty_print()?.contains("1.0"));
     }
     test_util::flush_region(&engine, region_id, None).await;
+    if let Some(encoded) = encoded {
+        reopen_region(&engine, region_id, table_dir, true, HashMap::new()).await;
+        let region = engine.get_region(region_id).unwrap();
+        let version = region.version();
+        let file = version.ssts.levels()[0].files.values().next().unwrap();
+        assert_eq!(file.meta_ref().file_id, encoded.file_id());
+        let layer = &region.access_layer;
+        let prefix = crate::sst::location::narthex_file_dir(
+            &layer.build_region_dir(region_id),
+            encoded.file_id(),
+        );
+        let store = layer.object_store();
+        assert_eq!(
+            &store
+                .read(&crate::sst::location::narthex_manifest_path(&prefix))
+                .await
+                .unwrap()
+                .to_bytes(),
+            encoded.manifest()
+        );
+        for (i, part) in encoded.parts().iter().enumerate() {
+            assert_eq!(
+                &store
+                    .read(&format!("{prefix}part-{i}.samples"))
+                    .await
+                    .unwrap()
+                    .to_bytes(),
+                part
+            );
+        }
+    }
     engine
         .handle_request(
             region_id,
@@ -641,12 +675,21 @@ async fn check_sparse_upsert_after_adding_nullable_tag(format: &str) -> Whatever
 #[tokio::test]
 async fn test_narthex_index_counts_rows_across_flushes() -> WhateverResult<()> {
     let mut env = TestEnv::new().await;
+    let cache_root = env.data_home().join("write-cache");
     let engine = env
-        .create_engine(MitoConfig {
-            experimental_enable_series_index: true,
-            experimental_series_index_min_files: 1,
-            ..Default::default()
-        })
+        .create_engine(
+            MitoConfig {
+                enable_refill_cache_on_read: false,
+                experimental_enable_series_index: true,
+                experimental_series_index_min_files: 1,
+                ..Default::default()
+            }
+            .enable_write_cache(
+                cache_root.to_string_lossy().into_owned(),
+                common_base::readable_size::ReadableSize::mb(64),
+                None,
+            ),
+        )
         .await;
     let id = RegionId::new(1024, 0);
     engine
@@ -657,11 +700,25 @@ async fn test_narthex_index_counts_rows_across_flushes() -> WhateverResult<()> {
         .await?;
     let region = engine.find_region(id).unwrap();
     let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
+    let mut encoded = None;
     for timestamps in [&[1000, 2000][..], &[3000]] {
         for &ts in timestamps {
             engine
                 .handle_request(id, test_util::sparse_metric_put(key.clone(), ts, Some(1.0)))
                 .await?;
+        }
+        if timestamps.len() > 1 {
+            let version = region.version();
+            let memtable = version.memtables.list_memtables().pop().unwrap();
+            memtable.compact(false).unwrap();
+            let ranges = memtable
+                .ranges(None, crate::memtable::RangesOptions::default())
+                .unwrap();
+            let range = ranges.ranges.values().next().unwrap().encoded().unwrap();
+            let crate::memtable::EncodedData::Narthex(part) = range.data else {
+                panic!("expected encoded Narthex samples");
+            };
+            encoded = Some(part);
         }
         test_util::flush_region(&engine, id, None).await;
     }
@@ -669,17 +726,91 @@ async fn test_narthex_index_counts_rows_across_flushes() -> WhateverResult<()> {
         .handle_request(id, build_series_index_request())
         .await?;
     let version = region.version();
+    let encoded = encoded.unwrap();
+    assert!(
+        version.ssts.levels()[0]
+            .files
+            .contains_key(&encoded.file_id())
+    );
     let file = version.ssts.series_indexes().values().next().unwrap();
+    let disk = engine.cache_manager().write_cache().unwrap().file_cache();
+    for handle in version
+        .ssts
+        .levels()
+        .iter()
+        .flat_map(|level| level.files.values())
+        .chain(std::iter::once(file))
+    {
+        let objects = crate::cache::file_cache::IndexKey::narthex_objects(
+            handle.meta_ref(),
+            &region.access_layer.build_region_dir(id),
+        );
+        for (i, (key, object)) in objects.into_iter().enumerate() {
+            let range = 0..object.file_size;
+            let cached = disk
+                .read_ranges(key, std::slice::from_ref(&range))
+                .await
+                .expect("Narthex write-through");
+            if key.file_id == encoded.file_id() {
+                let bytes = encoded.parts().get(i).unwrap_or_else(|| encoded.manifest());
+                assert_eq!(&cached[0], bytes);
+            }
+            assert_eq!(
+                cached[0],
+                region
+                    .access_layer
+                    .object_store()
+                    .read(&object.path)
+                    .await
+                    .unwrap()
+                    .to_bytes()
+            );
+        }
+    }
+    let region_dir = region.access_layer.build_region_dir(id);
+    let local = disk.local_store();
+    let request = crate::series_index::format::SeriesReadRequest {
+        projection: vec![
+            crate::series_index::ROW_COUNT_COLUMN.to_owned(),
+            store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME.to_owned(),
+        ],
+        ..Default::default()
+    };
+    // A cold descriptor read must also surface invalid local metadata while the remote is healthy.
+    let manifest_key = crate::cache::file_cache::IndexKey::new(
+        id,
+        file.meta_ref().file_id,
+        crate::cache::file_cache::FileType::Series(None),
+    );
+    let manifest_path = disk.cache_file_path(manifest_key);
+    let mut manifest = local.read(&manifest_path).await.unwrap().to_vec();
+    manifest[0] = 0;
+    local.write(&manifest_path, manifest).await.unwrap();
+    let result = crate::series_index::columnar::reader::ColumnarReader::open_cached(
+        region.access_layer.object_store().clone(),
+        file.clone(),
+        &region_dir,
+        crate::cache::columnar::MetadataCache::maintenance(engine.cache_manager().write_cache()),
+    )
+    .await;
+    let error = result
+        .err()
+        .expect("invalid cached manifest must fail decoding");
+    assert!(
+        error
+            .to_string()
+            .contains("series manifest is not readable"),
+        "{error}"
+    );
+    assert!(disk.contains_key(&manifest_key));
+    // Read the authoritative series index to verify its stored row counts.
     let reader = crate::series_index::columnar::reader::ColumnarReader::open(
         region.access_layer.object_store().clone(),
         file.clone(),
-        &region.access_layer.build_region_dir(id),
+        &region_dir,
     )
     .await?;
-    let mut stream = reader.read(crate::series_index::format::SeriesReadRequest {
-        projection: vec![crate::series_index::ROW_COUNT_COLUMN.to_owned()],
-        ..Default::default()
-    })?;
+    let mut stream = reader.read(request)?;
     let batch = stream.try_next().await?.unwrap();
     let counts = batch
         .column(0)
@@ -797,6 +928,7 @@ async fn test_narthex_merge_existing_series_indexes() -> WhateverResult<()> {
         seed.series_indexes_to_add.push(
             crate::sst::narthex::write_series(
                 &region.access_layer,
+                None,
                 region.metadata(),
                 std::slice::from_ref(source),
                 window,

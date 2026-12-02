@@ -17,12 +17,12 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{Float64Array, UInt32Array};
 use datafusion::error::DataFusionError;
+use datatypes::series::Label;
 use datatypes::series::histogram::HistogramBatchBuilder;
 use datatypes::series::samples::{
     FieldSpec, HistogramSamples, RowCursor, SampleRef, Samples, Series, SeriesFields, SeriesSchema,
 };
 use datatypes::series::time::{EvalGrid, GridRange, GridSpec, TimeAxis};
-use datatypes::series::{Label, SeriesLabels};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
@@ -31,14 +31,12 @@ use super::{
     binary_vectors_with_reservation, set_vectors, set_vectors_with_reservation,
 };
 use crate::grid_series::reference::{
-    Dense, OwnedHistogram, Points, assert_histogram_close, assert_result_eq, golden_cases,
-    mixed_series, random_dense, run_ranges, sparse_series,
+    Dense, Labels, OwnedHistogram, Points, assert_histogram_close, assert_result_eq,
+    canonical_bits, close, field_schema, golden_cases, labels_of, metric_of, mixed_series,
+    points_of, random_dense, run_ranges, sparse_series, vector_golden_cases,
 };
 use crate::grid_series::{GridSample, GridSeriesBuilder};
 use crate::histogram_eval::float_histogram::FloatHistogram;
-
-/// Labels with `__name__` as an ordinary entry, the way Prometheus holds them.
-type Labels = BTreeMap<String, String>;
 
 const OPS: [BinaryOp; 13] = [
     BinaryOp::Add,
@@ -58,56 +56,16 @@ const OPS: [BinaryOp; 13] = [
 
 const LABEL_NAMES: [&str; 4] = ["__name__", "host", "job", "zone"];
 
-fn schema(fields: usize, grid: &Arc<EvalGrid>) -> SeriesSchema {
-    SeriesSchema {
-        fields: (0..fields)
-            .map(|index| FieldSpec {
-                name: Arc::from(format!("f{index}")),
-            })
-            .collect::<Vec<_>>()
-            .into(),
-        eval_grid: Some(grid.clone()),
-    }
-}
-
-fn metric(labels: &Labels) -> SeriesLabels {
-    let mut labels = labels.clone();
-    let name = labels.remove("__name__").map(Arc::from);
-    SeriesLabels::try_new(
-        name,
-        labels
-            .into_iter()
-            .map(|(name, value)| Label {
-                name: Arc::from(name),
-                value: Arc::from(value),
-            })
-            .collect(),
-    )
-    .unwrap()
-}
-
-fn labels_of(metric: &SeriesLabels) -> Labels {
-    let mut labels: Labels = metric
-        .tags()
-        .iter()
-        .map(|tag| (tag.name.to_string(), tag.value.to_string()))
-        .collect();
-    if let Some(name) = metric.name() {
-        labels.insert("__name__".to_string(), name.to_string());
-    }
-    labels
-}
-
 /// One operand: distinct label sets with their dense values.
 struct Side {
-    schema: SeriesSchema,
+    schema: Arc<SeriesSchema>,
     series: Vec<Series>,
     dense: Vec<(Labels, Dense)>,
 }
 
 fn random_side(rng: &mut StdRng, grid: &Arc<EvalGrid>, fields: usize) -> Side {
-    let schema = schema(fields, grid);
-    let mut builder = GridSeriesBuilder::try_new(Arc::new(schema.clone())).unwrap();
+    let schema = field_schema(fields, grid);
+    let mut builder = GridSeriesBuilder::try_new(schema.clone()).unwrap();
     let mut seen = HashSet::new();
     let mut series = Vec::new();
     let mut dense = Vec::new();
@@ -137,7 +95,7 @@ fn random_side(rng: &mut StdRng, grid: &Arc<EvalGrid>, fields: usize) -> Side {
         // Random rows can hold holes, so the series carries one run per stretch of valued
         // positions: together they cover exactly those positions, which is what the dense matrix
         // behind the reference holds.
-        series.extend(builder.finish(metric(&labels)).unwrap());
+        series.extend(builder.finish(metric_of(&labels)).unwrap());
         dense.push((labels, values));
     }
     Side {
@@ -446,7 +404,7 @@ fn assert_output(actual: Result<Vec<Series>, DataFusionError>, expected: Expecte
                 "seed {seed}"
             );
             for (labels, dense) in &expected {
-                assert_result_eq(actual.get(labels), dense, &metric(labels));
+                assert_result_eq(actual.get(labels), dense, &metric_of(labels));
             }
         }
         (Err(error), Err(violations)) => assert!(
@@ -596,14 +554,23 @@ fn rejects_operands_on_other_grids_and_unpaired_or_fields() {
         cardinality: Cardinality::OneToOne,
         fill: FillValues::default(),
     };
-    assert!(binary_vectors(&matching, &lhs.schema, &lhs.series, &schema(1, &other), &[]).is_err());
+    assert!(
+        binary_vectors(
+            &matching,
+            &lhs.schema,
+            &lhs.series,
+            &field_schema(1, &other),
+            &[]
+        )
+        .is_err()
+    );
     assert!(matches!(
         set_vectors(
             SetOp::Or,
             &matching.labels,
             &lhs.schema,
             &lhs.series,
-            &schema(2, &grid),
+            &field_schema(2, &grid),
             &[]
         ),
         Err(DataFusionError::NotImplemented(_))
@@ -615,8 +582,8 @@ fn rejects_operands_on_other_grids_and_unpaired_or_fields() {
 #[test]
 fn reports_the_earliest_failing_point() {
     let grid = Arc::new(EvalGrid::try_new(GridSpec::try_new(100_000, 10_000, 3).unwrap()).unwrap());
-    let schema = schema(1, &grid);
-    let mut builder = GridSeriesBuilder::try_new(Arc::new(schema.clone())).unwrap();
+    let schema = field_schema(1, &grid);
+    let mut builder = GridSeriesBuilder::try_new(schema.clone()).unwrap();
     let mut series = |labels: &[(&str, &str)], points: &[usize]| {
         // One builder serves every operand series, so each one starts explicitly.
         builder.begin_series();
@@ -628,7 +595,7 @@ fn reports_the_earliest_failing_point() {
             .map(|(name, value)| (name.to_string(), value.to_string()))
             .collect();
         builder
-            .finish(metric(&labels))
+            .finish(metric_of(&labels))
             .unwrap()
             .expect("each call pushes one run")
     };
@@ -665,33 +632,6 @@ fn reports_the_earliest_failing_point() {
     );
 }
 
-/// Values of `series` by grid point, any NaN as the same NaN: Prometheus' NaN payloads depend
-/// on how the Go compiler orders commutative operands.
-fn points_of(series: &Series) -> BTreeMap<usize, u64> {
-    if series.time.grid().is_none() {
-        panic!("expected a grid series, got {:?}", series.time);
-    }
-    let mut cursor = series.fields.as_slice()[0].cursor();
-    series
-        .time
-        .positions()
-        .filter_map(|(point, row)| {
-            match cursor.at(row).expect("the axis and the fields are aligned") {
-                SampleRef::Float(value) => Some((point, canonical_bits(value))),
-                _ => None,
-            }
-        })
-        .collect()
-}
-
-fn canonical_bits(value: f64) -> u64 {
-    if value.is_nan() {
-        f64::NAN.to_bits()
-    } else {
-        value.to_bits()
-    }
-}
-
 /// Binary and set operations evaluated by the Prometheus v3.15.0 engine; see the header of
 /// `prometheus_cases.txt`.
 #[test]
@@ -714,18 +654,27 @@ fn fill_modifiers_match_prometheus() {
     );
 }
 
+fn binary_op(symbol: &str) -> BinaryOp {
+    match symbol {
+        "+" => BinaryOp::Add,
+        "-" => BinaryOp::Sub,
+        "*" => BinaryOp::Mul,
+        "/" => BinaryOp::Div,
+        "%" => BinaryOp::Mod,
+        "^" => BinaryOp::Pow,
+        "atan2" => BinaryOp::Atan2,
+        "==" => BinaryOp::Eq,
+        "!=" => BinaryOp::Ne,
+        ">" => BinaryOp::Gt,
+        "<" => BinaryOp::Lt,
+        ">=" => BinaryOp::Ge,
+        "<=" => BinaryOp::Le,
+        other => panic!("unknown operator {other}"),
+    }
+}
+
 /// Checks each case of a fixture and returns how many matched results and how many failed.
 fn check_cases(text: &str) -> (usize, usize) {
-    let parse_labels = |labels: &str| -> Labels {
-        labels
-            .split(',')
-            .filter(|pair| *pair != "-")
-            .map(|pair| {
-                let (name, value) = pair.split_once('=').unwrap();
-                (name.to_string(), value.to_string())
-            })
-            .collect()
-    };
     let names = |list: &str| -> Vec<Arc<str>> {
         list.split(',')
             .filter(|name| *name != "-")
@@ -733,62 +682,27 @@ fn check_cases(text: &str) -> (usize, usize) {
             .collect()
     };
     let (mut matched, mut failed) = (0, 0);
-    for case in text.split("end\n").filter(|case| case.contains("case ")) {
-        let lines: Vec<&str> = case.lines().filter(|line| !line.starts_with('#')).collect();
-        let spec: Vec<&str> = lines[0].split_whitespace().skip(1).collect();
-        let points: u64 = lines[1].split_whitespace().nth(3).unwrap().parse().unwrap();
-        let grid = Arc::new(
-            EvalGrid::try_new(GridSpec::try_new(100_000, 10_000, points).unwrap()).unwrap(),
-        );
-        let schema = schema(1, &grid);
-        let mut builder = GridSeriesBuilder::try_new(Arc::new(schema.clone())).unwrap();
+    for case in vector_golden_cases(text) {
+        let spec: Vec<&str> = case.spec.iter().map(String::as_str).collect();
+        let schema = field_schema(1, &case.grid);
+        let mut builder = GridSeriesBuilder::try_new(schema.clone()).unwrap();
         let (mut lhs, mut rhs) = (Vec::new(), Vec::new());
-        let mut expected: BTreeMap<Labels, BTreeMap<usize, u64>> = BTreeMap::new();
-        let mut error = None;
-        for line in &lines[2..] {
-            if let Some(message) = line.strip_prefix("error ") {
-                error = Some(message.to_string());
-                continue;
+        for (labels, values) in &case.inputs {
+            builder.begin_series();
+            for point in 0..case.grid.spec().len as usize {
+                let value = values.get(&point).map(|bits| f64::from_bits(*bits));
+                builder.push(point, &[value]).unwrap();
             }
-            let (kind, rest) = line.split_once(' ').unwrap();
-            let (labels, values) = rest.split_once(" ;").unwrap();
-            let labels = parse_labels(labels);
-            let values: BTreeMap<usize, u64> = values
-                .split_whitespace()
-                .map(|point| {
-                    let (index, bits) = point.split_once(':').unwrap();
-                    (
-                        index.parse().unwrap(),
-                        u64::from_str_radix(bits, 16).unwrap(),
-                    )
-                })
-                .collect();
-            match kind {
-                "series" => {
-                    builder.begin_series();
-                    for point in 0..points as usize {
-                        let value = values.get(&point).map(|bits| f64::from_bits(*bits));
-                        builder.push(point, &[value]).unwrap();
-                    }
-                    // A series line can hold holes, so the result carries one run per stretch of
-                    // valued positions, all of them in the one series.
-                    let side = if labels.get("__name__").map(String::as_str) == Some("a") {
-                        &mut lhs
-                    } else {
-                        &mut rhs
-                    };
-                    side.extend(builder.finish(metric(&labels)).unwrap());
-                }
-                "result" => {
-                    let values = values
-                        .into_iter()
-                        .map(|(point, bits)| (point, canonical_bits(f64::from_bits(bits))))
-                        .collect();
-                    expected.insert(labels, values);
-                }
-                other => panic!("unexpected line {other}"),
-            }
+            // A series line can hold holes, so the result carries one run per stretch of
+            // valued positions, all of them in the one series.
+            let side = if labels.get("__name__").map(String::as_str) == Some("a") {
+                &mut lhs
+            } else {
+                &mut rhs
+            };
+            side.extend(builder.finish(metric_of(labels)).unwrap());
         }
+        let case_name = spec.join(" ");
         let fill = |value: Option<&&str>| match value {
             None | Some(&"-") => None,
             Some(value) => Some(value.parse::<f64>().unwrap()),
@@ -799,24 +713,8 @@ fn check_cases(text: &str) -> (usize, usize) {
         };
         let actual = match spec[0] {
             "binary" => {
-                let op = match spec[1] {
-                    "+" => BinaryOp::Add,
-                    "-" => BinaryOp::Sub,
-                    "*" => BinaryOp::Mul,
-                    "/" => BinaryOp::Div,
-                    "%" => BinaryOp::Mod,
-                    "^" => BinaryOp::Pow,
-                    "atan2" => BinaryOp::Atan2,
-                    "==" => BinaryOp::Eq,
-                    "!=" => BinaryOp::Ne,
-                    ">" => BinaryOp::Gt,
-                    "<" => BinaryOp::Lt,
-                    ">=" => BinaryOp::Ge,
-                    "<=" => BinaryOp::Le,
-                    other => panic!("unknown operator {other}"),
-                };
                 let matching = BinaryMatching {
-                    op,
+                    op: binary_op(spec[1]),
                     return_bool: spec[2] == "true",
                     labels: labels(spec[3], spec[4]),
                     cardinality: match spec[5] {
@@ -841,8 +739,18 @@ fn check_cases(text: &str) -> (usize, usize) {
             }
             other => panic!("unknown case {other}"),
         };
-        match (actual, error) {
-            (Ok(actual), None) => {
+        match (actual, case.outcome) {
+            (Ok(actual), Ok(expected)) => {
+                let expected: BTreeMap<Labels, Points> = expected
+                    .into_iter()
+                    .map(|(labels, points)| {
+                        let points = points
+                            .into_iter()
+                            .map(|(point, bits)| (point, canonical_bits(f64::from_bits(bits))))
+                            .collect();
+                        (labels, points)
+                    })
+                    .collect();
                 // A label set arrives as one piece per run of valued positions; the values of all
                 // its pieces together are the series Prometheus evaluated at those points.
                 let mut folded: BTreeMap<Labels, BTreeMap<usize, u64>> = BTreeMap::new();
@@ -851,14 +759,14 @@ fn check_cases(text: &str) -> (usize, usize) {
                     for (point, bits) in points_of(series) {
                         assert!(
                             points.insert(point, bits).is_none(),
-                            "{case}: {point} handed out twice"
+                            "{case_name}: {point} handed out twice"
                         );
                     }
                 }
-                assert_close(&folded, &expected, case);
+                assert_close(&folded, &expected, &case_name);
                 matched += 1;
             }
-            (Err(actual), Some(expected)) => {
+            (Err(actual), Err(expected)) => {
                 let class = |message: &str| {
                     [
                         "found duplicate series for the match group",
@@ -868,10 +776,10 @@ fn check_cases(text: &str) -> (usize, usize) {
                     .into_iter()
                     .find(|class| message.contains(class))
                 };
-                assert_eq!(class(&actual.to_string()), class(&expected), "{case}");
+                assert_eq!(class(&actual.to_string()), class(&expected), "{case_name}");
                 failed += 1;
             }
-            (actual, expected) => panic!("{case}\ngot {actual:?}, expected error {expected:?}"),
+            (actual, expected) => panic!("{case_name}\ngot {actual:?}, expected {expected:?}"),
         }
     }
     (matched, failed)
@@ -883,8 +791,8 @@ fn check_cases(text: &str) -> (usize, usize) {
 #[test]
 fn colliding_results_fail_by_where_they_collide() {
     let grid = Arc::new(EvalGrid::try_new(GridSpec::try_new(0, 10_000, 1).unwrap()).unwrap());
-    let schema = schema(1, &grid);
-    let mut builder = GridSeriesBuilder::try_new(Arc::new(schema.clone())).unwrap();
+    let schema = field_schema(1, &grid);
+    let mut builder = GridSeriesBuilder::try_new(schema.clone()).unwrap();
     let mut series = |labels: &[(&str, &str)]| {
         builder.begin_series();
         builder.push(0, &[Some(1.0)]).unwrap();
@@ -893,7 +801,7 @@ fn colliding_results_fail_by_where_they_collide() {
             .map(|(name, value)| (name.to_string(), value.to_string()))
             .collect();
         builder
-            .finish(metric(&labels))
+            .finish(metric_of(&labels))
             .unwrap()
             .expect("each call pushes one point")
     };
@@ -932,25 +840,6 @@ fn colliding_results_fail_by_where_they_collide() {
     }
 }
 
-/// Prometheus `almost.Equal` with relative tolerance 1e-10, treating results below 1e-10 as
-/// equal and any NaN as equal to NaN, as promql-compat compares engines.
-fn close(a: f64, b: f64) -> bool {
-    const EPSILON: f64 = 1e-10;
-    if a.is_nan() || b.is_nan() {
-        return a.is_nan() && b.is_nan();
-    }
-    if a == b {
-        return true;
-    }
-    let (diff, sum) = ((a - b).abs(), a.abs() + b.abs());
-    let equal = if a == 0.0 || b == 0.0 || sum < f64::MIN_POSITIVE {
-        diff < EPSILON * f64::MIN_POSITIVE
-    } else {
-        diff / sum.min(f64::MAX) < EPSILON
-    };
-    equal || (a.abs() < EPSILON && b.abs() < EPSILON)
-}
-
 fn assert_close(
     actual: &BTreeMap<Labels, BTreeMap<usize, u64>>,
     expected: &BTreeMap<Labels, BTreeMap<usize, u64>>,
@@ -970,7 +859,7 @@ fn assert_close(
                 f64::from_bits(expected[labels][point]),
             );
             assert!(
-                close(got, want),
+                close(got, want, 1e-10),
                 "{case}: {labels:?} at {point}: {got} vs {want}"
             );
         }
@@ -994,7 +883,7 @@ fn pow_and_atan2_match_go() {
             "atan2" => BinaryOp::Atan2.apply(a, b).0,
             function => panic!("unknown function {function}"),
         };
-        assert!(close(actual, expected), "{line}: got {actual}");
+        assert!(close(actual, expected, 1e-10), "{line}: got {actual}");
         checked += 1;
     }
     assert_eq!(checked, 452);
@@ -1045,22 +934,8 @@ fn histogram_operators_match_prometheus() {
         let actual = match set_op {
             Some(op) => set_vectors(op, &labels, &schema, &lhs, &schema, &rhs),
             None => {
-                let op = match spec[0] {
-                    "+" => BinaryOp::Add,
-                    "-" => BinaryOp::Sub,
-                    "*" => BinaryOp::Mul,
-                    "/" => BinaryOp::Div,
-                    "%" => BinaryOp::Mod,
-                    "^" => BinaryOp::Pow,
-                    "atan2" => BinaryOp::Atan2,
-                    "==" => BinaryOp::Eq,
-                    "!=" => BinaryOp::Ne,
-                    ">" => BinaryOp::Gt,
-                    "<=" => BinaryOp::Le,
-                    other => panic!("unknown operator {other}"),
-                };
                 let matching = BinaryMatching {
-                    op,
+                    op: binary_op(spec[0]),
                     return_bool: spec[1] == "bool",
                     labels,
                     cardinality: match spec[4] {
@@ -1125,7 +1000,7 @@ fn histogram_operators_match_prometheus() {
                         SampleRef::Float(value) => {
                             let want = f64::from_bits(floats[&point]);
                             assert!(
-                                crate::grid_series::reference::close(value, want, 1e-10),
+                                close(value, want, 1e-10),
                                 "{context} at {point}: {value} vs {want}"
                             );
                         }
@@ -1264,7 +1139,7 @@ fn a_filled_pair_reports_the_dropped_histogram_info() {
     use common_query::promql_annotations::PromqlAnnotationCollector;
 
     let grid = Arc::new(EvalGrid::try_new(GridSpec::try_new(0, 10_000, 2).unwrap()).unwrap());
-    let schema = Arc::new(schema(1, &grid));
+    let schema = field_schema(1, &grid);
     let labels = |name: &str, job: &str| -> Labels {
         Labels::from([
             ("__name__".to_string(), name.to_string()),
@@ -1397,7 +1272,7 @@ fn an_incompatible_bucket_layout_drops_the_reset_collision_warning() {
     use datatypes::series::histogram::CounterResetHint;
 
     let grid = Arc::new(EvalGrid::try_new(GridSpec::try_new(0, 10_000, 1).unwrap()).unwrap());
-    let schema = Arc::new(schema(1, &grid));
+    let schema = field_schema(1, &grid);
     let labels = |job: &str| -> Labels {
         Labels::from([
             ("__name__".to_string(), "hist".to_string()),
@@ -1412,7 +1287,7 @@ fn an_incompatible_bucket_layout_drops_the_reset_collision_warning() {
         builder
             .push_samples(0, &[Some(GridSample::Histogram(Box::new(read)))])
             .unwrap();
-        builder.finish(metric(&labels(job))).unwrap().unwrap()
+        builder.finish(metric_of(&labels(job))).unwrap().unwrap()
     };
     // count 5, sum 5: one span of one bucket holding 5, no custom bounds.
     let exponential = "0/0/0/4014000000000000/4014000000000000/0/0_1/4014000000000000///";
@@ -1583,7 +1458,7 @@ fn wide_histogram_operand(
     )
     .unwrap();
     Series {
-        metric: metric(&labels),
+        metric: metric_of(&labels),
         time: TimeAxis::Grid(GridRange::try_new(grid.clone(), 0, points).unwrap()),
         fields: SeriesFields::one(samples),
     }
@@ -1663,7 +1538,7 @@ fn retained_total(seen: &[usize]) -> usize {
 #[test]
 fn the_budget_grows_with_the_pairings_not_their_product() {
     let grid = budget_grid(120);
-    let schema = Arc::new(schema(1, &grid));
+    let schema = field_schema(1, &grid);
     // One dense series on the one side, and `n` series of the many side in its match group, each
     // carrying two positions of its own.
     let one = vec![budget_operand(&schema, "b", &(0..120).collect::<Vec<_>>())];
@@ -1704,7 +1579,7 @@ fn the_budget_grows_with_the_pairings_not_their_product() {
 #[test]
 fn the_budget_charges_the_values_on_matching_copies() {
     let grid = budget_grid(8);
-    let schema = Arc::new(schema(1, &grid));
+    let schema = field_schema(1, &grid);
     let matching = budget_matching(BinaryOp::Add, MatchingLabels::On(vec![Arc::from("job")]));
     let measure = |len: usize| -> usize {
         let labels = Labels::from([
@@ -1728,7 +1603,7 @@ fn the_budget_charges_the_values_on_matching_copies() {
 #[test]
 fn the_budget_charges_the_bucket_union() {
     let grid = budget_grid(1);
-    let schema = Arc::new(schema(1, &grid));
+    let schema = field_schema(1, &grid);
     let five = "4014000000000000";
     let series = |name: &str, spans: &str, buckets: &str| -> Series {
         let labels = Labels::from([
@@ -1777,7 +1652,7 @@ fn the_budget_charges_the_bucket_union() {
 #[test]
 fn included_labels_cost_their_descriptors_and_disjoint_axes_cost_no_rows() {
     let grid = budget_grid(4);
-    let shared_schema = Arc::new(schema(1, &grid));
+    let shared_schema = field_schema(1, &grid);
     let dense = vec![budget_operand(&shared_schema, "b", &[0, 1, 2, 3])];
     let included = |n: usize| -> Vec<Arc<str>> {
         (0..n).map(|index| Arc::from(format!("l{index}"))).collect()
@@ -1809,7 +1684,7 @@ fn included_labels_cost_their_descriptors_and_disjoint_axes_cost_no_rows() {
     let matching = budget_matching(BinaryOp::Add, MatchingLabels::On(vec![Arc::from("job")]));
     let measure = |points: usize| -> (Vec<Series>, usize) {
         let grid = budget_grid(points);
-        let operand_schema = Arc::new(schema(1, &grid));
+        let operand_schema = field_schema(1, &grid);
         let lhs = vec![budget_operand(&operand_schema, "a", &[0])];
         let rhs = vec![budget_operand(&operand_schema, "b", &[points - 1])];
         let (output, seen) = budgeted(
@@ -1849,7 +1724,7 @@ fn included_labels_cost_their_descriptors_and_disjoint_axes_cost_no_rows() {
 #[test]
 fn a_pairings_scratch_is_replaced_by_the_next_one() {
     let grid = budget_grid(2);
-    let schema = Arc::new(schema(1, &grid));
+    let schema = field_schema(1, &grid);
     let wide = |index: usize| -> Series {
         let mut labels = Labels::from([
             ("__name__".to_string(), "a".to_string()),
@@ -1894,7 +1769,7 @@ fn a_pairings_scratch_is_replaced_by_the_next_one() {
 fn a_duplicated_group_is_charged_the_rows_it_files() {
     let points = 512;
     let grid = budget_grid(points);
-    let schema = Arc::new(schema(1, &grid));
+    let schema = field_schema(1, &grid);
     let matching = budget_matching(BinaryOp::Add, MatchingLabels::On(vec![Arc::from("job")]));
     let at: Vec<usize> = (0..points).collect();
     let one = vec![budget_operand(&schema, "b", &at)];
@@ -1959,7 +1834,7 @@ fn a_duplicated_group_is_charged_the_rows_it_files() {
 #[test]
 fn a_pairing_the_operator_skips_files_no_row() {
     let grid = budget_grid(1);
-    let schema = Arc::new(schema(1, &grid));
+    let schema = field_schema(1, &grid);
     let text = "0/0/0/4014000000000000/4014000000000000/0/0_1/4014000000000000///";
     let empty = "0/0/0/0/0/0/////";
     let series = |name: &str, text: &str| -> Series {
@@ -2058,7 +1933,7 @@ fn a_pairing_the_operator_skips_files_no_row() {
 #[test]
 fn a_kept_histogram_payload_is_refused_and_a_small_result_is_not() {
     let grid = budget_grid(1);
-    let schema = Arc::new(schema(1, &grid));
+    let schema = field_schema(1, &grid);
     let buckets = 4_096;
     let matching = budget_matching(BinaryOp::Add, MatchingLabels::On(vec![Arc::from("job")]));
     // One point holding a histogram of `buckets` buckets on both sides: the row is kept and the
@@ -2138,7 +2013,7 @@ fn a_kept_histogram_payload_is_refused_and_a_small_result_is_not() {
 fn a_dense_result_is_refused_where_a_sparse_one_is_admitted() {
     let points = 100_000;
     let grid = budget_grid(points);
-    let schema = Arc::new(schema(1, &grid));
+    let schema = field_schema(1, &grid);
     let matching = budget_matching(BinaryOp::Add, MatchingLabels::On(vec![Arc::from("job")]));
     let dense: Vec<usize> = (0..points).collect();
     let sparse: Vec<usize> = (0..8).map(|point| 1_000 * point).collect();
@@ -2191,7 +2066,7 @@ fn a_dense_result_is_refused_where_a_sparse_one_is_admitted() {
 #[test]
 fn a_field_that_meets_a_histogram_late_backfills_its_column() {
     let grid = budget_grid(2);
-    let schema = Arc::new(schema(1, &grid));
+    let schema = field_schema(1, &grid);
     let text = "0/0/0/4014000000000000/4014000000000000/0/0_1/4014000000000000///";
     let labels = Labels::from([
         ("__name__".to_string(), "a".to_string()),
@@ -2236,7 +2111,7 @@ fn a_field_that_meets_a_histogram_late_backfills_its_column() {
 #[test]
 fn a_filtered_comparison_files_a_row_that_carries_no_value() {
     let grid = budget_grid(4);
-    let schema = Arc::new(schema(1, &grid));
+    let schema = field_schema(1, &grid);
     let at = [0, 1, 2, 3];
     let lhs = vec![budget_operand(&schema, "a", &at)];
     let matching = budget_matching(BinaryOp::Gt, MatchingLabels::On(vec![Arc::from("job")]));
@@ -2267,10 +2142,10 @@ fn a_filtered_comparison_files_a_row_that_carries_no_value() {
 fn only_the_field_that_matches_keeps_storage() {
     let points = 512;
     let grid = budget_grid(points);
-    let schema = Arc::new(schema(2, &grid));
+    let schema = field_schema(2, &grid);
     let mut builder = GridSeriesBuilder::try_new(schema.clone()).unwrap();
-    let metric_of = |name: &str| {
-        metric(&Labels::from([
+    let named = |name: &str| {
+        metric_of(&Labels::from([
             ("__name__".to_string(), name.to_string()),
             ("job".to_string(), "x".to_string()),
         ]))
@@ -2281,20 +2156,12 @@ fn only_the_field_that_matches_keeps_storage() {
     for point in 0..points {
         builder.push(point, &[Some(1.0), None]).unwrap();
     }
-    let lhs: Vec<Series> = builder
-        .finish(metric_of("a"))
-        .unwrap()
-        .into_iter()
-        .collect();
+    let lhs: Vec<Series> = builder.finish(named("a")).unwrap().into_iter().collect();
     builder.begin_series();
     for point in 0..points {
         builder.push(point, &[Some(1.0), Some(2.0)]).unwrap();
     }
-    let rhs: Vec<Series> = builder
-        .finish(metric_of("b"))
-        .unwrap()
-        .into_iter()
-        .collect();
+    let rhs: Vec<Series> = builder.finish(named("b")).unwrap().into_iter().collect();
     let matching = budget_matching(BinaryOp::Add, MatchingLabels::Ignoring(Vec::new()));
     let (output, seen) = budgeted(&matching, &schema, &lhs, &schema, &rhs, usize::MAX);
     let output = output.expect("the fields pair");
@@ -2336,7 +2203,7 @@ fn only_the_field_that_matches_keeps_storage() {
 fn successful_fields_keep_no_message_storage() {
     let points = 16;
     let grid = budget_grid(points);
-    let schema = Arc::new(schema(2, &grid));
+    let schema = field_schema(2, &grid);
     let operand = |builder: &mut GridSeriesBuilder, name: &str, text: &str, values: [f64; 2]| {
         let mut labels = Labels::from([
             ("__name__".to_string(), name.to_string()),
@@ -2352,7 +2219,7 @@ fn successful_fields_keep_no_message_storage() {
                 .unwrap();
         }
         builder
-            .finish(metric(&labels))
+            .finish(metric_of(&labels))
             .unwrap()
             .into_iter()
             .collect::<Vec<Series>>()
@@ -2401,7 +2268,7 @@ fn successful_fields_keep_no_message_storage() {
 #[test]
 fn the_budget_charges_the_matching_names_it_collects() {
     let grid = budget_grid(2);
-    let schema = Arc::new(schema(1, &grid));
+    let schema = field_schema(1, &grid);
     // Almost no labels on either side, and axes that share no position: the operands still share
     // one match group, and the pairing files no row.
     let lhs = vec![budget_operand(&schema, "a", &[0])];
@@ -2459,7 +2326,7 @@ fn the_budget_charges_the_matching_names_it_collects() {
 #[test]
 fn the_first_request_covers_the_output_schema() {
     let grid = budget_grid(1);
-    let wide = Arc::new(schema(10, &grid));
+    let wide = field_schema(10, &grid);
     let matching = budget_matching(BinaryOp::Add, MatchingLabels::Ignoring(Vec::new()));
     let (output, seen) = budgeted(&matching, &wide, &[], &wide, &[], usize::MAX);
     assert!(output.expect("nothing pairs with nothing").is_empty());
@@ -2479,11 +2346,11 @@ fn the_first_request_covers_the_output_schema() {
 
     // No paired fields pair nothing: the operands are never read, so a series that disagrees with
     // a fieldless schema is answered with an empty vector, as the unbudgeted form answers.
-    let none = Arc::new(schema(0, &grid));
+    let none = field_schema(0, &grid);
     let labels = Labels::from([("job".to_string(), "x".to_string())]);
     let points: Points = BTreeMap::from([(0, f64::to_bits(1.0))]);
     let operand = vec![
-        sparse_series(&Arc::new(schema(1, &grid)), &labels, &points)
+        sparse_series(&field_schema(1, &grid), &labels, &points)
             .expect("the operand holds a value"),
     ];
     assert!(
@@ -2500,7 +2367,7 @@ fn the_first_request_covers_the_output_schema() {
 #[test]
 fn a_budget_below_the_workspace_stops_the_operation() {
     let grid = budget_grid(8);
-    let schema = Arc::new(schema(1, &grid));
+    let schema = field_schema(1, &grid);
     let at: Vec<usize> = (0..8).collect();
     let lhs = vec![budget_operand(&schema, "a", &at)];
     let rhs = vec![budget_operand(&schema, "b", &at)];
@@ -2550,10 +2417,10 @@ fn a_budget_below_the_workspace_stops_the_operation() {
 #[test]
 fn a_budgeted_run_reports_the_public_rejection() {
     let grid = budget_grid(4);
-    let shared_schema = Arc::new(schema(1, &grid));
+    let shared_schema = field_schema(1, &grid);
     let matching = budget_matching(BinaryOp::Add, MatchingLabels::Ignoring(Vec::new()));
     // A schema evaluated on another grid: refused before anything is reserved for the operands.
-    let elsewhere = Arc::new(schema(1, &budget_grid(8)));
+    let elsewhere = field_schema(1, &budget_grid(8));
     let public = binary_vectors(&matching, &shared_schema, &[], &elsewhere, &[]).unwrap_err();
     let (output, seen) = budgeted(&matching, &shared_schema, &[], &elsewhere, &[], usize::MAX);
     assert_eq!(output.unwrap_err().to_string(), public.to_string());
@@ -2562,7 +2429,7 @@ fn a_budgeted_run_reports_the_public_rejection() {
     // A series whose axis places two rows and whose field carries one: the kernel cannot read it,
     // and only the output descriptors were admitted before it said so.
     let short = Series {
-        metric: metric(&Labels::from([("job".to_string(), "x".to_string())])),
+        metric: metric_of(&Labels::from([("job".to_string(), "x".to_string())])),
         time: TimeAxis::Grid(GridRange::try_new(grid.clone(), 0, 2).unwrap()),
         fields: SeriesFields::one(Samples::from_float(Float64Array::from(vec![Some(1.0)]))),
     };
@@ -2594,7 +2461,7 @@ fn a_budgeted_run_reports_the_public_rejection() {
 fn singleton_groups_are_charged_no_duplicate_point_list() {
     let points = 10_000;
     let grid = budget_grid(points);
-    let schema = Arc::new(schema(1, &grid));
+    let schema = field_schema(1, &grid);
     let at: Vec<usize> = (0..points).collect();
     // One left-hand series under a `job` no right-hand series carries, and `groups` right-hand
     // series that each carry their own `job` and a value at every point: every group has one
@@ -2658,7 +2525,7 @@ fn a_groups_duplicate_scan_is_replaced_by_the_one_after_it() {
     let rows_max = 512;
     let points = 2 * rows_max;
     let grid = budget_grid(points);
-    let schema = Arc::new(schema(1, &grid));
+    let schema = field_schema(1, &grid);
     // The left side holds one value at the first point, whose `job` no right-hand series carries,
     // so no group matches and no row is filed.
     let lhs = vec![jobbed_operand(&schema, "a", "absent", &[0])];
@@ -2729,7 +2596,7 @@ fn a_dense_run_charges_its_output_columns_once_per_row() {
     // Both operands hold every field at every point, so every field of the single result series
     // keeps every point.
     let operands = |fields: usize| -> (Arc<SeriesSchema>, Vec<Series>, Vec<Series>) {
-        let schema = Arc::new(schema(fields, &grid));
+        let schema = field_schema(fields, &grid);
         let side = |name: &str, value: f64| -> Vec<Series> {
             let mut builder = GridSeriesBuilder::try_new(schema.clone()).unwrap();
             builder.begin_series();
@@ -2738,7 +2605,7 @@ fn a_dense_run_charges_its_output_columns_once_per_row() {
                 builder.push(point, &row).unwrap();
             }
             builder
-                .finish(metric(&Labels::from([
+                .finish(metric_of(&Labels::from([
                     ("__name__".to_string(), name.to_string()),
                     ("job".to_string(), "x".to_string()),
                 ])))
@@ -2814,7 +2681,7 @@ fn fields_holding_disjoint_points_are_charged_their_columns() {
     let points = 64;
     let fields = 4;
     let grid = budget_grid(points);
-    let schema = Arc::new(schema(fields, &grid));
+    let schema = field_schema(fields, &grid);
     // Field `f` holds a value only at the points `f` apart, so the four fields share no point and
     // each output row fills one field's column and leaves the other three null.
     let side = |name: &str, offset: f64| -> Vec<Series> {
@@ -2826,7 +2693,7 @@ fn fields_holding_disjoint_points_are_charged_their_columns() {
             builder.push(point, &row).unwrap();
         }
         builder
-            .finish(metric(&Labels::from([
+            .finish(metric_of(&Labels::from([
                 ("__name__".to_string(), name.to_string()),
                 ("job".to_string(), "x".to_string()),
             ])))
@@ -2893,11 +2760,11 @@ fn fields_holding_disjoint_points_are_charged_their_columns() {
 fn a_duplicate_scan_is_charged_the_points_it_collects() {
     let points = 100_000;
     let grid = budget_grid(points);
-    let schema = Arc::new(schema(1, &grid));
+    let schema = field_schema(1, &grid);
     // A member of the group with no value at any point: its axis is the whole grid.
     let null_member = |name: &str| -> Series {
         Series {
-            metric: metric(&Labels::from([
+            metric: metric_of(&Labels::from([
                 ("__name__".to_string(), name.to_string()),
                 ("job".to_string(), "x".to_string()),
             ])),
@@ -2968,7 +2835,7 @@ fn sparse_wide_results_are_charged_their_index_columns() {
     let points = 1_025;
     let fields = 64;
     let grid = budget_grid(points);
-    let schema = Arc::new(schema(fields, &grid));
+    let schema = field_schema(fields, &grid);
     // The value of a field at its one histogram point.
     let histogram = || {
         GridSample::Histogram(Box::new(
@@ -2993,7 +2860,7 @@ fn sparse_wide_results_are_charged_their_index_columns() {
             builder.push_samples(point, &row).unwrap();
         }
         builder
-            .finish(metric(&Labels::from([
+            .finish(metric_of(&Labels::from([
                 ("__name__".to_string(), name.to_string()),
                 ("job".to_string(), "x".to_string()),
             ])))
@@ -3082,7 +2949,7 @@ fn sparse_wide_results_are_charged_their_index_columns() {
 #[test]
 fn a_histogram_comparison_filter_keeps_the_payload_of_the_operand_it_keeps() {
     let grid = Arc::new(EvalGrid::try_new(GridSpec::try_new(0, 1_000, 3).unwrap()).unwrap());
-    let schema = Arc::new(schema(1, &grid));
+    let schema = field_schema(1, &grid);
     // The start timestamp each operand was read with: written into its samples by `operand` below
     // and repeated in every expectation, never read back through the operators under test.
     const LEFT_START: i64 = 1_500;
@@ -3110,7 +2977,7 @@ fn a_histogram_comparison_filter_keeps_the_payload_of_the_operand_it_keeps() {
                 .push_samples(point, &[Some(GridSample::Histogram(Box::new(read)))])
                 .unwrap();
         }
-        builder.finish(metric(&labels)).unwrap().unwrap()
+        builder.finish(metric_of(&labels)).unwrap().unwrap()
     };
     // Two pairs, one match group each: `job=eq` holds histograms `==` keeps, `job=ne` ones `!=`
     // keeps, so each comparison passes exactly one pair and its result is named by that pair.
@@ -3253,7 +3120,7 @@ fn a_histogram_comparison_filter_keeps_the_payload_of_the_operand_it_keeps() {
 #[test]
 fn a_set_operation_keeps_the_payload_of_the_sample_it_keeps() {
     let grid = Arc::new(EvalGrid::try_new(GridSpec::try_new(0, 1_000, 4).unwrap()).unwrap());
-    let schema = Arc::new(schema(1, &grid));
+    let schema = field_schema(1, &grid);
     // The start timestamp each operand was read with: written into its samples by `operand` below
     // and repeated in every expectation, never read back through the operators under test.
     const LHS_START: i64 = 1_500;
@@ -3278,7 +3145,7 @@ fn a_set_operation_keeps_the_payload_of_the_sample_it_keeps() {
                 .push_samples(point, &[Some(GridSample::Histogram(Box::new(read)))])
                 .unwrap();
         }
-        builder.finish(metric(&labels)).unwrap().unwrap()
+        builder.finish(metric_of(&labels)).unwrap().unwrap()
     };
     // The left side holds 0 and 1, the right side 0 and 2, so each operator keeps a different set:
     // the shared point for `and`, the left-only point for `unless`, and the union for `or`.
@@ -3355,7 +3222,7 @@ fn a_set_operation_keeps_the_payload_of_the_sample_it_keeps() {
 fn a_set_operation_holds_the_rows_it_keeps() {
     const POINTS: usize = 64;
     let grid = budget_grid(POINTS);
-    let schema = Arc::new(schema(1, &grid));
+    let schema = field_schema(1, &grid);
     let all: Vec<usize> = (0..POINTS).collect();
     let lhs = vec![budget_operand(&schema, "a", &all)];
     let rhs = vec![budget_operand(&schema, "b", &all)];
@@ -3393,9 +3260,9 @@ fn a_set_operation_holds_the_rows_it_keeps() {
 fn set_membership_of_crowded_sparse_groups_matches_the_reference() {
     let grid = Arc::new(EvalGrid::try_new(GridSpec::try_new(0, 10, 150).unwrap()).unwrap());
     let points = grid.spec().len as usize;
-    let schema = schema(1, &grid);
+    let schema = field_schema(1, &grid);
     let side = |rng: &mut StdRng, name: &str, jobs: &[(&str, usize)], density: f64| -> Side {
-        let mut builder = GridSeriesBuilder::try_new(Arc::new(schema.clone())).unwrap();
+        let mut builder = GridSeriesBuilder::try_new(schema.clone()).unwrap();
         let (mut series, mut dense) = (Vec::new(), Vec::new());
         for (job, count) in jobs {
             for member in 0..*count {
@@ -3411,7 +3278,7 @@ fn set_membership_of_crowded_sparse_groups_matches_the_reference() {
                 for (point, row) in values.iter().enumerate() {
                     builder.push(point, row).unwrap();
                 }
-                series.extend(builder.finish(metric(&labels)).unwrap());
+                series.extend(builder.finish(metric_of(&labels)).unwrap());
                 dense.push((labels, values));
             }
         }
@@ -3450,7 +3317,7 @@ fn a_set_operation_charges_its_presence_bitmaps() {
     const GROUPS: usize = 32;
     let peak = |points: usize| {
         let grid = budget_grid(points);
-        let schema = Arc::new(schema(1, &grid));
+        let schema = field_schema(1, &grid);
         let lhs = vec![budget_operand(&schema, "a", &[0])];
         let rhs: Vec<Series> = (0..GROUPS)
             .map(|group| jobbed_operand(&schema, "b", &format!("j{group}"), &[0]))
@@ -3482,11 +3349,11 @@ fn a_set_operation_charges_its_presence_bitmaps() {
 fn binary_field_publishes_presence_and_records_excluded_duplicate() {
     use datafusion::execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
     let grid = budget_grid(1);
-    let schema = schema(1, &grid);
+    let schema = field_schema(1, &grid);
     let lhs = vec![];
     let rhs = vec![
-        jobbed_operand(&Arc::new(schema.clone()), "right_a", "x", &[0]),
-        jobbed_operand(&Arc::new(schema.clone()), "right_b", "x", &[0]),
+        jobbed_operand(&schema, "right_a", "x", &[0]),
+        jobbed_operand(&schema, "right_b", "x", &[0]),
     ];
     let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
     let evidence = super::DuplicateEvidence::new(&pool, 1);
