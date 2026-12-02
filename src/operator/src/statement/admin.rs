@@ -38,7 +38,9 @@ pub use layer::{
 };
 use session::context::QueryContextRef;
 use snafu::{OptionExt, ResultExt, ensure};
-use sql::ast::{Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Value as SqlValue};
+use sql::ast::{
+    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Value as SqlValue,
+};
 use sql::statements::admin::Admin;
 use sqlparser::ast::UnaryOperator;
 
@@ -89,6 +91,35 @@ struct ResolvedAdminFunction {
     ret_type: ArrowDataType,
 }
 
+/// Modifiers the SQL parser accepts on any function call, which `ADMIN`
+/// executes as a bare call.
+fn admin_function_modifiers(func: &Function) -> Vec<String> {
+    let mut modifiers = Vec::new();
+    if func.uses_odbc_syntax {
+        modifiers.push("{fn ...}".to_string());
+    }
+    if !matches!(&func.parameters, FunctionArguments::None) {
+        modifiers.push(format!("parametric arguments `{}`", func.parameters));
+    }
+    if let FunctionArguments::List(args) = &func.args {
+        modifiers.extend(args.duplicate_treatment.as_ref().map(|t| t.to_string()));
+        modifiers.extend(args.clauses.iter().map(|clause| clause.to_string()));
+    }
+    if !func.within_group.is_empty() {
+        modifiers.push("WITHIN GROUP".to_string());
+    }
+    if func.filter.is_some() {
+        modifiers.push("FILTER".to_string());
+    }
+    if let Some(null_treatment) = &func.null_treatment {
+        modifiers.push(null_treatment.to_string());
+    }
+    if func.over.is_some() {
+        modifiers.push("OVER".to_string());
+    }
+    modifiers
+}
+
 /// Resolves the function, parses its literal arguments and derives its
 /// return type, without executing it.
 fn resolve_admin_function(
@@ -97,6 +128,17 @@ fn resolve_admin_function(
     state: Arc<FunctionState>,
 ) -> Result<ResolvedAdminFunction> {
     let Admin::Func(func) = stmt;
+    let modifiers = admin_function_modifiers(func);
+    ensure!(
+        modifiers.is_empty(),
+        error::BuildAdminFunctionArgsSnafu {
+            msg: format!(
+                "ADMIN {} does not accept {}",
+                func.name,
+                modifiers.join("/")
+            ),
+        }
+    );
     // the function name should be in lower case.
     let func_name = func.name.to_string().to_lowercase();
     let factory = get_admin_function(&func_name)
@@ -536,6 +578,33 @@ mod tests {
             Arc::new(FunctionState::default()),
         )
         .map(|resolved| resolved.args.iter().map(|arg| arg.get(0)).collect())
+    }
+
+    #[test]
+    fn test_admin_rejects_statement_modifiers() {
+        for (sql, modifier) in [
+            ("ADMIN gc_regions(1) FILTER (WHERE false)", "FILTER"),
+            ("ADMIN gc_regions(DISTINCT 1)", "DISTINCT"),
+            ("ADMIN gc_regions(ALL 1)", "ALL"),
+            ("ADMIN gc_regions(1 ORDER BY 1)", "ORDER BY 1"),
+            ("ADMIN gc_regions(1 LIMIT 1)", "LIMIT 1"),
+            (
+                "ADMIN gc_regions(1) WITHIN GROUP (ORDER BY 1)",
+                "WITHIN GROUP",
+            ),
+            ("ADMIN gc_regions(1) IGNORE NULLS", "IGNORE NULLS"),
+            ("ADMIN gc_regions(1) OVER ()", "OVER"),
+        ] {
+            let error = resolved_args(sql).unwrap_err();
+            let Error::BuildAdminFunctionArgs { msg } = &error else {
+                panic!("{sql} must be rejected as unsupported arguments: {error}");
+            };
+            assert_eq!(
+                format!("ADMIN gc_regions does not accept {modifier}"),
+                *msg,
+                "{sql}"
+            );
+        }
     }
 
     #[test]
