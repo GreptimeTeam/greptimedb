@@ -1087,6 +1087,31 @@ async fn test_simple_query_empty_statements() -> Result<()> {
 }
 
 #[tokio::test]
+async fn test_simple_query_runs_statements_around_transaction_fixtures() -> Result<()> {
+    let server_port = start_test_server(Default::default()).await?;
+    let client = create_plain_connection(server_port, false).await.unwrap();
+
+    for (query, expected) in [
+        ("BEGIN; SELECT 1; COMMIT", vec!["1"]),
+        ("SELECT 1; BEGIN; SELECT 2; ROLLBACK", vec!["1", "2"]),
+    ] {
+        let messages = client.simple_query(query).await.unwrap();
+        assert_eq!(unwrap_results(&messages), expected, "{query}");
+    }
+
+    // adbc-driver-postgresql 1.10 commits and rolls back with these.
+    for (query, completions) in [("COMMIT; BEGIN TRANSACTION", 2), ("ROLLBACK AND CHAIN", 1)] {
+        let messages = client.simple_query(query).await.unwrap();
+        let count = messages
+            .iter()
+            .filter(|message| matches!(message, SimpleQueryMessage::CommandComplete(_)))
+            .count();
+        assert_eq!(count, completions, "{query}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_extended_query_empty_statements() -> Result<()> {
     let server_port = start_test_server(Default::default()).await?;
     let client = create_plain_connection(server_port, false).await.unwrap();
