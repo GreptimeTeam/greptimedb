@@ -57,11 +57,11 @@ pub const LOG_TABLE_NAME: &str = "opentelemetry_logs";
 const EVENT_NAME_COLUMN: &str = "event_name";
 const OBSERVED_TIMESTAMP_COLUMN: &str = "observed_timestamp";
 
-/// Convert OpenTelemetry metrics to GreptimeDB insert requests
+/// Convert OpenTelemetry logs to GreptimeDB insert requests
 ///
 /// See
-/// <https://github.com/open-telemetry/opentelemetry-proto/blob/main/opentelemetry/proto/metrics/v1/metrics.proto>
-/// for data structure of OTLP metrics.
+/// <https://github.com/open-telemetry/opentelemetry-proto/blob/main/opentelemetry/proto/logs/v1/logs.proto>
+/// for data structure of OTLP logs.
 ///
 /// Returns `InsertRequests` and total number of rows to ingest
 pub async fn to_grpc_insert_requests(
@@ -618,102 +618,22 @@ fn decide_column_schema_and_convert_value(
         );
     }
 
-    let column_info = match value {
-        JsonbValue::String(s) => Ok(Some((
-            GreptimeValue {
-                value_data: Some(ValueData::StringValue(s.into())),
-            },
-            ColumnDataType::String,
-            SemanticType::Tag,
-            None,
-        ))),
-        JsonbValue::Number(n) => match n {
-            JsonbNumber::Int64(i) => Ok(Some((
-                GreptimeValue {
-                    value_data: Some(ValueData::I64Value(i)),
-                },
-                ColumnDataType::Int64,
-                SemanticType::Tag,
-                None,
-            ))),
-            JsonbNumber::Float64(_) => UnsupportedJsonDataTypeForTagSnafu {
-                ty: "FLOAT".to_string(),
-                key: column_name,
-            }
-            .fail(),
-            JsonbNumber::Decimal64(_) | JsonbNumber::Decimal128(_) | JsonbNumber::Decimal256(_) => {
-                UnsupportedJsonDataTypeForTagSnafu {
-                    ty: "DECIMAL".to_string(),
-                    key: column_name,
-                }
-                .fail()
-            }
-            JsonbNumber::UInt64(u) => {
-                let value = jsonb_uint64_to_log_value(u, column_name)?;
-                Ok(Some((
-                    GreptimeValue {
-                        value_data: Some(ValueData::I64Value(value)),
-                    },
-                    ColumnDataType::Int64,
-                    SemanticType::Tag,
-                    None,
-                )))
-            }
-        },
-        JsonbValue::Bool(b) => Ok(Some((
-            GreptimeValue {
-                value_data: Some(ValueData::BoolValue(b)),
-            },
-            ColumnDataType::Boolean,
-            SemanticType::Tag,
-            None,
-        ))),
-        JsonbValue::Array(_) | JsonbValue::Object(_) => UnsupportedJsonDataTypeForTagSnafu {
-            ty: "Json".to_string(),
-            key: column_name,
-        }
-        .fail(),
-        JsonbValue::Binary(_) => UnsupportedJsonDataTypeForTagSnafu {
-            ty: "Binary".to_string(),
-            key: column_name,
-        }
-        .fail(),
-        JsonbValue::Date(_) => UnsupportedJsonDataTypeForTagSnafu {
-            ty: "Date".to_string(),
-            key: column_name,
-        }
-        .fail(),
-        JsonbValue::Timestamp(_) => UnsupportedJsonDataTypeForTagSnafu {
-            ty: "Timestamp".to_string(),
-            key: column_name,
-        }
-        .fail(),
-        JsonbValue::TimestampTz(_) => UnsupportedJsonDataTypeForTagSnafu {
-            ty: "TimestampTz".to_string(),
-            key: column_name,
-        }
-        .fail(),
-        JsonbValue::Interval(_) => UnsupportedJsonDataTypeForTagSnafu {
-            ty: "Interval".to_string(),
-            key: column_name,
-        }
-        .fail(),
-        JsonbValue::Null => Ok(None),
+    let Some((value_data, column_type)) = jsonb_value_to_log_value_data(column_name, value, false)?
+    else {
+        return Ok(None);
     };
-    column_info.map(|c| {
-        c.map(|(value, column_type, semantic_type, datatype_extension)| {
-            (
-                ColumnSchema {
-                    column_name: column_name.to_string(),
-                    datatype: column_type as i32,
-                    semantic_type: semantic_type as i32,
-                    datatype_extension,
-                    options: None,
-                },
-                value,
-            )
-        })
-    })
+    Ok(Some((
+        ColumnSchema {
+            column_name: column_name.to_string(),
+            datatype: column_type as i32,
+            semantic_type: SemanticType::Tag as i32,
+            datatype_extension: None,
+            options: None,
+        },
+        GreptimeValue {
+            value_data: Some(value_data),
+        },
+    )))
 }
 
 fn decide_existing_column_schema_and_convert_value(
@@ -729,7 +649,6 @@ fn decide_existing_column_schema_and_convert_value(
     let value_data = coerce_log_value_data(
         Some(value_data),
         existing_column.datatype,
-        existing_column.schema.semantic_type(),
         request_type,
         existing_column.is_json_binary(),
         column_name,
@@ -846,7 +765,6 @@ fn align_rows_with_existing_schema(
         };
 
         let target_type = existing_column.datatype;
-        let semantic_type = existing_column.schema.semantic_type();
         let target_is_json_binary = existing_column.is_json_binary();
         for row in rows.iter_mut() {
             let Some(value) = row.values.get_mut(column_idx) else {
@@ -855,7 +773,6 @@ fn align_rows_with_existing_schema(
             value.value_data = coerce_log_value_data(
                 value.value_data.take(),
                 target_type,
-                semantic_type,
                 request_type,
                 target_is_json_binary,
                 &schema.column_name,
@@ -871,7 +788,6 @@ fn align_rows_with_existing_schema(
 fn coerce_log_value_data(
     value_data: Option<ValueData>,
     target_type: ColumnDataType,
-    _semantic_type: SemanticType,
     request_type: ColumnDataType,
     target_is_json_binary: bool,
     column_name: &str,
@@ -895,14 +811,8 @@ fn coerce_log_value_data(
         return align_timestamp_value(value_data, target_unit, column_name, table_name).map(Some);
     }
 
-    // Lossless signed -> unsigned integer cast for built-in fields moving from
-    // unsigned to signed types (e.g. an existing UInt64/UInt32 log column
-    // receiving new Int64/Int32 ingest). Lets existing tables keep their
-    // unsigned columns without an `ALTER`. In the mutually-exclusive `else` of
-    // the String branch so the move stays local to non-String targets; the
-    // shared predicate keeps the supported pairs identical to the trace path
-    // (the generic String -> numeric coercions keep their pre-existing
-    // rejection on this path).
+    // Only the signed -> unsigned pairs shared with traces apply to non-String
+    // targets; String -> numeric stays rejected on the log path.
     if target_type == ColumnDataType::String {
         if let Ok(value_data) =
             coerce_value_data(&Some(value_data.clone()), target_type, request_type)
@@ -1266,7 +1176,8 @@ fn any_value_to_vrl_value(value: any_value::Value) -> VrlValue {
     match value {
         any_value::Value::StringValue(s) => VrlValue::Bytes(s.into()),
         any_value::Value::IntValue(i) => VrlValue::Integer(i),
-        any_value::Value::DoubleValue(d) => VrlValue::Float(NotNan::new(d).unwrap()),
+        // VRL has no NaN float; like other unrepresentable values, NaN becomes null.
+        any_value::Value::DoubleValue(d) => NotNan::new(d).map_or(VrlValue::Null, VrlValue::Float),
         any_value::Value::BoolValue(b) => VrlValue::Boolean(b),
         any_value::Value::ArrayValue(array_value) => {
             let values = array_value
@@ -1612,49 +1523,25 @@ mod tests {
     }
 
     #[test]
-    fn test_existing_uint32_trace_flags_preserves_nonzero_flags_value() {
-        // A non-zero trace_flags bit pattern (e.g. the W3C sampled flag as sent
-        // by common encoders) round-trips exactly through the Int32 -> UInt32
-        // coercion into an existing unsigned column. Guards that the cast is
-        // bit-preserving for realistic values, not just the default 0.
+    fn test_existing_uint32_trace_flags_preserves_flag_bits() {
+        // `trace_flags` is a bit field: the Int32 -> UInt32 coercion must keep
+        // the exact bit pattern, including the sign bit.
         let existing = existing_uint32_trace_flags_schema();
+        for flags in [256, 0x8000_0000] {
+            let rows = parse_with_select(
+                request_with_log_attrs_and_flags(vec![], flags),
+                "",
+                Some(&existing),
+            )
+            .unwrap();
+            let idx = column_index(&rows, "trace_flags");
 
-        let rows = parse_with_select(
-            request_with_log_attrs_and_flags(vec![], 256),
-            "",
-            Some(&existing),
-        )
-        .unwrap();
-        let idx = column_index(&rows, "trace_flags");
-
-        assert_eq!(rows.schema[idx].datatype, ColumnDataType::Uint32 as i32);
-        assert_eq!(
-            rows.rows[0].values[idx].value_data,
-            Some(ValueData::U32Value(256))
-        );
-    }
-
-    #[test]
-    fn test_existing_uint32_trace_flags_preserves_high_bit_flags_value() {
-        // The full u32 range round-trips: a value with the sign bit set proves
-        // the Int32 -> UInt32 coercion is bit-exact (`as i32` then `as u32`
-        // preserve the pattern), so no flags value is corrupted on the
-        // unsigned -> signed transition.
-        let existing = existing_uint32_trace_flags_schema();
-
-        let rows = parse_with_select(
-            request_with_log_attrs_and_flags(vec![], 0x8000_0000),
-            "",
-            Some(&existing),
-        )
-        .unwrap();
-        let idx = column_index(&rows, "trace_flags");
-
-        assert_eq!(rows.schema[idx].datatype, ColumnDataType::Uint32 as i32);
-        assert_eq!(
-            rows.rows[0].values[idx].value_data,
-            Some(ValueData::U32Value(0x8000_0000))
-        );
+            assert_eq!(rows.schema[idx].datatype, ColumnDataType::Uint32 as i32);
+            assert_eq!(
+                rows.rows[0].values[idx].value_data,
+                Some(ValueData::U32Value(flags))
+            );
+        }
     }
 
     #[test]
@@ -1905,18 +1792,25 @@ mod tests {
                 "Interval",
             ),
         ] {
-            let schema_error =
-                decide_column_schema_and_convert_value("attr", value.clone(), None, "logs")
-                    .expect_err("extended JSONB type must be rejected");
-            let value_error = jsonb_value_to_log_value_data("attr", value, true)
+            let error = decide_column_schema_and_convert_value("attr", value, None, "logs")
                 .expect_err("extended JSONB type must be rejected");
-            for error in [schema_error, value_error] {
-                assert!(matches!(error,
-                    Error::UnsupportedJsonDataTypeForTag { key, ty, .. }
-                        if key == "attr" && ty == expected_type
-                ));
-            }
+            assert!(matches!(error,
+                Error::UnsupportedJsonDataTypeForTag { key, ty, .. }
+                    if key == "attr" && ty == expected_type
+            ));
         }
+    }
+
+    #[test]
+    fn test_nan_double_becomes_null_vrl_value() {
+        assert_eq!(
+            any_value_to_vrl_value(OtlpValue::DoubleValue(f64::NAN)),
+            VrlValue::Null
+        );
+        assert_eq!(
+            any_value_to_vrl_value(OtlpValue::DoubleValue(1.5)),
+            VrlValue::Float(NotNan::new(1.5).unwrap())
+        );
     }
 
     #[test]

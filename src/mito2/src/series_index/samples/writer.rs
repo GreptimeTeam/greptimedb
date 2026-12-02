@@ -17,6 +17,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use datatypes::arrow::array::{
     Array, ArrayRef, AsArray, BinaryArray, DictionaryArray, Float64Array, StructArray, UInt8Array,
     UInt64Array,
@@ -26,6 +27,7 @@ use datatypes::arrow::datatypes::{DataType, UInt32Type};
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::prelude::DataType as _;
 use datatypes::timestamp::timestamp_array_to_primitive;
+use futures::FutureExt;
 use object_store::ObjectStore;
 use snafu::ResultExt;
 use store_api::metadata::RegionMetadataRef;
@@ -36,15 +38,80 @@ use crate::series_index::artifact::{ArtifactFormat, ArtifactMetadata, ArtifactOb
 use crate::series_index::artifact_writer::Outputs;
 use crate::series_index::format::FormatWriter;
 use crate::series_index::identity::{ExactSeriesKey, IdentityEncoding};
+use crate::series_index::samples::bulk::NarthexBulkPart;
 use crate::series_index::samples::histogram::ChunkBound;
 use crate::series_index::samples::metadata::{self, Block, Column, KeyRef, Page, PageReference};
 use crate::series_index::samples::{
-    ColumnarSamplesFormat, FLOAT64_ENCODING, MANIFEST_LIMIT, Manifest, MetricSeriesId, Part,
-    TimestampColumn, TimestampUnit, VERSION, ValueColumn, codec, histogram, invalid, require,
-    valid_rows,
+    ColumnarSamplesFormat, FLOAT64_ENCODING, MANIFEST_LIMIT, MAX_ROWS, Manifest, MemoryArtifact,
+    MetricSeriesId, Part, TimestampColumn, TimestampUnit, VERSION, ValueColumn, codec, histogram,
+    invalid, require, valid_rows, validate_narthex_metadata,
 };
 
 use crate::sst::DEFAULT_WRITE_BUFFER_SIZE;
+
+/// Both destinations receive exactly the same file framing and codec output.
+enum Destination {
+    Store(Outputs),
+    Memory {
+        current: Option<Vec<u8>>,
+        objects: Vec<Bytes>,
+        blocks: Vec<(usize, Block)>,
+        keys: Vec<u8>,
+    },
+}
+
+impl Destination {
+    fn is_open(&self) -> bool {
+        match self {
+            Self::Store(outputs) => outputs.active.is_some(),
+            Self::Memory { current, .. } => current.is_some(),
+        }
+    }
+
+    async fn open(&mut self, path: String) -> Result<()> {
+        match self {
+            Self::Store(outputs) => outputs.open(path).await,
+            Self::Memory { current, .. } => {
+                *current = Some(Vec::new());
+                Ok(())
+            }
+        }
+    }
+
+    async fn write(&mut self, bytes: Vec<u8>) -> Result<()> {
+        match self {
+            Self::Store(outputs) => outputs.write(bytes).await,
+            Self::Memory { current, .. } => {
+                current.as_mut().expect("open memory object").extend(bytes);
+                Ok(())
+            }
+        }
+    }
+
+    async fn close(&mut self) -> Result<()> {
+        match self {
+            Self::Store(outputs) => outputs.close().await,
+            Self::Memory {
+                current, objects, ..
+            } => {
+                objects.push(Bytes::from(
+                    current
+                        .take()
+                        .expect("open memory object")
+                        .into_boxed_slice(),
+                ));
+                Ok(())
+            }
+        }
+    }
+
+    async fn cleanup(&mut self) -> Result<()> {
+        if let Self::Store(outputs) = self {
+            outputs.cleanup().await?;
+        }
+        Ok(())
+    }
+}
 
 /// Coalesces encoded columns across blocks before handing them to OpenDAL.
 #[derive(Default)]
@@ -53,7 +120,14 @@ struct SampleBuffer {
 }
 
 impl SampleBuffer {
-    async fn write(&mut self, outputs: &mut Outputs, mut bytes: &[u8]) -> Result<()> {
+    async fn write(&mut self, outputs: &mut Destination, mut bytes: &[u8]) -> Result<()> {
+        if let Destination::Memory { current, .. } = outputs {
+            current
+                .as_mut()
+                .expect("open memory part")
+                .extend_from_slice(bytes);
+            return Ok(());
+        }
         let capacity = DEFAULT_WRITE_BUFFER_SIZE.as_bytes() as usize;
         while !bytes.is_empty() {
             if self.bytes.capacity() == 0 {
@@ -69,7 +143,7 @@ impl SampleBuffer {
         Ok(())
     }
 
-    async fn flush(&mut self, outputs: &mut Outputs) -> Result<()> {
+    async fn flush(&mut self, outputs: &mut Destination) -> Result<()> {
         if !self.bytes.is_empty() {
             outputs.write(std::mem::take(&mut self.bytes)).await?;
         }
@@ -137,7 +211,7 @@ enum FieldInput<'a> {
 pub(crate) struct SamplesWriter {
     options: ColumnarSamplesFormat,
     manifest: Manifest,
-    outputs: Outputs,
+    outputs: Destination,
     compressor: zstd::bulk::Compressor<'static>,
     output_buffer: SampleBuffer,
     scratch: BlockScratch,
@@ -164,7 +238,9 @@ pub(crate) struct SamplesWriter {
 }
 impl SamplesWriter {
     pub(crate) fn set_upload(&mut self, upload: crate::cache::write_cache::NarthexUpload) {
-        self.outputs.upload = Some(upload);
+        if let Destination::Store(outputs) = &mut self.outputs {
+            outputs.upload = Some(upload);
+        }
     }
 
     pub fn new(
@@ -175,9 +251,33 @@ impl SamplesWriter {
         source_file_id: FileId,
         generation: FileId,
     ) -> Result<Self> {
-        super::validate_narthex_metadata(&metadata)?;
+        Self::with_destination(
+            options,
+            metadata,
+            Destination::Store(Outputs {
+                store,
+                active: None,
+                paths: Vec::new(),
+                committed: false,
+                upload: None,
+            }),
+            prefix,
+            source_file_id,
+            generation,
+        )
+    }
+
+    fn with_destination(
+        options: ColumnarSamplesFormat,
+        metadata: RegionMetadataRef,
+        outputs: Destination,
+        prefix: &str,
+        source_file_id: FileId,
+        generation: FileId,
+    ) -> Result<Self> {
+        validate_narthex_metadata(&metadata)?;
         require(
-            (1..=super::MAX_ROWS).contains(&options.block_rows)
+            (1..=MAX_ROWS).contains(&options.block_rows)
                 && (1..=metadata::ROOT_CAPACITY).contains(&options.root_capacity)
                 && (188..=metadata::PAGE_LIMIT).contains(&options.page_bytes)
                 && options.part_bytes > 0
@@ -223,13 +323,7 @@ impl SamplesWriter {
         Ok(Self {
             options,
             manifest,
-            outputs: Outputs {
-                store,
-                active: None,
-                paths: Vec::new(),
-                committed: false,
-                upload: None,
-            },
+            outputs,
             compressor: zstd::bulk::Compressor::new(1)
                 .map_err(|e| invalid(format!("sample compression: {e}")))?,
             output_buffer: SampleBuffer::default(),
@@ -252,6 +346,57 @@ impl SamplesWriter {
             failed: false,
         })
     }
+    pub(crate) fn memory(
+        metadata: RegionMetadataRef,
+        options: ColumnarSamplesFormat,
+    ) -> Result<Self> {
+        let id = FileId::random();
+        Self::with_destination(
+            options,
+            metadata,
+            Destination::Memory {
+                current: None,
+                objects: Vec::new(),
+                blocks: Vec::new(),
+                keys: Vec::new(),
+            },
+            "memory/",
+            id,
+            id,
+        )
+    }
+
+    pub(crate) fn push_memory(&mut self, batch: &RecordBatch) -> Result<()> {
+        // The memory destination has no asynchronous I/O or task dependencies.
+        self.write_batch(batch)
+            .now_or_never()
+            .expect("memory writer is synchronous")
+    }
+
+    pub(crate) fn finish_memory(mut self) -> Result<NarthexBulkPart> {
+        self.complete()
+            .now_or_never()
+            .expect("memory writer is synchronous")?;
+        let Destination::Memory {
+            mut objects,
+            keys,
+            blocks,
+            ..
+        } = self.outputs
+        else {
+            unreachable!()
+        };
+        let manifest = objects.pop().expect("completed samples manifest");
+        Ok(NarthexBulkPart::new(MemoryArtifact {
+            file_id: self.manifest.source_file_id,
+            manifest,
+            parts: objects,
+            keys: Bytes::from(keys.into_boxed_slice()),
+            blocks,
+            fields: self.manifest.fields,
+        }))
+    }
+
     async fn write_batch(&mut self, batch: &RecordBatch) -> Result<()> {
         require(batch.num_columns() >= 4, "samples require flat batches")?;
         let column = |name: &str| {
@@ -468,7 +613,7 @@ impl SamplesWriter {
                 self.finish_part().await?;
             }
         }
-        if self.outputs.active.is_none() {
+        if !self.outputs.is_open() {
             let id = u32::try_from(self.manifest.files.len())
                 .map_err(|_| invalid("too many sample parts"))?;
             self.outputs.open(self.manifest.part_path(id)).await?;
@@ -537,6 +682,21 @@ impl SamplesWriter {
             .checked_add(self.keys.len() as u64)
             .ok_or_else(|| invalid("sample key offset overflow"))?;
         let frames = super::key_pages::encode(&self.keys, &mut self.compressor)?;
+        if let Destination::Memory {
+            blocks,
+            objects,
+            keys,
+            ..
+        } = &mut self.outputs
+        {
+            // Resident descriptors index the concatenated decoded keys across all groups.
+            let base = keys.len() as u64;
+            keys.extend_from_slice(&self.keys);
+            blocks.extend(self.leaves.iter().flatten().cloned().map(|mut block| {
+                block.key.offset += base;
+                (objects.len(), block)
+            }));
+        }
         self.keys.clear();
         let key_end = payload_end
             .checked_add(frames.len() as u64)
@@ -630,7 +790,9 @@ impl SamplesWriter {
         self.outputs.open(self.manifest.path()).await?;
         self.outputs.write(bytes).await?;
         self.outputs.close().await?;
-        self.outputs.commit().await;
+        if let Destination::Store(outputs) = &mut self.outputs {
+            outputs.commit().await;
+        }
         Ok(ArtifactMetadata {
             format: ArtifactFormat::ColumnarSamples,
             generation: self.manifest.generation,
@@ -811,20 +973,24 @@ fn encode_block(
 mod tests {
     use super::*;
 
-    fn outputs() -> Outputs {
-        Outputs {
-            store: ObjectStore::new(object_store::services::Memory::default()).unwrap(),
-            active: None,
-            paths: Vec::new(),
-            committed: false,
-            upload: None,
-        }
+    fn outputs() -> (Destination, ObjectStore) {
+        let store = ObjectStore::new(object_store::services::Memory::default()).unwrap();
+        (
+            Destination::Store(Outputs {
+                store: store.clone(),
+                active: None,
+                paths: Vec::new(),
+                committed: false,
+                upload: None,
+            }),
+            store,
+        )
     }
 
     #[tokio::test]
     async fn buffered_output_boundaries_and_parts() {
         let capacity = DEFAULT_WRITE_BUFFER_SIZE.as_bytes() as usize;
-        let mut outputs = outputs();
+        let (mut outputs, store) = outputs();
         let mut buffer = SampleBuffer::default();
         for size in [0, capacity - 1, capacity, capacity + 1, capacity * 2 + 13] {
             let path = format!("part-{size}");
@@ -840,20 +1006,20 @@ mod tests {
             buffer.flush(&mut outputs).await.unwrap();
             outputs.close().await.unwrap();
             assert!(buffer.bytes.is_empty());
-            assert_eq!(outputs.store.read(&path).await.unwrap().to_vec(), bytes);
+            assert_eq!(store.read(&path).await.unwrap().to_vec(), bytes);
         }
         outputs.cleanup().await.unwrap();
     }
 
     #[tokio::test]
     async fn abort_discards_pending_bytes() {
-        let mut outputs = outputs();
+        let (mut outputs, store) = outputs();
         let mut buffer = SampleBuffer::default();
         outputs.open("part".into()).await.unwrap();
         buffer.write(&mut outputs, b"pending").await.unwrap();
         outputs.cleanup().await.unwrap();
         drop(buffer);
-        assert!(!outputs.store.exists("part").await.unwrap());
+        assert!(!store.exists("part").await.unwrap());
     }
 
     /// Synthetic small-write benchmark; run explicitly with --ignored --nocapture.
@@ -865,7 +1031,7 @@ mod tests {
         let fragment = vec![42; 100];
         let count = capacity / fragment.len() + 1;
         for buffered in [false, true] {
-            let mut outputs = outputs();
+            let (mut outputs, store) = outputs();
             outputs.open("bench".into()).await.unwrap();
             let mut buffer = SampleBuffer::default();
             let started = std::time::Instant::now();
@@ -884,7 +1050,7 @@ mod tests {
                 if buffered { 2 } else { count }
             );
             assert_eq!(
-                outputs.store.read("bench").await.unwrap().len(),
+                store.read("bench").await.unwrap().len(),
                 count * fragment.len()
             );
             outputs.cleanup().await.unwrap();

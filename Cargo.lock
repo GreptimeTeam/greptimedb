@@ -8634,6 +8634,7 @@ version = "1.4.0-alpha.0"
 dependencies = [
  "api",
  "async-trait",
+ "auth",
  "axum 0.8.4",
  "axum-macros",
  "chrono",
@@ -11232,6 +11233,7 @@ dependencies = [
  "serde_json",
  "snafu 0.8.6",
  "standalone",
+ "tokio",
 ]
 
 [[package]]

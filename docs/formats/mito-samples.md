@@ -119,7 +119,7 @@ directory (108 bytes per group, in file order)
 ```
 
 All fixed-width numbers are little-endian, without alignment padding. Byte ranges
-are half-open; offsets are absolute from the start of the part. Parse each field
+are half-open. Physical offsets are measured from the start of the part. Parse each field
 explicitly. Rust struct layout, enum order, and `usize` are not wire contracts.
 Reserved fields must be zero, and decoded structures must have no trailing bytes.
 
@@ -271,7 +271,7 @@ descriptors only: it no longer bounds the length of a series key.
 | --- | ---: | --- |
 | Table ID | 4 | Coarse prefix of the constant key in this block |
 | TSID | 8 | Coarse prefix of the constant key in this block |
-| Key offset | 8 | Absolute offset of the block's exact key in the group's key area |
+| Key offset | 8 | Group's `payload_end` plus the byte offset of the key in the group's decompressed key stream |
 | Key length | 4 | Nonzero; the key's `(table_id, tsid)` prefix must equal the two fields above |
 | Minimum timestamp | 8 | Signed i64, first row's timestamp |
 | Maximum timestamp | 8 | Signed i64, last row's timestamp |

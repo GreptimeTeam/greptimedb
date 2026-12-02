@@ -50,6 +50,11 @@ pub(crate) fn narthex_file_dir(region_dir: &str, file_id: FileId) -> String {
 
 pub(crate) const NARTHEX_MANIFEST_NAME: &str = "manifest.json";
 
+/// Object-store path of a part in a Narthex file directory.
+pub(crate) fn narthex_part_path(dir: &str, id: usize, extension: &str) -> String {
+    format!("{dir}part-{id}.{extension}")
+}
+
 /// Object-store path of the manifest in a Narthex file directory.
 pub(crate) fn narthex_manifest_path(file_dir: &str) -> String {
     util::join_path(file_dir, NARTHEX_MANIFEST_NAME)

@@ -15,21 +15,30 @@
 //! Native PromQL over file-engine tables.
 //!
 //! `fe_metric` reads two CSV files whose rows are in no particular order, and one sample of series
-//! `{job="api", instance="a"}` is present in both files with different values; `fe_metric_s` reads
-//! the same files with a second-precision time index. `fe_labels` holds a tag that is `NULL` on some
+//! `{job="api", instance="a"}` is present in both files with different values; `fe_metric_s`,
+//! `fe_metric_us` and `fe_metric_ns` read the same files with a second, microsecond and nanosecond
+//! time index. `fe_sub_us` and `fe_sub_ns` read one file whose samples are less than a millisecond
+//! off whole milliseconds and from each other. `fe_labels` holds a tag that is `NULL` on some
 //! rows and `''` on others, and an integer tag. `fe_histogram` mirrors the sqlness case
 //! `promql/delta_exponential_histogram`. Expected answers are worked out by hand from Prometheus
 //! semantics, which keep one sample per timestamp per series, read an empty label as an absent one
-//! and compare label values as strings.
+//! and compare label values as strings. `fe_wide` is a Parquet file with two `DOUBLE` fields and a
+//! microsecond time index, where each row holds a stale marker in one of them.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use api::v1::value::ValueData;
+use api::v1::{
+    ColumnDataType, ColumnSchema, RowInsertRequest, RowInsertRequests, Rows, SemanticType,
+};
 use common_base::Plugins;
 use common_datasource::object_store::LocalFileAccess;
 use common_query::OutputData;
+use common_query::prometheus::PROMETHEUS_STALE_NAN_BITS;
 use common_recordbatch::util::collect_batches;
 use common_test_util::find_workspace_path;
+use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::physical_plan::ExecutionPlan;
 use datatypes::arrow::array::{Array, Float64Array, Int64Array, StringArray};
 use datatypes::arrow::compute::cast;
@@ -116,6 +125,8 @@ struct Case {
     /// sample its sort leaves last, keeps `NULL` and `''` apart, and fails on an integer tag
     /// (`Unsupported tag column type: Int64`).
     legacy_differs: bool,
+    /// The lookback delta of the statement, when not the default.
+    lookback: Option<&'static str>,
 }
 
 fn row(offset_secs: i64, labels: &str, value: f64) -> Row {
@@ -129,6 +140,7 @@ fn instant(promql: impl Into<String>, offset_secs: i64, expected: Vec<Row>) -> C
         end: BASE_SECS + offset_secs,
         expected,
         legacy_differs: false,
+        lookback: None,
     }
 }
 
@@ -214,6 +226,7 @@ fn metric_cases(table: &str) -> Vec<Case> {
             end: BASE_SECS + 240,
             expected: range_selector,
             legacy_differs: true,
+            lookback: None,
         },
         Case {
             promql: q("sum by (job) (fe_metric)"),
@@ -221,8 +234,60 @@ fn metric_cases(table: &str) -> Vec<Case> {
             end: BASE_SECS + 240,
             expected: range_sum,
             legacy_differs: true,
+            lookback: None,
         },
     ]
+}
+
+/// `(offset_micros, value)` of the one series `{host="h"}` of `fe_sub_us` and `fe_sub_ns`.
+const SUB_MILLISECOND: &[(i64, f64)] = &[
+    (59_999_500, 1.0),
+    (60_000_500, 2.0),
+    (61_000_000, 4.0),
+    (61_000_200, 8.0),
+];
+
+/// Windows and lookbacks are decided on the stored time, so a bound at a whole millisecond falls
+/// between two samples that share that millisecond once truncated, and samples less than a
+/// millisecond apart stay two samples. A kernel reads the time truncated to milliseconds.
+fn sub_millisecond_cases(table: &str) -> Vec<Case> {
+    let q = |promql: &str| promql.replace("fe_sub", table);
+    let h = "host=h";
+    vec![
+        // 60.0005s is after 60s, so 59.9995s is the latest sample at 60s.
+        instant(q("fe_sub"), 60, vec![row(60, h, 1.0)]),
+        instant(
+            q("timestamp(fe_sub)"),
+            60,
+            vec![row(60, h, (BASE_SECS * 1000 + 59_999) as f64 / 1000.0)],
+        ),
+        // 61.0002s is after 61s.
+        instant(q("fe_sub"), 61, vec![row(61, h, 4.0)]),
+        instant(
+            q("timestamp(fe_sub)"),
+            62,
+            vec![row(62, h, (BASE_SECS + 61) as f64)],
+        ),
+        // (60s, 61s] holds 60.0005s and 61s.
+        instant(q("count_over_time(fe_sub[1s])"), 61, vec![row(61, h, 2.0)]),
+        // (60s, 62s] holds 60.0005s, 61s and 61.0002s.
+        instant(q("sum_over_time(fe_sub[2s])"), 62, vec![row(62, h, 14.0)]),
+        // The last two samples in (59s, 61s] are 60.0005s and 61s.
+        instant(q("idelta(fe_sub[2s])"), 61, vec![row(61, h, 2.0)]),
+        // The last two samples in (60s, 62s] share the millisecond 61000, so there is no interval
+        // to take a difference over.
+        instant(q("idelta(fe_sub[2s])"), 62, vec![]),
+        // A zero lookback selects a sample stored exactly at the instant: 59.9995s is not at 60s.
+        zero_lookback(instant(q("fe_sub"), 60, vec![])),
+        zero_lookback(instant(q("fe_sub"), 61, vec![row(61, h, 4.0)])),
+    ]
+}
+
+fn zero_lookback(case: Case) -> Case {
+    Case {
+        lookback: Some("0"),
+        ..case
+    }
 }
 
 /// `fe_labels`: `{code="200"}` holds 1 at offset 0 with `instance` NULL, 2 at 60 with `instance`
@@ -238,6 +303,7 @@ fn label_cases() -> Vec<Case> {
             end: BASE_SECS + 120,
             expected: vec![row(0, ok, 1.0), row(60, ok, 2.0), row(120, ok, 3.0)],
             legacy_differs: true,
+            lookback: None,
         },
         differs(instant("count(fe_labels)", 120, vec![row(120, "", 2.0)])),
         differs(instant(
@@ -275,6 +341,7 @@ fn histogram_cases() -> Vec<Case> {
             .map(|value| vec![(secs * 1000, String::new(), value)])
             .unwrap_or_default(),
         legacy_differs: false,
+        lookback: None,
     };
     vec![
         at(
@@ -339,7 +406,12 @@ async fn create_tables(instance: &Arc<Instance>, dir: &std::path::Path) {
     std::fs::create_dir(&metric_dir).unwrap();
     write_csv(&metric_dir.join("a.csv"), FILE_A);
     write_csv(&metric_dir.join("b.csv"), FILE_B);
-    for (table, precision) in [("fe_metric", 3), ("fe_metric_s", 0)] {
+    for (table, precision) in [
+        ("fe_metric", 3),
+        ("fe_metric_s", 0),
+        ("fe_metric_us", 6),
+        ("fe_metric_ns", 9),
+    ] {
         execute(
             instance,
             &format!(
@@ -351,6 +423,34 @@ async fn create_tables(instance: &Arc<Instance>, dir: &std::path::Path) {
                     PRIMARY KEY (job, instance)
                 ) WITH (location = '{}', format = 'csv')",
                 location(&metric_dir)
+            ),
+        )
+        .await;
+    }
+
+    let sub_dir = dir.join("sub");
+    std::fs::create_dir(&sub_dir).unwrap();
+    let mut text = String::from("ts,host,val\n");
+    for (offset_micros, value) in SUB_MILLISECOND {
+        let ts =
+            chrono::DateTime::from_timestamp_micros(BASE_SECS * 1_000_000 + offset_micros).unwrap();
+        text.push_str(&format!(
+            "{},h,{value}\n",
+            ts.format("%Y-%m-%dT%H:%M:%S%.6f")
+        ));
+    }
+    std::fs::write(sub_dir.join("rows.csv"), text).unwrap();
+    for (table, precision) in [("fe_sub_us", 6), ("fe_sub_ns", 9)] {
+        execute(
+            instance,
+            &format!(
+                "CREATE EXTERNAL TABLE {table} (
+                    ts TIMESTAMP({precision}) TIME INDEX,
+                    host STRING,
+                    val DOUBLE,
+                    PRIMARY KEY (host)
+                ) WITH (location = '{}', format = 'csv')",
+                location(&sub_dir)
             ),
         )
         .await;
@@ -416,6 +516,77 @@ async fn create_tables(instance: &Arc<Instance>, dir: &std::path::Path) {
     )
     .await;
 
+    let wide_file = prepare_path(&format!("{}/wide.parquet", dir.display()));
+    execute(
+        instance,
+        "CREATE TABLE fe_wide_source (
+            ts TIMESTAMP(6) TIME INDEX, host STRING PRIMARY KEY, a DOUBLE, b DOUBLE
+        )",
+    )
+    .await;
+    let stale = f64::from_bits(PROMETHEUS_STALE_NAN_BITS);
+    let column = |name: &str, datatype: ColumnDataType, semantic_type: SemanticType| ColumnSchema {
+        column_name: name.into(),
+        datatype: datatype as i32,
+        semantic_type: semantic_type as i32,
+        ..Default::default()
+    };
+    instance
+        .handle_row_inserts(
+            RowInsertRequests {
+                inserts: vec![RowInsertRequest {
+                    table_name: "fe_wide_source".into(),
+                    rows: Some(Rows {
+                        schema: vec![
+                            column("host", ColumnDataType::String, SemanticType::Tag),
+                            column(
+                                "ts",
+                                ColumnDataType::TimestampMicrosecond,
+                                SemanticType::Timestamp,
+                            ),
+                            column("a", ColumnDataType::Float64, SemanticType::Field),
+                            column("b", ColumnDataType::Float64, SemanticType::Field),
+                        ],
+                        rows: [("a_stale", stale, 1.0), ("b_stale", 1.0, stale)]
+                            .into_iter()
+                            .map(|(host, a, b)| api::v1::Row {
+                                values: vec![
+                                    ValueData::StringValue(host.into()).into(),
+                                    ValueData::TimestampMicrosecondValue(BASE_SECS * 1_000_000)
+                                        .into(),
+                                    ValueData::F64Value(a).into(),
+                                    ValueData::F64Value(b).into(),
+                                ],
+                            })
+                            .collect(),
+                    }),
+                }],
+            },
+            QueryContext::arc(),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    execute(
+        instance,
+        &format!("COPY (SELECT ts, host, a, b FROM fe_wide_source) TO '{wide_file}'"),
+    )
+    .await;
+    execute(
+        instance,
+        &format!(
+            "CREATE EXTERNAL TABLE fe_wide (
+                ts TIMESTAMP(6) TIME INDEX,
+                host STRING,
+                a DOUBLE,
+                b DOUBLE,
+                PRIMARY KEY (host)
+            ) WITH (location = '{wide_file}', format = 'parquet')"
+        ),
+    )
+    .await;
+
     // The fixture of `promql/delta_exponential_histogram`.
     let histogram_file = prepare_path(&format!("{}/histogram.parquet", dir.display()));
     execute(
@@ -476,8 +647,12 @@ async fn create_tables(instance: &Arc<Instance>, dir: &std::path::Path) {
 }
 
 async fn run(instance: &Arc<Instance>, case: &Case, native: bool) -> Result<Vec<Row>, String> {
+    let lookback = case
+        .lookback
+        .map(|lookback| format!(", '{lookback}'"))
+        .unwrap_or_default();
     let sql = format!(
-        "TQL EVAL ({}, {}, '60s') {}",
+        "TQL EVAL ({}, {}, '60s'{lookback}) {}",
         case.start, case.end, case.promql
     );
     let mut ctx = QueryContext::with_db_name(None);
@@ -551,6 +726,10 @@ async fn check_native_answers(instance: &Arc<Instance>, observer: &PlanObserver)
     let cases = metric_cases("fe_metric")
         .into_iter()
         .chain(metric_cases("fe_metric_s"))
+        .chain(metric_cases("fe_metric_us"))
+        .chain(metric_cases("fe_metric_ns"))
+        .chain(sub_millisecond_cases("fe_sub_us"))
+        .chain(sub_millisecond_cases("fe_sub_ns"))
         .chain(label_cases())
         .chain(histogram_cases());
     let mut failures = Vec::new();
@@ -599,8 +778,8 @@ async fn check_native_answers(instance: &Arc<Instance>, observer: &PlanObserver)
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// A tag column named `__name__` has no label to be read as, so the native route keeps the existing
-/// plan rather than merging the two series it tells apart.
+/// A tag column named `__name__` has no label to be read as, so the native route refuses the
+/// statement rather than merging the two series it tells apart.
 async fn check_metric_name_tag_declines(instance: &Arc<Instance>, observer: &PlanObserver) {
     let case = instant("fe_named", 0, vec![]);
     observer.take_node_names();
@@ -610,7 +789,79 @@ async fn check_metric_name_tag_declines(instance: &Arc<Instance>, observer: &Pla
         !nodes.iter().any(|node| node == "RowSeriesSourceExec"),
         "a `__name__` tag column must not reach a row source: {nodes:?}"
     );
-    assert!(answer.is_ok(), "{answer:?}");
+    let Err(error) = answer else {
+        panic!("a `__name__` tag column is refused: {answer:?}");
+    };
+    assert!(
+        error.contains("declined this expression: tag_named_metric_name"),
+        "the refusal names the tag column it cannot read: {error}"
+    );
+}
+
+/// The rows of a multi-field answer as `(time, labels, values)`, without the metric name.
+async fn wide_rows(
+    instance: &Arc<Instance>,
+    sql: &str,
+    native: bool,
+) -> Vec<(i64, Vec<String>, Vec<String>)> {
+    let mut ctx = QueryContext::with_db_name(None);
+    ctx.set_extension(NATIVE_PROMQL_EXTENSION_KEY, native.to_string());
+    let output = instance
+        .do_query(sql, Arc::new(ctx))
+        .await
+        .remove(0)
+        .unwrap_or_else(|error| panic!("`{sql}` (native={native}) failed: {error:?}"));
+    let batches = match output.data {
+        OutputData::Stream(stream) => collect_batches(stream).await.unwrap(),
+        OutputData::RecordBatches(batches) => batches,
+        other => panic!("`{sql}` returned {other:?}"),
+    };
+    let mut rows = Vec::new();
+    for batch in batches.iter() {
+        let df = batch.df_record_batch();
+        let schema = df.schema();
+        let text = |index: usize, row: usize| array_value_to_string(df.column(index), row).unwrap();
+        for row in 0..df.num_rows() {
+            let (mut time, mut labels, mut values) = (None, Vec::new(), Vec::new());
+            for (index, field) in schema.fields().iter().enumerate() {
+                match field.data_type() {
+                    DataType::Timestamp(_, _) => {
+                        let ts = cast(df.column(index), &DataType::Int64).unwrap();
+                        time = Some(ts.as_any().downcast_ref::<Int64Array>().unwrap().value(row));
+                    }
+                    _ if field.name() == "__name__" => {}
+                    DataType::Utf8 => labels.push(format!("{}={}", field.name(), text(index, row))),
+                    _ => values.push(text(index, row)),
+                }
+            }
+            rows.push((time.expect("a time column"), labels, values));
+        }
+    }
+    rows.sort();
+    rows
+}
+
+/// The existing plan reads a stale marker from the first field only, so of `fe_wide` it drops
+/// `a_stale` and keeps `b_stale`, whose stale marker is in the second field.
+async fn check_stale_second_field(instance: &Arc<Instance>, observer: &PlanObserver) {
+    for query in ["fe_wide", "timestamp(fe_wide)"] {
+        let sql = format!("TQL EVAL ({BASE_SECS}, {BASE_SECS}, '60s') {query}");
+        observer.take_node_names();
+        let native = wide_rows(instance, &sql, true).await;
+        let nodes = observer.take_node_names();
+        assert!(
+            nodes.iter().any(|node| node == "FusedSeriesExec")
+                && nodes.iter().any(|node| node == "RowSeriesSourceExec"),
+            "`{query}` did not run on the native route: {nodes:?}"
+        );
+        let legacy = wide_rows(instance, &sql, false).await;
+        assert_eq!(native, legacy, "`{query}`");
+        let hosts = native
+            .iter()
+            .map(|(_, labels, _)| labels.join(","))
+            .collect::<Vec<_>>();
+        assert_eq!(vec!["host=b_stale"], hosts, "`{query}`");
+    }
 }
 
 fn observer_plugins() -> (Arc<PlanObserver>, Plugins) {
@@ -641,6 +892,7 @@ async fn native_promql_over_file_engine_standalone() {
     create_tables(&instance, dir.path()).await;
     check_native_answers(&instance, &observer).await;
     check_metric_name_tag_declines(&instance, &observer).await;
+    check_stale_second_field(&instance, &observer).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -659,4 +911,5 @@ async fn native_promql_over_file_engine_distributed() {
     create_tables(&instance, dir.path()).await;
     check_native_answers(&instance, &observer).await;
     check_metric_name_tag_declines(&instance, &observer).await;
+    check_stale_second_field(&instance, &observer).await;
 }

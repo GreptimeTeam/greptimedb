@@ -332,6 +332,18 @@ pub enum Error {
     },
 
     #[snafu(display(
+        "Native PromQL columns cannot be published for this relation, native: {:?}, expected: {:?}",
+        native,
+        expected,
+    ))]
+    NativeColumnsNotPublishable {
+        native: Vec<String>,
+        expected: Vec<String>,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
         "Column schema mismatch in CTE {}, original: {:?}, expected: {:?}",
         cte_name,
         original,
@@ -445,6 +457,7 @@ impl ErrorExt for Error {
             MissingTableMutationHandler { .. } => StatusCode::Unexpected,
             GetRegionMetadata { .. } => StatusCode::RegionNotReady,
             TableReadOnly { .. } => StatusCode::Unsupported,
+            NativeColumnsNotPublishable { .. } => StatusCode::Unsupported,
 
             GetFulltextOptions { source, .. }
             | GetSkippingIndexOptions { source, .. }
