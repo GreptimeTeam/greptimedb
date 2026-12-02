@@ -14,6 +14,7 @@
 
 pub mod migration;
 pub mod partition;
+mod registration;
 mod transport;
 
 use std::collections::{BTreeSet, HashMap};
@@ -46,7 +47,6 @@ use common_meta::kv_backend::etcd::EtcdStore;
 use common_meta::kv_backend::memory::MemoryKvBackend;
 use common_meta::peer::Peer;
 use common_test_util::temp_dir::create_temp_dir;
-use common_time::util::DefaultSystemTimer;
 use common_wal::config::{DatanodeWalConfig, MetasrvWalConfig};
 use datanode::config::DatanodeOptions;
 use datanode::datanode::{Datanode, DatanodeBuilder, ProcedureConfig};
@@ -57,8 +57,6 @@ use frontend::server::Services;
 use frontend::service_config::BatcherOptions;
 use futures::TryStreamExt;
 use meta_client::client::MetaClientBuilder;
-use meta_srv::cluster::MetaPeerClientRef;
-use meta_srv::discovery;
 use meta_srv::gc::GcSchedulerOptions;
 use meta_srv::metasrv::{Metasrv, MetasrvOptions, SelectorRef};
 use meta_srv::mocks::MockInfo;
@@ -72,6 +70,7 @@ use store_api::storage::RegionId;
 use tempfile::TempDir;
 use uuid::Uuid;
 
+pub use self::registration::wait_for_datanode_registration;
 pub use self::transport::DatanodeRpcStats;
 use crate::cluster::transport::{ActiveDoGet, build_datanode_clients, create_datanode_client};
 use crate::test_util::{
@@ -210,6 +209,7 @@ pub struct GreptimeDbClusterBuilder {
     store_config: Option<ObjectStoreConfig>,
     store_providers: Option<Vec<StorageType>>,
     datanodes: Option<u32>,
+    datanode_registration_timeout: Duration,
     mito_config: Option<mito2::config::MitoConfig>,
     datanode_wal_config: DatanodeWalConfig,
     metasrv_wal_config: MetasrvWalConfig,
@@ -254,6 +254,7 @@ impl GreptimeDbClusterBuilder {
             store_config: None,
             store_providers: None,
             datanodes: None,
+            datanode_registration_timeout: Duration::from_secs(10),
             mito_config: None,
             datanode_wal_config: DatanodeWalConfig::default(),
             metasrv_wal_config: MetasrvWalConfig::default(),
@@ -289,6 +290,13 @@ impl GreptimeDbClusterBuilder {
     #[must_use]
     pub fn with_datanodes(mut self, datanodes: u32) -> Self {
         self.datanodes = Some(datanodes);
+        self
+    }
+
+    /// Sets how long to wait for metasrv to observe all datanodes (default 10 seconds).
+    #[must_use]
+    pub fn with_datanode_registration_timeout(mut self, timeout: Duration) -> Self {
+        self.datanode_registration_timeout = timeout;
         self
     }
 
@@ -484,8 +492,12 @@ impl GreptimeDbClusterBuilder {
                 )
                 .await;
 
-                self.wait_datanodes_alive(metasrv.metasrv.meta_peer_client(), datanodes)
-                    .await;
+                wait_for_datanode_registration(
+                    metasrv.metasrv.meta_peer_client().as_ref(),
+                    datanodes,
+                    self.datanode_registration_timeout,
+                )
+                .await;
 
                 // Metasrv keeps its duplex clients; the frontend gets an empty cache so its misses
                 // construct TCP clients using the addresses registered by the datanodes.
@@ -644,29 +656,6 @@ impl GreptimeDbClusterBuilder {
         let localhost = "127.0.0.1";
         let port = self.choose_random_unused_port(24000..=34000, 20, localhost);
         format!("{}:{}", localhost, port)
-    }
-
-    async fn wait_datanodes_alive(
-        &self,
-        meta_peer_client: &MetaPeerClientRef,
-        expected_datanodes: usize,
-    ) {
-        for _ in 0..100 {
-            let alive_datanodes = discovery::utils::alive_datanode_infos(
-                &DefaultSystemTimer,
-                meta_peer_client.as_ref(),
-                Duration::from_secs(u64::MAX),
-                None,
-            )
-            .await
-            .unwrap()
-            .len();
-            if alive_datanodes == expected_datanodes {
-                return;
-            }
-            tokio::time::sleep(Duration::from_micros(100)).await
-        }
-        panic!("Some Datanodes are not alive in 10 seconds!")
     }
 
     async fn create_datanode(&self, opts: DatanodeOptions, metasrv: MockInfo) -> Datanode {

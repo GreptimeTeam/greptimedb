@@ -2,7 +2,8 @@
 
 Integration test modules are registered in `tests/main.rs` (`autotests = false`).
 Shared instance and storage helpers live in `src/instance.rs` and
-`src/test_util.rs`. Cluster setup lives in `src/cluster.rs`. Shared migration and
+`src/test_util.rs`. Cluster setup lives in `src/cluster.rs`, with datanode registration
+checks in `src/cluster/registration.rs`. Shared migration and
 partition scenarios live in `src/cluster/migration.rs` and `src/cluster/partition.rs`.
 See [README.md](README.md) for external-service setup.
 
