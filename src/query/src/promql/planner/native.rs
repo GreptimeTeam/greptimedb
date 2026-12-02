@@ -54,9 +54,8 @@ use promql::extension_plan::{
     matching_operands_drop_key,
 };
 use promql::native::plan::{
-    BoundAggregate, BoundInput, InstantValue, NativeExpr, NativeNode, NativeTree, NativeType,
-    aggregate_state_binding, binary_output_field_kind, fused_output_tags, native_tree_supported,
-    uniform_field_kind,
+    BoundInput, InstantValue, NativeExpr, NativeNode, NativeTree, NativeType,
+    binary_output_field_kind, fused_output_tags, native_tree_supported, uniform_field_kind,
 };
 use promql::native::segment::{
     self, NATIVE_ORDERING, canonical_boundary_stages, canonical_local_prefix,
@@ -466,19 +465,6 @@ impl PromPlanner {
         if tags.iter().any(|tag| tag == METRIC_NAME) {
             return Ok(declined("tag_named_metric_name"));
         }
-        let sub_millisecond_time_index = table_meta
-            .schema
-            .timestamp_column()
-            .map(|column| column.data_type.as_arrow_type())
-            .is_some_and(|data_type| {
-                matches!(
-                    data_type,
-                    ArrowDataType::Timestamp(
-                        ArrowTimeUnit::Microsecond | ArrowTimeUnit::Nanosecond,
-                        _
-                    )
-                )
-            });
         // Admitted: such inputs are read through a raw source, which reconciles the fragments.
         let split_series = !table_meta
             .partition_column_names()
@@ -498,11 +484,6 @@ impl PromPlanner {
         };
         if statement_kind.is_some_and(|kind| kind != field_kind) {
             return Ok(declined("selectors_disagree_on_field_kind"));
-        }
-        // A histogram window keeps one time per sample, where a time index finer than milliseconds
-        // needs the window time beside the payload (`promql::raw_time`).
-        if field_kind == FieldKind::Histogram && sub_millisecond_time_index {
-            return Ok(declined("histogram_over_a_sub_millisecond_time_index"));
         }
         *statement_kind = Some(field_kind);
         let series_schema = Arc::new(SeriesSchema {
@@ -1732,15 +1713,35 @@ impl PromPlanner {
                 .with_input_time_units(&input_time_units),
         )
         .context(DataFusionPlanningSnafu)?;
-        // A range modifier reads the samples around its window, which this route only places on a
-        // millisecond timeline.
+        // A `smoothed` window interpolates between the samples at its boundaries and an `anchored`
+        // window picks them, on the payload milliseconds the window carries (`extended_rate`),
+        // which samples finer than a millisecond share. `@` and `offset` are not affected: the
+        // offset is applied on the raw ticks before the payloads are formed.
         if compiled.tree.root().any(&|node| {
             matches!(&node.expr, NativeExpr::Window { input, op }
                 if op.window.modifier.is_some()
                     && matches!(&input.expr, NativeExpr::Input(input)
                         if !input.time_unit.is_whole_millis()))
         }) {
-            return Ok(declined("range_modifier_over_a_sub_millisecond_time_index"));
+            return Ok(declined(
+                "experimental_range_modifier_over_a_sub_millisecond_time_index",
+            ));
+        }
+        // A window retains a histogram sample with the window time it was read at, which only a raw
+        // input finer than a millisecond produces; `RangeEvaluator::ingest` has no such form.
+        if compiled.tree.root().any(&|node| {
+            matches!(&node.expr, NativeExpr::Window { input, .. }
+                if input
+                        .output
+                        .samples()
+                        .is_some_and(|schema| schema.eval_grid.is_none())
+                    && input.output_field_kind(statement_kind) == Some(FieldKind::Histogram)
+                    && input
+                        .inputs()
+                        .into_iter()
+                        .any(|input| !input.time_unit.is_whole_millis()))
+        }) {
+            return Ok(declined("histogram_over_a_sub_millisecond_time_index"));
         }
         // A range selector root reads its window on a one-millisecond grid with no lookback, which
         // selects only the samples exactly on a grid point and would drop those between two.
@@ -1947,14 +1948,6 @@ impl PromPlanner {
                 None
             };
             if let Some((partial, final_tree)) = split {
-                // A histogram answer is admitted only when the cut aggregate exports histogram
-                // state (`sum`/`avg` over native histograms).
-                let histogram_state = split_exports_histogram_state(&partial);
-                if root_kind != FieldKind::Float
-                    && !(root_kind == FieldKind::Histogram && histogram_state)
-                {
-                    return Ok(declined("split_aggregate_folds_float_state_only"));
-                }
                 // Built from the complete tree, since the partial stage may add labels. The split
                 // is validated against the row layout in either format.
                 let Some(value_schema) =
@@ -2685,22 +2678,6 @@ fn scan_time_filter(
         (Some(lower), Some(upper)) => lower.and(upper),
         (Some(bound), None) | (None, Some(bound)) => bound,
         (None, None) => datafusion::prelude::lit(true),
-    }
-}
-
-/// Whether this aggregate's state carries a native histogram, per [`aggregate_state_binding`], the
-/// table the compiler and the split bind from.
-fn binds_histogram_state(op: &BoundAggregate) -> bool {
-    aggregate_state_binding(op.kind, op.field_kind).is_some_and(|(kind, _)| kind.is_histogram())
-}
-
-/// Whether the state a split tree exports is a native histogram's.
-///
-/// Read from the partial tree's root, the cut aggregate.
-fn split_exports_histogram_state(partial: &NativeTree) -> bool {
-    match &partial.root().expr {
-        NativeExpr::Aggregate { op, .. } => binds_histogram_state(op),
-        _ => false,
     }
 }
 
