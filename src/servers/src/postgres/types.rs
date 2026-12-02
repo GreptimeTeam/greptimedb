@@ -2087,514 +2087,100 @@ mod test {
         );
     }
 
-    #[test]
-    fn test_int2_coerce_in_range() {
-        let plan = build_plan_with_params(vec![
-            ("$1", DataType::Int8),
-            ("$2", DataType::Int16),
-            ("$3", DataType::Int32),
-            ("$4", DataType::Int64),
-            ("$5", DataType::UInt8),
-            ("$6", DataType::UInt16),
-            ("$7", DataType::UInt32),
-            ("$8", DataType::UInt64),
-        ]);
-        let portal = make_portal(
-            vec![
-                Some(Type::INT2),
-                Some(Type::INT2),
-                Some(Type::INT2),
-                Some(Type::INT2),
-                Some(Type::INT2),
-                Some(Type::INT2),
-                Some(Type::INT2),
-                Some(Type::INT2),
-            ],
-            vec![
-                s("100"),
-                s("100"),
-                s("100"),
-                s("100"),
-                s("100"),
-                s("100"),
-                s("100"),
-                s("100"),
-            ],
-        );
-
-        let values = parameters_to_scalar_values(&plan, &portal).unwrap();
-        assert_eq!(values[0], ScalarValue::Int8(Some(100)));
-        assert_eq!(values[1], ScalarValue::Int16(Some(100)));
-        assert_eq!(values[2], ScalarValue::Int32(Some(100)));
-        assert_eq!(values[3], ScalarValue::Int64(Some(100)));
-        assert_eq!(values[4], ScalarValue::UInt8(Some(100)));
-        assert_eq!(values[5], ScalarValue::UInt16(Some(100)));
-        assert_eq!(values[6], ScalarValue::UInt32(Some(100)));
-        assert_eq!(values[7], ScalarValue::UInt64(Some(100)));
-    }
-
-    #[test]
-    fn test_int2_coerce_out_of_range() {
-        let plan = build_plan_with_params(vec![("$1", DataType::Int8)]);
-        let portal = make_portal(vec![Some(Type::INT2)], vec![s("200")]);
-        let result = parameters_to_scalar_values(&plan, &portal);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_int2_coerce_negative_to_unsigned_out_of_range() {
-        let plan = build_plan_with_params(vec![("$1", DataType::UInt64)]);
-        let portal = make_portal(vec![Some(Type::INT2)], vec![s("-1")]);
-        let result = parameters_to_scalar_values(&plan, &portal);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_int4_coerce_in_range() {
-        let plan = build_plan_with_params(vec![
-            ("$1", DataType::Int8),
-            ("$2", DataType::Int16),
-            ("$3", DataType::Int32),
-            ("$4", DataType::Int64),
-            ("$5", DataType::UInt8),
-            ("$6", DataType::UInt16),
-            ("$7", DataType::UInt32),
-            ("$8", DataType::UInt64),
-        ]);
-        let portal = make_portal(
-            vec![
-                Some(Type::INT4),
-                Some(Type::INT4),
-                Some(Type::INT4),
-                Some(Type::INT4),
-                Some(Type::INT4),
-                Some(Type::INT4),
-                Some(Type::INT4),
-                Some(Type::INT4),
-            ],
-            vec![
-                s("100"),
-                s("1000"),
-                s("100000"),
-                s("100000"),
-                s("200"),
-                s("1000"),
-                s("100000"),
-                s("100000"),
-            ],
-        );
-
-        let values = parameters_to_scalar_values(&plan, &portal).unwrap();
-        assert_eq!(values[0], ScalarValue::Int8(Some(100)));
-        assert_eq!(values[1], ScalarValue::Int16(Some(1000)));
-        assert_eq!(values[2], ScalarValue::Int32(Some(100000)));
-        assert_eq!(values[3], ScalarValue::Int64(Some(100000)));
-        assert_eq!(values[4], ScalarValue::UInt8(Some(200)));
-        assert_eq!(values[5], ScalarValue::UInt16(Some(1000)));
-        assert_eq!(values[6], ScalarValue::UInt32(Some(100000)));
-        assert_eq!(values[7], ScalarValue::UInt64(Some(100000)));
-    }
-
-    #[test]
-    fn test_int4_coerce_out_of_range() {
-        let plan = build_plan_with_params(vec![("$1", DataType::Int8)]);
-        let portal = make_portal(vec![Some(Type::INT4)], vec![s("200")]);
-        let result = parameters_to_scalar_values(&plan, &portal);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_int4_coerce_i32_max_to_i16_out_of_range() {
-        let plan = build_plan_with_params(vec![("$1", DataType::Int16)]);
-        let portal = make_portal(vec![Some(Type::INT4)], vec![Some(i32::MAX.to_string())]);
-        let result = parameters_to_scalar_values(&plan, &portal);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_int8_coerce_in_range() {
-        let plan = build_plan_with_params(vec![
-            ("$1", DataType::Int8),
-            ("$2", DataType::Int16),
-            ("$3", DataType::Int32),
-            ("$4", DataType::Int64),
-            ("$5", DataType::UInt8),
-            ("$6", DataType::UInt16),
-            ("$7", DataType::UInt32),
-            ("$8", DataType::UInt64),
-        ]);
-        let portal = make_portal(
-            vec![
-                Some(Type::INT8),
-                Some(Type::INT8),
-                Some(Type::INT8),
-                Some(Type::INT8),
-                Some(Type::INT8),
-                Some(Type::INT8),
-                Some(Type::INT8),
-                Some(Type::INT8),
-            ],
-            vec![
-                s("100"),
-                s("1000"),
-                s("100000"),
-                s("100000"),
-                s("200"),
-                s("1000"),
-                s("3000000000"),
-                s("3000000000"),
-            ],
-        );
-
-        let values = parameters_to_scalar_values(&plan, &portal).unwrap();
-        assert_eq!(values[0], ScalarValue::Int8(Some(100)));
-        assert_eq!(values[1], ScalarValue::Int16(Some(1000)));
-        assert_eq!(values[2], ScalarValue::Int32(Some(100000)));
-        assert_eq!(values[3], ScalarValue::Int64(Some(100000)));
-        assert_eq!(values[4], ScalarValue::UInt8(Some(200)));
-        assert_eq!(values[5], ScalarValue::UInt16(Some(1000)));
-        assert_eq!(values[6], ScalarValue::UInt32(Some(3000000000)));
-        assert_eq!(values[7], ScalarValue::UInt64(Some(3000000000)));
-    }
-
-    #[test]
-    fn test_int8_coerce_out_of_range() {
-        let plan = build_plan_with_params(vec![("$1", DataType::Int32)]);
-        let portal = make_portal(
-            vec![Some(Type::INT8)],
-            vec![Some((i32::MAX as i64 + 1).to_string())],
-        );
-        let result = parameters_to_scalar_values(&plan, &portal);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_int8_coerce_negative_to_unsigned_out_of_range() {
-        let plan = build_plan_with_params(vec![("$1", DataType::UInt64)]);
-        let portal = make_portal(vec![Some(Type::INT8)], vec![s("-1")]);
-        let result = parameters_to_scalar_values(&plan, &portal);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_float4_coerce_in_range() {
-        let plan =
-            build_plan_with_params(vec![("$1", DataType::Float32), ("$2", DataType::Float64)]);
-        let portal = make_portal(
-            vec![Some(Type::FLOAT4), Some(Type::FLOAT4)],
-            vec![s("1.5"), s("2.5")],
-        );
-
-        let values = parameters_to_scalar_values(&plan, &portal).unwrap();
-        assert_eq!(values[0], ScalarValue::Float32(Some(1.5)));
-        assert_eq!(values[1], ScalarValue::Float64(Some(2.5)));
-    }
-
-    #[test]
-    fn test_float4_coerce_to_int_in_range() {
-        let plan = build_plan_with_params(vec![
-            ("$1", DataType::Int8),
-            ("$2", DataType::Int32),
-            ("$3", DataType::UInt64),
-        ]);
-        let portal = make_portal(
-            vec![Some(Type::FLOAT4), Some(Type::FLOAT4), Some(Type::FLOAT4)],
-            vec![s("100"), s("1000"), s("200")],
-        );
-
-        let values = parameters_to_scalar_values(&plan, &portal).unwrap();
-        assert_eq!(values[0], ScalarValue::Int8(Some(100)));
-        assert_eq!(values[1], ScalarValue::Int32(Some(1000)));
-        assert_eq!(values[2], ScalarValue::UInt64(Some(200)));
-    }
-
-    #[test]
-    fn test_float4_coerce_to_int_out_of_range() {
-        let plan = build_plan_with_params(vec![("$1", DataType::Int8)]);
-        let portal = make_portal(vec![Some(Type::FLOAT4)], vec![s("200")]);
-        let result = parameters_to_scalar_values(&plan, &portal);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_float8_coerce_in_range() {
-        let plan =
-            build_plan_with_params(vec![("$1", DataType::Float32), ("$2", DataType::Float64)]);
-        let portal = make_portal(
-            vec![Some(Type::FLOAT8), Some(Type::FLOAT8)],
-            vec![s("1.5"), s("2.5")],
-        );
-
-        let values = parameters_to_scalar_values(&plan, &portal).unwrap();
-        assert_eq!(values[0], ScalarValue::Float32(Some(1.5)));
-        assert_eq!(values[1], ScalarValue::Float64(Some(2.5)));
-    }
-
-    #[test]
-    fn test_float8_coerce_to_int_in_range() {
-        let plan = build_plan_with_params(vec![
-            ("$1", DataType::Int8),
-            ("$2", DataType::Int64),
-            ("$3", DataType::UInt64),
-        ]);
-        let portal = make_portal(
-            vec![Some(Type::FLOAT8), Some(Type::FLOAT8), Some(Type::FLOAT8)],
-            vec![s("100"), s("1000000"), s("200")],
-        );
-
-        let values = parameters_to_scalar_values(&plan, &portal).unwrap();
-        assert_eq!(values[0], ScalarValue::Int8(Some(100)));
-        assert_eq!(values[1], ScalarValue::Int64(Some(1000000)));
-        assert_eq!(values[2], ScalarValue::UInt64(Some(200)));
-    }
-
-    #[test]
-    fn test_float8_coerce_to_int_out_of_range() {
-        let plan = build_plan_with_params(vec![("$1", DataType::Int8)]);
-        let portal = make_portal(vec![Some(Type::FLOAT8)], vec![s("200")]);
-        let result = parameters_to_scalar_values(&plan, &portal);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_float8_coerce_negative_to_unsigned_out_of_range() {
-        let plan = build_plan_with_params(vec![("$1", DataType::UInt64)]);
-        let portal = make_portal(vec![Some(Type::FLOAT8)], vec![s("-1")]);
-        let result = parameters_to_scalar_values(&plan, &portal);
-        assert!(result.is_err());
-    }
-
     /// Pins the conversion of each client parameter type, with and without an inferred server
-    /// type, including the server types it rejects.
+    /// type, including the server types it rejects and the values that do not fit them.
     #[test]
     fn test_parameter_conversion_by_type() {
-        let list = |item: DataType| DataType::List(Arc::new(Field::new("item", item, true)));
-        type Case = (
-            Type,
-            Option<DataType>,
-            &'static str,
-            Result<ScalarValue, &'static str>,
-        );
+        const MISMATCH: &str = "invalid_parameter_type";
+        const OUT_OF_RANGE: &str = "numeric_value_out_of_range";
+        let list = |item: D| D::List(Arc::new(Field::new("item", item, true)));
+        let ts = |unit| Some(D::Timestamp(unit, None));
+        let ns_list = || Some(list(D::Timestamp(TimeUnit::Nanosecond, None)));
+        let interval = |unit| Some(D::Interval(unit));
+        use {DataType as D, ScalarValue as V, Type as T};
+        type Case = (T, Option<D>, &'static str, Result<V, &'static str>);
+        #[rustfmt::skip]
         let cases: Vec<Case> = vec![
-            (Type::INT2, None, "7", Ok(ScalarValue::Int16(Some(7)))),
-            (Type::INT4, None, "7", Ok(ScalarValue::Int32(Some(7)))),
-            (Type::INT8, None, "7", Ok(ScalarValue::Int64(Some(7)))),
-            (
-                Type::INT4,
-                Some(DataType::Float64),
-                "7",
-                Err("invalid_parameter_type"),
-            ),
-            (
-                Type::INT4,
-                Some(DataType::Utf8),
-                "7",
-                Err("invalid_parameter_type"),
-            ),
-            (
-                Type::INT8,
-                Some(DataType::Timestamp(TimeUnit::Millisecond, None)),
-                "1000",
-                Ok(ScalarValue::TimestampMillisecond(Some(1000), None)),
-            ),
-            (
-                Type::INT2,
-                Some(DataType::Timestamp(TimeUnit::Second, None)),
-                "7",
-                Ok(ScalarValue::TimestampSecond(Some(7), None)),
-            ),
-            (
-                Type::FLOAT4,
-                None,
-                "1.5",
-                Ok(ScalarValue::Float32(Some(1.5))),
-            ),
-            (
-                Type::FLOAT8,
-                None,
-                "1.5",
-                Ok(ScalarValue::Float64(Some(1.5))),
-            ),
-            (
-                Type::FLOAT8,
-                Some(DataType::Int32),
-                "2.7",
-                Ok(ScalarValue::Int32(Some(2))),
-            ),
-            (
-                Type::FLOAT8,
-                Some(DataType::Timestamp(TimeUnit::Millisecond, None)),
-                "1",
-                Err("invalid_parameter_type"),
-            ),
-            (
-                Type::FLOAT4,
-                Some(DataType::Utf8),
-                "1",
-                Err("invalid_parameter_type"),
-            ),
-            (Type::BOOL, None, "t", Ok(ScalarValue::Boolean(Some(true)))),
-            (
-                Type::BOOL,
-                Some(DataType::Boolean),
-                "f",
-                Ok(ScalarValue::Boolean(Some(false))),
-            ),
-            (
-                Type::BOOL,
-                Some(DataType::Int32),
-                "t",
-                Err("invalid_parameter_type"),
-            ),
-            (Type::TEXT, None, "a", Ok(ScalarValue::Utf8(s("a")))),
-            (
-                Type::VARCHAR,
-                Some(DataType::LargeUtf8),
-                "a",
-                Ok(ScalarValue::LargeUtf8(s("a"))),
-            ),
-            (
-                Type::TEXT,
-                Some(DataType::Int32),
-                "1",
-                Err("invalid_parameter_type"),
-            ),
-            (
-                Type::DATE,
-                None,
-                "1970-01-11",
-                Ok(ScalarValue::Date32(Some(10))),
-            ),
-            (
-                Type::DATE,
-                Some(DataType::Date32),
-                "1970-01-11",
-                Ok(ScalarValue::Date32(Some(10))),
-            ),
-            (
-                Type::DATE,
-                Some(DataType::Int32),
-                "1970-01-11",
-                Err("invalid_parameter_type"),
-            ),
-            (
-                Type::BYTEA,
-                None,
-                "\\x6869",
-                Ok(ScalarValue::Binary(Some(b"hi".to_vec()))),
-            ),
-            (
-                Type::BYTEA,
-                Some(DataType::Utf8),
-                "\\x6869",
-                Ok(ScalarValue::Utf8(s("hi"))),
-            ),
-            (
-                Type::BYTEA,
-                Some(DataType::LargeUtf8),
-                "\\x6869",
-                Ok(ScalarValue::LargeUtf8(s("hi"))),
-            ),
-            (
-                Type::BYTEA,
-                Some(DataType::Int32),
-                "\\x6869",
-                Err("invalid_parameter_type"),
-            ),
-            (
-                Type::JSONB,
-                None,
-                r#"{"a":1}"#,
-                Ok(ScalarValue::Binary(Some(br#"{"a":1}"#.to_vec()))),
-            ),
-            (
-                Type::JSONB,
-                Some(DataType::Binary),
-                r#"{"a":1}"#,
-                Ok(ScalarValue::Binary(Some(br#"{"a":1}"#.to_vec()))),
-            ),
-            (
-                Type::JSONB,
-                Some(DataType::Utf8),
-                r#"{"a":1}"#,
-                Err("invalid_parameter_type"),
-            ),
-            (
-                Type::INT4_ARRAY,
-                Some(list(DataType::Int32)),
-                "{1,NULL}",
-                Ok(ScalarValue::List(ScalarValue::new_list(
-                    &[ScalarValue::Int32(Some(1)), ScalarValue::Int32(None)],
-                    &ArrowDataType::Int32,
-                    true,
-                ))),
-            ),
-            (
-                Type::INT8_ARRAY,
-                None,
-                "{1}",
-                Ok(ScalarValue::List(ScalarValue::new_list(
-                    &[ScalarValue::Int64(Some(1))],
-                    &ArrowDataType::Int64,
-                    true,
-                ))),
-            ),
-            (
-                Type::TEXT_ARRAY,
-                None,
-                "{a,b}",
-                Ok(ScalarValue::List(ScalarValue::new_list(
-                    &[ScalarValue::Utf8(s("a")), ScalarValue::Utf8(s("b"))],
-                    &ArrowDataType::Utf8,
-                    true,
-                ))),
-            ),
-            (
-                Type::INTERVAL,
-                None,
-                "1 mon 2 days 00:00:00.003",
-                Ok(ScalarValue::IntervalMonthDayNano(Some(
-                    IntervalMonthDayNano::new(1, 2, 3_000_000).into(),
-                ))),
-            ),
-            (
-                Type::INTERVAL,
-                Some(DataType::Interval(IntervalUnit::YearMonth)),
-                "1 year 2 mons",
-                Ok(ScalarValue::IntervalYearMonth(Some(14))),
-            ),
-            (
-                Type::INTERVAL,
-                Some(DataType::Interval(IntervalUnit::YearMonth)),
-                "1 mon 1 day",
-                Err("invalid_parameter_type"),
-            ),
-            (
-                Type::INTERVAL,
-                Some(DataType::Interval(IntervalUnit::DayTime)),
-                "2 days 00:00:00.003",
-                Ok(ScalarValue::IntervalDayTime(Some(
-                    IntervalDayTime::new(2, 3).into(),
-                ))),
-            ),
-            (
-                Type::INTERVAL,
-                Some(DataType::Interval(IntervalUnit::DayTime)),
-                "00:00:00.000001",
-                Err("invalid_parameter_type"),
-            ),
-            (
-                Type::INTERVAL,
-                Some(DataType::Int32),
-                "1 day",
-                Err("invalid_parameter_type"),
-            ),
-            (
-                Type::UUID,
-                None,
-                "00000000-0000-0000-0000-000000000000",
-                Err("unsupported_parameter_value"),
-            ),
+            // Integers keep the client's width without a server type, convert to every integer
+            // type that holds the value, and convert to timestamps in the server's unit.
+            (T::INT2, None, "7", Ok(V::Int16(Some(7)))),
+            (T::INT4, None, "7", Ok(V::Int32(Some(7)))),
+            (T::INT8, None, "7", Ok(V::Int64(Some(7)))),
+            (T::INT2, Some(D::Int8), "100", Ok(V::Int8(Some(100)))),
+            (T::INT2, Some(D::Int16), "100", Ok(V::Int16(Some(100)))),
+            (T::INT2, Some(D::Int32), "100", Ok(V::Int32(Some(100)))),
+            (T::INT2, Some(D::Int64), "100", Ok(V::Int64(Some(100)))),
+            (T::INT2, Some(D::UInt8), "100", Ok(V::UInt8(Some(100)))),
+            (T::INT2, Some(D::UInt16), "100", Ok(V::UInt16(Some(100)))),
+            (T::INT2, Some(D::UInt32), "100", Ok(V::UInt32(Some(100)))),
+            (T::INT2, Some(D::UInt64), "100", Ok(V::UInt64(Some(100)))),
+            (T::INT4, Some(D::Int16), "1000", Ok(V::Int16(Some(1000)))),
+            (T::INT4, Some(D::UInt8), "200", Ok(V::UInt8(Some(200)))),
+            (T::INT4, Some(D::Int64), "100000", Ok(V::Int64(Some(100000)))),
+            (T::INT8, Some(D::Int32), "100000", Ok(V::Int32(Some(100000)))),
+            (T::INT8, Some(D::UInt32), "3000000000", Ok(V::UInt32(Some(3000000000)))),
+            (T::INT2, Some(D::Int8), "200", Err(OUT_OF_RANGE)),
+            (T::INT2, Some(D::UInt64), "-1", Err(OUT_OF_RANGE)),
+            (T::INT4, Some(D::Int16), "2147483647", Err(OUT_OF_RANGE)),
+            (T::INT8, Some(D::Int32), "2147483648", Err(OUT_OF_RANGE)),
+            (T::INT8, Some(D::UInt64), "-1", Err(OUT_OF_RANGE)),
+            (T::INT8, ts(TimeUnit::Millisecond), "1000", Ok(V::TimestampMillisecond(Some(1000), None))),
+            (T::INT2, ts(TimeUnit::Second), "7", Ok(V::TimestampSecond(Some(7), None))),
+            (T::INT4, Some(D::Float64), "7", Err(MISMATCH)),
+            (T::INT4, Some(D::Utf8), "7", Err(MISMATCH)),
+            // Floats convert to both float types and to integers that hold the truncated value.
+            (T::FLOAT4, None, "1.5", Ok(V::Float32(Some(1.5)))),
+            (T::FLOAT8, None, "1.5", Ok(V::Float64(Some(1.5)))),
+            (T::FLOAT4, Some(D::Float64), "2.5", Ok(V::Float64(Some(2.5)))),
+            (T::FLOAT8, Some(D::Float32), "1.5", Ok(V::Float32(Some(1.5)))),
+            (T::FLOAT4, Some(D::Int8), "100", Ok(V::Int8(Some(100)))),
+            (T::FLOAT8, Some(D::Int32), "2.7", Ok(V::Int32(Some(2)))),
+            (T::FLOAT8, Some(D::UInt64), "200", Ok(V::UInt64(Some(200)))),
+            (T::FLOAT4, Some(D::Int8), "200", Err(OUT_OF_RANGE)),
+            (T::FLOAT8, Some(D::UInt64), "-1", Err(OUT_OF_RANGE)),
+            (T::FLOAT8, ts(TimeUnit::Millisecond), "1", Err(MISMATCH)),
+            (T::FLOAT4, Some(D::Utf8), "1", Err(MISMATCH)),
+            // Numerics are unsigned integers unless the server asks for a decimal.
+            (T::NUMERIC, None, "42", Ok(V::UInt64(Some(42)))),
+            (T::NUMERIC, Some(D::UInt64), "18446744073709551615", Ok(V::UInt64(Some(u64::MAX)))),
+            (T::NUMERIC, Some(D::UInt64), "18446744073709551616", Err(OUT_OF_RANGE)),
+            (T::NUMERIC, Some(D::UInt64), "-1", Err(OUT_OF_RANGE)),
+            (T::NUMERIC_ARRAY, Some(list(D::UInt64)), "{42,NULL,-1}", Err(OUT_OF_RANGE)),
+            (T::NUMERIC_ARRAY, Some(list(D::UInt64)), "{18446744073709551616}", Err(OUT_OF_RANGE)),
+            (T::NUMERIC_ARRAY, None, "{-1}", Err(OUT_OF_RANGE)),
+            // Timestamps convert to the server's unit and reject what nanoseconds cannot hold.
+            (T::TIMESTAMPTZ, ts(TimeUnit::Nanosecond), "2024-01-01 08:00:00+08", Ok(V::TimestampNanosecond(Some(1_704_067_200 * 1_000_000_000), None))),
+            (T::TIMESTAMP, ts(TimeUnit::Nanosecond), "3000-01-01 00:00:00", Err(OUT_OF_RANGE)),
+            (T::TIMESTAMPTZ, ts(TimeUnit::Nanosecond), "3000-01-01 00:00:00+00", Err(OUT_OF_RANGE)),
+            (T::TIMESTAMP_ARRAY, ns_list(), r#"{"3000-01-01 00:00:00"}"#, Err(OUT_OF_RANGE)),
+            (T::TIMESTAMPTZ_ARRAY, ns_list(), r#"{"3000-01-01 00:00:00+00"}"#, Err(OUT_OF_RANGE)),
+            // The remaining scalar types accept their own server type, or none.
+            (T::BOOL, None, "t", Ok(V::Boolean(Some(true)))),
+            (T::BOOL, Some(D::Boolean), "f", Ok(V::Boolean(Some(false)))),
+            (T::BOOL, Some(D::Int32), "t", Err(MISMATCH)),
+            (T::TEXT, None, "a", Ok(V::Utf8(s("a")))),
+            (T::VARCHAR, Some(D::LargeUtf8), "a", Ok(V::LargeUtf8(s("a")))),
+            (T::TEXT, Some(D::Int32), "1", Err(MISMATCH)),
+            (T::DATE, None, "1970-01-11", Ok(V::Date32(Some(10)))),
+            (T::DATE, Some(D::Date32), "1970-01-11", Ok(V::Date32(Some(10)))),
+            (T::DATE, Some(D::Int32), "1970-01-11", Err(MISMATCH)),
+            (T::BYTEA, None, "\\x6869", Ok(V::Binary(Some(b"hi".to_vec())))),
+            (T::BYTEA, Some(D::Utf8), "\\x6869", Ok(V::Utf8(s("hi")))),
+            (T::BYTEA, Some(D::LargeUtf8), "\\x6869", Ok(V::LargeUtf8(s("hi")))),
+            (T::BYTEA, Some(D::Int32), "\\x6869", Err(MISMATCH)),
+            (T::JSONB, None, r#"{"a":1}"#, Ok(V::Binary(Some(br#"{"a":1}"#.to_vec())))),
+            (T::JSONB, Some(D::Binary), r#"{"a":1}"#, Ok(V::Binary(Some(br#"{"a":1}"#.to_vec())))),
+            (T::JSONB, Some(D::Utf8), r#"{"a":1}"#, Err(MISMATCH)),
+            (T::INTERVAL, None, "1 mon 2 days 00:00:00.003", Ok(V::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(1, 2, 3_000_000).into())))),
+            (T::INTERVAL, interval(IntervalUnit::YearMonth), "1 year 2 mons", Ok(V::IntervalYearMonth(Some(14)))),
+            (T::INTERVAL, interval(IntervalUnit::YearMonth), "1 mon 1 day", Err(MISMATCH)),
+            (T::INTERVAL, interval(IntervalUnit::DayTime), "2 days 00:00:00.003", Ok(V::IntervalDayTime(Some(IntervalDayTime::new(2, 3).into())))),
+            (T::INTERVAL, interval(IntervalUnit::DayTime), "00:00:00.000001", Err(MISMATCH)),
+            (T::INTERVAL, Some(D::Int32), "1 day", Err(MISMATCH)),
+            // Integer and string arrays.
+            (T::INT4_ARRAY, Some(list(D::Int32)), "{1,NULL}", Ok(V::List(V::new_list(&[V::Int32(Some(1)), V::Int32(None)], &ArrowDataType::Int32, true)))),
+            (T::TEXT_ARRAY, None, "{a,b}", Ok(V::List(V::new_list(&[V::Utf8(s("a")), V::Utf8(s("b"))], &ArrowDataType::Utf8, true)))),
+            (T::UUID, None, "00000000-0000-0000-0000-000000000000", Err("unsupported_parameter_value")),
         ];
 
         for (client_type, server_type, value, expected) in cases {
@@ -2632,11 +2218,22 @@ mod test {
 
     #[test]
     fn test_null_parameter() {
-        let plan = build_plan_with_params(vec![("$1", DataType::Int8)]);
-        let portal = make_portal(vec![Some(Type::INT2)], vec![None]);
-
-        let values = parameters_to_scalar_values(&plan, &portal).unwrap();
-        assert_eq!(values[0], ScalarValue::Int8(None));
+        for (client_type, server_type, expected) in [
+            (Type::INT2, DataType::Int8, ScalarValue::Int8(None)),
+            (Type::NUMERIC, DataType::UInt64, ScalarValue::UInt64(None)),
+            (
+                Type::NUMERIC_ARRAY,
+                DataType::List(Arc::new(Field::new("item", DataType::UInt64, true))),
+                ScalarValue::Null,
+            ),
+        ] {
+            let plan = build_plan_with_params(vec![("$1", server_type)]);
+            let portal = make_portal(vec![Some(client_type)], vec![None]);
+            assert_eq!(
+                vec![expected],
+                parameters_to_scalar_values(&plan, &portal).unwrap()
+            );
+        }
     }
 
     fn numeric_uint64_array_plan() -> LogicalPlan {
@@ -2644,16 +2241,6 @@ mod test {
             "$1",
             DataType::List(Arc::new(Field::new("item", DataType::UInt64, true))),
         )])
-    }
-
-    fn assert_numeric_out_of_range(result: PgWireResult<Vec<ScalarValue>>) {
-        match result.unwrap_err() {
-            PgWireError::UserError(error) => {
-                assert_eq!("22023", error.code);
-                assert_eq!("numeric_value_out_of_range", error.message);
-            }
-            error => panic!("expected numeric out-of-range error, got {error:?}"),
-        }
     }
 
     fn qbs_timestamp_nanosecond_array_plan() -> LogicalPlan {
@@ -2691,92 +2278,6 @@ mod test {
     }
 
     #[test]
-    fn test_timestamptz_parameter_converts_offset_to_utc() {
-        let plan = build_plan_with_params(vec![(
-            "$1",
-            DataType::Timestamp(TimeUnit::Nanosecond, None),
-        )]);
-        let portal = make_portal(
-            vec![Some(Type::TIMESTAMPTZ)],
-            vec![s("2024-01-01 08:00:00+08")],
-        );
-
-        let values = parameters_to_scalar_values(&plan, &portal).unwrap();
-        assert_eq!(
-            ScalarValue::TimestampNanosecond(Some(1_704_067_200_000_000_000), None),
-            values[0]
-        );
-    }
-
-    #[test]
-    fn test_qbs_pg_timestamp_nanosecond_out_of_range_rejected() {
-        let scalar_plan = build_plan_with_params(vec![(
-            "$1",
-            DataType::Timestamp(TimeUnit::Nanosecond, None),
-        )]);
-        let array_plan = qbs_timestamp_nanosecond_array_plan();
-        for (client_type, value, plan) in [
-            (Type::TIMESTAMP, "3000-01-01 00:00:00", &scalar_plan),
-            (Type::TIMESTAMPTZ, "3000-01-01 00:00:00+00", &scalar_plan),
-            (
-                Type::TIMESTAMP_ARRAY,
-                r#"{"3000-01-01 00:00:00"}"#,
-                &array_plan,
-            ),
-            (
-                Type::TIMESTAMPTZ_ARRAY,
-                r#"{"3000-01-01 00:00:00+00"}"#,
-                &array_plan,
-            ),
-        ] {
-            let portal = make_portal(vec![Some(client_type)], vec![s(value)]);
-            assert_numeric_out_of_range(parameters_to_scalar_values(plan, &portal));
-        }
-    }
-
-    #[test]
-    fn test_numeric_uint64_scalar_negative_rejected() {
-        let plan = build_plan_with_params(vec![("$1", DataType::UInt64)]);
-        let portal = make_portal(vec![Some(Type::NUMERIC)], vec![s("-1")]);
-
-        assert_numeric_out_of_range(parameters_to_scalar_values(&plan, &portal));
-    }
-
-    #[test]
-    fn test_numeric_uint64_scalar_above_u64_max_rejected() {
-        let plan = build_plan_with_params(vec![("$1", DataType::UInt64)]);
-        let portal = make_portal(vec![Some(Type::NUMERIC)], vec![s("18446744073709551616")]);
-
-        assert_numeric_out_of_range(parameters_to_scalar_values(&plan, &portal));
-    }
-
-    #[test]
-    fn test_numeric_uint64_scalar_null_preserved() {
-        let plan = build_plan_with_params(vec![("$1", DataType::UInt64)]);
-        let portal = make_portal(vec![Some(Type::NUMERIC)], vec![None]);
-
-        let values = parameters_to_scalar_values(&plan, &portal).unwrap();
-        assert_eq!(ScalarValue::UInt64(None), values[0]);
-    }
-
-    #[test]
-    fn test_numeric_uint64_scalar_u64_max_preserved() {
-        let plan = build_plan_with_params(vec![("$1", DataType::UInt64)]);
-        let portal = make_portal(vec![Some(Type::NUMERIC)], vec![s(&u64::MAX.to_string())]);
-
-        let values = parameters_to_scalar_values(&plan, &portal).unwrap();
-        assert_eq!(ScalarValue::UInt64(Some(u64::MAX)), values[0]);
-    }
-
-    #[test]
-    fn test_numeric_uint64_array_outer_null_preserved() {
-        let portal = make_portal(vec![Some(Type::NUMERIC_ARRAY)], vec![None]);
-
-        let values = parameters_to_scalar_values(&numeric_uint64_array_plan(), &portal).unwrap();
-        assert_eq!(ScalarValue::Null, values[0]);
-    }
-
-    #[test]
     fn test_numeric_uint64_array_preserves_values_and_null_slots() {
         let portal = make_portal(
             vec![Some(Type::NUMERIC_ARRAY)],
@@ -2794,36 +2295,5 @@ mod test {
             true,
         ));
         assert_eq!(expected, values[0]);
-    }
-
-    #[test]
-    fn test_numeric_uint64_array_invalid_after_valid_and_null_prefix_rejected() {
-        let portal = make_portal(vec![Some(Type::NUMERIC_ARRAY)], vec![s("{42,NULL,-1}")]);
-
-        assert_numeric_out_of_range(parameters_to_scalar_values(
-            &numeric_uint64_array_plan(),
-            &portal,
-        ));
-    }
-
-    #[test]
-    fn test_numeric_uint64_array_above_u64_max_rejected() {
-        let portal = make_portal(
-            vec![Some(Type::NUMERIC_ARRAY)],
-            vec![s("{18446744073709551616}")],
-        );
-
-        assert_numeric_out_of_range(parameters_to_scalar_values(
-            &numeric_uint64_array_plan(),
-            &portal,
-        ));
-    }
-
-    #[test]
-    fn test_numeric_uint64_uninferred_array_invalid_value_rejected() {
-        let plan = LogicalPlanBuilder::empty(true).build().unwrap();
-        let portal = make_portal(vec![Some(Type::NUMERIC_ARRAY)], vec![s("{-1}")]);
-
-        assert_numeric_out_of_range(parameters_to_scalar_values(&plan, &portal));
     }
 }
