@@ -50,7 +50,9 @@ use partition::expr::PartitionExpr;
 use smallvec::SmallVec;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataRef};
-use store_api::region_engine::{PartitionRange, RegionScannerRef, ScannerProperties};
+use store_api::region_engine::{
+    PartitionRange, RegionScannerRef, ScanSnapshotIdentity, ScannerProperties,
+};
 use store_api::storage::{
     ColumnId, CreatorCursorShards, CursorShard, RegionId, ScanRequest, SequenceNumber,
     SequenceRange, TimeSeriesDistribution, TimeSeriesRowSelector,
@@ -76,6 +78,10 @@ use crate::read::piece_cursor::agreed_piece_rows_or_refuse;
 use crate::read::range::{FileRangeBuilder, MemRangeBuilder, RangeMeta, RowGroupIndex};
 use crate::read::range_cache::{ScanRequestFingerprint, implied_time_range_from_exprs};
 use crate::read::read_columns::ReadColumns;
+use crate::read::scan_identity::{
+    ForeignFileRowCreators, ForeignFileRowCreatorsRef, ObservedPartitionExprs,
+    ObservedPartitionExprsRef,
+};
 use crate::read::seq_scan::SeqScan;
 use crate::read::series_scan::SeriesScan;
 use crate::read::stream::ScanBatchStream;
@@ -643,6 +649,32 @@ impl ScanRegion {
         }])))
     }
 
+    /// The creators of the files this scan's version snapshot has visible, excluding the region
+    /// itself, sorted and deduplicated.
+    ///
+    /// This reads the version's file list in memory - no manifest read, no file open - so it is
+    /// what the region held **when the scan opened**, before any predicate prunes a file away. A
+    /// consumer that enumerates the regions a flow's rows can come from needs exactly this: the
+    /// regions whose rows are sitting in this region's files, which a pruned read never delivers
+    /// and therefore never reports.
+    ///
+    /// The region's own files are its own rows, so its own id is not listed.
+    fn visible_foreign_file_creators(&self) -> Vec<u64> {
+        let region_id = self.region_id();
+        let mut creators = self
+            .version
+            .ssts
+            .levels()
+            .iter()
+            .flat_map(|level| level.files.values())
+            .map(|file| file.meta_ref().region_id.as_u64())
+            .filter(|creator| *creator != region_id)
+            .collect::<Vec<_>>();
+        creators.sort_unstable();
+        creators.dedup();
+        creators
+    }
+
     /// Creates a scan input.
     #[tracing::instrument(skip_all, fields(region_id = %self.region_id()))]
     async fn scan_input(mut self) -> Result<ScanInput> {
@@ -659,6 +691,7 @@ impl ScanRegion {
             .fail();
         }
         let metadata = &self.version.metadata;
+        let visible_foreign_file_creators = self.visible_foreign_file_creators();
         let sst_min_sequence = self.request.sst_min_sequence.and_then(NonZeroU64::new);
         let time_range = self.build_time_range_predicate();
         let predicate = PredicateGroup::new(metadata, &self.request.filters)?;
@@ -812,6 +845,7 @@ impl ScanRegion {
                     .flatten(),
             )
             .with_sequence_range(sequence_range)
+            .with_visible_foreign_file_creators(visible_foreign_file_creators)
             .with_read_row_sequence(self.request.read_row_sequence)
             .with_creator_slice_cursors(creator_cursor_shards)
             .with_query_stat_counters(self.query_stat_counters);
@@ -1226,6 +1260,10 @@ pub struct ScanInput {
     explain_flat_format: bool,
     /// Snapshot upper bound bound at scan open and propagated back to the caller.
     pub(crate) snapshot_sequence: Option<SequenceNumber>,
+    /// The creators of the files the same version snapshot had visible, excluding this region
+    /// (`Some(vec![])` = the region held no file of another region), read once at scan open and
+    /// propagated back to the caller.
+    pub(crate) visible_foreign_file_creators: Option<Vec<u64>>,
     /// Set only when the region preserves per-row sequences
     /// (`preserve_row_sequence` on an append-only table) and the scan
     /// carries an explicit exact range. When set, SST readers apply the same
@@ -1237,6 +1275,12 @@ pub struct ScanInput {
     /// Per-region piece cursors of a physical-sequence read, keyed by the region that allocated
     /// the numbers ([`ScanRequest::creator_cursor_shards`]).
     pub(crate) creator_slice_cursors: Option<Arc<BTreeMap<u64, Vec<CursorShard>>>>,
+    /// Collects the `(region, partition expression)` pairs this scan read; `None` turns it off.
+    pub(crate) observed_slices: Option<ObservedPartitionExprsRef>,
+    /// Collects the creator regions of the files this scan delivered rows from; `None` turns it
+    /// off. Created for every query scan, not just a physical-sequence read: a full read
+    /// (`read_row_sequence` off) is exactly the read that has to report it.
+    pub(crate) foreign_file_row_creators: Option<ForeignFileRowCreatorsRef>,
     /// Whether this scan is for compaction.
     pub(crate) compaction: bool,
     /// Max number of compaction inputs decoded concurrently ahead of the merge.
@@ -1310,9 +1354,12 @@ impl ScanInput {
                 distribution: None,
                 explain_flat_format: false,
                 snapshot_sequence: None,
+                visible_foreign_file_creators: None,
                 sequence_range: None,
                 read_row_sequence: false,
                 creator_slice_cursors: None,
+                observed_slices: None,
+                foreign_file_row_creators: None,
                 compaction: false,
                 compaction_read_parallelism: 1,
                 json2_rewrite_targets: Arc::default(),
@@ -1379,6 +1426,12 @@ impl ScanInputBuilder {
     pub(crate) fn build(mut self) -> ScanInput {
         if self.input.compaction {
             self.input.scan_memory_tracker = None;
+        }
+        // A compaction read has no caller to report to. Every other scan states which other
+        // regions' files it delivered rows from - including a full read, which is the read that
+        // has no creator cursor to filter with.
+        if !self.input.compaction {
+            self.input.foreign_file_row_creators = Some(Arc::new(ForeignFileRowCreators::new()));
         }
         let input = &self.input;
         // A physical-sequence read filters rows by the cursor of the piece each row belongs to,
@@ -1675,10 +1728,22 @@ impl ScanInputBuilder {
         self
     }
 
-    /// Sets whether the scan reads the physical row sequences of adopted files.
+    #[must_use]
+    pub(crate) fn with_visible_foreign_file_creators(
+        mut self,
+        visible_foreign_file_creators: Vec<u64>,
+    ) -> Self {
+        self.input.visible_foreign_file_creators = Some(visible_foreign_file_creators);
+        self
+    }
+
+    /// Sets whether the scan reads the physical row sequences of adopted files. It turns the
+    /// observed-partition-expression collector on with it.
     #[must_use]
     pub(crate) fn with_read_row_sequence(mut self, read_row_sequence: bool) -> Self {
         self.input.read_row_sequence = read_row_sequence;
+        self.input.observed_slices =
+            read_row_sequence.then(|| Arc::new(ObservedPartitionExprs::new()));
         self
     }
 
@@ -2171,6 +2236,35 @@ impl ScanInput {
 
     pub fn region_metadata(&self) -> &RegionMetadataRef {
         self.mapper.metadata()
+    }
+
+    /// The snapshot this scan pinned: the bound it set itself (if any) and the file list of the
+    /// same version.
+    pub(crate) fn snapshot_identity(&self) -> ScanSnapshotIdentity {
+        ScanSnapshotIdentity {
+            bound_sequence: self.snapshot_sequence,
+            visible_foreign_file_creators: self.visible_foreign_file_creators.clone(),
+        }
+    }
+
+    /// The `(region, partition expression)` pairs this scan opens files of; `None` when the scan
+    /// does not observe them.
+    pub(crate) fn observed_slices(&self) -> Option<&ObservedPartitionExprs> {
+        self.observed_slices.as_deref()
+    }
+
+    pub(crate) fn observed_slices_ref(&self) -> Option<ObservedPartitionExprsRef> {
+        self.observed_slices.clone()
+    }
+
+    /// The creators of the files this scan delivered rows from; `None` when the scan does not
+    /// report them.
+    pub(crate) fn foreign_file_row_creators(&self) -> Option<&ForeignFileRowCreators> {
+        self.foreign_file_row_creators.as_deref()
+    }
+
+    pub(crate) fn foreign_file_row_creators_ref(&self) -> Option<ForeignFileRowCreatorsRef> {
+        self.foreign_file_row_creators.clone()
     }
 
     /// Whether `file` was created by another region, i.e. its rows carry a number this region

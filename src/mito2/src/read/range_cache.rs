@@ -42,6 +42,7 @@ use crate::error::Result;
 use crate::read::BoxedRecordBatchStream;
 use crate::read::pruner::PartitionPruner;
 use crate::read::read_columns::ReadColumns;
+use crate::read::scan_identity::ForeignFileRowCreators;
 use crate::read::scan_region::StreamContext;
 use crate::read::scan_util::PartitionMetrics;
 use crate::region::options::MergeMode;
@@ -536,6 +537,7 @@ impl CachedRangeReader<'_> {
             key,
             self.metrics,
             files,
+            self.stream_ctx.input.foreign_file_row_creators(),
             build,
         )
         .await
@@ -554,7 +556,7 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<(BoxedRecordBatchStream, usize)>>,
 {
-    load_shared_range(strategy, key, part_metrics, Vec::new(), build).await
+    load_shared_range(strategy, key, part_metrics, Vec::new(), None, build).await
 }
 
 async fn load_shared_range<F, Fut>(
@@ -562,6 +564,7 @@ async fn load_shared_range<F, Fut>(
     key: RangeScanCacheKey,
     part_metrics: &PartitionMetrics,
     files: Vec<crate::sst::file::FileHandle>,
+    replay_evidence: Option<&ForeignFileRowCreators>,
     build: F,
 ) -> Result<(BoxedRecordBatchStream, usize)>
 where
@@ -576,6 +579,7 @@ where
             key,
             part_metrics.range_cache_metrics_reporter(),
             files,
+            replay_evidence,
             build,
         )
         .await

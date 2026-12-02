@@ -30,7 +30,8 @@ use futures::{StreamExt, TryStreamExt};
 use snafu::ensure;
 use store_api::metadata::RegionMetadataRef;
 use store_api::region_engine::{
-    PartitionRange, PrepareRequest, QueryScanContext, RegionScanner, ScannerProperties,
+    PartitionRange, PrepareRequest, QueryScanContext, RegionScanner, ScanSnapshotIdentity,
+    ScannerProperties,
 };
 use store_api::storage::TimeSeriesRowSelector;
 use tokio::sync::Semaphore;
@@ -43,6 +44,7 @@ use crate::read::last_row::FlatLastRowReader;
 use crate::read::pruner::{PartitionPruner, Pruner};
 use crate::read::range::RangeMeta;
 use crate::read::range_cache::{CachedRangeReader, build_range_cache_key};
+use crate::read::scan_identity::ScanIdentityStream;
 use crate::read::scan_region::{ScanInput, StreamContext};
 use crate::read::scan_util::{
     BATCH_SIZE_THRESHOLD, MIN_COMPACTION_SPLIT_ROWS, PartitionMetrics, PartitionMetricsList,
@@ -429,10 +431,18 @@ impl SeqScan {
             metrics,
         );
 
-        Ok(Box::pin(RecordBatchStreamWrapper::new(
+        let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamWrapper::new(
             input.mapper.output_schema(),
             Box::pin(record_batch_stream),
-        )))
+        ));
+        // The slices this scan read (a physical-sequence read only) and the other regions' files
+        // it delivered rows from travel with the result, so the caller learns which cursor slices
+        // it consumed and which adopted files reached its output.
+        Ok(ScanIdentityStream::wrap(
+            stream,
+            input.observed_slices_ref(),
+            input.foreign_file_row_creators_ref(),
+        ))
     }
 
     #[tracing::instrument(
@@ -705,8 +715,8 @@ impl RegionScanner for SeqScan {
         self.properties.set_query_load_region_id(region_id);
     }
 
-    fn snapshot_sequence(&self) -> Option<u64> {
-        self.stream_ctx.input.snapshot_sequence
+    fn snapshot_identity(&self) -> Option<ScanSnapshotIdentity> {
+        Some(self.stream_ctx.input.snapshot_identity())
     }
 }
 

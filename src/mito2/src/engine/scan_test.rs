@@ -61,7 +61,7 @@ use store_api::region_request::{
 };
 use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
 use store_api::storage::{
-    FileId, RegionId, ScanRequest, TimeSeriesDistribution, TimeSeriesRowSelector,
+    CursorShard, FileId, RegionId, ScanRequest, TimeSeriesDistribution, TimeSeriesRowSelector,
 };
 
 use crate::config::MitoConfig;
@@ -7980,4 +7980,373 @@ async fn test_time_windowed_seq_scan_keeps_files_with_disjoint_keys_together() {
     }
     // Rows come out in `(ts, primary key)` order without sorting them.
     assert_eq!(vec!["a", "b", "c"], keys);
+}
+
+/// A scan states the creators of the files another region left in its file list: a read that
+/// prunes every file away still says which regions' rows the region may hold, and says the empty
+/// set when every visible file is its own.
+#[tokio::test]
+async fn test_snapshot_identity_states_visible_foreign_file_creators() {
+    let mut env = TestEnv::with_prefix("test_snapshot_identity_file_creators").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+
+    let region_id = RegionId::new(1, 1);
+    let foreign_creator = RegionId::new(1, 2);
+    let request = CreateRequestBuilder::new().build();
+    let column_schemas = test_util::rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    test_util::put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: column_schemas,
+            rows: test_util::build_rows(0, 3),
+        },
+    )
+    .await;
+    test_util::flush_region(&engine, region_id, None).await;
+
+    // Every visible file was created by the region itself: a positive "nothing foreign" answer.
+    let own = engine
+        .handle_query(region_id, ScanRequest::default())
+        .await
+        .unwrap()
+        .snapshot_identity()
+        .expect("a mito scan states its snapshot identity");
+    assert_eq!(Some(Vec::new()), own.visible_foreign_file_creators);
+
+    // Publish a file another region created into this region's file list, which is what a
+    // repartition leaves behind.
+    engine
+        .edit_region(
+            region_id,
+            RegionEdit {
+                files_to_add: vec![FileMeta {
+                    region_id: foreign_creator,
+                    file_id: FileId::random(),
+                    time_range: (
+                        Timestamp::new_millisecond(0),
+                        Timestamp::new_millisecond(1000),
+                    ),
+                    level: 0,
+                    file_size: 0,
+                    max_row_group_uncompressed_size: 0,
+                    available_indexes: Default::default(),
+                    indexes: vec![],
+                    index_file_size: 0,
+                    index_version: 0,
+                    num_rows: 0,
+                    num_row_groups: 0,
+                    sequence: None,
+                    partition_expr: None,
+                    num_series: 0,
+                    preserve_row_sequence: true,
+                    ..Default::default()
+                }],
+                files_to_remove: vec![],
+                timestamp_ms: None,
+                compaction_time_window: None,
+                flushed_entry_id: None,
+                flushed_sequence: None,
+                committed_sequence: None,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // A read whose time range prunes everything still states the creator: the file list is read
+    // from the version in memory, before any pruning.
+    let pruned = engine
+        .handle_query(
+            region_id,
+            ScanRequest {
+                filters: vec![col("ts").gt(lit(Timestamp::new_millisecond(i64::MAX / 2).value()))],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .snapshot_identity()
+        .expect("a mito scan states its snapshot identity");
+    assert_eq!(
+        Some(vec![foreign_creator.as_u64()]),
+        pruned.visible_foreign_file_creators
+    );
+    // The bound and the file list describe one snapshot, so a scan that states neither states no
+    // identity at all rather than half of one.
+    assert_eq!(None, pruned.bound_sequence);
+}
+
+/// Scans one partition the way a datanode does and returns the timestamps it delivered together
+/// with the adopted files' creators its terminal metrics report, and the slices it observed.
+async fn scan_partition_identity(
+    engine: &crate::engine::MitoEngine,
+    region_id: RegionId,
+    request: ScanRequest,
+) -> (
+    Vec<i64>,
+    Option<Vec<u64>>,
+    Vec<common_recordbatch::adapter::ObservedPartitionExpr>,
+) {
+    use store_api::region_engine::QueryScanContext;
+
+    let scanner = engine.handle_query(region_id, request).await.unwrap();
+    let mut stream = scanner
+        .scan_partition(
+            &QueryScanContext::default(),
+            &ExecutionPlanMetricsSet::new(),
+            0,
+        )
+        .unwrap();
+    let mut timestamps = Vec::new();
+    while let Some(batch) = stream.try_next().await.unwrap() {
+        let column = batch
+            .column_by_name("ts")
+            .expect("time index column")
+            .clone();
+        timestamps.extend_from_slice(crate::read::timestamp_array_to_i64_slice(&column));
+    }
+    let metrics = stream.metrics().unwrap_or_default();
+    (
+        timestamps,
+        metrics.foreign_file_row_creators,
+        metrics.observed_slices,
+    )
+}
+
+/// The read reports which `(region, expression slice)` pairs it observed, so the owner of a
+/// `(region, slice)` cursor can split a whole-domain entry and advance only the slices this round
+/// actually read. A file that states no expression covers its region's complete value domain.
+#[tokio::test]
+async fn test_read_row_sequence_reports_observed_slices() {
+    use super::scan_slice_fail_closed_test::{adopt_file, build_source_file, create_target};
+    use super::scan_slice_test::piece;
+
+    let mut env = TestEnv::with_prefix("test_read_row_sequence_observed_slices").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let narrow = RegionId::new(1, 2);
+    let coarse = RegionId::new(1, 3);
+    let target = RegionId::new(1, 1);
+
+    // One creator's file states `tag_0 in [50, 100)`, the other states no expression at all.
+    let mut narrow_file = build_source_file(&engine, narrow, 3).await;
+    let narrow_expr = piece("50", "100");
+    narrow_file.partition_expr = Some(crate::sst::file::PartitionExprRef::from(
+        narrow_expr.clone(),
+    ));
+    let coarse_file = build_source_file(&engine, coarse, 2).await;
+    create_target(&engine, target).await;
+    adopt_file(&engine, target, narrow_file).await;
+    adopt_file(&engine, target, coarse_file).await;
+
+    let request = ScanRequest {
+        exact_sequence_range: true,
+        read_row_sequence: true,
+        memtable_min_sequence: Some(0),
+        memtable_max_sequence: Some(10),
+        creator_cursor_shards: Some(Arc::new(BTreeMap::from([
+            (narrow.as_u64(), vec![CursorShard::whole_domain(0)]),
+            (coarse.as_u64(), vec![CursorShard::whole_domain(0)]),
+        ]))),
+        ..Default::default()
+    };
+    let (_, _, observed) = scan_partition_identity(&engine, target, request).await;
+
+    let mut expected = vec![
+        common_recordbatch::adapter::ObservedPartitionExpr::new(
+            narrow.as_u64(),
+            Some(narrow_expr.canonicalize().as_json_str().unwrap()),
+        ),
+        common_recordbatch::adapter::ObservedPartitionExpr::whole_domain(coarse.as_u64()),
+    ];
+    expected.sort_unstable();
+    assert_eq!(
+        expected, observed,
+        "every file the scan read reports its creator and the value domain it states"
+    );
+}
+
+/// A read of an adopted file names the region that created it, so a caller that must not count a
+/// row above its creator's proved watermark learns that this read could have delivered one.
+#[tokio::test]
+async fn test_read_row_sequence_reports_foreign_file_row_creators() {
+    use super::scan_slice_fail_closed_test::{adopt_file, build_source_file, create_target};
+
+    let mut env = TestEnv::with_prefix("test_read_row_sequence_foreign_row_creators").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let source = RegionId::new(1, 2);
+    let target = RegionId::new(1, 1);
+
+    let source_file = build_source_file(&engine, source, 5).await;
+    create_target(&engine, target).await;
+    adopt_file(&engine, target, source_file).await;
+
+    let (timestamps, creators, _) = scan_partition_identity(
+        &engine,
+        target,
+        super::scan_slice_test::piece_scan(source, vec![CursorShard::whole_domain(1)], 0, 10),
+    )
+    .await;
+
+    assert_eq!(vec![1000, 2000, 3000, 4000], timestamps);
+    assert_eq!(
+        Some(vec![source.as_u64()]),
+        creators,
+        "the rows of the adopted file reached the output, so its creator is named"
+    );
+}
+
+/// The base read of a repair is a **full** read: it carries no creator cursor and reads every row
+/// of the adopted file. It still has to report that it did.
+#[tokio::test]
+async fn test_read_row_sequence_reports_foreign_file_row_creators_on_a_full_read() {
+    use super::scan_slice_fail_closed_test::{adopt_file, build_source_file, create_target};
+
+    let mut env = TestEnv::with_prefix("test_read_row_sequence_foreign_rows_full_read").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let source = RegionId::new(1, 2);
+    let target = RegionId::new(1, 1);
+
+    let source_file = build_source_file(&engine, source, 5).await;
+    create_target(&engine, target).await;
+    adopt_file(&engine, target, source_file).await;
+
+    // No `read_row_sequence`, no creator cursors: nothing filters the adopted file.
+    let (timestamps, creators, observed) =
+        scan_partition_identity(&engine, target, ScanRequest::default()).await;
+
+    assert_eq!(vec![0, 1000, 2000, 3000, 4000], timestamps);
+    assert_eq!(
+        Some(vec![source.as_u64()]),
+        creators,
+        "a full read reads every row of the adopted file and says so"
+    );
+    assert!(
+        observed.is_empty(),
+        "a full read reads no physical sequences, so it observes no slice: {observed:?}"
+    );
+}
+
+/// A read that delivers no adopted row answers "none" instead of saying nothing: a caller can tell
+/// the two apart only because the empty answer is stated, never defaulted.
+#[tokio::test]
+async fn test_read_row_sequence_reports_no_foreign_file_row_creators_for_a_local_read() {
+    use super::scan_slice_fail_closed_test::{adopt_file, build_source_file, create_target};
+
+    let mut env = TestEnv::with_prefix("test_read_row_sequence_no_foreign_row_creators").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let source = RegionId::new(1, 2);
+    let target = RegionId::new(1, 1);
+
+    let source_file = build_source_file(&engine, source, 5).await;
+    create_target(&engine, target).await;
+    adopt_file(&engine, target, source_file).await;
+
+    // A cursor of the creator's domain that has consumed every row the file states: the read opens
+    // the file and delivers nothing.
+    let (timestamps, creators, _) = scan_partition_identity(
+        &engine,
+        target,
+        super::scan_slice_test::piece_scan(source, vec![CursorShard::whole_domain(5)], 0, 10),
+    )
+    .await;
+
+    assert!(timestamps.is_empty(), "{timestamps:?}");
+    assert_eq!(
+        Some(Vec::new()),
+        creators,
+        "an opened file that delivered no row is not evidence of a delivered row, and the answer \
+         is still stated"
+    );
+}
+
+/// A read that replays a cached range result does not open the files that produced its rows, so it
+/// cannot say which other regions created them: it must answer "unknown" instead of the "delivered
+/// none" an empty recorded set would say.
+#[tokio::test]
+async fn test_range_cache_replay_reports_unknown_foreign_file_row_creators() {
+    use super::scan_slice_fail_closed_test::adopt_file;
+
+    let mut env =
+        TestEnv::with_prefix("test_range_cache_replay_unknown_foreign_row_creators").await;
+    let engine = env
+        .create_engine(MitoConfig {
+            default_flat_format: true,
+            range_result_cache_size: ReadableSize::mb(64),
+            ..Default::default()
+        })
+        .await;
+    let source = RegionId::new(1, 2);
+    let target = RegionId::new(1, 1);
+
+    // A source region that is not in append mode: its reads go through the ordered scan, which is
+    // the one that reads and fills the range cache.
+    let request = CreateRequestBuilder::new().build();
+    let schema = test_util::rows_schema(&request);
+    engine
+        .handle_request(source, RegionRequest::Create(request.clone()))
+        .await
+        .unwrap();
+    test_util::put_rows(
+        &engine,
+        source,
+        Rows {
+            schema,
+            rows: test_util::build_rows_for_key("0", 0, 5, 0),
+        },
+    )
+    .await;
+    test_util::flush_region(&engine, source, None).await;
+    let source_file = engine
+        .get_region(source)
+        .unwrap()
+        .version()
+        .ssts
+        .levels()
+        .iter()
+        .flat_map(|level| level.files.values())
+        .next()
+        .expect("source file")
+        .meta_ref()
+        .clone();
+    engine
+        .handle_request(target, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    adopt_file(&engine, target, source_file).await;
+
+    // A tag filter selects every row of the file and makes the range eligible for the cache.
+    let scan = || ScanRequest {
+        filters: vec![col("tag_0").eq(lit(ScalarValue::Utf8(Some("0".to_string()))))],
+        ..Default::default()
+    };
+
+    // The first read opens the adopted file and names its creator.
+    let (cold_rows, cold_creators, _) = scan_partition_identity(&engine, target, scan()).await;
+    assert_eq!(vec![0, 1000, 2000, 3000, 4000], cold_rows);
+    assert_eq!(Some(vec![source.as_u64()]), cold_creators);
+
+    // A later read of the same range replays the completed result once the publisher ran. It
+    // delivers the same rows without reading the file, so it states no creator at all.
+    let warm_creators = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let (rows, creators, _) = scan_partition_identity(&engine, target, scan()).await;
+            assert_eq!(cold_rows, rows, "a replay delivers the rows it replayed");
+            if creators.is_none() {
+                return creators;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the range result cache did not replay the range within the timeout");
+    assert_eq!(
+        None, warm_creators,
+        "a replayed range did not open the files its rows came from, so its creators are unknown \
+         rather than none"
+    );
 }

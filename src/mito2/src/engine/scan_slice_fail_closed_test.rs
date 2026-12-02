@@ -39,7 +39,7 @@ use crate::test_util::{CreateRequestBuilder, TestEnv};
 /// Returns the flushed file's metadata, which is what a repartition publishes in the target
 /// region: the bytes keep the numbers their writer allocated, while the handle is re-marked at the
 /// holder's barrier.
-async fn build_source_file(
+pub(crate) async fn build_source_file(
     engine: &MitoEngine,
     source: RegionId,
     num_rows: usize,
@@ -160,7 +160,7 @@ fn only_file(engine: &MitoEngine, region: RegionId) -> crate::sst::file::FileMet
 
 /// Adopts `source_file` into `target` the way a repartition publishes it: the bytes stay
 /// source-owned and the holder re-marks the handle at its own admission barrier.
-async fn adopt_file(
+pub(crate) async fn adopt_file(
     engine: &MitoEngine,
     target: RegionId,
     source_file: crate::sst::file::FileMeta,
@@ -238,7 +238,7 @@ fn with_substituted_cut(
 }
 
 /// Creates the target region of a repartition, with the same preserved-sequence option.
-async fn create_target(engine: &MitoEngine, target: RegionId) {
+pub(crate) async fn create_target(engine: &MitoEngine, target: RegionId) {
     let request = CreateRequestBuilder::new()
         .insert_option("append_mode", "true")
         .insert_option("preserve_row_sequence", "true")

@@ -819,9 +819,44 @@ pub trait RegionScanner: Debug + DisplayAs + Send {
     /// Sets the region id that should receive query-load metrics.
     fn set_query_load_region_id(&mut self, region_id: RegionId);
 
-    fn snapshot_sequence(&self) -> Option<SequenceNumber> {
+    /// The snapshot this scan reads under, or `None` when the engine states none.
+    ///
+    /// An engine that states one reads every field from **one** version of the region, so a
+    /// caller that reports a fact of the scan beside another fact of the same version cannot
+    /// pair two versions. `None` states nothing: a caller that must report a fact reports none
+    /// for such a scanner instead of assuming a value.
+    fn snapshot_identity(&self) -> Option<ScanSnapshotIdentity> {
         None
     }
+
+    /// The sequence upper bound [`Self::snapshot_identity`] states, when it bound one at scan
+    /// open. A scan that inherited its bound from the caller (a fenced read) states none.
+    fn snapshot_sequence(&self) -> Option<SequenceNumber> {
+        self.snapshot_identity()
+            .and_then(|identity| identity.bound_sequence)
+    }
+}
+
+/// The identity of the snapshot one region scan reads under.
+///
+/// Both fields describe the same version of the region: the sequence upper bound the scan bound
+/// when it opened keeps its data inside that version, and `visible_foreign_file_creators` is the
+/// file list that same version held. Taking them from one snapshot is what makes a reported
+/// watermark and file list trustworthy: a concurrent repartition publishes a new version, and
+/// neither field is read again after the scan pinned the version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanSnapshotIdentity {
+    /// The sequence upper bound the scan **bound** when it opened, or `None` when it did not
+    /// bind one (a caller-fenced read, whose bound the caller supplies).
+    pub bound_sequence: Option<SequenceNumber>,
+    /// The creators of the files the region had visible at that snapshot, i.e. the regions whose
+    /// rows its file list may hold. Read from the version's file list in memory, so what the scan
+    /// prunes afterwards cannot hide a file from it.
+    ///
+    /// The region itself is never listed. `Some(vec![])` states the region held no file of
+    /// another region, which is a positive "nothing foreign" answer; `None` states that this
+    /// engine does not know.
+    pub visible_foreign_file_creators: Option<Vec<u64>>,
 }
 
 pub type RegionScannerRef = Box<dyn RegionScanner>;
@@ -1852,8 +1887,13 @@ impl RegionScanner for SinglePartitionScanner {
         self.properties.set_query_load_region_id(region_id);
     }
 
-    fn snapshot_sequence(&self) -> Option<SequenceNumber> {
-        self.snapshot_sequence
+    fn snapshot_identity(&self) -> Option<ScanSnapshotIdentity> {
+        Some(ScanSnapshotIdentity {
+            bound_sequence: self.snapshot_sequence,
+            // This scanner does not hold a region file list, so it states nothing about the
+            // files instead of claiming the region holds none.
+            visible_foreign_file_creators: None,
+        })
     }
 }
 

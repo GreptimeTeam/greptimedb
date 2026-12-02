@@ -30,11 +30,12 @@ use futures::{Stream, StreamExt};
 use snafu::ensure;
 use store_api::metadata::RegionMetadataRef;
 use store_api::region_engine::{
-    PrepareRequest, QueryScanContext, RegionScanner, ScannerProperties,
+    PrepareRequest, QueryScanContext, RegionScanner, ScanSnapshotIdentity, ScannerProperties,
 };
 
 use crate::error::{PartitionOutOfRangeSnafu, Result};
 use crate::read::pruner::{PartitionPruner, Pruner};
+use crate::read::scan_identity::ScanIdentityStream;
 #[cfg(test)]
 use crate::read::scan_region::ScanInput;
 use crate::read::scan_region::StreamContext;
@@ -233,10 +234,18 @@ impl UnorderedScan {
             metrics,
         );
 
-        Ok(Box::pin(RecordBatchStreamWrapper::new(
+        let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamWrapper::new(
             input.mapper.output_schema(),
             Box::pin(record_batch_stream),
-        )))
+        ));
+        // The slices this scan read (a physical-sequence read only) and the other regions' files
+        // it delivered rows from travel with the result, so the caller learns which cursor slices
+        // it consumed and which adopted files reached its output.
+        Ok(ScanIdentityStream::wrap(
+            stream,
+            input.observed_slices_ref(),
+            input.foreign_file_row_creators_ref(),
+        ))
     }
 
     #[tracing::instrument(
@@ -377,8 +386,8 @@ impl RegionScanner for UnorderedScan {
         self.properties.set_query_load_region_id(region_id);
     }
 
-    fn snapshot_sequence(&self) -> Option<u64> {
-        self.stream_ctx.input.snapshot_sequence
+    fn snapshot_identity(&self) -> Option<ScanSnapshotIdentity> {
+        Some(self.stream_ctx.input.snapshot_identity())
     }
 }
 

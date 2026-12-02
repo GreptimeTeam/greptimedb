@@ -1652,9 +1652,31 @@ pub fn build_flat_file_range_scan_stream(
                     ),
                 };
 
+            // Which `(region, partition expression)` this read observed. Local files are reported
+            // too, so a region's own slices stay observable after compaction rewrote adopted rows
+            // into local ones. Recorded at file open, before any row is read: the file states an
+            // identity whether or not a predicate later prunes all of its rows.
+            if let Some(observed) = stream_ctx.input.observed_slices() {
+                let meta = range.file_handle().meta_ref();
+                observed.record(meta.region_id.as_u64(), meta.partition_expr.as_deref())?;
+            }
+            let foreign_file = stream_ctx.input.is_foreign_file(range.file_handle());
+            let creator = range.file_handle().meta_ref().region_id.as_u64();
+
             while let Some(batch) = next_aligned_file_batch(
                 &range, &mut reader, file_sequence_range, file_sequence_trusted,
             ).await? {
+                // Evidence for the caller: rows of a file another region created are reaching this
+                // read's output. Recorded after this region's own row filters, so a file opened,
+                // pruned or filtered down to nothing is not reported; a later stage of the same
+                // query may still drop these rows, which makes the answer an over-approximation
+                // rather than a claim about the final result.
+                if foreign_file
+                    && batch.num_rows() > 0
+                    && let Some(creators) = stream_ctx.input.foreign_file_row_creators()
+                {
+                    creators.record(creator);
+                }
                 yield batch;
             }
 
