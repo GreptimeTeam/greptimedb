@@ -361,17 +361,20 @@ impl PromPlanner {
                 input = LogicalPlan::TableScan(scan.clone());
                 scan
             }
-            None => match &input {
-                LogicalPlan::TableScan(scan) => scan.clone(),
-                // A time index in another unit than milliseconds is read through a projection that
-                // casts it. A row source reads that projection; the raw series scan reads the
-                // column as stored, so that route takes the scan below it once the engine is known.
-                LogicalPlan::Projection(projection) => match projection.input.as_ref() {
+            None => {
+                // The existing plan reads a time index in another unit than milliseconds under a
+                // projection that casts or reorders it. The raw series scan and a row source read
+                // the column as stored, so this route takes the scan below it.
+                if let LogicalPlan::Projection(projection) = &input
+                    && let LogicalPlan::TableScan(scan) = projection.input.as_ref()
+                {
+                    input = LogicalPlan::TableScan(scan.clone());
+                }
+                match &input {
                     LogicalPlan::TableScan(scan) => scan.clone(),
                     _ => return Ok(declined("selector_plan_is_not_a_table_scan")),
-                },
-                _ => return Ok(declined("selector_plan_is_not_a_table_scan")),
-            },
+                }
+            }
         };
         let table = self.table_from_source(&scan.source)?;
         let table_meta = &table.table_info().meta;
@@ -409,42 +412,24 @@ impl PromPlanner {
         {
             return Ok(declined("engine_without_raw_series_scanner"));
         }
-        // A row source names its series by its tag columns and the metric name by the table, so a tag
-        // column named `__name__` has no label to be read as, and dropping it would merge the series
-        // it tells apart.
-        if reads_rows && tags.iter().any(|tag| tag == METRIC_NAME) {
-            return Ok(declined("row_source_tag_named_metric_name"));
+        // This route names every series it reads by the table, so a tag column named `__name__` has no
+        // label to be read as, and dropping it would merge the series it tells apart.
+        if tags.iter().any(|tag| tag == METRIC_NAME) {
+            return Ok(declined("tag_named_metric_name"));
         }
-        let time_index_unit = table_meta
+        let sub_millisecond_time_index = table_meta
             .schema
             .timestamp_column()
-            .map(|column| column.data_type.as_arrow_type());
-        // A row source reads milliseconds, and a second-precision time index as the milliseconds
-        // it is exactly.
-        if reads_rows
-            && !matches!(
-                time_index_unit,
-                Some(ArrowDataType::Timestamp(
-                    ArrowTimeUnit::Millisecond | ArrowTimeUnit::Second,
-                    _
-                ))
-            )
-        {
-            return Ok(declined("row_source_sub_millisecond_time_index"));
-        }
-        let sub_millisecond_time_index = matches!(
-            time_index_unit,
-            Some(ArrowDataType::Timestamp(
-                ArrowTimeUnit::Microsecond | ArrowTimeUnit::Nanosecond,
-                _
-            ))
-        );
-        if !reads_rows
-            && let LogicalPlan::Projection(projection) = &input
-            && let LogicalPlan::TableScan(scan) = projection.input.as_ref()
-        {
-            input = LogicalPlan::TableScan(scan.clone());
-        }
+            .map(|column| column.data_type.as_arrow_type())
+            .is_some_and(|data_type| {
+                matches!(
+                    data_type,
+                    ArrowDataType::Timestamp(
+                        ArrowTimeUnit::Microsecond | ArrowTimeUnit::Nanosecond,
+                        _
+                    )
+                )
+            });
         // Admitted: such inputs are read through a raw source, which reconciles the fragments.
         let split_series = !table_meta
             .partition_column_names()
@@ -1538,12 +1523,10 @@ impl PromPlanner {
             } else if let LogicalPlan::Extension(extension) = scan
                 && let Some(source) = extension.node.as_any().downcast_ref::<RowSeriesSource>()
             {
-                // A row source hands over milliseconds, whatever unit its file stores.
-                let filter =
-                    scan_time_filter(start, end, inclusive, time, ArrowTimeUnit::Millisecond);
-                *scan = bind_row_source_filters(source, filter, time)
+                let (bound, unit) = bind_row_source_filters(source, start, end, inclusive, time)
                     .context(DataFusionPlanningSnafu)?;
-                input_time_units.push(RawTimeUnit::Millisecond);
+                *scan = bound;
+                input_time_units.push(RawTimeUnit::from(unit));
             } else if let LogicalPlan::TableScan(table_scan) = scan {
                 let unit = self.scan_time_unit(table_scan)?;
                 table_scan
@@ -2151,27 +2134,37 @@ fn row_source_input(
         .context(DataFusionPlanningSnafu)
 }
 
-/// Filters a row source by the selector's time range, also pushed into a scan whose time index is
-/// in milliseconds so the file engine can prune files and row groups.
+/// Filters a row source by the selector's time range, in milliseconds, and returns the source with
+/// the unit of its time index. The range is also pushed into the scan so the file engine can prune
+/// files and row groups.
 fn bind_row_source_filters(
     source: &RowSeriesSource,
-    time_filter: DfExpr,
+    start: i64,
+    end: i64,
+    inclusive: bool,
     time: &str,
-) -> std::result::Result<LogicalPlan, DataFusionError> {
+) -> std::result::Result<(LogicalPlan, ArrowTimeUnit), DataFusionError> {
     use datafusion::common::tree_node::{Transformed, TreeNode};
 
-    let millis =
-        ArrowDataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Millisecond, None);
+    let unit = match source
+        .input()
+        .schema()
+        .field_with_unqualified_name(time)?
+        .data_type()
+    {
+        ArrowDataType::Timestamp(unit, _) => *unit,
+        other => {
+            return Err(DataFusionError::Internal(format!(
+                "row source time index {time:?} is {other}, not a timestamp"
+            )));
+        }
+    };
+    let time_filter = scan_time_filter(start, end, inclusive, time, unit);
     let input = source
         .input()
         .clone()
         .transform_down(|plan| match plan {
-            LogicalPlan::TableScan(mut scan)
-                if scan
-                    .projected_schema
-                    .field_with_unqualified_name(time)
-                    .is_ok_and(|field| field.data_type() == &millis) =>
-            {
+            LogicalPlan::TableScan(mut scan) => {
                 scan.filters.push(time_filter.clone());
                 Ok(Transformed::yes(LogicalPlan::TableScan(scan)))
             }
@@ -2181,7 +2174,7 @@ fn bind_row_source_filters(
     let input = LogicalPlanBuilder::from(input)
         .filter(time_filter)?
         .build()?;
-    Ok(LogicalPlan::Extension(Extension {
+    let source = LogicalPlan::Extension(Extension {
         node: Arc::new(
             datafusion::logical_expr::UserDefinedLogicalNodeCore::with_exprs_and_inputs(
                 source,
@@ -2189,7 +2182,8 @@ fn bind_row_source_filters(
                 vec![input],
             )?,
         ),
-    }))
+    });
+    Ok((source, unit))
 }
 
 /// `millis` from the Unix epoch, negative included; `None` when [`SystemTime`] cannot represent it.
