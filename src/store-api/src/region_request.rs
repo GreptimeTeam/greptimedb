@@ -2054,7 +2054,9 @@ pub struct RegionCatchupRequest {
     pub source_node_id: Option<u64>,
     /// The candidate lease id of the migration's registration of this region, which a takeover
     /// waits for before it commits: a catchup with `set_writable`, `source_node_id` and no
-    /// `entry_id`, of a region whose manifest is published conditionally.
+    /// `entry_id`, of a region whose manifest is published conditionally. Only a catchup with the
+    /// id of the catchup that promoted a region awaiting its Leader lease repeats it; a catchup
+    /// without an id never does.
     pub candidate_lease_id: Option<u64>,
 }
 

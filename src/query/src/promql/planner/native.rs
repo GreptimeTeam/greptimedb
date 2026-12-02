@@ -2523,6 +2523,21 @@ fn split_exports_histogram_state(partial: &NativeTree) -> bool {
     }
 }
 
+/// Whether `plan` was built by the native fused-series route.
+///
+/// The native route is the one that builds a [`FusedSeries`] node; the legacy route never
+/// does, so the absence of one is what makes a plan the legacy one. Both routes evaluate
+/// the same expression on the same grid, so the plan itself is what tells them apart.
+pub fn plan_is_native(plan: &LogicalPlan) -> bool {
+    if let LogicalPlan::Extension(extension) = plan {
+        let name = extension.node.name();
+        if name == FusedSeries::name() || name == RawSeriesSource::name() {
+            return true;
+        }
+    }
+    plan.inputs().into_iter().any(plan_is_native)
+}
+
 /// Whether every plan is a scan of the same table, ignoring filters, projections and bounds.
 pub(crate) fn same_table_scans<'a>(plans: impl IntoIterator<Item = &'a LogicalPlan>) -> bool {
     let mut table = None;

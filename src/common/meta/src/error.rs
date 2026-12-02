@@ -282,14 +282,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Failed to decode protobuf"))]
-    DecodeProto {
-        #[snafu(implicit)]
-        location: Location,
-        #[snafu(source)]
-        error: prost::DecodeError,
-    },
-
     #[snafu(display("Failed to decode packed file references"))]
     DecodePackedFileRefs {
         #[snafu(implicit)]
@@ -896,14 +888,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[cfg(feature = "pg_kvbackend")]
-    #[snafu(display("Invalid TLS configuration: {}", reason))]
-    InvalidTlsConfig {
-        reason: String,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[cfg(feature = "mysql_kvbackend")]
     #[snafu(display("Failed to execute via MySql, sql: {}", sql))]
     MySqlExecution {
@@ -1414,7 +1398,6 @@ impl ErrorExt for Error {
             | DecodeJson { .. }
             | PayloadNotExist { .. }
             | ConvertRawKey { .. }
-            | DecodeProto { .. }
             | DecodePackedFileRefs { .. }
             | InvalidPackedFileRefs { .. }
             | BuildTableMeta { .. }
@@ -1519,8 +1502,7 @@ impl ErrorExt for Error {
             | GetPostgresConnection { .. }
             | GetPostgresClient { .. }
             | PostgresTransaction { .. }
-            | PostgresTlsConfig { .. }
-            | InvalidTlsConfig { .. } => StatusCode::Internal,
+            | PostgresTlsConfig { .. } => StatusCode::Internal,
             #[cfg(feature = "mysql_kvbackend")]
             MySqlExecution { .. }
             | CreateMySqlPool { .. }
