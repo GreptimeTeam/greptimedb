@@ -449,14 +449,17 @@ impl GreptimeDbClusterBuilder {
         test_util::prepare_another_catalog_and_schema_with_kv_backend(self.kv_backend.clone())
             .await;
 
-        let metadata = meta_srv::mocks::mock_with_plugins(
+        // `start_cluster` keeps its `metadata` argument in storage that does not overlap the
+        // datanode and frontend startup states. Boxing keeps the ~14 KiB metasrv future off the
+        // test stack, which otherwise overflows the default 2 MiB test thread in debug builds.
+        let metadata = Box::pin(meta_srv::mocks::mock_with_plugins(
             opt,
             self.kv_backend.clone(),
             self.meta_selector.clone(),
             Some(datanode_clients.clone()),
             None,
             self.plugins.clone(),
-        );
+        ));
         start_cluster(
             metadata,
             datanode_options.clone(),
