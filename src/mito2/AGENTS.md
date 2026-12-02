@@ -187,8 +187,8 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   published conditionally and that does not await the Leader lease of a promotion by a catchup
   with the same candidate lease id (`AwaitedPromotion` from `begin_catchup`), hands the region over
   without replaying: see `hand_over` and `HANDOVER_SEQUENCE_GAP` in `region/catchup.rs`. It
-  refuses a region with rows in its memtable or a tail replay of the same instance that has not
-  reported its end;
+  refuses an awaiting region that is still a leader after `begin_catchup`, a region with rows
+  in its memtable, or an instance whose tail replay has not reported its end;
   the worker applies the committed edit (`handle_handed_over`). A manifest sync and a
   follower's skip-WAL change are refused while the instance is in a catchup, or is fenced while
   the worker holds a catchup or reload registration for the region (`is_catching_up_or_reloading`);
@@ -278,11 +278,13 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   succeeds; otherwise the region keeps its memtable for the next Leader lease (`catch_up_again`,
   `handle_caught_up_again`); the datanode upgrade handler sends that catchup unless
   `RegionEngine::is_confirmed_leader` is true, so an engine wrapping mito must implement that
-  method from mito's answers (the metric engine requires both regions of the pair). Any other
-  catchup with `set_writable` of a waiting region, as one of a migration after a rolled-back one or
-  one without an id, takes the path of a region that waits for none; after the takeover check, it
-  asks the region's tail replay to end. A Follower lease that carries a `candidate_lease_id` leaves a waiting region
-  alone (`ManifestContext::demote_candidate`); other Follower leases demote it.
+  method from mito's answers (the metric engine requires both regions of the pair).
+  A non-promoting catchup of a waiting region takes `catch_up_again` regardless of candidate id.
+  After any takeover check, a catchup with `set_writable` and a different or missing id
+  returns `RegionBusy` if the region is still a leader (e.g. Editing or Downgrading).
+  On a Follower it asks the tail replay to end and proceeds as for a region with no pending
+  promotion. A Follower lease carrying a `candidate_lease_id` leaves a waiting region alone
+  (`ManifestContext::demote_candidate`); other Follower leases demote it.
 - The latest lease each region received (`GrantedLeases` in `lease.rs`) lives outside the
   region instance, so a reopen during catchup keeps it. Every path that removes a region from
   a worker's region map must also remove its record and its deferred lease work:

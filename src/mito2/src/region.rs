@@ -2561,9 +2561,9 @@ impl ManifestContext {
     /// Demotes the region to a follower for a lease the metasrv granted to it as the candidate of
     /// a migration, unless the region [awaits its Leader lease](Self::awaits_leader_lease) (a
     /// catchup of the migration promoted it, and the route switch that follows grants that lease;
-    /// after a rollback, the lease may be the next migration's, whose catchup then takes the region
-    /// over anew, see [Self::begin_catchup]). Returns the state this call replaced, None if it left
-    /// the state unchanged.
+    /// after a rollback, the lease may belong to the next migration, whose catchup carries its
+    /// own candidate lease id, see [Self::begin_catchup]). Returns the state this call replaced,
+    /// None if it left the state unchanged.
     ///
     /// It holds the lock of [Self::promote_after_catchup], so a promotion is either seen or
     /// happens after the demotion.

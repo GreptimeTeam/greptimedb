@@ -4842,8 +4842,8 @@ async fn test_handover_of_region_awaiting_another_promotion(
     assert_eq!(rows, count_rows(&region.engine, region.region_id).await);
 }
 
-/// A catchup that is not a repeat reaches a region whose manifest is not published conditionally
-/// and that awaits its Leader lease: it takes the path of a region that awaits none, which
+/// A promoting catchup with a different or missing id demotes the waiting writable region.
+/// With unconditional manifest publication, the Follower takes the plain catchup path. This
 /// replaces the region only if it must reopen it, here for rows written after the promotion,
 /// whose WAL it replays, instead of catching it up again. A repeat catches it up again into a
 /// replacement. Each promotion records its catchup's id, none included, so a later catchup is a

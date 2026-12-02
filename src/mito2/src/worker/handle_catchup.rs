@@ -63,8 +63,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     /// `skip_wal` are lost on replacement. A promoting catchup from a different or unknown
     /// migration can proceed once the awaiting region is a Follower. A transitional leader
     /// returns RegionBusy so its downgrade flush or edit can finish under the original promotion.
-    /// Only a catchup with `set_writable` promotes the region again. Remote WAL replay first
-    /// waits until the entries the region acknowledged are durable.
+    /// A non-promoting catchup of an awaiting region takes [Self::catch_up_again] regardless
+    /// of its candidate lease id. Remote WAL replay first waits until the entries the region
+    /// acknowledged are durable.
     ///
     /// A catchup that makes such a region writable and names its source but no reported entry is a
     /// takeover. `takeover` carries what the engine prepared for it (see [TakeoverPrepared]): the
