@@ -19,7 +19,7 @@ use std::sync::Arc;
 use datasketches::codec::{SketchBytes, SketchSlice};
 use datasketches::common::SearchCriteria;
 use datasketches::error::Error as DataSketchesError;
-use datasketches::kll::{KllSketch, KllValue};
+use datasketches::kll::{KllSketch, KllValue, SortedView};
 use snafu::ResultExt;
 
 use crate::error::InvalidInputSnafu;
@@ -33,7 +33,27 @@ pub struct OrderedValue(pub Arc<[u8]>);
 #[derive(Debug)]
 pub struct KllState(KllSketch<OrderedValue>);
 
+/// An immutable sorted snapshot for repeated rank queries.
+pub struct KllRankView(SortedView<OrderedValue>);
+
+impl KllRankView {
+    /// Fraction of the snapshot's weight strictly below the provided key.
+    pub fn rank(&self, value: &OrderedValue) -> Option<f64> {
+        self.0.rank(value, SearchCriteria::Exclusive)
+    }
+
+    /// Total non-null weight captured in this snapshot.
+    pub fn total_weight(&self) -> u64 {
+        self.0.total_weight()
+    }
+}
+
 impl KllState {
+    /// Builds a sorted snapshot once for repeated rank queries.
+    pub fn sorted_view(&self) -> KllRankView {
+        KllRankView(self.0.sorted_view())
+    }
+
     /// Creates an empty state with the requested KLL capacity.
     pub fn new(capacity: u16) -> Result<Self> {
         KllSketch::new(capacity)
