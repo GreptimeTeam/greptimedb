@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use common_telemetry::{debug, error, info, warn};
 use futures::try_join;
-use snafu::{OptionExt, ensure};
+use snafu::OptionExt;
 use store_api::ManifestVersion;
 use store_api::logstore::LogStore;
 use store_api::region_engine::SettableRegionRoleState;
@@ -150,10 +150,11 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // replaying nothing. The hand-off floor would skip the entries of the rows its memtable
         // holds, so a handover drops them by reopening the region from the latest manifest, and
         // only where a restart of this node would skip them too (see [Self::reopen_region]). It
-        // refuses instead while the region skips the WAL or holds rows written without it, whose
-        // only copy is the memtable, while a flush of the region runs, which would report to the
-        // reopened instance, on a node without an id, and for a leader in a transitional state,
-        // which keeps committing. A refused region keeps its rows. A retry succeeds once a Leader
+        // keeps a non-empty memtable instead, refusing the handover, while the region skips the
+        // WAL or holds rows written without it, whose only copy is the memtable, while a flush of
+        // the region runs, which would report to the reopened instance, on a node without an id,
+        // and for a leader in a transitional state, which keeps committing. A refused region keeps
+        // its rows. A retry succeeds once a Leader
         // lease has made it writable again (the catchup is then skipped), the flush has reported,
         // or the region was reopened without those rows. A takeover is a handover whose source
         // reported no entry: the engine prepared it, and it commits after the manifest version it
@@ -599,9 +600,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     /// Reopens a region for its catchup, which keeps Leader leases from promoting the reopened
     /// instance until it ends.
     ///
-    /// A handover or takeover replays nothing after the reopen, so it drops the rows of the
-    /// region's memtable only if the latest manifest replays this node's WAL after every entry the
-    /// region acknowledged (see [RegionManifest::wal_replay_start]) and, for a takeover, is the
+    /// A handover or takeover replays nothing after the reopen, so if the region's memtable has
+    /// rows, it drops them only if the latest manifest replays this node's WAL after every entry
+    /// the region acknowledged (see [RegionManifest::wal_replay_start]) and, for a takeover, is the
     /// version it began from; otherwise it fails with RegionBusy and registers nothing. Dropping
     /// them then drops exactly what a restart of this node would skip. The caller ensures that no
     /// row of the memtable was written without the WAL.
@@ -617,10 +618,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // Commits of the old instance wait until the reopened one is registered, so a conflict
         // either fenced the old instance before the check below or happens after it is replaced.
         let manager = region.manifest_ctx.manifest_manager.read().await;
-        ensure!(
-            !region.manifest_ctx.is_reload_pending(),
-            error::RegionBusySnafu { region_id }
-        );
+        if region.manifest_ctx.is_reload_pending() {
+            warn!("Region {region_id} waits for a reload, refusing to reopen it");
+            return error::RegionBusySnafu { region_id }.fail();
+        }
         let manifest_version = manager.manifest().manifest_version;
         let flushed_entry_id = region.version_control.current().last_entry_id;
         info!(
@@ -701,7 +702,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
     /// Reopens the region for its takeover if its installed manifest is behind `version`, the
     /// version the takeover began from, or its memtable has rows (see [Self::reopen_region]);
-    /// fails if it is past it, or if the reopened region does not hold that version either.
+    /// fails if it is past it, or if the reopened region does not hold that version either. A
+    /// reopened region without rows is registered before that version check, which then ends its
+    /// catchup.
     async fn reopen_region_for_takeover(
         &mut self,
         region: Arc<MitoRegion>,
@@ -893,8 +896,8 @@ fn check_takeover(
 /// The catchup a region is reopened for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReopenFor {
-    /// A catchup that replays the WAL after the reopen, or a handover from a source's entry
-    /// whose memtable is empty.
+    /// The reopen of `reopen_region_if_needed`: an ordinary catchup, or a handover from a
+    /// source's entry whose memtable is empty.
     Catchup,
     /// A handover from the entry its source reported.
     Handover,
