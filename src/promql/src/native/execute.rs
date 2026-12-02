@@ -851,7 +851,9 @@ impl InstantRuntime {
                         .ok_or_else(|| missing_row(index as usize))?,
                 )?);
             }
-            let delta = is_delta_temporality(&metric).then(|| DeltaStarts::of(&row));
+            let delta = self
+                .reports_delta_starts(&metric)
+                .then(|| DeltaStarts::of(&row));
             let sample_ms = i128::from(time[index as usize]);
             for position in 0..grid_len {
                 if let Some(delta) = &delta {
@@ -891,7 +893,7 @@ impl InstantRuntime {
         // value.
         let mut row: Vec<Option<GridSample>> = (0..fields.len()).map(|_| None).collect();
         let mut read: Option<usize> = None;
-        let delta_series = is_delta_temporality(&metric);
+        let delta_series = self.reports_delta_starts(&metric);
         let mut delta = None;
         for (index, timestamp) in indices.iter().zip(&timestamps) {
             let index = *index as usize;
@@ -927,6 +929,13 @@ impl InstantRuntime {
         } else {
             self.output.push_samples(position, row)
         }
+    }
+
+    /// Whether the selection moves the starts of `metric`'s histograms with their reported time; see
+    /// [`DeltaStarts`]. Only the statement root's rows do: inside an expression the start feeds reset
+    /// detection, which reads the stored one.
+    fn reports_delta_starts(&self, metric: &SeriesLabels) -> bool {
+        self.selection.value == InstantValue::Row && is_delta_temporality(metric)
     }
 
     /// The labels this selection reports a series under: `timestamp(x)` drops the metric name.
@@ -971,7 +980,7 @@ impl InstantRuntime {
 
 /// The stored start timestamps of a row selected from an OTLP delta series.
 ///
-/// A delta sample counts what happened between its start and its own time, and an instant
+/// A delta sample counts what happened between its start and its own time, and a root instant
 /// selection reports it at the evaluation time, so the start moves with it and the reported sample
 /// keeps its duration. A start of zero states none and stays.
 struct DeltaStarts(Vec<Option<i64>>);

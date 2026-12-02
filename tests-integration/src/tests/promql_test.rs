@@ -3742,6 +3742,17 @@ async fn native_promql_otlp_delta_histogram_rates_match_legacy() {
             assert_eq!(starts(&legacy), starts(&native), "{sql}: {legacy}");
         }
     }
+
+    // Inside an expression the selection keeps the stored start: at 300s the subquery repeats the
+    // sample at 240s, which is no counter reset.
+    let sql = "TQL EVAL (300, 300, '1m') resets(otlp_delta_h[2m:1m])";
+    observer.clear();
+    let output = collected(native_tql_output(&instance, sql, true).await).await;
+    assert!(observer.fused().is_some(), "{sql}");
+    let native = eval_text_rows(output, ReportedName::Nothing);
+    let legacy = eval_text(collected(native_tql_output(&instance, sql, false).await).await);
+    assert_eq!(legacy, native, "{sql}");
+    assert_eq!(values(&native), [0.0], "{sql}: {native}");
 }
 
 /// An instant query of a range selector answers the samples of its window with their own

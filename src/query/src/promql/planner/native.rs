@@ -2203,7 +2203,8 @@ fn epoch_millis(millis: i64) -> Option<SystemTime> {
 
 /// `tree` with its root instant selection reporting the selected rows as stored, `None` when the
 /// root is not a selection of samples. The existing planner answers a selected row whose fields
-/// are all null with that row; a selection of samples drops it.
+/// are all null with that row; a selection of samples drops it. See [`InstantValue::Row`] for the
+/// start of a delta histogram.
 fn stored_rows(tree: &NativeTree) -> std::result::Result<Option<NativeTree>, DataFusionError> {
     if !matches!(
         &tree.root().expr,
