@@ -107,18 +107,33 @@ impl Time {
     /// Format Time to ISO8601 string. If the time exceeds what chrono time can
     /// represent, this function simply print the time unit and value in plain string.
     pub fn to_iso8601_string(&self) -> String {
-        self.as_formatted_string("%H:%M:%S%.f%z", None)
+        self.as_formatted_string("%H:%M:%S%.f%z", None, Utc::now().date_naive())
     }
 
     /// Format Time for given timezone.
     /// When timezone is None, using system timezone by default.
     pub fn to_timezone_aware_string(&self, tz: Option<&Timezone>) -> String {
-        self.as_formatted_string("%H:%M:%S%.f", tz)
+        self.to_timezone_aware_string_on_date(tz, Utc::now().date_naive())
     }
 
-    fn as_formatted_string(self, pattern: &str, timezone: Option<&Timezone>) -> String {
+    /// Format Time for given timezone on `reference_date`.
+    /// When timezone is None, using system timezone by default.
+    pub fn to_timezone_aware_string_on_date(
+        &self,
+        tz: Option<&Timezone>,
+        reference_date: NaiveDate,
+    ) -> String {
+        self.as_formatted_string("%H:%M:%S%.f", tz, reference_date)
+    }
+
+    fn as_formatted_string(
+        self,
+        pattern: &str,
+        timezone: Option<&Timezone>,
+        reference_date: NaiveDate,
+    ) -> String {
         if let Some(datetime) =
-            self.to_chrono_datetime_with_timezone_on_date(timezone, Utc::now().date_naive())
+            self.to_chrono_datetime_with_timezone_on_date(timezone, reference_date)
         {
             format!("{}", datetime.format(pattern))
         } else {
@@ -126,9 +141,8 @@ impl Time {
         }
     }
 
-    /// Converts the [`Time`] to a timezone-aware [`DateTime<FixedOffset>`] on `reference_date`.
-    pub fn to_chrono_datetime_with_timezone_on_date(
-        &self,
+    fn to_chrono_datetime_with_timezone_on_date(
+        self,
         tz: Option<&Timezone>,
         reference_date: NaiveDate,
     ) -> Option<DateTime<FixedOffset>> {
@@ -460,6 +474,10 @@ mod tests {
             NaiveTime::from_hms_opt(7, 0, 0),
             noon_utc.to_chrono_time_with_timezone(Some(&ny), standard_date)
         );
+        assert_eq!(
+            "07:00:00",
+            noon_utc.to_timezone_aware_string_on_date(Some(&ny), standard_date)
+        );
 
         let dst_dt = noon_utc
             .to_chrono_datetime_with_timezone_on_date(Some(&ny), dst_date)
@@ -469,11 +487,19 @@ mod tests {
             NaiveTime::from_hms_opt(8, 0, 0),
             noon_utc.to_chrono_time_with_timezone(Some(&ny), dst_date)
         );
+        assert_eq!(
+            "08:00:00",
+            noon_utc.to_timezone_aware_string_on_date(Some(&ny), dst_date)
+        );
 
         assert!(
             Time::new_second(-1)
                 .to_chrono_time_with_timezone(Some(&ny), dst_date)
                 .is_none()
+        );
+        assert_eq!(
+            "[TimeSecond: -1]",
+            Time::new_second(-1).to_timezone_aware_string_on_date(Some(&ny), dst_date)
         );
     }
 }

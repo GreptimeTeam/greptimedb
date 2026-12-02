@@ -23,7 +23,7 @@ use arrow::datatypes::{
     UInt16Type, UInt32Type, UInt64Type,
 };
 use arrow_schema::{DataType, IntervalUnit};
-use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime, SubsecRound, Timelike, Utc};
+use chrono::{Datelike, NaiveDate, NaiveDateTime, SubsecRound, Timelike, Utc};
 use common_decimal::Decimal128;
 use common_error::ext::ErrorExt;
 use common_error::status_code::StatusCode;
@@ -32,7 +32,6 @@ use common_recordbatch::{
     RecordBatch, SendableRecordBatchStream, map_dictionary_to_values_data_type,
 };
 use common_telemetry::{debug, error};
-use common_time::time::Time;
 use common_time::{Date, IntervalDayTime, IntervalMonthDayNano, IntervalYearMonth, Timezone};
 use datafusion_common::ScalarValue;
 use datatypes::prelude::ConcreteDataType;
@@ -57,30 +56,15 @@ use crate::metrics::*;
 const MYSQL_DATETIME_MIN_YEAR: i32 = 1000;
 const MYSQL_DATETIME_MAX_YEAR: i32 = 9999;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ResultSetProtocol {
+/// Wire protocol of the [`QueryResultWriter`] passed to [`write_output`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResultSetProtocol {
     Text,
     Binary,
 }
 
 /// Try to write multiple output to the writer if possible.
 pub async fn write_output<W: AsyncWrite + Send + Sync + Unpin>(
-    writer: QueryResultWriter<'_, W>,
-    query_context: QueryContextRef,
-    session: SessionRef,
-    outputs: Vec<Result<Output>>,
-) -> Result<()> {
-    write_output_with_protocol(
-        writer,
-        query_context,
-        session,
-        outputs,
-        ResultSetProtocol::Text,
-    )
-    .await
-}
-
-pub(crate) async fn write_output_with_protocol<W: AsyncWrite + Send + Sync + Unpin>(
     mut writer: QueryResultWriter<'_, W>,
     query_context: QueryContextRef,
     session: SessionRef,
@@ -253,45 +237,35 @@ impl<'a> ToMysqlValue for PrecisionTimestamp<'a> {
     }
 }
 
-enum MysqlTime {
-    Valid(NaiveTime),
-    OutOfRange(Time),
-}
-
-impl MysqlTime {
-    fn from_time(time: Time, tz: &Timezone, reference_date: NaiveDate) -> Self {
-        match time.to_chrono_time_with_timezone(Some(tz), reference_date) {
-            Some(naive_time) => Self::Valid(naive_time),
-            None => Self::OutOfRange(time),
+fn stage_binary_time_row(
+    record_batch: &arrow::record_batch::RecordBatch,
+    row_index: usize,
+    binary_time_columns: &[usize],
+    timezone: &Timezone,
+    reference_date: NaiveDate,
+    staged_times: &mut Vec<Duration>,
+) -> Result<()> {
+    staged_times.clear();
+    for &column_index in binary_time_columns {
+        let column = record_batch.column(column_index);
+        if !column.is_null(row_index) {
+            let time = datatypes::arrow_array::time_array_value(column, row_index);
+            let naive_time = time
+                .to_chrono_time_with_timezone(Some(timezone), reference_date)
+                .with_context(|| MysqlValueConversionSnafu {
+                    err_msg: format!(
+                        "time {} with unit {} is outside valid range 00:00:00..24:00:00",
+                        time.value(),
+                        time.unit(),
+                    ),
+                })?;
+            staged_times.push(Duration::new(
+                u64::from(naive_time.num_seconds_from_midnight()),
+                naive_time.nanosecond(),
+            ));
         }
     }
-}
-
-impl ToMysqlValue for MysqlTime {
-    fn to_mysql_text<W: std::io::Write>(&self, w: &mut W) -> io::Result<()> {
-        match self {
-            Self::Valid(time) => format!("{}", time.format("%H:%M:%S%.f")).to_mysql_text(w),
-            Self::OutOfRange(time) => time.to_timezone_aware_string(None).to_mysql_text(w),
-        }
-    }
-
-    fn to_mysql_bin<W: std::io::Write>(&self, w: &mut W, c: &Column) -> io::Result<()> {
-        match self {
-            Self::Valid(time) => Duration::new(
-                u64::from(time.num_seconds_from_midnight()),
-                time.nanosecond(),
-            )
-            .to_mysql_bin(w, c),
-            Self::OutOfRange(time) => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "time {} with unit {} is outside valid range 00:00:00..24:00:00",
-                    time.value(),
-                    time.unit(),
-                ),
-            )),
-        }
-    }
+    Ok(())
 }
 
 impl MysqlResultWriter {
@@ -392,23 +366,14 @@ impl MysqlResultWriter {
                 }
             }
 
-            staged_times.clear();
-            for &column_index in &binary_time_columns {
-                let column = record_batch.column(column_index);
-                if !column.is_null(i) {
-                    let time = datatypes::arrow_array::time_array_value(column, i);
-                    let naive_time = time
-                        .to_chrono_time_with_timezone(Some(&timezone), reference_date)
-                        .with_context(|| MysqlValueConversionSnafu {
-                            err_msg: format!(
-                                "time {} with unit {} is outside valid range 00:00:00..24:00:00",
-                                time.value(),
-                                time.unit(),
-                            ),
-                        })?;
-                    staged_times.push(naive_time);
-                }
-            }
+            stage_binary_time_row(
+                &record_batch,
+                i,
+                &binary_time_columns,
+                &timezone,
+                reference_date,
+                &mut staged_times,
+            )?;
             let mut staged_times_iter = staged_times.iter().copied();
 
             for (j, column) in record_batch.columns().iter().enumerate() {
@@ -532,14 +497,16 @@ impl MysqlResultWriter {
                         row_writer.write_col(v.to_string())?;
                     }
                     DataType::Time32(_) | DataType::Time64(_) => {
-                        let value = match staged_times_iter.next() {
-                            Some(naive_time) => MysqlTime::Valid(naive_time),
-                            None => {
-                                let time = datatypes::arrow_array::time_array_value(column, i);
-                                MysqlTime::from_time(time, &timezone, reference_date)
-                            }
-                        };
-                        row_writer.write_col(value)?;
+                        if let Some(duration) = staged_times_iter.next() {
+                            row_writer.write_col(duration)?;
+                        } else {
+                            debug_assert_eq!(protocol, ResultSetProtocol::Text);
+                            let time = datatypes::arrow_array::time_array_value(column, i);
+                            row_writer.write_col(time.to_timezone_aware_string_on_date(
+                                Some(&timezone),
+                                reference_date,
+                            ))?;
+                        }
                     }
                     DataType::Decimal128(precision, scale) => {
                         let array = column.as_primitive::<Decimal128Type>();
@@ -688,6 +655,10 @@ fn mysql_error_kind(status_code: &StatusCode) -> ErrorKind {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use arrow::array::{Time32SecondArray, Time64NanosecondArray};
+    use arrow_schema::{Field, Schema, TimeUnit};
     use mysql_common::io::ParseBuf;
     use mysql_common::proto::MyDeserialize;
     use mysql_common::value::{BinValue, Value, ValueDeserializer};
@@ -714,8 +685,18 @@ mod tests {
     #[test]
     fn test_mysql_time_named_dst_reference_date() {
         let ny = Timezone::from_tz_string("America/New_York").unwrap();
-        let noon_utc = Time::new_second(12 * 3600);
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "t_s",
+            DataType::Time32(TimeUnit::Second),
+            true,
+        )]));
+        let batch = arrow::record_batch::RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Time32SecondArray::from(vec![Some(12 * 3600)]))],
+        )
+        .unwrap();
         let col = time_column();
+        let mut staged_times = Vec::new();
 
         for (date, expected_text, expected_hour) in [
             (
@@ -729,14 +710,17 @@ mod tests {
                 8,
             ),
         ] {
-            let value = MysqlTime::from_time(noon_utc, &ny, date);
-
             let mut text = Vec::new();
-            value.to_mysql_text(&mut text).unwrap();
+            datatypes::arrow_array::time_array_value(batch.column(0), 0)
+                .to_timezone_aware_string_on_date(Some(&ny), date)
+                .to_mysql_text(&mut text)
+                .unwrap();
             assert_eq!(expected_text, text.as_slice());
 
+            stage_binary_time_row(&batch, 0, &[0], &ny, date, &mut staged_times).unwrap();
+            assert_eq!(1, staged_times.len());
             let mut bin = Vec::new();
-            value.to_mysql_bin(&mut bin, &col).unwrap();
+            staged_times[0].to_mysql_bin(&mut bin, &col).unwrap();
             assert_eq!(
                 Value::Time(false, 0, expected_hour, 0, 0, 0),
                 decode_bin_time(&bin)
@@ -745,28 +729,27 @@ mod tests {
     }
 
     #[test]
-    fn test_mysql_time_nanoseconds_and_out_of_range() {
+    fn test_mysql_binary_time_sub_microsecond_encodes_zero_length() {
         let utc = Timezone::from_tz_string("UTC").unwrap();
         let date = NaiveDate::from_ymd_opt(2026, 1, 15).unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "t_ns",
+            DataType::Time64(TimeUnit::Nanosecond),
+            true,
+        )]));
+        let batch = arrow::record_batch::RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Time64NanosecondArray::from(vec![Some(999)]))],
+        )
+        .unwrap();
         let col = time_column();
+        let mut staged_times = Vec::new();
 
-        let sub_us = MysqlTime::from_time(Time::new_nanosecond(999), &utc, date);
-        let mut text = Vec::new();
-        sub_us.to_mysql_text(&mut text).unwrap();
-        assert_eq!(b"\x1200:00:00.000000999", text.as_slice());
-
+        stage_binary_time_row(&batch, 0, &[0], &utc, date, &mut staged_times).unwrap();
+        assert_eq!(1, staged_times.len());
         let mut bin = Vec::new();
-        sub_us.to_mysql_bin(&mut bin, &col).unwrap();
+        staged_times[0].to_mysql_bin(&mut bin, &col).unwrap();
         assert_eq!(&[0u8], bin.as_slice());
         assert_eq!(Value::Time(false, 0, 0, 0, 0, 0), decode_bin_time(&bin));
-
-        let out_of_range = MysqlTime::from_time(Time::new_second(-1), &utc, date);
-        let mut text = Vec::new();
-        out_of_range.to_mysql_text(&mut text).unwrap();
-        assert_eq!(b"\x10[TimeSecond: -1]", text.as_slice());
-
-        let mut bin = Vec::new();
-        let err = out_of_range.to_mysql_bin(&mut bin, &col).unwrap_err();
-        assert_eq!(io::ErrorKind::InvalidData, err.kind());
     }
 }

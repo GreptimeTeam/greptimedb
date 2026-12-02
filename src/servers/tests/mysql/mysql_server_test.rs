@@ -1070,11 +1070,14 @@ async fn query_mysql_binary_protocol(
     let mut connection = create_connection_default_db_name(server_addr.port(), false)
         .await
         .unwrap();
-    let result = match connection.prep(query).await {
-        Ok(statement) => connection.exec(statement, ()).await,
-        Err(error) => Err(error),
-    };
-    let health_check = connection.query_first("SELECT 1").await;
+    let statement = connection.prep(query).await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), connection.exec(statement, ()))
+        .await
+        .expect("binary query execution timed out");
+    let health_check =
+        tokio::time::timeout(Duration::from_secs(5), connection.query_first("SELECT 1"))
+            .await
+            .expect("follow-up health check timed out");
 
     mysql_server.shutdown().await.unwrap();
     (result, health_check)
@@ -1205,34 +1208,6 @@ async fn test_mysql_binary_protocol_time_param() -> Result<()> {
     Ok(())
 }
 
-async fn exec_mysql_binary_query_with_timeout(
-    table: TableRef,
-    query: &str,
-) -> (
-    mysql_async::Result<Vec<Row>>,
-    mysql_async::Result<Option<u8>>,
-) {
-    let mut mysql_server = create_mysql_server(table, Default::default()).unwrap();
-    let listening = "127.0.0.1:0".parse::<SocketAddr>().unwrap();
-    mysql_server.start(listening).await.unwrap();
-
-    let server_addr = mysql_server.bind_addr().unwrap();
-    let mut connection = create_connection_default_db_name(server_addr.port(), false)
-        .await
-        .unwrap();
-    let statement = connection.prep(query).await.unwrap();
-    let result = tokio::time::timeout(Duration::from_secs(5), connection.exec(statement, ()))
-        .await
-        .expect("binary query execution timed out");
-    let health_check =
-        tokio::time::timeout(Duration::from_secs(5), connection.query_first("SELECT 1"))
-            .await
-            .expect("follow-up health check timed out");
-
-    mysql_server.shutdown().await.unwrap();
-    (result, health_check)
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_mysql_time_result_text_and_binary_protocol() -> Result<()> {
     let schema = Arc::new(Schema::new(vec![
@@ -1313,7 +1288,7 @@ async fn test_mysql_time_result_text_and_binary_protocol() -> Result<()> {
     }
     assert_eq!(Some(1), health_check.unwrap());
 
-    let (binary_result, health_check) = exec_mysql_binary_query_with_timeout(table, &query).await;
+    let (binary_result, health_check) = query_mysql_binary_protocol(table, query).await;
     let binary_rows = binary_result.unwrap();
     let expected_binary = [
         [
@@ -1509,8 +1484,7 @@ async fn test_mysql_out_of_range_time_text_fallback_and_binary_fails_closed() ->
         );
         assert_eq!(Some(1), text_health.unwrap());
 
-        let (binary_result, binary_health) =
-            exec_mysql_binary_query_with_timeout(table, &query).await;
+        let (binary_result, binary_health) = query_mysql_binary_protocol(table, query).await;
         match binary_result {
             Err(mysql_async::Error::Server(error)) => {
                 assert_eq!(1210, error.code, "{error}");
