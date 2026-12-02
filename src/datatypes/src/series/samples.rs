@@ -437,13 +437,13 @@ pub struct RowCursor<'a> {
     row: usize,
 }
 impl<'a> RowCursor<'a> {
-    /// Reads the sample at compact `row`, which must not be behind the previous read.
+    /// Reads the sample at compact `row`, which must be past the previous read's row.
     ///
     /// # Panics
     ///
-    /// If `row` is behind the previous read or at or past the field's end: the caller walked its
-    /// axis out of order or the axis is longer than the field. Use [`RowCursor::try_at`] where
-    /// that is an input error rather than a bug.
+    /// If `row` is at or before the previous read's row, or at or past the field's end: the
+    /// caller walked its axis out of order or the axis is longer than the field. Use
+    /// [`RowCursor::try_at`] where that is an input error rather than a bug.
     #[track_caller]
     pub fn at(&mut self, row: usize) -> SampleRef<'a> {
         let next = self.row;
