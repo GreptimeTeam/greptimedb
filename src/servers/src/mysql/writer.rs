@@ -23,7 +23,10 @@ use arrow::datatypes::{
     UInt16Type, UInt32Type, UInt64Type,
 };
 use arrow_schema::{DataType, IntervalUnit};
-use chrono::{Datelike, NaiveDateTime, SubsecRound};
+use chrono::{
+    Datelike, NaiveDate, NaiveDateTime, NaiveTime, SubsecRound, TimeZone as ChronoTimeZone,
+    Timelike, Utc,
+};
 use common_decimal::Decimal128;
 use common_error::ext::ErrorExt;
 use common_error::status_code::StatusCode;
@@ -32,7 +35,8 @@ use common_recordbatch::{
     RecordBatch, SendableRecordBatchStream, map_dictionary_to_values_data_type,
 };
 use common_telemetry::{debug, error};
-use common_time::{Date, IntervalDayTime, IntervalMonthDayNano, IntervalYearMonth};
+use common_time::time::Time;
+use common_time::{Date, IntervalDayTime, IntervalMonthDayNano, IntervalYearMonth, Timezone};
 use datafusion_common::ScalarValue;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::SchemaRef;
@@ -48,8 +52,8 @@ use snafu::prelude::*;
 use tokio::io::AsyncWrite;
 
 use crate::error::{
-    self, ConvertSqlValueSnafu, DataFusionSnafu, InternalSnafu, NotSupportedSnafu, Result,
-    TimestampOverflowSnafu,
+    self, ConvertSqlValueSnafu, DataFusionSnafu, InternalSnafu, MysqlValueConversionSnafu,
+    NotSupportedSnafu, Result, TimestampOverflowSnafu,
 };
 use crate::metrics::*;
 
@@ -226,6 +230,49 @@ impl<'a> ToMysqlValue for PrecisionTimestamp<'a> {
     }
 }
 
+struct PrecisionTime<'a> {
+    formatted: &'a str,
+    duration: Duration,
+}
+
+struct StagedTime {
+    duration: Option<Duration>,
+    formatted: String,
+}
+
+impl StagedTime {
+    fn new() -> Self {
+        Self {
+            duration: None,
+            formatted: String::with_capacity(16),
+        }
+    }
+}
+
+impl<'a> ToMysqlValue for PrecisionTime<'a> {
+    fn to_mysql_text<W: std::io::Write>(&self, w: &mut W) -> io::Result<()> {
+        self.formatted.to_mysql_text(w)
+    }
+
+    fn to_mysql_bin<W: std::io::Write>(&self, w: &mut W, c: &Column) -> io::Result<()> {
+        self.duration.to_mysql_bin(w, c)
+    }
+}
+
+fn time_to_chrono_with_timezone(
+    time: Time,
+    tz: &Timezone,
+    reference_date: NaiveDate,
+) -> Option<NaiveTime> {
+    let naive = time.to_chrono_time()?;
+    let datetime = NaiveDateTime::new(reference_date, naive);
+    let adjusted = match tz {
+        Timezone::Offset(offset) => offset.from_utc_datetime(&datetime).time(),
+        Timezone::Named(tz) => tz.from_utc_datetime(&datetime).time(),
+    };
+    Some(adjusted)
+}
+
 impl MysqlResultWriter {
     async fn write_affected_rows<'a, W: AsyncWrite + Unpin>(
         w: QueryResultWriter<'a, W>,
@@ -263,6 +310,22 @@ impl MysqlResultWriter {
                 (column, StagedTimestamp::new())
             })
             .collect::<Vec<_>>();
+        let mut time_slots = Vec::new();
+        let mut staged_times = Vec::new();
+        for (column_index, column) in record_batch.columns().iter().enumerate() {
+            if matches!(
+                column.data_type(),
+                DataType::Time32(_) | DataType::Time64(_)
+            ) {
+                if time_slots.is_empty() {
+                    time_slots.resize(record_batch.num_columns(), None);
+                }
+                time_slots[column_index] = Some(staged_times.len());
+                staged_times.push((column, StagedTime::new()));
+            }
+        }
+        let time_context =
+            (!staged_times.is_empty()).then(|| (Utc::now().date_naive(), query_context.timezone()));
         for i in 0..record_batch.num_rows() {
             for (column, staged_timestamp) in &mut staged_timestamps {
                 let column = *column;
@@ -306,6 +369,46 @@ impl MysqlResultWriter {
                         .build()
                     })?;
                     staged_timestamp.datetime = Some(datetime);
+                }
+            }
+
+            if let Some((reference_date, ref timezone)) = time_context {
+                for (column, staged_time) in &mut staged_times {
+                    let column = *column;
+                    staged_time.duration = None;
+                    staged_time.formatted.clear();
+                    if !column.is_null(i) {
+                        let time = datatypes::arrow_array::time_array_value(column, i);
+                        let naive_time = time_to_chrono_with_timezone(
+                            time,
+                            timezone,
+                            reference_date,
+                        )
+                        .with_context(|| MysqlValueConversionSnafu {
+                            err_msg: format!(
+                                "time {} with unit {} is outside valid range 00:00:00..24:00:00",
+                                time.value(),
+                                time.unit(),
+                            ),
+                        })?;
+                        // MySQL temporal types support at most microsecond precision.
+                        let truncated = naive_time.trunc_subsecs(6);
+                        write!(
+                            &mut staged_time.formatted,
+                            "{}",
+                            truncated.format("%H:%M:%S%.f")
+                        )
+                        .map_err(|_| {
+                            InternalSnafu {
+                                err_msg: "time formatting failed",
+                            }
+                            .build()
+                        })?;
+                        staged_time.duration = Some(Duration::new(
+                            u64::from(truncated.num_seconds_from_midnight()),
+                            truncated.nanosecond(),
+                        ));
+                    }
                 }
             }
 
@@ -430,9 +533,26 @@ impl MysqlResultWriter {
                         row_writer.write_col(v.to_string())?;
                     }
                     DataType::Time32(_) | DataType::Time64(_) => {
-                        let time = datatypes::arrow_array::time_array_value(column, i);
-                        let v = time.to_timezone_aware_string(Some(&query_context.timezone()));
-                        row_writer.write_col(v)?;
+                        let slot = time_slots
+                            .get(j)
+                            .with_context(|| InternalSnafu {
+                                err_msg: "time column index is invalid",
+                            })?
+                            .as_ref()
+                            .with_context(|| InternalSnafu {
+                                err_msg: "time column has no staging slot",
+                            })?;
+                        let (_, staged_time) =
+                            staged_times.get(*slot).with_context(|| InternalSnafu {
+                                err_msg: "time staging slot is missing",
+                            })?;
+                        let duration = staged_time.duration.with_context(|| InternalSnafu {
+                            err_msg: "time staging value is missing",
+                        })?;
+                        row_writer.write_col(PrecisionTime {
+                            formatted: staged_time.formatted.as_str(),
+                            duration,
+                        })?;
                     }
                     DataType::Decimal128(precision, scale) => {
                         let array = column.as_primitive::<Decimal128Type>();

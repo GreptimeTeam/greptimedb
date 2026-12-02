@@ -34,8 +34,8 @@ use datatypes::prelude::{ConcreteDataType, VectorRef};
 use datatypes::schema::{ColumnSchema, Schema};
 use datatypes::value::Value;
 use datatypes::vectors::{
-    Int32Vector, TimeNanosecondVector, TimestampMicrosecondVector, TimestampNanosecondVector,
-    TimestampSecondVector,
+    Int32Vector, TimeMicrosecondVector, TimeMillisecondVector, TimeNanosecondVector,
+    TimeSecondVector, TimestampMicrosecondVector, TimestampNanosecondVector, TimestampSecondVector,
 };
 use mysql_async::prelude::*;
 use mysql_async::{Conn, Row, SslOpts};
@@ -1183,16 +1183,292 @@ async fn test_mysql_binary_protocol_time_param() -> Result<()> {
         .await
         .unwrap();
 
-    // Selects `n` because binary-protocol TIME result columns are encoded as text.
     let stmt = connection
-        .prep("SELECT n FROM times WHERE t = ?")
+        .prep("SELECT t, n FROM times WHERE t = ?")
         .await
         .unwrap();
-    let rows: Vec<Row> = connection
-        .exec(stmt, vec![mysql_async::Value::Time(false, 0, 1, 0, 0, 0)])
-        .await
-        .unwrap();
+    let rows: Vec<Row> = tokio::time::timeout(
+        Duration::from_secs(5),
+        connection.exec(stmt, vec![mysql_async::Value::Time(false, 0, 1, 0, 0, 0)]),
+    )
+    .await
+    .expect("binary TIME result timed out")
+    .unwrap();
     assert_eq!(rows.len(), 1);
+    assert_eq!(
+        Some(&mysql_async::Value::Time(false, 0, 1, 0, 0, 0)),
+        rows[0].as_ref(0)
+    );
+    assert_eq!(Some(&mysql_async::Value::Int(1)), rows[0].as_ref(1));
+
+    server.shutdown().await.unwrap();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_mysql_time_result_text_and_binary_protocol() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![
+        ColumnSchema::new("t_s", ConcreteDataType::time_second_datatype(), true),
+        ColumnSchema::new("t_ms", ConcreteDataType::time_millisecond_datatype(), true),
+        ColumnSchema::new("t_us", ConcreteDataType::time_microsecond_datatype(), true),
+        ColumnSchema::new("t_ns", ConcreteDataType::time_nanosecond_datatype(), true),
+    ]));
+    let columns: Vec<VectorRef> = vec![
+        Arc::new(TimeSecondVector::from(vec![
+            Some(0),
+            Some(3_723),
+            Some(86_399),
+            None,
+            Some(3_600),
+        ])),
+        Arc::new(TimeMillisecondVector::from(vec![
+            Some(0),
+            Some(3_723_456),
+            Some(86_399_999),
+            Some(1),
+            None,
+        ])),
+        Arc::new(TimeMicrosecondVector::from(vec![
+            Some(0),
+            Some(3_723_456_789),
+            Some(86_399_999_999),
+            Some(1),
+            None,
+        ])),
+        Arc::new(TimeNanosecondVector::from(vec![
+            Some(0),
+            Some(3_723_456_789_123),
+            Some(86_399_999_999_999),
+            Some(999),
+            Some(1_000),
+        ])),
+    ];
+    let table = MemTable::table("all_times", RecordBatch::new(schema, columns).unwrap());
+    let query = "SELECT t_s, t_ms, t_us, t_ns FROM all_times".to_string();
+
+    let (text_result, health_check) = query_mysql_text_protocol(table.clone(), query.clone()).await;
+    let text_rows = text_result.unwrap();
+    let expected_text = [
+        [
+            Some("00:00:00"),
+            Some("00:00:00"),
+            Some("00:00:00"),
+            Some("00:00:00"),
+        ],
+        [
+            Some("01:02:03"),
+            Some("01:02:03.456"),
+            Some("01:02:03.456789"),
+            Some("01:02:03.456789"),
+        ],
+        [
+            Some("23:59:59"),
+            Some("23:59:59.999"),
+            Some("23:59:59.999999"),
+            Some("23:59:59.999999"),
+        ],
+        [
+            None,
+            Some("00:00:00.001"),
+            Some("00:00:00.000001"),
+            Some("00:00:00"),
+        ],
+        [Some("01:00:00"), None, None, Some("00:00:00.000001")],
+    ];
+    assert_eq!(expected_text.len(), text_rows.len());
+    for (row, expected) in text_rows.iter().zip(expected_text) {
+        let expected_vals = expected
+            .into_iter()
+            .map(|v| v.map_or(Value::Null, |s| Value::from(s.as_bytes().to_vec())))
+            .collect::<Vec<_>>();
+        assert_eq!(expected_vals, row.values);
+    }
+    assert_eq!(Some(1), health_check.unwrap());
+
+    let (binary_result, health_check) = tokio::time::timeout(
+        Duration::from_secs(5),
+        query_mysql_binary_protocol(table, query),
+    )
+    .await
+    .expect("binary TIME query timed out");
+    let binary_rows = binary_result.unwrap();
+    let expected_binary = [
+        [
+            mysql_async::Value::Time(false, 0, 0, 0, 0, 0),
+            mysql_async::Value::Time(false, 0, 0, 0, 0, 0),
+            mysql_async::Value::Time(false, 0, 0, 0, 0, 0),
+            mysql_async::Value::Time(false, 0, 0, 0, 0, 0),
+        ],
+        [
+            mysql_async::Value::Time(false, 0, 1, 2, 3, 0),
+            mysql_async::Value::Time(false, 0, 1, 2, 3, 456_000),
+            mysql_async::Value::Time(false, 0, 1, 2, 3, 456_789),
+            mysql_async::Value::Time(false, 0, 1, 2, 3, 456_789),
+        ],
+        [
+            mysql_async::Value::Time(false, 0, 23, 59, 59, 0),
+            mysql_async::Value::Time(false, 0, 23, 59, 59, 999_000),
+            mysql_async::Value::Time(false, 0, 23, 59, 59, 999_999),
+            mysql_async::Value::Time(false, 0, 23, 59, 59, 999_999),
+        ],
+        [
+            mysql_async::Value::NULL,
+            mysql_async::Value::Time(false, 0, 0, 0, 0, 1_000),
+            mysql_async::Value::Time(false, 0, 0, 0, 0, 1),
+            mysql_async::Value::Time(false, 0, 0, 0, 0, 0),
+        ],
+        [
+            mysql_async::Value::Time(false, 0, 1, 0, 0, 0),
+            mysql_async::Value::NULL,
+            mysql_async::Value::NULL,
+            mysql_async::Value::Time(false, 0, 0, 0, 0, 1),
+        ],
+    ];
+    assert_eq!(expected_binary.len(), binary_rows.len());
+    for (row, expected) in binary_rows.iter().zip(expected_binary) {
+        for (col, expected_val) in expected.iter().enumerate() {
+            assert_eq!(Some(expected_val), row.as_ref(col));
+        }
+    }
+    assert_eq!(Some(1), health_check.unwrap());
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_mysql_time_session_timezone_text_and_binary() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![ColumnSchema::new(
+        "t",
+        ConcreteDataType::time_millisecond_datatype(),
+        true,
+    )]));
+    let columns: Vec<VectorRef> = vec![Arc::new(TimeMillisecondVector::from(vec![
+        Some(0),
+        Some(3_600_123),
+        Some(16 * 3_600_000),
+        Some(23 * 3_600_000),
+        None,
+    ]))];
+    let table = MemTable::table("tz_times", RecordBatch::new(schema, columns).unwrap());
+    let query_handler = Arc::new(SessionTimezoneQueryHandler {
+        inner: create_testing_sql_query_handler(table),
+    });
+    let mut server =
+        create_mysql_server_with_query_handler(query_handler, Default::default(), None)?;
+    server
+        .start("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+        .await
+        .unwrap();
+    let port = server.bind_addr().unwrap().port();
+    let mut connection = create_connection_default_db_name(port, false)
+        .await
+        .unwrap();
+    connection
+        .query_drop("SET time_zone = '+08:00'")
+        .await
+        .unwrap();
+
+    let text_rows = connection
+        .query_iter("SELECT t FROM tz_times")
+        .await
+        .unwrap()
+        .collect::<MysqlTextRow>()
+        .await
+        .unwrap();
+    let expected_text = [
+        Some("08:00:00"),
+        Some("09:00:00.123"),
+        Some("00:00:00"),
+        Some("07:00:00"),
+        None,
+    ];
+    assert_eq!(expected_text.len(), text_rows.len());
+    for (row, expected) in text_rows.iter().zip(expected_text) {
+        assert_eq!(
+            vec![expected.map_or(Value::Null, |s| Value::from(s.as_bytes().to_vec()))],
+            row.values
+        );
+    }
+
+    let stmt = connection.prep("SELECT t FROM tz_times").await.unwrap();
+    let binary_rows: Vec<Row> =
+        tokio::time::timeout(Duration::from_secs(5), connection.exec(stmt, ()))
+            .await
+            .expect("binary timezone TIME query timed out")
+            .unwrap();
+    let expected_binary = [
+        mysql_async::Value::Time(false, 0, 8, 0, 0, 0),
+        mysql_async::Value::Time(false, 0, 9, 0, 0, 123_000),
+        mysql_async::Value::Time(false, 0, 0, 0, 0, 0),
+        mysql_async::Value::Time(false, 0, 7, 0, 0, 0),
+        mysql_async::Value::NULL,
+    ];
+    assert_eq!(expected_binary.len(), binary_rows.len());
+    for (row, expected) in binary_rows.iter().zip(expected_binary) {
+        assert_eq!(Some(&expected), row.as_ref(0));
+    }
+    assert_eq!(Some(1u8), connection.query_first("SELECT 1").await.unwrap());
+
+    server.shutdown().await.unwrap();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_mysql_out_of_range_time_fails_closed() -> Result<()> {
+    let cases: [(&str, ConcreteDataType, VectorRef); 3] = [
+        (
+            "negative_time",
+            ConcreteDataType::time_second_datatype(),
+            Arc::new(TimeSecondVector::from(vec![Some(-1)])),
+        ),
+        (
+            "overflow_time_second",
+            ConcreteDataType::time_second_datatype(),
+            Arc::new(TimeSecondVector::from(vec![Some(86_400)])),
+        ),
+        (
+            "overflow_time_nanosecond",
+            ConcreteDataType::time_nanosecond_datatype(),
+            Arc::new(TimeNanosecondVector::from(vec![Some(i64::MAX)])),
+        ),
+    ];
+
+    for (table_name, data_type, time_col) in cases {
+        let schema = Arc::new(Schema::new(vec![
+            ColumnSchema::new("id", ConcreteDataType::int32_datatype(), false),
+            ColumnSchema::new("t", data_type, true),
+        ]));
+        let batch = RecordBatch::new(
+            schema,
+            vec![
+                Arc::new(Int32Vector::from_values([7])) as VectorRef,
+                time_col,
+            ],
+        )
+        .unwrap();
+        let table = MemTable::table(table_name, batch);
+        let query = format!("SELECT id, t FROM {table_name}");
+
+        let (text_result, text_health) =
+            query_mysql_text_protocol(table.clone(), query.clone()).await;
+        match text_result {
+            Err(mysql_async::Error::Server(error)) => assert_eq!(1210, error.code, "{error}"),
+            other => panic!("expected MySQL server error for {table_name} text, got {other:?}"),
+        }
+        assert_eq!(Some(1), text_health.unwrap());
+
+        let (binary_result, binary_health) = tokio::time::timeout(
+            Duration::from_secs(5),
+            query_mysql_binary_protocol(table, query),
+        )
+        .await
+        .expect("binary out-of-range TIME query timed out");
+        match binary_result {
+            Err(mysql_async::Error::Server(error)) => assert_eq!(1210, error.code, "{error}"),
+            other => panic!("expected MySQL server error for {table_name} binary, got {other:?}"),
+        }
+        assert_eq!(Some(1), binary_health.unwrap());
+    }
 
     Ok(())
 }
