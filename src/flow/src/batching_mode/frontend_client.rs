@@ -951,6 +951,7 @@ mod tests {
                         region_id: 42,
                         partition_expr: None,
                         watermark: Some(99),
+                        visible_foreign_file_creators: Some(vec![7]),
                     }],
                     ..Default::default()
                 },
@@ -992,6 +993,7 @@ mod tests {
                         region_id: 42,
                         partition_expr: None,
                         watermark: Some(99),
+                        visible_foreign_file_creators: Some(vec![7]),
                     }],
                     ..Default::default()
                 },
