@@ -14,7 +14,7 @@
 
 use std::fmt::Display;
 
-use chrono::{FixedOffset, TimeZone};
+use chrono::{DateTime, Datelike, FixedOffset, Offset, TimeZone, Utc};
 use chrono_tz::{OffsetComponents, Tz};
 use once_cell::sync::OnceCell;
 use snafu::{OptionExt, ResultExt};
@@ -137,6 +137,31 @@ impl Timezone {
             }
         }
     }
+
+    /// Returns the zone's standard (non-DST) offset in seconds for the year of `at`.
+    ///
+    /// Uses the smaller of the January and July offsets because tzdata marks Irish winter
+    /// time as negative DST, so the base offset is wrong for Europe/Dublin.
+    pub fn standard_offset_at(&self, at: DateTime<Utc>) -> i64 {
+        match self {
+            Self::Offset(offset) => offset.local_minus_utc().into(),
+            Self::Named(tz) => {
+                let offset_at = |moment: DateTime<Utc>| {
+                    i64::from(
+                        tz.offset_from_utc_datetime(&moment.naive_utc())
+                            .fix()
+                            .local_minus_utc(),
+                    )
+                };
+                [1, 7]
+                    .into_iter()
+                    .filter_map(|month| Utc.with_ymd_and_hms(at.year(), month, 1, 0, 0, 0).single())
+                    .map(offset_at)
+                    .min()
+                    .unwrap_or_else(|| offset_at(at))
+            }
+        }
+    }
 }
 
 impl Display for Timezone {
@@ -157,6 +182,36 @@ pub fn system_timezone_name() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_standard_offset_at() {
+        let winter = Utc.with_ymd_and_hms(2026, 1, 15, 0, 0, 0).unwrap();
+        let summer = Utc.with_ymd_and_hms(2026, 7, 15, 0, 0, 0).unwrap();
+        let cases = [
+            ("Europe/London", 0),
+            ("Europe/Dublin", 0),
+            ("Europe/Lisbon", 0),
+            ("Asia/Singapore", 8 * 3600),
+            ("Asia/Kathmandu", 5 * 3600 + 45 * 60),
+            ("Asia/Shanghai", 8 * 3600),
+            ("America/New_York", -5 * 3600),
+            ("Australia/Sydney", 10 * 3600),
+            ("+05:30", 5 * 3600 + 30 * 60),
+        ];
+        for (zone, expected) in cases {
+            let timezone = Timezone::from_tz_string(zone).unwrap();
+            assert_eq!(
+                expected,
+                timezone.standard_offset_at(winter),
+                "{zone} winter"
+            );
+            assert_eq!(
+                expected,
+                timezone.standard_offset_at(summer),
+                "{zone} summer"
+            );
+        }
+    }
 
     #[test]
     fn test_local_minus_utc() {

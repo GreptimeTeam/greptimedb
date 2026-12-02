@@ -260,9 +260,14 @@ fn parse_align_to(
                 .map(|dt| dt.timestamp_millis())
                 .unwrap_or_else(|| Timestamp::current_millis().value()));
         }
-        // default align to unix epoch 0 (timezone aware): 1970-01-01T00:00:00 in the session
-        // timezone, which is `-local_minus_utc` in UTC.
-        "" => return Ok(timezone.map(|tz| -tz.local_minus_utc() * 1000).unwrap_or(0)),
+        // default align to local midnight in the session timezone
+        "" => {
+            let Some(timezone) = timezone else {
+                return Ok(0);
+            };
+            let now = scheduled_time.unwrap_or_else(Utc::now);
+            return Ok(-timezone.standard_offset_at(now) * 1000);
+        }
         _ => (),
     }
 
@@ -1787,7 +1792,7 @@ mod test {
         // test default
         let args = vec!["".lit()];
         assert_eq!(0, parse_align_to(&args, 0, None, None).unwrap());
-        // test default with timezone: local midnight of 1970-01-01 in the session timezone
+        // test default with timezone: local midnight in the session timezone
         let args = vec!["".lit()];
         assert_eq!(
             36000 * 1000,
@@ -1806,6 +1811,17 @@ mod test {
                 0,
                 Some(&Timezone::from_tz_string("Asia/Shanghai").unwrap()),
                 None
+            )
+            .unwrap()
+        );
+        // Singapore was +07:30 in 1970
+        assert_eq!(
+            -28800 * 1000,
+            parse_align_to(
+                &args,
+                0,
+                Some(&Timezone::from_tz_string("Asia/Singapore").unwrap()),
+                Some(scheduled_time)
             )
             .unwrap()
         );
