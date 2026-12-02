@@ -140,8 +140,9 @@ impl Timezone {
 
     /// Returns the zone's standard (non-DST) offset in seconds for the year of `at`.
     ///
-    /// Uses the smaller of the January and July offsets because tzdata marks Irish winter
-    /// time as negative DST, so the base offset is wrong for Europe/Dublin.
+    /// Takes the smallest offset in effect on at least three month starts, rather than tzdata's
+    /// base offset: tzdata marks Irish winter time as negative DST, and short shifts such as
+    /// Morocco's Ramadan time must not count as standard time.
     pub fn standard_offset_at(&self, at: DateTime<Utc>) -> i64 {
         match self {
             Self::Offset(offset) => offset.local_minus_utc().into(),
@@ -153,11 +154,15 @@ impl Timezone {
                             .local_minus_utc(),
                     )
                 };
-                [1, 7]
-                    .into_iter()
+                let offsets: Vec<i64> = (1..=12)
                     .filter_map(|month| Utc.with_ymd_and_hms(at.year(), month, 1, 0, 0, 0).single())
                     .map(offset_at)
+                    .collect();
+                offsets
+                    .iter()
+                    .filter(|offset| offsets.iter().filter(|other| other == offset).count() >= 3)
                     .min()
+                    .copied()
                     .unwrap_or_else(|| offset_at(at))
             }
         }
@@ -196,6 +201,9 @@ mod tests {
             ("Asia/Shanghai", 8 * 3600),
             ("America/New_York", -5 * 3600),
             ("Australia/Sydney", 10 * 3600),
+            ("Australia/Lord_Howe", 10 * 3600 + 30 * 60),
+            ("America/Santiago", -4 * 3600),
+            ("Africa/Casablanca", 3600),
             ("+05:30", 5 * 3600 + 30 * 60),
         ];
         for (zone, expected) in cases {
@@ -211,6 +219,14 @@ mod tests {
                 "{zone} summer"
             );
         }
+        // Ramadan time covers January 1 in Morocco
+        let ramadan = Utc.with_ymd_and_hms(2031, 1, 1, 0, 0, 0).unwrap();
+        assert_eq!(
+            3600,
+            Timezone::from_tz_string("Africa/Casablanca")
+                .unwrap()
+                .standard_offset_at(ramadan)
+        );
     }
 
     #[test]
