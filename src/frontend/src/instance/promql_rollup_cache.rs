@@ -587,11 +587,49 @@ fn split_window(
     parts
         .into_iter()
         .map(|batches| {
+            let batches = match own_batch(&schema, batches)? {
+                Some(batch) => vec![batch],
+                None => Vec::new(),
+            };
             RecordBatches::try_new(schema.clone(), batches)
                 .map_err(BoxedError::new)
                 .context(ExecuteQuerySnafu)
         })
         .collect()
+}
+
+/// The rows of one chunk as a batch of its own, or [`None`] when it holds no rows.
+///
+/// A slice shares the buffers of the batch it was cut from, and `buffer_memory_size` reports
+/// those buffers whole: a chunk cut from a window's batch would be charged the whole batch,
+/// and the batch would stay alive as long as any chunk holds a slice of it. Concatenating
+/// copies exactly the rows the chunk holds, so its weight is its own size and evicting it
+/// frees what it was charged.
+fn own_batch(
+    schema: &SchemaRef,
+    batches: Vec<RecordBatch>,
+) -> server_error::Result<Option<RecordBatch>> {
+    if batches.is_empty() {
+        return Ok(None);
+    }
+    // `concat` answers a lone input with a slice of itself, so the empty batch is what makes
+    // a chunk cut from a single batch take the copying path.
+    let empty = RecordBatch::new_empty(schema.clone());
+    let owned = datatypes::arrow::compute::concat_batches(
+        schema.arrow_schema(),
+        std::iter::once(empty.df_record_batch())
+            .chain(batches.iter().map(|batch| batch.df_record_batch())),
+    )
+    .map_err(|error| {
+        UnexpectedResultSnafu {
+            reason: format!("a chunk's rows cannot be copied into a batch of their own: {error}"),
+        }
+        .build()
+    })?;
+    Ok(Some(RecordBatch::from_df_record_batch(
+        schema.clone(),
+        owned,
+    )))
 }
 
 /// `count` rows of `batch`, starting at `first`.
