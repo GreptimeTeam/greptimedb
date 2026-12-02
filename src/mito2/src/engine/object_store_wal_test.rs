@@ -2429,13 +2429,17 @@ async fn test_end_of_staging_conflict_reloads_region() {
 }
 
 /// A downgrade's flush of a region whose manifest is published conditionally writes the memtable
-/// only if it holds rows that are not in the WAL, and the region reports its last entry once the
-/// WAL holds it.
+/// only if it holds rows that are not in the WAL, also once its options skip the WAL, and the
+/// region reports its last entry once the WAL holds it.
 #[rstest]
-#[case::logged(false)]
-#[case::skip_wal(true)]
+#[case::logged(false, false)]
+#[case::skip_wal(true, false)]
+#[case::logged_then_skip_wal_option(false, true)]
 #[tokio::test]
-async fn test_downgrade_flushes_only_with_skip_wal_rows(#[case] skip_wal: bool) {
+async fn test_downgrade_flushes_only_with_skip_wal_rows(
+    #[case] skip_wal: bool,
+    #[case] skip_wal_option: bool,
+) {
     let mut env = TestEnv::with_prefix("downgrade-flushes-skip-wal-rows").await;
     let (engine, log_store) = env
         .create_engine_with_object_store_wal(MitoConfig::default(), &held_wal_config())
@@ -2455,6 +2459,12 @@ async fn test_downgrade_flushes_only_with_skip_wal_rows(#[case] skip_wal: bool) 
         .handle_request(region_id, RegionRequest::Put(put))
         .await
         .unwrap();
+    if skip_wal_option {
+        engine
+            .handle_request(region_id, set_skip_wal_request(true))
+            .await
+            .unwrap();
+    }
     assert_eq!(skip_wal, engine.has_skip_wal_writes(region_id));
 
     engine
@@ -2558,39 +2568,38 @@ async fn test_follower_change_fails_if_its_last_entry_cannot_become_durable() {
     assert_eq!(Some(RegionRole::Follower), engine.role(region_id));
 }
 
-/// A handover of a region whose options skip the WAL records no tail of its source, so the rows
-/// the region logged before the option changed count as skip-WAL rows, which the downgrade
-/// flushes.
+/// Rows written while the region's options skip the WAL stay rows a takeover cannot recover, also
+/// after the option is turned off again and rows are logged, so a source demoted without a flush
+/// reports them.
+#[rstest]
+#[case::still_skipping(false)]
+#[case::skipping_again_logged(true)]
 #[tokio::test]
-async fn test_downgrade_flushes_logged_rows_once_the_region_skips_the_wal() {
-    let mut env = TestEnv::with_prefix("downgrade-flushes-skip-wal-option").await;
+async fn test_follower_keeps_reporting_rows_written_without_the_wal(#[case] wal_again: bool) {
+    let mut env = TestEnv::with_prefix("follower-reports-skip-wal-rows").await;
     let (engine, _log_store) = new_engine(&mut env).await;
     let region_id = RegionId::new(1, 1);
-    let (table_dir, schema, _) = create_leased_region_on(&engine, region_id).await;
+    let (_, schema, _) = create_leased_region_on(&engine, region_id).await;
     put_range(&engine, region_id, &schema, 0, 3).await;
     engine
         .handle_request(region_id, set_skip_wal_request(true))
         .await
         .unwrap();
-    let store = env.get_object_store().unwrap();
-    let region_dir = region_dir_from_table_dir(&table_dir, region_id, PathType::Bare);
-    assert_eq!(0, count_ssts(&store, &region_dir).await);
-    assert!(engine.has_skip_wal_writes(region_id));
+    assert!(!engine.has_skip_wal_writes(region_id));
+    put_range(&engine, region_id, &schema, 3, 6).await;
+    if wal_again {
+        engine
+            .handle_request(region_id, set_skip_wal_request(false))
+            .await
+            .unwrap();
+        put_range(&engine, region_id, &schema, 6, 9).await;
+    }
 
     engine
-        .set_region_role_state_gracefully(region_id, SettableRegionRoleState::DowngradingLeader)
+        .set_region_role_state_gracefully(region_id, SettableRegionRoleState::Follower)
         .await
         .unwrap();
-    let flush = RegionFlushRequest {
-        reason: Some(RegionFlushReason::Downgrading),
-        ..Default::default()
-    };
-    engine
-        .handle_request(region_id, RegionRequest::Flush(flush))
-        .await
-        .unwrap();
-    assert_eq!(1, count_ssts(&store, &region_dir).await);
-    assert!(!engine.has_skip_wal_writes(region_id));
+    assert!(engine.has_skip_wal_writes(region_id));
 }
 
 /// A change to Follower whose reply nobody waits for any more stops waiting for its last entry to

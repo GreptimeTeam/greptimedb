@@ -486,20 +486,11 @@ impl MitoRegion {
     }
 
     /// Returns whether a downgrade has to flush the region. The next leader of a region whose
-    /// manifest is published conditionally recovers its unflushed entries from this node's WAL
-    /// once a handover records them as a pending tail, but not the rows that
-    /// [`has_skip_wal_writes`](Self::has_skip_wal_writes) reports.
+    /// manifest is published conditionally recovers the rows logged in this node's WAL from the
+    /// tail a handover or takeover records, but not the rows written without the WAL.
     pub(crate) fn downgrade_needs_flush(&self) -> bool {
-        !self.manifest_ctx.is_conditional_publication() || self.has_skip_wal_writes()
-    }
-
-    /// Returns whether the region may hold rows the next leader cannot recover from the WAL:
-    /// rows written with `skip_wal`, or any row while the region skips the WAL, whose handover
-    /// records no tail of this node.
-    pub(crate) fn has_skip_wal_writes(&self) -> bool {
-        let version = self.version();
-        version.memtables.has_skip_wal_writes()
-            || (self.skip_wal() && !version.memtables.is_empty())
+        !self.manifest_ctx.is_conditional_publication()
+            || self.version().memtables.has_skip_wal_writes()
     }
 
     /// Returns whether the region is in a staging session: staging, ending staging, or in a

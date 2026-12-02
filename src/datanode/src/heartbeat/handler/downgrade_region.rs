@@ -671,9 +671,10 @@ mod tests {
         assert!(reply.has_skip_wal_writes);
     }
 
-    /// A downgrade reports the rows the region still holds after it that no other node can recover
-    /// from the WAL: a follower cannot flush its skip-WAL rows, or its logged rows once its options
-    /// skip the WAL, while a writable leader flushes them and reports none.
+    /// A downgrade reports the skip-WAL rows the region still holds after it: a follower cannot
+    /// flush them, while a writable leader flushes them and reports none. Logged rows are not
+    /// reported, also once the region's options skip the WAL, since the next leader recovers them
+    /// from the WAL.
     #[tokio::test]
     async fn test_downgrade_reports_skip_wal_writes_left_after_it() {
         let mut region_server = mock_region_server();
@@ -686,8 +687,7 @@ mod tests {
             (Some(false), false, false, false),
             (Some(true), false, false, true),
             (Some(true), true, false, false),
-            (Some(false), false, true, true),
-            (None, false, true, false),
+            (Some(false), false, true, false),
         ];
         for (number, (rows, leader, skip_wal_option, _)) in (1..).zip(regions) {
             let region_id = RegionId::new(1024, number);
