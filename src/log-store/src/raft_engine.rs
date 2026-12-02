@@ -159,6 +159,38 @@ mod wire_compat_tests {
         assert_eq!(EntryImpl::decode(expected.as_slice()).unwrap(), max);
     }
 
+    /// The decoder stays permissive for valid but non-canonical input: fields in any
+    /// order, explicit proto3 defaults, and unknown fields (skipped by wire type) all
+    /// decode, so entries written by a different conforming encoder remain readable.
+    #[test]
+    fn entry_impl_decoder_accepts_non_canonical_encodings() {
+        // Field 2 before field 1.
+        let reordered = EntryImpl::decode(hex("1005082a").as_slice()).unwrap();
+        assert_eq!(
+            reordered,
+            EntryImpl {
+                id: 42,
+                namespace_id: 5,
+                data: vec![]
+            }
+        );
+
+        // Explicit zero values for every field.
+        let explicit_defaults = EntryImpl::decode(hex("080010001a00").as_slice()).unwrap();
+        assert_eq!(explicit_defaults, EntryImpl::default());
+
+        // An unknown field (tag 2047, varint) before the known ones.
+        let with_unknown = EntryImpl::decode(hex("f87f01087b1001").as_slice()).unwrap();
+        assert_eq!(
+            with_unknown,
+            EntryImpl {
+                id: 123,
+                namespace_id: 1,
+                data: vec![]
+            }
+        );
+    }
+
     #[test]
     fn namespace_and_state_encoding_match_rust_protobuf() {
         let zero = NamespaceImpl::default();
