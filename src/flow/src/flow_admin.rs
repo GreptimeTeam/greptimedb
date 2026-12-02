@@ -25,8 +25,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use session::context::QueryContextRef;
-
 use crate::Result;
 use crate::error::{UnexpectedSnafu, UnsupportedSnafu};
 
@@ -47,14 +45,6 @@ pub struct FlowAdminRequest<'a> {
     pub flow: &'a str,
     /// The arguments of the function, decoded by the route and not interpreted by it.
     pub args: &'a [AdminArg],
-    /// The query context the request carried, if it carried one.
-    ///
-    /// This says nothing beyond that: it does not report where the request came
-    /// from, who sent it, or whether that caller was authenticated, and the route
-    /// neither authenticates nor authorizes. A request that carried no context is
-    /// passed on as `None`, unchanged. Any authorization a function needs is the
-    /// function's own decision.
-    pub ctx: Option<&'a QueryContextRef>,
 }
 
 /// One flow-admin function a deployment serves.
@@ -192,7 +182,6 @@ mod tests {
                     catalog: "greptime",
                     flow: "demo",
                     args: &[],
-                    ctx: None,
                 },
             )
             .await
@@ -223,7 +212,6 @@ mod tests {
                     catalog: "greptime",
                     flow: "demo",
                     args: &args,
-                    ctx: None,
                 },
             )
             .await

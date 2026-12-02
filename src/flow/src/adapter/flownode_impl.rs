@@ -942,11 +942,9 @@ impl common_meta::node_manager::Flownode for FlowDualEngine {
                 };
                 // The one flow-admin route: the registry this deployment installed
                 // decides which functions exist and who answers them, so a new admin
-                // function needs no change here. The forwarded context is passed
-                // through unchanged; it says nothing about who sent the request, and
-                // nothing on this path authenticates or authorizes it.
+                // function needs no change here. Nothing on this path authenticates or
+                // authorizes the caller; the listener is internal to the cluster.
                 let args = decode_admin_args(args);
-                let caller_ctx = query_ctx.map(Arc::new);
                 let result = serve_flow_admin(
                     &self.flow_metadata_manager,
                     &self.plugins,
@@ -956,7 +954,6 @@ impl common_meta::node_manager::Flownode for FlowDualEngine {
                         catalog: &catalog,
                         flow: &flow,
                         args: &args,
-                        ctx: caller_ctx.as_ref(),
                     },
                 )
                 .await
@@ -1222,7 +1219,6 @@ mod tests {
                 catalog: "greptime",
                 flow: "demo",
                 args: &[],
-                ctx: None,
             },
         )
         .await
@@ -1287,7 +1283,6 @@ mod tests {
             catalog: "greptime",
             flow: "demo",
             args: &[],
-            ctx: None,
         }
     }
 
