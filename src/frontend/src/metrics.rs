@@ -16,7 +16,6 @@ use common_frontend::metrics::{CACHE_HIT, CACHE_MISS};
 use lazy_static::lazy_static;
 use prometheus::*;
 
-/// The `outcome` label values of [`PROMQL_ROLLUP_CACHE_LOOKUPS`].
 const ROLLUP_CACHE_LOOKUP_OUTCOMES: [&str; 2] = ["hit", "miss"];
 /// The `reason` label values of [`PROMQL_ROLLUP_CACHE_MISSES`].
 ///
@@ -24,7 +23,6 @@ const ROLLUP_CACHE_LOOKUP_OUTCOMES: [&str; 2] = ["hit", "miss"];
 /// absence: the cache drops it on its own clock and keeps no second reason to report
 /// the expiry.
 const ROLLUP_CACHE_MISS_REASONS: [&str; 1] = ["not_found"];
-/// The `result` label values of [`PROMQL_ROLLUP_CACHE_FILLS`].
 const ROLLUP_CACHE_FILL_RESULTS: [&str; 2] = ["stored", "too_large"];
 /// The `reason` label values of [`PROMQL_ROLLUP_CACHE_BYPASSES`].
 ///
@@ -221,7 +219,6 @@ mod tests {
 
     use super::*;
 
-    /// The scraped family `name`.
     fn family<'a>(families: &'a [MetricFamily], name: &str) -> &'a MetricFamily {
         families
             .iter()
@@ -229,7 +226,6 @@ mod tests {
             .unwrap_or_else(|| panic!("{name} is not registered"))
     }
 
-    /// The values of `label` in `family`, sorted.
     fn label_values(family: &MetricFamily, label: &str) -> Vec<String> {
         let name = family.name();
         let mut values = family
@@ -249,7 +245,6 @@ mod tests {
         values
     }
 
-    /// The sorted strings of `values`.
     fn sorted(values: &[&str]) -> Vec<String> {
         let mut values = values
             .iter()

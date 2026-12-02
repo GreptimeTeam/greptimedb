@@ -594,8 +594,6 @@ where
     for (key, payload) in keys.iter().zip(payloads) {
         count_fill(cache.insert(key, Arc::new(payload), annotations.clone()));
     }
-    // The gauges report what the cache holds once this fill settled: no lookup counts
-    // anything of the sort.
     record_resident_usage(cache);
     Ok(Some(annotations))
 }
@@ -863,27 +861,18 @@ impl MergedRows {
     }
 }
 
-/// Counts one chunk lookup, by the `outcome` label of
-/// [`PROMQL_ROLLUP_CACHE_LOOKUPS`].
 fn count_lookup(outcome: &str) {
     PROMQL_ROLLUP_CACHE_LOOKUPS
         .with_label_values(&[outcome])
         .inc();
 }
 
-/// Counts why a lookup served no chunk, by the `reason` label of
-/// [`PROMQL_ROLLUP_CACHE_MISSES`].
 fn count_miss(reason: &str) {
     PROMQL_ROLLUP_CACHE_MISSES
         .with_label_values(&[reason])
         .inc();
 }
 
-/// Counts what the cache did with the chunk a miss read, by the `result` label of
-/// [`PROMQL_ROLLUP_CACHE_FILLS`].
-///
-/// `stored` wrote the chunk, and `too_large` refused one whose weight a cache weight
-/// cannot express.
 fn count_fill(result: Insert) {
     let result = match result {
         Insert::Stored => "stored",
@@ -892,15 +881,12 @@ fn count_fill(result: Insert) {
     PROMQL_ROLLUP_CACHE_FILLS.with_label_values(&[result]).inc();
 }
 
-/// Counts one whole request the cache refused, by the `reason` label of
-/// [`PROMQL_ROLLUP_CACHE_BYPASSES`].
 fn count_bypass(reason: &str) {
     PROMQL_ROLLUP_CACHE_BYPASSES
         .with_label_values(&[reason])
         .inc();
 }
 
-/// Counts a refusal planning alone decided, under the reason that names it.
 fn count_plan_bypass(reason: BypassReason) {
     match reason {
         BypassReason::NotWindowable => count_bypass("not_windowable"),
@@ -910,16 +896,11 @@ fn count_plan_bypass(reason: BypassReason) {
 }
 
 /// Counts the request that fell back to its original plan after its spans were keyed.
-///
-/// A span whose schema differs from the spans before it says an ALTER landed under the
-/// plan, so the request runs that plan instead.
 fn schema_bypass() -> server_error::Result<RangeOutcome> {
     count_bypass("schema_mismatch");
     Ok(RangeOutcome::Bypassed)
 }
 
-/// The `reason` label of a chunk miss.
-///
 /// An entry that reached its TTL is reported as absent, which is what the cache
 /// observes: moka drops it on its own clock, and no second reason exists for it.
 fn miss_label(reason: MissReason) -> &'static str {
