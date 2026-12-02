@@ -20,10 +20,12 @@ use crate::write_queue::lock;
 /// Estimated fixed overhead charged for the record and its queue bookkeeping.
 const PER_RECORD_OVERHEAD: u64 = 256;
 
-/// Estimated fixed overhead charged for the completion entry, covering its
-/// terminal settlement and the instant at which that settlement was recorded.
-/// The entry holds this charge for as long as it is alive.
-const PER_COMPLETION_OVERHEAD: u64 = 128;
+/// Estimated fixed overhead charged for the completion state that can outlive
+/// a settled record: the `Arc<CompletionEntry>` allocation, which holds the
+/// completion charge, and the shared `Arc<ChargeGuard>` record slot, each with
+/// its `Arc` header. The record-slot allocation is charged here because the
+/// per-record charge is released at settlement. A test pins the layout.
+const PER_COMPLETION_OVERHEAD: u64 = 144;
 
 /// Why a candidate record was not admitted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,3 +245,28 @@ impl fmt::Display for RejectReason {
 }
 
 impl std::error::Error for RejectReason {}
+
+#[cfg(test)]
+mod tests {
+    use std::mem::size_of;
+
+    use crate::write_queue::completion::CompletionEntry;
+
+    use super::{ChargeGuard, PER_COMPLETION_OVERHEAD};
+
+    #[test]
+    fn test_completion_overhead_covers_completion_only_allocations() {
+        // A settled record with a live handle retains the completion entry,
+        // which owns the completion charge guard, and the record-slot guard
+        // shared with the handle. Each allocation has a two-word Arc header.
+        let arc_header = 2 * size_of::<usize>();
+        let entry_allocation = arc_header + size_of::<CompletionEntry>();
+        let record_slot_allocation = arc_header + size_of::<ChargeGuard>();
+        let retained = entry_allocation + record_slot_allocation;
+
+        assert!(
+            retained as u64 <= PER_COMPLETION_OVERHEAD,
+            "completion-only state retains {retained} bytes, charged {PER_COMPLETION_OVERHEAD}",
+        );
+    }
+}

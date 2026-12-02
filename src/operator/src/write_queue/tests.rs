@@ -34,7 +34,7 @@ use super::*;
 /// independent from the production ledger constants so a change to either
 /// side fails the tests instead of moving the expectation with it.
 const TEST_RECORD_OVERHEAD: u64 = 256;
-const TEST_COMPLETION_OVERHEAD: u64 = 128;
+const TEST_COMPLETION_OVERHEAD: u64 = 144;
 const TEST_TABLE_ID: u32 = 1024;
 
 /// Real deadline for the completion wake tests. Settlement is published
@@ -835,6 +835,25 @@ fn test_handle_drop_keeps_entry_charge_until_record_drop() {
 }
 
 #[test]
+fn test_shared_completion_handles_charge_and_release_once() {
+    let ledger = MemoryLedger::new(u64::MAX, 10);
+    let (entry, first, second) = completion_entry_handles(&ledger);
+    // One completion charge for the shared entry and one shared record slot,
+    // which the helper represents with a one-byte reservation.
+    assert_eq!(ledger.retained_bytes(), TEST_COMPLETION_OVERHEAD + 1);
+
+    drop(first);
+    assert_eq!(ledger.retained_bytes(), TEST_COMPLETION_OVERHEAD + 1);
+    drop(second);
+    // The last handle releases the shared record slot; the entry still holds
+    // the completion charge.
+    assert_eq!(ledger.retained_bytes(), TEST_COMPLETION_OVERHEAD);
+    drop(entry);
+    assert_eq!(ledger.retained_bytes(), 0);
+    assert_eq!(ledger.retained_records(), 0);
+}
+
+#[test]
 fn test_settle_releases_charges_with_attached_handle() {
     let ledger = MemoryLedger::new(u64::MAX, 1);
     let admission = Admission::new(ledger.clone());
@@ -1084,8 +1103,8 @@ async fn test_wait_times_out_after_deadline_without_settlement() {
 
 #[test]
 fn test_concurrent_admission_never_overcommits() {
-    // Two records of 100 exclusive bytes: 2 * (100 + 256 + 128).
-    let capacity = 968;
+    // Two records of 100 exclusive bytes fit, and nothing else does.
+    let capacity = 2 * expected_record_bytes(100);
     let ledger = MemoryLedger::new(capacity, 8);
     let admission = Admission::new(ledger.clone());
     let barrier = Arc::new(Barrier::new(8));
