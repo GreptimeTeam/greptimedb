@@ -222,19 +222,22 @@ mod tests {
 
     #[test]
     fn explain_shows_the_remote_template_and_the_local_child() {
-        let explained = broadcast_join()
+        let node = broadcast_join();
+        let explained = node
+            .clone()
             .into_logical_plan()
             .display_indent()
             .to_string();
 
         assert!(
-            explained.starts_with("MaterializeBroadcastJoin [remote_input=[\nInner Join:"),
+            explained.starts_with("MaterializeBroadcastJoin [remote_input=["),
             "{explained}"
         );
         assert!(
-            explained.contains("]]\n  Projection: Int64(1) AS build"),
+            explained.contains(&format!("remote_input=[\n{}\n]]", node.remote_input())),
             "{explained}"
         );
+        assert_eq!(vec![node.build_input()], node.inputs());
     }
 
     #[test]
