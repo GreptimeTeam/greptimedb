@@ -3652,6 +3652,28 @@ async fn native_promql_otlp_delta_histogram_rates_match_legacy() {
         }
     }
 
+    let starts = |text: &str| {
+        let mut starts = text
+            .lines()
+            .filter_map(|line| {
+                // The time column precedes or follows the histogram, depending on the root.
+                let (before, histogram) = line.split_once('{')?;
+                let (histogram, after) = histogram.split_once('}')?;
+                let start = histogram
+                    .split_once("start_timestamp: ")?
+                    .1
+                    .split(',')
+                    .next()?;
+                let time = before
+                    .split(" | ")
+                    .chain(after.split(" | "))
+                    .find(|column| column.starts_with("1970-"))?;
+                Some((time.to_string(), start.to_string()))
+            })
+            .collect::<Vec<_>>();
+        starts.sort();
+        starts
+    };
     // A range selector reports its samples at their stored times, also under `offset` and `@`, so
     // each keeps its stored start: 60s before the sample. The existing plan shifts the start by the
     // effective offset.
@@ -3663,17 +3685,8 @@ async fn native_promql_otlp_delta_histogram_rates_match_legacy() {
         let output = collected(native_tql_output(&instance, sql, true).await).await;
         assert!(observer.fused().is_some(), "{sql}");
         let native = eval_text_rows(output, ReportedName::Metric("otlp_delta_h"));
-        let mut starts = native
-            .lines()
-            .filter_map(|line| {
-                let (time, rest) = line.split_once(" | ")?;
-                let start = rest.split_once("start_timestamp: ")?.1.split(',').next()?;
-                Some((time.to_string(), start.to_string()))
-            })
-            .collect::<Vec<_>>();
-        starts.sort();
         assert_eq!(
-            starts,
+            starts(&native),
             [
                 ("1970-01-01T00:02:00", "1970-01-01T00:01:00"),
                 ("1970-01-01T00:03:00", "1970-01-01T00:02:00"),
@@ -3681,6 +3694,53 @@ async fn native_promql_otlp_delta_histogram_rates_match_legacy() {
             .map(|(time, start)| (time.to_string(), start.to_string())),
             "{sql}: {native}"
         );
+    }
+
+    // An instant selector reports its sample at the evaluation time, so the start moves with it and
+    // the reported point still covers 60s. The existing plan moves it by the offset only, which is
+    // the same when the selected sample sits exactly `offset` before the evaluation time.
+    for (sql, expected, like_legacy) in [
+        (
+            "TQL EVAL (240, 240, '1m') otlp_delta_h offset 1m",
+            [("04:00", "03:00")].as_slice(),
+            true,
+        ),
+        (
+            "TQL EVAL (240, 240, '1m') otlp_delta_h @ 180",
+            [("04:00", "03:00")].as_slice(),
+            true,
+        ),
+        (
+            "TQL EVAL (180, 240, '1m') otlp_delta_h @ 180",
+            [("03:00", "02:00"), ("04:00", "03:00")].as_slice(),
+            false,
+        ),
+        // The sample at 240s, looked back to from 270s.
+        (
+            "TQL EVAL (270, 270, '1m') otlp_delta_h",
+            [("04:30", "03:30")].as_slice(),
+            false,
+        ),
+    ] {
+        observer.clear();
+        let output = collected(native_tql_output(&instance, sql, true).await).await;
+        assert!(observer.fused().is_some(), "{sql}");
+        let native = eval_text_rows(output, ReportedName::Metric("otlp_delta_h"));
+        assert_eq!(
+            starts(&native),
+            expected
+                .iter()
+                .map(|(time, start)| (
+                    format!("1970-01-01T00:{time}"),
+                    format!("1970-01-01T00:{start}")
+                ))
+                .collect::<Vec<_>>(),
+            "{sql}: {native}"
+        );
+        if like_legacy {
+            let legacy = eval_text(collected(native_tql_output(&instance, sql, false).await).await);
+            assert_eq!(starts(&legacy), starts(&native), "{sql}: {legacy}");
+        }
     }
 }
 
