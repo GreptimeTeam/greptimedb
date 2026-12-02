@@ -586,8 +586,9 @@ enable = false
 ## @toml2docs:none-default="Auto"
 #+ max_bytes = "256MiB"
 ## The target chunk duration. It is global while the step belongs to the query, so planning
-## aligns it down to a whole number of the query's steps, at least one: any step is
-## cacheable, and the actual chunk stays fixed for that step.
+## aligns it down to a whole number of the query's steps, floored at 20 steps: any step is
+## cacheable, the chunk of one step is one fixed length, and a coarse step is never cut into
+## one-point chunks.
 chunk = "5m"
 ## Output points this close to wall-clock now may still be receiving data, so they are executed directly and never cached.
 ## Default is `5m`: the cutoff is wall-clock relative, so points at or after `now - 5m` are read from storage directly, wherever the query window ends.

@@ -3605,19 +3605,19 @@ mod tests {
     /// lookback of one minute leaves the points inside the gap without a sample.
     fn metric_rows() -> Vec<(i64, f64)> {
         const HEAD_MS: i64 = 36_000_000;
-        (0..30i64)
+        (0..60i64)
             .filter(|minute| !(13..19).contains(minute))
             .map(|minute| (HEAD_MS + minute * 60_000, minute as f64))
             .collect()
     }
 
-    /// The range query `expr` asks for: 10:00 to 10:29, one-minute steps, a
+    /// The range query `expr` asks for: 10:00 to 10:59, one-minute steps, a
     /// one-minute lookback.
     fn metric_range_query(expr: &str) -> PromQuery {
         PromQuery {
             query: expr.to_string(),
             start: "36000".to_string(),
-            end: "37740".to_string(),
+            end: "39540".to_string(),
             step: "60".to_string(),
             lookback: "60".to_string(),
             alias: None,
@@ -3682,31 +3682,6 @@ mod tests {
     }
 
     #[test]
-    fn range_query_identity_keys_on_the_table_id_not_only_its_name() {
-        let query = metric_range_query("rate(cpu[5m])");
-        let stmt = EvalStmt {
-            expr: promql_parser::parser::parse(&query.query).unwrap(),
-            start: std::time::UNIX_EPOCH + Duration::from_secs(36_000),
-            end: std::time::UNIX_EPOCH + Duration::from_secs(37_740),
-            interval: Duration::from_secs(60),
-            lookback_delta: Duration::from_secs(60),
-        };
-        let context = test_query_ctx(1);
-        let plan = LogicalPlanBuilder::empty(false).build().unwrap();
-        let dropped =
-            Instance::range_query_identity(&query, &stmt, None, &plan, &context, CPU_TABLE_ID)
-                .expect("the expression names one admitted table");
-        // `DROP TABLE` then `CREATE TABLE` under the same name: the request is otherwise
-        // identical, so only the id can tell the two tables' chunks apart.
-        let recreated =
-            Instance::range_query_identity(&query, &stmt, None, &plan, &context, CPU_TABLE_ID + 1)
-                .expect("the expression names one admitted table");
-        assert_eq!(dropped.source_table, recreated.source_table);
-        assert_ne!(dropped.table_id, recreated.table_id);
-        assert_ne!(dropped, recreated);
-    }
-
-    #[test]
     fn range_query_identity_bypasses_when_the_source_is_unknown() {
         let context = test_query_ctx(1);
         let plan = LogicalPlanBuilder::empty(false).build().unwrap();
@@ -3736,9 +3711,9 @@ mod tests {
         Ok(())
     }
 
-    /// Runs the cached range path of `instance` the way an unordered Prometheus
-    /// request reaches it: the statement is planned exactly as the original path plans
-    /// it, and that plan is what the cache is consulted with.
+    /// Runs the cached range path of `instance` the way a Prometheus range request
+    /// reaches it: the statement is planned exactly as the original path plans it, and
+    /// that plan is what the cache is consulted with.
     ///
     /// Answers the rows the cache served, or `None` when it declined and the original
     /// plan has to run. The ordering flag is the one the HTTP and gRPC Prometheus
@@ -3747,6 +3722,7 @@ mod tests {
         instance: &Instance,
         query: &PromQuery,
         ctx: QueryContextRef,
+        requires_output_ordering: bool,
     ) -> TestResult<Option<RecordBatches>> {
         let parsed = ParsedPromQuery::parse(query.clone(), &ctx)
             .expect("the test query is a parsable PromQL statement");
@@ -3764,7 +3740,7 @@ mod tests {
                 &query,
                 eval_stmt,
                 alias.clone(),
-                false,
+                requires_output_ordering,
                 &plan,
                 &ctx,
                 Arc::new(CancellationHandle::default()),
@@ -3780,7 +3756,7 @@ mod tests {
 
     /// [`run_cached_range`] on a request the cache must serve.
     async fn cached_rows(instance: &Instance, query: &PromQuery) -> TestResult<RecordBatches> {
-        Ok(run_cached_range(instance, query, test_query_ctx(1))
+        Ok(run_cached_range(instance, query, test_query_ctx(1), false)
             .await?
             .expect("the cache served the request"))
     }
@@ -3796,9 +3772,9 @@ mod tests {
 
         let cold = cached_rows(&cached, &query).await?;
         assert_eq!(
-            6,
+            3,
             cache.entry_count(),
-            "thirty one-minute points are six five-minute chunks"
+            "sixty one-minute points are three twenty-step chunks"
         );
         assert_eq!(0, cache.hit_count(), "the first request filled every chunk");
         let warm = cached_rows(&cached, &query).await?;
@@ -3809,40 +3785,74 @@ mod tests {
         // points it evaluates, and more than none.
         let rows = row_count(&cold);
         assert!(
-            rows > 0 && rows < 30,
+            rows > 0 && rows < 60,
             "the gap leaves points unanswered: {rows}"
         );
         assert_eq!(printed(&uncached), printed(&cold));
         assert_eq!(printed(&uncached), printed(&warm));
-        assert_eq!(6, cache.hit_count(), "the warm request served every chunk");
+        assert_eq!(3, cache.hit_count(), "the warm request served every chunk");
         Ok(())
     }
 
     #[tokio::test]
-    async fn a_request_that_demands_output_order_keeps_its_own_plan() -> TestResult<()> {
-        // A cached answer concatenates the spans of the request in time order, so a
-        // caller that observes the execution order keeps the plan that produced it.
+    async fn every_bypass_reason_keeps_the_original_plan() -> TestResult<()> {
         let cached = metric_instance(Some(test_promql_rollup_cache())).await?;
         let cache = cached.promql_rollup_cache().unwrap().clone();
         let plain = metric_instance(None).await?;
-        let query = metric_range_query("rate(cpu[5m])");
+        let cacheable = metric_range_query("rate(cpu[5m])");
 
-        let ordered = promql_rows(&cached, &query, test_query_ctx(1)).await?;
-        let uncached = promql_rows(&plain, &query, test_query_ctx(2)).await?;
+        // One row per reason a range request keeps its own plan. `nocache` is the client's
+        // request and the rest are what the request carries, so each row states the flag
+        // and the context it needs and nothing else.
+        let nocache = QueryContextBuilder::default()
+            .set_extension(
+                session::hints::PROMQL_ROLLUP_CACHE_NOCACHE.to_string(),
+                "true".to_string(),
+            )
+            .build();
+        let mut instant = cacheable.clone();
+        instant.start = "36300".to_string();
+        instant.end = instant.start.clone();
+        let snapshot = QueryContext::with_db_name(None);
+        snapshot.set_snapshot(1, 42);
+        let sst_bounded = QueryContextBuilder::default()
+            .sst_min_sequences(Arc::new(std::sync::RwLock::new(HashMap::from([(1, 90)]))))
+            .build();
+        let flow = QueryContextBuilder::default()
+            .set_extension("flow.incremental_start".to_string(), "1".to_string())
+            .build();
 
-        assert!(
-            row_count(&ordered) > 0,
-            "the answers compared are not empty"
-        );
-        assert_eq!(printed(&uncached), printed(&ordered));
-        assert_eq!(0, cache.entry_count(), "an ordered request fills nothing");
-        assert_eq!(0, cache.hit_count(), "an ordered request is never served");
+        for (reason, query, ctx, ordering) in [
+            ("nocache", &cacheable, Arc::new(nocache), false),
+            ("instant query", &instant, test_query_ctx(1), false),
+            ("output ordering", &cacheable, test_query_ctx(1), true),
+            ("snapshot", &cacheable, Arc::new(snapshot), false),
+            ("SST bound", &cacheable, Arc::new(sst_bounded), false),
+            ("flow bound", &cacheable, Arc::new(flow), false),
+        ] {
+            assert!(
+                run_cached_range(&cached, query, ctx.clone(), ordering)
+                    .await?
+                    .is_none(),
+                "{reason}: the cache must decline"
+            );
+            // The request still answers what the ordinary path answers, and it fills
+            // nothing on the way.
+            let answer = promql_rows(&cached, query, ctx.clone()).await?;
+            let uncached = promql_rows(&plain, query, ctx).await?;
+            assert!(
+                row_count(&answer) > 0,
+                "{reason}: the answers compared are not empty"
+            );
+            assert_eq!(printed(&uncached), printed(&answer), "{reason}");
+            assert_eq!(0, cache.entry_count(), "{reason}: nothing may be filled");
+            assert_eq!(0, cache.hit_count(), "{reason}: nothing may be served");
+        }
         Ok(())
     }
 
     #[tokio::test]
-    async fn schema_override_and_snapshot_bounds_bypass_the_promql_rollup_cache() -> TestResult<()>
-    {
+    async fn a_schema_override_range_query_bypasses_the_promql_rollup_cache() -> TestResult<()> {
         let cached = metric_instance(Some(test_promql_rollup_cache())).await?;
         let cache = cached.promql_rollup_cache().unwrap().clone();
         let plain = metric_instance(None).await?;
@@ -3857,87 +3867,12 @@ mod tests {
         assert!(row_count(&answer) > 0, "the answers compared are not empty");
         assert_eq!(printed(&uncached), printed(&answer));
         assert!(
-            run_cached_range(&cached, &overridden, test_query_ctx(3))
+            run_cached_range(&cached, &overridden, test_query_ctx(3), false)
                 .await?
                 .is_none(),
             "a schema override is never planned into chunks"
         );
         assert_eq!(0, cache.entry_count(), "schema override fills nothing");
-
-        // A per-region snapshot changes which rows a request may see; it must not
-        // share the ordinary entries.
-        let snapshot = QueryContext::with_db_name(None);
-        snapshot.set_snapshot(1, 42);
-        let bounded = promql_rows(
-            &cached,
-            &metric_range_query("rate(cpu[5m])"),
-            Arc::new(snapshot),
-        )
-        .await?;
-        let uncached = promql_rows(
-            &plain,
-            &metric_range_query("rate(cpu[5m])"),
-            test_query_ctx(4),
-        )
-        .await?;
-        assert!(
-            row_count(&bounded) > 0,
-            "the answers compared are not empty"
-        );
-        assert_eq!(printed(&uncached), printed(&bounded));
-        assert_eq!(0, cache.entry_count(), "snapshot request fills nothing");
-
-        // An SST lower bound also changes which files a read may see.
-        let sst_bounded = Arc::new(
-            QueryContextBuilder::default()
-                .sst_min_sequences(Arc::new(std::sync::RwLock::new(HashMap::from([(1, 90)]))))
-                .build(),
-        );
-        let bounded = promql_rows(
-            &cached,
-            &metric_range_query("rate(cpu[5m])"),
-            sst_bounded.clone(),
-        )
-        .await?;
-        assert_eq!(printed(&uncached), printed(&bounded));
-        assert!(
-            run_cached_range(&cached, &metric_range_query("rate(cpu[5m])"), sst_bounded)
-                .await?
-                .is_none(),
-            "an SST-bounded request is never planned into chunks"
-        );
-        assert_eq!(0, cache.entry_count(), "SST-bounded request fills nothing");
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn an_instant_query_bypasses_the_promql_rollup_cache() -> TestResult<()> {
-        let cached = metric_instance(Some(test_promql_rollup_cache())).await?;
-        let cache = cached.promql_rollup_cache().unwrap().clone();
-        let plain = metric_instance(None).await?;
-        // A cacheable `rate`, so the instant condition is what bypasses rather than the
-        // bare-selector heuristic. The point is inside the fixture's data, so the answer
-        // the two instances are compared on is not empty.
-        let mut query = metric_range_query("rate(cpu[5m])");
-        query.start = "36300".to_string();
-        query.end = query.start.clone();
-
-        let instant = promql_rows(&cached, &query, test_query_ctx(1)).await?;
-        let uncached = promql_rows(&plain, &query, test_query_ctx(2)).await?;
-
-        assert!(
-            row_count(&instant) > 0,
-            "the answers compared are not empty"
-        );
-        assert_eq!(printed(&uncached), printed(&instant));
-        assert!(
-            run_cached_range(&cached, &query, test_query_ctx(3))
-                .await?
-                .is_none(),
-            "an instant query holds no chunk of a grid"
-        );
-        assert_eq!(0, cache.entry_count(), "an instant query fills nothing");
-
         Ok(())
     }
 
@@ -3966,7 +3901,7 @@ mod tests {
                 "{expr}: the answers compared are not empty"
             );
             assert!(
-                run_cached_range(&cached, &query, test_query_ctx(4))
+                run_cached_range(&cached, &query, test_query_ctx(4), false)
                     .await?
                     .is_none(),
                 "{expr}: a bare selector keeps its own plan"

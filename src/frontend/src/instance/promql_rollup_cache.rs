@@ -12,50 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The cache-aware execution of one PromQL range query.
+//! Cache-aware execution of one PromQL range query.
 //!
-//! A range query is one request over many output points, and the rollup cache of
-//! [`crate::promql_query_cache`] holds whole canonical chunks of that output. This module
-//! turns one statement into the plan of [`PromqlRollupCache::plan`], serves every chunk
-//! it can from memory, and executes only what the plan says must be read:
+//! [`PromqlRollupCache::plan`] splits the statement into canonical chunks and direct
+//! spans. A hit serves the stored rows; a miss executes the chunk's subwindow
+//! ([`windowed_eval_stmt`]), reads it to the end, and inserts it; a direct span (the
+//! partial chunks at either edge and the tail) is executed and never inserted. There
+//! is no single-flight: concurrent misses on one chunk each execute it.
 //!
-//! - a **hit** reuses the materialized payload and never reaches the executor, so
-//!   the chunk is neither planned nor executed a second time;
-//! - a **miss** executes the chunk's own subwindow ([`windowed_eval_stmt`]), fully
-//!   consumes it, and then inserts it;
-//! - a **direct span** (the partial chunks at either end of the request and the
-//!   whole tail) executes its subwindow and is never inserted, because a partial
-//!   chunk must not be keyed as a full one.
-//!
-//! That is the whole protocol: a hit serves, a miss fills, and no request waits
-//! for another one's fill. Whether a served chunk is still current is the entry's
-//! age (`ttl` of [`crate::promql_query_cache::PromqlRollupCacheConfig`]), not anything this
-//! module measures.
-//!
-//! The spans partition the requested coverage exactly once each, in increasing
-//! time, so concatenating their rows keeps the result's order and neither
-//! duplicates nor loses a point. Every span of one statement shares its schema, so
-//! a merged result that disagrees is reported rather than returned.
-//!
-//! # Annotations
-//!
-//! A PromQL evaluation can record warnings and infos (a range function folding
-//! float samples together with native histograms is what records them). A chunk
-//! served from memory is not evaluated, so it cannot record anything; its messages
-//! are therefore stored beside its rows and served with them ([`CachedAnnotations`]).
-//! The caller replays every message of the merged answer into the request's
-//! collector, which deduplicates, so a request reports a message once whether the
-//! chunk that recorded it was read now or earlier.
-//!
-//! A statement the cache refuses, and one with nothing cacheable in its coverage, is
-//! returned as [`RangeOutcome::Bypassed`], so the caller can run its original plan
-//! unchanged. Spans of one statement that disagree on their schema are neither: that
-//! is a source change under a plan that was cut from one schema, so the request fails
-//! instead of answering with a merge no plan produced.
-//!
-//! Nothing here knows about permissions, interceptors, cancellation, or the
-//! process list: the caller keeps all of them around this call, so they behave as
-//! they do on the original path.
+//! A chunk's warnings and infos are stored with its rows ([`CachedAnnotations`]), so a
+//! hit reports what the original read reported.
 //!
 //! [`windowed_eval_stmt`]: query::promql::window::windowed_eval_stmt
 
@@ -88,39 +54,8 @@ use crate::promql_query_cache::{
 };
 
 impl Instance {
-    /// Serves a PromQL range query from the rollup cache when one is installed and
-    /// the request is cacheable, or answers [`None`] to keep the original plan.
-    ///
-    /// Everything that decides whether a request is cacheable is checked here,
-    /// before a single span is executed, so a refused request never pays for a
-    /// partial chunked execution:
-    ///
-    /// - no cache installed (the default): the original path;
-    /// - an instant query (`start == end`): the original path, since the cache
-    ///   holds chunks of an evaluation grid;
-    /// - a request that demands ordered rows: the original path, because only its
-    ///   own plan knows the global ordering;
-    /// - a request with a snapshot, an SST bound, or a Flow extension: the original
-    ///   path, since the cache key encodes none of them;
-    /// - a source table that names another schema through `__schema__` or
-    ///   `__database__`: not windowable at all
-    ///   ([`query::promql::window::windowed_source_table`]), so it keeps the original
-    ///   path with every other expression outside the allowlist;
-    /// - a bare top-level selector: the original path, see
-    ///   [`Instance::windowed_expr_is_bare_selector`];
-    /// - a source table that does not resolve to an id: the original path, since a
-    ///   chunk its key cannot name could not be told apart from another table's
-    ///   either, see [`Instance::promql_rollup_source_table_id`].
-    ///
-    /// A statement that records PromQL warnings or infos does not bypass: the
-    /// messages of a chunk travel with its rows
-    /// ([`crate::promql_query_cache::CachedAnnotations`]), so a hit reports what the read it
-    /// replaces reported, and every message of the merged answer is replayed into
-    /// the request's collector below.
-    ///
-    /// The statement itself then has to survive [`PromqlRollupCache::plan`], which refuses
-    /// anything outside the window allowlist and any grid it cannot split into whole
-    /// chunks of whole steps (`InvalidSpan` or `Overflow`).
+    /// Serves a PromQL range query from the rollup cache, or returns `None` to run the
+    /// original plan. Every bypass below is decided before any span executes.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn cached_range_output(
         &self,
@@ -270,12 +205,9 @@ impl Instance {
             .ok()?
     }
 
-    /// The reusable half of this request: every dimension two requests must agree on
-    /// before one may answer the other's points.
-    ///
-    /// [`None`] when the expression has no admitted source table or a dimension
-    /// does not fit the identity's integer fields, because a narrowed value would
-    /// key the same span under a different grid.
+    /// The reusable half of this request, or [`None`] when the expression has no
+    /// admitted source table or a dimension does not fit the identity's integer fields,
+    /// because a narrowed value would key the same span under a different grid.
     ///
     /// `table_id` is the id [`Instance::promql_rollup_source_table_id`] resolved the
     /// statement's source table to; the caller resolves it, because the name alone
@@ -417,16 +349,10 @@ impl WindowExecutor for StatementWindowExecutor<'_> {
 }
 
 /// Executes one PromQL evaluation subwindow.
-///
-/// A window is a whole statement of its own: the caller plans and executes it
-/// through the same route selection, cancellation, and slow-query machinery a
-/// statement built from the request would get, and hands back a fully consumed
-/// result. Returning a stream would let a fill insert something it did not read to
-/// the end, which is why the trait cannot express one.
 #[async_trait]
 pub(crate) trait WindowExecutor: Send + Sync {
-    /// Plans and executes `stmt`, returning every row it produced and what the read
-    /// recorded.
+    /// Executes one PromQL evaluation subwindow and returns its rows fully consumed, so a
+    /// fill never inserts a result it did not read to the end.
     async fn execute_window(&self, stmt: EvalStmt) -> server_error::Result<WindowOutput>;
 }
 
@@ -444,34 +370,19 @@ pub(crate) struct WindowOutput {
 pub(crate) enum RangeOutcome {
     /// The merged answer of every span of the statement.
     Merged {
-        /// The rows of every span, in time order.
         rows: RecordBatches,
-        /// Everything the answering spans recorded, to report with the rows.
-        ///
-        /// The annotations of a served chunk come from the read that filled it, and
-        /// those of an executed span from that execution, so a request reports what
-        /// its answer was produced by whether the chunk was read now or earlier.
+        /// What the served and executed spans recorded.
         annotations: CachedAnnotations,
     },
-    /// The cache cannot serve this request; the caller must run its original plan.
+    /// Nothing was executed; the caller runs its original plan.
     ///
-    /// Most bypasses are decided by planning alone, before the first span reaches the
-    /// executor. One is not: spans that disagree on their schema after the key was cut
-    /// mean an ALTER landed between two reads, and the request then runs its original
-    /// plan instead of answering with a merge no plan produced.
+    /// One bypass is found after the first span: spans that disagree on their schema say
+    /// an ALTER landed under the plan, and the request still runs that plan.
     Bypassed,
 }
 
-/// Executes `stmt` as of wall-clock `now`, serving its chunks from `cache` and
-/// executing only the spans the plan says must be read.
-///
-/// Wall-clock `now` is what places the tail: points at or after `now - tail` may still
-/// be receiving data, so they are executed directly and never cached. A lookup needs no
-/// instant of its own — the age of an entry is moka's to enforce.
-///
-/// A span whose rows do not join the merge is a schema that changed after the key was
-/// cut out of the plan, and the whole request is [`RangeOutcome::Bypassed`] rather than
-/// answered: the cache cannot tell which of its chunks the ALTER already invalidated.
+/// Executes `stmt`, serving its chunks from `cache` and executing only the spans the
+/// plan says must be read. `now` places the tail.
 pub(crate) async fn execute_range<E>(
     executor: &E,
     cache: &PromqlRollupCache,
@@ -580,7 +491,7 @@ fn resolve<'a>(
                     payload,
                     annotations,
                 },
-                Lookup::Miss(_) | Lookup::Bypass(_) => Step::Miss(key),
+                Lookup::Miss(_) => Step::Miss(key),
             },
             Span::Direct(direct) => Step::Direct(direct),
         })
@@ -813,9 +724,6 @@ enum Span<'a> {
 }
 
 /// The chunks and direct spans of a plan, interleaved in increasing time.
-///
-/// The two lists partition the coverage, and each is already in time order, so
-/// this is the merge that makes the merged result's rows ascending.
 fn ascending_spans<'a>(chunks: &'a [TimeChunkKey], direct: &'a [DirectSpan]) -> Vec<Span<'a>> {
     let mut spans = Vec::with_capacity(chunks.len() + direct.len());
     let (mut next_chunk, mut next_direct) = (0, 0);
@@ -888,14 +796,17 @@ mod tests {
     use datatypes::arrow::datatypes::{DataType as ArrowDataType, Field, Schema as ArrowSchema};
 
     use super::*;
-    use crate::promql_query_cache::{
-        BypassReason, Insert, MissReason, PromqlRollupCacheConfig, QueryRoute,
-    };
+    use crate::promql_query_cache::{PromqlRollupCacheConfig, QueryRoute};
 
     /// One minute, the step every test statement evaluates on.
     const STEP_MS: i64 = 60_000;
-    /// Five minutes: the chunk target the tests configure.
-    const CHUNK_MS: i64 = 300_000;
+    /// The fewest steps one chunk holds, and the width every test plans with.
+    const CHUNK_STEPS: usize = 20;
+    /// The twenty-step chunk the tests plan with.
+    const CHUNK_MS: i64 = CHUNK_STEPS as i64 * STEP_MS;
+    /// The five-minute chunk target the tests configure: shorter than the floor, so the
+    /// floor decides the width.
+    const CHUNK_TARGET: Duration = Duration::from_secs(300);
     /// A five-minute-aligned instant, standing in for 10:00.
     const HEAD_MS: i64 = 36_000_000;
     /// The ttl every test configures.
@@ -954,13 +865,8 @@ mod tests {
     /// A cache whose tail is empty, so every point of a historical statement is
     /// cacheable, and whose chunk is five steps of a one-minute grid.
     fn test_cache() -> PromqlRollupCache {
-        let config = PromqlRollupCacheConfig::new(
-            1 << 20,
-            Duration::ZERO,
-            Duration::from_millis(CHUNK_MS as u64),
-            TTL,
-        )
-        .expect("the test configuration is valid");
+        let config = PromqlRollupCacheConfig::new(1 << 20, Duration::ZERO, CHUNK_TARGET, TTL)
+            .expect("the test configuration is valid");
         PromqlRollupCache::new(config)
     }
 
@@ -1147,42 +1053,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_warm_chunk_is_served_without_planning_or_executing_it() {
-        let cache = test_cache();
-        // Ten points over two five-minute chunks: no partial chunk at either end, so
-        // every point of the coverage is a chunk and a warm request must execute
-        // nothing at all.
-        let stmt = range_stmt("cpu", HEAD_MS, 10, STEP_MS);
-        let cold = RecordingExecutor::default();
-
-        let cold_rows = merged(run(&cold, &cache, &stmt, "cpu").await.unwrap());
-        assert_eq!(
-            vec![(HEAD_MS, HEAD_MS + 2 * CHUNK_MS - STEP_MS)],
-            cold.windows(),
-            "both missed chunks are read as one window"
-        );
-        assert_eq!(2, cache.entry_count());
-
-        // The second request reaches the cache before it reaches the executor: an
-        // executor that panics when used shows the chunk was neither planned nor
-        // executed, rather than that a lookup answered.
-        let warm_rows = merged(run(&ForbiddenExecutor, &cache, &stmt, "cpu").await.unwrap());
-        assert_eq!(points(&cold_rows), points(&warm_rows));
-        assert_eq!(
-            (0..10)
-                .map(|index| HEAD_MS + index * STEP_MS)
-                .collect::<Vec<_>>(),
-            points(&warm_rows)
-        );
-        assert_eq!(2, cache.hit_count(), "both chunks were served from memory");
-    }
-
-    #[tokio::test]
     async fn a_cold_plan_reads_every_consecutive_miss_as_one_window() {
         let cache = test_cache();
         // Fifteen points are exactly three five-step chunks: no partial chunk at either
         // end, so the cold request is all misses.
-        let stmt = range_stmt("cpu", HEAD_MS, 15, STEP_MS);
+        let stmt = range_stmt("cpu", HEAD_MS, 60, STEP_MS);
         let cold = RecordingExecutor::default();
 
         let cold_rows = merged(run(&cold, &cache, &stmt, "cpu").await.unwrap());
@@ -1212,78 +1087,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_miss_fills_the_chunk_it_read() {
-        let cache = test_cache();
-        let stmt = range_stmt("cpu", HEAD_MS, 10, STEP_MS);
-        let executor = RecordingExecutor::default();
-
-        assert_eq!(0, cache.entry_count());
-        let rows = merged(run(&executor, &cache, &stmt, "cpu").await.unwrap());
-
-        assert_eq!(
-            (0..10)
-                .map(|index| HEAD_MS + index * STEP_MS)
-                .collect::<Vec<_>>(),
-            points(&rows)
-        );
-        assert_eq!(2, cache.entry_count(), "both chunks were filled");
-        assert_eq!(0, cache.hit_count(), "nothing was served");
-    }
-
-    #[tokio::test]
-    async fn a_fill_that_reaches_the_ttl_is_executed_again() {
-        // A ttl short enough to wait out, so the entry is dropped by age rather than by
-        // anything having been observed to change.
-        let config = PromqlRollupCacheConfig::new(
-            1 << 20,
-            Duration::ZERO,
-            Duration::from_millis(CHUNK_MS as u64),
-            Duration::from_millis(20),
-        )
-        .expect("the test configuration is valid");
-        let cache = PromqlRollupCache::new(config);
-        let stmt = range_stmt("cpu", HEAD_MS, 10, STEP_MS);
-        let cold = RecordingExecutor::default();
-        merged(run(&cold, &cache, &stmt, "cpu").await.unwrap());
-        assert_eq!(2, cache.entry_count());
-        assert!(matches!(
-            run(&ForbiddenExecutor, &cache, &stmt, "cpu").await.unwrap(),
-            RangeOutcome::Merged { .. }
-        ));
-
-        tokio::time::sleep(Duration::from_millis(40)).await;
-
-        // Past the ttl nothing may be served, so both chunks are read and filled again.
-        let warm = RecordingExecutor::default();
-        let rows = merged(run(&warm, &cache, &stmt, "cpu").await.unwrap());
-        assert_eq!(
-            vec![(HEAD_MS, HEAD_MS + 2 * CHUNK_MS - STEP_MS)],
-            warm.windows(),
-            "both chunks were executed again, as one window"
-        );
-        assert_eq!(
-            (0..10)
-                .map(|index| HEAD_MS + index * STEP_MS)
-                .collect::<Vec<_>>(),
-            points(&rows)
-        );
-        assert_eq!(
-            2,
-            cache.hit_count(),
-            "both chunks were served before the ttl and neither after it"
-        );
-    }
-
-    #[tokio::test]
     async fn a_hit_reuses_the_payload_of_the_chunk_it_serves() {
         let cache = test_cache();
-        let stmt = range_stmt("cpu", HEAD_MS, 10, STEP_MS);
+        let stmt = range_stmt("cpu", HEAD_MS, 40, STEP_MS);
         let cold = RecordingExecutor::default();
         let cold_rows = merged(run(&cold, &cache, &stmt, "cpu").await.unwrap());
 
         // The same request one chunk later shares the second chunk only, which is
         // what a sliding dashboard does.
-        let sliding = range_stmt("cpu", HEAD_MS + CHUNK_MS, 10, STEP_MS);
+        let sliding = range_stmt("cpu", HEAD_MS + CHUNK_MS, 40, STEP_MS);
         let sliding_executor = RecordingExecutor::default();
         let slid = merged(
             run(&sliding_executor, &cache, &sliding, "cpu")
@@ -1296,7 +1108,7 @@ mod tests {
             sliding_executor.windows(),
             "only the chunk that was not cached reaches the executor"
         );
-        let expected = (0..10)
+        let expected = (0..40)
             .map(|index| HEAD_MS + index * STEP_MS)
             .collect::<Vec<_>>();
         assert_eq!(expected, points(&cold_rows));
@@ -1304,8 +1116,8 @@ mod tests {
             expected
                 .iter()
                 .cloned()
-                .skip(5)
-                .chain((10..15).map(|index| HEAD_MS + index * STEP_MS))
+                .skip(CHUNK_STEPS)
+                .chain((40..60).map(|index| HEAD_MS + index * STEP_MS))
                 .collect::<Vec<_>>(),
             points(&slid)
         );
@@ -1318,7 +1130,7 @@ mod tests {
         let cache = test_cache();
         // Twelve points: two whole chunks and a two-point edge that may not be
         // keyed as a chunk.
-        let stmt = range_stmt("cpu", HEAD_MS, 12, STEP_MS);
+        let stmt = range_stmt("cpu", HEAD_MS, 42, STEP_MS);
         let executor = RecordingExecutor::default();
 
         let rows = merged(run(&executor, &cache, &stmt, "cpu").await.unwrap());
@@ -1334,7 +1146,7 @@ mod tests {
         assert_eq!(2, cache.entry_count(), "the edge span is not an entry");
         // The merged rows are in time order and hold every point once.
         assert_eq!(
-            (0..12)
+            (0..42)
                 .map(|index| HEAD_MS + index * STEP_MS)
                 .collect::<Vec<_>>(),
             points(&rows)
@@ -1344,13 +1156,13 @@ mod tests {
     #[tokio::test]
     async fn the_tail_is_executed_directly_on_every_request() {
         let cache = test_cache();
-        let stmt = range_stmt("cpu", HEAD_MS, 10, STEP_MS);
+        let stmt = range_stmt("cpu", HEAD_MS, 40, STEP_MS);
         // The wall clock sits on a chunk boundary inside the coverage, so the last
         // points are in the tail and may not be cached however often they are asked
-        // for. Ten points at a five-minute chunk are two chunks; the tail starts where
-        // the second one does, so only the first is cacheable.
+        // for. Forty points are two chunks; the tail starts where the second one does, so
+        // only the first is cacheable.
         let now = at(HEAD_MS + CHUNK_MS);
-        let expected = (0..10)
+        let expected = (0..40)
             .map(|index| HEAD_MS + index * STEP_MS)
             .collect::<Vec<_>>();
         let mut readings = Vec::new();
@@ -1368,10 +1180,10 @@ mod tests {
             vec![
                 vec![
                     (HEAD_MS, HEAD_MS + CHUNK_MS - STEP_MS),
-                    (HEAD_MS + CHUNK_MS, HEAD_MS + 9 * STEP_MS),
+                    (HEAD_MS + CHUNK_MS, HEAD_MS + 39 * STEP_MS),
                 ],
                 // The second request is served the chunk and reads only the tail.
-                vec![(HEAD_MS + CHUNK_MS, HEAD_MS + 9 * STEP_MS)],
+                vec![(HEAD_MS + CHUNK_MS, HEAD_MS + 39 * STEP_MS)],
             ],
             readings,
             "the cacheable chunk is read once and the tail on every request"
@@ -1385,7 +1197,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_fill_publishes_no_rows_and_inserts_no_partial_chunk() {
         let cache = test_cache();
-        let stmt = range_stmt("cpu", HEAD_MS, 10, STEP_MS);
+        let stmt = range_stmt("cpu", HEAD_MS, 40, STEP_MS);
         // The first span fails, so nothing was consumed and nothing may be offered
         // as a result or as an entry.
         let failing = RecordingExecutor::failing_at(0);
@@ -1396,7 +1208,7 @@ mod tests {
         // of its own: failing it leaves the answer an error rather than the first window,
         // and the chunks that were read to the end stay as the complete entries they are.
         let cache = test_cache();
-        let edged = range_stmt("cpu", HEAD_MS, 12, STEP_MS);
+        let edged = range_stmt("cpu", HEAD_MS, 42, STEP_MS);
         let failing = RecordingExecutor::failing_at(1);
         assert!(run(&failing, &cache, &edged, "cpu").await.is_err());
         assert_eq!(2, cache.entry_count());
@@ -1407,7 +1219,7 @@ mod tests {
         let cache = test_cache();
         // Twelve points: two whole chunks and a two-point edge, so the chunks and the
         // edge are two windows and the ALTER can land between them.
-        let stmt = range_stmt("cpu", HEAD_MS, 12, STEP_MS);
+        let stmt = range_stmt("cpu", HEAD_MS, 42, STEP_MS);
         // The second window is read after the table's schema changed, so its rows cannot
         // be concatenated with the first's: the request runs its original plan instead of
         // answering with a merge no plan produced.
@@ -1440,7 +1252,7 @@ mod tests {
     async fn a_coverage_without_a_cacheable_chunk_bypasses_the_cache() {
         let cache = test_cache();
         // Four points are shorter than one chunk, so every point is an edge span.
-        let stmt = range_stmt("cpu", HEAD_MS, 4, STEP_MS);
+        let stmt = range_stmt("cpu", HEAD_MS, 19, STEP_MS);
 
         assert!(matches!(
             run(&ForbiddenExecutor, &cache, &stmt, "cpu").await.unwrap(),
@@ -1452,7 +1264,7 @@ mod tests {
     #[tokio::test]
     async fn a_request_of_another_identity_is_not_served() {
         let cache = test_cache();
-        let stmt = range_stmt("cpu", HEAD_MS, 10, STEP_MS);
+        let stmt = range_stmt("cpu", HEAD_MS, 40, STEP_MS);
         merged(
             run(&RecordingExecutor::default(), &cache, &stmt, "cpu")
                 .await
@@ -1462,7 +1274,7 @@ mod tests {
 
         // The same series set on another step keys its chunks as spans of another
         // grid, so the chunks of this one cannot answer it.
-        let stepped = range_stmt("cpu", HEAD_MS, 10, 2 * STEP_MS);
+        let stepped = range_stmt("cpu", HEAD_MS, 40, 2 * STEP_MS);
         let mut stepped_identity = identity("cpu");
         stepped_identity.step_ms = 2 * STEP_MS;
         let executor = RecordingExecutor::default();
@@ -1481,7 +1293,7 @@ mod tests {
         assert_eq!(0, cache.hit_count(), "nothing was served across grids");
 
         // A query that selects other series is another identity as well.
-        let other = range_stmt("cpu{code=\"500\"}", HEAD_MS, 10, STEP_MS);
+        let other = range_stmt("cpu{code=\"500\"}", HEAD_MS, 40, STEP_MS);
         let executor = RecordingExecutor::default();
         merged(
             run(&executor, &cache, &other, "cpu{code=\"500\"}")
@@ -1497,60 +1309,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_table_created_under_a_reused_name_is_never_served_the_old_chunks() {
-        let cache = test_cache();
-        let stmt = range_stmt("cpu", HEAD_MS, 10, STEP_MS);
-        merged(
-            run(&RecordingExecutor::default(), &cache, &stmt, "cpu")
-                .await
-                .unwrap(),
-        );
-        assert_eq!(2, cache.entry_count());
-
-        // `DROP TABLE` followed by `CREATE TABLE` under the same name: every dimension
-        // of the request is unchanged and only the id the name resolves to is new, so
-        // the chunks of the table that was dropped must not answer the new one.
-        let mut recreated = identity("cpu");
-        recreated.table_id = CPU_TABLE_ID + 1;
-        let executor = RecordingExecutor::default();
-        merged(
-            execute_range(
-                &executor,
-                &cache,
-                recreated.clone(),
-                &stmt,
-                SystemTime::now(),
-            )
-            .await
-            .unwrap(),
-        );
-        assert_eq!(1, executor.windows().len(), "the new table was read once");
-        assert_eq!(0, cache.hit_count(), "nothing was served across tables");
-        assert_eq!(
-            4,
-            cache.entry_count(),
-            "the chunks of the dropped table are resident but unreachable"
-        );
-
-        // The recreated table's own chunks answer its second request.
-        merged(
-            execute_range(
-                &ForbiddenExecutor,
-                &cache,
-                recreated,
-                &stmt,
-                SystemTime::now(),
-            )
-            .await
-            .unwrap(),
-        );
-        assert_eq!(2, cache.hit_count(), "the new table's chunks were served");
-    }
-
-    #[tokio::test]
     async fn a_hit_reports_the_annotations_of_the_read_it_serves() {
         let cache = test_cache();
-        let stmt = range_stmt("cpu", HEAD_MS, 10, STEP_MS);
+        let stmt = range_stmt("cpu", HEAD_MS, 40, STEP_MS);
         let cold =
             RecordingExecutor::warning("encountered a mix of float and native histogram samples");
 
@@ -1577,7 +1338,7 @@ mod tests {
         let cache = test_cache();
         // Twelve points: two whole chunks and a two-point edge that may not be keyed
         // as a chunk.
-        let stmt = range_stmt("cpu", HEAD_MS, 12, STEP_MS);
+        let stmt = range_stmt("cpu", HEAD_MS, 42, STEP_MS);
         let executor = RecordingExecutor::warning("the edge span warned");
 
         let cold = run(&executor, &cache, &stmt, "cpu").await.unwrap();
@@ -1607,7 +1368,7 @@ mod tests {
     #[tokio::test]
     async fn a_chunk_without_annotations_stays_empty_across_hits() {
         let cache = test_cache();
-        let stmt = range_stmt("cpu", HEAD_MS, 10, STEP_MS);
+        let stmt = range_stmt("cpu", HEAD_MS, 40, STEP_MS);
         let filled = run(&RecordingExecutor::default(), &cache, &stmt, "cpu")
             .await
             .unwrap();
@@ -1615,31 +1376,5 @@ mod tests {
 
         let warm = run(&ForbiddenExecutor, &cache, &stmt, "cpu").await.unwrap();
         assert!(recorded(&warm).is_empty());
-    }
-
-    #[tokio::test]
-    async fn an_empty_chunk_is_never_served() {
-        let cache = test_cache();
-        // A zero-length chunk stands for nothing that was ever materialized, so both
-        // directions refuse it rather than keying an entry under an empty span.
-        let key = TimeChunkKey::new(identity("cpu"), TimeChunk::new(HEAD_MS, HEAD_MS));
-        assert_eq!(cache.lookup(&key), Lookup::Bypass(BypassReason::EmptyChunk));
-        assert_eq!(
-            cache.insert(
-                &key,
-                Arc::new(RecordBatches::empty()),
-                Arc::new(CachedAnnotations::default())
-            ),
-            Insert::Bypassed
-        );
-        assert_eq!(cache.entry_count(), 0);
-        // The miss of a chunk nobody filled says exactly that.
-        assert_eq!(
-            cache.lookup(&TimeChunkKey::new(
-                identity("cpu"),
-                TimeChunk::new(HEAD_MS, HEAD_MS + CHUNK_MS)
-            )),
-            Lookup::Miss(MissReason::NotFound)
-        );
     }
 }

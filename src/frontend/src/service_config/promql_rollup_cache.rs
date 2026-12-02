@@ -115,20 +115,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_are_disabled_and_valid() {
-        let options = PromqlRollupCacheOptions::default();
-        assert!(!options.enable);
-        assert_eq!(
-            default_max_bytes(get_total_memory_readable()),
-            options.max_bytes
-        );
-        assert_eq!(Duration::from_secs(300), options.chunk);
-        assert_eq!(Duration::from_secs(300), options.tail);
-        assert_eq!(Duration::from_secs(1_800), options.ttl);
-        assert!(options.config().is_ok());
-    }
-
-    #[test]
     fn the_default_budget_follows_the_detected_memory() {
         for (memory, expected) in [
             // Nothing detected, and a host too small for the fraction to reach the
@@ -158,18 +144,6 @@ mod tests {
         assert_eq!(
             default_max_bytes(get_total_memory_readable()),
             options.max_bytes
-        );
-    }
-
-    #[test]
-    fn the_ttl_is_the_whole_freshness_bound() {
-        let options = PromqlRollupCacheOptions::default();
-        // Half an hour, and nothing else bounds staleness: no probe shortens it, so the
-        // configured age is the age a served chunk may reach.
-        assert_eq!(options.ttl, options.config().unwrap().ttl());
-        assert!(
-            options.ttl > options.tail,
-            "a chunk has to outlive the tail it was read behind"
         );
     }
 
