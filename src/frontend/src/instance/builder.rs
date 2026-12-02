@@ -33,6 +33,7 @@ use common_meta::key::flow::FlowMetadataManager;
 use common_meta::kv_backend::KvBackendRef;
 use common_meta::node_manager::NodeManagerRef;
 use common_meta::procedure_executor::ProcedureExecutorRef;
+use common_telemetry::info;
 use operator::batcher::PendingRowsBatcher;
 use operator::delete::Deleter;
 use operator::flow::FlowServiceOperator;
@@ -456,6 +457,13 @@ impl FrontendBuilder {
                     }
                     .build()
                 })?;
+                info!(
+                    max_bytes = config.max_bytes(),
+                    chunk = ?config.chunk(),
+                    tail = ?config.tail(),
+                    ttl = ?config.ttl(),
+                    "PromQL rollup cache enabled"
+                );
                 Some(Arc::new(PromqlRollupCache::new(config)))
             }
             None => None,
