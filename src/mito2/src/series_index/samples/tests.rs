@@ -514,7 +514,6 @@ async fn manifest(store: &ObjectStore, handle: &FileHandle) -> Manifest {
             .to_bytes();
         let (_, json) = metadata::decode_part_tail(&bytes).unwrap();
         let mut descriptor: Manifest = serde_json::from_slice(json).unwrap();
-        descriptor.files[0].file_size = part.file_size;
         if let Some(result) = &mut result {
             result.files.append(&mut descriptor.files);
         } else {
@@ -1322,19 +1321,28 @@ async fn group_pruning_preserves_colliding_keys_and_skips_unselected_ranges(#[ca
         FileType::Samples(Some(0))
     )));
 
-    let mut conflict = handle.meta_ref().clone();
-    conflict.file_size += 1;
-    let bad_size = FileHandle::new(conflict, new_noop_file_purger());
-    assert!(
-        reader::SamplesReader::open_cached(
-            store.clone(),
-            bad_size,
-            REGION_DIR,
-            strategy.columnar_metadata()
-        )
-        .await
-        .is_err()
-    );
+    for change_tail_size in [false, true] {
+        let mut conflict = handle.meta_ref().clone();
+        if change_tail_size {
+            let FileFormat::NarthexSamples(samples) = &mut conflict.format else {
+                unreachable!()
+            };
+            samples.parts[0].tail_size += 1;
+        } else {
+            conflict.file_size += 1;
+        }
+        let bad_size = FileHandle::new(conflict, new_noop_file_purger());
+        assert!(
+            reader::SamplesReader::open_cached(
+                store.clone(),
+                bad_size,
+                REGION_DIR,
+                strategy.columnar_metadata()
+            )
+            .await
+            .is_err()
+        );
+    }
     let expected = format
         .reader(store.clone(), handle.clone())
         .await

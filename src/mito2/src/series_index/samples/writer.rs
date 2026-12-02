@@ -811,7 +811,7 @@ impl SamplesWriter {
             u32::try_from(self.parts.len()).map_err(|_| invalid("too many sample parts"))?;
         self.manifest
             .files
-            .push(Part::from_groups(part_id, 0, &groups)?);
+            .push(Part::from_groups(part_id, &groups)?);
         let descriptor = serde_json::to_vec(&self.manifest).context(SerdeJsonSnafu)?;
         self.manifest.files.clear();
         require(

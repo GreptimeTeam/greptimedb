@@ -237,8 +237,6 @@ impl ValueColumn {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Part {
     part_id: u32,
-    #[serde(skip)]
-    file_size: u64,
     num_rows: u64,
     num_blocks: u64,
     first: MetricSeriesId,
@@ -247,7 +245,7 @@ struct Part {
     max_timestamp: i64,
 }
 impl Part {
-    fn from_groups(part_id: u32, file_size: u64, groups: &[metadata::Group]) -> Result<Self> {
+    fn from_groups(part_id: u32, groups: &[metadata::Group]) -> Result<Self> {
         let mut bounds = groups
             .first()
             .ok_or_else(|| invalid("empty sample part"))?
@@ -266,7 +264,6 @@ impl Part {
         }
         Ok(Self {
             part_id,
-            file_size,
             num_rows: rows,
             num_blocks: blocks,
             first: bounds.first,

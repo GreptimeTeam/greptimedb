@@ -49,13 +49,21 @@ use crate::series_index::samples::{
     Manifest, MetricSeriesId, TimestampUnit, codec, histogram, invalid, require, unsupported,
 };
 use crate::series_index::samples::{SamplesLayout, ipc_pages};
-use crate::sst::file::{FileFormat, FileHandle};
+use crate::sst::file::{FileFormat, FileHandle, NarthexSamplePartMeta, NarthexSamplesMeta};
 use crate::sst::location;
 
 pub(crate) struct SamplesDescriptor {
+    inventory: NarthexSamplesMeta,
     tail_groups: Arc<Vec<metadata::PartTailIndex>>,
     manifest: Arc<Manifest>,
     schema: SchemaRef,
+}
+
+fn samples_meta(handle: &FileHandle) -> Result<&NarthexSamplesMeta> {
+    let FileFormat::NarthexSamples(meta) = &handle.meta_ref().format else {
+        return Err(invalid("expected Narthex samples file"));
+    };
+    Ok(meta)
 }
 
 fn decode_float_column(
@@ -169,9 +177,7 @@ impl SamplesReader {
     ) -> Result<Self> {
         let file = handle.meta_ref();
         require(file.valid_inventory(), "invalid sample tail inventory")?;
-        let FileFormat::NarthexSamples(samples) = &file.format else {
-            return Err(invalid("expected Narthex samples file"));
-        };
+        let samples = samples_meta(&handle)?;
         let identity = MetadataIdentity::SamplesTails(handle.file_id());
         let prefix: Arc<str> = location::narthex_file_dir(region_dir, file.file_id).into();
         // Object readers stay scan-local. The shared cache keeps only metadata.
@@ -188,7 +194,15 @@ impl SamplesReader {
                 let SamplesDescriptor {
                     manifest, schema, ..
                 } = descriptor;
+                let inventory = &descriptor.inventory.parts;
+                let inventory_heap_size = if inventory.spilled() {
+                    inventory.capacity() * std::mem::size_of::<NarthexSamplePartMeta>()
+                } else {
+                    0
+                };
                 manifest.retained_size()
+                    + std::mem::size_of::<NarthexSamplesMeta>()
+                    + inventory_heap_size
                     + descriptor
                         .tail_groups
                         .iter()
@@ -220,17 +234,7 @@ impl SamplesReader {
         } else {
             // A cache hit must agree with the part inventory on the current handle.
             require(
-                descriptor.manifest.files.len() == samples.parts.len()
-                    && descriptor
-                        .manifest
-                        .files
-                        .iter()
-                        .zip(descriptor.tail_groups.iter())
-                        .zip(&samples.parts)
-                        .all(|((part, index), meta)| {
-                            part.file_size == meta.file_size
-                                && meta.file_size - meta.tail_size == index.tail_start()
-                        }),
+                descriptor.inventory == *samples,
                 "sample tail part inventory mismatch",
             )?;
             Arc::new((0..samples.parts.len()).map(|_| OnceCell::new()).collect())
@@ -263,9 +267,7 @@ impl SamplesReader {
         cache: Option<&MetadataCache>,
     ) -> Result<(SamplesDescriptor, PartReaders)> {
         let file = handle.meta_ref();
-        let FileFormat::NarthexSamples(samples) = &file.format else {
-            return Err(invalid("expected Narthex samples file"));
-        };
+        let samples = samples_meta(&handle)?;
         let mut manifest: Option<Manifest> = None;
         let mut directories = Vec::with_capacity(samples.parts.len());
         let mut readers = Vec::with_capacity(samples.parts.len());
@@ -328,10 +330,9 @@ impl SamplesReader {
                     && descriptor.files[0].min_timestamp <= descriptor.files[0].max_timestamp,
                 "sample tail part inventory mismatch",
             )?;
-            let expected = &mut descriptor.files[0];
+            let expected = &descriptor.files[0];
             let directory =
                 metadata::PartTailIndex::new(tail.slice(..directory_len), start, expected)?;
-            expected.file_size = part.file_size;
             let first = expected.first;
             if let Some(manifest) = &mut manifest {
                 require(
@@ -356,6 +357,7 @@ impl SamplesReader {
         let manifest = manifest.ok_or_else(|| invalid("missing sample part tail"))?;
         Ok((
             SamplesDescriptor {
+                inventory: samples.clone(),
                 schema: manifest.schema(),
                 manifest: Arc::new(manifest),
                 tail_groups: Arc::new(directories),
@@ -435,6 +437,7 @@ impl SamplesFormatReader for SamplesReader {
                 .then(|| ipc_pages::flat_page_schema(&projected));
             return Ok(Box::pin(async_stream::try_stream! {
                 if empty { return; }
+                let samples = samples_meta(&handle)?;
                 let mut decoder = ipc_pages::Decoder::default();
                 let mut metrics = ColumnarReadMetrics::default();
                 for part in &manifest.files {
@@ -444,7 +447,7 @@ impl SamplesFormatReader for SamplesReader {
                     let reader = parts[part.part_id as usize].get_or_try_init(|| async {
                         let part_open_started = Instant::now();
                         let result =
-                        ObjectReader::open(cache.as_ref(), Some(&handle), crate::cache::file_cache::FileType::Samples(Some(part.part_id)), &store, &path, part.file_size).await;
+                        ObjectReader::open(cache.as_ref(), Some(&handle), crate::cache::file_cache::FileType::Samples(Some(part.part_id)), &store, &path, samples.parts[part.part_id as usize].file_size).await;
                         metrics.add_elapsed("samples_part_reader", part_open_started.elapsed());
                         result
                     }).await?;
@@ -514,6 +517,7 @@ impl SamplesFormatReader for SamplesReader {
         Ok(Box::pin(async_stream::try_stream! {
             let mut metrics = ColumnarReadMetrics::default();
             if empty { return; }
+            let samples = samples_meta(&handle)?;
             // One decoder and one scratch per stream, reused by every block. The decoder holds
             // the only zstd context this stream builds, and the scratch keeps its containers
             // instead of rebuilding them per block. Neither is shared with another stream.
@@ -553,7 +557,7 @@ impl SamplesFormatReader for SamplesReader {
                 let path = location::narthex_part_path(&prefix, part.part_id as usize, "samples");
                 // One lazy reader per accessed part, shared across this query's streams.
                 let reader = parts[part.part_id as usize].get_or_try_init(|| async {
-                    ObjectReader::open(cache.as_ref(), Some(&handle), crate::cache::file_cache::FileType::Samples(Some(part.part_id)), &store, &path, part.file_size).await
+                    ObjectReader::open(cache.as_ref(), Some(&handle), crate::cache::file_cache::FileType::Samples(Some(part.part_id)), &store, &path, samples.parts[part.part_id as usize].file_size).await
                 }).await?;
                 let object = MetadataPart { samples_location: Some((handle.region_id(), prefix.clone())), generation: manifest.generation, part_id: part.part_id };
                 let metadata_started = Instant::now();

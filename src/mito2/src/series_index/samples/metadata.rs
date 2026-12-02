@@ -905,10 +905,6 @@ impl PartTailIndex {
         Ok(Self { bytes, end })
     }
 
-    pub(super) fn tail_start(&self) -> u64 {
-        self.end
-    }
-
     pub(super) fn retained_size(&self) -> usize {
         std::mem::size_of::<Self>() + self.bytes.len()
     }
@@ -947,7 +943,7 @@ impl PartTailIndex {
 
     pub(super) fn all(&self, part: &super::Part) -> Result<Vec<Group>> {
         let groups = decode_groups(&self.bytes, self.end)?;
-        let expected = super::Part::from_groups(part.part_id, part.file_size, &groups)?;
+        let expected = super::Part::from_groups(part.part_id, &groups)?;
         require(*part == expected, "sample tail part inventory mismatch")?;
         Ok(groups)
     }

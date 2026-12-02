@@ -149,7 +149,7 @@ async fn key_longer_than_one_page_round_trips() {
     assert_eq!(vec![(1, 7, 100), (1, 7, 200)], collect_times(&batches));
     assert_eq!(vec![selection], exact_keys(&batches));
     // The stored key is the writer's key byte for byte.
-    let (manifest, trailer, page, bytes) = root_page(&store, &handle).await;
+    let (_, trailer, page, bytes) = root_page(&store, &handle).await;
     let Page::Leaf(blocks) = page else {
         panic!("one leaf page holds the fixture")
     };
@@ -174,7 +174,7 @@ async fn key_longer_than_one_page_round_trips() {
     assert!(metadata::descriptor_bytes(blocks[0].columns.len()) + 12 < 65_536 / 2);
     // The key area is part of the part, not of any page.
     assert!(trailer.key_end > trailer.payload_end);
-    assert!(manifest.files[0].file_size > trailer.key_end);
+    assert!(super::sample_parts(&handle)[0].file_size > trailer.key_end);
 }
 
 /// At the 1,024-field maximum the old layout left `65,536 - (12 + 48 + 44 * 1,027) = 20,288`
