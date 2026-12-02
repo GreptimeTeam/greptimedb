@@ -1027,7 +1027,7 @@ async fn test_shared_ingest_snapshot_during_manifest_work() {
     let mut env = TestEnv::new().await;
     let engine = env.create_engine(config()).await;
     let region_id = RegionId::new(1, 1);
-    let (snapshot, _) = seed_shared_inputs(&engine, region_id, &[(0, 3), (3, 6)]).await;
+    let (snapshot, _) = seed_shared_inputs(&engine, region_id, &[(0, 3), (3, 6)], false).await;
     let region = engine.get_region(region_id).unwrap();
     let selected = &snapshot.inputs[0];
     for state in [RegionLeaderState::Editing, RegionLeaderState::Altering] {
