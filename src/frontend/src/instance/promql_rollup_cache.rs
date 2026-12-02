@@ -70,10 +70,7 @@ impl Instance {
         let Some(cache) = self.promql_rollup_cache.as_ref() else {
             return Ok(None);
         };
-        if query_ctx
-            .extension(session::hints::PROMQL_ROLLUP_CACHE_NOCACHE)
-            .is_some()
-        {
+        if rollup_cache_bypassed(query_ctx) {
             return Ok(None);
         }
         // An instant query is one point, and the cache keys whole chunks of a grid.
@@ -235,6 +232,18 @@ impl Instance {
             read_preference: Some(query_ctx.read_preference().to_string()),
         })
     }
+}
+
+/// Whether the request asked for this one query to skip the cache.
+///
+/// The hint is a flag, so a bare (empty) value means "set" as much as the spellings of
+/// true do: `true`, any case of it, and `1`. A value of `false` or `0` leaves the cache
+/// on; the hint channel can carry those, while the Prometheus HTTP parameter parsing only
+/// ever stores `true`.
+fn rollup_cache_bypassed(query_ctx: &QueryContextRef) -> bool {
+    query_ctx
+        .extension(session::hints::PROMQL_ROLLUP_CACHE_NOCACHE)
+        .is_some_and(|value| value.is_empty() || value == "1" || value.eq_ignore_ascii_case("true"))
 }
 
 /// The planner that evaluated `plan`, which every cache key records.
@@ -1539,6 +1548,37 @@ mod tests {
             rows_of(&empty).schema().arrow_schema(),
             rows.schema().arrow_schema(),
             "an empty chunk answers with the schema of the read behind it"
+        );
+    }
+
+    #[test]
+    fn a_nocache_hint_of_false_leaves_the_cache_on() {
+        let ctx = |value: &str| {
+            Arc::new(
+                session::context::QueryContextBuilder::default()
+                    .set_extension(
+                        session::hints::PROMQL_ROLLUP_CACHE_NOCACHE.to_string(),
+                        value.to_string(),
+                    )
+                    .build(),
+            )
+        };
+        // The hint channel carries whatever the client sent, so only a value that says
+        // "set" may bypass.
+        for value in ["false", "0", "False"] {
+            assert!(
+                !rollup_cache_bypassed(&ctx(value)),
+                "{value:?} must leave the cache on"
+            );
+        }
+        for value in ["true", "TRUE", "1", ""] {
+            assert!(rollup_cache_bypassed(&ctx(value)), "{value:?} must bypass");
+        }
+        assert!(
+            !rollup_cache_bypassed(&Arc::new(
+                session::context::QueryContextBuilder::default().build()
+            )),
+            "a request without the hint does not bypass"
         );
     }
 
