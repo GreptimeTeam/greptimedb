@@ -88,7 +88,7 @@ use crate::read::unordered_scan::UnorderedScan;
 use crate::read::{BoxedRecordBatchStream, RecordBatch};
 use crate::region::options::MergeMode;
 use crate::region::version::VersionRef;
-use crate::sst::file::FileHandle;
+use crate::sst::file::{FileHandle, RowSequenceProvenance};
 use crate::sst::index::bloom_filter::applier::{
     BloomFilterIndexApplierBuilder, BloomFilterIndexApplierRef,
 };
@@ -2456,11 +2456,17 @@ fn pre_filter_mode(append_mode: bool, merge_mode: MergeMode) -> PreFilterMode {
 /// anything: it compares every row against the cursor of the region that allocated its
 /// number. The barrier and the target-effective marker then say nothing about the encoded
 /// numbers, so the file-level capability such a read needs is proof of them
-/// (`FileMeta::has_original_row_sequences`). Every file the time range selects must
-/// carry that proof before the file is pruned or a row of it is compared, which is the
-/// single gate: a file whose bytes are a uniform barrier, a folded version, or an
-/// unproved legacy encoding has no physical maximum a cursor bounds, so pruning it by
-/// its barrier or filtering its rows by it would report an empty or a partial success.
+/// (`FileMeta::physical_row_sequence_proof`). Every file the time range selects must prove
+/// that its own bytes carry the numbers the allocating region assigned, which is the single
+/// gate: a file whose bytes are a uniform barrier, a folded version, or an unproved legacy
+/// encoding has no physical maximum a cursor bounds, so pruning it by its barrier or
+/// filtering its rows by it would report an empty or a partial success.
+///
+/// A file that states a substitution bound proves the opposite: some of its numbers may be
+/// values a writer substituted, so the exact read has no way to say which of its rows a piece
+/// cursor already consumed. It is refused rather than served as a look-alike, and the refusal
+/// names the file and the time range it covers so the caller knows what it could not read
+/// exactly.
 pub(crate) fn exact_sequence_range(
     request: &ScanRequest,
     version: &crate::region::version::Version,
@@ -2494,21 +2500,47 @@ pub(crate) fn exact_sequence_range(
     {
         let meta = file.meta_ref();
         // The single proof gate of a physical-sequence read: it runs for every file the time
-        // range selects, before a barrier prunes it or a creator cursor bounds a row of it.
-        if physical_read && !meta.has_original_row_sequences() {
-            return SequenceRangeUnsupportedSnafu {
-                region_id: version.metadata.region_id,
-                min_seq: min.unwrap_or_default(),
-                max_seq: request.memtable_max_sequence.unwrap_or_default(),
-                reason: format!(
-                    "the physical-sequence read of file {} of region {} cannot prove that its \
-                     bytes carry the numbers the allocating region assigned to its rows, so \
-                     neither its barrier nor a creator cursor can tell which of them a read \
-                     already consumed",
-                    meta.file_id, meta.region_id
-                ),
+        // range selects, before a barrier prunes it or a creator cursor bounds a row of it. A
+        // file that proves nothing is not the same as a file that proves no substitution: its
+        // bytes are unproved, so neither its barrier nor its rows can be bounded and the read
+        // fails closed.
+        if physical_read {
+            match meta.physical_row_sequence_proof() {
+                Some(RowSequenceProvenance::Original) => {}
+                Some(RowSequenceProvenance::SubstitutedUpTo { cut }) => {
+                    let (start, end) = meta.time_range;
+                    return SequenceRangeUnsupportedSnafu {
+                        region_id: version.metadata.region_id,
+                        min_seq: min.unwrap_or_default(),
+                        max_seq: request.memtable_max_sequence.unwrap_or_default(),
+                        reason: format!(
+                            "file {} of region {} states that its rows may carry substituted \
+                             sequence numbers up to {cut}, so the exact read cannot tell which \
+                             of its rows a cursor already consumed; the refused range is \
+                             [{start:?}, {end:?}]",
+                            meta.file_id, meta.region_id
+                        ),
+                    }
+                    .fail();
+                }
+                None => {
+                    let (start, end) = meta.time_range;
+                    return SequenceRangeUnsupportedSnafu {
+                        region_id: version.metadata.region_id,
+                        min_seq: min.unwrap_or_default(),
+                        max_seq: request.memtable_max_sequence.unwrap_or_default(),
+                        reason: format!(
+                            "the physical-sequence read of file {} of region {} cannot prove that \
+                             its bytes carry the numbers the allocating region assigned to its \
+                             rows, so neither its barrier nor a creator cursor can tell which of \
+                             them a read already consumed; the refused range is \
+                             [{start:?}, {end:?}]",
+                            meta.file_id, meta.region_id,
+                        ),
+                    }
+                    .fail();
+                }
             }
-            .fail();
         }
         // A physical-sequence read keeps the creator's numbers, which the barrier does not bound:
         // the file is kept and filtered by the creator's cursors.
@@ -4433,6 +4465,86 @@ mod tests {
         let (files, range) = exact_sequence_range(&unopted, &version).unwrap();
         assert!(files.is_empty());
         assert_eq!(Some(SequenceRange::GtLtEq { min: 3, max: 20 }), range);
+    }
+
+    /// A file that states a substitution bound is refused rather than served as a look-alike: the
+    /// exact read cannot tell which of its rows a piece cursor already consumed, so it names the
+    /// file and the time range it could not serve. A zero cut is the widest bound and fails
+    /// closed for the same reason, and a read that did not opt in keeps its rows.
+    #[test]
+    fn test_exact_sequence_selection_refuses_a_substituted_file() {
+        use std::num::NonZeroU64;
+
+        use common_time::Timestamp;
+
+        use crate::sst::file::RowSequenceProvenance;
+        use crate::test_util::new_noop_file_purger;
+
+        let metadata = Arc::new(metadata_with_primary_key(vec![0, 1], false));
+        let file_id = store_api::storage::FileId::random();
+        for cut in [0, 3] {
+            let mutable = crate::memtable::time_partition::TimePartitions::new(
+                metadata.clone(),
+                Arc::new(crate::test_util::memtable_util::EmptyMemtableBuilder::default()),
+                0,
+                None,
+            );
+            let substituted = RowSequenceProvenance::substituted_up_to(cut);
+            let version = crate::region::version::VersionBuilder::new(metadata.clone(), mutable)
+                .options(crate::region::options::RegionOptions {
+                    preserve_row_sequence: true,
+                    ..Default::default()
+                })
+                .add_files(
+                    new_noop_file_purger(),
+                    [FileMeta {
+                        region_id: metadata.region_id,
+                        file_id,
+                        sequence: NonZeroU64::new(3),
+                        preserve_row_sequence: true,
+                        row_sequence_provenance: Some(substituted),
+                        time_range: (
+                            Timestamp::new_millisecond(1_000),
+                            Timestamp::new_millisecond(5_000),
+                        ),
+                        ..Default::default()
+                    }]
+                    .into_iter(),
+                )
+                .build();
+            let request = ScanRequest {
+                exact_sequence_range: true,
+                read_row_sequence: true,
+                memtable_min_sequence: Some(0),
+                memtable_max_sequence: Some(20),
+                creator_cursor_shards: Some(Arc::new(BTreeMap::from([(
+                    metadata.region_id.as_u64(),
+                    vec![CursorShard::whole_domain(0)],
+                )]))),
+                ..Default::default()
+            };
+            let err = exact_sequence_range(&request, &version).unwrap_err();
+            let crate::error::Error::SequenceRangeUnsupported { reason, .. } = &err else {
+                panic!("an exact read must refuse a substituted file, got {err}");
+            };
+            assert!(
+                reason.contains(&file_id.to_string())
+                    && reason.contains(&format!("up to {cut}"))
+                    && reason.contains("1000::Millisecond")
+                    && reason.contains("5000::Millisecond"),
+                "the refusal names the file, its cut and the range it could not serve: {reason}"
+            );
+
+            // A read that compares no row's number has nothing to substitute, so it keeps the
+            // file: the refusal is the exact read's alone.
+            let unopted = ScanRequest {
+                read_row_sequence: false,
+                creator_cursor_shards: None,
+                ..request.clone()
+            };
+            let (files, _) = exact_sequence_range(&unopted, &version).unwrap();
+            assert_eq!(1, files.len(), "an ordinary read still selects the file");
+        }
     }
 
     #[tokio::test]

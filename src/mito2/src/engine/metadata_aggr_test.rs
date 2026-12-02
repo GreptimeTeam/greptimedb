@@ -942,6 +942,10 @@ async fn test_metadata_aggr_falls_back_after_legacy_checkpoint_rewrite() {
         assert_eq!(manifest.files.len(), 1);
         let file = manifest.files.values().next().unwrap().as_ref().clone();
         assert!(file.dedup_marker_trusted);
+        assert!(
+            file.row_sequence_provenance.is_some(),
+            "the flush stamped a uniform sequence, so the file states its bound"
+        );
         let legacy: LegacyManifest =
             serde_json::from_value(serde_json::to_value(manifest.as_ref()).unwrap()).unwrap();
         let bytes = serde_json::to_vec(&serde_json::json!({
@@ -966,6 +970,11 @@ async fn test_metadata_aggr_falls_back_after_legacy_checkpoint_rewrite() {
                 .unwrap()
                 .contains("\"dedup_marker_trusted\"")
         );
+        assert!(
+            !std::str::from_utf8(&loaded_bytes)
+                .unwrap()
+                .contains("\"row_sequence_provenance\"")
+        );
         (version, file)
     };
 
@@ -974,6 +983,9 @@ async fn test_metadata_aggr_falls_back_after_legacy_checkpoint_rewrite() {
     let recovered = region.manifest_ctx.manifest().await;
     assert_eq!(recovered.manifest_version, version);
     file.dedup_marker_trusted = false;
+    // The frozen legacy schema predates `row_sequence_provenance`, so the rewritten checkpoint
+    // carries no statement and the reopened region sees an unproved file.
+    file.row_sequence_provenance = None;
     assert_eq!(recovered.files[&file.file_id].as_ref(), &file);
 
     let scan = engine

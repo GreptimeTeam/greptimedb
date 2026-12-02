@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use api::v1::{ColumnSchema, Row, Rows};
@@ -28,6 +29,9 @@ use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
 use crate::error::Error;
 use crate::read::stream::ScanBatch;
+use crate::region::version::VersionBuilder;
+use crate::sst::file::{FileMeta, RowSequenceProvenance};
+use crate::sst::file_purger::NoopFilePurger;
 use crate::test_util;
 use crate::test_util::{CreateRequestBuilder, TestEnv};
 
@@ -371,4 +375,204 @@ async fn test_piece_scan_keeps_a_row_matching_two_overlapping_expressions() {
         "a row two overlapping pieces select is delivered once while either still owes it, and \
          omitted once both ranges exclude it"
     );
+}
+
+/// Rewrites the metadata of every file of `region`, leaving the bytes the reader decodes those of
+/// a real flushed SST.
+fn rewrite_file_meta(engine: &MitoEngine, region: RegionId, rewrite: impl Fn(&mut FileMeta)) {
+    let region_handle = engine.get_region(region).unwrap();
+    let version = region_handle.version_control.current().version;
+    let files = version
+        .ssts
+        .levels()
+        .iter()
+        .flat_map(|level| level.files())
+        .map(|file| {
+            let mut meta = file.meta_ref().clone();
+            rewrite(&mut meta);
+            meta
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        !files.is_empty(),
+        "the region must have flushed a file for its metadata to be rewritten"
+    );
+    let version = VersionBuilder::from_version(version)
+        .clear_files()
+        .add_files(Arc::new(NoopFilePurger), files.into_iter())
+        .build();
+    region_handle
+        .version_control
+        .overwrite_current(Arc::new(version));
+}
+
+/// Stamps a substitution bound on each file of `region` to exercise the reader against real SST
+/// rows.
+fn prove_substituted_cut(engine: &MitoEngine, region: RegionId, cut: u64, barrier: Option<u64>) {
+    rewrite_file_meta(engine, region, |meta| {
+        meta.row_sequence_provenance = Some(RowSequenceProvenance::SubstitutedUpTo { cut });
+        if let Some(barrier) = barrier {
+            meta.sequence = NonZeroU64::new(barrier);
+        }
+    });
+}
+
+/// Removes whatever proof of per-row numbering every file of `region` states, so a read meets a
+/// file whose bytes cannot be bounded: the encoding a legacy import or a pre-option flush leaves.
+pub(crate) fn withdraw_row_sequence_proof(engine: &MitoEngine, region: RegionId) {
+    rewrite_file_meta(engine, region, |meta| {
+        meta.row_sequence_provenance = None;
+    });
+}
+
+/// A file that states a substitution bound is refused, and the refusal names the file, its cut and
+/// the range it could not serve. An ordinary read of the same file keeps every row: only the exact
+/// read lost the ability to decide which of its rows a cursor already consumed.
+#[tokio::test]
+async fn test_piece_scan_refuses_a_file_that_states_a_substituted_cut() {
+    let mut env = TestEnv::with_prefix("test_piece_scan_refuses_substituted_rows").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region = RegionId::new(1, 1);
+
+    let schema = create_region(&engine, region, "primary_key").await;
+    test_util::put_rows(
+        &engine,
+        region,
+        Rows {
+            schema,
+            // Five rows of the series `1`, numbered 1..=5, timestamped 1000..=5000.
+            rows: test_util::build_rows_for_key("1", 1, 6, 0),
+        },
+    )
+    .await;
+    test_util::flush_region(&engine, region, None).await;
+    let file = only_file(&engine, region);
+    prove_substituted_cut(&engine, region, 3, None);
+
+    let err = scan_error(
+        &engine,
+        region,
+        piece_scan(region, vec![piece_cursor("0", "9", 0)], 0, 20),
+    )
+    .await;
+    let Error::SequenceRangeUnsupported {
+        region_id, reason, ..
+    } = &err
+    else {
+        panic!("an exact read of a substituted file must be refused, got {err}");
+    };
+    assert_eq!(region, *region_id);
+    assert!(
+        reason.contains(&file.file_id.to_string())
+            && reason.contains("up to 3")
+            && reason.contains("1000::Millisecond")
+            && reason.contains("5000::Millisecond"),
+        "the refusal names the file, its cut and the range it could not serve: {reason}"
+    );
+
+    // An ordinary read compares no row's number, so it delivers every row of the refused file.
+    let mut seen = scan_row_sequences(&engine, region, legacy_scan(0, 20))
+        .await
+        .into_iter()
+        .map(|(timestamp, _)| timestamp)
+        .collect::<Vec<_>>();
+    seen.sort_unstable();
+    assert_eq!(
+        vec![1_000, 2_000, 3_000, 4_000, 5_000],
+        seen,
+        "a normal read still sees every row of the refused file"
+    );
+}
+
+/// A cut of zero states that the column carries no per-row numbering at all, so it is the widest
+/// statement a file can make and the exact read is refused for it like for any other bound: the
+/// rows it covers are exactly the ones no cursor can account for.
+#[tokio::test]
+async fn test_piece_scan_refuses_a_zero_cut() {
+    let mut env = TestEnv::with_prefix("test_piece_scan_refuses_a_zero_cut").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region = RegionId::new(1, 1);
+
+    let schema = create_region(&engine, region, "primary_key").await;
+    test_util::put_rows(
+        &engine,
+        region,
+        Rows {
+            schema,
+            rows: test_util::build_rows_for_key("1", 0, 5, 0),
+        },
+    )
+    .await;
+    test_util::flush_region(&engine, region, None).await;
+    let file = only_file(&engine, region);
+    prove_substituted_cut(&engine, region, 0, None);
+
+    let err = scan_error(
+        &engine,
+        region,
+        piece_scan(region, vec![piece_cursor("0", "9", 0)], 0, 20),
+    )
+    .await;
+    let Error::SequenceRangeUnsupported { reason, .. } = &err else {
+        panic!("a zero cut must fail closed like any other substitution bound, got {err}");
+    };
+    assert!(
+        reason.contains(&file.file_id.to_string()) && reason.contains("up to 0"),
+        "the refusal names the file and its cut: {reason}"
+    );
+}
+
+/// The proof of a file of this region decides the read: a file that states no bound at all is
+/// refused on the same gate as a substituted one, and a read that did not opt in keeps its rows.
+#[tokio::test]
+async fn test_piece_scan_refuses_an_unproved_file_and_a_legacy_read_keeps_it() {
+    let mut env = TestEnv::with_prefix("test_piece_scan_unproved_file").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region = RegionId::new(1, 1);
+
+    let schema = create_region(&engine, region, "primary_key").await;
+    test_util::put_rows(
+        &engine,
+        region,
+        Rows {
+            schema,
+            rows: test_util::build_rows_for_key("1", 1, 6, 0),
+        },
+    )
+    .await;
+    test_util::flush_region(&engine, region, None).await;
+    withdraw_row_sequence_proof(&engine, region);
+
+    let err = scan_error(
+        &engine,
+        region,
+        piece_scan(region, vec![piece_cursor("0", "9", 0)], 0, 20),
+    )
+    .await;
+    assert!(
+        matches!(err, Error::SequenceRangeUnsupported { .. }),
+        "a file with no proof fails closed: {err}"
+    );
+
+    let seen = scan_row_sequences(&engine, region, legacy_scan(0, 20)).await;
+    assert_eq!(
+        5,
+        seen.len(),
+        "an ordinary read keeps every row of a file it cannot bound"
+    );
+}
+
+/// The one file the region holds after a flush.
+fn only_file(engine: &MitoEngine, region: RegionId) -> FileMeta {
+    let region = engine.get_region(region).unwrap();
+    let files = region
+        .version()
+        .ssts
+        .levels()
+        .iter()
+        .flat_map(|level| level.files())
+        .map(|file| file.meta_ref().clone())
+        .collect::<Vec<_>>();
+    assert_eq!(1, files.len(), "the flush wrote exactly one file");
+    files.into_iter().next().unwrap()
 }

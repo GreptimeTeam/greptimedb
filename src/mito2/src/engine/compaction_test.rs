@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,13 +35,15 @@ use store_api::region_request::{
     RegionDeleteRequest, RegionFlushRequest, RegionOpenRequest, RegionRequest,
     RegionTruncateRequest, SetRegionOption, StagingPartitionDirective,
 };
-use store_api::storage::{RegionId, ScanRequest};
+use store_api::storage::{CursorShard, RegionId, ScanRequest};
 use tokio::sync::{Notify, Semaphore};
 
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
 use crate::engine::listener::{CompactionListener, EventListener};
-use crate::sst::file::RegionFileId;
+use crate::engine::scan_slice_test::scan_error;
+use crate::error::Error;
+use crate::sst::file::{RegionFileId, RowSequenceProvenance};
 use crate::test_util::batch_util::sort_batches_and_print;
 use crate::test_util::{
     CreateRequestBuilder, TestEnv, build_rows_for_key, column_metadata_to_column_schema, put_rows,
@@ -473,6 +475,20 @@ async fn test_flush_and_compaction_row_sequence_provenance(#[case] preserve_row_
             .iter()
             .all(|file| file.meta_ref().has_original_row_sequences() == preserve_row_sequence)
     );
+    // The published flush output states what the encoder did to the column: a uniform
+    // stamped sequence is a substitution covering every row, and a kept number is the
+    // allocator's own.
+    for file in &flushed {
+        let meta = file.meta_ref();
+        match meta.physical_row_sequence_proof() {
+            Some(RowSequenceProvenance::Original) => assert!(preserve_row_sequence),
+            Some(RowSequenceProvenance::SubstitutedUpTo { cut }) => {
+                assert!(!preserve_row_sequence);
+                assert_eq!(meta.sequence.map(|sequence| sequence.get()), Some(cut));
+            }
+            None => panic!("a flushed Parquet file states what its encoder did to the column"),
+        }
+    }
 
     engine
         .handle_request(
@@ -4341,5 +4357,313 @@ async fn test_automatic_units_share_engine_capacity_and_wait_for_batch_exit(
             rows.iter().map(|b| b.num_rows()).sum::<usize>()
         );
     }
+    engine.stop().await.unwrap();
+}
+
+/// A region compaction that rolls one output over into several physical SSTs states the bound of
+/// its inputs on every object it wrote: the merge cannot attribute an object's rows to the input
+/// they came from, so one substituted input bounds the whole output, and an exact read refuses it
+/// instead of serving numbers the merge cannot vouch for.
+#[tokio::test]
+async fn test_compaction_rollover_states_the_bound_of_its_inputs() {
+    use crate::manifest::action::RegionEdit;
+
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            min_compaction_interval: Duration::from_secs(3600),
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .insert_option("preserve_row_sequence", "true")
+        .insert_option("compaction.type", "twcs")
+        // One hour would split these rows into several windows; a wide one keeps both inputs in
+        // a single output, which the byte-sized threshold then rolls over into two objects.
+        .insert_option("compaction.twcs.time_window", "100h")
+        .insert_option("compaction.twcs.max_output_file_size", "1B")
+        // The threshold is only checked between batches, against the bytes the Parquet writer has
+        // already flushed. Row groups of 50 rows make it exceed the threshold long before the
+        // series boundary, which is where the rollover can happen in a primary-key region.
+        .insert_option("max_row_group_row_count", "50")
+        .build();
+    let columns = crate::test_util::rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+
+    // The Original input fills more than one read batch of the series `a`, numbered 1..=n. The
+    // row it holds at number 4 is unrelated to the bound its sibling's rows carry.
+    let original_rows = crate::sst::parquet::DEFAULT_READ_BATCH_SIZE + 808;
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: columns.clone(),
+            rows: build_rows_for_key("a", 0, original_rows, 0),
+        },
+    )
+    .await;
+    flush(&engine, region_id).await;
+    // The bounded input holds one batch of the series `b`, numbered after `a` and timestamped
+    // after it, so a series boundary separates the two inputs.
+    let cut_rows = 100;
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: columns.clone(),
+            rows: build_rows_for_key("b", original_rows, original_rows + cut_rows, 0),
+        },
+    )
+    .await;
+    flush(&engine, region_id).await;
+
+    // A read of an ordinary query sees every row before the compaction.
+    let before = RecordBatches::try_collect(
+        engine
+            .scan_to_stream(region_id, ScanRequest::default())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let region = engine.get_region(region_id).unwrap();
+    let version = region.version();
+    let mut inputs = version
+        .ssts
+        .levels()
+        .iter()
+        .flat_map(|level| level.files())
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(2, inputs.len(), "two flushed SSTs to merge");
+    inputs.sort_unstable_by_key(|file| file.meta_ref().sequence);
+    let original_input = inputs[0].clone();
+    let cut_input = inputs[1].clone();
+    assert!(
+        original_input.meta_ref().has_original_row_sequences(),
+        "a preserving flush states the numbers it allocated"
+    );
+    let cut = cut_input
+        .meta_ref()
+        .sequence
+        .expect("a flushed file states its sequence bound")
+        .get();
+    // An earlier merge that substituted the cut-bearing input's rows at its barrier left this
+    // statement. Rows at or below it may be substitution values, rows above it are original.
+    let mut cut_meta = cut_input.meta_ref().clone();
+    cut_meta.row_sequence_provenance = Some(RowSequenceProvenance::substituted_up_to(cut));
+    region.version_control.apply_edit(
+        Some(RegionEdit {
+            files_to_add: vec![cut_meta],
+            ..Default::default()
+        }),
+        &[],
+        region.file_purger.clone(),
+    );
+
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Compact(RegionCompactRequest {
+                options: api::v1::region::compact_request::Options::StrictWindow(
+                    api::v1::region::StrictWindow {
+                        // Wide enough to keep every row in one output, which the byte-sized file
+                        // limit then rolls over at the series boundary.
+                        window_seconds: 100 * 3600,
+                    },
+                ),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+    let region = engine.get_region(region_id).unwrap();
+    let version = region.version();
+    let outputs = version
+        .ssts
+        .levels()
+        .iter()
+        .flat_map(|level| level.files())
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(
+        2,
+        outputs.len(),
+        "the byte-sized output size must roll the one output over at the series boundary"
+    );
+    let input_ids = inputs
+        .iter()
+        .map(|file| file.meta_ref().file_id)
+        .collect::<HashSet<_>>();
+    assert!(
+        outputs
+            .iter()
+            .all(|file| !input_ids.contains(&file.meta_ref().file_id)),
+        "both objects are new physical SSTs this compaction wrote, not its inputs passed through"
+    );
+    let mut by_rows = outputs
+        .iter()
+        .map(|file| (file.meta_ref().num_rows, file.clone()))
+        .collect::<Vec<_>>();
+    // Ascending by rows: the bounded input's object holds one batch, the Original one more.
+    by_rows.sort_unstable_by_key(|(num_rows, _)| *num_rows);
+    let (cut_count, cut_output) = &by_rows[0];
+    let (original_count, original_output) = &by_rows[1];
+    assert_eq!(
+        (original_rows as u64, cut_rows as u64),
+        (*original_count, *cut_count),
+        "each object holds exactly one input's rows"
+    );
+    for output in [original_output, cut_output] {
+        assert_eq!(
+            Some(RowSequenceProvenance::substituted_up_to(cut)),
+            output.meta_ref().physical_row_sequence_proof(),
+            "every object of the merge states the bound one of its inputs carries"
+        );
+    }
+
+    // A normal read still returns every row, and the exact read of the region is refused because
+    // its objects state a bound.
+    let after = RecordBatches::try_collect(
+        engine
+            .scan_to_stream(region_id, ScanRequest::default())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        sort_batches_and_print(&before, &["tag_0", "ts"]),
+        sort_batches_and_print(&after, &["tag_0", "ts"])
+    );
+
+    let request = ScanRequest {
+        exact_sequence_range: true,
+        read_row_sequence: true,
+        memtable_min_sequence: Some(0),
+        memtable_max_sequence: Some(u64::MAX),
+        creator_cursor_shards: Some(Arc::new(BTreeMap::from([(
+            region_id.as_u64(),
+            vec![CursorShard::whole_domain(0)],
+        )]))),
+        ..Default::default()
+    };
+    let err = scan_error(&engine, region_id, request).await;
+    let Error::SequenceRangeUnsupported { reason, .. } = &err else {
+        panic!("an exact read over a region with a bound object must be refused, got {err}");
+    };
+    assert!(
+        [original_output, cut_output]
+            .iter()
+            .any(|output| reason.contains(&output.meta_ref().file_id.to_string())),
+        "the refusal names the object that states the bound: {reason}"
+    );
+    engine.stop().await.unwrap();
+}
+
+/// The substituted bound the selected inputs of a single-region compaction carry is written into
+/// the published `FileMeta` of every output, which is what makes a later exact read of it fail
+/// closed.
+#[tokio::test]
+async fn test_compaction_writes_the_substituted_cut_into_file_meta() {
+    use crate::manifest::action::RegionEdit;
+
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            schedule_compaction_after_edit: false,
+            min_compaction_interval: Duration::from_secs(3600),
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+
+    // An append-only region that keeps its row numbering, so the merge keeps the column and
+    // the bound it states describes rows that are still numbered by their creator.
+    let request = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .insert_option("preserve_row_sequence", "true")
+        .insert_option("compaction.type", "twcs")
+        .insert_option("compaction.twcs.time_window", "1h")
+        .build();
+    let column_schemas = request
+        .column_metadatas
+        .iter()
+        .map(column_metadata_to_column_schema)
+        .collect::<Vec<_>>();
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    put_and_flush(&engine, region_id, &column_schemas, 0..10).await;
+    put_and_flush(&engine, region_id, &column_schemas, 10..20).await;
+
+    // Every input already carries a bound, the way an earlier merge that substituted the
+    // rows of a foreign file left it. A merge must never lose one: the rows it stands for
+    // stay substituted in the output.
+    let region = engine.get_region(region_id).unwrap();
+    let version = region.version();
+    let inputs = version
+        .ssts
+        .levels()
+        .iter()
+        .flat_map(|level| level.files.values())
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(2, inputs.len(), "two flushed SSTs to merge");
+    let raised = inputs
+        .iter()
+        .map(|file| {
+            let mut meta = file.meta_ref().clone();
+            meta.row_sequence_provenance = Some(RowSequenceProvenance::substituted_up_to(9));
+            meta
+        })
+        .collect::<Vec<_>>();
+    region.version_control.apply_edit(
+        Some(RegionEdit {
+            files_to_add: raised,
+            ..Default::default()
+        }),
+        &[],
+        region.file_purger.clone(),
+    );
+
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Compact(RegionCompactRequest {
+                options: api::v1::region::compact_request::Options::StrictWindow(
+                    api::v1::region::StrictWindow {
+                        window_seconds: 3600,
+                    },
+                ),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+    let region = engine.get_region(region_id).unwrap();
+    let version = region.version();
+    let files = version
+        .ssts
+        .levels()
+        .iter()
+        .flat_map(|level| level.files.values())
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(1, files.len(), "the two inputs are merged into one output");
+    assert_eq!(
+        Some(RowSequenceProvenance::SubstitutedUpTo { cut: 9 }),
+        files[0].meta_ref().physical_row_sequence_proof(),
+        "the written file meta of the compaction output carries the bound it inherited"
+    );
     engine.stop().await.unwrap();
 }
