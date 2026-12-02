@@ -3593,13 +3593,15 @@ async fn a_child_failure_is_terminal_on_every_output() {
     let context = SessionContext::default().task_ctx();
     let mut streams = (0..3)
         .map(|partition| {
-            plan.execute(partition, Arc::clone(&context))
-                .expect("the output executes")
+            let frames = plan
+                .execute(partition, Arc::clone(&context))
+                .expect("the output executes");
+            unpack_evaluated_series(frames, None).expect("the output declares an evaluated frame")
         })
         .collect::<Vec<_>>();
 
     for (partition, stream) in streams.iter_mut().enumerate() {
-        let error = tokio::time::timeout(Duration::from_secs(10), terminal_error(stream))
+        let error = tokio::time::timeout(Duration::from_secs(10), evaluated_terminal_error(stream))
             .await
             .unwrap_or_else(|_| panic!("output partition {partition} never ended"))
             .unwrap_or_else(|| {
@@ -3995,7 +3997,7 @@ async fn multiple_producers_and_owners_merge_exact_full_label_identities() {
     let mut partitions = vec![Vec::new(), Vec::new(), Vec::new()];
     for metric in identities.iter() {
         for (partition, position) in [0, 10, 20].into_iter().enumerate() {
-            partitions[partition].push(Step::chunk(chunk(metric.clone(), position, 1, true)));
+            partitions[partition].push(Step::chunk(chunk(metric.clone(), position, 2, true)));
         }
     }
     let plan: Arc<dyn ExecutionPlan> = node(scripted(partitions), 2);
@@ -4005,7 +4007,7 @@ async fn multiple_producers_and_owners_merge_exact_full_label_identities() {
         let expected = identities
             .iter()
             .filter(|metric| routing.output(metric) == owner)
-            .map(|metric| (metric.clone(), vec![0, 10, 20]))
+            .map(|metric| (metric.clone(), vec![0, 1, 10, 11, 20, 21]))
             .collect::<Vec<_>>();
         assert!(!expected.is_empty(), "each output receives a real identity");
         assert_output_contract(chunks, &expected);
@@ -6878,11 +6880,15 @@ async fn a_chain_that_outgrows_the_pool_ends_every_output_and_releases_it() {
 #[tokio::test]
 async fn dropping_a_raw_open_chain_cancels_and_releases_its_reservation() {
     let switch = Arc::new(Switch::default());
+    // One open chunk, so the drop always lands while the producer is parked at EOF.
     let child = raw_scripted(vec![RawPartition::open_until(
-        vec![
-            raw_chunk("k", Some(raw_metric("a")), &[1], vec![Some(1.0)], false),
-            raw_chunk("k", Some(raw_metric("a")), &[2], vec![Some(2.0)], false),
-        ],
+        vec![raw_chunk(
+            "k",
+            Some(raw_metric("a")),
+            &[1],
+            vec![Some(1.0)],
+            false,
+        )],
         &switch,
     )]);
     let plan = raw_node(child, 1);

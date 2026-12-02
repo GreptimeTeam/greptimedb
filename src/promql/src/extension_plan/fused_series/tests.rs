@@ -8173,6 +8173,12 @@ async fn a_frame_carries_the_closing_chunk_a_row_table_drops() {
         true,
     );
     let tree = rate_tree();
+    // One runtime input takes the chunk, so the push moves it instead of cloning it.
+    let execution =
+        NativeExecutionState::try_new(&tree, Arc::new(UnboundedMemoryPool::default()), None)
+            .expect("a rate tree has a runtime");
+    assert_eq!(1, execution.input_ids(0).count());
+    drop(execution);
     let node = frame_node(&tree);
     let exec = plan_of(node, memory_exec(vec![frame_of(&schema, &chunk)]))
         .expect("the runtime executes the tree");
