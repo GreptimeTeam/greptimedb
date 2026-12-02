@@ -1986,4 +1986,323 @@ mod tests {
             "the other target keeps its own domain too"
         );
     }
+
+    #[test]
+    fn test_remap_owned_range_narrows_and_unions() {
+        let source = RegionId::new(1, 1);
+        let other = RegionId::new(1, 2);
+        let target = RegionId::new(1, 3);
+
+        // Creator expression of the shared file: the region that flushed it.
+        let file_domain = range_expr("u", 0, 100);
+        let left = range_expr("u", 0, 50);
+        let right = range_expr("u", 50, 100);
+
+        let mut owning = create_manifest(source, 1, Some(file_domain.clone()), 100, 200);
+        set_manifest_domain(&mut owning, Some(file_domain.clone()));
+        let file_id = *owning.files.keys().next().unwrap();
+
+        // A target whose domain equals the creator still keeps that domain: write
+        // admission does not constrain a file's physical rows to the creator
+        // expression, so dropping it would let a sibling target keep a row this
+        // target must not see.
+        let remapped = remap_into(source, owning.clone(), target, file_domain.clone());
+        assert_eq!(
+            Some(&file_domain),
+            remapped.files[&file_id].owned_range.as_deref()
+        );
+
+        // Narrowing by the target domain; the source domain is dropped because it is
+        // the creator expression.
+        let remapped = remap_into(source, owning.clone(), target, left.clone());
+        assert_eq!(Some(&left), remapped.files[&file_id].owned_range.as_deref());
+
+        // An unpartitioned source narrows too: `None` imposes nothing, it does not
+        // authorize the rows the target domain excludes.
+        let mut unpartitioned = create_manifest(source, 1, None, 100, 200);
+        set_manifest_domain(&mut unpartitioned, None);
+        let file_id = *unpartitioned.files.keys().next().unwrap();
+        let remapped = remap_into(source, unpartitioned, target, left.clone());
+        assert_eq!(Some(&left), remapped.files[&file_id].owned_range.as_deref());
+
+        // The same physical file reaches the target from two source regions, so the
+        // target may read the union of both ranges.
+        let mut left_manifest = create_manifest(source, 1, Some(file_domain.clone()), 100, 200);
+        set_manifest_domain(&mut left_manifest, Some(left.clone()));
+        let file_id = *left_manifest.files.keys().next().unwrap();
+        let mut right_manifest = create_manifest(other, 0, Some(file_domain.clone()), 100, 200);
+        set_manifest_domain(&mut right_manifest, Some(right.clone()));
+        right_manifest
+            .files
+            .insert(file_id, left_manifest.files[&file_id].clone());
+        let mut remapper = RemapManifest::new(
+            HashMap::from([(source, left_manifest), (other, right_manifest)]),
+            HashMap::from([(target, file_domain.clone())]),
+            HashMap::from([(source, vec![target]), (other, vec![target])]),
+        );
+        // The same object reaching one target from two sources is the shape admission
+        // refuses: a holder that did not create it may also hold a copy, so a merge
+        // could read one row twice. Merging a shared reference is reachable only after
+        // every holder materialised its own file, which makes the ids distinct and
+        // leaves nothing to union.
+        let err = remapper.remap_manifests().unwrap_err();
+        assert!(
+            matches!(&err, Error::ForeignFilePartitionExpr { .. }),
+            "unexpected error: {err:?}"
+        );
+
+        // The union itself stays defined for a merge admission does allow: it keeps
+        // either operand's rows, and the caller restricts the result by the target.
+        let owned = RemapManifest::union_owned_range(target, Some(&left), Some(&right))
+            .unwrap()
+            .expect("the union must authorize rows");
+        let forward = PartitionExpr::new(
+            Operand::Expr(left.clone()),
+            RestrictedOp::Or,
+            Operand::Expr(right.clone()),
+        );
+        let backward = PartitionExpr::new(
+            Operand::Expr(right.clone()),
+            RestrictedOp::Or,
+            Operand::Expr(left.clone()),
+        );
+        assert!(
+            owned == forward || owned == backward,
+            "unexpected union: {owned:?}"
+        );
+    }
+
+    /// A remap never hands the apply path an entry it would refuse: every entry of
+    /// every target carries a range, because the target expression is always one of
+    /// its operands.
+    ///
+    /// Together with
+    /// `worker::handle_apply_staging::tests::test_remap_install_without_an_owned_range_is_refused`
+    /// (an entry without a range is refused, which is how an old remap's output is
+    /// stopped by a new node) this pins the upgrade boundary from both sides: what a
+    /// build that understands `owned_range` publishes, and what it accepts.
+    #[test]
+    fn test_every_remapped_entry_carries_an_owned_range() {
+        let source = RegionId::new(1, 1);
+        let co_holder = RegionId::new(1, 2);
+        let split_left = RegionId::new(1, 3);
+        let split_right = RegionId::new(1, 4);
+        let merged = RegionId::new(1, 5);
+
+        let whole = range_expr("k", 0, 100);
+        let left = range_expr("k", 0, 50);
+        let right = range_expr("k", 50, 100);
+
+        // One physical file, two holders, each authorized for one half; its creator
+        // expression is its own half, so it owns the object it publishes.
+        let mut holder = create_manifest(source, 1, Some(left.clone()), 1, 1);
+        let file_id = *holder.files.keys().next().unwrap();
+        let mut held = (*holder.files[&file_id]).clone();
+        held.owned_range = Some(PartitionExprRef::from(left.clone()));
+        holder.files.insert(file_id, FileMetaRef::from(held));
+        // The co-holder materialised its half: a merge is admitted only for objects a
+        // participant created itself, so the copy carries its own id and range.
+        let mut co = create_manifest(co_holder, 1, Some(right.clone()), 1, 1);
+        let co_file_id = *co.files.keys().next().unwrap();
+        let mut co_held = (*co.files[&co_file_id]).clone();
+        co_held.owned_range = Some(PartitionExprRef::from(right.clone()));
+        co.files.insert(co_file_id, FileMetaRef::from(co_held));
+
+        // Both halves of a split, and a merge of both holders into one region.
+        let remapped = RemapManifest::new(
+            HashMap::from([(source, holder), (co_holder, co)]),
+            HashMap::from([
+                (split_left, left.clone()),
+                (split_right, right.clone()),
+                (merged, whole.clone()),
+            ]),
+            HashMap::from([
+                (source, vec![split_left, merged]),
+                (co_holder, vec![split_right, merged]),
+            ]),
+        )
+        .remap_manifests()
+        .unwrap()
+        .new_manifests;
+
+        for (region_id, manifest) in &remapped {
+            assert!(
+                !manifest.files.is_empty(),
+                "region {region_id} kept no file"
+            );
+            for (file_id, entry) in &manifest.files {
+                assert!(
+                    entry.owned_range.is_some(),
+                    "region {region_id} entry {file_id:?} must carry a range"
+                );
+            }
+        }
+        // A target that sees the reference once only publishes its own domain.
+        assert_eq!(
+            Some(&left),
+            remapped[&split_left].files[&file_id].owned_range.as_deref()
+        );
+        assert_eq!(
+            Some(&right),
+            remapped[&split_right].files[&co_file_id]
+                .owned_range
+                .as_deref()
+        );
+        // The merge keeps one entry per holder, each restricted to the half its holder
+        // owns: with both halves materialised there is no shared object to union.
+        let merged_ranges: Vec<_> = remapped[&merged]
+            .files
+            .values()
+            .map(|entry| {
+                entry
+                    .owned_range
+                    .as_deref()
+                    .cloned()
+                    .expect("the merge must authorize rows")
+            })
+            .collect();
+        assert_eq!(
+            2,
+            merged_ranges.len(),
+            "one entry per holder survives: {merged_ranges:?}"
+        );
+        assert_ne!(
+            merged_ranges[0], merged_ranges[1],
+            "each entry keeps its own half: {merged_ranges:?}"
+        );
+    }
+
+    /// Rewrites a remapped manifest as the one a region compaction publishes: the range
+    /// it just received, stamped into a file the region created itself.
+    ///
+    /// Admission refuses a merge whose participant holds an object another region
+    /// created, so a holder has to materialise before it can be merged back.
+    fn materialise(
+        region: RegionId,
+        remapped: &RegionManifest,
+        domain: &PartitionExpr,
+    ) -> RegionManifest {
+        let mut file = (**remapped
+            .files
+            .values()
+            .next()
+            .expect("the split publishes one entry"))
+        .clone();
+        file.file_id = FileId::random();
+        file.region_id = region;
+        file.partition_expr = Some(domain.clone().into());
+        let mut manifest = create_manifest(
+            region,
+            0,
+            Some(domain.clone()),
+            remapped.flushed_entry_id,
+            remapped.flushed_sequence,
+        );
+        manifest.files.insert(file.file_id, FileMetaRef::from(file));
+        manifest
+    }
+
+    /// Nesting depth of an ownership expression.
+    fn owned_range_depth(expr: &PartitionExpr) -> usize {
+        RemapManifest::depth(expr)
+    }
+
+    #[test]
+    fn test_repeated_split_and_merge_keeps_the_owned_range_shallow() {
+        let source = RegionId::new(1, 1);
+        let left_region = RegionId::new(1, 2);
+        let right_region = RegionId::new(1, 3);
+        let merged_region = RegionId::new(1, 4);
+        let whole = range_expr("k", 0, 100);
+        let left = range_expr("k", 0, 50);
+        let right = range_expr("k", 50, 100);
+
+        let mut manifest = create_manifest(source, 1, Some(whole.clone()), 1, 1);
+        set_manifest_domain(&mut manifest, Some(whole.clone()));
+
+        for cycle in 0..10 {
+            // Split the current domain in half...
+            let mut halves = HashMap::new();
+            for (region, domain) in [(left_region, &left), (right_region, &right)] {
+                let split = remap_into(source, manifest.clone(), region, domain.clone());
+                halves.insert(region, materialise(region, &split, domain));
+            }
+            // ...and merge both halves back, which re-applies the same range.
+            manifest = RemapManifest::new(
+                halves,
+                HashMap::from([(merged_region, whole.clone())]),
+                HashMap::from([
+                    (left_region, vec![merged_region]),
+                    (right_region, vec![merged_region]),
+                ]),
+            )
+            .remap_manifests()
+            .unwrap()
+            .new_manifests[&merged_region]
+                .clone();
+            for (file_id, entry) in &manifest.files {
+                let owned_range = entry
+                    .owned_range
+                    .as_deref()
+                    .expect("every merged reference must be restricted to its domain");
+                assert!(
+                    owned_range_depth(owned_range) <= OWNED_RANGE_MAX_DEPTH + 4,
+                    "cycle {cycle} grew the ownership expression of {file_id:?} to depth {}",
+                    owned_range_depth(owned_range)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_wide_merge_round_trips_through_the_manifest_json() {
+        let target = RegionId::new(1, 100);
+        let whole = range_expr("k", 0, 1000);
+
+        // 32 holders materialise the window they own, then all merge into one region:
+        // admission refuses a merge that carries an object its holder did not create.
+        let mut old_manifests = HashMap::new();
+        let mut region_mapping = HashMap::new();
+        for hop in 0..32i64 {
+            let region = RegionId::new(1, hop as u32 + 1);
+            let window = range_expr("k", hop, hop + 100);
+            old_manifests.insert(region, create_manifest(region, 1, Some(window), 1, 1));
+            region_mapping.insert(region, vec![target]);
+        }
+
+        let remapped = RemapManifest::new(
+            old_manifests,
+            HashMap::from([(target, whole)]),
+            region_mapping,
+        )
+        .remap_manifests()
+        .unwrap()
+        .new_manifests[&target]
+            .clone();
+        assert_eq!(32, remapped.files.len(), "one entry per holder survives");
+        for (file_id, entry) in &remapped.files {
+            let owned_range = entry
+                .owned_range
+                .as_deref()
+                .expect("the merged reference must be restricted to its domain");
+            assert!(
+                owned_range_depth(owned_range) <= OWNED_RANGE_MAX_DEPTH + 4,
+                "entry {file_id:?} grew to depth {}",
+                owned_range_depth(owned_range)
+            );
+        }
+
+        // The persisted form is the one a reopen decodes.
+        let encoded = serde_json::to_vec(&remapped).unwrap();
+        let decoded = RegionManifest::decode(&encoded).unwrap();
+        assert_eq!(remapped.files.len(), decoded.files.len());
+        for (file_id, entry) in &remapped.files {
+            let decoded_range = decoded.files[file_id]
+                .owned_range
+                .as_deref()
+                .expect("a decoded entry keeps its range");
+            assert_eq!(entry.owned_range.as_deref(), Some(decoded_range));
+            assert!(owned_range_depth(decoded_range) <= OWNED_RANGE_MAX_DEPTH + 4);
+        }
+    }
 }
