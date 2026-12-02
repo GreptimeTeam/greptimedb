@@ -48,8 +48,8 @@ static VAR_VALUES: Lazy<HashMap<&str, &str>> = Lazy::new(|| {
     ])
 });
 
-// Each pattern must match one whole command: a prefix match would answer
-// `BEGIN; <stmt>` or `ROLLBACK TO SAVEPOINT s` as a plain BEGIN or ROLLBACK.
+// Patterns match a whole command; a prefix match would answer `BEGIN; <stmt>`
+// or `ROLLBACK TO SAVEPOINT s` and drop or fake the rest.
 static SHOW_PATTERN: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)^SHOW ([^;]*?)\s*;?\s*$").unwrap());
 static SET_TRANSACTION_PATTERN: Lazy<Regex> =
@@ -57,9 +57,9 @@ static SET_TRANSACTION_PATTERN: Lazy<Regex> =
 static START_TRANSACTION_PATTERN: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)^(START TRANSACTION|BEGIN)\b[^;]*;?\s*$").unwrap());
 static COMMIT_TRANSACTION_PATTERN: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)^COMMIT(\s+(TRANSACTION|WORK))?\s*;?\s*$").unwrap());
+    Lazy::new(|| Regex::new(r"(?i)^(COMMIT TRANSACTION|COMMIT)\s*;?\s*$").unwrap());
 static ABORT_TRANSACTION_PATTERN: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)^(ABORT|ROLLBACK)(\s+(TRANSACTION|WORK))?\s*;?\s*$").unwrap());
+    Lazy::new(|| Regex::new(r"(?i)^(ABORT TRANSACTION|ROLLBACK)\s*;?\s*$").unwrap());
 
 /// Test if given query statement matches the patterns
 pub(crate) fn matches(query: &str) -> bool {
