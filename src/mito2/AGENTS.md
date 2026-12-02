@@ -292,3 +292,6 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
 
 Update this file when you add/rename a top-level module, change the write/read
 path entry points, or alter a persisted format (manifest, SST, WAL).
+
+A new `FileMeta` field (`sst/file.rs`) must stay optional and fail closed when
+absent, and needs manifest fixture coverage.

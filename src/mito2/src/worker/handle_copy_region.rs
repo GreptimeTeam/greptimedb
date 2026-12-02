@@ -382,6 +382,9 @@ fn remap_copied_file_meta(file_meta: &FileMeta, target_region_id: RegionId) -> F
     // "proven disjoint".
     new_file_meta.preserve_row_sequence = false;
     new_file_meta.sequence = None;
+    // The copy is a new creator object: the numbers in it were allocated by the source
+    // region, so the target states no proof of its own.
+    new_file_meta.row_sequence_provenance = None;
     new_file_meta
 }
 
