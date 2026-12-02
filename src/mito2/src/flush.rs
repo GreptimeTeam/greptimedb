@@ -1891,6 +1891,7 @@ mod tests {
     use datatypes::arrow::datatypes::Schema;
     use datatypes::arrow::record_batch::RecordBatch;
     use mito_codec::row_converter::build_primary_key_codec;
+    use mito_codec::row_converter::sparse::SparseLabelOrders;
     use tokio::sync::oneshot;
 
     use super::*;
@@ -1980,7 +1981,9 @@ mod tests {
                 skip_wal: false,
                 sender: OptionOutputTx::from(sender),
                 region_id,
-                request: converter.convert().unwrap(),
+                request: converter
+                    .convert(&SparseLabelOrders::new(&metadata))
+                    .unwrap(),
                 region_metadata: Some(metadata),
                 partition_expr_version: None,
             },
@@ -2555,7 +2558,9 @@ mod tests {
             1,
         );
         converter.append_key_values(&kvs).unwrap();
-        let part = converter.convert().unwrap();
+        let part = converter
+            .convert(&SparseLabelOrders::new(&metadata))
+            .unwrap();
 
         // Helper to build MemtableRanges with a single range from one bulk part.
         // We use BulkMemtable directly because it produces record batch iterators.
@@ -2775,7 +2780,7 @@ mod tests {
             2,
         );
         converter.append_key_values(&kvs)?;
-        let batch = converter.convert()?.batch;
+        let batch = converter.convert(&SparseLabelOrders::new(&metadata))?.batch;
         let encoded_schema = Arc::new(Schema::empty());
 
         let new_range = |id, builder| {
@@ -2880,7 +2885,7 @@ mod tests {
                 std::iter::repeat_n(Some(1.0), ROWS),
                 1,
             ))?;
-            let batch = converter.convert()?.batch;
+            let batch = converter.convert(&SparseLabelOrders::new(&metadata))?.batch;
             // Encoded ranges hold far fewer bytes than their rows decode to; rows of 2 MiB
             // make batches of 32 rows.
             let stats = MemtableStats {

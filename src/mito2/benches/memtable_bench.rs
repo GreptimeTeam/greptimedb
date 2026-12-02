@@ -31,6 +31,7 @@ use datatypes::arrow::array::{
 use datatypes::arrow::compute::{SortColumn, SortOptions};
 use datatypes::arrow::datatypes::{DataType, Field, Schema, TimeUnit, UInt32Type};
 use mito_codec::row_converter::DensePrimaryKeyCodec;
+use mito_codec::row_converter::sparse::SparseLabelOrders;
 use mito2::memtable::bulk::context::BulkIterContext;
 use mito2::memtable::bulk::part::{BulkPartConverter, sort_primary_key_record_batch};
 use mito2::memtable::bulk::part_reader::BulkPartBatchIter;
@@ -252,7 +253,9 @@ fn filter_1_host(c: &mut Criterion) {
                 true, // store_pk_columns
             );
             converter.append_key_values(&kvs).unwrap();
-            let bulk_part = converter.convert().unwrap();
+            let bulk_part = converter
+                .convert(&SparseLabelOrders::new(&metadata))
+                .unwrap();
             memtable.write_bulk(bulk_part).unwrap();
         }
 
@@ -305,7 +308,9 @@ fn bulk_part_converter(c: &mut Criterion) {
                     converter.append_key_values(&kvs).unwrap();
                 }
 
-                let _bulk_part = converter.convert().unwrap();
+                let _bulk_part = converter
+                    .convert(&SparseLabelOrders::new(&metadata))
+                    .unwrap();
             });
         });
 
@@ -333,7 +338,9 @@ fn bulk_part_converter(c: &mut Criterion) {
                         converter.append_key_values(&kvs).unwrap();
                     }
 
-                    let _bulk_part = converter.convert().unwrap();
+                    let _bulk_part = converter
+                        .convert(&SparseLabelOrders::new(&metadata))
+                        .unwrap();
                 });
             },
         );
@@ -366,7 +373,9 @@ fn flat_merge_iterator_bench(c: &mut Criterion) {
             if let Some(kvs) = generator.iter().next() {
                 converter.append_key_values(&kvs).unwrap();
             }
-            let bulk_part = converter.convert().unwrap();
+            let bulk_part = converter
+                .convert(&SparseLabelOrders::new(&metadata))
+                .unwrap();
             bulk_parts.push(bulk_part);
         }
 
@@ -428,7 +437,9 @@ fn bulk_part_record_batch_iter_filter(c: &mut Criterion) {
             converter.append_key_values(&kvs).unwrap();
         }
 
-        let bulk_part = converter.convert().unwrap();
+        let bulk_part = converter
+            .convert(&SparseLabelOrders::new(&metadata))
+            .unwrap();
         let record_batch = bulk_part.batch;
 
         (record_batch.clone(), record_batch)

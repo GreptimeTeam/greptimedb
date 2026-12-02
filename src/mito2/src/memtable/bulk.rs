@@ -1840,6 +1840,7 @@ mod tests {
     use datatypes::schema::ColumnSchema;
     use datatypes::types::json_type::{JsonNativeType, JsonObjectType};
     use mito_codec::row_converter::build_primary_key_codec;
+    use mito_codec::row_converter::sparse::SparseLabelOrders;
     use parquet::basic::{Compression, Encoding, Type as PhysicalType};
     use serde_json::json;
     use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder, RegionMetadataRef};
@@ -1885,7 +1886,7 @@ mod tests {
         );
 
         converter.append_key_values(&key_values)?;
-        converter.convert()
+        converter.convert(&SparseLabelOrders::new(&metadata))
     }
 
     #[test]
@@ -2489,7 +2490,7 @@ mod tests {
         let key_values = KeyValues::new(metadata.as_ref(), mutation).unwrap();
 
         converter.append_key_values(&key_values)?;
-        converter.convert()
+        converter.convert(&SparseLabelOrders::new(metadata))
     }
 
     #[test]

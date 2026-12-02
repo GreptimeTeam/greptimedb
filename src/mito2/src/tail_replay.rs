@@ -42,6 +42,7 @@ use crate::region::version::{VersionBuilder, VersionControl, VersionControlRef};
 use crate::region::{MitoRegion, MitoRegionRef, TailPublication, TailsEditor};
 use crate::request::{BackgroundNotify, WorkerRequest, WorkerRequestWithTime};
 use crate::schedule::CancellableTaskState;
+use crate::sst::FormatType;
 use crate::sst::file::{FileMeta, UncommittedSsts};
 use crate::wal::{EntryId, Wal, WalEntryStream};
 use crate::worker::WorkerListener;
@@ -387,7 +388,8 @@ impl<S: LogStore> TailReplayTask<S> {
             version.memtables.mutable.memtable_builder().clone(),
             0,
             Some(version.memtables.mutable.part_duration()),
-        );
+        )
+        .require_name_order(version.options.sst_format == Some(FormatType::Narthex));
         Arc::new(VersionControl::new(
             VersionBuilder::new(version.metadata.clone(), mutable)
                 .options(version.options.clone())

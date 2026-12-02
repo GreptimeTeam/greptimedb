@@ -18,6 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::Hasher;
 use std::sync::Arc;
 
+use api::v1::SemanticType;
 use bytes::BufMut;
 use common_recordbatch::filter::SimpleFilterEvaluator;
 use datatypes::prelude::ConcreteDataType;
@@ -27,7 +28,7 @@ use memcomparable::{Deserializer, Serializer};
 use serde::{Deserialize, Serialize};
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::codec::PrimaryKeyEncoding;
-use store_api::metadata::RegionMetadataRef;
+use store_api::metadata::{RegionMetadata, RegionMetadataRef};
 use store_api::storage::ColumnId;
 use store_api::storage::consts::ReservedColumnId;
 
@@ -168,50 +169,179 @@ impl SparsePrimaryKeyValidator {
     pub fn validate(&mut self, bytes: &[u8]) -> Result<()> {
         self.column_ids.clear();
         validate_prefix(bytes)?;
-        let mut remaining = &bytes[TAGS_START_OFFSET..];
-        while !remaining.is_empty() {
-            let id = remaining.first_chunk::<COLUMN_ID_ENCODE_SIZE>().context(
-                InvalidSparsePrimaryKeySnafu {
-                    reason: "truncated label column id",
-                },
-            )?;
-            let column_id = u32::from_be_bytes(*id);
-            ensure!(
-                !ReservedColumnId::is_reserved(column_id),
-                InvalidSparsePrimaryKeySnafu {
-                    reason: "reserved column id in sparse labels",
-                }
-            );
-            self.column_ids.push(column_id);
-            let encoded = &remaining[COLUMN_ID_ENCODE_SIZE..];
-            let (length, ascii) = crate::row_converter::encoded_string_info::<true>(encoded)
-                .context(DeserializeFieldSnafu)?;
-            let encoded = &encoded[..length];
-            // Framing is already checked; ASCII needs no unchunking to establish valid UTF-8.
-            if !ascii {
-                self.label_buf.clear();
-                self.label_buf.reserve(length);
-                Deserializer::new(&encoded[1..])
-                    .read_bytes_into(&mut self.label_buf)
-                    .context(DeserializeFieldSnafu)?;
-                std::str::from_utf8(&self.label_buf).map_err(|_| {
-                    InvalidSparsePrimaryKeySnafu {
-                        reason: "label is not valid UTF-8",
-                    }
-                    .build()
+        for_each_label(bytes, &mut self.column_ids, &mut self.label_buf)?;
+        reject_duplicate_column_ids(&mut self.column_ids)
+    }
+
+    /// Checks the key like [`Self::validate`] and additionally rejects labels that no producer of
+    /// `orders` could have written: neither in label-name order nor, unless `require_name_order`,
+    /// in primary-key order.
+    pub fn validate_label_order(
+        &mut self,
+        bytes: &[u8],
+        orders: &SparseLabelOrders,
+        require_name_order: bool,
+    ) -> Result<()> {
+        self.column_ids.clear();
+        validate_prefix(bytes)?;
+        for_each_label(bytes, &mut self.column_ids, &mut self.label_buf)?;
+        let mut previous_name_rank = None;
+        let mut previous_primary_key_rank = None;
+        let mut name_ordered = true;
+        let mut primary_key_ordered = true;
+        for &column_id in &self.column_ids {
+            // A key is written into one region, and readers resolve its labels through that
+            // region's metadata: a label the region does not declare can never be read back,
+            // so it only comes from malformed or stale input.
+            let ranks = orders
+                .ranks(column_id)
+                .context(InvalidSparsePrimaryKeySnafu {
+                    reason: "sparse key carries a label the region does not declare",
                 })?;
-            }
-            remaining = &remaining[COLUMN_ID_ENCODE_SIZE + length..];
+            name_ordered &= previous_name_rank.is_none_or(|previous| previous < ranks.name);
+            // A tag outside the primary key is not a label any producer writes.
+            primary_key_ordered &= match ranks.primary_key {
+                Some(rank) => previous_primary_key_rank.is_none_or(|previous| previous < rank),
+                None => false,
+            };
+            previous_name_rank = Some(ranks.name);
+            previous_primary_key_rank = ranks.primary_key.or(previous_primary_key_rank);
         }
-        self.column_ids.sort_unstable();
+        // Sorts `column_ids`, so it must not run before the walk above.
+        reject_duplicate_column_ids(&mut self.column_ids)?;
         ensure!(
-            !self.column_ids.windows(2).any(|pair| pair[0] == pair[1]),
+            name_ordered || (!require_name_order && primary_key_ordered),
             InvalidSparsePrimaryKeySnafu {
-                reason: "duplicate column id in sparse key",
+                reason: if require_name_order {
+                    "sparse key labels are not in label-name order"
+                } else {
+                    "sparse key labels are not in label-name or primary-key order"
+                },
             }
         );
         Ok(())
     }
+}
+
+/// Rejects a sparse key that carries the same label column id twice.
+fn reject_duplicate_column_ids(column_ids: &mut [ColumnId]) -> Result<()> {
+    column_ids.sort_unstable();
+    ensure!(
+        !column_ids.windows(2).any(|pair| pair[0] == pair[1]),
+        InvalidSparsePrimaryKeySnafu {
+            reason: "duplicate column id in sparse key",
+        }
+    );
+    Ok(())
+}
+
+/// Walks the labels of a complete sparse key, checking framing, UTF-8 and reserved ids.
+///
+/// Pushes every label column id to `column_ids` in encoded order.
+fn for_each_label(
+    bytes: &[u8],
+    column_ids: &mut Vec<ColumnId>,
+    label_buf: &mut Vec<u8>,
+) -> Result<()> {
+    let mut remaining = &bytes[TAGS_START_OFFSET..];
+    while !remaining.is_empty() {
+        let id = remaining.first_chunk::<COLUMN_ID_ENCODE_SIZE>().context(
+            InvalidSparsePrimaryKeySnafu {
+                reason: "truncated label column id",
+            },
+        )?;
+        let column_id = u32::from_be_bytes(*id);
+        ensure!(
+            !ReservedColumnId::is_reserved(column_id),
+            InvalidSparsePrimaryKeySnafu {
+                reason: "reserved column id in sparse labels",
+            }
+        );
+        column_ids.push(column_id);
+        let encoded = &remaining[COLUMN_ID_ENCODE_SIZE..];
+        let (length, ascii) = crate::row_converter::encoded_string_info::<true>(encoded)
+            .context(DeserializeFieldSnafu)?;
+        let encoded = &encoded[..length];
+        // Framing is already checked; ASCII needs no unchunking to establish valid UTF-8.
+        if !ascii {
+            label_buf.clear();
+            label_buf.reserve(length);
+            Deserializer::new(&encoded[1..])
+                .read_bytes_into(label_buf)
+                .context(DeserializeFieldSnafu)?;
+            std::str::from_utf8(label_buf).map_err(|_| {
+                InvalidSparsePrimaryKeySnafu {
+                    reason: "label is not valid UTF-8",
+                }
+                .build()
+            })?;
+        }
+        remaining = &remaining[COLUMN_ID_ENCODE_SIZE + length..];
+    }
+    Ok(())
+}
+
+/// The label orders the producers of a region encode, used to validate sparse keys.
+///
+/// Two orders are legitimate, and a key must match one of them:
+///
+/// * Label-name order, as written by the metric engine and rebuilt by series discovery: readers
+///   that seek series through the labels re-encode them in column-name order, so a key in another
+///   order can never be found again.
+/// * Primary-key order, as written by row and bulk inserts, which encode the primary key columns
+///   of the region in metadata order.
+///
+/// Narthex regions require label-name order; other regions accept label-name or primary-key order.
+#[derive(Debug)]
+pub struct SparseLabelOrders {
+    /// Rank of every tag column, by column id, in label-name order.
+    by_name: HashMap<ColumnId, u32>,
+    /// Rank of every tag column, by column id, in primary-key order.
+    by_primary_key: HashMap<ColumnId, u32>,
+}
+
+/// Ranks of one tag column in each order.
+struct LabelRanks {
+    name: u32,
+    primary_key: Option<u32>,
+}
+
+impl SparseLabelOrders {
+    /// Ranks the tag columns of `metadata` by column name and by primary-key position.
+    pub fn new(metadata: &RegionMetadata) -> Self {
+        let mut tags: Vec<_> = metadata
+            .column_metadatas
+            .iter()
+            .filter(|column| column.semantic_type == SemanticType::Tag)
+            .collect();
+        tags.sort_unstable_by_key(|column| &column.column_schema.name);
+        let by_name = rank_columns(tags.into_iter().map(|column| column.column_id));
+        let by_primary_key = rank_columns(
+            metadata
+                .primary_key_columns()
+                .filter(|column| column.semantic_type == SemanticType::Tag)
+                .map(|column| column.column_id),
+        );
+        Self {
+            by_name,
+            by_primary_key,
+        }
+    }
+
+    /// Returns both ranks of `column_id`, or `None` if it is not a tag of the region.
+    fn ranks(&self, column_id: ColumnId) -> Option<LabelRanks> {
+        self.by_name.get(&column_id).map(|&name| LabelRanks {
+            name,
+            primary_key: self.by_primary_key.get(&column_id).copied(),
+        })
+    }
+}
+
+fn rank_columns(columns: impl Iterator<Item = ColumnId>) -> HashMap<ColumnId, u32> {
+    columns
+        .enumerate()
+        .map(|(rank, column_id)| (column_id, rank as u32))
+        .collect()
 }
 
 /// Inline capacity for the small-vec fast path of [`SparseOffsetsCache`].
@@ -1185,6 +1315,135 @@ mod tests {
             assert!(validator.validate(&duplicate).is_err());
             assert!(validator.validate(&key).is_ok());
         }
+    }
+
+    /// A key is written into one region, whose metadata is the authority for its labels: a
+    /// label the region does not declare can never be read back, so order validation rejects it
+    /// instead of letting it reset the comparison.
+    #[test]
+    fn test_label_order_rejects_undeclared_label() {
+        let region_metadata = test_region_metadata();
+        let orders = SparseLabelOrders::new(&region_metadata);
+        let codec = SparsePrimaryKeyCodec::schemaless();
+        let mut validator = SparsePrimaryKeyValidator::default();
+
+        let mut declared = Vec::new();
+        codec.encode_internal(1, 7, &mut declared).unwrap();
+        // `namespace` (2) sorts before `pod` (1) by column name.
+        codec
+            .encode_raw_tag_value(
+                [(2, "default".as_bytes()), (1, "pod-a".as_bytes())].into_iter(),
+                &mut declared,
+            )
+            .unwrap();
+        validator
+            .validate_label_order(&declared, &orders, false)
+            .expect("declared labels in name order are accepted");
+
+        for undeclared in [
+            // An undeclared label after a declared one.
+            vec![(2, "default".as_bytes()), (99, "extra".as_bytes())],
+            // An undeclared label between two declared ones.
+            vec![
+                (2, "default".as_bytes()),
+                (99, "extra".as_bytes()),
+                (1, "pod-a".as_bytes()),
+            ],
+        ] {
+            let mut key = Vec::new();
+            codec.encode_internal(1, 7, &mut key).unwrap();
+            codec
+                .encode_raw_tag_value(undeclared.into_iter(), &mut key)
+                .unwrap();
+            let err = validator
+                .validate_label_order(&key, &orders, false)
+                .expect_err("an undeclared label must be rejected");
+            assert!(
+                err.to_string().contains("does not declare"),
+                "unexpected err: {err}"
+            );
+        }
+    }
+
+    /// Row and bulk inserts encode the primary-key columns in metadata order, so a key in that
+    /// order is what a reader decodes; only a key no producer writes is rejected.
+    #[test]
+    fn test_label_order_accepts_primary_key_order() {
+        let region_metadata = test_region_metadata();
+        let orders = SparseLabelOrders::new(&region_metadata);
+        let codec = SparsePrimaryKeyCodec::schemaless();
+        let mut validator = SparsePrimaryKeyValidator::default();
+
+        // `container` (3) sorts before `namespace` (2), so the two orders disagree.
+        let name_ordered = [(3, "ctr".as_bytes()), (2, "default".as_bytes())];
+        let primary_key_ordered = [(2, "default".as_bytes()), (3, "ctr".as_bytes())];
+        let arbitrary = [(4, "pod-name-a".as_bytes()), (1, "pod-a".as_bytes())];
+        for labels in [name_ordered, primary_key_ordered] {
+            let mut key = Vec::new();
+            codec.encode_internal(1, 7, &mut key).unwrap();
+            codec
+                .encode_raw_tag_value(labels.into_iter(), &mut key)
+                .unwrap();
+            validator
+                .validate_label_order(&key, &orders, false)
+                .unwrap_or_else(|error| panic!("{labels:?} must be accepted, got {error:?}"));
+        }
+
+        // `pod_name` (4) precedes `pod` (1) in neither order, so no producer writes that pair.
+        let mut key = Vec::new();
+        codec.encode_internal(1, 7, &mut key).unwrap();
+        codec
+            .encode_raw_tag_value(arbitrary.into_iter(), &mut key)
+            .unwrap();
+        let err = validator
+            .validate_label_order(&key, &orders, false)
+            .expect_err("labels in neither producer order must be rejected");
+        assert!(
+            err.to_string().contains("label-name or primary-key order"),
+            "unexpected err: {err}"
+        );
+    }
+
+    /// Narthex regions accept only label-name order, even though inserts encode primary-key order.
+    #[test]
+    fn test_label_order_requires_name_order_when_gated() {
+        let region_metadata = test_region_metadata();
+        let orders = SparseLabelOrders::new(&region_metadata);
+        let codec = SparsePrimaryKeyCodec::schemaless();
+        let mut validator = SparsePrimaryKeyValidator::default();
+
+        let mut name_ordered = Vec::new();
+        codec.encode_internal(1, 7, &mut name_ordered).unwrap();
+        codec
+            .encode_raw_tag_value(
+                [(3, "ctr".as_bytes()), (2, "default".as_bytes())].into_iter(),
+                &mut name_ordered,
+            )
+            .unwrap();
+        validator
+            .validate_label_order(&name_ordered, &orders, true)
+            .expect("name-ordered labels are accepted");
+
+        let mut primary_key_ordered = Vec::new();
+        codec
+            .encode_internal(1, 7, &mut primary_key_ordered)
+            .unwrap();
+        codec
+            .encode_raw_tag_value(
+                [(2, "default".as_bytes()), (3, "ctr".as_bytes())].into_iter(),
+                &mut primary_key_ordered,
+            )
+            .unwrap();
+        let err = validator
+            .validate_label_order(&primary_key_ordered, &orders, true)
+            .expect_err("primary-key order must be rejected under the gate");
+        assert!(
+            err.to_string().contains("not in label-name order"),
+            "unexpected err: {err}"
+        );
+        validator
+            .validate_label_order(&primary_key_ordered, &orders, false)
+            .expect("primary-key order stays accepted without the gate");
     }
 
     #[test]

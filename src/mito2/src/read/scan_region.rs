@@ -3864,7 +3864,7 @@ mod tests {
         ] {
             let version = crate::region::version::VersionBuilder::new(
                 metadata.clone(),
-                mutable.new_with_part_duration(None, None),
+                mutable.empty_for(metadata.clone(), mutable.requires_name_order(), None, None),
             )
             .options(crate::region::options::RegionOptions {
                 preserve_row_sequence: true,
@@ -3897,7 +3897,7 @@ mod tests {
             let file_id = store_api::storage::FileId::random();
             let version = crate::region::version::VersionBuilder::new(
                 metadata.clone(),
-                mutable.new_with_part_duration(None, None),
+                mutable.empty_for(metadata.clone(), mutable.requires_name_order(), None, None),
             )
             .options(crate::region::options::RegionOptions {
                 preserve_row_sequence: true,

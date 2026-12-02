@@ -28,6 +28,7 @@ use std::sync::Arc;
 use criterion::{Criterion, criterion_group, criterion_main};
 use futures::TryStreamExt;
 use mito_codec::row_converter::DensePrimaryKeyCodec;
+use mito_codec::row_converter::sparse::SparseLabelOrders;
 use mito2::memtable::bulk::context::BulkIterContext;
 use mito2::memtable::bulk::part::{BulkPartConverter, BulkPartEncoder};
 use mito2::memtable::bulk::part_reader::ParquetBulkPartIter;
@@ -61,7 +62,9 @@ fn cache_flat_range_stream_bench(c: &mut Criterion) {
     for kvs in generator.iter() {
         converter.append_key_values(&kvs).unwrap();
     }
-    let bulk_part = converter.convert().unwrap();
+    let bulk_part = converter
+        .convert(&SparseLabelOrders::new(&metadata))
+        .unwrap();
 
     // Encode to parquet
     let encoder = BulkPartEncoder::new(metadata.clone(), DEFAULT_ROW_GROUP_SIZE).unwrap();

@@ -16,7 +16,8 @@
 
 use std::sync::Arc;
 
-use api::v1::{ArrowIpc, Rows};
+use api::v1::value::ValueData;
+use api::v1::{ArrowIpc, ColumnDataType, Rows, SemanticType, WriteHint};
 use common_error::ext::ErrorExt;
 use common_error::status_code::StatusCode;
 use common_recordbatch::{DfRecordBatch, RecordBatches};
@@ -27,11 +28,16 @@ use datatypes::arrow::array::{
 };
 use datatypes::arrow::datatypes::{Field, Int64Type, Schema};
 use datatypes::prelude::ConcreteDataType;
-use store_api::region_engine::RegionEngine;
+use datatypes::schema::ColumnSchema;
+use mito_codec::row_converter::SparsePrimaryKeyCodec;
+use store_api::metadata::ColumnMetadata;
+use store_api::region_engine::{RegionEngine, RegionManifestInfo, RegionRole};
 use store_api::region_request::{
-    AlterKind, ModifyColumnType, RegionAlterRequest, RegionBulkInsertsRequest, RegionPutRequest,
+    AddColumn, AddColumnLocation, AlterKind, ModifyColumnType, PathType, RegionAlterRequest,
+    RegionBulkInsertsRequest, RegionCreateRequest, RegionOpenRequest, RegionPutRequest,
     RegionRequest,
 };
+use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
 use store_api::storage::{RegionId, ScanRequest};
 
 use crate::config::MitoConfig;
@@ -91,17 +97,94 @@ async fn scan_num_rows(engine: &MitoEngine, region_id: RegionId) -> usize {
     batches.iter().map(|batch| batch.num_rows()).sum()
 }
 
+/// The schema of a row `Put` that carries a pre-encoded sparse key instead of the tag columns.
+fn sparse_put_schema() -> Vec<api::v1::ColumnSchema> {
+    [
+        (
+            PRIMARY_KEY_COLUMN_NAME,
+            ColumnDataType::Binary,
+            SemanticType::Tag,
+        ),
+        (
+            "ts",
+            ColumnDataType::TimestampMillisecond,
+            SemanticType::Timestamp,
+        ),
+        ("field_0", ColumnDataType::Float64, SemanticType::Field),
+    ]
+    .into_iter()
+    .map(|(name, datatype, semantic_type)| api::v1::ColumnSchema {
+        column_name: name.to_string(),
+        datatype: datatype as i32,
+        semantic_type: semantic_type as i32,
+        ..Default::default()
+    })
+    .collect()
+}
+
+/// Encodes one sparse key: the reserved `(table_id, tsid)` prefix and `labels` in the given order.
+fn sparse_key(
+    codec: &SparsePrimaryKeyCodec,
+    table_id: u32,
+    tsid: u64,
+    labels: &[(u32, &str)],
+) -> Vec<u8> {
+    let mut key = Vec::new();
+    codec.encode_internal(table_id, tsid, &mut key).unwrap();
+    codec
+        .encode_raw_tag_value(
+            labels.iter().map(|(id, value)| (*id, value.as_bytes())),
+            &mut key,
+        )
+        .unwrap();
+    key
+}
+
+/// Writes the two encoded keys `keys`, as one bulk insert or as row `Put`s with a sparse hint.
+fn sparse_keys_request(region_id: RegionId, bulk: bool, keys: [&[u8]; 2]) -> RegionRequest {
+    if bulk {
+        bulk_request(
+            region_id,
+            vec![
+                column(
+                    PRIMARY_KEY_COLUMN_NAME,
+                    Arc::new(BinaryArray::from_vec(keys.to_vec())),
+                ),
+                field(),
+                ts(),
+            ],
+        )
+    } else {
+        let mut rows = build_rows(0, 2);
+        for (row, key) in rows.iter_mut().zip(keys) {
+            row.values[0].value_data = Some(ValueData::BinaryValue(key.to_vec()));
+            row.values.swap(1, 2);
+        }
+        RegionRequest::Put(RegionPutRequest {
+            rows: Rows {
+                schema: sparse_put_schema(),
+                rows,
+            },
+            hint: Some(WriteHint {
+                primary_key_encoding: api::v1::PrimaryKeyEncoding::Sparse as i32,
+            }),
+            skip_wal: false,
+            partition_expr_version: None,
+        })
+    }
+}
+
+/// A batch of encoded sparse keys is rejected as a whole, both as a bulk insert and as row `Put`s
+/// with a sparse hint, when a key no decoder accepts or no reader can find is present.
 #[tokio::test]
 async fn test_encoded_sparse_keys_reject_whole_batch_and_replay() {
-    use api::v1::value::ValueData;
-    use api::v1::{ColumnDataType, WriteHint};
-    use mito_codec::row_converter::SparsePrimaryKeyCodec;
-
     for bulk in [false, true] {
         let mut env = TestEnv::new().await;
         let engine = env.create_engine(MitoConfig::default()).await;
         let region_id = RegionId::new(1, 1);
+        // Two labels, so their order inside a key is observable.
         let mut create = CreateRequestBuilder::new()
+            .tag_num(2)
             .insert_option("primary_key_encoding", "sparse")
             .build();
         let reserved = crate::test_util::sst_util::sst_region_metadata_with_encoding(
@@ -115,73 +198,335 @@ async fn test_encoded_sparse_keys_reject_whole_batch_and_replay() {
             .splice(0..0, reserved.primary_key.into_iter().take(2));
         let table_dir = create.table_dir.clone();
         let options = create.options.clone();
-        let mut schema = rows_schema(&create);
-        schema.truncate(3);
-        schema[0].column_name = "__primary_key".to_string();
-        schema[0].datatype = ColumnDataType::Binary as i32;
-        schema.swap(1, 2);
         engine
             .handle_request(region_id, RegionRequest::Create(create))
             .await
             .unwrap();
 
         let codec = SparsePrimaryKeyCodec::schemaless();
-        let mut key = Vec::new();
-        codec.encode_internal(42, 7, &mut key).unwrap();
-        codec
-            .encode_raw_tag_value([(0, "1234567🦀".as_bytes())].into_iter(), &mut key)
-            .unwrap();
+        // `tag_0` (column 0) comes before `tag_1` (column 1) in canonical label-name order.
+        let key = sparse_key(&codec, 42, 7, &[(0, "1234567🦀"), (1, "tag_1")]);
         let mut malformed = key.clone();
         malformed.push(0); // A truncated label ID after a valid Unicode label.
-        let request = |second: &[u8]| {
-            if bulk {
-                bulk_request(
+        // The same series with swapped labels: no producer writes this permutation.
+        let swapped = sparse_key(&codec, 42, 7, &[(1, "tag_1"), (0, "1234567🦀")]);
+
+        for rejected in [&malformed, &swapped] {
+            let error = engine
+                .handle_request(
                     region_id,
-                    vec![
-                        column(
-                            "__primary_key",
-                            Arc::new(BinaryArray::from_vec(vec![key.as_slice(), second])),
-                        ),
-                        field(),
-                        ts(),
-                    ],
+                    sparse_keys_request(region_id, bulk, [&key, rejected]),
                 )
-            } else {
-                let mut rows = build_rows(0, 2);
-                for (row, key) in rows.iter_mut().zip([key.as_slice(), second]) {
-                    row.values[0].value_data = Some(ValueData::BinaryValue(key.to_vec()));
-                    row.values.swap(1, 2);
-                }
-                RegionRequest::Put(RegionPutRequest {
-                    rows: Rows {
-                        schema: schema.clone(),
-                        rows,
-                    },
-                    hint: Some(WriteHint {
-                        primary_key_encoding: api::v1::PrimaryKeyEncoding::Sparse as i32,
-                    }),
-                    skip_wal: false,
-                    partition_expr_version: None,
-                })
-            }
-        };
-        let error = engine
-            .handle_request(region_id, request(&malformed))
-            .await
-            .unwrap_err();
-        assert_eq!(StatusCode::InvalidArguments, error.status_code());
-        assert_eq!(0, scan_num_rows(&engine, region_id).await);
-        // Byte validation follows WAL append; replay must also discard the malformed batch.
-        reopen_region(&engine, region_id, table_dir.clone(), true, options.clone()).await;
-        assert_eq!(0, scan_num_rows(&engine, region_id).await);
+                .await
+                .unwrap_err();
+            assert_eq!(
+                StatusCode::InvalidArguments,
+                error.status_code(),
+                "{bulk}: {error:?}"
+            );
+            assert_eq!(0, scan_num_rows(&engine, region_id).await, "{bulk}");
+            // Byte validation follows WAL append; replay must also discard the bad batch.
+            reopen_region(&engine, region_id, table_dir.clone(), true, options.clone()).await;
+            assert_eq!(0, scan_num_rows(&engine, region_id).await, "{bulk}");
+        }
         engine
-            .handle_request(region_id, request(&key))
+            .handle_request(
+                region_id,
+                sparse_keys_request(region_id, bulk, [&key, &key]),
+            )
             .await
             .unwrap();
-        assert_eq!(2, scan_num_rows(&engine, region_id).await);
+        assert_eq!(2, scan_num_rows(&engine, region_id).await, "{bulk}");
 
         reopen_region(&engine, region_id, table_dir, true, options).await;
-        assert_eq!(2, scan_num_rows(&engine, region_id).await);
+        assert_eq!(2, scan_num_rows(&engine, region_id).await, "{bulk}");
+        engine.stop().await.unwrap();
+    }
+}
+
+/// Adds the tag `name` with `column_id`, as an alter on the leader does.
+fn add_tag(column_id: u32, name: &str) -> RegionAlterRequest {
+    RegionAlterRequest {
+        kind: AlterKind::AddColumns {
+            columns: vec![AddColumn {
+                column_metadata: ColumnMetadata {
+                    column_schema: ColumnSchema::new(
+                        name,
+                        ConcreteDataType::string_datatype(),
+                        true,
+                    ),
+                    semantic_type: SemanticType::Tag,
+                    column_id,
+                },
+                location: Some(AddColumnLocation::First),
+            }],
+        },
+    }
+}
+
+/// A follower that syncs a manifest adding a tag ranks the schema that manifest installs, so a
+/// pre-encoded key carrying the new label is accepted without reopening the region.
+#[tokio::test]
+async fn test_synced_manifest_ranks_the_labels_it_installs() {
+    for bulk in [false, true] {
+        let mut env = TestEnv::new().await;
+        let engine = env.create_engine(MitoConfig::default()).await;
+        let region_id = RegionId::new(1, 1);
+        // Two tags; `field_0` takes column 2 and `ts` takes 3, so the new tag takes 4.
+        let create = with_reserved_sparse_prefix(
+            CreateRequestBuilder::new()
+                .tag_num(2)
+                .insert_option("primary_key_encoding", "sparse")
+                .insert_option("sst_format", "flat")
+                .build(),
+        );
+        let table_dir = create.table_dir.clone();
+        engine
+            .handle_request(region_id, RegionRequest::Create(create))
+            .await
+            .unwrap();
+
+        // The follower opens the region while it still has the old tags, and stays empty.
+        let follower_engine = env.create_follower_engine(MitoConfig::default()).await;
+        follower_engine
+            .handle_request(
+                region_id,
+                RegionRequest::Open(RegionOpenRequest {
+                    engine: String::new(),
+                    table_dir,
+                    path_type: PathType::Bare,
+                    options: Default::default(),
+                    // Ensure the region is not replayed from the WAL.
+                    skip_wal_replay: true,
+                    checkpoint: None,
+                    requirements: Default::default(),
+                }),
+            )
+            .await
+            .unwrap();
+
+        engine
+            .handle_request(region_id, RegionRequest::Alter(add_tag(4, "tag_2")))
+            .await
+            .unwrap();
+        let manifest_version = engine
+            .get_region(region_id)
+            .unwrap()
+            .manifest_ctx
+            .manifest_version()
+            .await;
+        follower_engine
+            .sync_region(
+                region_id,
+                RegionManifestInfo::mito(manifest_version, 0, 0).into(),
+            )
+            .await
+            .unwrap();
+        follower_engine
+            .set_region_role(region_id, RegionRole::Leader)
+            .unwrap();
+
+        let codec = SparsePrimaryKeyCodec::schemaless();
+        // `tag_2` sorts after `tag_0` and `tag_1`, so the labels stay in label-name order.
+        let key = sparse_key(&codec, 42, 7, &[(0, "a"), (1, "b"), (4, "c")]);
+        follower_engine
+            .handle_request(
+                region_id,
+                sparse_keys_request(region_id, bulk, [&key, &key]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            2,
+            scan_num_rows(&follower_engine, region_id).await,
+            "{bulk}"
+        );
+    }
+}
+
+/// Adds the reserved `(__table_id, __tsid)` prefix that every sparse region starts its primary
+/// key with.
+fn with_reserved_sparse_prefix(mut request: RegionCreateRequest) -> RegionCreateRequest {
+    let reserved = crate::test_util::sst_util::sst_region_metadata_with_encoding(
+        store_api::codec::PrimaryKeyEncoding::Sparse,
+    );
+    request
+        .column_metadatas
+        .extend(reserved.column_metadatas.into_iter().take(2));
+    request
+        .primary_key
+        .splice(0..0, reserved.primary_key.into_iter().take(2));
+    request
+}
+
+/// Row and bulk inserts encode labels in primary-key order, which is not label-name order once the
+/// primary key descends by name: `tag_2`, `tag_1`, `tag_0` as the exemplar table's inherited tags.
+#[tokio::test]
+async fn test_encoded_sparse_keys_accept_primary_key_order() {
+    for bulk in [false, true] {
+        let mut env = TestEnv::new().await;
+        let engine = env.create_engine(MitoConfig::default()).await;
+        let region_id = RegionId::new(1, 1);
+        // Flat regions, like the schema an OTLP exemplar table inherits, are not rediscovered by
+        // re-encoding labels, so they accept the primary-key order inserts write.
+        let create = with_reserved_sparse_prefix(
+            CreateRequestBuilder::new()
+                .tag_num(3)
+                .primary_key(vec![2, 1, 0])
+                .insert_option("primary_key_encoding", "sparse")
+                .insert_option("sst_format", "flat")
+                .build(),
+        );
+        engine
+            .handle_request(region_id, RegionRequest::Create(create))
+            .await
+            .unwrap();
+
+        let codec = SparsePrimaryKeyCodec::schemaless();
+        let primary_key_ordered = sparse_key(&codec, 42, 7, &[(2, "c"), (1, "b"), (0, "a")]);
+        // `tag_1` sorts between the two labels it is written between, so no producer writes it.
+        let neither_order = sparse_key(&codec, 42, 7, &[(1, "b"), (2, "c"), (0, "a")]);
+
+        engine
+            .handle_request(
+                region_id,
+                sparse_keys_request(
+                    region_id,
+                    bulk,
+                    [&primary_key_ordered, &primary_key_ordered],
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(2, scan_num_rows(&engine, region_id).await, "{bulk}");
+
+        let error = engine
+            .handle_request(
+                region_id,
+                sparse_keys_request(region_id, bulk, [&primary_key_ordered, &neither_order]),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            StatusCode::InvalidArguments,
+            error.status_code(),
+            "{bulk}: {error:?}"
+        );
+        engine.stop().await.unwrap();
+    }
+}
+
+/// Asserts that a batch carrying `name_ordered` next to a `rejected` key is refused and leaves
+/// the region at `rows_before` rows.
+async fn assert_rejected_beside_name_order(
+    engine: &MitoEngine,
+    region_id: RegionId,
+    bulk: bool,
+    name_ordered: &[u8],
+    rejected: &[&[u8]],
+    rows_before: usize,
+    when: &str,
+) {
+    for rejected in rejected {
+        let error = engine
+            .handle_request(
+                region_id,
+                sparse_keys_request(region_id, bulk, [name_ordered, rejected]),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            StatusCode::InvalidArguments,
+            error.status_code(),
+            "{when} {bulk}: {error:?}"
+        );
+        assert!(
+            format!("{error:?}").contains("not in label-name order"),
+            "{when} {bulk}: {error:?}"
+        );
+        assert_eq!(
+            rows_before,
+            scan_num_rows(engine, region_id).await,
+            "{when} {bulk}"
+        );
+    }
+}
+
+/// Narthex samples are rediscovered by re-encoding their labels in name order, so even the
+/// primary-key order that row and bulk inserts encode must be rejected there.
+#[tokio::test]
+async fn test_narthex_samples_reject_primary_key_order() {
+    for bulk in [false, true] {
+        let mut env = TestEnv::new().await;
+        let engine = env.create_engine(MitoConfig::default()).await;
+        let region_id = RegionId::new(1, 1);
+        // The primary key descends by name, so the two orders disagree.
+        let create = with_reserved_sparse_prefix(
+            CreateRequestBuilder::new()
+                .tag_num(3)
+                .primary_key(vec![2, 1, 0])
+                .insert_option("primary_key_encoding", "sparse")
+                .insert_option("sst_format", "narthex")
+                .build(),
+        );
+        let table_dir = create.table_dir.clone();
+        let options = create.options.clone();
+        engine
+            .handle_request(region_id, RegionRequest::Create(create))
+            .await
+            .unwrap();
+
+        let codec = SparsePrimaryKeyCodec::schemaless();
+        let name_ordered = sparse_key(&codec, 42, 7, &[(0, "a"), (1, "b"), (2, "c")]);
+        // What row and bulk inserts encode for this region.
+        let primary_key_ordered = sparse_key(&codec, 42, 7, &[(2, "c"), (1, "b"), (0, "a")]);
+        // `tag_1` sorts between the two labels it is written between: no producer writes it.
+        let neither_order = sparse_key(&codec, 42, 7, &[(1, "b"), (2, "c"), (0, "a")]);
+        let rejected = [primary_key_ordered.as_slice(), neither_order.as_slice()];
+
+        assert_rejected_beside_name_order(
+            &engine,
+            region_id,
+            bulk,
+            &name_ordered,
+            &rejected,
+            0,
+            "create",
+        )
+        .await;
+
+        engine
+            .handle_request(
+                region_id,
+                sparse_keys_request(region_id, bulk, [&name_ordered, &name_ordered]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(2, scan_num_rows(&engine, region_id).await, "{bulk}");
+
+        // Reopening rebuilds the memtable gate from the manifest, so the rejection must survive it.
+        reopen_region(&engine, region_id, table_dir, true, options).await;
+        assert_rejected_beside_name_order(
+            &engine,
+            region_id,
+            bulk,
+            &name_ordered,
+            &rejected,
+            2,
+            "reopen",
+        )
+        .await;
+
+        // A name-ordered key of another series is still accepted, and its rows are visible.
+        let later = sparse_key(&codec, 42, 8, &[(0, "a"), (1, "b"), (2, "c")]);
+        engine
+            .handle_request(
+                region_id,
+                sparse_keys_request(region_id, bulk, [&later, &later]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(4, scan_num_rows(&engine, region_id).await, "{bulk}");
         engine.stop().await.unwrap();
     }
 }

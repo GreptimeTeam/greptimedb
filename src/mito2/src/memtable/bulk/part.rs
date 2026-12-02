@@ -45,7 +45,7 @@ use datatypes::prelude::{MutableVector, Vector};
 use datatypes::value::ValueRef;
 use datatypes::vectors::Helper;
 use mito_codec::key_values::{KeyValue, KeyValues};
-use mito_codec::row_converter::sparse::SparsePrimaryKeyValidator;
+use mito_codec::row_converter::sparse::{SparseLabelOrders, SparsePrimaryKeyValidator};
 use mito_codec::row_converter::{PrimaryKeyCodec, SortField, build_primary_key_codec_with_fields};
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
@@ -608,6 +608,8 @@ pub struct BulkPartConverter {
     key_array_builder: PrimaryKeyArrayBuilder,
     /// Whether any input key was supplied pre-encoded and still needs validation.
     has_pre_encoded_keys: bool,
+    /// Whether pre-encoded sparse keys must be in label-name order; see [`SparseLabelOrders`].
+    require_name_order: bool,
     /// Builders for non-primary key columns.
     value_builder: ValueBuilder,
     /// Builders for individual primary key columns.
@@ -640,7 +642,6 @@ impl BulkPartConverter {
             region_metadata.primary_key_encoding,
             primary_key_codec.encoding()
         );
-
         let primary_key_column_builders = if store_primary_key_columns
             && region_metadata.primary_key_encoding != PrimaryKeyEncoding::Sparse
         {
@@ -655,6 +656,7 @@ impl BulkPartConverter {
             key_buf: Vec::new(),
             key_array_builder: PrimaryKeyArrayBuilder::new(),
             has_pre_encoded_keys: false,
+            require_name_order: false,
             value_builder: ValueBuilder::new(region_metadata, capacity),
             primary_key_column_builders,
             min_ts: i64::MAX,
@@ -662,6 +664,13 @@ impl BulkPartConverter {
             max_sequence: SequenceNumber::MIN,
             min_sequence: SequenceNumber::MAX,
         }
+    }
+
+    /// Requires pre-encoded sparse keys to be in label-name order.
+    #[must_use]
+    pub fn require_name_order(mut self, require: bool) -> Self {
+        self.require_name_order = require;
+        self
     }
 
     /// Appends a [KeyValues] into the converter.
@@ -755,7 +764,8 @@ impl BulkPartConverter {
     /// Converts buffered content into a [BulkPart].
     ///
     /// It sorts the record batch by (primary key, timestamp, sequence desc).
-    pub fn convert(mut self) -> Result<BulkPart> {
+    /// `label_orders` are the label orders of the destination region.
+    pub fn convert(mut self, label_orders: &SparseLabelOrders) -> Result<BulkPart> {
         let values = Values::from(self.value_builder);
         let mut columns =
             Vec::with_capacity(4 + values.fields.len() + self.primary_key_column_builders.len());
@@ -772,7 +782,7 @@ impl BulkPartConverter {
         // Primary key.
         let pk_array = self.key_array_builder.finish();
         if self.has_pre_encoded_keys {
-            validate_sparse_dictionary(&pk_array)?;
+            validate_sparse_dictionary(&pk_array, label_orders, self.require_name_order)?;
         }
         columns.push(Arc::new(pk_array));
         // Sequence and op type.
@@ -799,7 +809,11 @@ impl BulkPartConverter {
 }
 
 /// Validates each referenced key once; sliced dictionaries may retain unused invalid values.
-fn validate_sparse_dictionary(keys: &PrimaryKeyArray) -> Result<()> {
+fn validate_sparse_dictionary(
+    keys: &PrimaryKeyArray,
+    label_orders: &SparseLabelOrders,
+    require_name_order: bool,
+) -> Result<()> {
     let values = keys
         .values()
         .as_any()
@@ -819,7 +833,7 @@ fn validate_sparse_dictionary(keys: &PrimaryKeyArray) -> Result<()> {
         let index = index as usize;
         if !validated[index] {
             validator
-                .validate(values.value(index))
+                .validate_label_order(values.value(index), label_orders, require_name_order)
                 .context(EncodeSnafu)?;
             validated[index] = true;
         }
@@ -1040,9 +1054,11 @@ fn lexsort_primary_key_indices(batch: &RecordBatch) -> Result<UInt32Array> {
 ///
 /// * `part` - The input `BulkPart` to convert
 /// * `region_metadata` - Region metadata containing schema information
+/// * `label_orders` - Label orders of the region, for validating pre-encoded sparse keys
 /// * `primary_key_codec` - Codec for encoding primary keys
 /// * `schema` - Target schema for the output batch
 /// * `store_primary_key_columns` - If true and encoding is not sparse, stores individual primary key columns
+/// * `require_name_order` - If true, pre-encoded sparse keys must be in label-name order
 ///
 /// # Returns
 ///
@@ -1051,9 +1067,11 @@ fn lexsort_primary_key_indices(batch: &RecordBatch) -> Result<UInt32Array> {
 pub fn convert_bulk_part(
     part: BulkPart,
     region_metadata: &RegionMetadataRef,
+    label_orders: &SparseLabelOrders,
     primary_key_codec: Arc<dyn PrimaryKeyCodec>,
     schema: SchemaRef,
     store_primary_key_columns: bool,
+    require_name_order: bool,
 ) -> Result<Option<BulkPart>> {
     if part.num_rows() == 0 {
         return Ok(None);
@@ -1100,7 +1118,7 @@ pub fn convert_bulk_part(
                 reason: "encoded primary keys must be a UInt32 binary dictionary",
             },
         )?;
-        validate_sparse_dictionary(keys)?;
+        validate_sparse_dictionary(keys, label_orders, require_name_order)?;
         column
     } else {
         // Extract and encode primary key columns by name.
@@ -2424,7 +2442,9 @@ mod tests {
         for kv in kvs {
             converter.append_key_values(&kv).unwrap();
         }
-        let part = converter.convert().unwrap();
+        let part = converter
+            .convert(&SparseLabelOrders::new(&metadata))
+            .unwrap();
         let encoder = BulkPartEncoder::new(metadata, 1024).unwrap();
         encoder.encode_part(&part).unwrap().unwrap()
     }
@@ -2509,7 +2529,9 @@ mod tests {
         for kv in kvs {
             converter.append_key_values(&kv).unwrap();
         }
-        let part = converter.convert().unwrap();
+        let part = converter
+            .convert(&SparseLabelOrders::new(&metadata))
+            .unwrap();
         let encoder = BulkPartEncoder::new(metadata, 1024).unwrap();
         encoder.encode_part(&part).unwrap().unwrap()
     }
@@ -2647,7 +2669,9 @@ mod tests {
         converter.append_key_values(&key_values1).unwrap();
         converter.append_key_values(&key_values2).unwrap();
 
-        let bulk_part = converter.convert().unwrap();
+        let bulk_part = converter
+            .convert(&SparseLabelOrders::new(&metadata))
+            .unwrap();
 
         assert_eq!(bulk_part.num_rows(), 3);
         assert_eq!(bulk_part.min_timestamp, 1000);
@@ -2718,7 +2742,9 @@ mod tests {
         converter.append_key_values(&key_values2).unwrap();
         converter.append_key_values(&key_values3).unwrap();
 
-        let bulk_part = converter.convert().unwrap();
+        let bulk_part = converter
+            .convert(&SparseLabelOrders::new(&metadata))
+            .unwrap();
 
         assert_eq!(bulk_part.num_rows(), 3);
 
@@ -2765,7 +2791,9 @@ mod tests {
         let converter =
             BulkPartConverter::new(&metadata, schema, capacity, primary_key_codec, true);
 
-        let bulk_part = converter.convert().unwrap();
+        let bulk_part = converter
+            .convert(&SparseLabelOrders::new(&metadata))
+            .unwrap();
 
         assert_eq!(bulk_part.num_rows(), 0);
         assert_eq!(bulk_part.min_timestamp, i64::MAX);
@@ -2828,7 +2856,9 @@ mod tests {
         converter.append_key_values(&key_values1).unwrap();
         converter.append_key_values(&key_values2).unwrap();
 
-        let bulk_part = converter.convert().unwrap();
+        let bulk_part = converter
+            .convert(&SparseLabelOrders::new(&metadata))
+            .unwrap();
 
         assert_eq!(bulk_part.num_rows(), 3);
         assert_eq!(bulk_part.min_timestamp, 1000);
@@ -3061,7 +3091,9 @@ mod tests {
             true,
         );
         raw_converter.append_key_values(&raw).unwrap();
-        let raw_part = raw_converter.convert().unwrap();
+        let raw_part = raw_converter
+            .convert(&SparseLabelOrders::new(&metadata))
+            .unwrap();
         assert_eq!(2, raw_part.num_rows());
         let keys = arrow::compute::cast(
             raw_part
@@ -3105,14 +3137,58 @@ mod tests {
                 for batch in batches {
                     invalid_converter.append_key_values(batch).unwrap();
                 }
-                assert!(invalid_converter.convert().is_err());
+                assert!(
+                    invalid_converter
+                        .convert(&SparseLabelOrders::new(&metadata))
+                        .is_err()
+                );
+            }
+        }
+
+        // No producer writes `k1` (column 1) before `k0` (column 0): not in name order, and not in
+        // the primary-key order `(k0, k1)` either.
+        let mut swapped_key = Vec::new();
+        mito_codec::row_converter::SparsePrimaryKeyCodec::schemaless()
+            .encode_values(
+                &[
+                    (ReservedColumnId::table_id(), Value::UInt32(2048)),
+                    (ReservedColumnId::tsid(), Value::UInt64(100)),
+                    (1, Value::String("key21".into())),
+                    (0, Value::String("key11".into())),
+                ],
+                &mut swapped_key,
+            )
+            .unwrap();
+        let mut mutation = key_values1.mutation.clone();
+        mutation.rows.as_mut().unwrap().rows[1].values[0].value_data =
+            Some(api::v1::value::ValueData::BinaryValue(swapped_key));
+        let swapped = KeyValues::new(&metadata, mutation).unwrap();
+        for batches in [vec![&swapped], vec![&raw, &swapped], vec![&swapped, &raw]] {
+            let mut swapped_converter = BulkPartConverter::new(
+                &metadata,
+                schema.clone(),
+                capacity,
+                primary_key_codec.clone(),
+                true,
+            );
+            for batch in batches {
+                swapped_converter.append_key_values(batch).unwrap();
+            }
+            match swapped_converter.convert(&SparseLabelOrders::new(&metadata)) {
+                Ok(_) => panic!("sparse key in no producer order must be rejected"),
+                Err(error) => assert!(
+                    format!("{error:?}").contains("label-name or primary-key order"),
+                    "{error:?}"
+                ),
             }
         }
 
         converter.append_key_values(&key_values1).unwrap();
         converter.append_key_values(&key_values2).unwrap();
 
-        let bulk_part = converter.convert().unwrap();
+        let bulk_part = converter
+            .convert(&SparseLabelOrders::new(&metadata))
+            .unwrap();
 
         assert_eq!(bulk_part.num_rows(), 3);
         assert_eq!(bulk_part.min_timestamp, 1000);
@@ -3196,8 +3272,16 @@ mod tests {
             raw_data: None,
         };
 
-        let result =
-            convert_bulk_part(empty_part, &metadata, primary_key_codec, schema, true).unwrap();
+        let result = convert_bulk_part(
+            empty_part,
+            &metadata,
+            &SparseLabelOrders::new(&metadata),
+            primary_key_codec,
+            schema,
+            true,
+            false,
+        )
+        .unwrap();
         assert!(result.is_none());
     }
 
@@ -3250,9 +3334,11 @@ mod tests {
         let result = convert_bulk_part(
             part,
             &metadata,
+            &SparseLabelOrders::new(&metadata),
             primary_key_codec,
             output_schema,
             true, // store primary key columns
+            false,
         )
         .unwrap();
 
@@ -3348,9 +3434,11 @@ mod tests {
         let result = convert_bulk_part(
             part,
             &metadata,
+            &SparseLabelOrders::new(&metadata),
             primary_key_codec,
             output_schema,
             false, // don't store primary key columns
+            false,
         )
         .unwrap();
 
@@ -3486,9 +3574,11 @@ mod tests {
             let converted = convert_bulk_part(
                 with_keys(keys),
                 &metadata,
+                &SparseLabelOrders::new(&metadata),
                 primary_key_codec.clone(),
                 output_schema.clone(),
                 true,
+                false,
             )
             .unwrap()
             .unwrap();
@@ -3532,9 +3622,11 @@ mod tests {
             convert_bulk_part(
                 with_keys(Arc::new(repeated)),
                 &metadata,
+                &SparseLabelOrders::new(&metadata),
                 primary_key_codec.clone(),
                 output_schema.clone(),
-                true
+                true,
+                false,
             )
             .unwrap()
             .unwrap()
@@ -3553,9 +3645,11 @@ mod tests {
                 convert_bulk_part(
                     with_keys(Arc::new(dictionary)),
                     &metadata,
+                    &SparseLabelOrders::new(&metadata),
                     primary_key_codec.clone(),
                     output_schema.clone(),
-                    true
+                    true,
+                    false,
                 )
                 .is_err()
             );
@@ -3580,9 +3674,11 @@ mod tests {
                 convert_bulk_part(
                     invalid,
                     &metadata,
+                    &SparseLabelOrders::new(&metadata),
                     primary_key_codec.clone(),
                     output_schema.clone(),
                     true,
+                    false,
                 )
                 .is_err()
             );
@@ -3591,9 +3687,11 @@ mod tests {
         let result = convert_bulk_part(
             part,
             &metadata,
+            &SparseLabelOrders::new(&metadata),
             primary_key_codec,
             output_schema,
             true, // store_primary_key_columns (ignored for sparse)
+            false,
         )
         .unwrap();
 
@@ -3669,8 +3767,16 @@ mod tests {
             &FlatSchemaOptions::from_encoding(metadata.primary_key_encoding),
         );
 
-        let result =
-            convert_bulk_part(part, &metadata, primary_key_codec, output_schema, true).unwrap();
+        let result = convert_bulk_part(
+            part,
+            &metadata,
+            &SparseLabelOrders::new(&metadata),
+            primary_key_codec,
+            output_schema,
+            true,
+            false,
+        )
+        .unwrap();
 
         let converted = result.unwrap();
 
@@ -3712,7 +3818,9 @@ mod tests {
         for kv in kvs {
             converter.append_key_values(&kv).unwrap();
         }
-        converter.convert().unwrap()
+        converter
+            .convert(&SparseLabelOrders::new(&metadata))
+            .unwrap()
     }
 
     #[test]
