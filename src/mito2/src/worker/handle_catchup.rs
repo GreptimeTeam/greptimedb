@@ -195,9 +195,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // at or below this one.
         let last_entry_id = region.version_control.current().last_entry_id;
         // A takeover reopens the region if its manifest is behind the version the engine read or
-        // its memtable has rows (see reopen_region_for_takeover), another handover if its memtable
-        // has rows; other catchups reopen it if the memtable is not empty or the manifest has an
-        // update.
+        // its memtable has rows (see reopen_region_for_takeover), and another handover with rows
+        // takes the checked reopen; a handover with an empty memtable and other catchups reopen it
+        // if the memtable is not empty or the manifest has an update.
         let reopened = match handover {
             Some((_, Some(prepared))) => {
                 self.reopen_region_for_takeover(region.clone(), prepared.version)

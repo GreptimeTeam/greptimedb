@@ -1330,7 +1330,6 @@ impl RegionLoadCacheTask {
     }
 }
 
-/// Loads all index (Puffin) files from the version into the write cache.
 /// Preloads the index and SST metadata caches of an opened region in the background, as
 /// configured.
 pub(crate) fn maybe_preload_caches(
@@ -1342,6 +1341,7 @@ pub(crate) fn maybe_preload_caches(
     maybe_preload_sst_meta_cache(region, config, cache_manager);
 }
 
+/// Loads all index (Puffin) files from the version into the write cache.
 fn maybe_load_cache(
     region: &MitoRegionRef,
     config: &MitoConfig,
