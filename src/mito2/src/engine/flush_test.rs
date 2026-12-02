@@ -2383,22 +2383,27 @@ async fn test_flush_bounds_row_group_bytes_of_wide_rows() {
 
 #[rstest]
 #[case::primary_key(false, false)]
-#[case::flat_time_series(true, false)]
-#[case::flat_bulk(true, true)]
+#[case::flat_unordered_bulk(true, false)]
+#[case::flat_encoded_bulk(true, true)]
 #[tokio::test]
 async fn test_flush_manifest_time_range_covers_delete_tombstones(
     #[case] flat_format: bool,
-    #[case] bulk_memtable: bool,
+    #[case] encode_bulk_parts: bool,
 ) {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
 
     use common_time::Timestamp;
     use store_api::storage::FileId;
 
+    use crate::test_util::batch_util::sort_batches_and_print;
+
+    // Exceeds BulkMemtable's 1,024-row unordered threshold so each batch forms a regular part.
+    const BULK_REGULAR_PART_ROWS: usize = 1024;
+
     async fn assert_flushed_sst_time_range(
         engine: &MitoEngine,
         region_id: RegionId,
-        seen: &mut HashSet<FileId>,
+        expected_ranges: &mut HashMap<FileId, (Timestamp, Timestamp)>,
         expected_range: (Timestamp, Timestamp),
     ) {
         let region = engine.get_region(region_id).unwrap();
@@ -2416,7 +2421,7 @@ async fn test_flush_manifest_time_range_covers_delete_tombstones(
         let new_ids: Vec<FileId> = version_files
             .keys()
             .copied()
-            .filter(|id| !seen.contains(id))
+            .filter(|id| !expected_ranges.contains_key(id))
             .collect();
         assert_eq!(new_ids.len(), 1, "expected one newly flushed SST");
         let file_id = new_ids[0];
@@ -2433,7 +2438,41 @@ async fn test_flush_manifest_time_range_covers_delete_tombstones(
         assert_eq!(version_files[&file_id], expected_range);
         assert_eq!(manifest.files[&file_id].time_range, expected_range);
         assert_eq!(entries[&file_id.to_string()], expected_range);
-        seen.insert(file_id);
+        expected_ranges.insert(file_id, expected_range);
+    }
+
+    fn compact_and_assert_encoded(engine: &MitoEngine, region_id: RegionId) {
+        compact_bulk_memtables(engine, region_id);
+        let version = engine.get_region(region_id).unwrap().version();
+        let (total_ranges, encoded_ranges) = version.memtables.list_memtables().into_iter().fold(
+            (0usize, 0usize),
+            |(total, encoded), mem| {
+                let mem_ranges = mem.ranges(None, RangesOptions::for_flush()).unwrap();
+                let mem_total = mem_ranges.ranges.len();
+                let mem_encoded = mem_ranges
+                    .ranges
+                    .values()
+                    .filter(|range| range.encoded().is_some())
+                    .count();
+                (total + mem_total, encoded + mem_encoded)
+            },
+        );
+        assert!(
+            encoded_ranges > 0 && encoded_ranges == total_ranges,
+            "expected bulk compaction to produce only encoded parts, got {encoded_ranges}/{total_ranges}"
+        );
+    }
+
+    fn pad_put_rows(prefix: &str, count: usize, ts_sec: usize) -> Vec<api::v1::Row> {
+        (0..count)
+            .flat_map(|i| build_rows_for_key(&format!("{prefix}_{i}"), ts_sec, ts_sec + 1, 0))
+            .collect()
+    }
+
+    fn pad_delete_rows(prefix: &str, count: usize, ts_sec: usize) -> Vec<api::v1::Row> {
+        (0..count)
+            .flat_map(|i| build_delete_rows_for_key(&format!("{prefix}_{i}"), ts_sec, ts_sec + 1))
+            .collect()
     }
 
     let mut env = TestEnv::new().await;
@@ -2446,7 +2485,7 @@ async fn test_flush_manifest_time_range_covers_delete_tombstones(
 
     let region_id = RegionId::new(1, 1);
     let mut builder = CreateRequestBuilder::new();
-    if bulk_memtable {
+    if encode_bulk_parts {
         builder = builder
             .insert_option("memtable.type", "bulk")
             .insert_option("memtable.bulk.merge_threshold", "2")
@@ -2461,7 +2500,7 @@ async fn test_flush_manifest_time_range_covers_delete_tombstones(
         .unwrap();
 
     let ts = |secs: i64| Timestamp::new_millisecond(secs * 1000);
-    let mut seen = HashSet::new();
+    let mut expected_ranges = HashMap::new();
 
     // Seed an older SST with rows that later tombstones will delete.
     let mut seed_rows = build_rows_for_key("k", 2, 3, 2);
@@ -2476,19 +2515,24 @@ async fn test_flush_manifest_time_range_covers_delete_tombstones(
         },
     )
     .await;
-    if bulk_memtable {
-        compact_bulk_memtables(&engine, region_id);
-    }
     flush_region(&engine, region_id, None).await;
-    assert_flushed_sst_time_range(&engine, region_id, &mut seen, (ts(2), ts(20))).await;
+    assert_flushed_sst_time_range(&engine, region_id, &mut expected_ranges, (ts(2), ts(20))).await;
 
     // Mixed memtable: puts at 10s..11s + earlier delete tombstone at 2s.
+    let mut earlier_puts = build_rows_for_key("k", 10, 12, 10);
+    let mut earlier_deletes = build_delete_rows_for_key("k", 2, 3);
+    if encode_bulk_parts {
+        let pad_count = BULK_REGULAR_PART_ROWS - earlier_puts.len();
+        earlier_puts.extend(pad_put_rows("pad_early", pad_count, 10));
+        earlier_deletes.extend(pad_delete_rows("pad_early", pad_count, 10));
+        earlier_deletes.extend(build_delete_rows_for_key("pad_early_extra", 10, 11));
+    }
     put_rows(
         &engine,
         region_id,
         Rows {
             schema: put_schema.clone(),
-            rows: build_rows_for_key("k", 10, 12, 10),
+            rows: earlier_puts,
         },
     )
     .await;
@@ -2497,23 +2541,31 @@ async fn test_flush_manifest_time_range_covers_delete_tombstones(
         region_id,
         Rows {
             schema: delete_schema.clone(),
-            rows: build_delete_rows_for_key("k", 2, 3),
+            rows: earlier_deletes,
         },
     )
     .await;
-    if bulk_memtable {
-        compact_bulk_memtables(&engine, region_id);
+    if encode_bulk_parts {
+        compact_and_assert_encoded(&engine, region_id);
     }
     flush_region(&engine, region_id, None).await;
-    assert_flushed_sst_time_range(&engine, region_id, &mut seen, (ts(2), ts(11))).await;
+    assert_flushed_sst_time_range(&engine, region_id, &mut expected_ranges, (ts(2), ts(11))).await;
 
     // Mixed memtable: puts at 12s..13s + later delete tombstone at 20s.
+    let mut later_puts = build_rows_for_key("k", 12, 14, 12);
+    let mut later_deletes = build_delete_rows_for_key("k", 20, 21);
+    if encode_bulk_parts {
+        let pad_count = BULK_REGULAR_PART_ROWS - later_puts.len();
+        later_puts.extend(pad_put_rows("pad_late", pad_count, 12));
+        later_deletes.extend(pad_delete_rows("pad_late", pad_count, 12));
+        later_deletes.extend(build_delete_rows_for_key("pad_late_extra", 12, 13));
+    }
     put_rows(
         &engine,
         region_id,
         Rows {
             schema: put_schema.clone(),
-            rows: build_rows_for_key("k", 12, 14, 12),
+            rows: later_puts,
         },
     )
     .await;
@@ -2522,31 +2574,48 @@ async fn test_flush_manifest_time_range_covers_delete_tombstones(
         region_id,
         Rows {
             schema: delete_schema.clone(),
-            rows: build_delete_rows_for_key("k", 20, 21),
+            rows: later_deletes,
         },
     )
     .await;
-    if bulk_memtable {
-        compact_bulk_memtables(&engine, region_id);
+    if encode_bulk_parts {
+        compact_and_assert_encoded(&engine, region_id);
     }
     flush_region(&engine, region_id, None).await;
-    assert_flushed_sst_time_range(&engine, region_id, &mut seen, (ts(12), ts(20))).await;
+    assert_flushed_sst_time_range(&engine, region_id, &mut expected_ranges, (ts(12), ts(20))).await;
 
     // Tombstone-only memtable deleting a row already flushed in the seed SST.
+    let mut delete_only_part1 = build_delete_rows_for_key("k", 5, 6);
+    if encode_bulk_parts {
+        delete_only_part1.extend(pad_delete_rows(
+            "pad_del_a",
+            BULK_REGULAR_PART_ROWS - delete_only_part1.len(),
+            5,
+        ));
+    }
     delete_rows(
         &engine,
         region_id,
         Rows {
-            schema: delete_schema,
-            rows: build_delete_rows_for_key("k", 5, 6),
+            schema: delete_schema.clone(),
+            rows: delete_only_part1,
         },
     )
     .await;
-    if bulk_memtable {
-        compact_bulk_memtables(&engine, region_id);
+    if encode_bulk_parts {
+        delete_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema: delete_schema,
+                rows: pad_delete_rows("pad_del_b", BULK_REGULAR_PART_ROWS, 5),
+            },
+        )
+        .await;
+        compact_and_assert_encoded(&engine, region_id);
     }
     flush_region(&engine, region_id, None).await;
-    assert_flushed_sst_time_range(&engine, region_id, &mut seen, (ts(5), ts(5))).await;
+    assert_flushed_sst_time_range(&engine, region_id, &mut expected_ranges, (ts(5), ts(5))).await;
 
     let stream = engine
         .scan_to_stream(region_id, ScanRequest::default())
@@ -2562,18 +2631,8 @@ async fn test_flush_manifest_time_range_covers_delete_tombstones(
 | k     | 12.0    | 1970-01-01T00:00:12 |
 | k     | 13.0    | 1970-01-01T00:00:13 |
 +-------+---------+---------------------+";
-    assert_eq!(expected, batches.pretty_print().unwrap());
+    assert_eq!(expected, sort_batches_and_print(&batches, &["ts"]));
 
-    let before_reopen: HashMap<FileId, (Timestamp, Timestamp)> = engine
-        .get_region(region_id)
-        .unwrap()
-        .manifest_ctx
-        .manifest()
-        .await
-        .files
-        .iter()
-        .map(|(id, meta)| (*id, meta.time_range))
-        .collect();
     let engine = env.reopen_engine(engine, config).await;
     reopen_region(
         &engine,
@@ -2593,7 +2652,7 @@ async fn test_flush_manifest_time_range_covers_delete_tombstones(
         .iter()
         .map(|(id, meta)| (*id, meta.time_range))
         .collect();
-    assert_eq!(before_reopen, after_reopen);
+    assert_eq!(expected_ranges, after_reopen);
     let reopened_entries: HashMap<String, (Timestamp, Timestamp)> = engine
         .all_ssts_from_manifest()
         .await
@@ -2601,8 +2660,8 @@ async fn test_flush_manifest_time_range_covers_delete_tombstones(
         .filter(|entry| entry.region_id == region_id)
         .map(|entry| (entry.file_id, (entry.min_ts, entry.max_ts)))
         .collect();
-    assert_eq!(reopened_entries.len(), after_reopen.len());
-    for (file_id, time_range) in &after_reopen {
+    assert_eq!(reopened_entries.len(), expected_ranges.len());
+    for (file_id, time_range) in &expected_ranges {
         assert_eq!(reopened_entries[&file_id.to_string()], *time_range);
     }
 }

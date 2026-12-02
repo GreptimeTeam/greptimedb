@@ -12,60 +12,51 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::Arc;
+
 use common_error::ext::ErrorExt;
 use common_error::status_code::StatusCode;
 use common_query::{Output, OutputData};
-use common_test_util::find_workspace_path;
 use frontend::instance::Instance;
 use servers::query_handler::sql::SqlQueryHandler;
 use session::context::QueryContext;
 use tests_integration::standalone::GreptimeDbStandaloneBuilder;
-
-async fn try_sql(instance: &Instance, sql: &str) -> servers::error::Result<Output> {
-    SqlQueryHandler::do_query(instance, sql, QueryContext::arc())
-        .await
-        .remove(0)
-}
-
-async fn sql(instance: &Instance, query: &str) -> Output {
-    try_sql(instance, query)
-        .await
-        .unwrap_or_else(|err| panic!("SQL failed: {query}\nerror: {err:?}"))
-}
+use tests_integration::test_util::{
+    create_local_file_test_dir, execute_sql, execute_sql_and_expect, try_execute_sql,
+};
 
 fn create_export_dir(prefix: &str) -> (tempfile::TempDir, String) {
-    let parent = find_workspace_path("target/local-file-tests");
-    std::fs::create_dir_all(&parent).unwrap();
-    let dir = tempfile::Builder::new()
-        .prefix(prefix)
-        .tempdir_in(parent)
-        .unwrap();
+    let dir = create_local_file_test_dir(prefix);
     let uri = url::Url::from_directory_path(dir.path())
         .unwrap()
         .to_string();
-    (dir, uri)
+    let sql_literal = format!("'{}'", uri.replace('\'', "''"));
+    (dir, sql_literal)
 }
 
-async fn sql_in_db(instance: &Instance, db: &str, query: &str) -> Output {
-    SqlQueryHandler::do_query(instance, query, QueryContext::with("greptime", db).into())
-        .await
-        .remove(0)
-        .unwrap_or_else(|err| panic!("SQL failed in db {db}: {query}\nerror: {err:?}"))
+async fn sql_in_db(instance: &Arc<Instance>, db: &str, query: &str) -> Output {
+    SqlQueryHandler::do_query(
+        instance.as_ref(),
+        query,
+        QueryContext::with("greptime", db).into(),
+    )
+    .await
+    .remove(0)
+    .unwrap_or_else(|err| panic!("SQL failed in db {db}: {query}\nerror: {err:?}"))
 }
 
 async fn recreate_table_from_show_create(
-    instance: &Instance,
+    instance: &Arc<Instance>,
     src_db: &str,
     dst_db: &str,
     table: &str,
 ) {
-    let output = sql(instance, &format!("SHOW CREATE TABLE {src_db}.{table}")).await;
-    let batches = match output.data {
-        OutputData::Stream(stream) => common_recordbatch::util::collect_batches(stream)
-            .await
-            .unwrap(),
-        OutputData::RecordBatches(batches) => batches,
-        other => panic!("expected record batches from SHOW CREATE TABLE, got {other:?}"),
+    let output = execute_sql(instance, &format!("SHOW CREATE TABLE {src_db}.{table}")).await;
+    let OutputData::RecordBatches(batches) = output.data else {
+        panic!(
+            "expected RecordBatches from SHOW CREATE TABLE, got {:?}",
+            output.data
+        );
     };
     let batch = batches.iter().next().unwrap();
     let ddl = datatypes::vectors::Helper::try_into_vector(batch.column(1))
@@ -85,52 +76,51 @@ async fn test_ssts_manifest_time_range_covers_delete_tombstones() {
         .await;
     let instance = standalone.fe_instance();
 
-    sql(
+    execute_sql(
         instance,
         "CREATE TABLE tombstone_ts (k STRING PRIMARY KEY, v INT, ts TIMESTAMP TIME INDEX) \
          WITH ('compaction.type' = 'twcs', 'compaction.twcs.trigger_file_num' = '100')",
     )
     .await;
 
-    // Seed SST #1 covering [2s, 20s].
-    sql(
+    execute_sql(
         instance,
         "INSERT INTO tombstone_ts VALUES ('a', 1, 2000), ('a', 2, 5000), ('a', 3, 20000)",
     )
     .await;
-    sql(instance, "ADMIN FLUSH_TABLE('tombstone_ts')").await;
+    execute_sql(instance, "ADMIN FLUSH_TABLE('tombstone_ts')").await;
 
-    // Case 1a (earlier tombstone): puts at 10s, 11s + delete tombstone at 2s.
-    sql(
+    // Mixed memtable: puts at 10s, 11s + earlier delete tombstone at 2s.
+    execute_sql(
         instance,
         "INSERT INTO tombstone_ts VALUES ('a', 4, 10000), ('a', 5, 11000)",
     )
     .await;
-    sql(
+    execute_sql(
         instance,
         "DELETE FROM tombstone_ts WHERE k = 'a' AND ts = 2000",
     )
     .await;
-    sql(instance, "ADMIN FLUSH_TABLE('tombstone_ts')").await;
+    execute_sql(instance, "ADMIN FLUSH_TABLE('tombstone_ts')").await;
 
-    // Case 1a (later tombstone): put at 12s + delete tombstone at 20s.
-    sql(instance, "INSERT INTO tombstone_ts VALUES ('a', 6, 12000)").await;
-    sql(
+    // Mixed memtable: put at 12s + later delete tombstone at 20s.
+    execute_sql(instance, "INSERT INTO tombstone_ts VALUES ('a', 6, 12000)").await;
+    execute_sql(
         instance,
         "DELETE FROM tombstone_ts WHERE k = 'a' AND ts = 20000",
     )
     .await;
-    sql(instance, "ADMIN FLUSH_TABLE('tombstone_ts')").await;
+    execute_sql(instance, "ADMIN FLUSH_TABLE('tombstone_ts')").await;
 
-    // Case 1b (tombstone-only memtable): delete row at 5s from SST #1.
-    sql(
+    // Tombstone-only memtable deleting a row from the seed SST.
+    execute_sql(
         instance,
         "DELETE FROM tombstone_ts WHERE k = 'a' AND ts = 5000",
     )
     .await;
-    sql(instance, "ADMIN FLUSH_TABLE('tombstone_ts')").await;
+    execute_sql(instance, "ADMIN FLUSH_TABLE('tombstone_ts')").await;
 
-    let manifest_rows = sql(
+    execute_sql_and_expect(
         instance,
         "SELECT min_ts, max_ts FROM information_schema.ssts_manifest \
          WHERE table_id = ( \
@@ -138,12 +128,7 @@ async fn test_ssts_manifest_time_range_covers_delete_tombstones() {
              WHERE table_schema = 'public' AND table_name = 'tombstone_ts' \
          ) \
          ORDER BY sequence ASC",
-    )
-    .await
-    .data
-    .pretty_print()
-    .await;
-    let expected_manifest = "\
+        "\
 +---------------------+---------------------+
 | min_ts              | max_ts              |
 +---------------------+---------------------+
@@ -151,23 +136,23 @@ async fn test_ssts_manifest_time_range_covers_delete_tombstones() {
 | 1970-01-01T00:00:02 | 1970-01-01T00:00:11 |
 | 1970-01-01T00:00:12 | 1970-01-01T00:00:20 |
 | 1970-01-01T00:00:05 | 1970-01-01T00:00:05 |
-+---------------------+---------------------+";
-    assert_eq!(manifest_rows, expected_manifest);
++---------------------+---------------------+",
+    )
+    .await;
 
-    let live_rows = sql(instance, "SELECT k, v, ts FROM tombstone_ts ORDER BY ts")
-        .await
-        .data
-        .pretty_print()
-        .await;
-    let expected_live = "\
+    execute_sql_and_expect(
+        instance,
+        "SELECT k, v, ts FROM tombstone_ts ORDER BY ts",
+        "\
 +---+---+---------------------+
 | k | v | ts                  |
 +---+---+---------------------+
 | a | 4 | 1970-01-01T00:00:10 |
 | a | 5 | 1970-01-01T00:00:11 |
 | a | 6 | 1970-01-01T00:00:12 |
-+---+---+---------------------+";
-    assert_eq!(live_rows, expected_live);
++---+---+---------------------+",
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -178,44 +163,44 @@ async fn test_copy_database_from_after_add_column() {
         .build()
         .await;
     let instance = standalone.fe_instance();
-    let (_dir, uri) = create_export_dir("copy_db_add_column");
+    let (_dir, location_sql) = create_export_dir("copy_db_add_column");
 
-    sql(instance, "CREATE DATABASE src_add").await;
-    sql(instance, "CREATE DATABASE dst_add").await;
-    sql(
+    execute_sql(instance, "CREATE DATABASE src_add").await;
+    execute_sql(instance, "CREATE DATABASE dst_add").await;
+    execute_sql(
         instance,
         "CREATE TABLE src_add.metrics (host STRING PRIMARY KEY, val INT, ts TIMESTAMP TIME INDEX)",
     )
     .await;
-    sql(
+    execute_sql(
         instance,
         "INSERT INTO src_add.metrics VALUES ('h1', 10, 1000), ('h2', 20, 2000)",
     )
     .await;
 
-    let exported = sql(
+    let exported = execute_sql(
         instance,
-        &format!("COPY DATABASE src_add TO '{uri}' WITH (FORMAT='parquet')"),
+        &format!("COPY DATABASE src_add TO {location_sql} WITH (FORMAT='parquet')"),
     )
     .await;
     assert!(matches!(exported.data, OutputData::AffectedRows(2)));
 
-    sql(
+    execute_sql(
         instance,
         "ALTER TABLE src_add.metrics ADD COLUMN extra STRING",
     )
     .await;
-    sql(
+    execute_sql(
         instance,
         "ALTER TABLE src_add.metrics ADD COLUMN with_def INT DEFAULT 42",
     )
     .await;
-    sql(
+    execute_sql(
         instance,
         "ALTER TABLE src_add.metrics ADD COLUMN req_def STRING NOT NULL DEFAULT 'd'",
     )
     .await;
-    sql(
+    execute_sql(
         instance,
         "ALTER TABLE src_add.metrics ADD COLUMN pk2 STRING DEFAULT 'p' PRIMARY KEY",
     )
@@ -223,29 +208,26 @@ async fn test_copy_database_from_after_add_column() {
 
     recreate_table_from_show_create(instance, "src_add", "dst_add", "metrics").await;
 
-    let imported = sql(
+    let imported = execute_sql(
         instance,
-        &format!("COPY DATABASE dst_add FROM '{uri}' WITH (FORMAT='parquet')"),
+        &format!("COPY DATABASE dst_add FROM {location_sql} WITH (FORMAT='parquet')"),
     )
     .await;
     assert!(matches!(imported.data, OutputData::AffectedRows(2)));
 
-    let actual = sql(
+    execute_sql_and_expect(
         instance,
-        "SELECT host, pk2, val, extra, with_def, req_def, ts FROM dst_add.metrics ORDER BY ts",
+        "SELECT host, pk2, val, extra IS NULL AS extra_is_null, with_def, req_def, ts \
+         FROM dst_add.metrics ORDER BY ts",
+        "\
++------+-----+-----+---------------+----------+---------+---------------------+
+| host | pk2 | val | extra_is_null | with_def | req_def | ts                  |
++------+-----+-----+---------------+----------+---------+---------------------+
+| h1   | p   | 10  | true          | 42       | d       | 1970-01-01T00:00:01 |
+| h2   | p   | 20  | true          | 42       | d       | 1970-01-01T00:00:02 |
++------+-----+-----+---------------+----------+---------+---------------------+",
     )
-    .await
-    .data
-    .pretty_print()
     .await;
-    let expected = "\
-+------+-----+-----+-------+----------+---------+---------------------+
-| host | pk2 | val | extra | with_def | req_def | ts                  |
-+------+-----+-----+-------+----------+---------+---------------------+
-| h1   | p   | 10  |       | 42       | d       | 1970-01-01T00:00:01 |
-| h2   | p   | 20  |       | 42       | d       | 1970-01-01T00:00:02 |
-+------+-----+-----+-------+----------+---------+---------------------+";
-    assert_eq!(actual, expected);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -256,12 +238,12 @@ async fn test_copy_database_from_after_drop_column() {
         .build()
         .await;
     let instance = standalone.fe_instance();
-    let (_dir, uri) = create_export_dir("copy_db_drop_column");
+    let (_dir, location_sql) = create_export_dir("copy_db_drop_column");
 
-    sql(instance, "CREATE DATABASE src_drop").await;
-    sql(instance, "CREATE DATABASE dst_drop").await;
-    sql(instance, "CREATE DATABASE dst_drop_readd_incompat").await;
-    sql(
+    execute_sql(instance, "CREATE DATABASE src_drop").await;
+    execute_sql(instance, "CREATE DATABASE dst_drop").await;
+    execute_sql(instance, "CREATE DATABASE dst_drop_readd_incompat").await;
+    execute_sql(
         instance,
         "CREATE TABLE src_drop.metrics ( \
             host STRING PRIMARY KEY, \
@@ -271,53 +253,48 @@ async fn test_copy_database_from_after_drop_column() {
         )",
     )
     .await;
-    sql(
+    execute_sql(
         instance,
         "INSERT INTO src_drop.metrics VALUES ('h1', 10, 1.5, 1000), ('h2', 20, 2.5, 2000)",
     )
     .await;
 
-    let exported = sql(
+    let exported = execute_sql(
         instance,
-        &format!("COPY DATABASE src_drop TO '{uri}' WITH (FORMAT='parquet')"),
+        &format!("COPY DATABASE src_drop TO {location_sql} WITH (FORMAT='parquet')"),
     )
     .await;
     assert!(matches!(exported.data, OutputData::AffectedRows(2)));
 
-    // (b1) Drop column: extra column in pre-change Parquet is ignored on import.
-    sql(
+    execute_sql(
         instance,
         "ALTER TABLE src_drop.metrics DROP COLUMN dropped_val",
     )
     .await;
     recreate_table_from_show_create(instance, "src_drop", "dst_drop", "metrics").await;
 
-    let imported = sql(
+    let imported = execute_sql(
         instance,
-        &format!("COPY DATABASE dst_drop FROM '{uri}' WITH (FORMAT='parquet')"),
+        &format!("COPY DATABASE dst_drop FROM {location_sql} WITH (FORMAT='parquet')"),
     )
     .await;
     assert!(matches!(imported.data, OutputData::AffectedRows(2)));
 
-    let actual = sql(
+    execute_sql_and_expect(
         instance,
-        "SELECT host, keep_val, ts FROM dst_drop.metrics ORDER BY ts",
-    )
-    .await
-    .data
-    .pretty_print()
-    .await;
-    let expected = "\
+        "SELECT * FROM dst_drop.metrics ORDER BY ts",
+        "\
 +------+----------+---------------------+
 | host | keep_val | ts                  |
 +------+----------+---------------------+
 | h1   | 10       | 1970-01-01T00:00:01 |
 | h2   | 20       | 1970-01-01T00:00:02 |
-+------+----------+---------------------+";
-    assert_eq!(actual, expected);
++------+----------+---------------------+",
+    )
+    .await;
 
-    // (b2) Drop then re-add the same column name with an incompatible type (DOUBLE -> BINARY).
-    sql(
+    // Re-add the dropped column name with an incompatible type (DOUBLE -> BINARY).
+    execute_sql(
         instance,
         "ALTER TABLE src_drop.metrics ADD COLUMN dropped_val BINARY",
     )
@@ -325,9 +302,11 @@ async fn test_copy_database_from_after_drop_column() {
     recreate_table_from_show_create(instance, "src_drop", "dst_drop_readd_incompat", "metrics")
         .await;
 
-    let err = try_sql(
+    let err = try_execute_sql(
         instance,
-        &format!("COPY DATABASE dst_drop_readd_incompat FROM '{uri}' WITH (FORMAT='parquet')"),
+        &format!(
+            "COPY DATABASE dst_drop_readd_incompat FROM {location_sql} WITH (FORMAT='parquet')"
+        ),
     )
     .await
     .unwrap_err();
@@ -347,11 +326,11 @@ async fn test_copy_database_from_after_modify_column() {
         .build()
         .await;
     let instance = standalone.fe_instance();
-    let (_dir, uri) = create_export_dir("copy_db_modify_column");
+    let (_dir, location_sql) = create_export_dir("copy_db_modify_column");
 
-    sql(instance, "CREATE DATABASE src_mod").await;
-    sql(instance, "CREATE DATABASE dst_mod").await;
-    sql(
+    execute_sql(instance, "CREATE DATABASE src_mod").await;
+    execute_sql(instance, "CREATE DATABASE dst_mod").await;
+    execute_sql(
         instance,
         "CREATE TABLE src_mod.metrics ( \
             host STRING PRIMARY KEY, \
@@ -363,7 +342,7 @@ async fn test_copy_database_from_after_modify_column() {
         )",
     )
     .await;
-    sql(
+    execute_sql(
         instance,
         "INSERT INTO src_mod.metrics VALUES \
             ('h1', 10, 11, 12, '42', 1000), \
@@ -371,36 +350,34 @@ async fn test_copy_database_from_after_modify_column() {
     )
     .await;
 
-    let exported = sql(
+    let exported = execute_sql(
         instance,
-        &format!("COPY DATABASE src_mod TO '{uri}' WITH (FORMAT='parquet')"),
+        &format!("COPY DATABASE src_mod TO {location_sql} WITH (FORMAT='parquet')"),
     )
     .await;
     assert!(matches!(exported.data, OutputData::AffectedRows(2)));
 
-    // Apply all supported MODIFY COLUMN shapes: numeric widening, numeric -> string,
-    // nullable string -> int, and time index unit widening.
-    sql(
+    execute_sql(
         instance,
         "ALTER TABLE src_mod.metrics MODIFY COLUMN i_to_big BIGINT",
     )
     .await;
-    sql(
+    execute_sql(
         instance,
         "ALTER TABLE src_mod.metrics MODIFY COLUMN i_to_dbl DOUBLE",
     )
     .await;
-    sql(
+    execute_sql(
         instance,
         "ALTER TABLE src_mod.metrics MODIFY COLUMN i_to_str STRING",
     )
     .await;
-    sql(
+    execute_sql(
         instance,
         "ALTER TABLE src_mod.metrics MODIFY COLUMN str_to_int INT",
     )
     .await;
-    sql(
+    execute_sql(
         instance,
         "ALTER TABLE src_mod.metrics MODIFY COLUMN ts TIMESTAMP(9)",
     )
@@ -408,38 +385,57 @@ async fn test_copy_database_from_after_modify_column() {
 
     recreate_table_from_show_create(instance, "src_mod", "dst_mod", "metrics").await;
 
-    let imported = sql(
+    let imported = execute_sql(
         instance,
-        &format!("COPY DATABASE dst_mod FROM '{uri}' WITH (FORMAT='parquet')"),
+        &format!("COPY DATABASE dst_mod FROM {location_sql} WITH (FORMAT='parquet')"),
     )
     .await;
     assert!(matches!(imported.data, OutputData::AffectedRows(2)));
 
-    let actual = sql(
+    let actual = execute_sql(
         instance,
-        "SELECT host, i_to_big, i_to_dbl, i_to_str, str_to_int, ts FROM dst_mod.metrics ORDER BY ts",
+        "SELECT host, i_to_big, i_to_dbl, i_to_str, str_to_int, str_to_int IS NULL AS str_is_null, ts \
+         FROM dst_mod.metrics ORDER BY ts",
     )
     .await
     .data
     .pretty_print()
     .await;
-    let source_after_alter = sql(
+    let source_after_alter = execute_sql(
         instance,
-        "SELECT host, i_to_big, i_to_dbl, i_to_str, str_to_int, ts FROM src_mod.metrics ORDER BY ts",
+        "SELECT host, i_to_big, i_to_dbl, i_to_str, str_to_int, str_to_int IS NULL AS str_is_null, ts \
+         FROM src_mod.metrics ORDER BY ts",
     )
     .await
     .data
     .pretty_print()
     .await;
     let expected = "\
-+------+----------+----------+----------+------------+---------------------+
-| host | i_to_big | i_to_dbl | i_to_str | str_to_int | ts                  |
-+------+----------+----------+----------+------------+---------------------+
-| h1   | 10       | 11.0     | 12       | 42         | 1970-01-01T00:00:01 |
-| h2   | 20       | 21.0     | 22       |            | 1970-01-01T00:00:02 |
-+------+----------+----------+----------+------------+---------------------+";
++------+----------+----------+----------+------------+-------------+---------------------+
+| host | i_to_big | i_to_dbl | i_to_str | str_to_int | str_is_null | ts                  |
++------+----------+----------+----------+------------+-------------+---------------------+
+| h1   | 10       | 11.0     | 12       | 42         | false       | 1970-01-01T00:00:01 |
+| h2   | 20       | 21.0     | 22       |            | true        | 1970-01-01T00:00:02 |
++------+----------+----------+----------+------------+-------------+---------------------+";
     assert_eq!(actual, expected);
     assert_eq!(actual, source_after_alter);
+
+    execute_sql_and_expect(
+        instance,
+        "SELECT arrow_typeof(i_to_big) AS t_big, \
+         arrow_typeof(i_to_dbl) AS t_dbl, \
+         arrow_typeof(i_to_str) AS t_str, \
+         arrow_typeof(str_to_int) AS t_int, \
+         arrow_typeof(ts) AS t_ts \
+         FROM dst_mod.metrics LIMIT 1",
+        "\
++-------+---------+-------+-------+---------------+
+| t_big | t_dbl   | t_str | t_int | t_ts          |
++-------+---------+-------+-------+---------------+
+| Int64 | Float64 | Utf8  | Int32 | Timestamp(ns) |
++-------+---------+-------+-------+---------------+",
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -450,10 +446,10 @@ async fn test_copy_database_from_after_drop_and_recreate_table() {
         .build()
         .await;
     let instance = standalone.fe_instance();
-    let (_dir, uri) = create_export_dir("copy_db_drop_recreate");
+    let (_dir, location_sql) = create_export_dir("copy_db_drop_recreate");
 
-    sql(instance, "CREATE DATABASE src_rec").await;
-    sql(
+    execute_sql(instance, "CREATE DATABASE src_rec").await;
+    execute_sql(
         instance,
         "CREATE TABLE src_rec.metrics ( \
             host STRING PRIMARY KEY, \
@@ -464,7 +460,7 @@ async fn test_copy_database_from_after_drop_and_recreate_table() {
         )",
     )
     .await;
-    sql(
+    execute_sql(
         instance,
         "INSERT INTO src_rec.metrics VALUES \
             ('h1', 10, 1.5, 9.5, 1000), \
@@ -472,16 +468,16 @@ async fn test_copy_database_from_after_drop_and_recreate_table() {
     )
     .await;
 
-    let exported = sql(
+    let exported = execute_sql(
         instance,
-        &format!("COPY DATABASE src_rec TO '{uri}' WITH (FORMAT='parquet')"),
+        &format!("COPY DATABASE src_rec TO {location_sql} WITH (FORMAT='parquet')"),
     )
     .await;
     assert!(matches!(exported.data, OutputData::AffectedRows(2)));
 
-    // Drop and recreate under the same name with compatible overlapping columns.
-    sql(instance, "DROP TABLE src_rec.metrics").await;
-    sql(
+    // Recreate under the same name with compatible overlapping columns.
+    execute_sql(instance, "DROP TABLE src_rec.metrics").await;
+    execute_sql(
         instance,
         "CREATE TABLE src_rec.metrics ( \
             host STRING PRIMARY KEY, \
@@ -492,32 +488,29 @@ async fn test_copy_database_from_after_drop_and_recreate_table() {
         )",
     )
     .await;
-    let imported = sql(
+    let imported = execute_sql(
         instance,
-        &format!("COPY DATABASE src_rec FROM '{uri}' WITH (FORMAT='parquet')"),
+        &format!("COPY DATABASE src_rec FROM {location_sql} WITH (FORMAT='parquet')"),
     )
     .await;
     assert!(matches!(imported.data, OutputData::AffectedRows(2)));
-    let actual = sql(
+    execute_sql_and_expect(
         instance,
-        "SELECT host, keep_val, new_nullable, new_default, ts FROM src_rec.metrics ORDER BY ts",
+        "SELECT host, keep_val, new_nullable IS NULL AS new_is_null, new_default, ts \
+         FROM src_rec.metrics ORDER BY ts",
+        "\
++------+----------+-------------+-------------+---------------------+
+| host | keep_val | new_is_null | new_default | ts                  |
++------+----------+-------------+-------------+---------------------+
+| h1   | 10       | true        | 7           | 1970-01-01T00:00:01 |
+| h2   | 20       | true        | 7           | 1970-01-01T00:00:02 |
++------+----------+-------------+-------------+---------------------+",
     )
-    .await
-    .data
-    .pretty_print()
     .await;
-    let expected = "\
-+------+----------+--------------+-------------+---------------------+
-| host | keep_val | new_nullable | new_default | ts                  |
-+------+----------+--------------+-------------+---------------------+
-| h1   | 10       |              | 7           | 1970-01-01T00:00:01 |
-| h2   | 20       |              | 7           | 1970-01-01T00:00:02 |
-+------+----------+--------------+-------------+---------------------+";
-    assert_eq!(actual, expected);
 
-    // Drop and recreate with a new NOT NULL column without default.
-    sql(instance, "DROP TABLE src_rec.metrics").await;
-    sql(
+    // Recreate with a new NOT NULL column without default.
+    execute_sql(instance, "DROP TABLE src_rec.metrics").await;
+    execute_sql(
         instance,
         "CREATE TABLE src_rec.metrics ( \
             host STRING PRIMARY KEY, \
@@ -527,9 +520,9 @@ async fn test_copy_database_from_after_drop_and_recreate_table() {
         )",
     )
     .await;
-    let err = try_sql(
+    let err = try_execute_sql(
         instance,
-        &format!("COPY DATABASE src_rec FROM '{uri}' WITH (FORMAT='parquet')"),
+        &format!("COPY DATABASE src_rec FROM {location_sql} WITH (FORMAT='parquet')"),
     )
     .await
     .unwrap_err();
@@ -540,9 +533,9 @@ async fn test_copy_database_from_after_drop_and_recreate_table() {
         "expected missing-column error for 'req', got: {msg}"
     );
 
-    // Drop and recreate with an incompatible type on a shared column name (DOUBLE -> BINARY).
-    sql(instance, "DROP TABLE src_rec.metrics").await;
-    sql(
+    // Recreate with an incompatible type on a shared column name (DOUBLE -> BINARY).
+    execute_sql(instance, "DROP TABLE src_rec.metrics").await;
+    execute_sql(
         instance,
         "CREATE TABLE src_rec.metrics ( \
             host STRING PRIMARY KEY, \
@@ -551,9 +544,9 @@ async fn test_copy_database_from_after_drop_and_recreate_table() {
         )",
     )
     .await;
-    let err = try_sql(
+    let err = try_execute_sql(
         instance,
-        &format!("COPY DATABASE src_rec FROM '{uri}' WITH (FORMAT='parquet')"),
+        &format!("COPY DATABASE src_rec FROM {location_sql} WITH (FORMAT='parquet')"),
     )
     .await
     .unwrap_err();
@@ -564,9 +557,9 @@ async fn test_copy_database_from_after_drop_and_recreate_table() {
         "expected schema incompatibility error, got: {msg}"
     );
 
-    // Drop and recreate with a different TIME INDEX column name.
-    sql(instance, "DROP TABLE src_rec.metrics").await;
-    sql(
+    // Recreate with a different TIME INDEX column name.
+    execute_sql(instance, "DROP TABLE src_rec.metrics").await;
+    execute_sql(
         instance,
         "CREATE TABLE src_rec.metrics ( \
             host STRING PRIMARY KEY, \
@@ -575,9 +568,9 @@ async fn test_copy_database_from_after_drop_and_recreate_table() {
         )",
     )
     .await;
-    let err = try_sql(
+    let err = try_execute_sql(
         instance,
-        &format!("COPY DATABASE src_rec FROM '{uri}' WITH (FORMAT='parquet')"),
+        &format!("COPY DATABASE src_rec FROM {location_sql} WITH (FORMAT='parquet')"),
     )
     .await
     .unwrap_err();
@@ -588,10 +581,10 @@ async fn test_copy_database_from_after_drop_and_recreate_table() {
         "expected missing-column error for time index 'ts_new', got: {msg}"
     );
 
-    // Drop and recreate with completely disjoint columns.
+    // Recreate with completely disjoint columns.
     // Empty projection yields a 0-column RecordBatch, which Arrow rejects during read.
-    sql(instance, "DROP TABLE src_rec.metrics").await;
-    sql(
+    execute_sql(instance, "DROP TABLE src_rec.metrics").await;
+    execute_sql(
         instance,
         "CREATE TABLE src_rec.metrics ( \
             other_key STRING PRIMARY KEY, \
@@ -600,9 +593,9 @@ async fn test_copy_database_from_after_drop_and_recreate_table() {
         )",
     )
     .await;
-    let err = try_sql(
+    let err = try_execute_sql(
         instance,
-        &format!("COPY DATABASE src_rec FROM '{uri}' WITH (FORMAT='parquet')"),
+        &format!("COPY DATABASE src_rec FROM {location_sql} WITH (FORMAT='parquet')"),
     )
     .await
     .unwrap_err();
