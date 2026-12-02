@@ -3283,7 +3283,6 @@ async fn assert_on_columns_metadata_overwrite(
     run_sql(instance, alter_sql, query_ctx.clone())
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
     assert_partition_expression(instance, table_name, "id, city").await;
 }
 
