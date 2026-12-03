@@ -12,22 +12,25 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Statistics of the candidate tables of a distributed broadcast join.
+//! Materialized broadcast join rewrite for `INNER` joins of two distributed scans.
 //!
 //! The cost heuristic is enabled per query when the session sets `experimental_dist_join`:
 //! [`DatafusionQueryEngine`](crate::datafusion::DatafusionQueryEngine) then fetches the
 //! approximate disk sizes of the candidate tables of the analyzed plan as [`DistJoinStats`],
 //! returns them to the rewrite layer, and [`DistJoinStats::favors_right_build`] compares a
-//! candidate pair of tables.
+//! candidate pair of tables. The rewrite runs after `DistPlannerAnalyzer`, which wraps the remote
+//! scans in `MergeScan`: the materialized broadcast join shape is only visible then.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use common_meta::datanode::RegionStat;
 use common_meta::rpc::router::RegionRoute;
 use datafusion::datasource::DefaultTableSource;
 use datafusion_expr::utils::{can_hash, find_valid_equijoin_key_pair, split_conjunction};
 use datafusion_expr::{
-    Expr, ExprSchemable, Join, JoinConstraint, JoinType, LogicalPlan, Operator, TableScan,
+    Expr, ExprSchemable, Join, JoinConstraint, JoinType, LogicalPlan, Operator, Projection,
+    TableScan,
 };
 use store_api::region_engine::RegionRole;
 use store_api::storage::RegionId;
@@ -58,20 +61,28 @@ pub(crate) struct DistJoinStats {
     pub tables: BTreeMap<TableId, DistJoinTableStats>,
 }
 
+/// Upper bound on the disk bytes of a broadcast build table, checked while the rewrite is
+/// planned.
+///
+/// The build side is materialized in the frontend's memory, so the rewrite is only planned when
+/// the statistics of the build table stay at or below this bound; a larger build table keeps the
+/// frontend join. The bound is a planning decision from statistics: the materialization itself has
+/// no run-time limit and never fails a running query.
+pub(crate) const MAX_BROADCAST_BUILD_BYTES: u64 = 64 * 1024 * 1024;
+
 impl DistJoinStats {
-    /// Whether `build` should be the broadcast build side of a join whose probe side is `probe`.
+    /// Whether `build` should be the build side of a materialized broadcast join whose probe side
+    /// is `probe`.
     ///
     /// The probe side selects the regions the join runs on, and the build side is read from
     /// every one of them. The heuristic compares the disk bytes of the build table per probe
     /// region, `N_probe * B_build`, with the disk bytes of the probe table itself, `P_probe`, and
-    /// only favors the right build side when the product is strictly smaller. Those sizes are the
+    /// only takes the rewrite when the product is strictly smaller. Those sizes are the
     /// approximate disk sizes the regions report, not a measured or predicted amount of network
     /// traffic.
     ///
     /// A missing table or an overflowing product means "no". A zero `total_bytes` never gets here:
     /// a table with a zero-sized region has no statistics at all.
-    // Consumed by the materialized broadcast join in the next PR.
-    #[allow(dead_code)]
     pub fn favors_right_build(&self, probe: TableId, build: TableId) -> bool {
         let (Some(probe), Some(build)) = (self.tables.get(&probe), self.tables.get(&build)) else {
             return false;
@@ -106,7 +117,8 @@ pub(crate) struct CandidateJoin {
 /// tree, so the joins they carry are part of the traversal, and the condition of a comma join or
 /// of an `ON` clause is pushed into the join, so it is in `on` or in `filter`. Both shapes count.
 /// A `USING` join is left out, because the rewrite only accepts `JoinConstraint::On`. This only
-/// decides whose statistics are worth fetching.
+/// decides whose statistics are worth fetching; the rewrite still requires the distributed
+/// `MergeScan` shape and usable statistics for the two tables.
 pub(crate) fn candidate_joins(plan: &LogicalPlan) -> Vec<CandidateJoin> {
     fn collect(plan: &LogicalPlan, candidates: &mut Vec<CandidateJoin>) {
         if let LogicalPlan::Join(join) = plan
@@ -198,7 +210,8 @@ pub(crate) fn side_base_table_id(plan: &LogicalPlan) -> Option<TableId> {
     }
 }
 
-/// The table id of a scan of a physical base table, the only tables the statistics describe.
+/// The table id of a scan of a physical base table, the only tables [`DistJoinPlanner`]
+/// captures.
 fn physical_base_table_id(scan: &TableScan) -> Option<TableId> {
     let source = scan.source.downcast_ref::<DefaultTableSource>()?;
     let provider = source
@@ -269,6 +282,42 @@ pub(crate) fn expected_region_ids(routes: &[RegionRoute]) -> Option<Vec<RegionId
     (!regions.is_empty()).then_some(regions)
 }
 
+pub(crate) fn restore_join_schema(
+    join: Join,
+    schema: datafusion_common::DFSchemaRef,
+) -> Option<LogicalPlan> {
+    let left_len = join.right.schema().fields().len();
+    let right_len = join.left.schema().fields().len();
+    if schema.fields().len() != left_len + right_len {
+        return None;
+    }
+
+    let columns = schema.columns();
+    for (index, column) in columns.iter().enumerate() {
+        let intended_index = if index < left_len {
+            right_len + index
+        } else {
+            index - left_len
+        };
+        if join
+            .schema
+            .columns()
+            .iter()
+            .filter(|candidate| *candidate == column)
+            .count()
+            != 1
+            || join.schema.maybe_index_of_column(column) != Some(intended_index)
+        {
+            return None;
+        }
+    }
+
+    Some(LogicalPlan::Projection(Projection::new_from_schema(
+        Arc::new(LogicalPlan::Join(join)),
+        schema,
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -277,7 +326,7 @@ mod tests {
     use common_meta::datanode::RegionManifestInfo;
     use common_meta::rpc::router::Region;
     use datafusion::datasource::DefaultTableSource;
-    use datafusion_common::{Column, DFSchemaRef, NullEquality};
+    use datafusion_common::{Column, DFSchemaRef, NullEquality, TableReference};
     use datafusion_expr::JoinConstraint;
     use datafusion_expr::{Expr, LogicalPlanBuilder, build_join_schema, col, lit};
     use datatypes::data_type::ConcreteDataType;
@@ -364,6 +413,89 @@ mod tests {
             null_equality: NullEquality::NullEqualsNothing,
             null_aware: false,
         })
+    }
+
+    /// Original output columns with the same basename but distinct qualifiers remain
+    /// addressable in the reversed join and preserve their source positions.
+    #[test]
+    fn restore_join_schema_supports_same_basename_under_distinct_qualifiers() {
+        let left = table_scan("large", 1, "large");
+        let right = table_scan("small", 2, "small");
+        let original_schema = DFSchemaRef::new(
+            build_join_schema(left.schema(), right.schema(), &JoinType::Inner).unwrap(),
+        );
+        let swapped = LogicalPlan::Join(
+            Join::try_new(
+                Arc::new(right),
+                Arc::new(left),
+                vec![(col("small.number"), col("large.number"))],
+                None,
+                JoinType::Inner,
+                JoinConstraint::On,
+                NullEquality::NullEqualsNothing,
+                false,
+            )
+            .unwrap(),
+        );
+
+        let LogicalPlan::Join(swapped_join) = swapped else {
+            unreachable!("the schema restoration test constructs a join");
+        };
+        let restored = restore_join_schema(swapped_join, original_schema.clone()).unwrap();
+
+        assert_eq!(&original_schema, restored.schema());
+        let LogicalPlan::Projection(projection) = restored else {
+            panic!("expected output-order restoration projection");
+        };
+        assert_eq!(
+            original_schema.columns(),
+            projection
+                .expr
+                .iter()
+                .map(|expr| {
+                    match expr {
+                        Expr::Column(column) => column.clone(),
+                        other => panic!("expected column projection, got {other}"),
+                    }
+                })
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// Bare and partial references with the same table name are distinct for DFSchema's
+    /// exact-name uniqueness check, but `resolved_eq` treats them as the same qualifier.
+    /// The first matching swapped position is wrong for one original field, so restoration
+    /// must decline.
+    #[test]
+    fn restore_join_schema_rejects_resolved_qualifier_ambiguity() {
+        let left = table_scan("same", 1, "large");
+        let source = Arc::new(DefaultTableSource::new(Arc::new(
+            DfTableProviderAdapter::new(test_table(2, "small")),
+        )));
+        let right = LogicalPlanBuilder::scan(
+            TableReference::partial(DEFAULT_SCHEMA_NAME, "same"),
+            source,
+            None,
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        let original_schema = DFSchemaRef::new(
+            build_join_schema(left.schema(), right.schema(), &JoinType::Inner).unwrap(),
+        );
+        let swapped = Join::try_new(
+            Arc::new(right),
+            Arc::new(left),
+            vec![],
+            None,
+            JoinType::Inner,
+            JoinConstraint::On,
+            NullEquality::NullEqualsNothing,
+            false,
+        )
+        .unwrap();
+
+        assert!(restore_join_schema(swapped, original_schema).is_none());
     }
 
     /// A region report of the tests: one ordinary leader with `bytes` approximate disk bytes.
@@ -640,7 +772,7 @@ mod tests {
         assert!(candidate_joins(&left).is_empty());
 
         // The join of two joins is no candidate itself (its sides are not base tables), while the
-        // candidates of its inputs are collected: every join node is inspected.
+        // candidates of its inputs are collected: the rewrite applies at every join node.
         let other = inner_join(
             table_scan("t3", 3, "t3"),
             table_scan("t4", 4, "t4"),
