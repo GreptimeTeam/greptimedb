@@ -13,7 +13,11 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::path::PathBuf;
+use std::str::FromStr;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use common_base::memory_limit::MemoryLimit;
@@ -109,6 +113,244 @@ impl ExtensionOptions for FactorizedJoinAggOptions {
     }
 }
 
+/// Planning-time scan cardinality estimation mode for distributed HashJoins.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JoinEstimateMode {
+    /// Disabled (default): `MergeScanExec` publishes only structural `remote_plan_row_bound`.
+    #[default]
+    Off,
+    /// Zero-RPC uniform time-window interpolation over cached in-memory `RegionStat` snapshots.
+    HeartbeatUniform,
+    /// Bounded per-peer batched RPC (`GetFlightInfo` / in-process) over resident SST metadata.
+    BatchedRpc,
+}
+
+impl fmt::Display for JoinEstimateMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let label = match self {
+            Self::Off => "off",
+            Self::HeartbeatUniform => "heartbeat_uniform",
+            Self::BatchedRpc => "batched_rpc",
+        };
+        f.write_str(label)
+    }
+}
+
+impl FromStr for JoinEstimateMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "false" | "0" => Ok(Self::Off),
+            "heartbeat_uniform" | "heartbeat" => Ok(Self::HeartbeatUniform),
+            "batched_rpc" | "rpc" => Ok(Self::BatchedRpc),
+            other => Err(format!(
+                "Invalid JoinEstimateMode '{other}', expected off | heartbeat_uniform | batched_rpc"
+            )),
+        }
+    }
+}
+
+/// Session-local planner configuration for frontend join cardinality estimation.
+///
+/// Kept strictly in `SessionConfig` `ExtensionOptions` (never serialized into outgoing
+/// `QueryContext.extensions()`), orthogonal to `#9557` `DistJoinStats`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinEstimateOptions {
+    /// Active estimation mode.
+    pub mode: JoinEstimateMode,
+    /// Per-query planning timeout budget across all estimation batches.
+    pub timeout: Duration,
+    /// Maximum total selected regions across all admitted `MergeScan`s in one query.
+    pub max_regions: usize,
+    /// Maximum concurrent target datanode peers queried at once.
+    pub max_concurrent_peers: usize,
+    /// Maximum metadata work units (SSTs / row groups) inspected per peer batch.
+    pub max_work_units_per_batch: usize,
+    /// Maximum age of cached heartbeat region statistics accepted by `HeartbeatUniform`.
+    pub max_heartbeat_stat_age: Duration,
+}
+
+impl Default for JoinEstimateOptions {
+    fn default() -> Self {
+        Self {
+            mode: JoinEstimateMode::Off,
+            timeout: Duration::from_millis(25),
+            max_regions: 64,
+            max_concurrent_peers: 8,
+            max_work_units_per_batch: 4096,
+            max_heartbeat_stat_age: Duration::from_secs(60),
+        }
+    }
+}
+
+impl JoinEstimateOptions {
+    /// Builds options seeded from optional `GREPTIMEDB_EXPERIMENTAL_JOIN_ESTIMATE_*` env vars.
+    pub fn from_env_or_default() -> Self {
+        let mut opts = Self::default();
+        if let Ok(raw) = std::env::var("GREPTIMEDB_EXPERIMENTAL_JOIN_ESTIMATE_MODE")
+            && let Ok(mode) = raw.parse::<JoinEstimateMode>()
+        {
+            opts.mode = mode;
+        }
+        if let Ok(raw) = std::env::var("GREPTIMEDB_EXPERIMENTAL_JOIN_ESTIMATE_TIMEOUT_MS")
+            && let Ok(ms) = raw.parse::<u64>()
+        {
+            opts.timeout = Duration::from_millis(ms);
+        }
+        if let Ok(raw) = std::env::var("GREPTIMEDB_EXPERIMENTAL_JOIN_ESTIMATE_MAX_REGIONS")
+            && let Ok(n) = raw.parse::<usize>()
+        {
+            opts.max_regions = n;
+        }
+        if let Ok(raw) = std::env::var("GREPTIMEDB_EXPERIMENTAL_JOIN_ESTIMATE_MAX_CONCURRENT_PEERS")
+            && let Ok(n) = raw.parse::<usize>()
+        {
+            opts.max_concurrent_peers = n;
+        }
+        if let Ok(raw) = std::env::var("GREPTIMEDB_EXPERIMENTAL_JOIN_ESTIMATE_MAX_WORK_UNITS")
+            && let Ok(n) = raw.parse::<usize>()
+        {
+            opts.max_work_units_per_batch = n;
+        }
+        opts
+    }
+
+    /// Creates options with the specified mode and default budgets.
+    pub fn with_mode(mode: JoinEstimateMode) -> Self {
+        Self {
+            mode,
+            ..Self::default()
+        }
+    }
+}
+
+impl ConfigExtension for JoinEstimateOptions {
+    const PREFIX: &'static str = "join_estimate";
+}
+
+impl ExtensionOptions for JoinEstimateOptions {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+
+    fn cloned(&self) -> Box<dyn ExtensionOptions> {
+        Box::new(self.clone())
+    }
+
+    fn set(&mut self, key: &str, value: &str) -> datafusion::error::Result<()> {
+        match key {
+            "mode" => {
+                self.mode = value
+                    .parse::<JoinEstimateMode>()
+                    .map_err(datafusion::common::DataFusionError::Configuration)?;
+            }
+            "timeout_ms" => {
+                let ms = value.parse::<u64>().map_err(|err| {
+                    datafusion::common::DataFusionError::Configuration(err.to_string())
+                })?;
+                self.timeout = Duration::from_millis(ms);
+            }
+            "max_regions" => {
+                self.max_regions = value.parse::<usize>().map_err(|err| {
+                    datafusion::common::DataFusionError::Configuration(err.to_string())
+                })?;
+            }
+            "max_concurrent_peers" => {
+                self.max_concurrent_peers = value.parse::<usize>().map_err(|err| {
+                    datafusion::common::DataFusionError::Configuration(err.to_string())
+                })?;
+            }
+            "max_work_units_per_batch" => {
+                self.max_work_units_per_batch = value.parse::<usize>().map_err(|err| {
+                    datafusion::common::DataFusionError::Configuration(err.to_string())
+                })?;
+            }
+            "max_heartbeat_stat_age_ms" => {
+                let ms = value.parse::<u64>().map_err(|err| {
+                    datafusion::common::DataFusionError::Configuration(err.to_string())
+                })?;
+                self.max_heartbeat_stat_age = Duration::from_millis(ms);
+            }
+            _ => {
+                return Err(datafusion::common::DataFusionError::NotImplemented(
+                    format!("JoinEstimateOptions does not support key: {key}"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn entries(&self) -> Vec<ConfigEntry> {
+        vec![
+            ConfigEntry {
+                key: "mode".to_string(),
+                value: Some(self.mode.to_string()),
+                description: "Frontend join scan cardinality estimation mode",
+            },
+            ConfigEntry {
+                key: "timeout_ms".to_string(),
+                value: Some(self.timeout.as_millis().to_string()),
+                description: "Per-query planning timeout budget in milliseconds",
+            },
+            ConfigEntry {
+                key: "max_regions".to_string(),
+                value: Some(self.max_regions.to_string()),
+                description: "Maximum total regions estimated per query",
+            },
+            ConfigEntry {
+                key: "max_concurrent_peers".to_string(),
+                value: Some(self.max_concurrent_peers.to_string()),
+                description: "Maximum concurrent target datanode peers queried",
+            },
+            ConfigEntry {
+                key: "max_work_units_per_batch".to_string(),
+                value: Some(self.max_work_units_per_batch.to_string()),
+                description: "Maximum metadata work units per peer batch",
+            },
+            ConfigEntry {
+                key: "max_heartbeat_stat_age_ms".to_string(),
+                value: Some(self.max_heartbeat_stat_age.as_millis().to_string()),
+                description: "Maximum age of cached heartbeat region stats in milliseconds",
+            },
+        ]
+    }
+}
+
+/// Optional process-local runtime handle (registered in `Plugins`) to switch
+/// [`JoinEstimateOptions`] across queries on a running frontend without touching `QueryContext`.
+#[derive(Clone, Debug, Default)]
+pub struct JoinEstimateRuntimeOverride {
+    inner: Arc<RwLock<Option<JoinEstimateOptions>>>,
+}
+
+impl JoinEstimateRuntimeOverride {
+    /// Creates an empty runtime override handle.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the active [`JoinEstimateOptions`] override for subsequent queries.
+    pub fn set(&self, options: JoinEstimateOptions) {
+        *self.inner.write().unwrap() = Some(options);
+    }
+
+    /// Clears any override, reverting to the engine's configured [`JoinEstimateOptions`].
+    pub fn clear(&self) {
+        *self.inner.write().unwrap() = None;
+    }
+
+    /// Reads the current override, if set.
+    pub fn get(&self) -> Option<JoinEstimateOptions> {
+        self.inner.read().unwrap().clone()
+    }
+}
+
 /// Query engine configuration options.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -159,6 +401,9 @@ pub struct QueryOptions {
     /// Whether such an object store without credentials in its connection options may use the
     /// server's own credentials.
     pub allow_server_credentials: bool,
+    /// Local frontend planner options for join scan cardinality estimation (never serialized to TOML/wire).
+    #[serde(skip)]
+    pub join_estimate: JoinEstimateOptions,
 }
 
 #[allow(clippy::derivable_impls)]
@@ -178,6 +423,7 @@ impl Default for QueryOptions {
             experimental_native_promql: false,
             remote_allowed_hosts: Vec::new(),
             allow_server_credentials: true,
+            join_estimate: JoinEstimateOptions::from_env_or_default(),
         }
     }
 }

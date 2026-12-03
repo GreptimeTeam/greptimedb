@@ -89,7 +89,7 @@ fn query_engine_state_from_task_context(context: &TaskContext) -> Option<Arc<Que
 ///
 /// Only explicit caps and row-non-increasing wrappers are followed. Nodes that
 /// may multiply rows fail open, so the result remains a sound upper bound.
-fn remote_plan_row_bound(plan: &LogicalPlan) -> Option<usize> {
+pub fn remote_plan_row_bound(plan: &LogicalPlan) -> Option<usize> {
     match plan {
         LogicalPlan::Limit(limit) => {
             let input_bound = remote_plan_row_bound(&limit.input);
@@ -539,6 +539,11 @@ pub struct MergeScanExec {
     /// The pre-optimization phase carries `FilterExec` predicates (e.g. scalar subquery
     /// filters) and the post-optimization phase carries dynamic filters from joins and TopK.
     captured_remote_dyn_filters: Arc<Mutex<[Vec<CapturedDynFilter>; 2]>>,
+    /// Value-copied per-phase flag recording whether `handle_child_pushdown_result` actually
+    /// returned at least one `PushedDown::Yes` in that phase (`Pre` = 0, `Post` = 1).
+    accepted_dyn_filter_by_phase: [bool; 2],
+    /// Optional planning-time expected row count across all selected `regions`.
+    expected_num_rows: Option<usize>,
     target_partition: usize,
     enable_per_region_metrics: bool,
 }
@@ -624,9 +629,32 @@ impl MergeScanExec {
             query_ctx,
             remote_dyn_filter_producer_id,
             captured_remote_dyn_filters: Arc::default(),
+            accepted_dyn_filter_by_phase: [false; 2],
+            expected_num_rows: None,
             target_partition,
             enable_per_region_metrics,
         })
+    }
+
+    /// Attaches a planning-time expected row count across all selected regions.
+    pub fn with_expected_num_rows(mut self, expected_num_rows: Option<usize>) -> Self {
+        self.expected_num_rows = expected_num_rows;
+        self
+    }
+
+    /// Returns whether any filter pushdown phase has accepted at least one `PushedDown::Yes`.
+    pub fn has_accepted_dyn_filter(&self) -> bool {
+        self.accepted_dyn_filter_by_phase.into_iter().any(|yes| yes)
+    }
+
+    /// Returns the attached planning-time expected row count before dynamic filter invalidation.
+    pub fn expected_num_rows_option(&self) -> Option<usize> {
+        self.expected_num_rows
+    }
+
+    /// Returns the resolved table name for this scan.
+    pub fn table(&self) -> &TableName {
+        &self.table
     }
 
     /// Redeclares only a direct raw source when its selected regions may split a key.
@@ -658,21 +686,25 @@ impl MergeScanExec {
         Ok(self)
     }
 
-    /// Conservative row-count upper bound for all selected regions.
-    ///
-    /// This is not an expected cardinality: DataFusion receives it as an
-    /// inexact estimate only because `Statistics` has no upper-bound precision.
+    /// Publishes expected row counts when available and not invalidated by an accepted
+    /// dynamic filter (`PushedDown::Yes`), otherwise falls back to the conservative
+    /// structural upper bound `remote_plan_row_bound * regions.len()` or `Precision::Absent`.
     fn estimated_num_rows(&self) -> Precision<usize> {
         if self.regions.is_empty() {
             return Precision::Inexact(0);
         }
 
-        let Some(rows_per_region) = remote_plan_row_bound(&self.plan) else {
-            return Precision::Absent;
-        };
-        rows_per_region
-            .checked_mul(self.regions.len())
-            .map_or(Precision::Absent, Precision::Inexact)
+        let structural_bound = remote_plan_row_bound(&self.plan)
+            .and_then(|rows_per_region| rows_per_region.checked_mul(self.regions.len()));
+
+        if !self.has_accepted_dyn_filter()
+            && let Some(expected) = self.expected_num_rows
+        {
+            let bounded = structural_bound.map_or(expected, |cap| expected.min(cap));
+            return Precision::Inexact(bounded);
+        }
+
+        structural_bound.map_or(Precision::Absent, Precision::Inexact)
     }
 
     /// Number of partitions populated by the region striping in [`Self::to_stream`].
@@ -1204,12 +1236,14 @@ impl ExecutionPlan for MergeScanExec {
             // Reject remote pushdown instead of pretending success: this keeps
             // DataFusion/local dynamic filter semantics intact while disabling
             // only FE -> DN remote dynamic filter propagation.
-            self.captured_remote_dyn_filters.lock().unwrap()[pushdown_phase_slot(phase)].clear();
-            let new_self = Arc::new(self.clone());
+            let slot = pushdown_phase_slot(phase);
+            self.captured_remote_dyn_filters.lock().unwrap()[slot].clear();
+            let mut new_self = self.clone();
+            new_self.accepted_dyn_filter_by_phase[slot] = false;
 
             return Ok(FilterPushdownPropagation {
                 filters: parent_filters.into_iter().map(|_| PushedDown::No).collect(),
-                updated_node: Some(new_self),
+                updated_node: Some(Arc::new(new_self)),
             });
         }
 
@@ -1218,12 +1252,14 @@ impl ExecutionPlan for MergeScanExec {
             common_telemetry::warn!(
                 "MergeScan remote dynamic filter producer id is not assigned; skipping remote dynamic filter pushdown"
             );
-            self.captured_remote_dyn_filters.lock().unwrap()[pushdown_phase_slot(phase)].clear();
-            let new_self = Arc::new(self.clone());
+            let slot = pushdown_phase_slot(phase);
+            self.captured_remote_dyn_filters.lock().unwrap()[slot].clear();
+            let mut new_self = self.clone();
+            new_self.accepted_dyn_filter_by_phase[slot] = false;
 
             return Ok(FilterPushdownPropagation {
                 filters: parent_filters.into_iter().map(|_| PushedDown::No).collect(),
-                updated_node: Some(new_self),
+                updated_node: Some(Arc::new(new_self)),
             });
         };
         let slot = pushdown_phase_slot(phase);
@@ -1236,11 +1272,16 @@ impl ExecutionPlan for MergeScanExec {
         );
         captured_remote_dyn_filters[slot] = remote_dyn_filter_pushdown.captured_dyn_filters;
         drop(captured_remote_dyn_filters);
-        let new_self = Arc::new(self.clone());
+        let accepted_any = remote_dyn_filter_pushdown
+            .pushed_down
+            .iter()
+            .any(|p| matches!(p, PushedDown::Yes));
+        let mut new_self = self.clone();
+        new_self.accepted_dyn_filter_by_phase[slot] = accepted_any;
 
         Ok(FilterPushdownPropagation {
             filters: remote_dyn_filter_pushdown.pushed_down,
-            updated_node: Some(new_self),
+            updated_node: Some(Arc::new(new_self)),
         })
     }
 
@@ -4353,5 +4394,129 @@ mod tests {
         let _ = REGION_QUERY_SCANNED_BYTES.remove_label_values(&logical_labels);
         let _ = REGION_QUERY_CPU_TIME.remove_label_values(&physical_labels);
         let _ = REGION_QUERY_SCANNED_BYTES.remove_label_values(&physical_labels);
+    }
+
+    #[test]
+    fn merge_scan_statistics_publishes_expected_rows_and_invalidates_only_on_pushed_down_yes() {
+        use common_query::request::REMOTE_DYN_FILTER_PAYLOAD_MAX_BYTES;
+        use datafusion::physical_plan::{StatisticsArgs, StatisticsContext};
+
+        let remote_dyn_filter_producer_id = RemoteDynFilterProducerId::new(77);
+        let plan = LogicalPlanBuilder::empty(true)
+            .project(vec![lit("abc").alias("label")])
+            .unwrap()
+            .limit(0, Some(500))
+            .unwrap()
+            .build()
+            .unwrap();
+        let schema = plan.schema().as_arrow().clone();
+        let session_state = SessionStateBuilder::new().build();
+        let regions = vec![RegionId::new(1024, 1), RegionId::new(1024, 2)];
+        let exec = MergeScanExec::new(
+            &session_state,
+            TableName::new("catalog", "schema", "table"),
+            regions,
+            plan,
+            &schema,
+            Arc::new(TestRegionQueryHandler::default()),
+            QueryContext::arc(),
+            2,
+            Some(remote_dyn_filter_producer_id),
+            false,
+        )
+        .unwrap()
+        .with_expected_num_rows(Some(42));
+
+        // 1. Partition-level stats remain Absent; plan-level stats publish Inexact(42) and Absent bytes.
+        let part_stats = exec
+            .statistics_from_inputs(&[], &StatisticsArgs::new().with_partition(Some(0)))
+            .unwrap();
+        assert_eq!(part_stats.num_rows, Precision::Absent);
+
+        let whole_stats = StatisticsContext::new()
+            .compute(&exec, &StatisticsArgs::new())
+            .unwrap();
+        assert_eq!(whole_stats.num_rows, Precision::Inexact(42));
+        assert_eq!(whole_stats.total_byte_size, Precision::Absent);
+
+        // 2. `PushedDown::No` even when `captured_remote_dyn_filters` is populated (oversized initial snapshot):
+        //    `expected_num_rows` MUST be retained!
+        let host_col =
+            Arc::new(Column::new("label", 0)) as Arc<dyn datafusion_physical_expr::PhysicalExpr>;
+        let huge_str = "x".repeat(REMOTE_DYN_FILTER_PAYLOAD_MAX_BYTES + 1024);
+        let oversized_pred = Arc::new(datafusion_physical_expr::expressions::BinaryExpr::new(
+            host_col.clone(),
+            datafusion_expr::Operator::Eq,
+            physical_lit(huge_str),
+        )) as Arc<dyn datafusion_physical_expr::PhysicalExpr>;
+        let oversized_dyn = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![host_col.clone()],
+            oversized_pred,
+        )) as Arc<dyn datafusion_physical_expr::PhysicalExpr>;
+
+        let prop_no = exec
+            .handle_child_pushdown_result(
+                FilterPushdownPhase::Post,
+                ChildPushdownResult {
+                    parent_filters: vec![ChildFilterPushdownResult {
+                        filter: oversized_dyn,
+                        child_results: vec![PushedDown::Yes],
+                    }],
+                    self_filters: Vec::new(),
+                },
+                &ConfigOptions::new(),
+            )
+            .unwrap();
+        assert!(matches!(prop_no.filters.as_slice(), [PushedDown::No]));
+        let updated_no = prop_no.updated_node.expect("updated node");
+        let updated_no_scan = updated_no.downcast_ref::<MergeScanExec>().unwrap();
+        assert!(
+            !updated_no_scan.captured_remote_dyn_filters().is_empty(),
+            "captured_remote_dyn_filters is populated even when initial snapshot is dropped"
+        );
+        assert!(!updated_no_scan.has_accepted_dyn_filter());
+        let retained_stats = StatisticsContext::new()
+            .compute(updated_no.as_ref(), &StatisticsArgs::new())
+            .unwrap();
+        assert_eq!(retained_stats.num_rows, Precision::Inexact(42));
+
+        // 3. `PushedDown::Yes` invalidates `expected_num_rows` on `updated_node` and falls back to
+        //    `remote_plan_row_bound * regions.len()` = 500 * 2 = Inexact(1000), without mutating `exec`!
+        let valid_dyn = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![host_col],
+            physical_lit(true),
+        )) as Arc<dyn datafusion_physical_expr::PhysicalExpr>;
+        let prop_yes = exec
+            .handle_child_pushdown_result(
+                FilterPushdownPhase::Post,
+                ChildPushdownResult {
+                    parent_filters: vec![ChildFilterPushdownResult {
+                        filter: valid_dyn,
+                        child_results: vec![PushedDown::Yes],
+                    }],
+                    self_filters: Vec::new(),
+                },
+                &ConfigOptions::new(),
+            )
+            .unwrap();
+        assert!(matches!(prop_yes.filters.as_slice(), [PushedDown::Yes]));
+        let updated_yes = prop_yes.updated_node.expect("updated node");
+        assert!(
+            updated_yes
+                .downcast_ref::<MergeScanExec>()
+                .unwrap()
+                .has_accepted_dyn_filter()
+        );
+        let invalidated_stats = StatisticsContext::new()
+            .compute(updated_yes.as_ref(), &StatisticsArgs::new())
+            .unwrap();
+        assert_eq!(invalidated_stats.num_rows, Precision::Inexact(1000));
+
+        // Pre-pushdown `exec` value copy remains untouched.
+        assert!(!exec.has_accepted_dyn_filter());
+        let orig_stats = StatisticsContext::new()
+            .compute(&exec, &StatisticsArgs::new())
+            .unwrap();
+        assert_eq!(orig_stats.num_rows, Precision::Inexact(42));
     }
 }

@@ -51,6 +51,7 @@ use partition::cache::PartitionInfoCacheRef;
 use partition::manager::PartitionRuleManager;
 use pipeline::pipeline_operator::PipelineOperator;
 use query::QueryEngineFactory;
+use query::dist_plan::{RegionStatSnapshotCache, RegionStatSnapshotCacheRef};
 use query::region_query::RegionQueryHandlerFactoryRef;
 use servers::batcher::table::TablePendingRowsBatcher;
 use servers::batcher::{BatchingProtocol, pending_rows_batch_sync_enabled};
@@ -232,11 +233,22 @@ impl FrontendBuilder {
         }
         let write_dispatcher = Arc::new(write_dispatcher);
 
+        let region_stat_cache = plugins
+            .get::<RegionStatSnapshotCacheRef>()
+            .unwrap_or_else(|| {
+                let cache = Arc::new(RegionStatSnapshotCache::new());
+                plugins.insert::<RegionStatSnapshotCacheRef>(cache.clone());
+                cache
+            });
         let region_query_handler =
             if let Some(factory) = plugins.get::<RegionQueryHandlerFactoryRef>() {
                 factory.build(partition_manager.clone(), node_manager.clone())
             } else {
-                FrontendRegionQueryHandler::arc(partition_manager.clone(), node_manager.clone())
+                FrontendRegionQueryHandler::arc_with_stat_cache(
+                    partition_manager.clone(),
+                    node_manager.clone(),
+                    region_stat_cache,
+                )
             };
 
         let table_flownode_cache: TableFlownodeSetCacheRef = self

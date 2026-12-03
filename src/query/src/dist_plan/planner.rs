@@ -15,12 +15,14 @@
 //! [ExtensionPlanner] implementation for distributed planner
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use ahash::HashMap;
 use arrow_schema::SortOptions;
 use async_trait::async_trait;
 use catalog::CatalogManagerRef;
 use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
+use common_meta::key::table_route::PhysicalTableRouteValue;
 use common_telemetry::debug;
 use datafusion::catalog::Session;
 use datafusion::common::Result;
@@ -45,17 +47,18 @@ use snafu::{OptionExt, ResultExt};
 use store_api::metric_engine_consts::{DATA_SCHEMA_TABLE_ID_COLUMN_NAME, METRIC_ENGINE_NAME};
 use store_api::storage::{RegionId, TableId};
 use table::TableRef;
-use table::metadata::{TableInfo, TableType};
+use table::metadata::{TableInfo, TableInfoRef, TableType};
 use table::table::adapter::DfTableProviderAdapter;
 use table::table_name::TableName;
 
 use crate::dist_plan::PredicateExtractor;
+use crate::dist_plan::join_estimate::{JoinEstimateQueryScope, occurrence_key_for_node};
 use crate::dist_plan::merge_scan::{MergeScanExec, MergeScanLogicalPlan};
 use crate::dist_plan::merge_sort::{MergeSortExec, MergeSortLogicalPlan};
 use crate::dist_plan::region_pruner::{ConstraintPruner, partition_comparison_matches};
 use crate::error::{CatalogSnafu, PartitionRuleManagerSnafu, TableNotFoundSnafu};
 use crate::optimizer::expr_depth;
-use crate::region_query::RegionQueryHandlerRef;
+use crate::region_query::{RegionQueryHandlerRef, RegionScanEstimateContext};
 
 /// Planner for converting merge sort logical plan to physical plan.
 ///
@@ -212,14 +215,23 @@ impl ExtensionPlanner for DistExtensionPlanner {
             return fallback(optimized_plan).await;
         };
 
-        let (regions, series_disjoint) = match self.get_regions(&table_name, input_plan).await {
-            Ok(regions) => regions,
+        let resolved = match self
+            .resolve_merge_scan_regions(&table_name, input_plan)
+            .await
+        {
+            Ok(resolved) => resolved,
             Err(error) if direct_raw => {
                 return Err(error);
             }
             // Existing non-raw plans may still execute locally when no peers are found.
             Err(_) => return fallback(optimized_plan).await,
         };
+        let ResolvedMergeScanRegions {
+            regions,
+            series_disjoint,
+            table_info,
+            physical_table_route,
+        } = resolved;
 
         // TODO(ruihang): generate different execution plans for different variant merge operation
         let schema = merge_scan.schema().as_arrow();
@@ -252,6 +264,38 @@ impl ExtensionPlanner for DistExtensionPlanner {
             }),
             None => input_plan.clone(),
         };
+
+        let expected_num_rows = if !regions.is_empty()
+            && label_set_source.is_none()
+            && let Some(scope) = session_state
+                .config()
+                .get_extension::<JoinEstimateQueryScope>()
+        {
+            let occ_key = occurrence_key_for_node(node, merge_scan);
+            if scope.is_eligible(occ_key)
+                && Instant::now() < scope.deadline
+                && scope.try_reserve_regions(regions.len())
+            {
+                self.region_query_handler
+                    .estimate_region_scan_rows(RegionScanEstimateContext {
+                        options: &scope.options,
+                        read_preference: query_ctx.read_preference(),
+                        physical_table_route: physical_table_route.as_ref(),
+                        table_info: table_info.as_ref(),
+                        regions: &regions,
+                        plan: &region_plan,
+                        query_ctx: &query_ctx,
+                        deadline: scope.deadline,
+                        peer_semaphore: &scope.peer_semaphore,
+                    })
+                    .await
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let merge_scan_plan = MergeScanExec::new(
             session_state,
             table_name,
@@ -264,6 +308,7 @@ impl ExtensionPlanner for DistExtensionPlanner {
             merge_scan.remote_dyn_filter_producer_id(),
             self.enable_per_region_metrics,
         )?
+        .with_expected_num_rows(expected_num_rows)
         .with_raw_series_disjoint(series_disjoint)?;
         let merge_scan_plan = Arc::new(merge_scan_plan) as Arc<dyn ExecutionPlan>;
         match label_set_source {
@@ -271,6 +316,13 @@ impl ExtensionPlanner for DistExtensionPlanner {
             None => Ok(Some(merge_scan_plan)),
         }
     }
+}
+
+struct ResolvedMergeScanRegions {
+    regions: Vec<RegionId>,
+    series_disjoint: bool,
+    table_info: TableInfoRef,
+    physical_table_route: Arc<PhysicalTableRouteValue>,
 }
 
 impl DistExtensionPlanner {
@@ -281,12 +333,13 @@ impl DistExtensionPlanner {
         Ok(extractor.table_name)
     }
 
-    /// Selects the regions of the ordinary distributed plan.
-    async fn get_regions(
+    /// Selects the regions of the ordinary distributed plan, returning the pruned regions
+    /// alongside the resolved table info and physical table route.
+    async fn resolve_merge_scan_regions(
         &self,
         table_name: &TableName,
         logical_plan: &LogicalPlan,
-    ) -> Result<(Vec<RegionId>, bool)> {
+    ) -> Result<ResolvedMergeScanRegions> {
         let mut extractor = TableScanExtractor::default();
         let _ = logical_plan.visit(&mut extractor)?;
         // Resolving by name again could bind an authorized scan to a replacement table.
@@ -453,7 +506,24 @@ impl DistExtensionPlanner {
                 physical_regions_disjoint(&info, &physical_table_route.region_routes, &regions)
             })
         };
-        Ok((regions, series_disjoint))
+        Ok(ResolvedMergeScanRegions {
+            regions,
+            series_disjoint,
+            table_info,
+            physical_table_route,
+        })
+    }
+
+    #[cfg(test)]
+    async fn get_regions(
+        &self,
+        table_name: &TableName,
+        logical_plan: &LogicalPlan,
+    ) -> Result<(Vec<RegionId>, bool)> {
+        let resolved = self
+            .resolve_merge_scan_regions(table_name, logical_plan)
+            .await?;
+        Ok((resolved.regions, resolved.series_disjoint))
     }
 
     /// Resolves the partition-column types that are safe to use for region pruning.

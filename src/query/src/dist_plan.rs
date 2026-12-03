@@ -16,6 +16,7 @@ mod analyzer;
 mod commutativity;
 mod dyn_filter_bridge;
 mod filter_id;
+mod join_estimate;
 mod merge_scan;
 mod merge_sort;
 mod planner;
@@ -28,7 +29,12 @@ pub use analyzer::{DistPlannerAnalyzer, DistPlannerOptions};
 #[cfg(test)]
 pub(crate) use commutativity::{Categorizer, Commutativity};
 pub use filter_id::{FilterFingerprint, FilterId, ParseFilterIdError, RemoteDynFilterProducerId};
-pub use merge_scan::{MergeScanExec, MergeScanLogicalPlan};
+pub(crate) use join_estimate::build_join_estimate_query_scope;
+pub use join_estimate::{
+    RegionStatSnapshotCache, RegionStatSnapshotCacheRef, RegionStatSnapshotEntry,
+    estimate_heartbeat_uniform_rows, merge_all_or_nothing_region_estimates,
+};
+pub use merge_scan::{MergeScanExec, MergeScanLogicalPlan, remote_plan_row_bound};
 pub(crate) use merge_sort::{MergeSortExec, MergeSortLogicalPlan};
 pub use planner::{DistExtensionPlanner, MergeSortExtensionPlanner};
 pub use predicate_extractor::PredicateExtractor;

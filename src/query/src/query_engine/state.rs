@@ -58,7 +58,7 @@ use crate::QueryEngineContext;
 use crate::dist_plan::{
     DistExtensionPlanner, DistPlannerAnalyzer, DistPlannerOptions, DynFilterRegistryManager,
     MergeSortExtensionPlanner, RemoteDynFilterReceiverExtensionPlanner,
-    RemoteDynFilterRegistryLease,
+    RemoteDynFilterRegistryLease, build_join_estimate_query_scope,
 };
 use crate::error::InvalidQueryContextExtensionSnafu;
 use crate::metrics::{QUERY_MEMORY_POOL_REJECTED_TOTAL, QUERY_MEMORY_POOL_USAGE_BYTES};
@@ -90,8 +90,8 @@ use crate::optimizer::transcribe_atat::TranscribeAtatRule;
 use crate::optimizer::type_conversion::TypeConversionRule;
 use crate::optimizer::windowed_sort::WindowedSortPhysicalRule;
 use crate::options::{
-    FactorizedJoinAggOptions, NativePromqlExtension, QueryMemoryPoolPolicy,
-    QueryOptions as QueryOptionsNew,
+    FactorizedJoinAggOptions, JoinEstimateRuntimeOverride, NativePromqlExtension,
+    QueryMemoryPoolPolicy, QueryOptions as QueryOptionsNew,
 };
 use crate::promql::planner::NATIVE_PROMQL_EXTENSION_KEY;
 use crate::promql::planner::native::native_promql_requested;
@@ -188,6 +188,10 @@ impl QueryEngineState {
                     allow_query_fallback: true,
                 });
         }
+        session_config
+            .options_mut()
+            .extensions
+            .insert(options.join_estimate.clone());
 
         // todo(hl): This serves as a workaround for https://github.com/GreptimeTeam/greptimedb/issues/5659
         // and we can add that check back once we upgrade datafusion.
@@ -438,6 +442,15 @@ impl QueryEngineState {
                     enabled: enabled == "true",
                 });
         }
+        if let Some(runtime_override) = self.plugins.get::<JoinEstimateRuntimeOverride>()
+            && let Some(join_estimate) = runtime_override.get()
+        {
+            state
+                .config_mut()
+                .options_mut()
+                .extensions
+                .insert(join_estimate);
+        }
         Ok(query_ctx)
     }
 
@@ -655,6 +668,16 @@ impl QueryPlanner for DfQueryPlanner {
         logical_plan: &DfLogicalPlan,
         session: &dyn Session,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
+        if let Some(session_state) = session.as_any().downcast_ref::<SessionState>()
+            && let Some(scope) = build_join_estimate_query_scope(logical_plan, session_state)
+        {
+            let mut scoped_state = session_state.clone();
+            scoped_state.config_mut().set_extension(scope);
+            return self
+                .physical_planner
+                .create_physical_plan(logical_plan, &scoped_state)
+                .await;
+        }
         self.physical_planner
             .create_physical_plan(logical_plan, session)
             .await

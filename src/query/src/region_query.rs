@@ -13,18 +13,25 @@
 // limitations under the License.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use api::v1::region::{RemoteDynFilterUnregister, RemoteDynFilterUpdate};
 use async_trait::async_trait;
+use common_meta::key::table_route::PhysicalTableRouteValue;
 use common_meta::node_manager::NodeManagerRef;
 use common_meta::peer::Peer;
 use common_query::request::QueryRequest;
 use common_recordbatch::SendableRecordBatchStream;
+use datafusion_expr::LogicalPlan;
 use partition::manager::PartitionRuleManagerRef;
 use session::ReadPreference;
+use session::context::QueryContextRef;
+use store_api::storage::RegionId;
+use table::metadata::TableInfo;
 use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::error::Result;
+use crate::options::JoinEstimateOptions;
 
 /// Caps the region reads one query keeps in flight.
 ///
@@ -81,12 +88,34 @@ pub trait RegionQueryHandlerFactory: Send + Sync {
 
 pub type RegionQueryHandlerFactoryRef = Arc<dyn RegionQueryHandlerFactory>;
 
+/// Planning-time inputs for [`RegionQueryHandler::estimate_region_scan_rows`].
+pub struct RegionScanEstimateContext<'a> {
+    /// Active join estimation mode and budget parameters.
+    pub options: &'a JoinEstimateOptions,
+    /// Query read preference (only `Leader` is eligible for planning-time estimation).
+    pub read_preference: ReadPreference,
+    /// Physical table route already resolved for `MergeScan` pruning.
+    pub physical_table_route: &'a PhysicalTableRouteValue,
+    /// Logical/physical table metadata for schema and append-mode verification.
+    pub table_info: &'a TableInfo,
+    /// Exact post-pruning regions selected for this `MergeScanExec`.
+    pub regions: &'a [RegionId],
+    /// Remote scan subplan (`MergeScanLogicalPlan::input()`).
+    pub plan: &'a LogicalPlan,
+    /// Outgoing query context (verified free of experimental planning extensions).
+    pub query_ctx: &'a QueryContextRef,
+    /// Shared per-query planning deadline.
+    pub deadline: Instant,
+    /// Shared per-query target-peer concurrency limiter.
+    pub peer_semaphore: &'a Arc<Semaphore>,
+}
+
 #[async_trait]
 pub trait RegionQueryHandler: Send + Sync {
     async fn select_target(
         &self,
         read_preference: ReadPreference,
-        region_id: store_api::storage::RegionId,
+        region_id: RegionId,
     ) -> Result<RegionQueryTarget>;
 
     async fn do_get(
@@ -108,6 +137,16 @@ pub trait RegionQueryHandler: Send + Sync {
         query_id: String,
         unregister: RemoteDynFilterUnregister,
     ) -> Result<()>;
+
+    /// Estimates total expected output rows across all selected `regions` for a `MergeScan`.
+    ///
+    /// Custom handlers (e.g. follower routing plugins) inherit the default `None` fallback.
+    async fn estimate_region_scan_rows(
+        &self,
+        _ctx: RegionScanEstimateContext<'_>,
+    ) -> Option<usize> {
+        None
+    }
 }
 
 pub type RegionQueryHandlerRef = Arc<dyn RegionQueryHandler>;
