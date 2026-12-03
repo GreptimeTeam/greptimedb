@@ -225,7 +225,7 @@ fn is_null_output(plan: &LogicalPlan, index: usize) -> bool {
 }
 
 fn concretize_json2_schema(schema: &DFSchemaRef) -> Result<DFSchemaRef> {
-    if !schema.fields().iter().any(|f| is_json2_extension_type(f)) {
+    if !schema.fields().iter().any(is_json2_extension_type) {
         return Ok(schema.clone());
     }
     let mut changed = false;
