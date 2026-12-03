@@ -32,8 +32,8 @@ use crate::gc::GcConfig;
 use crate::sst::DEFAULT_WRITE_BUFFER_SIZE;
 
 const MULTIPART_UPLOAD_MINIMUM_SIZE: ReadableSize = ReadableSize::mb(5);
-const DEFAULT_SERIES_INDEX_MIN_FILES: usize = 4;
-const DEFAULT_SERIES_INDEX_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const DEFAULT_SERIES_INDEX_MIN_FILES: usize = 1;
+const DEFAULT_SERIES_INDEX_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(10);
 /// Default maximum number of SST files to scan concurrently.
 pub(crate) const DEFAULT_MAX_CONCURRENT_SCAN_FILES: usize = 384;
 
@@ -103,14 +103,15 @@ pub struct MitoConfig {
     pub max_background_index_builds: usize,
     /// Build certified series indexes for authoritative Narthex regions.
     pub experimental_enable_series_index: bool,
-    /// Interval between series-index maintenance runs (default 5 min). Zero uses the default.
+    /// Fallback interval for series-index maintenance. New SSTs get half this interval
+    /// before automatic builds consider them. Zero uses the default of 10 seconds.
     #[serde(with = "humantime_serde")]
     pub experimental_series_index_maintenance_interval: Duration,
     /// Under development. Native series indexes persist this window width on first build.
     #[serde(with = "humantime_serde")]
     pub experimental_series_index_bucket_width: Duration,
     /// Minimum uncovered live sample SSTs per native series index window.
-    /// Zero uses the default of 4.
+    /// Zero uses the default of 1.
     pub experimental_series_index_min_files: usize,
     /// Max number of running background flush jobs (default: 1/2 of cpu cores).
     pub max_background_flushes: usize,
@@ -360,7 +361,7 @@ impl MitoConfig {
             .experimental_series_index_maintenance_interval
             .is_zero()
         {
-            warn!("Sanitize series-index maintenance interval 0 to 5 minutes");
+            warn!("Sanitize series-index maintenance interval 0 to 10 seconds");
             self.experimental_series_index_maintenance_interval =
                 DEFAULT_SERIES_INDEX_MAINTENANCE_INTERVAL;
         }
@@ -512,7 +513,7 @@ mod tests {
     #[test]
     fn test_series_index_config() {
         let defaults: MitoConfig = toml::from_str("").unwrap();
-        assert_eq!(4, defaults.experimental_series_index_min_files);
+        assert_eq!(1, defaults.experimental_series_index_min_files);
         assert!(!MitoConfig::default().experimental_enable_series_index);
         assert_eq!(
             MitoConfig::default().experimental_series_index_bucket_width,
@@ -540,7 +541,7 @@ mod tests {
         assert_eq!(config, restored);
         config.experimental_series_index_min_files = 0;
         config.sanitize("/data").unwrap();
-        assert_eq!(4, config.experimental_series_index_min_files);
+        assert_eq!(1, config.experimental_series_index_min_files);
 
         let mut config: MitoConfig =
             toml::from_str("experimental_series_index_maintenance_interval = '0s'").unwrap();

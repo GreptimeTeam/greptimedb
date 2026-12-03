@@ -14,22 +14,23 @@
 
 //! Worker-owned background maintenance for series indexes.
 
-use common_meta::key::SchemaMetadataManagerRef;
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use common_meta::key::SchemaMetadataManagerRef;
 use common_telemetry::{info, warn};
 use itertools::Itertools;
 use snafu::ensure;
 use store_api::storage::{FileId, RegionId};
 use tokio::sync::mpsc::{self, Receiver, Sender};
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::error::{InvalidRequestSnafu, RegionBusySnafu, Result, WorkerStoppedSnafu};
+use crate::metrics::SERIES_INDEX_BUILD_ELAPSED;
 use crate::region::{MitoRegionRef, RegionLeaderState, RegionMapRef, RegionRoleState};
 use crate::request::{
     BackgroundNotify, RegionEditOutcome, RegionEditResult, Waiters, WorkerRequest,
@@ -43,7 +44,6 @@ use crate::time_provider::TimeProviderRef;
 /// Commands serialized with periodic series-index maintenance.
 #[derive(Debug)]
 pub(crate) enum SeriesIndexCommand {
-    Wake,
     Reconcile {
         region: MitoRegionRef,
         sender: oneshot::Sender<Result<()>>,
@@ -57,17 +57,27 @@ pub(crate) struct SeriesIndexTaskState {
     worker_id: u32,
     running: AtomicBool,
     sender: Sender<SeriesIndexCommand>,
+    grace_period: Duration,
+    wake_at: Mutex<Option<Instant>>,
+    wake_changed: Notify,
     pub(crate) worker: Option<Sender<WorkerRequestWithTime>>,
 }
 
 impl SeriesIndexTaskState {
-    pub(crate) fn new(worker_id: u32, channel_size: usize) -> (Self, Receiver<SeriesIndexCommand>) {
+    pub(crate) fn new(
+        worker_id: u32,
+        channel_size: usize,
+        grace_period: Duration,
+    ) -> (Self, Receiver<SeriesIndexCommand>) {
         let (sender, receiver) = mpsc::channel(channel_size);
         (
             Self {
                 worker_id,
                 running: AtomicBool::new(true),
                 sender,
+                grace_period,
+                wake_at: Mutex::new(None),
+                wake_changed: Notify::new(),
                 worker: None,
             },
             receiver,
@@ -79,10 +89,34 @@ impl SeriesIndexTaskState {
     }
 
     pub(crate) fn wake(&self) {
-        // Queued work already wakes the task. Periodic maintenance still runs even
-        // if the queued command only reconciles one region.
-        if self.is_running() && self.sender.capacity() == self.sender.max_capacity() {
-            let _ = self.sender.try_send(SeriesIndexCommand::Wake);
+        self.schedule_wake(Instant::now());
+    }
+
+    /// Schedules a pass after newly installed samples have had time to compact.
+    pub(crate) fn wake_after_grace_period(&self) {
+        self.schedule_wake(Instant::now() + self.grace_period);
+    }
+
+    fn schedule_wake(&self, deadline: Instant) {
+        if !self.is_running() {
+            return;
+        }
+        let mut wake_at = self.wake_at.lock().unwrap();
+        if wake_at.is_none_or(|current| deadline < current) {
+            *wake_at = Some(deadline);
+            self.wake_changed.notify_one();
+        }
+    }
+
+    /// Consumes an elapsed wake before starting a pass. Wakes arriving during
+    /// the pass remain pending, even if the manual command queue is full.
+    fn take_due_wake(&self, now: Instant) -> bool {
+        let mut wake_at = self.wake_at.lock().unwrap();
+        if wake_at.is_some_and(|deadline| deadline <= now) {
+            *wake_at = None;
+            true
+        } else {
+            false
         }
     }
 
@@ -244,24 +278,35 @@ impl SeriesIndexTask {
         let worker_id = self.worker_id;
         info!("Start series-index background task, worker: {worker_id}");
         let interval = self.time_provider.wait_duration(self.interval);
-        let mut deadline = Instant::now() + interval;
+        let mut fallback = Instant::now() + interval;
         while self.state.is_running() {
-            // Check before receiving so a busy channel cannot starve periodic maintenance.
-            if Instant::now() >= deadline {
+            // Check both deadlines before receiving so a busy channel cannot starve maintenance.
+            let now = Instant::now();
+            let command = if self.state.take_due_wake(now) || now >= fallback {
                 self.maintain().await;
-                deadline = Instant::now() + interval;
-                continue;
-            }
-            match tokio::time::timeout_at(deadline, self.receiver.recv()).await {
-                Err(_) => continue,
-                Ok(None | Some(SeriesIndexCommand::Stop)) => break,
-                Ok(Some(SeriesIndexCommand::Wake)) => {
-                    if self.state.is_running() {
-                        self.maintain().await;
-                        deadline = Instant::now() + interval;
-                    }
+                fallback = Instant::now() + interval;
+                // Give a queued manual build a turn even when writes keep maintenance due.
+                match self.receiver.try_recv() {
+                    Ok(command) => Some(command),
+                    Err(mpsc::error::TryRecvError::Empty) => continue,
+                    Err(mpsc::error::TryRecvError::Disconnected) => None,
                 }
-                Ok(Some(SeriesIndexCommand::Reconcile { region, sender })) => {
+            } else {
+                let deadline = self
+                    .state
+                    .wake_at
+                    .lock()
+                    .unwrap()
+                    .map_or(fallback, |wake| wake.min(fallback));
+                tokio::select! {
+                    _ = tokio::time::sleep_until(deadline) => continue,
+                    _ = self.state.wake_changed.notified() => continue,
+                    command = self.receiver.recv() => command,
+                }
+            };
+            match command {
+                None | Some(SeriesIndexCommand::Stop) => break,
+                Some(SeriesIndexCommand::Reconcile { region, sender }) => {
                     let result = self.reconcile_manual(region).await;
                     let _ = sender.send(result);
                 }
@@ -330,6 +375,9 @@ impl SeriesIndexTask {
             let truncated = version.truncated_entry_id;
             let metadata = version.metadata.clone();
             drop(version);
+            let _total = SERIES_INDEX_BUILD_ELAPSED
+                .with_label_values(&["merge", "total"])
+                .start_timer();
             let output = crate::sst::narthex::write_series(
                 &region.access_layer,
                 self.write_cache.as_ref(),
@@ -347,6 +395,9 @@ impl SeriesIndexTask {
                 series_indexes_to_remove: inputs.iter().map(FileHandle::file_id).collect(),
                 ..Default::default()
             };
+            let _publish = SERIES_INDEX_BUILD_ELAPSED
+                .with_label_values(&["merge", "publish"])
+                .start_timer();
             self.publish_narthex(
                 &region,
                 edit,
@@ -440,43 +491,71 @@ impl SeriesIndexTask {
             }
         }
         let mut handles: Vec<FileHandle> = Vec::new();
+        let mut total_timer = None;
+        let mut next_wake: Option<Instant> = None;
+        let selection_time = Instant::now();
         // Merge the ordered window starts lazily. One wide SST can span many windows,
         // and a periodic pass only needs the first buildable one.
         let can_build = !ttl.is_instant() && live_ranges.len() >= self.min_files;
         let mut windows = files()
-            .filter(|f| can_build && f.meta_ref().sequence.is_some_and(|s| s.get() <= frontier))
-            .map(|f| {
+            .filter(|_| can_build)
+            .filter_map(|f| {
+                let sequence = f.meta_ref().sequence?.get();
+                (sequence <= frontier).then_some((f, sequence))
+            })
+            .map(|(f, sequence)| {
                 let (mut start, end) = f.time_range();
                 if let Some(first) = first_live_start {
                     start = start.max(first);
                 }
                 let file = f.clone();
-                WindowSequence::starts((start, end), width).map(move |start| (start, file.clone()))
+                WindowSequence::starts((start, end), width)
+                    .map(move |start| (start, file.clone(), sequence))
             })
             .kmerge_by(|a, b| a.0 < b.0)
             .peekable();
-        while let Some(&(start, _)) = windows.peek() {
+        while let Some(&(start, _, _)) = windows.peek() {
             let previous = watermarks.get(&start).copied().unwrap_or_default();
             let mut sources = Vec::new();
-            let mut live_sources = 0;
-            while let Some((_, file)) = windows.next_if(|(next, _)| *next == start) {
-                if file
-                    .meta_ref()
-                    .sequence
-                    .is_some_and(|seq| seq.get() > previous)
-                {
-                    live_sources += usize::from(!expired(&file));
-                    sources.push(file);
+            let mut max_sequence = frontier;
+            while let Some((_, file, sequence)) = windows.next_if(|(next, _, _)| *next == start) {
+                if sequence <= previous {
+                    continue;
                 }
+                if !manual {
+                    let ready_at = file
+                        .samples_opened_at()
+                        .map(|at| at + self.state.grace_period)
+                        .filter(|at| *at > selection_time);
+                    if let Some(ready_at) = ready_at {
+                        next_wake = Some(next_wake.map_or(ready_at, |wake| wake.min(ready_at)));
+                    }
+                    if file.compacting() || ready_at.is_some() {
+                        max_sequence = max_sequence.min(sequence - 1);
+                    }
+                }
+                sources.push(file);
             }
-            if live_sources < self.min_files {
+            // A window watermark certifies every intersecting SST through the bound,
+            // including files tied with an ineligible source and expired contributors.
+            sources.retain(|file| {
+                file.meta_ref()
+                    .sequence
+                    .is_some_and(|seq| seq.get() <= max_sequence)
+            });
+            if sources.iter().filter(|file| !expired(file)).count() < self.min_files {
                 continue;
             }
             let window = WindowSequence {
                 start,
                 end: start + width,
-                max_sequence: frontier,
+                max_sequence,
             };
+            total_timer.get_or_insert_with(|| {
+                SERIES_INDEX_BUILD_ELAPSED
+                    .with_label_values(&["build", "total"])
+                    .start_timer()
+            });
             let output = match crate::sst::narthex::write_series(
                 &region.access_layer,
                 self.write_cache.as_ref(),
@@ -497,10 +576,21 @@ impl SeriesIndexTask {
             handles.push(FileHandle::new(output.clone(), region.file_purger.clone()));
             edit.series_indexes_to_add.push(output);
             if !manual {
+                if windows.peek().is_some() {
+                    self.state.wake_after_grace_period();
+                }
                 break;
             }
         }
+        if let Some(deadline) = next_wake {
+            self.state.schedule_wake(deadline);
+        }
         if !handles.is_empty() || !edit.series_indexes_to_remove.is_empty() {
+            let _publish = total_timer.as_ref().map(|_| {
+                SERIES_INDEX_BUILD_ELAPSED
+                    .with_label_values(&["build", "publish"])
+                    .start_timer()
+            });
             self.publish_narthex(region, edit, &handles, truncated_entry_id, &watermarks)
                 .await?;
         }
@@ -581,14 +671,17 @@ impl SeriesIndexTask {
 
 #[cfg(test)]
 mod tests {
+    use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
     use object_store::layers::mock::{self, MockLayerBuilder, oio};
-    use store_api::region_engine::RegionEngine;
+    use store_api::region_engine::{BoundTag, QueryScanContext, RawLabelSource, RegionEngine};
     use store_api::region_request::RegionRequest;
-    use store_api::storage::RegionId;
+    use store_api::storage::{RegionId, ScanRequest, TimeSeriesDistribution};
     use tokio::sync::Notify;
 
     use super::*;
     use crate::config::MitoConfig;
+    use crate::engine::MitoEngine;
+    use crate::manifest::action::RegionEdit;
     use crate::test_util::sst_util::new_sparse_primary_key;
     use crate::test_util::{
         TestEnv, build_series_index_request, flush_region, sparse_metric_create_request,
@@ -1004,28 +1097,210 @@ mod tests {
         assert_eq!(picked(&files), [10, 11, 12, 13]);
     }
 
-    #[test]
-    fn test_coalesce_wakeups_and_stop() {
-        let (state, mut receiver) = SeriesIndexTaskState::new(0, 2);
-        state.wake();
-        state.wake();
-        assert!(matches!(
-            receiver.try_recv().unwrap(),
-            SeriesIndexCommand::Wake
-        ));
-        assert!(receiver.try_recv().is_err());
-        state.wake();
-        assert!(matches!(
-            receiver.try_recv().unwrap(),
-            SeriesIndexCommand::Wake
-        ));
-        state.stop();
-        state.stop();
-        state.wake();
-        assert!(matches!(
-            receiver.try_recv().unwrap(),
-            SeriesIndexCommand::Stop
-        ));
-        assert!(receiver.try_recv().is_err());
+    async fn flush_sample(engine: &MitoEngine, region: &MitoRegionRef, tag: &str, ts: i64) {
+        let key = new_sparse_primary_key(&[tag], &region.metadata(), 42, ts as u64);
+        engine
+            .handle_request(region.region_id, sparse_metric_put(key, ts, Some(1.0)))
+            .await
+            .unwrap();
+        flush_region(engine, region.region_id, None).await;
+    }
+
+    fn watermark(region: &MitoRegionRef, start: i64) -> Option<u64> {
+        region
+            .version()
+            .ssts
+            .series_indexes()
+            .values()
+            .filter_map(|file| file.meta_ref().series_window())
+            .filter(|window| window.start == start)
+            .map(|window| window.max_sequence)
+            .max()
+    }
+
+    async fn wait_for_coverage(
+        region: &MitoRegionRef,
+        start: i64,
+        sequence: u64,
+        timeout: Duration,
+    ) {
+        tokio::time::timeout(timeout, async {
+            while watermark(region, start).is_none_or(|bound| bound < sequence) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("automatic series-index coverage did not advance");
+    }
+
+    #[tokio::test]
+    async fn test_flush_wake_survives_running_series_index_build() {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let writer_entered = entered.clone();
+        let writer_release = release.clone();
+        let pause_first = AtomicBool::new(true);
+        let layer = MockLayerBuilder::default()
+            .writer_factory(Arc::new(move |path, _, inner| {
+                if path.ends_with(".series") && pause_first.swap(false, Ordering::Relaxed) {
+                    Box::new(BlockingIndexWriter {
+                        inner,
+                        entered: writer_entered.clone(),
+                        release: writer_release.clone(),
+                    })
+                } else {
+                    inner
+                }
+            }))
+            .build()
+            .unwrap();
+        let mut env = TestEnv::new().await.with_mock_layer(layer);
+        let interval = Duration::from_secs(6);
+        let engine = env
+            .create_engine(MitoConfig {
+                experimental_enable_series_index: true,
+                experimental_series_index_maintenance_interval: interval,
+                ..Default::default()
+            })
+            .await;
+        let id = RegionId::new(1, 0);
+        engine
+            .handle_request(
+                id,
+                RegionRequest::Create(sparse_metric_create_request("narthex")),
+            )
+            .await
+            .unwrap();
+        let _pause = engine.pause_compaction(id).await.unwrap();
+        let region = engine.get_region(id).unwrap();
+
+        flush_sample(&engine, &region, "first", 1_000).await;
+        tokio::time::timeout(interval, entered.notified())
+            .await
+            .expect("a single flush should start a build before fallback");
+        flush_sample(&engine, &region, "second", 2_000).await;
+        let second_sequence = region.version().flushed_sequence;
+        // Let the second wake become due while the first build is still blocked.
+        tokio::time::sleep(interval / 2).await;
+        release.notify_one();
+        wait_for_coverage(&region, 0, second_sequence, interval / 2).await;
+        engine.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_automatic_build_stops_before_tied_compacting_sequence() {
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine(MitoConfig {
+                experimental_enable_series_index: true,
+                experimental_series_index_maintenance_interval: Duration::from_secs(4),
+                experimental_series_index_bucket_width: Duration::from_secs(10),
+                schedule_compaction_after_edit: false,
+                ..Default::default()
+            })
+            .await;
+        let source_id = RegionId::new(1, 0);
+        let target_id = RegionId::new(1, 1);
+        for id in [source_id, target_id] {
+            engine
+                .handle_request(
+                    id,
+                    RegionRequest::Create(sparse_metric_create_request("narthex")),
+                )
+                .await
+                .unwrap();
+        }
+        let _source_pause = engine.pause_compaction(source_id).await.unwrap();
+        let _target_pause = engine.pause_compaction(target_id).await.unwrap();
+        let source = engine.get_region(source_id).unwrap();
+        let target = engine.get_region(target_id).unwrap();
+        flush_sample(&engine, &target, "existing", 1_000).await;
+        engine
+            .handle_request(target_id, build_series_index_request())
+            .await
+            .unwrap();
+        let previous = watermark(&target, 0).unwrap();
+
+        flush_sample(&engine, &source, "compacting", 2_000).await;
+        flush_sample(&engine, &source, "tied", 3_000).await;
+        let source_version = source.version();
+        let files_to_add: Vec<_> = source_version.ssts.levels()[0]
+            .files
+            .values()
+            .map(|file| file.meta_ref().clone())
+            .collect();
+        let compacting_id = files_to_add
+            .iter()
+            .find(|file| file.time_range.0.value() == 2_000)
+            .unwrap()
+            .file_id;
+        engine
+            .edit_region(
+                target_id,
+                RegionEdit {
+                    files_to_add,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let imported = target.version();
+        let tied_sequence = target.version_control.current().committed_sequence;
+        assert_eq!(
+            2,
+            imported.ssts.levels()[0]
+                .files
+                .values()
+                .filter(|file| file
+                    .meta_ref()
+                    .sequence
+                    .is_some_and(|seq| seq.get() == tied_sequence))
+                .count()
+        );
+        let compacting = &imported.ssts.levels()[0].files[&compacting_id];
+        compacting.set_compacting(true);
+
+        flush_sample(&engine, &target, "other_window", 11_000).await;
+        wait_for_coverage(
+            &target,
+            10,
+            target.version().flushed_sequence,
+            Duration::from_secs(12),
+        )
+        .await;
+        assert_eq!(Some(previous), watermark(&target, 0));
+        let scan = engine
+            .handle_query(
+                target_id,
+                ScanRequest {
+                    distribution: Some(TimeSeriesDistribution::PerSeries),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let binding = RawLabelSource::PrimaryKey {
+            metric_name: Arc::from("series_index_coverage"),
+            physical_metadata: scan.metadata(),
+            logical_tags: vec![BoundTag {
+                column_id: 0,
+                name: Arc::from("tag_0"),
+            }]
+            .into(),
+        };
+        let prepared = scan
+            .prepare_series(
+                &QueryScanContext::default(),
+                &ExecutionPlanMetricsSet::new(),
+                &binding,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(4, prepared.num_series());
+
+        compacting.set_compacting(false);
+        wait_for_coverage(&target, 0, tied_sequence, Duration::from_secs(8)).await;
+        engine.stop().await.unwrap();
     }
 }

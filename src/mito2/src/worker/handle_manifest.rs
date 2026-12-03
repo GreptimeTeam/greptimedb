@@ -644,7 +644,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                             .map(|file| (file.file_id(), file.level))
                             .collect::<Vec<_>>()
                     });
-                    region.apply_published_edit(edit, &[]).await;
+                    self.apply_published_edit(&region, edit, &[]).await;
                     if let Some(files) = preload
                         && let Some(cache) = self.cache_manager.write_cache()
                     {

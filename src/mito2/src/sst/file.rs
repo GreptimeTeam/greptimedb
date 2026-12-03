@@ -34,6 +34,7 @@ use smallvec::SmallVec;
 use store_api::metadata::ColumnMetadata;
 use store_api::region_request::PathType;
 use store_api::storage::{ColumnId, FileId, IndexVersion, RegionId};
+use tokio::time::Instant;
 
 use crate::access_layer::AccessLayerRef;
 use crate::cache::CacheManagerRef;
@@ -963,6 +964,11 @@ impl FileHandle {
         self.inner.compacting.load(Ordering::Relaxed)
     }
 
+    /// Returns when this logical reference to a sample SST became visible.
+    pub(crate) fn samples_opened_at(&self) -> Option<Instant> {
+        self.inner.lifetime.samples_opened_at
+    }
+
     pub fn set_compacting(&self, compacting: bool) {
         self.inner.compacting.store(compacting, Ordering::Relaxed);
     }
@@ -1143,6 +1149,8 @@ impl FileHandleInner {
         // Normalize expressions while metadata is still exclusively owned.
         let meta = Self::register_metadata(meta, file_ref_manager.as_deref());
         let lifetime = Arc::new(SstLifetime {
+            samples_opened_at: matches!(meta.format, FileFormat::NarthexSamples(_))
+                .then(Instant::now),
             meta: Mutex::new(meta.clone()),
             deleted: AtomicBool::new(false),
             file_purger,
@@ -1193,6 +1201,8 @@ impl FileHandleInner {
 /// Physical deletion must wait for readers of every index metadata version.
 /// Independent logical references (for example, copied regions) do not share this guard.
 struct SstLifetime {
+    /// Runtime age of this reference, preserved across index metadata updates.
+    samples_opened_at: Option<Instant>,
     /// Latest metadata ensures final purge includes indexes newer than the last reader's view.
     meta: Mutex<FileMetaRef>,
     deleted: AtomicBool,

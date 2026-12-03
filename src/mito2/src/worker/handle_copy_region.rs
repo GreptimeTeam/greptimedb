@@ -239,7 +239,7 @@ impl<S> RegionWorkerLoop<S> {
             .map(|file_meta| file_meta.file_id)
             .collect();
 
-        region.apply_published_edit(request.edit, &[]).await;
+        self.apply_published_edit(&region, request.edit, &[]).await;
 
         let _ = sender.send(Ok(MitoCopyRegionFromResponse { copied_file_ids }));
     }

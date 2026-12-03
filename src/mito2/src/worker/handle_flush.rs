@@ -513,8 +513,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             }
         };
 
-        region
-            .apply_published_edit(request.edit.clone(), &request.memtables_to_remove)
+        self.apply_published_edit(&region, request.edit.clone(), &request.memtables_to_remove)
             .await;
 
         // The flush has committed its manifest. Count only its Parquet output, before
