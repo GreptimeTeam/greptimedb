@@ -44,9 +44,10 @@ impl MetricEngineInner {
         // it a Follower skips it, as a Follower is not flushable; a Follower that still holds rows
         // gets the flush, which fails.
         let downgrading = req.reason == Some(RegionFlushReason::Downgrading);
-        let flushed_follower = self.mito.role(metadata_region_id) == Some(RegionRole::Follower)
+        let skip_metadata = downgrading
+            && self.mito.role(metadata_region_id) == Some(RegionRole::Follower)
             && self.mito.is_memtable_empty(metadata_region_id) == Some(true);
-        if !(downgrading && flushed_follower) {
+        if !skip_metadata {
             let metadata_req = RegionFlushRequest {
                 reason: req.reason.filter(|_| !downgrading),
                 ..req.clone()
@@ -332,23 +333,31 @@ StorageSstEntry { file_path: "test_metric_region/22_0000000042/metadata/<file_id
         let metadata_region_id = utils::to_metadata_region_id(region_id);
         let mito = env.mito();
         assert_eq!(Some(false), mito.is_memtable_empty(metadata_region_id));
-        let response = mito
-            .set_region_role_state_gracefully(metadata_region_id, SettableRegionRoleState::Follower)
-            .await
-            .unwrap();
-        assert!(
-            matches!(response, SetRegionRoleStateResponse::Success(_)),
-            "{response:?}"
-        );
-
+        let engine = env.metric();
+        // A downgrade that made only the metadata region a Follower is retried.
+        use SettableRegionRoleState::{DowngradingLeader, Follower};
+        for (target, id, state) in [
+            (&mito as &dyn RegionEngine, metadata_region_id, Follower),
+            (&engine, region_id, DowngradingLeader),
+        ] {
+            let response = target.set_region_role_state_gracefully(id, state).await;
+            assert!(
+                matches!(response, Ok(SetRegionRoleStateResponse::Success(_))),
+                "{response:?}"
+            );
+        }
         let flush = RegionFlushRequest {
             reason: Some(RegionFlushReason::Downgrading),
             ..Default::default()
         };
-        env.metric()
+        let err = engine
             .handle_request(region_id, RegionRequest::Flush(flush))
             .await
             .unwrap_err();
+        assert!(
+            format!("{err:?}").contains("is in Follower state"),
+            "{err:?}"
+        );
     }
 
     /// On the Noop WAL the metadata region's rows are outside the WAL, so the physical region
