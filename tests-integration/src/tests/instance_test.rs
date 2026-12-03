@@ -17,10 +17,12 @@ use std::env;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use catalog::process_manager::ProcessManager;
 use client::{DEFAULT_SCHEMA_NAME, OutputData};
 use common_catalog::consts::{DEFAULT_CATALOG_NAME, METRICS_EXEMPLARS_TABLE};
 use common_error::ext::{ErrorExt, RetryHint};
 use common_error::status_code::StatusCode;
+use common_meta::cache::LayeredCacheRegistryBuilder;
 use common_query::Output;
 use common_recordbatch::util;
 use common_test_util::recordbatch::check_output_stream;
@@ -30,6 +32,7 @@ use datatypes::arrow::array::{
 };
 use frontend::error::Error;
 use frontend::instance::Instance;
+use frontend::instance::builder::FrontendBuilder;
 use frontend::service_config::PromqlRollupCacheOptions;
 use operator::error::Error as OperatorError;
 use query::datafusion::QUERY_PARALLELISM_HINT;
@@ -42,6 +45,7 @@ use session::context::{QueryContext, QueryContextRef};
 use store_api::storage::RegionId;
 use table::table_name::TableName;
 
+use crate::cluster::{GreptimeDbCluster, GreptimeDbClusterBuilder};
 use crate::tests::test_util::{
     MockInstance, PromRangeQuery, both_instances_cases, both_instances_cases_with_custom_storages,
     check_unordered_output_stream, create_local_file_test_dir, distributed,
@@ -1008,6 +1012,188 @@ async fn test_rollup_cache_concurrent_writes_queries_and_refresh() {
     assert!(
         cache.hit_count() > hits_before,
         "the repeated final query served a resident chunk from memory"
+    );
+}
+
+/// A second frontend of `cluster` that has no rollup cache.
+///
+/// It is built by hand from the cluster's own handles, the way `crate::otlp` builds the extra
+/// frontends of its standalone tests: the same catalog, node manager and procedure executor, so
+/// its writes land in the same mito regions, with the cluster's own frontend options except the
+/// rollup cache, which stays disabled. Only an instance is built — B serves no protocol,
+/// announces nothing and runs no refresher, because the test writes through it directly.
+async fn cache_free_frontend(
+    builder: &GreptimeDbClusterBuilder,
+    cluster: &GreptimeDbCluster,
+) -> Arc<Instance> {
+    let source = cluster.fe_instance();
+    let cache_registry = Arc::new(
+        cache::with_default_composite_cache_registry(
+            LayeredCacheRegistryBuilder::default().add_cache_registry(
+                cache::build_fundamental_cache_registry(cluster.kv_backend.clone()),
+            ),
+        )
+        .unwrap()
+        .build(),
+    );
+    let mut options = builder.build_frontend_options();
+    options.promql_rollup_cache = PromqlRollupCacheOptions::default();
+    let instance = FrontendBuilder::new(
+        options,
+        cluster.kv_backend.clone(),
+        cache_registry,
+        source.catalog_manager().clone(),
+        source.node_manager().clone(),
+        source.procedure_executor().clone(),
+        Arc::new(ProcessManager::new("rollup_cache_probe_b".into(), None)),
+    )
+    .try_build()
+    .await
+    .unwrap();
+    assert!(
+        instance.promql_rollup_cache().is_none(),
+        "the second frontend must cache nothing"
+    );
+    Arc::new(instance)
+}
+
+/// A late write through a second frontend, proved by the caching frontend's own round.
+///
+/// Two frontends share one in-process datanode: A installs the rollup cache, B
+/// ([`cache_free_frontend`]) has none and writes into the same mito region. A write through B
+/// is exactly the case a write-side invalidation would have to broadcast, because nothing else
+/// tells A that B wrote: no request touches the cache and no frontend announces its writes. A
+/// therefore keeps answering what it read until its own round probes the region sequence and
+/// finds the new row, and this test is that round, end to end.
+///
+/// The rounds are the ones the test runs (`refresh_rollup_cache`) rather than ones it waits
+/// for: A's own refresher is stopped first, so the round whose effect is asserted cannot be
+/// confused with a round a timer happened to run.
+///
+/// What it establishes, in order:
+///
+/// - the fill: one round proves the table, and one request fills the two chunks of the range;
+/// - the stale read: after B's late write and before any round, A still answers the cached
+///   value, which is what shows that no write-side invalidation exists to mask the probe;
+/// - the invalidation: exactly one A round drops the chunk the write reaches and keeps the
+///   one it does not;
+/// - the refill: the next request answers the value B wrote and leaves both chunks resident.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_rollup_cache_probe_across_frontends() {
+    let cluster_name = format!("rollup_probe_{}", uuid::Uuid::new_v4());
+    let builder = GreptimeDbClusterBuilder::new(&cluster_name)
+        .await
+        .with_datanodes(1)
+        .with_promql_rollup_cache(rollup_cache_options());
+    let cluster = builder.build(false).await;
+    let a = cluster.fe_instance().clone();
+    let b = cache_free_frontend(&builder, &cluster).await;
+    // The round this test asserts on has to be the round it ran, not one the refresher ran
+    // between a write and an assertion.
+    a.stop_rollup_cache_refresher().await.unwrap();
+
+    // One series of one-minute samples over 20..65 minutes, and a range query over the same
+    // window: two whole twenty-step chunks (20..40 and 40..60) plus the span that starts the
+    // next one.
+    create_cache_table(&a, "cache_probe").await;
+
+    let app = prometheus_http_app(&a);
+    let cache = a
+        .promql_rollup_cache()
+        .expect("the cluster frontend installs the cache")
+        .clone();
+    let query = cache_range_query("sum(cache_probe)");
+    let expected = cache_answer(1.0, &[]);
+
+    // The first request registers the table for the refresher, but no round has proved it yet,
+    // so it executes storage and stores nothing.
+    let cold = promql_range_points(&app, &query).await;
+    assert_eq!(expected, cold, "the cold answer is one point per minute");
+    assert_eq!(
+        0,
+        cache.entry_count(),
+        "a table no round has proved keeps no chunk"
+    );
+    assert_eq!(0, cache.hit_count(), "the cold request hit nothing");
+
+    // The first round proves the table: its cursors start at sequence zero, so its delta is the
+    // whole history and nothing is kept.
+    refresh_rollup_cache(&a).await;
+    assert_eq!(
+        0,
+        cache.entry_count(),
+        "the first round proves the whole history and keeps no chunk"
+    );
+
+    // The request after the round is a real fill.
+    let filled_answer = promql_range_points(&app, &query).await;
+    assert_eq!(
+        expected, filled_answer,
+        "the request after the round answers the same numbers"
+    );
+    let filled = cache.entry_count();
+    assert_eq!(
+        2, filled,
+        "the request filled the two whole chunks of the range"
+    );
+    assert_eq!(
+        0,
+        cache.hit_count(),
+        "the request that filled the chunks served none of them from memory"
+    );
+
+    // The late write through the other frontend: 30:00, inside the first chunk. A is told
+    // nothing about it — there is no write-side broadcast to tell it with.
+    write_cache_point(&b, "cache_probe", 30, 9.0).await;
+
+    // Before A's round, A still answers what it read. A write that invalidated on the write
+    // path would have taken this away, so this is the control the round is measured against.
+    let stale = promql_range_points(&app, &query).await;
+    assert_eq!(
+        expected, stale,
+        "A answers the values it read: the write through B is invisible until a round probes it"
+    );
+    let hits_after_stale = cache.hit_count();
+    assert_eq!(
+        filled, hits_after_stale,
+        "both chunks answered from memory while the region held the new row"
+    );
+
+    // Exactly one A round, the production one invoked directly instead of waited for.
+    refresh_rollup_cache(&a).await;
+    assert_eq!(
+        0,
+        cache.entry_count(),
+        "the round dropped every chunk of the run the write reaches"
+    );
+
+    // The request after the round answers the value written through B and refills what it
+    // read.
+    let after_round = promql_range_points(&app, &query).await;
+    assert_eq!(
+        cache_answer(1.0, &[(30, 9.0)]),
+        after_round,
+        "the request after the round answers the value written through the other frontend"
+    );
+    assert_eq!(
+        filled,
+        cache.entry_count(),
+        "it refilled every chunk it read"
+    );
+    assert_eq!(
+        hits_after_stale,
+        cache.hit_count(),
+        "the request after the round found nothing resident to serve"
+    );
+
+    // The refilled answer is an entry: the repeat serves every chunk from memory.
+    let repeated = promql_range_points(&app, &query).await;
+    assert_eq!(after_round, repeated, "the refilled answer is served again");
+    assert_eq!(filled, cache.entry_count(), "the repeat filled nothing new");
+    assert_eq!(
+        hits_after_stale + filled,
+        cache.hit_count(),
+        "the repeat served each of the {filled} chunks from memory"
     );
 }
 
