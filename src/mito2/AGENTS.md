@@ -210,7 +210,8 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   its listing of this node's WAL returns, which misses entries an `enqueued` WAL has not yet
   uploaded. A change to Follower reports the last entry id only once the provider's durability
   barrier passes it (`set_role_state_gracefully` in `worker.rs`); for the object store WAL, once
-  the entries through it are uploaded.
+  the entries through it are uploaded. A change to Follower or DowngradingLeader whose reply
+  nobody awaits is dropped when the worker picks it up or under the manifest lock.
 - A leader that is writable, altering or editing replays its pending tails in one
   background task (`tail_replay.rs`), started by the worker when a lease, catchup or
   role change makes the region writable, or when it registers a region created or opened

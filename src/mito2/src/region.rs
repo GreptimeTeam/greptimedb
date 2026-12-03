@@ -668,6 +668,8 @@ impl MitoRegion {
 
     /// Sets the region role state gracefully. This acquires the manifest write lock, and releases
     /// it while a change to follower or downgrading leader waits for the pending checkpoint.
+    /// Returns false, having changed nothing, for a change to follower or downgrading leader that
+    /// `abandoned` reports under the lock, because nobody waits for its reply any more.
     ///
     /// Ending staging awaits `drain_stalled_writes` (see [Self::end_staging]); other changes
     /// drop it.
@@ -675,20 +677,25 @@ impl MitoRegion {
         &self,
         state: SettableRegionRoleState,
         drain_stalled_writes: impl Future<Output = ()>,
-    ) -> Result<()> {
+        abandoned: impl FnOnce() -> bool,
+    ) -> Result<bool> {
         let mut manager: RwLockWriteGuard<'_, RegionManifestManager> =
             self.manifest_ctx.manifest_manager.write().await;
-        // Another writer advanced the manifest of a region waiting for a reload, so a migration
-        // from its last entry id could skip the rows still in its memtable.
-        if matches!(
+        let downgrade = matches!(
             state,
             SettableRegionRoleState::Follower | SettableRegionRoleState::DowngradingLeader
-        ) && self.manifest_ctx.is_reload_pending()
-        {
+        );
+        // Another writer advanced the manifest of a region waiting for a reload, so a migration
+        // from its last entry id could skip the rows still in its memtable.
+        if downgrade && self.manifest_ctx.is_reload_pending() {
             return RegionBusySnafu {
                 region_id: self.region_id,
             }
             .fail();
+        }
+        // A rollback may have made the region writable again since its caller gave up.
+        if downgrade && abandoned() {
+            return Ok(false);
         }
         let current_state = self.state();
         let mut wait_for_checkpoint = false;
@@ -848,7 +855,7 @@ impl MitoRegion {
             pending.fire().await;
         }
 
-        Ok(())
+        Ok(true)
     }
 
     /// Persists the metadata backfilled when the region was opened if the manifest lacks it.

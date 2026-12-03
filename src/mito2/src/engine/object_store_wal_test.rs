@@ -2652,7 +2652,8 @@ async fn test_downgrade_without_write_leases_flushes_logged_rows() {
 }
 
 /// A change to Follower waits for its last entry to become durable without holding the region,
-/// stops waiting once nobody waits for its reply, and still completes the change.
+/// and stops waiting once nobody waits for its reply; the change, made under the manifest lock
+/// while its caller still waited, stays complete.
 #[tokio::test]
 async fn test_abandoned_follower_change_stops_waiting() {
     let mut env = TestEnv::with_prefix("abandoned-follower-change").await;

@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use api::v1::{Rows, SemanticType};
 use common_error::ext::{ErrorExt, RetryHint};
@@ -21,6 +21,7 @@ use common_error::status_code::StatusCode;
 use common_recordbatch::RecordBatches;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::ColumnSchema;
+use rstest::rstest;
 use store_api::metadata::ColumnMetadata;
 use store_api::region_engine::{
     RegionEngine, RegionRole, SetRegionRoleStateResponse, SetRegionRoleStateSuccess,
@@ -542,7 +543,9 @@ async fn test_retried_downgrade_waits_after_first_request_is_cancelled() {
     let first_region = region.clone();
     let first_downgrade = tokio::spawn(async move {
         first_region
-            .set_role_state_gracefully(SettableRegionRoleState::DowngradingLeader, async {})
+            .set_role_state_gracefully(SettableRegionRoleState::DowngradingLeader, async {}, || {
+                false
+            })
             .await
     });
     tokio::time::timeout(Duration::from_secs(5), first_wait_started)
@@ -579,7 +582,9 @@ async fn test_retried_downgrade_waits_after_first_request_is_cancelled() {
     let retry_region = region.clone();
     let retry_downgrade = tokio::spawn(async move {
         retry_region
-            .set_role_state_gracefully(SettableRegionRoleState::DowngradingLeader, async {})
+            .set_role_state_gracefully(SettableRegionRoleState::DowngradingLeader, async {}, || {
+                false
+            })
             .await
     });
     tokio::time::timeout(Duration::from_secs(5), second_wait_started)
@@ -1579,4 +1584,115 @@ async fn test_downgrade_during_alter_keeps_acknowledged_writes_with_local_wal() 
         count_rows(&candidate, region_id).await,
         "the candidate misses rows the old leader acknowledged; Follower reported last_entry_id {reported}"
     );
+}
+
+const WRITABLE: RegionRoleState = RegionRoleState::Leader(RegionLeaderState::Writable);
+
+/// Returns an engine with a writable leader region, and rows to put into it.
+async fn leader(prefix: &str) -> (TestEnv, MitoEngine, MitoRegionRef, Rows) {
+    let mut env = TestEnv::with_prefix(prefix).await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let request = CreateRequestBuilder::new().build();
+    let rows = Rows {
+        schema: rows_schema(&request),
+        rows: build_rows(0, 3),
+    };
+    let region_id = RegionId::new(1, 1);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    let region = engine.get_region(region_id).unwrap();
+    (env, engine, region, rows)
+}
+
+/// Submits a role change whose caller already gave up.
+async fn submit_abandoned(
+    engine: &MitoEngine,
+    region_id: RegionId,
+    state: SettableRegionRoleState,
+) {
+    let (request, receiver) = WorkerRequest::new_set_readonly_gracefully(region_id, state);
+    drop(receiver);
+    let workers = &engine.inner.workers;
+    workers.submit_to_worker(region_id, request).await.unwrap();
+}
+
+/// Returns whether a Leader lease sent at `sent_at` applies to the region.
+fn leader_lease(engine: &MitoEngine, region_id: RegionId, sent_at: Instant) -> bool {
+    let (leader, deadline) = (RegionRole::Leader, sent_at + Duration::from_secs(10));
+    let applied = engine.set_region_role_with_lease(region_id, leader, sent_at, deadline, None);
+    applied.unwrap()
+}
+
+/// A downgrade whose caller gave up before the worker picked it up fences nothing, so a Leader
+/// lease sent before it still applies.
+#[rstest]
+#[case::downgrading_leader(SettableRegionRoleState::DowngradingLeader)]
+#[case::follower(SettableRegionRoleState::Follower)]
+#[tokio::test]
+async fn test_abandoned_downgrade_is_dropped_at_pickup(#[case] state: SettableRegionRoleState) {
+    let (_env, engine, region, rows) = leader("abandoned-downgrade-pickup").await;
+    let (region_id, sent_before) = (region.region_id, Instant::now());
+    submit_abandoned(&engine, region_id, state).await;
+    // The worker handles the put after the abandoned change.
+    let put = submit_request(&engine, region_id, put_request(rows)).await;
+    put.await.unwrap().unwrap();
+    assert!(leader_lease(&engine, region_id, sent_before));
+    assert_eq!(WRITABLE, region.state());
+}
+
+/// A downgrade whose caller gave up while its step waited for the manifest lock changes nothing
+/// once it takes the lock, so a region the rollback's Leader lease promoted stays writable.
+#[rstest]
+#[case::downgrading_leader(SettableRegionRoleState::DowngradingLeader)]
+#[case::follower(SettableRegionRoleState::Follower)]
+#[tokio::test]
+async fn test_abandoned_downgrade_is_dropped_under_the_manifest_lock(
+    #[case] state: SettableRegionRoleState,
+) {
+    let (_env, engine, region, rows) = leader("abandoned-downgrade-lock").await;
+    let (region_id, references) = (region.region_id, Arc::strong_count(&region));
+    let manifest_guard = region.manifest_ctx.manifest_manager.write().await;
+    let role_change = submit_role_change(&engine, region_id, state).await;
+    // The worker fenced writes when it picked the change up; its step waits for the lock.
+    let put = submit_request(&engine, region_id, put_request(rows.clone())).await;
+    put.await.unwrap().unwrap_err();
+    drop(role_change);
+    assert!(leader_lease(&engine, region_id, Instant::now()));
+    drop(manifest_guard);
+    // The step holds the region until it ends.
+    object_store_wal_test::wait_until(|| Arc::strong_count(&region) <= references).await;
+    assert_eq!(WRITABLE, region.state());
+    put_rows(&engine, region_id, rows).await;
+}
+
+/// The step asks whether its caller gave up only while it holds the manifest lock.
+#[tokio::test]
+async fn test_abandoned_downgrade_is_checked_under_the_manifest_lock() {
+    let (_env, _engine, region, _) = leader("abandoned-downgrade-checked").await;
+    let mut under_lock = None;
+    let abandoned = || {
+        under_lock = Some(region.manifest_ctx.manifest_manager.try_read().is_err());
+        true
+    };
+    let state = SettableRegionRoleState::Follower;
+    let applied = region
+        .set_role_state_gracefully(state, async {}, abandoned)
+        .await;
+    assert!(!applied.unwrap());
+    assert_eq!((Some(true), WRITABLE), (under_lock, region.state()));
+}
+
+/// A change to Leader is applied even if nobody waits for its reply.
+#[tokio::test]
+async fn test_abandoned_change_to_leader_is_applied() {
+    let (_env, engine, region, _) = leader("abandoned-leader").await;
+    let (region_id, staging) = (region.region_id, SettableRegionRoleState::StagingLeader);
+    engine
+        .set_region_role_state_gracefully(region_id, staging)
+        .await
+        .unwrap();
+    submit_abandoned(&engine, region_id, SettableRegionRoleState::Leader).await;
+    wait_for_state(&region, WRITABLE).await;
 }
