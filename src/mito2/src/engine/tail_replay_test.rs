@@ -3203,8 +3203,9 @@ impl TestRegion {
         self.publish_edit(self.region_id, edit).await;
     }
 
-    /// Publishes `edit` as the next manifest version of `region_id` in the table of the region,
-    /// as another writer does, without the region installing it.
+    /// Publishes `edit` as the version after the one `region_id` installed, in the table of the
+    /// region, as another writer does, without the region installing it. The storage must hold
+    /// no later version, or the edit overwrites it.
     async fn publish_edit(&self, region_id: RegionId, edit: RegionEdit) {
         let mito_region = self.engine.get_region(region_id).unwrap();
         let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit));
@@ -3426,12 +3427,15 @@ async fn test_catchup_of_region_with_rows_in_memtable(
 }
 
 /// A Follower that still holds the rows it wrote as a leader after another node took the region
-/// over, recorded those rows as this node's tail and flushed its own entries past them, as a
-/// missed close leaves it, is reopened from the latest manifest, whose replay start for this node
-/// is then past the Follower's last entry, and handed back. Its own tail replays the rows, so
-/// every row is read once.
+/// over and flushed its own entries past them, as a missed close leaves it, is reopened from the
+/// latest manifest, whose replay start for this node is then past the Follower's last entry, and
+/// handed back. If that node recorded the rows as this node's tail, the tail replays them, so
+/// every row is read once; otherwise they are dropped, as a restart of this node would skip them.
+#[rstest]
+#[case::own_tail(true)]
+#[case::flushed_only(false)]
 #[tokio::test]
-async fn test_handover_reopens_follower_whose_rows_manifest_covers() {
+async fn test_handover_reopens_follower_whose_rows_manifest_covers(#[case] own_tail_kept: bool) {
     let region = TestRegion::new("handover-covered-rows", true, None).await;
     let mito_region = region.engine.get_region(region.region_id).unwrap();
     region
@@ -3439,10 +3443,14 @@ async fn test_handover_reopens_follower_whose_rows_manifest_covers() {
         .set_region_role(region.region_id, RegionRole::Follower)
         .unwrap();
     let flushed = region.entries[1] + 1;
-    let tail = own_tail(0, region.entries[1], UptoKind::Listed);
+    let tails = if own_tail_kept {
+        vec![own_tail(0, region.entries[1], UptoKind::Listed)]
+    } else {
+        vec![]
+    };
     let edit = RegionEdit {
         flushed_entry_id: Some(flushed),
-        ..pending_tails_edit(vec![tail])
+        ..pending_tails_edit(tails)
     };
     region.publish_edit(region.region_id, edit).await;
     let last = region.write_remote_rows_above(flushed).await;
@@ -3455,7 +3463,11 @@ async fn test_handover_reopens_follower_whose_rows_manifest_covers() {
     assert!(is_replaced(&region.engine, &mito_region));
     region.promote_with_lease();
     region.wait_until_replayed().await;
-    region.assert_reads_handed_over_rows().await;
+    if own_tail_kept {
+        region.assert_reads_handed_over_rows().await;
+    } else {
+        assert_eq!(3, count_rows(&region.engine, region.region_id).await);
+    }
 }
 
 /// A handover of a Follower whose rows the latest manifest covers is refused while a flush of
@@ -3489,6 +3501,7 @@ async fn test_handover_refused_while_flush_runs() {
 
     assert_eq!(StatusCode::RegionBusy, error.status_code(), "{error:?}");
     assert!(!is_replaced(&region.engine, &mito_region));
+    assert_eq!(6, count_rows(&region.engine, region_id).await);
     region.listener.park_flush.release();
     // The Follower cannot commit the flush.
     flush.await.unwrap().unwrap_err();
@@ -3541,6 +3554,8 @@ async fn test_handover_preloads_caches_of_kept_reopen_only() {
         FileType::Puffin(file.index_version),
     );
     let file_cache = engine.cache_manager().write_cache().unwrap().file_cache();
+    // The cache recovers its files before it runs queued tasks, so none comes back after this.
+    wait_for_queued_cache_tasks(engine, &old).await;
     file_cache.remove(key).await;
     let last = region
         .write_remote_rows_after(region_id, 6, 9, Some(current.last_entry_id))

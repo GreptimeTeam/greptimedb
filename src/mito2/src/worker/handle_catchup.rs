@@ -726,7 +726,11 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             .await?;
         // Only a reopen without rows gets here at another version: with rows, reopen_region
         // refuses a version mismatch before it registers the reopened instance.
-        if reopened.manifest_ctx.manifest_version().await != version {
+        let reopened_version = reopened.manifest_ctx.manifest_version().await;
+        if reopened_version != version {
+            warn!(
+                "Region {region_id} reopened at manifest version {reopened_version}, not the version {version} its takeover began from, refusing to take it over"
+            );
             // The reopened instance began its own catchup.
             reopened.manifest_ctx.end_catchup();
             return error::RegionBusySnafu { region_id }.fail();
