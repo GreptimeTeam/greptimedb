@@ -943,8 +943,8 @@ async fn test_metadata_aggr_falls_back_after_legacy_checkpoint_rewrite() {
         let file = manifest.files.values().next().unwrap().as_ref().clone();
         assert!(file.dedup_marker_trusted);
         assert!(
-            file.row_sequence_provenance.is_some(),
-            "the flush stamped a uniform sequence, so the file states its bound"
+            file.row_sequence_provenance.is_none(),
+            "an ordinary flush that stamps a uniform sequence has no Original proof"
         );
         let legacy: LegacyManifest =
             serde_json::from_value(serde_json::to_value(manifest.as_ref()).unwrap()).unwrap();
