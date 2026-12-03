@@ -1910,8 +1910,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             region_role_state,
             SettableRegionRoleState::Follower | SettableRegionRoleState::DowngradingLeader
         );
-        // A downgrade whose caller gave up is dropped before it fences writes, here or under the
-        // manifest lock below: the migration may have rolled back since.
+        // A downgrade whose caller gave up is dropped here, before it fences writes, or under the
+        // manifest lock, keeping the fence set here; the migration may have rolled back since.
         if downgrade && sender.is_closed() {
             info!("Region {region_id} drops a change to {region_role_state:?} nobody waits for");
             return;
