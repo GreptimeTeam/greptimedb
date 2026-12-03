@@ -520,7 +520,6 @@ mod tests {
     async fn test_json_skipping_build_and_prune_both_formats() {
         use crate::read::{Batch, BatchColumn};
         use common_function::scalars::json::json_get::JsonGetWithType;
-        use common_function::scalars::udf::create_udf;
         use datafusion_common::ScalarValue;
         use datafusion_expr::expr::ScalarFunction;
         use datatypes::arrow::array::{ArrayRef, Int64Array, StructArray};
@@ -621,7 +620,7 @@ mod tests {
             writer.finish().await.unwrap();
             let json_expr = |path: &str, ty| {
                 Expr::ScalarFunction(ScalarFunction::new_udf(
-                    Arc::new(create_udf(Arc::new(JsonGetWithType::default()))),
+                    JsonGetWithType::udf(),
                     vec![col("field_u64"), lit(path), Expr::Literal(ty, None)],
                 ))
             };
