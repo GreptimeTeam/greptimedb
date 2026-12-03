@@ -90,12 +90,12 @@ impl DatanodeRpcStats {
 
     /// The cluster-wide number of TCP `DoGet` calls with a pending response or live response body.
     pub fn active(&self) -> usize {
-        self.active.lock().unwrap().current
+        self.active.lock().unwrap().current()
     }
 
     /// The cluster-wide peak number of concurrently active TCP `DoGet` calls since the last reset.
     pub fn peak_active(&self) -> usize {
-        self.active.lock().unwrap().peak
+        self.active.lock().unwrap().peak()
     }
 
     /// Reset the peak to the number of currently active calls.

@@ -22,6 +22,7 @@ use std::env;
 use std::future::Future;
 use std::net::TcpListener;
 use std::ops::RangeInclusive;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -80,8 +81,11 @@ use crate::test_util::{
 
 /// Awaits the metadata service, starts each datanode with `start_node`, then passes
 /// the service and nodes to `connect`.
+///
+/// `metadata` is boxed: the metasrv startup future is large enough to overflow the default
+/// 2 MiB test stack when it shares a frame with the datanode and frontend startup.
 pub async fn start_cluster<M, O, N, C, NodeFuture, ClusterFuture>(
-    metadata: impl Future<Output = M>,
+    metadata: Pin<Box<impl Future<Output = M>>>,
     options: impl IntoIterator<Item = O>,
     mut start_node: impl FnMut(&M, O) -> NodeFuture,
     connect: impl FnOnce(M, Vec<N>) -> ClusterFuture,
@@ -449,9 +453,6 @@ impl GreptimeDbClusterBuilder {
         test_util::prepare_another_catalog_and_schema_with_kv_backend(self.kv_backend.clone())
             .await;
 
-        // `start_cluster` keeps its `metadata` argument in storage that does not overlap the
-        // datanode and frontend startup states. Boxing keeps the ~14 KiB metasrv future off the
-        // test stack, which otherwise overflows the default 2 MiB test thread in debug builds.
         let metadata = Box::pin(meta_srv::mocks::mock_with_plugins(
             opt,
             self.kv_backend.clone(),

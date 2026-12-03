@@ -52,7 +52,8 @@ pub async fn migrate_region(
         .to_string()
 }
 
-/// Waits for the migration procedure to finish after the route is published.
+/// Polls `admin procedure_state` until the migration procedure reaches `Done`, and panics
+/// with the last observed state on timeout.
 pub async fn wait_for_migration(instance: &Arc<Instance>, pid: &str, timeout: Duration) {
     let mut state = String::new();
     tokio::time::timeout(timeout, async {
