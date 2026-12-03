@@ -800,6 +800,23 @@ mod test {
                 .await
                 .unwrap();
             assert_metric_alter_response(&batch_response);
+
+            let sync_columns = mito
+                .get_metadata(to_data_region_id(physical))
+                .await
+                .unwrap()
+                .column_metadatas
+                .clone();
+            let sync_request = RegionAlterRequest {
+                kind: AlterKind::SyncColumns {
+                    column_metadatas: sync_columns,
+                },
+            };
+            let sync_response = engine
+                .handle_request(physical, RegionRequest::Alter(sync_request))
+                .await
+                .unwrap();
+            assert_metric_alter_response(&sync_response);
         }
     }
 }
