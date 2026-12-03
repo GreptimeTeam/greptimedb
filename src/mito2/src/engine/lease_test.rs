@@ -50,7 +50,7 @@ use crate::engine::listener::{
     CountingStallListener, EventListener, EventListenerRef, FlushCancellationListener,
     WriteWalListener,
 };
-use crate::engine::object_store_wal_test::wait_until;
+use crate::engine::object_store_wal_test::{CANDIDATE_LEASE_ID, wait_until};
 use crate::engine::open_test::open_region_with_backfilled_partition_expr;
 use crate::engine::pending_tail_test::add_field;
 use crate::engine::staging_test::{
@@ -344,6 +344,7 @@ async fn test_upgraded_region_writes_before_leader_grant() {
 
     let request = RegionCatchupRequest {
         set_writable: true,
+        candidate_lease_id: Some(CANDIDATE_LEASE_ID),
         ..Default::default()
     };
     engine
@@ -562,6 +563,7 @@ async fn catchup_region(
 ) -> Result<RegionResponse, BoxedError> {
     let request = RegionCatchupRequest {
         set_writable: true,
+        candidate_lease_id: Some(CANDIDATE_LEASE_ID),
         ..Default::default()
     };
     engine

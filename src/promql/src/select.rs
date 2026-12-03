@@ -115,10 +115,7 @@ pub fn topk_at(
                 let Some(row) = series[member].time.row_of(point) else {
                     continue;
                 };
-                if let SampleRef::Float(value) = cursors[slot]
-                    .at(row)
-                    .expect("the axis and the fields are aligned")
-                {
+                if let SampleRef::Float(value) = cursors[slot].at(row) {
                     candidates.push((member, row, value));
                 }
             }
@@ -223,12 +220,7 @@ pub fn limitk(
                 let Some(row) = series[member].time.row_of(point) else {
                     continue;
                 };
-                if !matches!(
-                    cursors[slot]
-                        .at(row)
-                        .expect("the axis and the fields are aligned"),
-                    SampleRef::Missing
-                ) {
+                if !matches!(cursors[slot].at(row), SampleRef::Missing) {
                     selected[member].push((point, row));
                     taken += 1;
                 }
@@ -246,7 +238,7 @@ pub fn limitk(
         builder.begin_series();
         let mut cursor = series[index].fields.as_slice()[0].cursor();
         for &(point, row) in points {
-            let sample = cursor.at(row).expect("the axis and the fields are aligned");
+            let sample = cursor.at(row);
             builder.push_refs(point, &[sample])?;
         }
         result.extend(builder.finish(series[index].metric.clone())?);
@@ -286,11 +278,7 @@ pub fn limit_ratio(ratio: f64, schema: &SeriesSchema, series: &[Series]) -> Resu
         for (point, index) in item.time.positions() {
             row.clear();
             for cursor in &mut cursors {
-                row.push(
-                    cursor
-                        .at(index)
-                        .expect("the axis and the fields are aligned"),
-                );
+                row.push(cursor.at(index));
             }
             builder.push_refs(point, &row)?;
         }
@@ -340,7 +328,7 @@ pub fn scalar(schema: &SeriesSchema, series: &[Series]) -> Result<Series> {
     for item in series {
         let mut field = item.fields.as_slice()[0].cursor();
         for (point, row) in item.time.positions() {
-            match field.at(row).expect("the axis and the fields are aligned") {
+            match field.at(row) {
                 SampleRef::Float(value) => {
                     let count = &mut counts[point];
                     values[point] = if *count == 0 { value } else { GO_NAN };
@@ -377,10 +365,7 @@ pub fn absent(
         for (field, samples) in item.fields.iter().enumerate() {
             let mut cursor = samples.cursor();
             for (point, row) in item.time.positions() {
-                if !matches!(
-                    cursor.at(row).expect("the axis and the fields are aligned"),
-                    SampleRef::Missing
-                ) {
+                if !matches!(cursor.at(row), SampleRef::Missing) {
                     present[point * fields + field] = true;
                 }
             }
@@ -536,7 +521,7 @@ fn float_samples(schema: &SeriesSchema, series: Series) -> Result<Option<Series>
     let mut builder = GridSeriesBuilder::try_new(Arc::new(schema.clone()))?;
     let mut cursor = field.cursor();
     for (point, row) in series.time.positions() {
-        let value = match cursor.at(row).expect("the axis and the fields are aligned") {
+        let value = match cursor.at(row) {
             SampleRef::Float(value) => Some(value),
             SampleRef::Missing | SampleRef::Histogram(_) => None,
         };
@@ -754,7 +739,7 @@ fn into_value(sample: SampleRef<'_>) -> Result<Option<f64>> {
 
 /// The value a forward cursor reads at compact `row`; the rows asked for only increase.
 fn cursor_value(cursor: &mut RowCursor<'_>, row: usize) -> Result<Option<f64>> {
-    into_value(cursor.at(row).expect("the axis and the fields are aligned"))
+    into_value(cursor.at(row))
 }
 
 /// Per-thread counts of label lists built and candidates compared, so tests can bound `topk`'s work.

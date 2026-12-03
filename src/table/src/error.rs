@@ -121,9 +121,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Failed to operate table"))]
-    TableOperation { source: BoxedError },
-
     #[snafu(display("Unsupported operation: {}", operation))]
     Unsupported { operation: String },
 
@@ -218,13 +215,6 @@ pub enum Error {
         #[snafu(implicit)]
         location: Location,
     },
-
-    #[snafu(display("Sql common error"))]
-    SqlCommon {
-        source: common_sql::error::Error,
-        #[snafu(implicit)]
-        location: Location,
-    },
 }
 
 impl ErrorExt for Error {
@@ -241,11 +231,9 @@ impl ErrorExt for Error {
             Error::CastDefaultValue { source, .. } => source.status_code(),
             Error::TablesRecordBatch { .. } => StatusCode::Unexpected,
             Error::ColumnExists { .. } => StatusCode::TableColumnExists,
-            Error::SqlCommon { source, .. } => source.status_code(),
             Error::SchemaBuild { source, .. } | Error::SetFulltextOptions { source, .. } => {
                 source.status_code()
             }
-            Error::TableOperation { source } => source.status_code(),
             Error::InvalidColumnOption { .. } => StatusCode::InvalidArguments,
             Error::ColumnNotExists { .. } => StatusCode::TableColumnNotFound,
             Error::Unsupported { .. } => StatusCode::Unsupported,

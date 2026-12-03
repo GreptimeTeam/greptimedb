@@ -562,6 +562,13 @@ impl RegionEngine for MetricEngine {
         Some(metadata && data)
     }
 
+    fn has_skip_wal_writes(&self, region_id: RegionId) -> bool {
+        let mito = &self.inner.mito;
+        self.inner.is_physical_region(region_id)
+            && (mito.has_skip_wal_writes(utils::to_metadata_region_id(region_id))
+                || mito.has_skip_wal_writes(utils::to_data_region_id(region_id)))
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -1253,6 +1260,7 @@ mod test {
         }
         let catchup = RegionCatchupRequest {
             set_writable: true,
+            candidate_lease_id: Some(7),
             ..Default::default()
         };
         engine
@@ -1336,6 +1344,7 @@ mod test {
         // The data region's catchup sets its deadline to the node lease's.
         let catchup = RegionCatchupRequest {
             set_writable: true,
+            candidate_lease_id: Some(7),
             ..Default::default()
         };
         mito.handle_request(data_region_id, RegionRequest::Catchup(catchup))
@@ -1627,6 +1636,7 @@ mod test {
                     *region_id,
                     RegionCatchupRequest {
                         set_writable: true,
+                        candidate_lease_id: Some(7),
                         ..Default::default()
                     },
                 )

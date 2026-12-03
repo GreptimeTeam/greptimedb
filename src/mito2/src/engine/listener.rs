@@ -458,10 +458,16 @@ impl EventListener for NotifyRegionChangeResultListener {
 
 #[derive(Default)]
 pub struct NotifyEnterStagingResultListener {
+    begin: Notify,
     notify: Notify,
 }
 
 impl NotifyEnterStagingResultListener {
+    /// Waits until an enter staging result is held back.
+    pub async fn wait_begin(&self) {
+        self.begin.notified().await;
+    }
+
     /// Continue to sending enter staging result.
     pub fn wake_notify(&self) {
         self.notify.notify_one();
@@ -475,6 +481,7 @@ impl EventListener for NotifyEnterStagingResultListener {
             "Wait on notify to start notify enter staging result for region {}",
             region_id
         );
+        self.begin.notify_one();
         self.notify.notified().await;
         info!(
             "Continue to sending enter staging result for region {}",

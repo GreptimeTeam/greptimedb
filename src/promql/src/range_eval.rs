@@ -1597,7 +1597,7 @@ impl RowEvaluator<'_> {
 }
 
 /// Whether `metric` is marked as OTLP delta temporality.
-fn is_delta_temporality(metric: &SeriesLabels) -> bool {
+pub(crate) fn is_delta_temporality(metric: &SeriesLabels) -> bool {
     metric.tags().iter().any(|label| {
         &*label.name == OTLP_AGGREGATION_TEMPORALITY_LABEL
             && &*label.value == GREPTIME_TEMPORALITY_DELTA

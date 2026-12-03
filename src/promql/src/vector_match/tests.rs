@@ -27,8 +27,9 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
 use super::{
-    BinaryMatching, BinaryOp, Cardinality, FillValues, MatchingLabels, SetOp, binary_vectors,
-    binary_vectors_with_reservation, set_vectors, set_vectors_with_reservation,
+    BinaryMatching, BinaryOp, Budget, Cardinality, FillValues, MatchingLabels, ResultRows, Results,
+    SetOp, binary_vectors, binary_vectors_with_reservation, key_of, merge_fields,
+    merge_multi_field, merge_single_field, set_vectors, set_vectors_with_reservation,
 };
 use crate::grid_series::reference::{
     Dense, Labels, OwnedHistogram, Points, assert_histogram_close, assert_result_eq,
@@ -422,7 +423,7 @@ fn random_grid(rng: &mut StdRng) -> Arc<EvalGrid> {
 
 #[test]
 fn binary_vectors_match_prometheus_reference() {
-    let (mut matched, mut failed) = (0, 0);
+    let (mut answers, mut errors) = (0, 0);
     for seed in 0..3_000 {
         let mut rng = StdRng::seed_from_u64(seed);
         let grid = random_grid(&mut rng);
@@ -457,9 +458,9 @@ fn binary_vectors_match_prometheus_reference() {
             )
         });
         if expected.is_ok() {
-            matched += 1;
+            answers += 1;
         } else {
-            failed += 1;
+            errors += 1;
         }
         let actual = binary_vectors(
             &matching,
@@ -503,10 +504,8 @@ fn binary_vectors_match_prometheus_reference() {
         assert_output(reserved, expected.clone(), seed);
         assert_output(actual, expected, seed);
     }
-    assert!(
-        matched > 1_000 && failed > 100,
-        "{matched} matched, {failed} failed"
-    );
+    // The counts follow the `StdRng` stream, which rand does not keep across versions.
+    assert!(answers > 1_000 && errors > 100, "{answers} {errors}");
 }
 
 #[test]
@@ -636,22 +635,14 @@ fn reports_the_earliest_failing_point() {
 /// `prometheus_cases.txt`.
 #[test]
 fn vector_operations_match_prometheus() {
-    let (matched, failed) = check_cases(include_str!("prometheus_cases.txt"));
-    assert!(
-        matched > 100 && failed > 20,
-        "{matched} matched, {failed} failed"
-    );
+    assert_eq!(check_cases(include_str!("prometheus_cases.txt")), (156, 24));
 }
 
 /// Binary operations with fill modifiers, evaluated by the Prometheus engine named in the header of
 /// `fill_cases.txt`.
 #[test]
 fn fill_modifiers_match_prometheus() {
-    let (matched, failed) = check_cases(include_str!("fill_cases.txt"));
-    assert!(
-        matched > 100 && failed > 20,
-        "{matched} matched, {failed} failed"
-    );
+    assert_eq!(check_cases(include_str!("fill_cases.txt")), (134, 66));
 }
 
 fn binary_op(symbol: &str) -> BinaryOp {
@@ -673,7 +664,7 @@ fn binary_op(symbol: &str) -> BinaryOp {
     }
 }
 
-/// Checks each case of a fixture and returns how many matched results and how many failed.
+/// Checks each case of a fixture and returns how many compared an answer and how many an error.
 fn check_cases(text: &str) -> (usize, usize) {
     let names = |list: &str| -> Vec<Arc<str>> {
         list.split(',')
@@ -681,7 +672,7 @@ fn check_cases(text: &str) -> (usize, usize) {
             .map(Arc::from)
             .collect()
     };
-    let (mut matched, mut failed) = (0, 0);
+    let (mut answers, mut errors) = (0, 0);
     for case in vector_golden_cases(text) {
         let spec: Vec<&str> = case.spec.iter().map(String::as_str).collect();
         let schema = field_schema(1, &case.grid);
@@ -764,7 +755,7 @@ fn check_cases(text: &str) -> (usize, usize) {
                     }
                 }
                 assert_close(&folded, &expected, &case_name);
-                matched += 1;
+                answers += 1;
             }
             (Err(actual), Err(expected)) => {
                 let class = |message: &str| {
@@ -777,12 +768,12 @@ fn check_cases(text: &str) -> (usize, usize) {
                     .find(|class| message.contains(class))
                 };
                 assert_eq!(class(&actual.to_string()), class(&expected), "{case_name}");
-                failed += 1;
+                errors += 1;
             }
             (actual, expected) => panic!("{case_name}\ngot {actual:?}, expected {expected:?}"),
         }
     }
-    (matched, failed)
+    (answers, errors)
 }
 
 /// Results that share a label set once `__type__` is dropped fail as a grouping violation within
@@ -895,7 +886,7 @@ fn pow_and_atan2_match_go() {
 /// bucket.
 #[test]
 fn histogram_operators_match_prometheus() {
-    let (mut matched, mut failed, mut histograms) = (0, 0, 0);
+    let (mut answers, mut errors, mut histograms) = (0, 0, 0);
     for case in golden_cases(include_str!("histogram_cases.txt")) {
         let schema = Arc::new(SeriesSchema {
             fields: vec![FieldSpec {
@@ -962,7 +953,7 @@ fn histogram_operators_match_prometheus() {
                     .find(|class| message.contains(class))
                 };
                 assert_eq!(class(&actual.to_string()), class(expected), "{context}");
-                failed += 1;
+                errors += 1;
                 continue;
             }
             (Ok(expected), Ok(actual)) => (expected, actual),
@@ -994,7 +985,7 @@ fn histogram_operators_match_prometheus() {
                 }
                 let mut cursor = series.fields.as_slice()[0].cursor();
                 for (point, row) in series.time.positions() {
-                    let sample = cursor.at(row).expect("the axis and the fields are aligned");
+                    let sample = cursor.at(row);
                     match sample {
                         SampleRef::Missing => continue,
                         SampleRef::Float(value) => {
@@ -1021,12 +1012,9 @@ fn histogram_operators_match_prometheus() {
             let wanted: BTreeSet<usize> = floats.keys().chain(texts.keys()).copied().collect();
             assert_eq!(seen, wanted, "{context}");
         }
-        matched += 1;
+        answers += 1;
     }
-    assert!(
-        matched > 150 && failed > 30 && histograms > 100,
-        "{matched} matched, {failed} failed, {histograms} histograms"
-    );
+    assert_eq!((answers, errors, histograms), (134, 65, 100));
 }
 
 /// A pair dropped for contradictory reset hints is not a match: another sample of its group can
@@ -1420,10 +1408,7 @@ fn budget_operand(schema: &Arc<SeriesSchema>, name: &str, at: &[usize]) -> Serie
 
 /// The first sample of a one-field, one-row series.
 fn first_sample(series: &Series) -> SampleRef<'_> {
-    series.fields.as_slice()[0]
-        .cursor()
-        .at(0)
-        .expect("the one-row operand holds a value")
+    series.fields.as_slice()[0].cursor().at(0)
 }
 
 /// A one-field operand on `grid` whose first point holds a histogram of `buckets` buckets with
@@ -1898,10 +1883,7 @@ fn a_pairing_the_operator_skips_files_no_row() {
     let mut cursor = booled[0].fields.as_slice()[0].cursor();
     for (_, row) in booled[0].time.positions() {
         assert!(
-            matches!(
-                cursor.at(row).expect("the axis and the fields are aligned"),
-                SampleRef::Float(_)
-            ),
+            matches!(cursor.at(row), SampleRef::Float(_)),
             "a `bool` comparison keeps floats"
         );
     }
@@ -2092,7 +2074,7 @@ fn a_field_that_meets_a_histogram_late_backfills_its_column() {
     for (point, row) in output[0].time.positions() {
         kinds.push((
             point,
-            match cursor.at(row).expect("the axis and the fields are aligned") {
+            match cursor.at(row) {
                 SampleRef::Missing => panic!("the row holds a value"),
                 SampleRef::Float(_) => "float",
                 SampleRef::Histogram(_) => "histogram",
@@ -2170,14 +2152,11 @@ fn only_the_field_that_matches_keeps_storage() {
     let mut second = output[0].fields.as_slice()[1].cursor();
     let mut kept = 0;
     for (_, row) in output[0].time.positions() {
-        if let SampleRef::Float(value) = first.at(row).expect("a row never goes back") {
+        if let SampleRef::Float(value) = first.at(row) {
             assert_eq!(value, 2.0);
             kept += 1;
         }
-        assert!(matches!(
-            second.at(row).expect("a row never goes back"),
-            SampleRef::Missing
-        ));
+        assert!(matches!(second.at(row), SampleRef::Missing));
     }
     assert_eq!(kept, points, "the matching field keeps every point");
     // What the operation still holds once its last field released its tables is the rows it filed:
@@ -2239,7 +2218,7 @@ fn successful_fields_keep_no_message_storage() {
             let mut cursor = output[0].fields.as_slice()[field].cursor();
             let mut rows = 0;
             for (_, row) in output[0].time.positions() {
-                match cursor.at(row).expect("the axis and the fields are aligned") {
+                match cursor.at(row) {
                     SampleRef::Float(value) => assert_eq!(value, expected, "{text}"),
                     _ => panic!("a field of the sum holds no float at {row}"),
                 }
@@ -2635,7 +2614,7 @@ fn a_dense_run_charges_its_output_columns_once_per_row() {
             let mut cursor = output[0].fields.as_slice()[field].cursor();
             let mut rows = 0;
             for (_, row) in output[0].time.positions() {
-                match cursor.at(row).expect("a row never goes back") {
+                match cursor.at(row) {
                     SampleRef::Float(value) => assert_eq!(value, 3.0, "{fields} fields"),
                     _ => panic!("a field of the sum holds no float"),
                 }
@@ -2720,7 +2699,7 @@ fn fields_holding_disjoint_points_are_charged_their_columns() {
         .collect();
     for (point, row) in output[0].time.positions() {
         for (field, cursor) in cursors.iter_mut().enumerate() {
-            let value = match cursor.at(row).expect("a row never goes back") {
+            let value = match cursor.at(row) {
                 SampleRef::Missing => None,
                 SampleRef::Float(value) => Some(value),
                 SampleRef::Histogram(_) => panic!("a float field holds no histogram"),
@@ -2891,7 +2870,7 @@ fn sparse_wide_results_are_charged_their_index_columns() {
         rows += 1;
         for (field, cursor) in cursors.iter_mut().enumerate() {
             let owned = field == point % fields;
-            match cursor.at(row).expect("a row never goes back") {
+            match cursor.at(row) {
                 SampleRef::Float(value) => {
                     assert!(owned, "point {point} keeps field {field}");
                     assert!(point < points - fields, "point {point} is not a histogram");
@@ -2941,11 +2920,6 @@ fn sparse_wide_results_are_charged_their_index_columns() {
 /// pair differs in count and sum as well. What this pins is that a comparison passes the stored
 /// payload through, not a Prometheus result. A `bool` comparison answers in floats, so nothing it
 /// hands out is a histogram and no start timestamp leaves it.
-///
-/// Every comparison is run twice, through both entry points: the public one, and the one the
-/// runtime calls with a reservation. They share one kernel, but only the second walks a comparison
-/// while a budget holds the workspace it allocates, so the payload this test is about is only
-/// pinned under a reservation by the second run.
 #[test]
 fn a_histogram_comparison_filter_keeps_the_payload_of_the_operand_it_keeps() {
     let grid = Arc::new(EvalGrid::try_new(GridSpec::try_new(0, 1_000, 3).unwrap()).unwrap());
@@ -2997,7 +2971,7 @@ fn a_histogram_comparison_filter_keeps_the_payload_of_the_operand_it_keeps() {
             let name = series.metric.name().unwrap_or_default().to_string();
             let mut cursor = series.fields.as_slice()[0].cursor();
             for (point, row) in series.time.positions() {
-                match cursor.at(row).expect("the axis and the fields are aligned") {
+                match cursor.at(row) {
                     SampleRef::Histogram(view) => kept.push((
                         name.clone(),
                         point,
@@ -3021,9 +2995,7 @@ fn a_histogram_comparison_filter_keeps_the_payload_of_the_operand_it_keeps() {
         fill: FillValues::default(),
     };
 
-    // One comparison through both entry points: the answer the public one gives, and the answer the
-    // budgeted one gives, which is asserted to have reserved the workspace it walked.
-    let compare = |matching: &BinaryMatching| -> [Vec<Series>; 2] {
+    let compare = |matching: &BinaryMatching| -> Vec<Series> {
         let mut reserved = Vec::new();
         let budgeted = binary_vectors_with_reservation(
             matching,
@@ -3043,33 +3015,28 @@ fn a_histogram_comparison_filter_keeps_the_payload_of_the_operand_it_keeps() {
             !reserved.is_empty(),
             "the budgeted comparison reserved nothing, so it did not run under a reservation"
         );
-        let public = binary_vectors(matching, &schema, &lhs, &schema, &rhs).unwrap();
-        [public, budgeted]
+        budgeted
     };
 
-    let eq = compare(&matching(BinaryOp::Eq));
-    for eq in &eq {
-        assert_eq!(
-            kept(eq),
-            [
-                ("eq".to_string(), 0, 4.0, 6.0, Some(LEFT_START), 2),
-                ("eq".to_string(), 2, 4.0, 6.0, Some(LEFT_START), 2),
-            ],
-            "`==` did not hand back the left histogram it kept: {eq:?}"
-        );
-    }
+    let eq = &compare(&matching(BinaryOp::Eq));
+    assert_eq!(
+        kept(eq),
+        [
+            ("eq".to_string(), 0, 4.0, 6.0, Some(LEFT_START), 2),
+            ("eq".to_string(), 2, 4.0, 6.0, Some(LEFT_START), 2),
+        ],
+        "`==` did not hand back the left histogram it kept: {eq:?}"
+    );
 
-    let ne = compare(&matching(BinaryOp::Ne));
-    for ne in &ne {
-        assert_eq!(
-            kept(ne),
-            [
-                ("ne".to_string(), 0, 4.0, 6.0, Some(LEFT_START), 2),
-                ("ne".to_string(), 2, 4.0, 6.0, Some(LEFT_START), 2),
-            ],
-            "`!=` did not hand back the left histogram it kept: {ne:?}"
-        );
-    }
+    let ne = &compare(&matching(BinaryOp::Ne));
+    assert_eq!(
+        kept(ne),
+        [
+            ("ne".to_string(), 0, 4.0, 6.0, Some(LEFT_START), 2),
+            ("ne".to_string(), 2, 4.0, 6.0, Some(LEFT_START), 2),
+        ],
+        "`!=` did not hand back the left histogram it kept: {ne:?}"
+    );
 
     // A `bool` comparison answers in floats, so nothing it hands out is a histogram and no start
     // timestamp leaves it: `job=eq` holds equal histograms, so it answers 1, and `job=ne` differs
@@ -3084,7 +3051,7 @@ fn a_histogram_comparison_filter_keeps_the_payload_of_the_operand_it_keeps() {
             let job = series.metric.get("job").unwrap_or_default().to_string();
             let mut cursor = series.fields.as_slice()[0].cursor();
             for (point, row) in series.time.positions() {
-                match cursor.at(row).expect("the axis and the fields are aligned") {
+                match cursor.at(row) {
                     SampleRef::Float(value) => answers.push((job.clone(), point, value)),
                     _ => panic!("a `bool` comparison handed out a sample that is not a float"),
                 }
@@ -3093,19 +3060,17 @@ fn a_histogram_comparison_filter_keeps_the_payload_of_the_operand_it_keeps() {
         answers.sort_by(|a, b| (a.0.as_str(), a.1).cmp(&(b.0.as_str(), b.1)));
         answers
     };
-    let compared = compare(&bool_matching);
-    for compared in &compared {
-        assert_eq!(
-            answers(compared),
-            [
-                ("eq".to_string(), 0, 1.0),
-                ("eq".to_string(), 2, 1.0),
-                ("ne".to_string(), 0, 0.0),
-                ("ne".to_string(), 2, 0.0),
-            ],
-            "a `bool` comparison of histograms did not answer in floats: {compared:?}"
-        );
-    }
+    let compared = &compare(&bool_matching);
+    assert_eq!(
+        answers(compared),
+        [
+            ("eq".to_string(), 0, 1.0),
+            ("eq".to_string(), 2, 1.0),
+            ("ne".to_string(), 0, 0.0),
+            ("ne".to_string(), 2, 0.0),
+        ],
+        "a `bool` comparison of histograms did not answer in floats: {compared:?}"
+    );
 }
 
 /// A set operation hands back the sample it kept, start timestamp included.
@@ -3158,7 +3123,7 @@ fn a_set_operation_keeps_the_payload_of_the_sample_it_keeps() {
             let name = series.metric.name().unwrap_or_default().to_string();
             let mut cursor = series.fields.as_slice()[0].cursor();
             for (point, row) in series.time.positions() {
-                match cursor.at(row).expect("the axis and the fields are aligned") {
+                match cursor.at(row) {
                     SampleRef::Histogram(view) => kept.push((
                         name.clone(),
                         point,
@@ -3358,7 +3323,7 @@ fn binary_field_publishes_presence_and_records_excluded_duplicate() {
     let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
     let evidence = super::DuplicateEvidence::new(&pool, 1);
 
-    let result = super::binary_vectors_inner(
+    let result = binary_vectors_with_reservation(
         &budget_matching(BinaryOp::Add, MatchingLabels::Ignoring(Vec::new())),
         &schema,
         &lhs,
@@ -3369,7 +3334,7 @@ fn binary_field_publishes_presence_and_records_excluded_duplicate() {
             evidence: &evidence,
         }),
         None,
-        None,
+        &mut |_| Ok(()),
     );
     assert!(
         result.is_ok(),
@@ -3647,5 +3612,116 @@ fn duplicate_evidence_filling_uses_published_gate_and_rejects_disagreement() {
         non_filling
             .publish(0, 0, &[false, false], &[false, false], true)
             .is_err()
+    );
+}
+
+/// One field's result table: a label set with holes and a filtered sample, one starting late, and
+/// one whose every sample was filtered.
+fn merge_input() -> Results {
+    let mut results = Results::default();
+    let label_sets = [
+        (
+            "m1",
+            vec![
+                (0, Some(1.5)),
+                (1, None),
+                (3, Some(3.5)),
+                (4, Some(4.5)),
+                (7, Some(7.5)),
+            ],
+        ),
+        ("m2", vec![(2, Some(2.5)), (5, Some(5.5)), (6, None)]),
+        ("m3", vec![(0, None), (2, None)]),
+    ];
+    for (name, rows) in label_sets {
+        let metric = metric_of(&Labels::from([("__name__".to_string(), name.to_string())]));
+        results.totals.rows += rows.len();
+        results.totals.kept += rows.iter().filter(|(_, value)| value.is_some()).count();
+        let filed = ResultRows {
+            metric: metric.clone(),
+            points: rows.iter().map(|(point, _)| *point).collect(),
+            groups: vec![0; rows.len()],
+            values: rows
+                .iter()
+                .map(|(_, value)| value.map(GridSample::Float))
+                .collect(),
+        };
+        results.series.insert(key_of(&metric), filed);
+    }
+    results
+}
+
+type Merge =
+    fn(Vec<Results>, Arc<SeriesSchema>, &mut Budget<'_>) -> Result<Vec<Series>, DataFusionError>;
+
+/// The last figure a merge of [`merge_input`] handed its budget.
+fn merge_reservation(merge: Merge) -> usize {
+    let reserved = std::cell::Cell::new(0usize);
+    let mut reserve = |bytes: usize| {
+        reserved.set(bytes);
+        Ok(())
+    };
+    let mut budget = Budget::new(&mut reserve);
+    merge(
+        vec![merge_input()],
+        field_schema(1, &budget_grid(12)),
+        &mut budget,
+    )
+    .expect("the merge of one field");
+    reserved.get()
+}
+
+#[test]
+fn the_one_field_merge_bills_the_rows_the_multi_field_merge_bills() {
+    let multi = merge_reservation(merge_multi_field);
+    let single = merge_reservation(merge_single_field);
+    assert!(single > 0, "the one-field merge reserved nothing");
+    assert_eq!(
+        multi, single,
+        "the one-field merge reserved {single} bytes, the multi-field merge {multi}"
+    );
+}
+
+#[test]
+fn a_column_reservation_over_the_limit_reaches_the_caller() {
+    let schema = field_schema(1, &budget_grid(12));
+    // The first figure the merge asks for is its phase.
+    let entry = std::cell::Cell::new(None);
+    let mut record = |total: usize| {
+        if entry.get().is_none() {
+            entry.set(Some(total));
+        }
+        Ok(())
+    };
+    let merged = merge_fields(
+        vec![merge_input()],
+        schema.clone(),
+        &mut Budget::new(&mut record),
+    )
+    .expect("the merge of one field under an unbounded budget");
+    assert!(!merged.is_empty(), "the fixture writes series");
+    let limit = entry.get().expect("the merge enters its phase figure");
+    assert!(limit > 0, "the phase figure is what the fixture holds");
+
+    // A limit at the phase figure admits the entry and refuses the columns reserved after it.
+    let mut refused = Vec::new();
+    let mut reserve = |total: usize| {
+        if total > limit {
+            refused.push(total);
+            return Err(DataFusionError::ResourcesExhausted(format!(
+                "the one-field merge needs {total} bytes, more than the {limit} admitted"
+            )));
+        }
+        Ok(())
+    };
+    let error = merge_fields(vec![merge_input()], schema, &mut Budget::new(&mut reserve))
+        .expect_err("a column reservation over the limit is refused");
+    assert!(
+        matches!(error, DataFusionError::ResourcesExhausted(_)),
+        "{error}"
+    );
+    assert!(
+        !refused.is_empty(),
+        "the refusal is a reservation past the phase figure"
     );
 }

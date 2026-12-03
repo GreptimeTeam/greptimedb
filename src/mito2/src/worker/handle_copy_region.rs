@@ -382,6 +382,9 @@ fn remap_copied_file_meta(file_meta: &FileMeta, target_region_id: RegionId) -> F
     // "proven disjoint".
     new_file_meta.preserve_row_sequence = false;
     new_file_meta.sequence = None;
+    // The copy is a new creator object: the numbers in it were allocated by the source
+    // region, so the target states no proof of its own.
+    new_file_meta.row_sequence_provenance = None;
     new_file_meta
 }
 
@@ -418,6 +421,25 @@ async fn prepare_narthex_copy(
     let source_objects = source
         .narthex_objects(&layer.build_region_dir(source.region_id))
         .ok_or_else(|| invalid("expected Narthex copy source"))?;
+    let target_region_dir = layer.build_region_dir(region.region_id);
+    let mut copied = remap_copied_file_meta(source, region.region_id);
+    if matches!(&source.format, FileFormat::NarthexSamples(_)) {
+        // The tail belongs to the immutable file ID, so the entire part can be copied.
+        let targets = copied
+            .narthex_objects(&target_region_dir)
+            .ok_or_else(|| invalid("missing Narthex copy target inventory"))?;
+        let descriptors = source_objects
+            .into_iter()
+            .zip(targets)
+            .map(|(object, target)| FileDescriptor::NarthexObject {
+                source: object.path,
+                target: target.path,
+                size: target.file_size,
+                manifest: None,
+            })
+            .collect();
+        return Ok((copied, descriptors));
+    }
     let (source_manifest, parts) = source_objects
         .split_last()
         .expect("Narthex inventory includes manifest");
@@ -438,13 +460,10 @@ async fn prepare_narthex_copy(
     let bytes = bytes::Bytes::from(
         serde_json::to_vec(&manifest).map_err(|error| invalid(error.to_string()))?,
     );
-    let target_region_dir = layer.build_region_dir(region.region_id);
-    let mut copied = remap_copied_file_meta(source, region.region_id);
     let manifest_size = bytes.len() as u64;
     match &mut copied.format {
-        FileFormat::NarthexSamples(meta) => meta.manifest_size = manifest_size,
         FileFormat::NarthexSeriesIndex(meta) => meta.manifest_size = manifest_size,
-        FileFormat::Parquet => return Err(invalid("expected Narthex copy source")),
+        _ => return Err(invalid("expected Narthex series index copy source")),
     }
     let targets = copied
         .narthex_objects(&target_region_dir)

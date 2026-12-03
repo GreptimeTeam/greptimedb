@@ -357,13 +357,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Failed to convert value for region pruning"))]
-    ConvertValue {
-        source: datatypes::error::Error,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[snafu(display("Failed to convert float seconds to duration, raw: {}", raw))]
     TryIntoDuration {
         raw: String,
@@ -424,7 +417,6 @@ impl ErrorExt for Error {
             | UnsupportedVariable { .. }
             | ColumnSchemaNoDefault { .. }
             | CteColumnSchemaMismatch { .. }
-            | ConvertValue { .. }
             | TryIntoDuration { .. }
             | InvalidQueryContextExtension { .. }
             | ConflictingSnapshotSequence { .. } => StatusCode::InvalidArguments,
