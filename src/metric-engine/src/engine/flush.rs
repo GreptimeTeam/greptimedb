@@ -40,11 +40,13 @@ impl MetricEngineInner {
         // Flushes the metadata region as well. Its catchup names no source, so a handover takes
         // no tail of this node's WAL for it (see `mito_catchup_requests`), and a downgrade flushes
         // it in full, as a downgrading region flushes a request without a reason.
-        // A downgrade retried after an earlier attempt made only the metadata region a Follower
-        // skips it: a Follower is not flushable, and a handover of it fails while it holds
-        // entries its manifest does not cover.
+        // A downgrade retried after an earlier attempt flushed the metadata region and made only
+        // it a Follower skips it, as a Follower is not flushable; a Follower that still holds rows
+        // gets the flush, which fails.
         let downgrading = req.reason == Some(RegionFlushReason::Downgrading);
-        if !(downgrading && self.mito.role(metadata_region_id) == Some(RegionRole::Follower)) {
+        let flushed_follower = self.mito.role(metadata_region_id) == Some(RegionRole::Follower)
+            && self.mito.is_memtable_empty(metadata_region_id) == Some(true);
+        if !(downgrading && flushed_follower) {
             let metadata_req = RegionFlushRequest {
                 reason: req.reason.filter(|_| !downgrading),
                 ..req.clone()
@@ -315,6 +317,38 @@ StorageSstEntry { file_path: "test_metric_region/22_0000000042/metadata/<file_id
             matches!(response, SetRegionRoleStateResponse::Success(_)),
             "{response:?}"
         );
+    }
+
+    /// A downgrade's flush does not skip a metadata region that became a Follower while it still
+    /// holds rows: the flush fails, as a Follower is not flushable.
+    #[tokio::test]
+    async fn test_downgrade_flush_fails_on_metadata_follower_with_rows() {
+        let env = TestEnv::new().await;
+        let region_id = RegionId::new(1, 1);
+        env.create_physical_region(region_id, "test_metric_table", vec![])
+            .await;
+        env.create_logical_region(region_id, RegionId::new(1024, 1))
+            .await;
+        let metadata_region_id = utils::to_metadata_region_id(region_id);
+        let mito = env.mito();
+        assert_eq!(Some(false), mito.is_memtable_empty(metadata_region_id));
+        let response = mito
+            .set_region_role_state_gracefully(metadata_region_id, SettableRegionRoleState::Follower)
+            .await
+            .unwrap();
+        assert!(
+            matches!(response, SetRegionRoleStateResponse::Success(_)),
+            "{response:?}"
+        );
+
+        let flush = RegionFlushRequest {
+            reason: Some(RegionFlushReason::Downgrading),
+            ..Default::default()
+        };
+        env.metric()
+            .handle_request(region_id, RegionRequest::Flush(flush))
+            .await
+            .unwrap_err();
     }
 
     /// On the Noop WAL the metadata region's rows are outside the WAL, so the physical region

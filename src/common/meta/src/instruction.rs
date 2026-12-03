@@ -1783,6 +1783,17 @@ mod tests {
             encoded["has_skip_wal_writes"],
             serde_json::Value::Bool(true)
         );
+        #[allow(dead_code)]
+        #[derive(Deserialize)]
+        struct LegacyDowngradeRegionReply {
+            #[serde(default)]
+            region_id: RegionId,
+            last_entry_id: Option<u64>,
+            metadata_last_entry_id: Option<u64>,
+            exists: bool,
+            error: Option<InstructionError>,
+        }
+        serde_json::from_value::<LegacyDowngradeRegionReply>(encoded).unwrap();
     }
 
     #[test]
