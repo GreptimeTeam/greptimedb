@@ -1302,6 +1302,7 @@ impl ScanInput {
             sequence_range: self.sequence_range,
             read_row_sequence: self.read_row_sequence,
             creator_slice_cursors: self.creator_slice_cursors.clone(),
+            piece_watermarks: self.piece_watermarks.clone(),
             compaction: self.compaction,
             compaction_read_parallelism: self.compaction_read_parallelism,
             json2_rewrite_targets: self.json2_rewrite_targets.clone(),
