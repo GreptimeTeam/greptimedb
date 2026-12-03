@@ -41,7 +41,7 @@ pub(crate) use dist_join_planner::{
 pub use filter_id::{FilterFingerprint, FilterId, ParseFilterIdError, RemoteDynFilterProducerId};
 pub(crate) use materialize::MaterializeLogicalPlan;
 pub(crate) use materialize_broadcast_join::MaterializeBroadcastJoin;
-pub(crate) use materialize_exec::MaterializeExec;
+pub(crate) use materialize_exec::{BroadcastMaterializeError, MaterializeExec};
 pub(crate) use materialized_input::MaterializedInput;
 pub(crate) use merge_scan::encodes_remote_plan;
 pub use merge_scan::{MergeScanExec, MergeScanLogicalPlan};
