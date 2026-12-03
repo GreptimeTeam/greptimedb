@@ -461,18 +461,25 @@ impl ScanRegion {
     /// The cursor shards this exact read filters with: validated against the request's own exact
     /// range, and capped by this region's snapshot `H`.
     ///
-    /// Four checks happen here, before any file is pruned or any row is read:
+    /// Five checks happen here, before any file is pruned or any row is read:
     ///
-    /// 1. a shard whose upper bound sits below its own cursor is an invalid request, not an empty
+    /// 1. a physical-sequence read must state at least one shard: a map that names no region
+    ///    bounds no file, so it cannot tell which rows the caller already consumed;
+    /// 2. a shard whose upper bound sits below its own cursor is an invalid request, not an empty
     ///    range: it would silently deliver nothing for a piece that claims to owe rows;
-    /// 2. a physical-sequence read needs the exact `(C, H]` it is a row-level form of, so a scan
+    /// 3. a physical-sequence read needs the exact `(C, H]` it is a row-level form of, so a scan
     ///    that could not prove one fails closed instead of reading through the non-exact path;
-    /// 3. the request floor `C` is the region-level lower bound used to prune files, and it is a
+    /// 4. the request floor `C` is the region-level lower bound used to prune files, and it is a
     ///    *conservative* one only while it does not exceed a shard's own floor: a shard consumed
     ///    less than `C` still owes the rows in between, and pruning them away would truncate the
     ///    delta. Such a request is refused rather than narrowed;
-    /// 4. a shard states its value domain by an identity this build must be able to read back, so
+    /// 5. a shard states its value domain by an identity this build must be able to read back, so
     ///    a malformed one fails the request itself instead of the pruning of a file later on.
+    ///
+    /// Only the shards the map names are validated: a map that merely lacks the scanned region
+    /// passes, because that region's own files are bounded from `0` up to `H`
+    /// ([`ScanInput::row_sequence_filter`]) and the files it adopted are bounded by the shard of
+    /// their creator, or refused when the map names no creator either.
     ///
     /// The own region's shards are then capped at `H`: a row this region numbered above the
     /// read's own snapshot does not exist yet in this read, so no piece owes it. A creator's
@@ -482,18 +489,20 @@ impl ScanRegion {
         &self,
         sequence_range: Option<SequenceRange>,
     ) -> Result<Option<CreatorCursorShards>> {
-        let Some(shards) = self.request.creator_cursor_shards.clone() else {
-            if self.request.read_row_sequence {
-                return SequenceRangeUnsupportedSnafu {
-                    region_id: self.region_id(),
-                    min_seq: self.request.memtable_min_sequence.unwrap_or_default(),
-                    max_seq: self.request.memtable_max_sequence.unwrap_or_default(),
-                    reason: "a physical-sequence read states no cursor shard, so it cannot tell \
-                             which rows it already consumed"
-                        .to_string(),
-                }
-                .fail();
+        let shards = self.request.creator_cursor_shards.clone();
+        let states_no_shard = shards.as_ref().is_none_or(|shards| shards.is_empty());
+        if self.request.read_row_sequence && states_no_shard {
+            return SequenceRangeUnsupportedSnafu {
+                region_id: self.region_id(),
+                min_seq: self.request.memtable_min_sequence.unwrap_or_default(),
+                max_seq: self.request.memtable_max_sequence.unwrap_or_default(),
+                reason: "a physical-sequence read states no cursor shard, so it cannot tell \
+                         which rows it already consumed"
+                    .to_string(),
             }
+            .fail();
+        }
+        let Some(shards) = shards else {
             return Ok(None);
         };
         if !self.request.read_row_sequence {
@@ -2244,7 +2253,8 @@ impl ScanInput {
     /// file stays unbounded above instead.
     ///
     /// `None` means this scan has no cursor of the file's region (or is not a
-    /// physical-sequence read at all).
+    /// physical-sequence read at all). An own file of a region the map never named keeps the
+    /// scan's own bound instead ([`ScanInput::row_sequence_filter`]).
     pub(crate) fn creator_domain_sequence_range(
         &self,
         file: &FileHandle,
@@ -2321,9 +2331,12 @@ impl ScanInput {
     /// A file of **this** region whose region states no cursor keeps the scan's own `(C, H]`: its
     /// rows carry this region's numbers, and the selection proved the column holds them
     /// (`FileMeta::has_original_row_sequences`), so the bound applies without asking the
-    /// target-effective marker, which states nothing about the encoded bytes. For a file of
-    /// another region that bound is no answer — the holder's `(C, H]` states nothing about a
-    /// number another region allocated — so a file whose creator states no cursor fails closed.
+    /// target-effective marker, which states nothing about the encoded bytes. A region the cursor
+    /// map never named states no floor, so `C` is `0` there: every row it numbered itself is
+    /// still owed up to the snapshot, which is what a region the map has never seen owes. For a
+    /// file of another region that bound is no answer — the holder's `(C, H]` states nothing
+    /// about a number another region allocated — so a file whose creator states no cursor fails
+    /// closed.
     ///
     /// `Ok(None)` only when the scan is not a physical-sequence read.
     pub(crate) fn row_sequence_filter(&self, file: &FileHandle) -> Result<Option<SequenceRange>> {
@@ -2652,14 +2665,24 @@ pub(crate) fn exact_sequence_range(
         files.push(file.clone());
     }
 
+    // A physical-sequence read of a region the cursor map has never named states no floor of its
+    // own, yet every row it numbered itself is still owed: its own files are bounded from 0 up to
+    // the scan's own `H`, and the rows of a file it adopted are bounded by that file's creator.
+    let floor = match min {
+        Some(min) => Some(min),
+        None if physical_read => Some(0),
+        None => None,
+    };
     let sequence_range = match (
         request.exact_sequence_range,
-        min,
+        floor,
         version.options.preserve_row_sequence,
         request.memtable_max_sequence,
         files_allow_exact_range,
     ) {
-        (true, Some(min), true, Some(max), true) => Some(SequenceRange::GtLtEq { min, max }),
+        (true, Some(floor), true, Some(max), true) => {
+            Some(SequenceRange::GtLtEq { min: floor, max })
+        }
         _ => None,
     };
     Ok((files, sequence_range))

@@ -18,11 +18,11 @@ use std::sync::Arc;
 use api::v1::Rows;
 use store_api::region_engine::RegionEngine;
 use store_api::region_request::{AlterKind, RegionAlterRequest, RegionRequest, SetRegionOption};
-use store_api::storage::{CursorShard, RegionId, ScanRequest};
+use store_api::storage::{CreatorCursorShards, CursorShard, RegionId, ScanRequest};
 
 use super::scan_slice_test::{
-    create_region, legacy_scan, piece_cursor, piece_identity, piece_scan, scan_error,
-    scan_row_sequences, withdraw_row_sequence_proof,
+    collect_row_sequences, create_region, legacy_scan, piece_cursor, piece_identity, piece_scan,
+    scan_error, scan_row_sequences, withdraw_row_sequence_proof,
 };
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
@@ -864,5 +864,172 @@ async fn test_exact_read_refuses_an_adopted_file_that_states_a_cut() {
         vec![0, 1_000, 2_000, 61_000, 62_000, 63_000],
         seen,
         "the ordinary read still sees every adopted row"
+    );
+}
+
+/// Writes the rows of `key` at the timestamps of `[start, end)` seconds.
+async fn put_rows_at(
+    engine: &MitoEngine,
+    region: RegionId,
+    schema: &[api::v1::ColumnSchema],
+    key: &str,
+    start: usize,
+    end: usize,
+) {
+    test_util::put_rows(
+        engine,
+        region,
+        Rows {
+            schema: schema.to_vec(),
+            rows: test_util::build_rows_for_key(key, start, end, 0),
+        },
+    )
+    .await;
+}
+
+/// The cursor map a split child reads its parent's files with: the parent's cursor, and no entry
+/// for the child itself.
+fn cursor_of(region: RegionId, cursor: u64) -> Option<CreatorCursorShards> {
+    Some(Arc::new(BTreeMap::from([(
+        region.as_u64(),
+        vec![CursorShard::whole_domain(cursor)],
+    )])))
+}
+
+/// A region the cursor map has never named owes every row it numbered itself: the read of its own
+/// files starts at 0 instead of failing, so the rows below the numbers any other region consumed
+/// are delivered too, and it stops at the snapshot it binds — which is also the watermark the
+/// caller advances its cursor to.
+#[tokio::test]
+async fn test_own_creator_without_cursor_reads_from_zero() {
+    let mut env = TestEnv::with_prefix("test_own_creator_without_cursor").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region = RegionId::new(1, 1);
+    let sibling = RegionId::new(1, 2);
+
+    let schema = create_region(&engine, region, "primary_key").await;
+    // Two files: the first holds the numbers 1..4, the second the numbers 5..9.
+    put_rows_at(&engine, region, &schema, "1", 0, 4).await;
+    test_util::flush_region(&engine, region, None).await;
+    put_rows_at(&engine, region, &schema, "1", 10, 15).await;
+    test_util::flush_region(&engine, region, None).await;
+
+    let request = ScanRequest {
+        exact_sequence_range: true,
+        read_row_sequence: true,
+        snapshot_on_scan: true,
+        creator_cursor_shards: cursor_of(sibling, 0),
+        ..Default::default()
+    };
+    let scanner = engine.scanner(region, request).await.unwrap();
+    let bound = scanner
+        .snapshot_sequence()
+        .expect("an incremental delta binds the snapshot it reads up to");
+    assert_eq!(
+        engine.get_committed_sequence(region).await.unwrap(),
+        bound,
+        "the watermark the read reports is the snapshot it applied"
+    );
+    let rows = collect_row_sequences(scanner.scan_batch().unwrap()).await;
+    assert_eq!(
+        vec![
+            (0, 1),
+            (1_000, 2),
+            (2_000, 3),
+            (3_000, 4),
+            (10_000, 5),
+            (11_000, 6),
+            (12_000, 7),
+            (13_000, 8),
+            (14_000, 9),
+        ],
+        rows,
+        "a region the map never named owes every row it numbered itself, the rows below the \
+         numbers another region consumed included"
+    );
+}
+
+/// A file a region adopted carries the numbers of the region that wrote it, and a map that names
+/// no cursor of that creator leaves no way to split its rows into consumed and live ones: the read
+/// refuses the file and names its creator, even though the scanned region may be missing from the
+/// same map.
+#[tokio::test]
+async fn test_foreign_creator_without_cursor_still_refuses() {
+    let mut env = TestEnv::with_prefix("test_foreign_creator_without_cursor").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region = RegionId::new(1, 1);
+    let sibling = RegionId::new(1, 2);
+    let other = RegionId::new(1, 3);
+
+    let schema = create_region(&engine, region, "primary_key").await;
+    put_rows_at(&engine, region, &schema, "1", 0, 2).await;
+    test_util::flush_region(&engine, region, None).await;
+    let other_file = build_source_file(&engine, other, 3).await;
+    adopt_file(&engine, region, other_file).await;
+
+    let err = scan_error(
+        &engine,
+        region,
+        ScanRequest {
+            exact_sequence_range: true,
+            read_row_sequence: true,
+            snapshot_on_scan: true,
+            creator_cursor_shards: cursor_of(sibling, 0),
+            ..Default::default()
+        },
+    )
+    .await;
+    let Error::SequenceRangeUnsupported { reason, .. } = &err else {
+        panic!("an adopted file without a cursor of its creator must fail the read, got {err}");
+    };
+    assert!(
+        reason.contains("has no cursor of its creator region")
+            && reason.contains(&other.to_string()),
+        "the refusal names the creator whose domains bounds the file: {reason}"
+    );
+}
+
+/// The child of a split reads files of two creators with one map: the rows of the region that
+/// stayed behind are bounded by that region's cursor, and the child's own rows — which no cursor
+/// has ever consumed — are all delivered up to the snapshot.
+#[tokio::test]
+async fn test_split_child_mixed_files() {
+    let mut env = TestEnv::with_prefix("test_split_child_mixed_files").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let creator = RegionId::new(1, 2);
+    let child = RegionId::new(1, 1);
+
+    // The creator's file holds seven rows, numbered 1..7.
+    let creator_schema = create_region(&engine, creator, "primary_key").await;
+    put_rows_at(&engine, creator, &creator_schema, "1", 0, 7).await;
+    test_util::flush_region(&engine, creator, None).await;
+    let creator_file = only_file(&engine, creator);
+
+    // The child's own rows are the numbers 1 and 2, and the file it was handed keeps the numbers
+    // its creator allocated.
+    create_target(&engine, child).await;
+    let child_schema = test_util::rows_schema(&CreateRequestBuilder::new().build());
+    put_rows_at(&engine, child, &child_schema, "1", 10, 12).await;
+    test_util::flush_region(&engine, child, None).await;
+    adopt_file(&engine, child, creator_file).await;
+
+    // The creator consumed its rows up to 6, so only the row it numbered 7 is still owed.
+    let rows = scan_row_sequences(
+        &engine,
+        child,
+        ScanRequest {
+            exact_sequence_range: true,
+            read_row_sequence: true,
+            snapshot_on_scan: true,
+            creator_cursor_shards: cursor_of(creator, 6),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        vec![(6_000, 7), (10_000, 1), (11_000, 2)],
+        rows,
+        "the creator's row above its cursor is delivered, and every row the child numbered \
+         itself is delivered because no cursor has consumed any of them"
     );
 }

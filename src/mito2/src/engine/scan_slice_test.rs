@@ -32,7 +32,7 @@ use store_api::storage::{CursorShard, RegionId, ScanRequest};
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
 use crate::error::Error;
-use crate::read::stream::ScanBatch;
+use crate::read::stream::{ScanBatch, ScanBatchStream};
 use crate::region::version::VersionBuilder;
 use crate::sst::file::{FileMeta, RowSequenceProvenance};
 use crate::sst::file_purger::NoopFilePurger;
@@ -131,7 +131,12 @@ pub(crate) async fn scan_row_sequences(
     region: RegionId,
     request: ScanRequest,
 ) -> Vec<(i64, u64)> {
-    let mut stream = engine.scan_batch(region, request, true).await.unwrap();
+    let stream = engine.scan_batch(region, request, true).await.unwrap();
+    collect_row_sequences(stream).await
+}
+
+/// The `(timestamp, sequence)` of every surviving row of `stream`, sorted.
+pub(crate) async fn collect_row_sequences(mut stream: ScanBatchStream) -> Vec<(i64, u64)> {
     let mut rows = Vec::new();
     while let Some(batch) = stream.try_next().await.unwrap() {
         let ScanBatch::RecordBatch(batch) = batch else {
