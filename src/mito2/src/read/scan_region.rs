@@ -493,6 +493,20 @@ impl ScanRegion {
         if !self.request.read_row_sequence {
             return Ok(Some(shards));
         }
+        if shards
+            .values()
+            .all(|region_shards| region_shards.is_empty())
+        {
+            return SequenceRangeUnsupportedSnafu {
+                region_id: self.region_id(),
+                min_seq: self.request.memtable_min_sequence.unwrap_or_default(),
+                max_seq: self.request.memtable_max_sequence.unwrap_or_default(),
+                reason: "a physical-sequence read states no cursor shard, so it cannot tell \
+                         which rows it already consumed"
+                    .to_string(),
+            }
+            .fail();
+        }
         let Some(SequenceRange::GtLtEq {
             min: floor,
             max: own_upper,
