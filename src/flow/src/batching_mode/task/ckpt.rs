@@ -19,6 +19,7 @@ use common_error::ext::ErrorExt;
 use common_error::status_code::StatusCode;
 use common_telemetry::tracing::warn;
 use common_telemetry::{debug, info};
+use query::options::FLOW_INCREMENTAL_AFTER_SEQS;
 
 use crate::batching_mode::checkpoint::{
     FlowCheckpointDecision, FlowQueryFallbackReason, checkpoint_mode_label,
@@ -34,6 +35,17 @@ use crate::{Error, FlowId};
 /// sequences were rewritten.
 const SEQUENCE_RANGE_UNSUPPORTED: &str = "SEQUENCE_RANGE_UNSUPPORTED";
 
+/// The reason storage states when an adopted file holds no cursor of the region that allocated its
+/// row sequences: a split moved part of the increment into a region the cursor map never saw.
+const ADOPTED_FILE_WITHOUT_CREATOR_CURSOR: &str = "has no cursor of its creator region";
+
+/// The reason the query layer states when a scanned region is absent from the sent cursor map.
+const MISSING_CURSOR_REGION: &str = "Missing region";
+
+/// Markers of a refusal the split discovery cannot answer: the file itself states that its
+/// sequences were rewritten, which no other region's cursor can repair.
+const SUBSTITUTED_CURSOR_MARKERS: [&str; 2] = ["substituted", "cannot prove that its bytes carry"];
+
 impl BatchingTask {
     /// Classify execution errors into checkpoint fallback reasons. A stale
     /// snapshot fence is special only for fenced repair chunks.
@@ -47,6 +59,8 @@ impl BatchingTask {
             } else {
                 FlowQueryFallbackReason::StaleCursor
             }
+        } else if Self::is_split_discovery_needed(err, coverage) {
+            FlowQueryFallbackReason::SplitDiscoveryNeeded
         } else if Self::is_exact_read_refusal(err, coverage) {
             FlowQueryFallbackReason::ExactReadRefused
         } else if matches!(coverage, QueryCoverage::IncrementalDelta) {
@@ -74,6 +88,40 @@ impl BatchingTask {
             let message = error.to_string();
             if message.contains(SEQUENCE_RANGE_UNSUPPORTED) {
                 return Some(message);
+            }
+            current = error.source();
+        }
+        None
+    }
+
+    /// Whether this round's exact read needs one discovery read to learn which windows a region
+    /// split moved out of the cursor map's regions.
+    ///
+    /// Classification runs before [`Self::is_exact_read_refusal`]: both split triggers are stated
+    /// as an `Unsupported` sequence-range refusal, and a refusal whose file states rewritten
+    /// sequences is not a split the discovery read can answer.
+    fn is_split_discovery_needed(err: &Error, coverage: &QueryCoverage) -> bool {
+        coverage.is_incremental_delta() && Self::split_discovery_detail(err).is_some()
+    }
+
+    /// The message that asked for split discovery, if any: storage refusing an adopted file that
+    /// holds no cursor of its creator region, or the query layer refusing a scan whose region is
+    /// absent from the sent cursor map.
+    pub(super) fn split_discovery_detail(err: &Error) -> Option<String> {
+        let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
+        while let Some(error) = current {
+            let message = error.to_string();
+            if !SUBSTITUTED_CURSOR_MARKERS
+                .iter()
+                .any(|marker| message.contains(marker))
+            {
+                let adopted_file = message.contains(SEQUENCE_RANGE_UNSUPPORTED)
+                    && message.contains(ADOPTED_FILE_WITHOUT_CREATOR_CURSOR);
+                let missing_holder = message.contains(MISSING_CURSOR_REGION)
+                    && message.contains(FLOW_INCREMENTAL_AFTER_SEQS);
+                if adopted_file || missing_holder {
+                    return Some(message);
+                }
             }
             current = error.source();
         }

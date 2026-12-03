@@ -528,6 +528,12 @@ impl DirtyTimeWindows {
         self.max_filter_num_per_query
     }
 
+    /// The queued windows as `(start, end)` pairs.
+    #[cfg(test)]
+    pub(crate) fn windows(&self) -> impl Iterator<Item = (Timestamp, Option<Timestamp>)> + '_ {
+        self.windows.iter().map(|(start, end)| (*start, *end))
+    }
+
     #[cfg(test)]
     pub(crate) fn time_window_merge_threshold(&self) -> usize {
         self.time_window_merge_threshold

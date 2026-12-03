@@ -45,6 +45,9 @@ pub(super) enum FlowQueryFallbackReason {
     /// Storage refused this round's exact sequence-range read because a file's row
     /// sequences were rewritten, so the round's windows are recomputed without a cursor.
     ExactReadRefused,
+    /// A region split moved part of this round's increment into a region the committed cursor
+    /// map does not describe, so one discovery read learns the windows to recompute.
+    SplitDiscoveryNeeded,
     /// A non-incremental query failed while the task was already in full
     /// snapshot or scoped repair mode.
     QueryFailure,
@@ -63,6 +66,7 @@ impl FlowQueryFallbackReason {
             Self::SnapshotFenceExpired => "snapshot_fence_expired",
             Self::IncrementalQueryFailure => "incremental_query_failure",
             Self::ExactReadRefused => "exact_read_refused",
+            Self::SplitDiscoveryNeeded => "split_discovery_needed",
             Self::QueryFailure => "query_failure",
             Self::IncrementalDisabled => "incremental_disabled",
         }

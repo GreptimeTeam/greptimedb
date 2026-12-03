@@ -54,7 +54,9 @@ use tokio::sync::{Mutex, OwnedMutexGuard, oneshot};
 use tokio::time::Instant;
 
 use crate::batching_mode::BatchingModeOptions;
-use crate::batching_mode::checkpoint::{FlowQueryFallbackReason, checkpoint_mode_label};
+use crate::batching_mode::checkpoint::{
+    FlowCheckpointDecision, FlowQueryFallbackReason, checkpoint_mode_label,
+};
 use crate::batching_mode::eval_schedule::{EvalSchedule, select_due_scheduled_times};
 use crate::batching_mode::frontend_client::{FrontendClient, PeerDesc};
 use crate::batching_mode::state::{
@@ -300,6 +302,10 @@ pub struct BatchingTask {
     /// background loop can process the same checkpoint range concurrently.
     execution_lock: Arc<Mutex<()>>,
     execution: Option<Arc<dyn crate::BatchingExecution>>,
+    /// Region ids the split discovery read must cover, for tests whose catalog manager keeps no
+    /// partition routes.
+    #[cfg(test)]
+    source_region_ids: Option<BTreeSet<u64>>,
 }
 
 /// Arguments for creating batching task
@@ -453,6 +459,8 @@ impl BatchingTask {
             state: Arc::new(RwLock::new(state)),
             execution_lock: Arc::new(Mutex::new(())),
             execution: None,
+            #[cfg(test)]
+            source_region_ids: None,
         })
     }
 
@@ -461,6 +469,13 @@ impl BatchingTask {
         execution: Option<Arc<dyn crate::BatchingExecution>>,
     ) -> Self {
         self.execution = execution;
+        self
+    }
+
+    /// Test seam: states the source route the split discovery read has to cover.
+    #[cfg(test)]
+    pub(crate) fn with_source_region_ids(mut self, region_ids: BTreeSet<u64>) -> Self {
+        self.source_region_ids = Some(region_ids);
         self
     }
 
@@ -945,6 +960,114 @@ impl BatchingTask {
         ))
     }
 
+    /// The cursor map one split discovery read sends: every region the source tables currently
+    /// route to, bound to its committed cursor, or to zero for a region the committed map never
+    /// saw — a region a split created. Regions the routes no longer hold are omitted.
+    async fn split_discovery_lower_bound(&self) -> Result<BTreeMap<u64, u64>, Error> {
+        let region_ids = self.current_source_region_ids().await?;
+        let state = self.state.read().unwrap();
+        Ok(region_ids
+            .into_iter()
+            .map(|region_id| {
+                let committed = state.checkpoints().get(&region_id).copied().unwrap_or(0);
+                (region_id, committed)
+            })
+            .collect())
+    }
+
+    /// The region ids this flow's source tables currently route to.
+    async fn current_source_region_ids(&self) -> Result<BTreeSet<u64>, Error> {
+        #[cfg(test)]
+        if let Some(region_ids) = &self.source_region_ids {
+            return Ok(region_ids.clone());
+        }
+
+        let manager = self
+            .config
+            .catalog_manager
+            .as_any()
+            .downcast_ref::<KvBackendCatalogManager>()
+            .context(UnexpectedSnafu {
+                reason: format!(
+                    "Flow {} cannot resolve source region routes because its catalog manager keeps no partition routes",
+                    self.config.flow_id
+                ),
+            })?;
+        let mut table_ids = Vec::with_capacity(self.config.source_table_names.len());
+        for name in &self.config.source_table_names {
+            let table = self
+                .config
+                .catalog_manager
+                .table(&name[0], &name[1], &name[2], None)
+                .await
+                .map_err(BoxedError::new)
+                .context(ExternalSnafu)?
+                .context(UnexpectedSnafu {
+                    reason: format!(
+                        "Flow {} source table {} is unavailable for split discovery",
+                        self.config.flow_id,
+                        name.join(".")
+                    ),
+                })?;
+            table_ids.push(table.table_info().table_id());
+        }
+        let partitions = manager
+            .partition_manager()
+            .batch_find_table_partitions(&table_ids)
+            .await
+            .map_err(BoxedError::new)
+            .context(ExternalSnafu)?;
+        Ok(partitions
+            .into_values()
+            .flatten()
+            .map(|partition| partition.id.as_u64())
+            .collect())
+    }
+
+    /// Runs one cursor-free discovery read over the current source routes and, when it proves a
+    /// complete bound, installs its windows as a fenced repair under its high.
+    ///
+    /// When discovery cannot prove a complete bound, no repair is installed: the committed
+    /// checkpoints stay as they were and the next round retries the windows it could not bound.
+    async fn install_split_discovery_repair(
+        &self,
+        engine: &QueryEngineRef,
+        frontend_client: &Arc<FrontendClient>,
+    ) -> bool {
+        let flow_id = self.config.flow_id;
+        let discovered = async {
+            let lower = self.split_discovery_lower_bound().await?;
+            let retention_lower = self.recovery_retention_lower_bound()?;
+            self.capture_recovery_windows_since(engine, frontend_client, &lower, retention_lower)
+                .await
+        }
+        .await;
+        let (high, windows) = match discovered {
+            Ok(discovered) => discovered,
+            Err(err) => {
+                warn!(
+                    "Flow {flow_id} could not discover the windows a split moved out of its cursor \
+                     map, so it keeps its committed checkpoints and retries the round: {err}"
+                );
+                return false;
+            }
+        };
+
+        let decision = {
+            let mut state = self.state.write().unwrap();
+            state.start_fenced_repair_windows(high, windows);
+            let repair = state.pending_fenced_repair();
+            FlowCheckpointDecision::ContinuedFencedRepair {
+                pending_windows: repair
+                    .map(|repair| repair.pending_windows().len())
+                    .unwrap_or(0),
+                watermarks: repair.map(|repair| repair.high().len()).unwrap_or(0),
+            }
+        };
+        Self::record_checkpoint_decision(flow_id, decision);
+        true
+    }
+
     /// Validates that the sink table schema can accept this flow's ordinary output.
     pub async fn validate_sink_table_schema(&self, engine: &QueryEngineRef) -> Result<(), Error> {
         self.validate_sink_table_schema_with_values(engine, &BTreeMap::new())
@@ -1238,6 +1361,25 @@ impl BatchingTask {
                 // The failure transition below leaves incremental mode and the outer handler
                 // returns the windows this round dispatched, so the recompute reads them without
                 // the cursor that was refused and advances past the file that refused it.
+            }
+            if matches!(reason, FlowQueryFallbackReason::SplitDiscoveryNeeded) {
+                warn!(
+                    "Flow {flow_id} read an increment whose rows a split moved to a region its \
+                     cursor map does not describe, so one discovery read learns the windows to \
+                     recompute: {}",
+                    Self::split_discovery_detail(err).unwrap_or_else(|| err.to_string())
+                );
+                if self
+                    .install_split_discovery_repair(engine, frontend_client)
+                    .await
+                {
+                    // The repair holds the discovered windows under the discovered high, and the
+                    // outer handler returns this round's dirty signal to the live queue.
+                    return res.map(|_| None);
+                }
+                if self.config.exact_sequence_range_required {
+                    return res.map(|_| None);
+                }
             }
             let decision = {
                 let mut state = self.state.write().unwrap();

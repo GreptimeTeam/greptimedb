@@ -39,8 +39,8 @@ use pretty_assertions::assert_eq;
 use prost::Message;
 use query::options::{
     FLOW_INCREMENTAL_AFTER_SEQS, FLOW_INCREMENTAL_MODE, FLOW_INCREMENTAL_MODE_MEMTABLE_ONLY,
-    FLOW_READ_ROW_SEQUENCE, FLOW_REPAIR_MODE, FLOW_REPAIR_MODE_FENCED, FLOW_SCHEDULED_TIME_MILLIS,
-    FLOW_SINK_TABLE_ID, QueryOptions,
+    FLOW_READ_ROW_SEQUENCE, FLOW_REPAIR_MODE, FLOW_REPAIR_MODE_DISCOVERY, FLOW_REPAIR_MODE_FENCED,
+    FLOW_SCHEDULED_TIME_MILLIS, FLOW_SINK_TABLE_ID, QueryOptions,
 };
 use session::context::QueryContext;
 use snafu::ResultExt;
@@ -5123,4 +5123,597 @@ async fn test_exact_read_refusal_recomputes_the_windows_without_a_cursor() {
         "the recompute's watermarks must advance the checkpoints the refusal held back"
     );
     assert!(state.dirty_time_windows.is_empty());
+}
+
+/// How the first incremental delta of a split-discovery scenario fails.
+#[derive(Clone, Copy, Debug)]
+enum SplitRefusal {
+    /// Storage refused an adopted file that holds no cursor of its creator region.
+    AdoptedFileWithoutCreatorCursor,
+    /// The query layer refused a scan whose region is absent from the sent cursor map.
+    MissingRegionInCursorMap,
+    /// Storage refused a file that states its row sequences were rewritten.
+    SubstitutedCut,
+}
+
+#[derive(Debug)]
+struct SplitRefusalError {
+    kind: SplitRefusal,
+}
+
+impl std::fmt::Display for SplitRefusalError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.kind {
+            SplitRefusal::AdoptedFileWithoutCreatorCursor => write!(
+                f,
+                "SEQUENCE_RANGE_UNSUPPORTED: exact sequence-range read unsupported, region: 1002, \
+                 min_seq: 40, max_seq: 0, reason: the physical-sequence read of adopted file 7 of \
+                 region 1002 has no cursor of its creator region 1001, so its rows cannot be split \
+                 into consumed and live ones, retry_hint: FALLBACK_MEMTABLE_ONLY_OR_FULL_RECOMPUTE"
+            ),
+            SplitRefusal::MissingRegionInCursorMap => write!(
+                f,
+                "Invalid query context extension: Missing region 1002 in \
+                 flow.incremental_after_seqs when flow.incremental_mode=sequence_range."
+            ),
+            SplitRefusal::SubstitutedCut => write!(
+                f,
+                "SEQUENCE_RANGE_UNSUPPORTED: exact sequence-range read unsupported, region: 1001, \
+                 min_seq: 10, max_seq: 20, reason: the file's substituted cut cannot serve an exact \
+                 read, retry_hint: FALLBACK_MEMTABLE_ONLY_OR_FULL_RECOMPUTE"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SplitRefusalError {}
+
+impl common_error::ext::StackError for SplitRefusalError {
+    fn debug_fmt(&self, _: usize, _: &mut Vec<String>) {}
+
+    fn next(&self) -> Option<&dyn common_error::ext::StackError> {
+        None
+    }
+}
+
+impl common_error::ext::ErrorExt for SplitRefusalError {
+    fn status_code(&self) -> StatusCode {
+        match self.kind {
+            SplitRefusal::MissingRegionInCursorMap => StatusCode::InvalidArguments,
+            SplitRefusal::AdoptedFileWithoutCreatorCursor | SplitRefusal::SubstitutedCut => {
+                StatusCode::Unsupported
+            }
+        }
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn retry_hint(&self) -> common_error::ext::RetryHint {
+        common_error::ext::RetryHint::NonRetryable
+    }
+}
+
+/// Serves one split-discovery scenario: the first incremental delta is refused, the discovery read
+/// answers with the windows a split moved rows into, and every later read answers with the fence
+/// it was given.
+struct SplitDiscoveryHandler {
+    refusal: SplitRefusal,
+    discovery_high: Vec<(u64, u64)>,
+    discovery_timestamps: Vec<Option<i64>>,
+    /// Drops this many of the discovered watermarks, so the discovery proof is incomplete.
+    discovery_drops: usize,
+    delta_watermarks: Vec<(u64, u64)>,
+    deltas: std::sync::atomic::AtomicUsize,
+    discoveries: std::sync::atomic::AtomicUsize,
+    delta_lowers: std::sync::Mutex<Vec<Option<String>>>,
+    delta_fences: std::sync::Mutex<Vec<HashMap<u64, u64>>>,
+    discovery_lowers: std::sync::Mutex<Vec<Option<String>>>,
+    cursor_free_lowers: std::sync::Mutex<Vec<Option<String>>>,
+    cursor_free_fences: std::sync::Mutex<Vec<HashMap<u64, u64>>>,
+}
+
+#[async_trait::async_trait]
+impl crate::batching_mode::frontend_client::GrpcQueryHandlerWithBoxedError
+    for SplitDiscoveryHandler
+{
+    async fn do_query(
+        &self,
+        query: api::v1::greptime_request::Request,
+        ctx: QueryContextRef,
+    ) -> std::result::Result<Output, BoxedError> {
+        let lower = ctx
+            .extension(FLOW_INCREMENTAL_AFTER_SEQS)
+            .map(str::to_string);
+        let watermarks = |entries: Vec<(u64, Option<u64>)>| -> Output {
+            recovery_stream_output(vec![], Some(entries), false)
+        };
+
+        if ctx.extension(FLOW_REPAIR_MODE) == Some(FLOW_REPAIR_MODE_DISCOVERY) {
+            self.discoveries.fetch_add(1, Ordering::SeqCst);
+            self.discovery_lowers.lock().unwrap().push(lower);
+            assert!(
+                ctx.extension(FLOW_READ_ROW_SEQUENCE).is_none(),
+                "the discovery read must project timestamps, not row sequences"
+            );
+            let api::v1::greptime_request::Request::Query(request) = query else {
+                panic!("split discovery must issue a query request");
+            };
+            assert!(
+                matches!(
+                    request.query,
+                    Some(api::v1::query_request::Query::LogicalPlan(_))
+                ),
+                "split discovery must read the projected timestamps"
+            );
+            let kept = self
+                .discovery_high
+                .len()
+                .saturating_sub(self.discovery_drops);
+            let proven = self.discovery_high[..kept]
+                .iter()
+                .map(|(region, seq)| (*region, Some(*seq)))
+                .collect::<Vec<_>>();
+            return Ok(recovery_stream_output(
+                vec![recovery_timestamp_batch(self.discovery_timestamps.clone())],
+                Some(proven),
+                false,
+            ));
+        }
+
+        if ctx.extension(FLOW_INCREMENTAL_MODE).is_some() {
+            let delta = self.deltas.fetch_add(1, Ordering::SeqCst);
+            self.delta_lowers.lock().unwrap().push(lower);
+            if delta == 0 {
+                return Err(BoxedError::new(SplitRefusalError { kind: self.refusal }));
+            }
+            self.delta_fences.lock().unwrap().push(ctx.snapshots());
+            return Ok(watermarks(
+                self.delta_watermarks
+                    .iter()
+                    .map(|(region, seq)| (*region, Some(*seq)))
+                    .collect(),
+            ));
+        }
+
+        self.cursor_free_lowers.lock().unwrap().push(lower);
+        let fence: HashMap<u64, u64> = ctx.snapshots();
+        self.cursor_free_fences.lock().unwrap().push(fence.clone());
+        let repaired = if fence.is_empty() {
+            self.discovery_high
+                .iter()
+                .map(|(region, seq)| (*region, Some(*seq)))
+                .collect()
+        } else {
+            fence
+                .into_iter()
+                .map(|(region, seq)| (region, Some(seq)))
+                .collect()
+        };
+        Ok(watermarks(repaired))
+    }
+}
+
+fn split_discovery_frontend(
+    handler: &Arc<SplitDiscoveryHandler>,
+) -> (
+    Arc<FrontendClient>,
+    Arc<dyn crate::batching_mode::frontend_client::GrpcQueryHandlerWithBoxedError>,
+) {
+    let as_handler: Arc<dyn crate::batching_mode::frontend_client::GrpcQueryHandlerWithBoxedError> =
+        handler.clone();
+    (
+        Arc::new(FrontendClient::from_grpc_handler(
+            Arc::downgrade(&as_handler),
+            QueryOptions::default(),
+        )),
+        as_handler,
+    )
+}
+
+fn split_discovery_handler(
+    refusal: SplitRefusal,
+    discovery_high: Vec<(u64, u64)>,
+    discovery_timestamps: Vec<Option<i64>>,
+) -> Arc<SplitDiscoveryHandler> {
+    Arc::new(SplitDiscoveryHandler {
+        refusal,
+        discovery_high,
+        discovery_timestamps,
+        discovery_drops: 0,
+        delta_watermarks: Vec::new(),
+        deltas: std::sync::atomic::AtomicUsize::new(0),
+        discoveries: std::sync::atomic::AtomicUsize::new(0),
+        delta_lowers: std::sync::Mutex::new(Vec::new()),
+        delta_fences: std::sync::Mutex::new(Vec::new()),
+        discovery_lowers: std::sync::Mutex::new(Vec::new()),
+        cursor_free_lowers: std::sync::Mutex::new(Vec::new()),
+        cursor_free_fences: std::sync::Mutex::new(Vec::new()),
+    })
+}
+
+fn seed_split_discovery_state(
+    task: &BatchingTask,
+    checkpoints: &[(u64, u64)],
+    dirty_window: (i64, i64),
+) {
+    let mut state = task.state.write().unwrap();
+    state.advance_checkpoints(checkpoints.iter().copied().collect());
+    state.dirty_time_windows.add_window(
+        Timestamp::new_second(dirty_window.0),
+        Some(Timestamp::new_second(dirty_window.1)),
+    );
+}
+
+fn repaired_windows(task: &BatchingTask) -> Vec<(Timestamp, Option<Timestamp>)> {
+    let state = task.state.read().unwrap();
+    state
+        .pending_fenced_repair()
+        .expect("the split repair must be installed")
+        .pending_windows()
+        .windows()
+        .collect()
+}
+
+fn window(start: i64, end: i64) -> (Timestamp, Option<Timestamp>) {
+    (
+        Timestamp::new_second(start),
+        Some(Timestamp::new_second(end)),
+    )
+}
+
+/// Both split triggers are classified for the discovery read, and a substituted cut stays a
+/// refusal of the exact read itself.
+#[test]
+fn test_split_discovery_classifies_the_split_triggers_only() {
+    let failed = |kind: SplitRefusal| {
+        Err::<(), _>(BoxedError::new(SplitRefusalError { kind }))
+            .context(crate::error::ExternalSnafu)
+            .unwrap_err()
+    };
+
+    for kind in [
+        SplitRefusal::AdoptedFileWithoutCreatorCursor,
+        SplitRefusal::MissingRegionInCursorMap,
+    ] {
+        assert_eq!(
+            FlowQueryFallbackReason::SplitDiscoveryNeeded,
+            BatchingTask::query_failure_reason(&failed(kind), &QueryCoverage::IncrementalDelta),
+            "{kind:?}"
+        );
+        assert_eq!(
+            FlowQueryFallbackReason::QueryFailure,
+            BatchingTask::query_failure_reason(&failed(kind), &QueryCoverage::ScopedBaseRepair),
+            "{kind:?}: a cursor-free read cannot lose a cursor"
+        );
+    }
+
+    assert_eq!(
+        FlowQueryFallbackReason::ExactReadRefused,
+        BatchingTask::query_failure_reason(
+            &failed(SplitRefusal::SubstitutedCut),
+            &QueryCoverage::IncrementalDelta,
+        ),
+        "a substituted cut is not a split any other region's cursor can repair"
+    );
+}
+
+/// A split moved a row of this round's increment into a child region: one discovery read learns the
+/// window that row lives in, even though the dirty signal never named it.
+#[tokio::test]
+async fn test_split_discovery_covers_a_moved_row_outside_the_dirty_windows() {
+    let TestTaskParts {
+        task, query_engine, ..
+    } = new_fenced_incremental_test_task().await;
+    let task = task.with_source_region_ids(BTreeSet::from([1001_u64, 1002_u64]));
+    seed_split_discovery_state(&task, &[(1001, 40)], (30, 35));
+    let handler = split_discovery_handler(
+        SplitRefusal::AdoptedFileWithoutCreatorCursor,
+        vec![(1001, 60), (1002, 7)],
+        vec![Some(1_000)],
+    );
+    let (frontend, _alive) = split_discovery_frontend(&handler);
+
+    task.execute_once_serialized(&query_engine, &frontend, None)
+        .await
+        .expect_err("the refused delta must fail the round it discovered the split in");
+
+    assert_eq!(1, handler.discoveries.load(Ordering::SeqCst));
+    assert_eq!(
+        &vec![Some(serde_json::json!({"1001": 40, "1002": 0}).to_string())],
+        &*handler.discovery_lowers.lock().unwrap(),
+        "discovery must read from every current region's committed cursor and from zero for the child"
+    );
+    {
+        let state = task.state.read().unwrap();
+        assert_eq!(
+            &BTreeMap::from([(1001_u64, 40_u64)]),
+            state.checkpoints(),
+            "discovery must not advance the checkpoints it could not explain"
+        );
+        assert_eq!(
+            &BTreeMap::from([(1001_u64, 60_u64), (1002_u64, 7_u64)]),
+            state
+                .pending_fenced_repair()
+                .expect("the split repair must be installed")
+                .high(),
+            "the repair must freeze discovery's high"
+        );
+    }
+    assert_eq!(
+        vec![window(0, 5)],
+        repaired_windows(&task),
+        "the repair must cover the window the moved row lives in"
+    );
+
+    let repaired = task
+        .execute_once_serialized(&query_engine, &frontend, None)
+        .await
+        .expect("the split repair must complete the round")
+        .expect("the split repair must dispatch");
+    assert_eq!(0, repaired.0, "a stream statement reports no affected rows");
+    assert_eq!(
+        &vec![None],
+        &*handler.cursor_free_lowers.lock().unwrap(),
+        "the repair must recompute without a cursor"
+    );
+    assert_eq!(
+        &vec![HashMap::from([(1001_u64, 60_u64), (1002_u64, 7_u64)])],
+        &*handler.cursor_free_fences.lock().unwrap(),
+        "the repair must read both regions' contributions under discovery's high"
+    );
+
+    let state = task.state.read().unwrap();
+    assert_eq!(
+        &BTreeMap::from([(1001_u64, 60_u64), (1002_u64, 7_u64)]),
+        state.checkpoints(),
+        "promotion must use discovery's high"
+    );
+    assert_eq!(CheckpointMode::Incremental, state.checkpoint_mode());
+    assert_eq!(
+        vec![window(30, 35)],
+        state.dirty_time_windows.windows().collect::<Vec<_>>(),
+        "the repair must leave the live dirty signal to the next round"
+    );
+}
+
+/// A continuing holder keeps its committed cursor while the child a split created starts from zero,
+/// so the child's rows are read and the rows the holder already consumed are not read twice.
+#[tokio::test]
+async fn test_split_discovery_keeps_a_continuing_holders_committed_scalar() {
+    let TestTaskParts {
+        task, query_engine, ..
+    } = new_fenced_incremental_test_task().await;
+    let task = task.with_source_region_ids(BTreeSet::from([1001_u64, 1002_u64]));
+    seed_split_discovery_state(&task, &[(1001, 100)], (30, 35));
+    let handler = split_discovery_handler(
+        SplitRefusal::MissingRegionInCursorMap,
+        vec![(1001, 118), (1002, 8)],
+        vec![Some(2_000)],
+    );
+    let (frontend, _alive) = split_discovery_frontend(&handler);
+
+    task.execute_once_serialized(&query_engine, &frontend, None)
+        .await
+        .expect_err("the missing holder must fail the round");
+
+    assert_eq!(
+        &vec![Some(
+            serde_json::json!({"1001": 100, "1002": 0}).to_string()
+        )],
+        &*handler.discovery_lowers.lock().unwrap(),
+        "the continuing holder keeps its committed cursor and the child starts at zero"
+    );
+
+    task.execute_once_serialized(&query_engine, &frontend, None)
+        .await
+        .expect("the split repair must complete the round")
+        .expect("the split repair must dispatch");
+
+    let state = task.state.read().unwrap();
+    assert_eq!(
+        &BTreeMap::from([(1001_u64, 118_u64), (1002_u64, 8_u64)]),
+        state.checkpoints(),
+        "the child's writes 1..8 are inside (0, 8] and the holder's consumed rows stay behind (100, 118]"
+    );
+}
+
+/// Two children of a retired parent and a continuing region: one discovery read, all three windows
+/// repaired under one high, and the promotion is exactly the current holders' map.
+#[tokio::test]
+async fn test_split_discovery_serves_two_children_and_a_continuing_region() {
+    let TestTaskParts {
+        task, query_engine, ..
+    } = new_fenced_incremental_test_task().await;
+    let task = task.with_source_region_ids(BTreeSet::from([1002_u64, 1003_u64, 1004_u64]));
+    seed_split_discovery_state(&task, &[(1001, 40), (1003, 20)], (30, 35));
+    let handler = split_discovery_handler(
+        SplitRefusal::AdoptedFileWithoutCreatorCursor,
+        vec![(1002, 12), (1003, 26), (1004, 9)],
+        vec![Some(1_000), Some(11_000), Some(21_000)],
+    );
+    let (frontend, _alive) = split_discovery_frontend(&handler);
+
+    task.execute_once_serialized(&query_engine, &frontend, None)
+        .await
+        .expect_err("the adopted file without a creator cursor must fail the round");
+
+    assert_eq!(1, handler.discoveries.load(Ordering::SeqCst));
+    assert_eq!(
+        &vec![Some(
+            serde_json::json!({"1002": 0, "1003": 20, "1004": 0}).to_string()
+        )],
+        &*handler.discovery_lowers.lock().unwrap(),
+        "the retired parent must be omitted and the continuing region keeps its cursor"
+    );
+    assert_eq!(
+        vec![window(0, 5), window(10, 15), window(20, 25)],
+        repaired_windows(&task),
+        "every window a child holds rows in must be repaired"
+    );
+
+    task.execute_once_serialized(&query_engine, &frontend, None)
+        .await
+        .expect("the split repair must complete the round")
+        .expect("the split repair must dispatch");
+
+    let state = task.state.read().unwrap();
+    assert_eq!(
+        &BTreeMap::from([(1002_u64, 12_u64), (1003_u64, 26_u64), (1004_u64, 9_u64)]),
+        state.checkpoints(),
+        "promotion must be exactly the current holders' map"
+    );
+}
+
+/// A write that lands after discovery, in a window discovery never reported, is still read by the
+/// next delta: the repair promotes discovery's high, not a later watermark.
+#[tokio::test]
+async fn test_split_discovery_promotes_its_high_not_a_later_watermark() {
+    let TestTaskParts {
+        task, query_engine, ..
+    } = new_fenced_incremental_test_task().await;
+    let task = task.with_source_region_ids(BTreeSet::from([1001_u64, 1002_u64]));
+    seed_split_discovery_state(&task, &[(1001, 40)], (30, 35));
+    let mut handler = split_discovery_handler(
+        SplitRefusal::AdoptedFileWithoutCreatorCursor,
+        vec![(1001, 60), (1002, 7)],
+        vec![Some(1_000)],
+    );
+    Arc::get_mut(&mut handler)
+        .expect("the handler should be uniquely owned")
+        .delta_watermarks = vec![(1001, 75), (1002, 9)];
+    let (frontend, _alive) = split_discovery_frontend(&handler);
+
+    task.execute_once_serialized(&query_engine, &frontend, None)
+        .await
+        .expect_err("the refused delta must fail the round");
+    task.state
+        .write()
+        .unwrap()
+        .dirty_time_windows
+        .add_window(Timestamp::new_second(40), Some(Timestamp::new_second(45)));
+
+    task.execute_once_serialized(&query_engine, &frontend, None)
+        .await
+        .expect("the split repair must complete the round")
+        .expect("the split repair must dispatch");
+
+    {
+        let state = task.state.read().unwrap();
+        assert_eq!(
+            &BTreeMap::from([(1001_u64, 60_u64), (1002_u64, 7_u64)]),
+            state.checkpoints(),
+            "the repair must promote discovery's high"
+        );
+    }
+
+    task.execute_once_serialized(&query_engine, &frontend, None)
+        .await
+        .expect("the delta after promotion must complete the round")
+        .expect("the dirty write must dispatch a delta");
+    assert_eq!(
+        &vec![
+            Some(serde_json::json!({"1001": 40}).to_string()),
+            Some(serde_json::json!({"1001": 60, "1002": 7}).to_string()),
+        ],
+        &*handler.delta_lowers.lock().unwrap(),
+        "the delta after promotion must read from discovery's high, so the later write is not skipped"
+    );
+}
+
+/// A substituted cut keeps C's path: the read is refused, no discovery is dispatched, and the round
+/// hands its windows back.
+#[tokio::test]
+async fn test_split_discovery_is_not_dispatched_for_substitution() {
+    let TestTaskParts {
+        task, query_engine, ..
+    } = new_fenced_incremental_test_task().await;
+    let task = task.with_source_region_ids(BTreeSet::from([1001_u64, 1002_u64]));
+    seed_split_discovery_state(&task, &[(1001, 40)], (30, 35));
+    let handler = split_discovery_handler(SplitRefusal::SubstitutedCut, vec![], vec![]);
+    let (frontend, _alive) = split_discovery_frontend(&handler);
+
+    let err = task
+        .execute_once_serialized(&query_engine, &frontend, None)
+        .await
+        .expect_err("a substituted file must fail the round");
+
+    assert_eq!(StatusCode::Unsupported, err.status_code());
+    assert_eq!(
+        0,
+        handler.discoveries.load(Ordering::SeqCst),
+        "a substituted cut is not a moved region, so it must not be rediscovered"
+    );
+    assert!(
+        handler.cursor_free_fences.lock().unwrap().is_empty(),
+        "a refusal must not install a split repair"
+    );
+
+    let state = task.state.read().unwrap();
+    assert_eq!(&BTreeMap::from([(1001_u64, 40_u64)]), state.checkpoints());
+    assert_eq!(CheckpointMode::FullSnapshot, state.checkpoint_mode());
+    assert_eq!(
+        vec![window(30, 35)],
+        state.dirty_time_windows.windows().collect::<Vec<_>>(),
+        "the refused round must hand back the windows it dispatched"
+    );
+}
+
+/// Discovery that cannot prove a complete bound installs no repair: the committed checkpoints and
+/// the live dirty signal stay as they were, and the next round retries the windows.
+#[tokio::test]
+async fn test_split_discovery_failed_proof_leaves_checkpoints_untouched() {
+    let TestTaskParts {
+        task, query_engine, ..
+    } = new_fenced_incremental_test_task().await;
+    let task = task.with_source_region_ids(BTreeSet::from([1001_u64, 1002_u64]));
+    seed_split_discovery_state(&task, &[(1001, 40)], (30, 35));
+    let mut handler = split_discovery_handler(
+        SplitRefusal::AdoptedFileWithoutCreatorCursor,
+        vec![(1001, 60), (1002, 7)],
+        vec![Some(1_000)],
+    );
+    Arc::get_mut(&mut handler)
+        .expect("the handler should be uniquely owned")
+        .discovery_drops = 1;
+    let (frontend, _alive) = split_discovery_frontend(&handler);
+
+    task.execute_once_serialized(&query_engine, &frontend, None)
+        .await
+        .expect_err("the refused delta must fail the round");
+
+    assert_eq!(1, handler.discoveries.load(Ordering::SeqCst));
+    {
+        let state = task.state.read().unwrap();
+        assert!(
+            state.pending_fenced_repair().is_none(),
+            "an incomplete discovery proof must not install a repair"
+        );
+        assert_eq!(
+            &BTreeMap::from([(1001_u64, 40_u64)]),
+            state.checkpoints(),
+            "an incomplete discovery proof must not advance the checkpoints"
+        );
+        assert_eq!(
+            vec![window(30, 35)],
+            state.dirty_time_windows.windows().collect::<Vec<_>>(),
+            "the failed round must hand back the live dirty signal it consumed"
+        );
+    }
+
+    task.execute_once_serialized(&query_engine, &frontend, None)
+        .await
+        .expect("the retry must complete the round")
+        .expect("the retried windows must dispatch");
+    assert_eq!(
+        &vec![None],
+        &*handler.cursor_free_lowers.lock().unwrap(),
+        "the retry must recompute the windows without a cursor"
+    );
+    assert_eq!(
+        1,
+        handler.discoveries.load(Ordering::SeqCst),
+        "the retry must not discover a split again"
+    );
 }
