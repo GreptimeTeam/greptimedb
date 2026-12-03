@@ -13,7 +13,9 @@
 // limitations under the License.
 
 use std::any::Any;
+use std::collections::VecDeque;
 use std::fs;
+use std::future::Future;
 use std::sync::Arc;
 
 use common_telemetry::{debug, info};
@@ -110,6 +112,81 @@ impl EtcdStore {
             .await
             .context(error::EtcdFailedSnafu)
     }
+
+    /// Reads `keys` in a single etcd txn.
+    ///
+    /// Returns the key-values in the order of `keys`; missing keys are skipped.
+    async fn txn_get(
+        &self,
+        keys: &[Vec<u8>],
+        options: &Option<GetOptions>,
+    ) -> Result<Vec<KeyValue>> {
+        let _timer = METRIC_META_TXN_REQUEST
+            .with_label_values(&["etcd", "txn"])
+            .start_timer();
+
+        let get_ops = keys
+            .iter()
+            .map(|key| TxnOp::get(key.clone(), options.clone()))
+            .collect::<Vec<_>>();
+        let txn_res = self
+            .kv_client()
+            .txn(Txn::new().and_then(get_ops))
+            .await
+            .context(error::EtcdFailedSnafu)?;
+
+        let mut kvs = Vec::with_capacity(keys.len());
+        for op_res in txn_res.op_responses() {
+            let mut get_res = match op_res {
+                TxnOpResponse::Get(get_res) => get_res,
+                _ => unreachable!(),
+            };
+            kvs.extend(get_res.take_kvs().into_iter().map(KeyValue::from));
+        }
+
+        Ok(kvs)
+    }
+}
+
+/// Reads `keys` with `fetch`, splitting a group in half and retrying both halves
+/// when its response exceeds the size limit.
+///
+/// The returned key-values keep the order of `keys`. Errors that are not about
+/// the response size are returned as is, and so is a size error for a single key,
+/// since that value can't be read by splitting further.
+///
+/// Every split makes the group strictly smaller, so for `n` keys there are at
+/// most `2n - 1` calls to `fetch`.
+async fn get_with_split<'a, F, Fut>(keys: &'a [Vec<u8>], fetch: F) -> Result<Vec<KeyValue>>
+where
+    F: Fn(&'a [Vec<u8>]) -> Fut,
+    Fut: Future<Output = Result<Vec<KeyValue>>>,
+{
+    let mut kvs = Vec::with_capacity(keys.len());
+    // Groups still to read, in key order. The front one is read next.
+    let mut pending = VecDeque::from([keys]);
+    while let Some(group) = pending.pop_front() {
+        if group.is_empty() {
+            continue;
+        }
+        match fetch(group).await {
+            Ok(group_kvs) => kvs.extend(group_kvs),
+            Err(err) if group.len() > 1 && err.is_exceeded_size_limit() => {
+                let (left, right) = group.split_at(group.len() / 2);
+                debug!(
+                    "Batch get of {} keys exceeded the response size limit, retrying as {} and {} keys",
+                    group.len(),
+                    left.len(),
+                    right.len()
+                );
+                pending.push_front(right);
+                pending.push_front(left);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    Ok(kvs)
 }
 
 #[async_trait::async_trait]
@@ -190,23 +267,16 @@ impl KvBackend for EtcdStore {
     async fn batch_get(&self, req: BatchGetRequest) -> Result<BatchGetResponse> {
         let BatchGet { keys, options } = req.try_into()?;
 
-        let get_ops: Vec<_> = keys
+        // Each chunk fits in one txn. A chunk whose values together exceed the
+        // response size limit is split further by `get_with_split`.
+        let groups = keys
+            .chunks(self.max_txn_ops)
+            .map(|chunk| get_with_split(chunk, |keys| self.txn_get(keys, &options)));
+        let kvs = futures::future::try_join_all(groups)
+            .await?
             .into_iter()
-            .map(|key| TxnOp::get(key, options.clone()))
+            .flatten()
             .collect();
-
-        let txn_responses = self.do_multi_txn(get_ops).await?;
-
-        let mut kvs = vec![];
-        for txn_res in txn_responses {
-            for op_res in txn_res.op_responses() {
-                let mut get_res = match op_res {
-                    TxnOpResponse::Get(get_res) => get_res,
-                    _ => unreachable!(),
-                };
-                kvs.extend(get_res.take_kvs().into_iter().map(KeyValue::from));
-            }
-        }
 
         Ok(BatchGetResponse { kvs })
     }
@@ -523,6 +593,9 @@ pub fn create_etcd_tls_options(tls_config: &TlsOption) -> Result<Option<TlsOptio
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
     use etcd_client::ConnectOptions;
 
     use super::*;
@@ -619,6 +692,123 @@ mod tests {
         let _ = delete.options.unwrap();
     }
 
+    fn size_limit_error() -> Error {
+        let status = tonic::Status::out_of_range(
+            "Error, decoded message length too large: found 30 bytes, the limit is: 20 bytes",
+        );
+        Err::<(), _>(etcd_client::Error::GRpcStatus(status))
+            .context(error::EtcdFailedSnafu)
+            .unwrap_err()
+    }
+
+    /// Returns a fetch fn that reads from `store` and fails with a size error when
+    /// the values of a group add up to more than `limit` bytes. Every call records
+    /// the group size in `calls`.
+    fn fake_fetch<'a>(
+        store: &'a HashMap<Vec<u8>, Vec<u8>>,
+        limit: usize,
+        calls: &'a Mutex<Vec<usize>>,
+    ) -> impl Fn(&[Vec<u8>]) -> futures::future::Ready<Result<Vec<KeyValue>>> + 'a {
+        move |keys| {
+            calls.lock().unwrap().push(keys.len());
+            let kvs = keys
+                .iter()
+                .filter_map(|key| {
+                    store.get(key).map(|value| KeyValue {
+                        key: key.clone(),
+                        value: value.clone(),
+                    })
+                })
+                .collect::<Vec<_>>();
+            let size = kvs.iter().map(|kv| kv.value.len()).sum::<usize>();
+            if size > limit {
+                futures::future::ready(Err(size_limit_error()))
+            } else {
+                futures::future::ready(Ok(kvs))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_get_with_split_returns_values_that_fit_alone() {
+        let keys = (0..8)
+            .map(|i| format!("key{i}").into_bytes())
+            .collect::<Vec<_>>();
+        // `key3` is missing, every other value is 10 bytes.
+        let store = keys
+            .iter()
+            .filter(|key| key.as_slice() != b"key3")
+            .map(|key| (key.clone(), vec![b'v'; 10]))
+            .collect::<HashMap<_, _>>();
+        let calls = Mutex::new(vec![]);
+
+        // At most two values fit in one response.
+        let kvs = get_with_split(&keys, fake_fetch(&store, 20, &calls))
+            .await
+            .unwrap();
+
+        let got = kvs.into_iter().map(|kv| kv.key).collect::<Vec<_>>();
+        let expected = keys
+            .iter()
+            .filter(|key| key.as_slice() != b"key3")
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(expected, got);
+        // 8 -> 4 + 4 -> (2 + 2) + (2 + 2)
+        assert_eq!(vec![8, 4, 2, 2, 4, 2, 2], *calls.lock().unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_get_with_split_single_oversized_value() {
+        let keys = vec![b"small".to_vec(), b"big".to_vec()];
+        let store = HashMap::from([
+            (b"small".to_vec(), vec![b'v'; 10]),
+            (b"big".to_vec(), vec![b'v'; 30]),
+        ]);
+        let calls = Mutex::new(vec![]);
+
+        let err = get_with_split(&keys, fake_fetch(&store, 20, &calls))
+            .await
+            .unwrap_err();
+
+        assert!(err.is_exceeded_size_limit(), "{err:?}");
+        assert_eq!(vec![2, 1, 1], *calls.lock().unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_get_with_split_propagates_other_errors() {
+        let keys = vec![b"k1".to_vec(), b"k2".to_vec()];
+        let calls = Mutex::new(0);
+
+        let err = get_with_split(&keys, |_| {
+            *calls.lock().unwrap() += 1;
+            futures::future::ready(
+                Err::<Vec<KeyValue>, _>(etcd_client::Error::GRpcStatus(
+                    tonic::Status::unavailable("etcd is down"),
+                ))
+                .context(error::EtcdFailedSnafu),
+            )
+        })
+        .await
+        .unwrap_err();
+
+        assert!(!err.is_exceeded_size_limit(), "{err:?}");
+        assert_eq!(1, *calls.lock().unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_get_with_split_empty_keys() {
+        let calls = Mutex::new(vec![]);
+        let store = HashMap::new();
+
+        let kvs = get_with_split(&[], fake_fetch(&store, 20, &calls))
+            .await
+            .unwrap();
+
+        assert!(kvs.is_empty());
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
     use crate::kv_backend::test::{
         prepare_kv_with_prefix, test_kv_batch_delete_with_prefix, test_kv_batch_get_with_prefix,
         test_kv_compare_and_put_with_prefix, test_kv_delete_range_with_prefix,
@@ -687,6 +877,62 @@ mod tests {
             test_kv_batch_get_with_prefix(&kv_backend, prefix.to_vec()).await;
             unprepare_kv(&kv_backend, prefix).await;
         }
+    }
+
+    #[tokio::test]
+    async fn test_batch_get_exceeds_response_size_limit() {
+        let Some(mut kv_backend) = build_kv_backend().await else {
+            return;
+        };
+        // Small limit so each value fits alone but the batch doesn't.
+        kv_backend.set_max_decoding_size(1024 * 1024);
+        let prefix = b"batchGetSizeLimit/";
+        let key = |name: &str| [prefix.as_slice(), name.as_bytes()].concat();
+
+        let mut keys = vec![];
+        for i in 0..8 {
+            let key = key(&format!("key{i}"));
+            // One put per key, a single request with every value would hit etcd's
+            // `--max-request-bytes`.
+            kv_backend
+                .put(PutRequest {
+                    key: key.clone(),
+                    value: vec![b'v'; 300 * 1024],
+                    prev_kv: false,
+                })
+                .await
+                .unwrap();
+            keys.push(key);
+        }
+        let mut request_keys = keys.clone();
+        request_keys.insert(4, key("missing"));
+
+        let resp = kv_backend
+            .batch_get(BatchGetRequest { keys: request_keys })
+            .await
+            .unwrap();
+        let got = resp.kvs.into_iter().map(|kv| kv.key).collect::<Vec<_>>();
+        assert_eq!(keys, got);
+
+        // A single value over the limit can't be split, the error is returned.
+        let big = key("big");
+        kv_backend
+            .put(PutRequest {
+                key: big.clone(),
+                value: vec![b'v'; 1200 * 1024],
+                prev_kv: false,
+            })
+            .await
+            .unwrap();
+        let err = kv_backend
+            .batch_get(BatchGetRequest {
+                keys: vec![keys[0].clone(), big],
+            })
+            .await
+            .unwrap_err();
+        assert!(err.is_exceeded_size_limit(), "{err:?}");
+
+        unprepare_kv(&kv_backend, prefix).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
