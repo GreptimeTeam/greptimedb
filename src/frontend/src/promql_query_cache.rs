@@ -18,7 +18,8 @@
 //! time: with grid phase `p` and chunk length `c` (the configured `chunk` rounded down
 //! to whole steps, at least 20), chunk `k` is `[p + k*c, p + (k+1)*c)`, so a sliding
 //! window keeps its interior chunks. Only whole chunks older than `now - tail` are
-//! cached; the partial edges and the tail are [`DirectSpan`]s.
+//! cached; a partial edge of the coverage is served by slicing it out of the canonical
+//! chunk that contains it ([`Edge::FromChunk`]), and the tail is read as it is.
 //!
 //! Freshness is the entry's age alone: an entry is served until `ttl`, so a late or
 //! backfilled row inside a cached chunk stays invisible for up to `ttl`. Entries are
@@ -267,34 +268,111 @@ impl TimeChunk {
     }
 }
 
-/// Why a span must be executed without the cache.
+/// Why a span is executed as it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DirectReason {
     /// A partial chunk at one end of the request, or the gaps around the cacheable
-    /// chunks. Its points are cacheable in principle but this request does not
-    /// cover a whole canonical chunk there.
+    /// chunks. Its points are cacheable in principle, but the chunk that holds them is
+    /// not one the cache may answer from: it reaches past `now - tail`, reaches before
+    /// the epoch, or does not hold the span whole.
     Edge,
     /// Points at or after `now - tail`, which may still be receiving data.
     Tail,
 }
 
-/// A span the caller must execute directly, and why.
+/// One span of a plan that is not a whole chunk of the request: an edge of the coverage,
+/// or the tail.
+///
+/// An edge of the coverage lies inside one canonical chunk — the one that ends where the
+/// request's first whole chunk starts, or the one that starts where its last one ends — so
+/// planning names the chunk the span was cut from. That name is a [`TimeChunk`] rather
+/// than a key because planning has no identity; [`PromqlRollupCache::plan`] keys it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DirectSpan {
+pub struct EdgeSpan {
     span: TimeChunk,
     reason: DirectReason,
+    /// The canonical chunk the span was cut from, when a hit may serve it from there.
+    containing: Option<TimeChunk>,
 }
 
-impl DirectSpan {
-    /// The span to execute without the cache.
+impl EdgeSpan {
+    /// The span to serve.
     pub fn span(&self) -> TimeChunk {
         self.span
     }
 
-    /// Why the span is not cacheable.
-    #[cfg(test)]
+    /// Why the span is not served from memory.
     pub fn reason(&self) -> DirectReason {
         self.reason
+    }
+
+    /// The canonical chunk a hit serves the span from, when one does.
+    pub fn containing(&self) -> Option<TimeChunk> {
+        self.containing
+    }
+
+    /// The same span, keeping `containing` only when a hit may serve the span out of it.
+    ///
+    /// A chunk answers the span only when the cache may hold it at all — no point before
+    /// the epoch, none at or after `now - tail` — and when the span lies inside it: a span
+    /// that an edge and a tail merged into reaches past the chunk it started in, and is
+    /// read as it is.
+    fn servable(self, cutoff_ms: i64) -> Self {
+        let containing = self.containing.filter(|chunk| {
+            chunk.start_ms() >= 0
+                && chunk.end_ms() <= cutoff_ms
+                && chunk.start_ms() <= self.span.start_ms()
+                && self.span.end_ms() <= chunk.end_ms()
+        });
+        Self { containing, ..self }
+    }
+}
+
+/// One span of a planned statement that is not a whole chunk of the request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Edge {
+    /// A span no chunk can serve: it is executed as it is, and never stored.
+    Direct {
+        /// The span to execute.
+        span: TimeChunk,
+        /// Why no chunk serves it.
+        reason: DirectReason,
+    },
+    /// A partial span inside the canonical chunk `key`.
+    ///
+    /// A hit slices the span's rows out of the chunk's payload; a miss executes the span
+    /// and stores nothing, because a partial read is not a whole chunk.
+    FromChunk {
+        /// The canonical chunk that contains `span`.
+        key: TimeChunkKey,
+        /// The part of that chunk this statement asks for.
+        span: TimeChunk,
+    },
+}
+
+impl Edge {
+    /// The span to serve.
+    pub fn span(&self) -> TimeChunk {
+        match self {
+            Self::Direct { span, .. } | Self::FromChunk { span, .. } => *span,
+        }
+    }
+
+    /// Why no chunk serves the span, when none does.
+    #[cfg(test)]
+    pub fn reason(&self) -> DirectReason {
+        match self {
+            Self::Direct { reason, .. } => *reason,
+            Self::FromChunk { .. } => DirectReason::Edge,
+        }
+    }
+
+    /// The canonical chunk a hit serves the span from, when one does.
+    pub fn containing(&self) -> Option<&TimeChunkKey> {
+        match self {
+            Self::Direct { .. } => None,
+            Self::FromChunk { key, .. } => Some(key),
+        }
     }
 }
 
@@ -391,30 +469,23 @@ impl From<WindowError> for BypassReason {
     }
 }
 
-/// The cacheable chunks and the direct spans of one statement.
+/// The cacheable chunks and the edge spans of one statement.
 ///
-/// The chunks and the direct spans partition the requested coverage exactly once
-/// each, in increasing order of time: the direct spans are disjoint, and together
-/// with the chunks they leave neither a gap nor an overlap.
+/// The chunks and the edge spans partition the requested coverage exactly once each, in
+/// increasing order of time: the edge spans are disjoint, and together with the chunks they
+/// leave neither a gap nor an overlap.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChunkSpans {
     span: QuerySpan,
     chunks: Vec<TimeChunk>,
-    direct: Vec<DirectSpan>,
+    edges: Vec<EdgeSpan>,
     tail: Option<TimeChunk>,
 }
 
 impl ChunkSpans {
-    /// The coverage, chunks, direct spans, and tail.
-    pub fn into_parts(
-        self,
-    ) -> (
-        QuerySpan,
-        Vec<TimeChunk>,
-        Vec<DirectSpan>,
-        Option<TimeChunk>,
-    ) {
-        (self.span, self.chunks, self.direct, self.tail)
+    /// The coverage, chunks, edge spans, and tail.
+    pub fn into_parts(self) -> (QuerySpan, Vec<TimeChunk>, Vec<EdgeSpan>, Option<TimeChunk>) {
+        (self.span, self.chunks, self.edges, self.tail)
     }
 }
 
@@ -428,9 +499,9 @@ impl ChunkSpans {
 ///   aligned chunk length `c` a bound is `p + k * c`;
 /// - a chunk is cacheable only when every one of its points is requested and every
 ///   one of them is older than `now - tail`;
-/// - everything else — the partial chunks at either end and the whole tail — is
-///   returned as [`DirectSpan`]s, because a partial chunk must never be keyed as a
-///   full one.
+/// - everything else — the partial chunks at either end and the whole tail — is returned
+///   as an [`EdgeSpan`], because a partial chunk must never be keyed as a full one. An
+///   edge span names the canonical chunk it lies in; the tail names none.
 ///
 /// Chunking selects output points only: the evaluator still has to read the input
 /// history each point folds.
@@ -478,9 +549,21 @@ pub fn plan_chunks(
     // request.
     let head_end = if chunks.is_empty() { 0 } else { first_chunk };
     let tail_from = if chunks.is_empty() { 0 } else { next };
-    let mut direct = Vec::new();
-    let head_tail = push_direct_region(&grid, &mut direct, 0, head_end, tail_start)?;
-    let last_tail = push_direct_region(&grid, &mut direct, tail_from, points, tail_start)?;
+    // The canonical chunk each edge lies in: the one that ends where the first whole chunk
+    // starts, and the one that starts where the last one ends. Both are canonical bounds of
+    // this grid, so the chunk holding an edge is one of the cache's own chunks. With no whole
+    // chunk the coverage is one region whose both ends lie in the chunk that holds its first
+    // point, which is the one that ends at the first canonical bound.
+    let head_chunk = canonical_chunk_before(&grid, chunk_ms, first_chunk)?;
+    let tail_chunk = if chunks.is_empty() {
+        head_chunk
+    } else {
+        canonical_chunk_after(&grid, chunk_ms, next)?
+    };
+    let mut edges = Vec::new();
+    let head_tail = push_direct_region(&grid, &mut edges, 0, head_end, tail_start, head_chunk)?;
+    let last_tail =
+        push_direct_region(&grid, &mut edges, tail_from, points, tail_start, tail_chunk)?;
     // Merging folds a region's tail part into the edge span before it, and the merged span
     // keeps the edge reason, so the tail is the one the region reported instead of the one
     // a scan of reasons would find.
@@ -489,7 +572,10 @@ pub fn plan_chunks(
     Ok(ChunkSpans {
         span,
         chunks,
-        direct,
+        edges: edges
+            .into_iter()
+            .map(|edge| edge.servable(cutoff_ms))
+            .collect(),
         tail,
     })
 }
@@ -555,52 +641,94 @@ fn first_canonical_chunk(grid: &WindowGrid, chunk_ms: i64) -> Result<u64, Bypass
     u64::try_from(index).map_err(|_| BypassReason::Overflow)
 }
 
-/// Appends the direct spans that the grid indexes `[from, to)` split into at
-/// `tail_start`, answering the tail part it covers.
+/// The canonical chunk that ends at grid index `index`.
+///
+/// Canonical bounds are `phase + k*c`, so the whole chunk that starts at a bound ends at the
+/// next one, and the chunk that ends at it is the one before: the chunk an edge span cut off
+/// at the request's first whole chunk lies in.
+fn canonical_chunk_before(
+    grid: &WindowGrid,
+    chunk_ms: i64,
+    index: u64,
+) -> Result<TimeChunk, BypassReason> {
+    let end_ms = grid.point_ms(index)?;
+    let start_ms = end_ms.checked_sub(chunk_ms).ok_or(BypassReason::Overflow)?;
+    Ok(TimeChunk::new(start_ms, end_ms))
+}
+
+/// The canonical chunk that starts at grid index `index`: the one the edge span after the
+/// request's last whole chunk lies in.
+fn canonical_chunk_after(
+    grid: &WindowGrid,
+    chunk_ms: i64,
+    index: u64,
+) -> Result<TimeChunk, BypassReason> {
+    let start_ms = grid.point_ms(index)?;
+    let end_ms = start_ms
+        .checked_add(chunk_ms)
+        .ok_or(BypassReason::Overflow)?;
+    Ok(TimeChunk::new(start_ms, end_ms))
+}
+
+/// Appends the edge spans that the grid indexes `[from, to)` split into at `tail_start`,
+/// answering the tail part it covers.
+///
+/// `containing` is the canonical chunk the region's edge lies in.
 fn push_direct_region(
     grid: &WindowGrid,
-    direct: &mut Vec<DirectSpan>,
+    edges: &mut Vec<EdgeSpan>,
     from: u64,
     to: u64,
     tail_start: u64,
+    containing: TimeChunk,
 ) -> Result<Option<TimeChunk>, BypassReason> {
     let tail_from = from.max(tail_start).min(to);
-    push_direct_span(grid, direct, from, tail_from, DirectReason::Edge)?;
+    push_direct_span(
+        grid,
+        edges,
+        from,
+        tail_from,
+        DirectReason::Edge,
+        Some(containing),
+    )?;
     if tail_from >= to {
         return Ok(None);
     }
-    push_direct_span(grid, direct, tail_from, to, DirectReason::Tail)?;
+    push_direct_span(grid, edges, tail_from, to, DirectReason::Tail, None)?;
     Ok(Some(TimeChunk::new(
         grid.point_ms(tail_from)?,
         grid.point_ms(to)?,
     )))
 }
 
-/// Appends one direct span, merging it into the previous one when they are contiguous.
+/// Appends one span, merging it into the previous one when they are contiguous.
 ///
-/// A merged span keeps the reason of its first part, so a span that an edge and a tail
-/// part both cover reads as the edge it starts with: both are read the same way.
+/// A merged span keeps the reason and the containing chunk of its first part, so a span that
+/// an edge and a tail part both cover reads as the edge it starts with: both are read the
+/// same way.
 fn push_direct_span(
     grid: &WindowGrid,
-    direct: &mut Vec<DirectSpan>,
+    edges: &mut Vec<EdgeSpan>,
     from: u64,
     to: u64,
     reason: DirectReason,
+    containing: Option<TimeChunk>,
 ) -> Result<(), BypassReason> {
     if from >= to {
         return Ok(());
     }
     let start_ms = grid.point_ms(from)?;
     let end_ms = grid.point_ms(to)?;
-    if let Some(last) = direct.last_mut()
+    if let Some(last) = edges.last_mut()
         && last.span.end_ms() == start_ms
     {
         last.span = TimeChunk::new(last.span.start_ms(), end_ms);
         return Ok(());
     }
-    direct.push(DirectSpan {
+    edges.push(EdgeSpan {
         span: TimeChunk::new(start_ms, end_ms),
         reason,
+        containing,
     });
     Ok(())
 }
@@ -741,13 +869,13 @@ impl PromqlRollupCacheConfig {
     }
 }
 
-/// A statement planned into the chunk keys a lookup uses, plus what to read
-/// directly.
+/// A statement planned into the chunk keys a lookup uses, plus the spans no whole chunk of
+/// its own covers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlannedChunks {
     span: QuerySpan,
     chunks: Vec<TimeChunkKey>,
-    direct: Vec<DirectSpan>,
+    edges: Vec<Edge>,
     tail: Option<TimeChunk>,
 }
 
@@ -763,9 +891,9 @@ impl PlannedChunks {
         &self.chunks
     }
 
-    /// The spans to execute without the cache, in time order.
-    pub fn direct(&self) -> &[DirectSpan] {
-        &self.direct
+    /// The spans that are not whole chunks of the statement, in time order.
+    pub fn edges(&self) -> &[Edge] {
+        &self.edges
     }
 
     /// The part of the coverage at or after `now - tail`.
@@ -958,15 +1086,15 @@ impl PromqlRollupCache {
         self.entries.run_pending_tasks();
     }
 
-    /// Plans `stmt` of `identity` into chunk keys and direct spans as of `now`.
+    /// Plans `stmt` of `identity` into chunk keys and edge spans as of `now`.
     ///
-    /// The returned direct spans are the caller's to send to storage; their points
-    /// are never cached.
+    /// An edge span is served out of the stored chunk that contains it when one can answer
+    /// it; the rest is the caller's to send to storage, and their points are never cached.
     pub fn plan(&self, identity: QueryIdentity, stmt: &EvalStmt, now: SystemTime) -> ChunkPlan {
         match plan_chunks(stmt, self.config.tail(), self.config.chunk(), now) {
             Err(reason) => ChunkPlan::Bypass(reason),
             Ok(spans) => {
-                let (span, chunks, direct, tail) = spans.into_parts();
+                let (span, chunks, edges, tail) = spans.into_parts();
                 // One allocation for every key of this request: a year of five-minute
                 // chunks is a hundred thousand keys, and none of them may copy the query.
                 let identity = Arc::new(identity);
@@ -974,10 +1102,23 @@ impl PromqlRollupCache {
                     .into_iter()
                     .map(|chunk| TimeChunkKey::from_shared(identity.clone(), chunk))
                     .collect();
+                let edges = edges
+                    .into_iter()
+                    .map(|edge| match edge.containing() {
+                        Some(chunk) => Edge::FromChunk {
+                            key: TimeChunkKey::from_shared(identity.clone(), chunk),
+                            span: edge.span(),
+                        },
+                        None => Edge::Direct {
+                            span: edge.span(),
+                            reason: edge.reason(),
+                        },
+                    })
+                    .collect();
                 ChunkPlan::Planned(PlannedChunks {
                     span,
                     chunks,
-                    direct,
+                    edges,
                     tail,
                 })
             }
@@ -1152,12 +1293,7 @@ mod tests {
         cache: &PromqlRollupCache,
         stmt: &EvalStmt,
         now: SystemTime,
-    ) -> (
-        QuerySpan,
-        Vec<TimeChunk>,
-        Vec<DirectSpan>,
-        Option<TimeChunk>,
-    ) {
+    ) -> (QuerySpan, Vec<TimeChunk>, Vec<Edge>, Option<TimeChunk>) {
         planned_for(identity(), cache, stmt, now)
     }
 
@@ -1167,17 +1303,12 @@ mod tests {
         cache: &PromqlRollupCache,
         stmt: &EvalStmt,
         now: SystemTime,
-    ) -> (
-        QuerySpan,
-        Vec<TimeChunk>,
-        Vec<DirectSpan>,
-        Option<TimeChunk>,
-    ) {
+    ) -> (QuerySpan, Vec<TimeChunk>, Vec<Edge>, Option<TimeChunk>) {
         match cache.plan(identity, stmt, now) {
             ChunkPlan::Planned(planned) => (
                 planned.span(),
                 planned.chunks().iter().map(|key| key.chunk()).collect(),
-                planned.direct().to_vec(),
+                planned.edges().to_vec(),
                 planned.tail(),
             ),
             ChunkPlan::Bypass(reason) => panic!("the statement should plan: {reason}"),
@@ -1185,12 +1316,22 @@ mod tests {
     }
 
     /// Every span a plan returns, in time order, must partition the coverage exactly
-    /// once.
-    fn assert_partition(span: QuerySpan, chunks: &[TimeChunk], direct: &[DirectSpan]) {
+    /// once, and an edge span served out of a chunk must lie inside it.
+    fn assert_partition(span: QuerySpan, chunks: &[TimeChunk], edges: &[Edge]) {
+        for edge in edges {
+            if let Some(key) = edge.containing() {
+                let chunk = key.chunk();
+                assert!(
+                    chunk.start_ms() <= edge.span().start_ms()
+                        && edge.span().end_ms() <= chunk.end_ms(),
+                    "{edge:?} is not inside the chunk it names: {chunk:?}"
+                );
+            }
+        }
         let mut spans: Vec<TimeChunk> = chunks
             .iter()
             .copied()
-            .chain(direct.iter().map(|span| span.span()))
+            .chain(edges.iter().map(|edge| edge.span()))
             .collect();
         spans.sort_by_key(|span| span.start_ms());
         assert_eq!(
@@ -1242,6 +1383,67 @@ mod tests {
                 TimeChunk::new(HEAD_MS + CHUNK_MS, HEAD_MS + 2 * CHUNK_MS),
                 TimeChunk::new(HEAD_MS + 2 * CHUNK_MS, HEAD_MS + 3 * CHUNK_MS),
             ]
+        );
+    }
+
+    #[test]
+    fn an_edge_span_is_keyed_by_the_chunk_that_contains_it() {
+        let cache = cache();
+        // Forty-two points one step into a canonical chunk: one whole chunk in the middle,
+        // a partial head before it and a partial tail after it.
+        let stmt = stmt_from(
+            "rate(http_requests_total[5m])",
+            HEAD_MS + STEP_MS,
+            42,
+            STEP_MS,
+        );
+        let (span, chunks, edges, tail) = planned(&cache, &stmt, at(LATER_MS));
+        assert_partition(span, &chunks, &edges);
+        assert_eq!(tail, None);
+        assert_eq!(
+            chunks,
+            vec![TimeChunk::new(HEAD_MS + CHUNK_MS, HEAD_MS + 2 * CHUNK_MS)]
+        );
+
+        let head = edges.first().expect("the request has a head edge");
+        assert_eq!(
+            Some(TimeChunk::new(HEAD_MS, HEAD_MS + CHUNK_MS)),
+            head.containing().map(|key| key.chunk()),
+            "the head edge is keyed by the chunk before the first whole one"
+        );
+        assert_eq!(
+            TimeChunk::new(HEAD_MS + STEP_MS, HEAD_MS + CHUNK_MS),
+            head.span()
+        );
+
+        let last = edges.last().expect("the request has a tail edge");
+        assert_eq!(
+            Some(TimeChunk::new(
+                HEAD_MS + 2 * CHUNK_MS,
+                HEAD_MS + 3 * CHUNK_MS
+            )),
+            last.containing().map(|key| key.chunk()),
+            "the tail edge is keyed by the chunk after the last whole one"
+        );
+        assert_eq!(
+            TimeChunk::new(HEAD_MS + 2 * CHUNK_MS, HEAD_MS + 2 * CHUNK_MS + 3 * STEP_MS),
+            last.span()
+        );
+
+        // A span whose containing chunk starts before the epoch is read as it is: the chunk
+        // is not one the cache may hold, however old its points are.
+        let pre_epoch = stmt_from("rate(http_requests_total[5m])", -STEP_MS, 42, STEP_MS);
+        let (span, chunks, edges, _) = planned(&cache, &pre_epoch, at(LATER_MS));
+        assert_partition(span, &chunks, &edges);
+        assert_eq!(
+            TimeChunk::new(-STEP_MS, 0),
+            edges.first().expect("the request has a head edge").span()
+        );
+        assert!(
+            edges
+                .first()
+                .is_some_and(|edge| edge.containing().is_none()),
+            "the chunk that holds the head edge reaches before the epoch"
         );
     }
 

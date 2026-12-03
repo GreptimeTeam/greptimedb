@@ -14,16 +14,21 @@
 
 //! Cache-aware execution of one PromQL range query.
 //!
-//! [`PromqlRollupCache::plan`] splits the statement into canonical chunks and direct
-//! spans. A hit serves the stored rows; a miss executes the chunk's subwindow
-//! ([`windowed_eval_stmt`]), reads it to the end, and inserts it; a direct span (the
-//! partial chunks at either edge and the tail) is executed and never inserted. There
-//! is no single-flight: concurrent misses on one chunk each execute it.
+//! [`PromqlRollupCache::plan`] splits the statement into canonical chunks and the spans
+//! that are not whole chunks of it: the partial chunk at either edge and the tail. A hit
+//! serves the stored rows; a miss executes the chunk's subwindow
+//! ([`windowed_eval_stmt`]), reads it to the end, and inserts it. A partial edge lies
+//! inside the canonical chunk before or after the whole ones, so a hit of that chunk serves
+//! the edge by slicing the edge's rows out of the chunk's payload, while a miss of it
+//! executes the edge and inserts nothing: a partial read is never keyed as a whole chunk.
+//! The tail is always executed and never inserted. There is no single-flight: concurrent
+//! misses on one chunk each execute it.
 //!
 //! Annotations are recorded per window read, not per chunk: a run of consecutive misses
 //! is one read, so every chunk of the run carries that read's warnings and infos
-//! ([`CachedAnnotations`]). A hit replays the messages of the read behind it, which may
-//! mention points outside the chunk it serves.
+//! ([`CachedAnnotations`]). A hit replays the messages of the read behind it, and an edge
+//! sliced out of a chunk serves the messages of that chunk's read, because it is served by
+//! one: they may mention points outside the span that was sliced.
 //!
 //! [`windowed_eval_stmt`]: query::promql::window::windowed_eval_stmt
 
@@ -51,7 +56,7 @@ use table::metadata::TableId;
 
 use crate::instance::{Instance, map_query_output};
 use crate::promql_query_cache::{
-    CachedAnnotations, ChunkPlan, DirectSpan, Lookup, PlanSchema, PromqlRollupCache, QueryIdentity,
+    CachedAnnotations, ChunkPlan, Edge, Lookup, PlanSchema, PromqlRollupCache, QueryIdentity,
     QueryRoute, TimeChunk, TimeChunkKey,
 };
 
@@ -421,7 +426,7 @@ where
 
     // A lookup is local, so resolving every span first is what tells the misses that are
     // adjacent apart from the hits between them.
-    let steps = resolve(cache, planned.chunks(), planned.direct());
+    let steps = resolve(cache, planned.chunks(), planned.edges());
     let mut merged = MergedRows::default();
     let mut warnings = Vec::new();
     let mut infos = Vec::new();
@@ -439,8 +444,22 @@ where
                 }
                 annotations.clone()
             }
-            Step::Direct(direct) => {
-                let window = execute_span(executor, stmt, &grid, direct.span()).await?;
+            Step::EdgeHit {
+                payload,
+                annotations,
+                span,
+            } => {
+                // An edge is a read of a chunk the cache already holds: its rows are the
+                // chunk's rows, and only the ones this statement asks for are served.
+                let rows = slice_span(clone_rows(payload)?, *span)?;
+                next += 1;
+                if !merged.push(rows) {
+                    return Ok(RangeOutcome::Bypassed);
+                }
+                annotations.clone()
+            }
+            Step::Direct(span) => {
+                let window = execute_span(executor, stmt, &grid, *span).await?;
                 next += 1;
                 if !merged.push(window.rows) {
                     return Ok(RangeOutcome::Bypassed);
@@ -481,17 +500,25 @@ enum Step<'a> {
     /// A chunk that is not resident: it is read and, if the read joins the result,
     /// stored.
     Miss(&'a TimeChunkKey),
+    /// An edge whose containing chunk is resident: its rows are sliced out of that chunk's
+    /// payload, so nothing is read and nothing is stored.
+    EdgeHit {
+        payload: Arc<RecordBatches>,
+        annotations: Arc<CachedAnnotations>,
+        /// The part of the payload this statement asks for.
+        span: TimeChunk,
+    },
     /// A span that must be read and must never be stored.
-    Direct(&'a DirectSpan),
+    Direct(TimeChunk),
 }
 
 /// Every span of the plan in time order, each resolved to what serving it takes.
 fn resolve<'a>(
     cache: &PromqlRollupCache,
     chunks: &'a [TimeChunkKey],
-    direct: &'a [DirectSpan],
+    edges: &'a [Edge],
 ) -> Vec<Step<'a>> {
-    ascending_spans(chunks, direct)
+    ascending_spans(chunks, edges)
         .into_iter()
         .map(|span| match span {
             Span::Chunk(key) => match cache.lookup(key) {
@@ -504,7 +531,23 @@ fn resolve<'a>(
                 },
                 Lookup::Miss(_) => Step::Miss(key),
             },
-            Span::Direct(direct) => Step::Direct(direct),
+            // An edge is served out of the chunk that contains it, on the same terms a
+            // whole chunk is served on: a hit serves it, and a miss leaves it a read.
+            Span::Edge(Edge::FromChunk { key, span }) => {
+                let span = *span;
+                match cache.lookup(key) {
+                    Lookup::Hit {
+                        payload,
+                        annotations,
+                    } => Step::EdgeHit {
+                        payload,
+                        annotations,
+                        span,
+                    },
+                    Lookup::Miss(_) => Step::Direct(span),
+                }
+            }
+            Span::Edge(Edge::Direct { span, .. }) => Step::Direct(*span),
         })
         .collect()
 }
@@ -577,24 +620,72 @@ fn split_window(
     rows: RecordBatches,
     chunks: &[TimeChunk],
 ) -> server_error::Result<Vec<RecordBatches>> {
+    cut_rows(&rows, chunks, RowsOutside::Fail)
+}
+
+/// The rows of `span` out of `rows`, which hold the whole chunk that contains it.
+///
+/// A stored chunk is the read of every point inside it, so the points a partial span does
+/// not name are dropped rather than refused: they are the neighbours' answer, not this
+/// span's.
+fn slice_span(rows: RecordBatches, span: TimeChunk) -> server_error::Result<RecordBatches> {
+    let mut parts = cut_rows(&rows, &[span], RowsOutside::Drop)?;
+    Ok(parts.remove(0))
+}
+
+/// What rows whose timestamp no span of `spans` covers mean.
+#[derive(Debug, Clone, Copy)]
+enum RowsOutside {
+    /// The rows were read for exactly these spans, so a point outside them is an internal
+    /// inconsistency.
+    Fail,
+    /// The rows hold more than the spans: only the rows inside are kept.
+    Drop,
+}
+
+/// The rows of `rows` cut into the rows of each span of `spans`, in that order.
+///
+/// Every span comes back, empty when no row of `rows` falls in it; what the rows outside
+/// them mean is [`RowsOutside`]'s to say.
+fn cut_rows(
+    rows: &RecordBatches,
+    spans: &[TimeChunk],
+    outside: RowsOutside,
+) -> server_error::Result<Vec<RecordBatches>> {
     let schema = rows.schema();
-    let mut parts = chunks.iter().map(|_| Vec::new()).collect::<Vec<_>>();
-    for batch in rows.take() {
+    let mut parts = spans.iter().map(|_| Vec::new()).collect::<Vec<_>>();
+    for batch in rows.iter() {
         if batch.num_rows() == 0 {
             continue;
         }
-        let column = timestamp_column(&batch)?;
+        let column = timestamp_column(batch)?;
         let mut first = 0;
-        let mut current = chunk_of(chunks, timestamp_ms(&batch, column, 0)?)?;
-        for row in 1..batch.num_rows() {
-            let index = chunk_of(chunks, timestamp_ms(&batch, column, row)?)?;
+        let mut current = None;
+        for row in 0..batch.num_rows() {
+            let ms = timestamp_ms(batch, column, row)?;
+            let index = match (span_of(spans, ms), outside) {
+                (Some(index), _) => Some(index),
+                (None, RowsOutside::Drop) => None,
+                (None, RowsOutside::Fail) => {
+                    return Err(UnexpectedResultSnafu {
+                        reason: format!(
+                            "a window read the point {ms}, which no chunk of its run covers"
+                        ),
+                    }
+                    .build());
+                }
+            };
             if index != current {
-                parts[current].push(slice_batch(&batch, first, row - first)?);
+                if let Some(previous) = current {
+                    parts[previous].push(slice_batch(batch, first, row - first)?);
+                }
                 first = row;
                 current = index;
             }
         }
-        parts[current].push(slice_batch(&batch, first, batch.num_rows() - first)?);
+        if let Some(last) = current {
+            parts[last].push(slice_batch(batch, first, batch.num_rows() - first)?);
+        }
     }
     parts
         .into_iter()
@@ -696,19 +787,16 @@ fn timestamp_ms(batch: &RecordBatch, column: usize, row: usize) -> server_error:
         })
 }
 
-/// The index of the chunk of `chunks` that holds `ms`.
+/// The index of the span of `spans` that holds `ms`, when one does.
 ///
-/// The chunks are consecutive and were cut from the statement's grid, so a point outside
-/// them is an internal inconsistency rather than a caller error.
-fn chunk_of(chunks: &[TimeChunk], ms: i64) -> server_error::Result<usize> {
-    let index = chunks.partition_point(|chunk| chunk.end_ms() <= ms);
-    match chunks.get(index) {
-        Some(chunk) if chunk.start_ms() <= ms => Ok(index),
-        _ => Err(UnexpectedResultSnafu {
-            reason: format!("a window read the point {ms}, which no chunk of its run covers"),
-        }
-        .build()),
-    }
+/// The spans are consecutive and were cut from the statement's grid, so a point outside all
+/// of them lies before the first or after the last.
+fn span_of(spans: &[TimeChunk], ms: i64) -> Option<usize> {
+    let index = spans.partition_point(|span| span.end_ms() <= ms);
+    spans
+        .get(index)
+        .filter(|span| span.start_ms() <= ms)
+        .map(|_| index)
 }
 
 /// A copy of `rows`, which the cache hands out by shared reference.
@@ -767,19 +855,19 @@ fn grid_index(grid: &WindowGrid, ms: i64) -> server_error::Result<usize> {
 /// One span of the statement, in the order the result must hold its rows.
 #[derive(Debug, Clone, Copy)]
 enum Span<'a> {
-    /// A cacheable chunk: served from memory or filled.
+    /// A whole chunk of the statement: served from memory or filled.
     Chunk(&'a TimeChunkKey),
-    /// A span that must be read and must not be cached.
-    Direct(&'a DirectSpan),
+    /// A span that is not a whole chunk of the statement: an edge, or the tail.
+    Edge(&'a Edge),
 }
 
-/// The chunks and direct spans of a plan, interleaved in increasing time.
-fn ascending_spans<'a>(chunks: &'a [TimeChunkKey], direct: &'a [DirectSpan]) -> Vec<Span<'a>> {
-    let mut spans = Vec::with_capacity(chunks.len() + direct.len());
-    let (mut next_chunk, mut next_direct) = (0, 0);
-    while next_chunk < chunks.len() || next_direct < direct.len() {
-        let take_chunk = match (chunks.get(next_chunk), direct.get(next_direct)) {
-            (Some(chunk), Some(span)) => chunk.chunk().start_ms() <= span.span().start_ms(),
+/// The chunks and edge spans of a plan, interleaved in increasing time.
+fn ascending_spans<'a>(chunks: &'a [TimeChunkKey], edges: &'a [Edge]) -> Vec<Span<'a>> {
+    let mut spans = Vec::with_capacity(chunks.len() + edges.len());
+    let (mut next_chunk, mut next_edge) = (0, 0);
+    while next_chunk < chunks.len() || next_edge < edges.len() {
+        let take_chunk = match (chunks.get(next_chunk), edges.get(next_edge)) {
+            (Some(chunk), Some(edge)) => chunk.chunk().start_ms() <= edge.span().start_ms(),
             (Some(_), None) => true,
             (None, Some(_)) => false,
             (None, None) => break,
@@ -788,8 +876,8 @@ fn ascending_spans<'a>(chunks: &'a [TimeChunkKey], direct: &'a [DirectSpan]) -> 
             spans.push(Span::Chunk(&chunks[next_chunk]));
             next_chunk += 1;
         } else {
-            spans.push(Span::Direct(&direct[next_direct]));
-            next_direct += 1;
+            spans.push(Span::Edge(&edges[next_edge]));
+            next_edge += 1;
         }
     }
     spans
@@ -1249,6 +1337,154 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_edge_hit_is_sliced_from_the_chunk_that_contains_it() {
+        let cache = test_cache();
+        // Forty points on the canonical bounds fill two chunks. The same window one step
+        // later starts inside the first of them, so its head edge is part of a chunk the
+        // cache already holds.
+        let aligned = range_stmt("cpu", HEAD_MS, 40, STEP_MS);
+        merged(
+            run(&RecordingExecutor::default(), &cache, &aligned, "cpu")
+                .await
+                .unwrap(),
+        );
+        let slid = range_stmt("cpu", HEAD_MS + STEP_MS, 40, STEP_MS);
+        // The same request with nothing cached, which is the answer the original plan gives.
+        let uncached = merged(
+            run(&RecordingExecutor::default(), &test_cache(), &slid, "cpu")
+                .await
+                .unwrap(),
+        );
+
+        let executor = RecordingExecutor::default();
+        let hits = cache.hit_count();
+        let rows = merged(run(&executor, &cache, &slid, "cpu").await.unwrap());
+
+        assert_eq!(
+            vec![(HEAD_MS + 2 * CHUNK_MS, HEAD_MS + 2 * CHUNK_MS)],
+            executor.windows(),
+            "only the tail edge, whose chunk is not resident, is read"
+        );
+        assert!(
+            !executor
+                .windows()
+                .contains(&(HEAD_MS + STEP_MS, HEAD_MS + CHUNK_MS - STEP_MS)),
+            "the head edge is sliced out of the chunk before the whole one"
+        );
+        assert_eq!(
+            (1..=40)
+                .map(|index| HEAD_MS + index * STEP_MS)
+                .collect::<Vec<_>>(),
+            points(&rows)
+        );
+        assert_eq!(
+            points(&uncached),
+            points(&rows),
+            "a served edge answers what reading it answered"
+        );
+        assert_eq!(
+            hits + 2,
+            cache.hit_count(),
+            "the head edge and the whole chunk after it were served"
+        );
+        assert_eq!(
+            2,
+            cache.entry_count(),
+            "the aligned window's two chunks, and nothing for the tail edge the request read"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_edge_miss_is_read_directly_and_not_inserted() {
+        let cache = test_cache();
+        // Nothing is resident, so both edges are reads of their own and the whole chunk
+        // between them is all the request may store.
+        let stmt = range_stmt("cpu", HEAD_MS + STEP_MS, 40, STEP_MS);
+        let executor = RecordingExecutor::default();
+
+        let rows = merged(run(&executor, &cache, &stmt, "cpu").await.unwrap());
+
+        assert_eq!(
+            vec![
+                (HEAD_MS + STEP_MS, HEAD_MS + CHUNK_MS - STEP_MS),
+                (HEAD_MS + CHUNK_MS, HEAD_MS + 2 * CHUNK_MS - STEP_MS),
+                (HEAD_MS + 2 * CHUNK_MS, HEAD_MS + 2 * CHUNK_MS),
+            ],
+            executor.windows(),
+            "the two edges are read as they are, and the whole chunk as its own window"
+        );
+        assert_eq!(0, cache.hit_count(), "nothing was resident");
+        assert_eq!(1, cache.entry_count(), "a partial span is never stored");
+        assert_eq!(
+            (1..=40)
+                .map(|index| HEAD_MS + index * STEP_MS)
+                .collect::<Vec<_>>(),
+            points(&rows)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sliding_window_serves_both_of_its_edges_from_the_adjacent_chunks() {
+        let cache = test_cache();
+        // The aligned window fills the two chunks a sliding one shares, and the chunk after
+        // them is filled on its own. The sliding window then wants one step of the chunk
+        // before its whole one and one step of the chunk after it, and both are resident.
+        let aligned = range_stmt("cpu", HEAD_MS, 40, STEP_MS);
+        merged(
+            run(&RecordingExecutor::default(), &cache, &aligned, "cpu")
+                .await
+                .unwrap(),
+        );
+        let following = range_stmt("cpu", HEAD_MS + 2 * CHUNK_MS, 20, STEP_MS);
+        merged(
+            run(&RecordingExecutor::default(), &cache, &following, "cpu")
+                .await
+                .unwrap(),
+        );
+        let slid = range_stmt("cpu", HEAD_MS + STEP_MS, 40, STEP_MS);
+        let ChunkPlan::Planned(planned) = cache.plan(identity("cpu"), &slid, SystemTime::now())
+        else {
+            panic!("the statement is planned into chunks");
+        };
+        assert_eq!(1, planned.chunks().len());
+        assert!(
+            planned
+                .edges()
+                .iter()
+                .all(|edge| edge.containing().is_some()),
+            "both edges are keyed by the chunk that holds them: {:?}",
+            planned.edges()
+        );
+
+        let executor = RecordingExecutor::default();
+        let hits = cache.hit_count();
+        let entries = cache.entry_count();
+        let uncached = merged(
+            run(&RecordingExecutor::default(), &test_cache(), &slid, "cpu")
+                .await
+                .unwrap(),
+        );
+        let rows = merged(run(&executor, &cache, &slid, "cpu").await.unwrap());
+
+        assert!(
+            executor.windows().is_empty(),
+            "the whole chunk and both edge slices are served: {:?}",
+            executor.windows()
+        );
+        assert_eq!(
+            hits + 3,
+            cache.hit_count(),
+            "one whole chunk and the two chunks the edges were sliced from"
+        );
+        assert_eq!(
+            entries,
+            cache.entry_count(),
+            "a request that reads nothing stores nothing"
+        );
+        assert_eq!(points(&uncached), points(&rows));
+    }
+
+    #[tokio::test]
     async fn a_split_chunk_is_charged_for_its_own_rows_not_the_window_batch() {
         let cache = test_cache();
         // Forty points are two whole chunks, and the window answers both out of one
@@ -1356,9 +1592,9 @@ mod tests {
         assert_eq!(
             vec![TimeChunk::new(HEAD_MS + CHUNK_MS, HEAD_MS + 40 * STEP_MS)],
             planned
-                .direct()
+                .edges()
                 .iter()
-                .map(|span| span.span())
+                .map(|edge| edge.span())
                 .collect::<Vec<_>>(),
             "the edge and the tail of the last region are one span"
         );
