@@ -122,9 +122,12 @@ enable_api_server = false
 api_server_addr = "127.0.0.1:4006"
 
 ## HTTP server TLS options, using the same mode semantics as gRPC.
+## Both http.addr and the optional http.api_server_addr use these settings.
+## Use HTTPS for /health and /metrics on the main listener when TLS is required.
+## The --tls-* CLI flags do not configure HTTP TLS.
 [http.tls]
 ## TLS mode. `disable` and `prefer` serve plaintext; `require`, `verify_ca`, and
-## `verify_full` serve HTTPS only. As with gRPC, client certificates are not verified.
+## `verify_full` serve HTTPS only. As with gRPC, ca_cert_path is unused and client certificates are not verified.
 mode = "disable"
 ## Certificate file path.
 ## @toml2docs:none-default

@@ -19,10 +19,9 @@ use std::time::Duration;
 
 use axum::serve::Listener;
 use common_telemetry::{debug, warn};
-use futures::future::BoxFuture;
-use futures::stream::{FuturesUnordered, StreamExt};
 use snafu::ResultExt;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 use tokio_util::either::Either;
@@ -33,13 +32,12 @@ use crate::tls::TlsOption;
 // Bound incomplete handshakes without serializing all incoming connections.
 const MAX_PENDING_HANDSHAKES: usize = 128;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-type Handshake = BoxFuture<'static, io::Result<(TlsStream<TcpStream>, SocketAddr)>>;
 
 /// HTTP listener using the same TLS enablement policy as the gRPC listener.
 pub(crate) struct HttpListener {
     listener: TcpListener,
     acceptor: Option<TlsAcceptor>,
-    handshakes: FuturesUnordered<Handshake>,
+    handshakes: JoinSet<io::Result<(TlsStream<TcpStream>, SocketAddr)>>,
 }
 
 impl HttpListener {
@@ -67,7 +65,7 @@ impl HttpListener {
         Ok(Self {
             listener,
             acceptor,
-            handshakes: FuturesUnordered::new(),
+            handshakes: JoinSet::new(),
         })
     }
 }
@@ -79,11 +77,11 @@ impl Listener for HttpListener {
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         loop {
             tokio::select! {
-                result = self.handshakes.next(), if !self.handshakes.is_empty() => {
+                Some(result) = self.handshakes.join_next(), if !self.handshakes.is_empty() => {
                     match result {
-                        Some(Ok((stream, addr))) => return (Either::Right(stream), addr),
-                        Some(Err(err)) => debug!("HTTP TLS handshake failed: {err}"),
-                        None => {}
+                        Ok(Ok((stream, addr))) => return (Either::Right(stream), addr),
+                        Ok(Err(err)) => debug!("HTTP TLS handshake failed: {err}"),
+                        Err(err) => warn!("HTTP TLS handshake task failed: {err}"),
                     }
                 }
                 (stream, addr) = Listener::accept(&mut self.listener),
@@ -94,12 +92,12 @@ impl Listener for HttpListener {
                     let Some(acceptor) = self.acceptor.clone() else {
                         return (Either::Left(stream), addr);
                     };
-                    self.handshakes.push(Box::pin(async move {
+                    self.handshakes.spawn(async move {
                         let stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream))
                             .await
                             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP TLS handshake timed out"))??;
                         Ok((stream, addr))
-                    }));
+                    });
                 }
             }
         }
@@ -222,6 +220,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(response.status(), reqwest::StatusCode::OK);
+            assert_eq!(response.version(), reqwest::Version::HTTP_2);
             assert_eq!(
                 response.json::<serde_json::Value>().await.unwrap(),
                 serde_json::json!({

@@ -168,6 +168,7 @@ operator = { workspace = true, features = ["testing"] }
 permutation = "0.4"
 rand.workspace = true
 rcgen.workspace = true
+reqwest = { workspace = true, features = ["http2"] }
 serde_json.workspace = true
 servers = { workspace = true, features = ["testing"] }
 simdutf8 = "0.1"
