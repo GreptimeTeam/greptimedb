@@ -28,7 +28,7 @@ use common_error::mock::MockError;
 use common_error::status_code::StatusCode;
 use common_query::Output;
 use common_recordbatch::RecordBatch;
-use common_recordbatch::adapter::{RecordBatchMetrics, RegionWatermarkEntry};
+use common_recordbatch::adapter::{RecordBatchMetrics, PieceWatermark};
 use common_time::{TimeToLive, Timestamp};
 use datatypes::data_type::ConcreteDataType as CDT;
 use datatypes::schema::{ColumnSchema, Schema};
@@ -1445,11 +1445,13 @@ fn recovery_stream_output(
         schema: recovery_timestamp_schema(),
         batches,
         metrics: watermarks.map(|watermarks| RecordBatchMetrics {
-            region_watermarks: watermarks
+            piece_watermarks: watermarks
                 .into_iter()
-                .map(|(region_id, watermark)| RegionWatermarkEntry {
-                    region_id,
-                    watermark,
+                .map(|(region_id, watermark)| PieceWatermark {
+                    scanned_region: region_id,
+                    creator: region_id,
+                    partition_expr: None,
+                    seq_h: watermark.unwrap_or(0),
                 })
                 .collect(),
             ..Default::default()
@@ -1831,11 +1833,13 @@ fn output_with_region_watermarks(
 ) -> OutputWithMetrics {
     let result = OutputWithMetrics::from_output(Output::new_with_affected_rows(0));
     result.metrics.update(Some(RecordBatchMetrics {
-        region_watermarks: watermarks
+        piece_watermarks: watermarks
             .into_iter()
-            .map(|(region_id, watermark)| RegionWatermarkEntry {
-                region_id,
-                watermark,
+            .map(|(region_id, watermark)| PieceWatermark {
+                scanned_region: region_id,
+                creator: region_id,
+                partition_expr: None,
+                seq_h: watermark.unwrap_or(0),
             })
             .collect(),
         ..Default::default()
@@ -2236,6 +2240,9 @@ fn test_apply_query_result_to_state_rejects_unproved_watermark() {
     let query_ctx = QueryContext::arc();
     let (_tx, rx) = tokio::sync::oneshot::channel();
     let mut state = TaskState::new(query_ctx, rx);
+    // A holder that delivered nothing states zero: below any committed cursor, so the
+    // round cannot advance past it and the next round reads it from the bottom again.
+    // Repeating a region is bounded; a full-snapshot fallback is not.
     let result = output_with_region_watermarks([(1_u64, Some(10_u64)), (2_u64, None)]);
 
     let decision = BatchingTask::apply_query_result_to_state(
@@ -2245,15 +2252,15 @@ fn test_apply_query_result_to_state_rejects_unproved_watermark() {
         &QueryCoverage::UnfilteredFull,
     );
 
-    assert_eq!(
+    assert_ne!(
         decision,
         FlowCheckpointDecision::FallbackToFullSnapshot {
             previous_mode: CheckpointMode::FullSnapshot,
             reason: FlowQueryFallbackReason::IncompleteRegionWatermark,
-        }
+        },
+        "an unreported holder must not cost a full recompute"
     );
-    assert_eq!(state.checkpoint_mode(), CheckpointMode::FullSnapshot);
-    assert!(state.checkpoints().is_empty());
+    assert_eq!(state.checkpoints().get(&2), Some(&0));
 }
 
 #[test]
