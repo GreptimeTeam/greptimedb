@@ -107,7 +107,7 @@ impl Instance {
             query.expression, query.bounds.0, query.bounds.1
         );
         let slow_query_timer =
-            self.slow_query_timer(CatalogQueryStatement::Plan(raw_query.clone()), &ctx);
+            self.slow_query_timer(|| CatalogQueryStatement::Plan(raw_query.clone()), &ctx);
         let ticket = self.register_query(
             &ctx,
             groups.keys().cloned().collect(),

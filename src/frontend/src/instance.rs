@@ -318,12 +318,12 @@ fn validate_analyze_stream_statement(stmt: &mut Statement) -> Result<()> {
 impl Instance {
     fn slow_query_timer(
         &self,
-        statement: CatalogQueryStatement,
+        statement: impl FnOnce() -> CatalogQueryStatement,
         query_ctx: &QueryContextRef,
     ) -> Option<SlowQueryTimer> {
         self.slow_query_options.enable.then(|| {
             SlowQueryTimer::new(
-                statement,
+                statement(),
                 query_ctx.current_schema(),
                 self.slow_query_options.threshold,
                 self.slow_query_options.sample_ratio,
@@ -374,7 +374,7 @@ impl Instance {
         let timeout = derive_timeout(stmt.is_readonly(), &query_ctx);
         if should_track_statement_process(&stmt) {
             let slow_query_timer =
-                self.slow_query_timer(CatalogQueryStatement::Sql(stmt.clone()), &query_ctx);
+                self.slow_query_timer(|| CatalogQueryStatement::Sql(stmt.clone()), &query_ctx);
             let timeout_recorder = is_explain_analyze_verbose(&stmt)
                 .then(|| slow_query_timer.as_ref().map(SlowQueryTimer::recorder))
                 .flatten();
@@ -827,7 +827,7 @@ impl Instance {
         let query_ctx = self.check_sql_permission(&stmt, &query_ctx).await?;
         check_permission(self.plugins.clone(), &stmt, &query_ctx)?;
         let slow_query_timer = should_track_statement_process(&stmt)
-            .then(|| self.slow_query_timer(CatalogQueryStatement::Sql(stmt.clone()), &query_ctx))
+            .then(|| self.slow_query_timer(|| CatalogQueryStatement::Sql(stmt.clone()), &query_ctx))
             .flatten();
         let ticket = self.register_query(
             &query_ctx,
@@ -1057,7 +1057,7 @@ impl Instance {
         let timeout = derive_timeout(is_readonly_plan(&plan), &query_ctx);
         let result = if should_track_plan_process(stmt.as_ref(), &plan) {
             let slow_query_timer =
-                self.slow_query_timer(CatalogQueryStatement::Plan(query.clone()), &query_ctx);
+                self.slow_query_timer(|| CatalogQueryStatement::Plan(query.clone()), &query_ctx);
             let timeout_recorder = stmt
                 .as_ref()
                 .is_some_and(is_explain_analyze_verbose)
@@ -1990,7 +1990,7 @@ impl PrometheusHandler for Instance {
         let query_statement = CatalogQueryStatement::Promql(eval_stmt.clone(), alias.clone());
         let raw_query = query_statement.to_string();
 
-        let slow_query_timer = self.slow_query_timer(query_statement, &query_ctx);
+        let slow_query_timer = self.slow_query_timer(|| query_statement, &query_ctx);
         let ticket = self.register_query(
             &query_ctx,
             vec![query_ctx.current_schema()],
