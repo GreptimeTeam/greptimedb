@@ -109,8 +109,8 @@ pub(crate) struct CompactionBatchState {
 
 impl CompactionBatchState {
     /// Aggregates live units: cancellation takes precedence over running and queued states;
-    /// committing takes precedence over executing and waiting phases. A cancelling cycle
-    /// can still be committing while non-cancellable siblings finish.
+    /// committing takes precedence over remote, executing and waiting phases. A cancelling
+    /// cycle can still be committing while non-cancellable siblings finish.
     pub(crate) fn inspect(&self, entry: &mut CompactionTaskEntry) {
         entry.total_units = Some(self.units.len() as u64);
         let mut completed = 0;
