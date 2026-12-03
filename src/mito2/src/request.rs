@@ -1941,6 +1941,44 @@ mod tests {
     }
 
     #[test]
+    fn test_write_request_invalid_nested_decimal_value() {
+        let (datatype, datatype_extension) = ColumnDataTypeWrapper::list_datatype(
+            ColumnDataTypeWrapper::decimal128_datatype(65, 30),
+        )
+        .to_parts();
+        let rows = Rows {
+            schema: vec![ColumnSchema {
+                column_name: "c0".to_string(),
+                datatype: datatype as i32,
+                semantic_type: SemanticType::Field as i32,
+                datatype_extension,
+                ..Default::default()
+            }],
+            rows: vec![Row {
+                values: vec![Value {
+                    value_data: Some(ValueData::ListValue(api::v1::ListValue {
+                        items: vec![Value {
+                            value_data: Some(ValueData::Decimal128Value(api::v1::Decimal128 {
+                                hi: 0,
+                                lo: 1,
+                            })),
+                        }],
+                    })),
+                }],
+            }],
+        };
+
+        let err = WriteRequest::new(RegionId::new(1, 1), OpType::Put, rows, None).unwrap_err();
+        let Error::InvalidRequest { reason, .. } = &err else {
+            panic!("Unexpected error {err}");
+        };
+        assert!(
+            reason.starts_with("invalid value for column c0"),
+            "{reason}"
+        );
+    }
+
+    #[test]
     fn test_valid_write_request() {
         let rows = Rows {
             schema: vec![
