@@ -945,6 +945,58 @@ mod test {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn test_standalone_flight_do_put_instant_ttl() {
+        let (db, server) = setup_grpc_server(
+            StorageType::File,
+            "test_standalone_flight_do_put_instant_ttl",
+        )
+        .await;
+        let client = Client::with_urls(vec![server.bind_addr().unwrap().to_string()]);
+        let client = Database::new_with_dbname("greptime-public", client);
+        client
+            .sql("CREATE TABLE foo (ts TIMESTAMP TIME INDEX, a INT NOT NULL, \"B\" STRING, PRIMARY KEY (a)) WITH (ttl = 'instant')")
+            .await
+            .unwrap();
+
+        let record_batches = create_record_batches(1);
+        let schema = record_batches[0].schema.arrow_schema().clone();
+        let stream = futures::stream::once(async move { encode_put_schema(schema.as_ref()) })
+            .chain(tokio_stream::iter(
+                record_batches
+                    .into_iter()
+                    .enumerate()
+                    .flat_map(|(i, batch)| {
+                        let mut data = FlightEncoder::default()
+                            .encode(FlightMessage::RecordBatch(batch.into_df_record_batch()));
+                        let metadata =
+                            serde_json::to_vec(&DoPutMetadata::new((i + 1) as i64)).unwrap();
+                        data.iter_mut()
+                            .for_each(|x| x.app_metadata = metadata.clone().into());
+                        data
+                    }),
+            ))
+            .boxed();
+        let responses = client
+            .do_put(stream)
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        assert_eq!(responses.len(), 4);
+        for response in responses {
+            assert_eq!(response.unwrap().affected_rows(), 0);
+        }
+
+        let expected = "\
++----------+
+| count(*) |
++----------+
+| 0        |
++----------+";
+        query_and_expect(db.frontend().as_ref(), "select count(*) from foo", expected).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn test_distributed_frontend_database_and_flight_health() {
         common_telemetry::init_default_ut_logging();
 

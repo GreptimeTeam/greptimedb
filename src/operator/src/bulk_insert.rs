@@ -170,6 +170,11 @@ impl Inserter {
         // notify flownode to update dirty timestamps if flow is configured.
         self.maybe_update_flow_dirty_window(table_info.clone(), record_batch.clone());
 
+        // Row inserts drop instant-TTL rows in the frontend; storage does not filter them.
+        if table_info.is_ttl_instant_table() {
+            return Ok(0);
+        }
+
         metrics::BULK_REQUEST_MESSAGE_SIZE.observe(body_size as f64);
         metrics::BULK_REQUEST_ROWS
             .with_label_values(&["raw"])
