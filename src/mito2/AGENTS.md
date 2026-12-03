@@ -202,10 +202,12 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   commits after that version.
 - A downgrade's flush (`RegionFlushReason::Downgrading`) of a region whose manifest is published
   conditionally writes nothing unless the memtable may hold rows written without the WAL
-  (`MitoRegion::downgrade_needs_flush`); the next leader's handover or takeover recovers the
-  logged rows from a tail of this node. A change to Follower reports the last entry id only once
-  the provider's durability barrier passes it (`set_role_state_gracefully` in `worker.rs`); for the
-  object store WAL, once the entries through it are uploaded.
+  (`MitoRegion::downgrade_needs_flush`); the next leader recovers the logged rows from a tail of
+  this node: a handover up to the reported last entry, which is durable; a takeover up to the bound
+  its listing of this node's WAL returns, which misses entries an `enqueued` WAL has not yet
+  uploaded. A change to Follower reports the last entry id only once the provider's durability
+  barrier passes it (`set_role_state_gracefully` in `worker.rs`); for the object store WAL, once
+  the entries through it are uploaded.
 - A leader that is writable, altering or editing replays its pending tails in one
   background task (`tail_replay.rs`), started by the worker when a lease, catchup or
   role change makes the region writable, or when it registers a region created or opened
