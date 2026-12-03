@@ -35,11 +35,6 @@ use crate::dist_plan::analyzer::AliasMapping;
 use crate::dist_plan::merge_sort::{MergeSortLogicalPlan, merge_sort_transformer};
 use crate::promql::planner::native::{independent_scan_pair, pointwise_operand, same_table_scans};
 
-pub struct StepTransformAction {
-    extra_parent_plans: Vec<LogicalPlan>,
-    new_child_plan: Option<LogicalPlan>,
-}
-
 /// generate the upper aggregation plan that will execute on the frontend.
 /// Basically a logical plan resembling the following:
 /// Projection:
@@ -51,7 +46,7 @@ pub struct StepTransformAction {
 /// of the upper aggregation plan.
 pub fn step_aggr_to_upper_aggr(
     aggr_plan: &LogicalPlan,
-) -> datafusion_common::Result<StepTransformAction> {
+) -> datafusion_common::Result<TransformerAction> {
     let LogicalPlan::Aggregate(input_aggr) = aggr_plan else {
         return Err(datafusion_common::DataFusionError::Plan(
             "step_aggr_to_upper_aggr only accepts Aggregate plan".to_string(),
@@ -71,22 +66,19 @@ pub fn step_aggr_to_upper_aggr(
 
     let step_aggr_plan = StateMergeHelper::split_aggr_node(input_aggr.clone())?;
 
-    // TODO(discord9): remove duplication
-    let ret = StepTransformAction {
-        extra_parent_plans: vec![step_aggr_plan.upper_merge.clone()],
-        new_child_plan: Some(step_aggr_plan.lower_state.clone()),
-    };
-    Ok(ret)
+    Ok(TransformerAction {
+        extra_parent_plans: vec![step_aggr_plan.upper_merge],
+        new_child_plan: Some(step_aggr_plan.lower_state),
+    })
 }
 
-#[allow(dead_code)]
 pub enum Commutativity {
     Commutative,
     PartialCommutative,
     ConditionalCommutative(Option<Transformer>),
     TransformedCommutative {
         /// Return plans from parent to child order
-        transformer: Option<StageTransformer>,
+        transformer: StageTransformer,
     },
     NonCommutative,
     Unimplemented,
@@ -142,17 +134,12 @@ impl Categorizer {
                 if !matches_partition && is_all_steppable {
                     debug!("Plan is steppable: {plan}");
                     return Ok(Commutativity::TransformedCommutative {
-                        transformer: Some(Arc::new(|plan: &LogicalPlan| {
+                        transformer: Arc::new(|plan: &LogicalPlan| {
                             debug!("Before Step optimize: {plan}");
-                            let ret = step_aggr_to_upper_aggr(plan);
-                            ret.inspect_err(|err| {
+                            step_aggr_to_upper_aggr(plan).inspect_err(|err| {
                                 common_telemetry::error!("Failed to step aggregate plan: {err:?}");
                             })
-                            .map(|s| TransformerAction {
-                                extra_parent_plans: s.extra_parent_plans,
-                                new_child_plan: s.new_child_plan,
-                            })
-                        })),
+                        }),
                     });
                 }
                 if !matches_partition {
@@ -1367,7 +1354,7 @@ mod tests {
     /// the final half still never crosses: the categorizer places each by its own shape, and the
     /// encoder is not part of the decision.
     #[test]
-    fn an_ordinary_producer_is_placed_by_encodability_not_by_the_state_exception() {
+    fn an_ordinary_producer_is_placed_by_encodability() {
         let scan = table_scan_plan();
         let split = split_aggregate_plan(scan.clone());
         let producer_placed = analyze(DistPlannerAnalyzer::default(), split.clone());
@@ -1443,10 +1430,6 @@ pub struct TransformerAction {
     pub extra_parent_plans: Vec<LogicalPlan>,
     /// new child plan, if None, use the original plan.
     pub new_child_plan: Option<LogicalPlan>,
-}
-
-pub fn partial_commutative_transformer(plan: &LogicalPlan) -> Option<LogicalPlan> {
-    Some(plan.clone())
 }
 
 fn has_subquery(plan: &LogicalPlan) -> DfResult<bool> {

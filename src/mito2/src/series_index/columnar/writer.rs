@@ -385,6 +385,7 @@ impl ColumnarWriter {
             objects.push(ArtifactObject {
                 path: self.manifest.part_path(part.part_id),
                 file_size: part.file_size,
+                tail_size: None,
             });
             file_size = file_size
                 .checked_add(part.file_size)
@@ -393,6 +394,7 @@ impl ColumnarWriter {
         objects.push(ArtifactObject {
             path: self.manifest.path(),
             file_size: manifest_size,
+            tail_size: None,
         });
         self.outputs.open(self.manifest.path()).await?;
         self.outputs.write(bytes).await?;

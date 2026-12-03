@@ -26,8 +26,8 @@ use crate::cache::file_cache::{FileType, IndexKey};
 use crate::cache::write_cache::{UploadOptions, WriteCache};
 use crate::error::{OpenDalSnafu, Result};
 use crate::series_index::samples::metadata::{Block, Column};
-use crate::series_index::samples::{MemoryArtifact, ValueColumn};
-use crate::sst::location::{narthex_manifest_path, narthex_part_path};
+use crate::series_index::samples::{MemoryArtifact, MemorySamplePart, ValueColumn};
+use crate::sst::location::narthex_part_path;
 use crate::sst::{DEFAULT_WRITE_BUFFER_SIZE, DEFAULT_WRITE_CONCURRENCY};
 
 #[derive(Debug, Clone)]
@@ -36,10 +36,13 @@ pub(crate) struct NarthexBulkPart(pub(super) Arc<MemoryArtifact>, usize);
 impl NarthexBulkPart {
     pub(super) fn new(artifact: MemoryArtifact) -> Self {
         let retained_bytes = size_of::<MemoryArtifact>()
-            + artifact.manifest.len()
             + artifact.keys.len()
-            + artifact.parts.capacity() * size_of::<Bytes>()
-            + artifact.parts.iter().map(Bytes::len).sum::<usize>()
+            + artifact.parts.capacity() * size_of::<MemorySamplePart>()
+            + artifact
+                .parts
+                .iter()
+                .map(|part| part.bytes.len())
+                .sum::<usize>()
             + artifact.blocks.capacity() * size_of::<(usize, Block)>()
             + artifact
                 .blocks
@@ -62,18 +65,10 @@ impl NarthexBulkPart {
         region_id: RegionId,
         cache: Option<&WriteCache>,
     ) -> Result<()> {
-        let parts = self.parts().iter().enumerate().map(|(i, data)| {
-            (
-                narthex_part_path(prefix, i, "samples"),
-                Some(i as u32),
-                data,
-            )
-        });
-        for (path, part, bytes) in parts.chain(std::iter::once((
-            narthex_manifest_path(prefix),
-            None,
-            self.manifest(),
-        ))) {
+        for (index, sample_part) in self.parts().iter().enumerate() {
+            let bytes = &sample_part.bytes;
+            let path = narthex_part_path(prefix, index, "samples");
+            let part = Some(index as u32);
             if let Some(cache) = cache {
                 let key = IndexKey::new(region_id, self.file_id(), FileType::Samples(part));
                 let files = cache.file_cache();
@@ -116,10 +111,7 @@ impl NarthexBulkPart {
     pub(crate) fn file_id(&self) -> FileId {
         self.0.file_id
     }
-    pub(crate) fn manifest(&self) -> &Bytes {
-        &self.0.manifest
-    }
-    pub(crate) fn parts(&self) -> &[Bytes] {
+    pub(crate) fn parts(&self) -> &[MemorySamplePart] {
         &self.0.parts
     }
     pub(crate) fn size_bytes(&self) -> usize {
