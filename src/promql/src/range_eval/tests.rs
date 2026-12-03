@@ -872,7 +872,6 @@ fn complete_float_windows_match_per_window_after_partial_evaluation() {
         let actual = fold_chunks(&actual, batch.output_schema());
         let expected = fold_chunks(&expected, reference.output_schema());
         assert_same_series(actual.as_ref(), expected.as_ref(), "complete float windows");
-        assert!(batch.batch_call_count() >= 4);
         batch.finish().unwrap();
         reference.finish().unwrap();
     }

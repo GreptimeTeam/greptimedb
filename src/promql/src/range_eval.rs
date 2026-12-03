@@ -1429,9 +1429,7 @@ impl RangeEvaluator {
         let range = i128::from(self.window.range_ms) + before;
         if ready.is_none()
             && !state.delta
-            && self.window.modifier.is_none()
             && self.window_error.is_none()
-            && matches!(self.replay, Replay::PerPoint)
             && let Some(kernel) = self.batch.as_mut()
             && let [field] = self.fields.as_mut_slice()
             && field.histograms.is_empty()
