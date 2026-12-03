@@ -217,6 +217,7 @@ impl BareCommand {
             setup_mysql: self.setup_mysql,
             enable_flat_format: self.enable_flat_format,
             enable_gc: self.enable_gc,
+            shared_datanode_storage: false,
         };
 
         let runner = Runner::new(

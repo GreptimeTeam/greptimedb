@@ -1,0 +1,67 @@
+SHOW CREATE TABLE repart_owned_range;
+
++--------------------+---------------------------------------------------+
+| Table              | Create Table                                      |
++--------------------+---------------------------------------------------+
+| repart_owned_range | CREATE TABLE IF NOT EXISTS "repart_owned_range" ( |
+|                    |   "host" STRING NULL,                             |
+|                    |   "ts" TIMESTAMP(3) NOT NULL,                     |
+|                    |   "val" INT NULL,                                 |
+|                    |   TIME INDEX ("ts"),                              |
+|                    |   PRIMARY KEY ("host")                            |
+|                    | )                                                 |
+|                    | PARTITION ON COLUMNS ("host") (                   |
+|                    |   "host" < 'h1',                                  |
+|                    |   "host" >= 'h1' AND "host" < 'h2',               |
+|                    |   "host" >= 'h2'                                  |
+|                    | )                                                 |
+|                    | ENGINE=mito                                       |
+|                    | WITH(                                             |
+|                    |   append_mode = 'true'                            |
+|                    | )                                                 |
++--------------------+---------------------------------------------------+
+
+-- Every row survives the upgrade exactly once; append mode means nothing collapses a
+-- duplicate, so the row count here is the visible row count.
+SELECT * FROM repart_owned_range ORDER BY ts;
+
++------+-------------------------+-----+
+| host | ts                      | val |
++------+-------------------------+-----+
+| a    | 1970-01-01T00:00:00.001 | 1   |
+| h1   | 1970-01-01T00:00:00.002 | 2   |
+| h1n  | 1970-01-01T00:00:00.003 | 3   |
+| h2   | 1970-01-01T00:00:00.004 | 4   |
+| zz   | 1970-01-01T00:00:00.005 | 5   |
+| h1   | 1970-01-01T00:00:00.010 | 10  |
+| h1   | 1970-01-01T00:00:00.011 | 11  |
+| h1   | 1970-01-01T00:00:00.012 | 12  |
+| h1   | 1970-01-01T00:00:00.013 | 13  |
++------+-------------------------+-----+
+
+-- Rows of the merged partition are read through references that own a range.
+SELECT * FROM repart_owned_range WHERE host >= 'h1' AND host < 'h2' ORDER BY ts;
+
++------+-------------------------+-----+
+| host | ts                      | val |
++------+-------------------------+-----+
+| h1   | 1970-01-01T00:00:00.002 | 2   |
+| h1n  | 1970-01-01T00:00:00.003 | 3   |
+| h1   | 1970-01-01T00:00:00.010 | 10  |
+| h1   | 1970-01-01T00:00:00.011 | 11  |
+| h1   | 1970-01-01T00:00:00.012 | 12  |
+| h1   | 1970-01-01T00:00:00.013 | 13  |
++------+-------------------------+-----+
+
+-- A duplicated or dropped row shows up as a count other than the inserted one.
+SELECT host, count(*) AS cnt FROM repart_owned_range GROUP BY host ORDER BY host;
+
++------+-----+
+| host | cnt |
++------+-----+
+| a    | 1   |
+| h1   | 5   |
+| h1n  | 1   |
+| h2   | 1   |
+| zz   | 1   |
++------+-----+
