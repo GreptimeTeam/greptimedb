@@ -45,6 +45,8 @@ pub(crate) struct RemoteUnitScheduler {
     scheduler: RemoteJobSchedulerRef,
     start_time: Instant,
     ttl: TimeToLive,
+    /// Local merge budget re-checked before a rejected submission falls back.
+    local_memory_limit: u64,
 }
 
 impl fmt::Debug for RemoteUnitScheduler {
@@ -62,6 +64,7 @@ impl RemoteUnitScheduler {
         scheduler: RemoteJobSchedulerRef,
         start_time: Instant,
         ttl: TimeToLive,
+        local_memory_limit: u64,
     ) -> Self {
         // The job's picker output owns its inputs. Keeping the planning snapshot here
         // would pin the SSTs of unrelated units until the last callback returns.
@@ -72,7 +75,13 @@ impl RemoteUnitScheduler {
             scheduler,
             start_time,
             ttl,
+            local_memory_limit,
         }
+    }
+
+    /// Returns the local merge budget for a rejected submission's fallback.
+    pub(crate) fn local_memory_limit(&self) -> u64 {
+        self.local_memory_limit
     }
 
     /// Runs `completion` once, after the remote task or its local fallback has exited.
@@ -371,6 +380,7 @@ mod tests {
             Arc::new(FaultingScheduler(fault, captured)),
             Instant::now(),
             TimeToLive::default(),
+            0,
         ));
         // A closed coordinator rejects the fallback and drops its task and exit signal.
         let (done, released) = oneshot::channel();

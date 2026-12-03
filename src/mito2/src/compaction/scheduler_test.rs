@@ -1669,6 +1669,60 @@ mod remote_units {
         }
     }
 
+    #[tokio::test]
+    async fn test_remote_fallback_rechecks_the_local_memory_limit() {
+        let env = SchedulerEnv::new().await;
+        let (tx, mut worker) = mpsc::channel(8);
+        let config = MitoConfig {
+            max_background_compactions: 2,
+            ..Default::default()
+        };
+        let mut scheduler = env.mock_compaction_scheduler_with_config(tx, config);
+        scheduler.memory_manager = Arc::new(new_compaction_memory_manager(1024 * 1024));
+        scheduler
+            .plugins
+            .insert::<RemoteJobSchedulerRef>(Arc::new(RejectingRemoteScheduler));
+
+        let mut builder = VersionControlBuilder::new();
+        let end = 1000 * 1000;
+        for _ in 0..5 {
+            builder.push_l0_file_with_max_row_group_size(0, end, 1024 * 1024);
+        }
+        let version = Arc::new(builder.build());
+        let id = version.region_id();
+        let (mut pick, manifest, schemas) =
+            begin_pick_result(&env, &mut scheduler, &mut worker, &version).await;
+        let CompactionPlanningResult::Prepared(plan) = &mut pick.result else {
+            unreachable!()
+        };
+        let CompactionOptions::Twcs(twcs) = &mut plan.compaction_region.region_options.compaction;
+        twcs.remote_compaction = true;
+        twcs.fallback_to_local = true;
+
+        let rejected = COMPACTION_MEMORY_REJECTED.with_label_values(&["oversized"]);
+        let rejected_before = rejected.get();
+        let (reply, mut waiter) = oneshot::channel();
+        scheduler
+            .region_status
+            .get_mut(&id)
+            .unwrap()
+            .merge_waiter(reply.into());
+        scheduler
+            .handle_compaction_pick_finished(pick, &manifest, schemas.clone())
+            .await;
+
+        let (_, result, _) =
+            acknowledge_unit(&mut scheduler, &mut worker, id, &manifest, schemas).await;
+        let err = result.unwrap_err();
+        assert!(matches!(
+            err.as_ref(),
+            Error::InvalidRequest { reason, .. } if reason.contains("memory limit")
+        ));
+        assert_eq!(rejected_before + 1, rejected.get());
+        assert!(waiter.try_recv().unwrap().is_err());
+        assert!(!scheduler.is_compacting(id));
+    }
+
 }
 
 #[tokio::test]

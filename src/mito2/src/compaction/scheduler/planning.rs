@@ -577,6 +577,7 @@ impl CompactionScheduler {
                 scheduler,
                 prepared.start_time,
                 prepared.ttl,
+                self.memory_manager.limit_bytes(),
             )))
         } else {
             units.retain(|unit| {

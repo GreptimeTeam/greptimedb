@@ -18,8 +18,10 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use common_meta::key::SchemaMetadataManagerRef;
+use common_telemetry::warn;
 use prometheus::IntGauge;
 use store_api::compaction_task::{self, CompactionTaskEntry};
 use store_api::storage::RegionId;
@@ -33,7 +35,7 @@ use crate::compaction::scheduler::{
 use crate::compaction::task::CompactionTask;
 use crate::compaction::unit::CompactionUnit;
 use crate::error::{self, Error, Result};
-use crate::metrics::INFLIGHT_COMPACTION_COUNT;
+use crate::metrics::{COMPACTION_MEMORY_REJECTED, INFLIGHT_COMPACTION_COUNT};
 use crate::region::ManifestContextRef;
 use crate::request::{
     BackgroundNotify, CompactionUnitNotification, WorkerRequest, WorkerRequestWithTime,
@@ -396,11 +398,32 @@ impl CompactionScheduler {
             });
             if let Some((remote, unit)) = remote {
                 let coordinator = self.coordinator.clone();
+                let memory_limit = remote.local_memory_limit();
                 remote.submit(
                     task,
                     move |task, completion| {
                         unit.state.mark_requeued();
                         unit.remote.store(false, Ordering::Relaxed);
+                        if memory_limit > 0 && task.estimated_memory_bytes > memory_limit {
+                            COMPACTION_MEMORY_REJECTED
+                                .with_label_values(&["oversized"])
+                                .inc();
+                            warn!(
+                                "Rejected local fallback for region {region_id}: estimated memory {} bytes exceeds compaction memory limit {memory_limit} bytes",
+                                task.estimated_memory_bytes
+                            );
+                            let error = error::InvalidRequestSnafu {
+                                region_id,
+                                reason: "Compaction unit exceeds the local compaction memory limit",
+                            }
+                            .build();
+                            common_runtime::spawn_compact(async move {
+                                task.complete(Err(error), Instant::now(), "remote-fallback")
+                                    .await;
+                                completion.await;
+                            });
+                            return Ok(());
+                        }
                         submit_local_task(task, &coordinator, completion)
                     },
                     completion,
