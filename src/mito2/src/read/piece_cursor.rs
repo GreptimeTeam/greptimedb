@@ -18,19 +18,10 @@
 //! rule answers the batches and files it cannot resolve that way: the rows every candidate piece
 //! owes, which exist only when they all owe the same ones.
 
-use std::ops::BitAnd;
-
 use common_telemetry::debug;
-use datafusion::physical_plan::PhysicalExpr;
-use datatypes::arrow::array::{Array, BooleanArray};
-use datatypes::arrow::record_batch::RecordBatch;
-use snafu::{OptionExt, ResultExt};
 use store_api::storage::{CursorShard, RegionId, SequenceNumber, SequenceRange};
 
-use crate::error::{
-    EvalPartitionFilterSnafu, Result, SequenceRangeUnsupportedSnafu, UnexpectedSnafu,
-};
-use crate::memtable::PieceCursor;
+use crate::error::{Result, SequenceRangeUnsupportedSnafu};
 use crate::sst::parquet::file_range::CreatorSliceFilter;
 
 /// A candidate piece of a physical-sequence read, whose still-unresolved cursor decides which
@@ -47,12 +38,6 @@ impl PieceCursorBound for CursorShard {
             Some(max) => SequenceRange::GtLtEq { min: self.seq, max },
             None => SequenceRange::Gt { min: self.seq },
         }
-    }
-}
-
-impl PieceCursorBound for PieceCursor {
-    fn rows_owed(&self) -> SequenceRange {
-        PieceCursor::rows_owed(self)
     }
 }
 
@@ -134,31 +119,4 @@ fn lower_bound(rows_owed: SequenceRange) -> SequenceNumber {
         SequenceRange::Gt { min } | SequenceRange::GtLtEq { min, .. } => min,
         SequenceRange::LtEq { .. } => 0,
     }
-}
-
-/// Evaluates one piece expression against a probe batch, treating a null result as "not selected"
-/// (the same rule the region partition filter applies).
-pub(crate) fn evaluate_piece_filter(
-    filter: &dyn PhysicalExpr,
-    probe: &RecordBatch,
-) -> Result<BooleanArray> {
-    let columnar_value = filter.evaluate(probe).context(EvalPartitionFilterSnafu)?;
-    let array = columnar_value
-        .into_array(probe.num_rows())
-        .context(EvalPartitionFilterSnafu)?;
-    let boolean = array
-        .as_any()
-        .downcast_ref::<BooleanArray>()
-        .context(UnexpectedSnafu {
-            reason: format!(
-                "a partition expression must evaluate to a boolean array, got {:?}",
-                array.data_type()
-            ),
-        })?;
-    let mut selected = boolean.values().clone();
-    if let Some(nulls) = boolean.nulls() {
-        selected = selected.bitand(nulls.inner());
-    }
-
-    Ok(BooleanArray::from(selected))
 }

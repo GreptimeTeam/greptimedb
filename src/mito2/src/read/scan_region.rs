@@ -69,11 +69,10 @@ use crate::error::{
 };
 #[cfg(feature = "enterprise")]
 use crate::extension::{BoxedExtensionRange, BoxedExtensionRangeProvider};
-use crate::memtable::{MemtableRange, PieceCursor, RangesOptions, RegionPieceCursors};
+use crate::memtable::{MemtableRange, RangesOptions};
 use crate::metrics::READ_SST_COUNT;
 use crate::read::compat::{self, FlatCompatBatch};
 use crate::read::flat_projection::FlatProjectionMapper;
-use crate::read::piece_cursor::agreed_piece_rows_or_refuse;
 use crate::read::range::{FileRangeBuilder, MemRangeBuilder, RangeMeta, RowGroupIndex};
 use crate::read::range_cache::{ScanRequestFingerprint, implied_time_range_from_exprs};
 use crate::read::read_columns::ReadColumns;
@@ -576,89 +575,6 @@ impl ScanRegion {
         Ok(Some(Arc::new(normalized)))
     }
 
-    /// The cursor of each piece a memtable row of this region may belong to.
-    ///
-    /// A memtable holds the rows this region allocated, so the candidates are the region's own
-    /// pieces: every one of them may hold a row, and no file metadata narrows the set the way it
-    /// does for the pieces of an SST. A row is then compared against the cursor of the piece its
-    /// tag values fall into instead of against the single floor of the region, which is only the
-    /// least advanced piece.
-    ///
-    /// A shard that names no expression selects every row, so it is carried as a whole-domain
-    /// piece ([`PieceCursor::expr`]) of its own: readers keep a row when any selecting piece
-    /// still owes it, which credits the whole-domain piece's range without letting it widen the
-    /// range of a piece whose expression also selects the row. Every shard therefore stays a
-    /// candidate; only a shard whose identity this build cannot read back collapses the set.
-    ///
-    /// `Ok(None)` only when the scan is not a physical-sequence read or the region states no
-    /// cursor at all.
-    fn memtable_creator_slices(
-        &self,
-        shards: Option<&BTreeMap<u64, Vec<CursorShard>>>,
-    ) -> Result<Option<RegionPieceCursors>> {
-        if !self.request.read_row_sequence {
-            return Ok(None);
-        }
-        let Some(shards) = shards.and_then(|shards| shards.get(&self.region_id().as_u64())) else {
-            return Ok(None);
-        };
-        let mut slices = Vec::with_capacity(shards.len());
-        for shard in shards {
-            let Some(identity) = shard.partition_expr.as_deref() else {
-                slices.push(PieceCursor {
-                    expr: None,
-                    seq: shard.seq,
-                    until: shard.until,
-                });
-                continue;
-            };
-            let Ok(Some(expr)) = PartitionExpr::from_json_str(identity) else {
-                debug!(
-                    "Cannot read back piece cursor expression {}; bounding every memtable row by \
-                     the rows the candidates agree on",
-                    identity
-                );
-                return self.whole_domain_memtable_piece(shards);
-            };
-            slices.push(PieceCursor {
-                expr: Some(expr),
-                seq: shard.seq,
-                until: shard.until,
-            });
-        }
-        if slices.is_empty() {
-            return Ok(None);
-        }
-
-        Ok(Some(Arc::new(slices)))
-    }
-
-    /// The single whole-domain piece a memtable is bounded by when it states a candidate piece
-    /// whose identity this build cannot read back, so no row can be attributed to a piece.
-    ///
-    /// The piece carries the rows every candidate agrees on, which is what makes it exact for a
-    /// row no expression selects. Candidates that disagree cannot be resolved, so the read fails.
-    fn whole_domain_memtable_piece(
-        &self,
-        shards: &[CursorShard],
-    ) -> Result<Option<RegionPieceCursors>> {
-        let Some(first) = shards.first() else {
-            return Ok(None);
-        };
-        agreed_piece_rows_or_refuse(
-            self.region_id(),
-            &format!("the memtable of region {}", self.region_id()),
-            shards,
-            "no row of the memtable can be attributed to a piece",
-        )?;
-
-        Ok(Some(Arc::new(vec![PieceCursor {
-            expr: None,
-            seq: first.seq,
-            until: first.until,
-        }])))
-    }
-
     /// Creates a scan input.
     #[tracing::instrument(skip_all, fields(region_id = %self.region_id()))]
     async fn scan_input(mut self) -> Result<ScanInput> {
@@ -717,8 +633,6 @@ impl ScanRegion {
             .fail();
         }
         let creator_cursor_shards = self.exact_creator_cursor_shards(sequence_range)?;
-        let memtable_creator_slices =
-            self.memtable_creator_slices(creator_cursor_shards.as_deref())?;
         let memtables = self.version.memtables.list_memtables_with_time_ranges();
         // Skip empty memtables and memtables out of time range.
         let mut mem_range_builders = Vec::new();
@@ -758,7 +672,6 @@ impl ScanRegion {
                         self.request.memtable_min_sequence,
                         self.request.memtable_max_sequence,
                     ))
-                    .with_creator_slices(memtable_creator_slices.clone())
                     .with_pre_filter_mode(filter_mode),
             )?;
             // A range bounds its rows by its captured content when it has one,
@@ -1359,6 +1272,8 @@ impl ScanInput {
             explain_flat_format: self.explain_flat_format,
             snapshot_sequence: self.snapshot_sequence,
             sequence_range: self.sequence_range,
+            read_row_sequence: self.read_row_sequence,
+            creator_slice_cursors: self.creator_slice_cursors.clone(),
             compaction: self.compaction,
             compaction_read_parallelism: self.compaction_read_parallelism,
             json2_rewrite_targets: self.json2_rewrite_targets.clone(),

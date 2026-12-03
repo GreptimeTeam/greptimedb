@@ -363,9 +363,6 @@ async fn test_piece_scan_reads_the_creator_numbers_not_the_barrier() {
 
 /// A piece expression this build cannot read back cannot decide a row's piece, and guessing would
 /// drop rows, so the read fails instead of falling back to a bound of another domain.
-///
-/// The two pieces carry the same cursor so the memtable side has nothing to reject and the file
-/// side is the one that has to refuse the identity.
 #[tokio::test]
 async fn test_piece_scan_fails_on_an_unreadable_piece_expression() {
     let mut env = TestEnv::with_prefix("test_piece_scan_unreadable_expression").await;

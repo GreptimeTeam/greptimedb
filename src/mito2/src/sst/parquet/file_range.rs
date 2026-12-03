@@ -1221,7 +1221,7 @@ mod tests {
         for (index, (tag, sequence)) in rows.iter().enumerate() {
             tag_0.append_value(tag);
             tag_1.append_value(tag);
-            pk.append(&crate::test_util::sst_util::new_primary_key(&[tag, tag]))
+            pk.append(crate::test_util::sst_util::new_primary_key(&[tag, tag]))
                 .unwrap();
             field.push(index as u64);
             ts.push(index as i64);

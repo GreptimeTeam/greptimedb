@@ -81,7 +81,7 @@ pub(crate) fn legacy_scan(min: u64, max: u64) -> ScanRequest {
 }
 
 /// Creates an append-only region that keeps the per-row sequences, with `sst_format` selecting
-/// the memtable kind (`primary_key` keeps the time-series memtable, `flat` the bulk one).
+/// the SST format.
 pub(crate) async fn create_region(
     engine: &MitoEngine,
     region: RegionId,
@@ -197,65 +197,6 @@ async fn test_piece_scan_splits_own_file_rows_by_their_expression() {
     );
 }
 
-/// The same per-row rule for the rows this region has not flushed yet: a time-series memtable
-/// batch is one series, so the piece of the whole batch is resolved once from its tag values.
-#[tokio::test]
-async fn test_piece_scan_splits_time_series_memtable_rows_by_their_expression() {
-    let mut env = TestEnv::with_prefix("test_piece_scan_splits_series_memtable_rows").await;
-    let engine = env.create_engine(MitoConfig::default()).await;
-    let region = RegionId::new(1, 1);
-
-    // No flush, so no file takes part in the read.
-    let schema = create_region(&engine, region, "primary_key").await;
-    put_two_pieces(&engine, region, &schema).await;
-
-    let rows = scan_row_sequences(
-        &engine,
-        region,
-        piece_scan(
-            region,
-            vec![piece_cursor("0", "5", 5), piece_cursor("5", "9", 2)],
-            1,
-            20,
-        ),
-    )
-    .await;
-    assert_eq!(
-        vec![(5000, 6)],
-        rows,
-        "a memtable row is filtered by the cursor of the piece its own tag values fall into"
-    );
-}
-
-/// The same per-row rule for the bulk memtable: its parts keep the tags and the physical sequence
-/// of every row as columns, so each row of one batch is decided on its own.
-#[tokio::test]
-async fn test_piece_scan_splits_bulk_memtable_rows_by_their_expression() {
-    let mut env = TestEnv::with_prefix("test_piece_scan_splits_bulk_memtable_rows").await;
-    let engine = env.create_engine(MitoConfig::default()).await;
-    let region = RegionId::new(1, 1);
-
-    let schema = create_region(&engine, region, "flat").await;
-    put_two_pieces(&engine, region, &schema).await;
-
-    let rows = scan_row_sequences(
-        &engine,
-        region,
-        piece_scan(
-            region,
-            vec![piece_cursor("0", "5", 5), piece_cursor("5", "9", 2)],
-            1,
-            20,
-        ),
-    )
-    .await;
-    assert_eq!(
-        vec![(5000, 6)],
-        rows,
-        "a bulk memtable row is filtered by the cursor of the piece it belongs to"
-    );
-}
-
 /// A scan that does not opt in keeps the region-level floor: every row above the cursor is
 /// delivered, including the rows a more advanced piece has already consumed.
 #[tokio::test]
@@ -340,32 +281,25 @@ async fn test_piece_scan_keeps_a_row_owed_by_any_selecting_piece() {
         (7000, 8),
     ];
 
-    for (region, format, flush) in [
-        (RegionId::new(1, 1), "primary_key", false),
-        (RegionId::new(1, 2), "flat", false),
-        (RegionId::new(1, 3), "primary_key", true),
-    ] {
-        let schema = create_region(&engine, region, format).await;
-        test_util::put_rows(
-            &engine,
-            region,
-            Rows {
-                schema: schema.clone(),
-                rows: test_util::build_rows_for_key("1", 0, 8, 0),
-            },
-        )
-        .await;
-        if flush {
-            test_util::flush_region(&engine, region, None).await;
-        }
+    let region = RegionId::new(1, 1);
+    let schema = create_region(&engine, region, "primary_key").await;
+    test_util::put_rows(
+        &engine,
+        region,
+        Rows {
+            schema,
+            rows: test_util::build_rows_for_key("1", 0, 8, 0),
+        },
+    )
+    .await;
+    test_util::flush_region(&engine, region, None).await;
 
-        let rows = scan_row_sequences(&engine, region, piece_scan(region, shards(), 0, 10)).await;
-        assert_eq!(
-            expected, rows,
-            "region {region} ({format}, flushed: {flush}): a row is owed by any selecting piece, \
-             never by a range spanning the gap between two of them"
-        );
-    }
+    let rows = scan_row_sequences(&engine, region, piece_scan(region, shards(), 0, 10)).await;
+    assert_eq!(
+        expected, rows,
+        "a row is owed by any selecting piece, never by a range spanning the gap between two of \
+         them"
+    );
 }
 
 /// Two **distinct** expressions of one domain may overlap, so one physical row is attributed to
@@ -400,49 +334,41 @@ async fn test_piece_scan_keeps_a_row_matching_two_overlapping_expressions() {
     ];
     let expected = vec![(0, 1), (1000, 2), (2000, 3), (3000, 4)];
 
-    for (region, format, flush) in [
-        (RegionId::new(1, 1), "primary_key", false),
-        (RegionId::new(1, 2), "flat", false),
-        (RegionId::new(1, 3), "primary_key", true),
-    ] {
-        let schema = create_region(&engine, region, format).await;
-        test_util::put_rows(
-            &engine,
-            region,
-            Rows {
-                schema,
-                rows: test_util::build_rows_for_key("7", 0, 8, 0),
-            },
-        )
-        .await;
-        if flush {
-            test_util::flush_region(&engine, region, None).await;
-        }
+    let region = RegionId::new(1, 1);
+    let schema = create_region(&engine, region, "primary_key").await;
+    test_util::put_rows(
+        &engine,
+        region,
+        Rows {
+            schema,
+            rows: test_util::build_rows_for_key("7", 0, 8, 0),
+        },
+    )
+    .await;
+    test_util::flush_region(&engine, region, None).await;
 
-        // Both pieces unbounded: every row exists, both expressions select it, and the rows are
-        // numbered 1..8 in timestamp order.
-        let rows = scan_row_sequences(
-            &engine,
+    // Both pieces unbounded: every row exists, both expressions select it, and the rows are
+    // numbered 1..8 in timestamp order.
+    let rows = scan_row_sequences(
+        &engine,
+        region,
+        piece_scan(
             region,
-            piece_scan(
-                region,
-                vec![piece_cursor("0", "8", 0), piece_cursor("5", "9", 0)],
-                0,
-                20,
-            ),
-        )
-        .await;
-        assert_eq!(
-            all_rows, rows,
-            "region {region} ({format}, flushed: {flush}): every row of tag 7 is selected by both \
-             expressions and numbered 1..8"
-        );
+            vec![piece_cursor("0", "8", 0), piece_cursor("5", "9", 0)],
+            0,
+            20,
+        ),
+    )
+    .await;
+    assert_eq!(
+        all_rows, rows,
+        "every row of tag 7 is selected by both expressions and numbered 1..8"
+    );
 
-        let rows = scan_row_sequences(&engine, region, piece_scan(region, shards(), 0, 20)).await;
-        assert_eq!(
-            expected, rows,
-            "region {region} ({format}, flushed: {flush}): a row two overlapping pieces select is \
-             delivered once while either still owes it, and omitted once both ranges exclude it"
-        );
-    }
+    let rows = scan_row_sequences(&engine, region, piece_scan(region, shards(), 0, 20)).await;
+    assert_eq!(
+        expected, rows,
+        "a row two overlapping pieces select is delivered once while either still owes it, and \
+         omitted once both ranges exclude it"
+    );
 }
