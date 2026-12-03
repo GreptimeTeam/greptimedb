@@ -133,7 +133,7 @@ fn validate_rows(rows: &Option<Rows>) -> Result<()> {
                 .into();
 
         let ConcreteDataType::Vector(d) = column_type else {
-            return Ok(());
+            continue;
         };
 
         for row in &rows.rows {
@@ -613,6 +613,46 @@ mod tests {
         }];
         let row_count = 3;
         assert!(columns_to_rows(columns, row_count).is_err());
+    }
+
+    #[test]
+    fn test_preprocess_checks_vector_dim_after_other_columns() {
+        let mut requests = vec![RowInsertRequest {
+            table_name: "t".to_string(),
+            rows: Some(Rows {
+                schema: vec![
+                    ColumnSchema {
+                        column_name: "host".to_string(),
+                        datatype: ColumnDataType::String as i32,
+                        ..Default::default()
+                    },
+                    ColumnSchema {
+                        column_name: "v".to_string(),
+                        datatype: ColumnDataType::Vector as i32,
+                        datatype_extension: Some(ColumnDataTypeExtension {
+                            type_ext: Some(TypeExt::VectorType(VectorTypeExtension { dim: 3 })),
+                        }),
+                        ..Default::default()
+                    },
+                ],
+                rows: vec![Row {
+                    values: vec![
+                        Value {
+                            value_data: Some(ValueData::StringValue("h".to_string())),
+                        },
+                        Value {
+                            value_data: Some(ValueData::BinaryValue(vec![0; 4])),
+                        },
+                    ],
+                }],
+            }),
+        }];
+        let err = preprocess_row_insert_requests(&mut requests).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Expecting 12 bytes of data for vector column, but got 4"),
+            "{err}"
+        );
     }
 
     #[test]
