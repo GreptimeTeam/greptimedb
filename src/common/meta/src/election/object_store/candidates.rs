@@ -12,9 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[cfg(test)]
-mod tests;
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -147,54 +144,6 @@ impl CandidateStore {
             .collect())
     }
 
-    /// Scans candidate records once and conditionally deletes entries past their TTL.
-    pub(crate) async fn clean_expired(&self) {
-        let capability = self.operator.info().capability();
-        // The shared operator from HeadStore carries only instrumentation layers, so
-        // these conditions reflect native backend capabilities.
-        if !capability.delete
-            || !(capability.delete_with_if_match || capability.delete_with_if_version_match)
-        {
-            return;
-        }
-        let entries = match self.list(Instant::now() + IO_TIMEOUT).await {
-            Ok(entries) => entries,
-            Err(error) => {
-                warn!(error; "Could not list object store election candidates for cleanup");
-                return;
-            }
-        };
-
-        for entry in entries {
-            let Some((_, metadata)) = self.read(&entry, Instant::now() + IO_TIMEOUT).await else {
-                continue;
-            };
-            // Match the version-first selection of OpenDAL's if_not_changed.
-            let identity = match (capability.delete_with_if_version_match, metadata.version()) {
-                (true, Some(version)) => Some(version),
-                _ if capability.delete_with_if_match => {
-                    metadata.etag().filter(|etag| etag.trim() != "*")
-                }
-                _ => None,
-            };
-            if expired(&metadata, (self.wall_now_ns)())
-                && identity.is_some_and(|id| !id.trim().is_empty())
-                && let Err(error) = bounded(
-                    self.operator
-                        .delete_with(entry.path())
-                        .if_not_changed(&metadata),
-                )
-                .await
-                && !matches!(
-                    error.kind(),
-                    ErrorKind::ConditionNotMatch | ErrorKind::Conflict | ErrorKind::NotFound
-                )
-            {
-                warn!(error; "Could not delete expired object store election candidate at {}", entry.path());
-            }
-        }
-    }
-
     async fn list(&self, deadline: Instant) -> Result<Vec<Entry>> {
         bounded_until(deadline, self.operator.list(&self.candidate_prefix))
             .await
@@ -282,4 +231,350 @@ async fn bounded_until<T>(
         "candidate storage operation timed out",
     )
     .set_temporary())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use common_error::ext::{ErrorExt, RetryHint};
+    use object_store::layers::mock::MetadataBuilder;
+    use object_store::{Error as StorageError, ErrorKind, ObjectStore, services, util};
+    use tokio::time::advance;
+
+    use super::{CandidateRecord, CandidateStore, PutCandidateOutcome};
+    use crate::election::MetasrvNodeInfo;
+    use crate::election::object_store::test_util::{CandidateLayer, TestClock, denied};
+    use crate::error::Error;
+
+    struct Fixture {
+        clock: TestClock,
+        layer: CandidateLayer,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let clock = TestClock::default();
+            let layer = CandidateLayer::new(clock.clone());
+            Self { clock, layer }
+        }
+
+        fn store(&self) -> Arc<CandidateStore> {
+            self.store_in("cluster")
+        }
+
+        fn store_in(&self, prefix: &str) -> Arc<CandidateStore> {
+            let base = ObjectStore::new(services::Memory::default())
+                .unwrap()
+                .layer(self.layer.clone());
+            let operator = util::with_instrument_layers(base, false);
+            Arc::new(CandidateStore::new_for_test(
+                operator,
+                prefix,
+                self.clock.reader(),
+            ))
+        }
+
+        fn record(&self, path: &str) -> CandidateRecord {
+            serde_json::from_slice(&self.layer.body(path)).unwrap()
+        }
+    }
+
+    fn node_info(addr: &str, start_time_ms: u64) -> MetasrvNodeInfo {
+        MetasrvNodeInfo {
+            addr: addr.into(),
+            start_time_ms,
+            version: "1.0".into(),
+            git_commit: "test".into(),
+            total_cpu_millicores: 0,
+            total_memory_bytes: 0,
+            cpu_usage_millicores: 0,
+            memory_usage_bytes: 0,
+            hostname: String::new(),
+        }
+    }
+
+    async fn publish_candidates(store: &CandidateStore, addresses: &[&str]) {
+        for addr in addresses {
+            assert_eq!(
+                store.put_candidate(&node_info(addr, 1)).await,
+                PutCandidateOutcome::Written
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_candidate_prefix_encoding_refresh_and_same_address_overwrite() {
+        let fixture = Fixture::new();
+        let addr = "[::1]:3002/路";
+        let path = "cluster/candidates/Wzo6MV06MzAwMi_ot68.json";
+        let store = fixture.store();
+        assert_eq!(
+            store.put_candidate(&node_info(addr, 1)).await,
+            PutCandidateOutcome::Written
+        );
+        let first = fixture.record(path);
+        assert_eq!(first.node_info.addr, addr);
+
+        let other = fixture.store_in("/other//cluster/");
+        assert_eq!(
+            other.put_candidate(&node_info("other", 1)).await,
+            PutCandidateOutcome::Written
+        );
+        assert!(
+            fixture
+                .layer
+                .contains("other/cluster/candidates/b3RoZXI.json")
+        );
+
+        let root_store = fixture.store_in("");
+        assert_eq!(
+            root_store.put_candidate(&node_info("root", 1)).await,
+            PutCandidateOutcome::Written
+        );
+        assert!(fixture.layer.contains("candidates/cm9vdA.json"));
+
+        let candidates = store.all_candidates().await.unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].addr, addr);
+        assert_eq!(other.all_candidates().await.unwrap()[0].addr, "other");
+        assert_eq!(root_store.all_candidates().await.unwrap()[0].addr, "root");
+
+        fixture.clock.set_secs(300);
+        assert_eq!(
+            store.put_candidate(&node_info(addr, 1)).await,
+            PutCandidateOutcome::Written
+        );
+        let refreshed = fixture.record(path);
+        assert_eq!(refreshed.node_info.start_time_ms, 1);
+        assert_ne!(first.refresh_id, refreshed.refresh_id);
+
+        assert_eq!(
+            store.put_candidate(&node_info(addr, 2)).await,
+            PutCandidateOutcome::Written
+        );
+        let replacement = fixture.record(path);
+        assert_ne!(refreshed.refresh_id, replacement.refresh_id);
+        let candidates = store.all_candidates().await.unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].start_time_ms, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_candidate_put_classifies_temporary_and_permanent_errors() {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+
+        fixture
+            .layer
+            .fail_next_write(StorageError::new(ErrorKind::Unexpected, "temporary").set_temporary());
+        assert_eq!(
+            store.put_candidate(&node_info("a", 1)).await,
+            PutCandidateOutcome::TemporaryFailure
+        );
+        assert!(store.all_candidates().await.unwrap().is_empty());
+
+        fixture
+            .layer
+            .fail_next_write(StorageError::new(ErrorKind::PermissionDenied, "denied"));
+        assert_eq!(
+            store.put_candidate(&node_info("a", 1)).await,
+            PutCandidateOutcome::PermanentFailure
+        );
+
+        assert_eq!(
+            store.put_candidate(&node_info("a", 1)).await,
+            PutCandidateOutcome::Written
+        );
+        assert_eq!(store.all_candidates().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_candidate_ttl_filters_at_exact_boundary() {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        assert_eq!(
+            store.put_candidate(&node_info("stale", 1)).await,
+            PutCandidateOutcome::Written
+        );
+
+        fixture.clock.set_secs(599);
+        assert_eq!(store.all_candidates().await.unwrap()[0].addr, "stale");
+        fixture.clock.set_secs(600);
+        assert!(store.all_candidates().await.unwrap().is_empty());
+        assert!(fixture.layer.contains("cluster/candidates/c3RhbGU.json"));
+
+        assert_eq!(
+            store.put_candidate(&node_info("active", 1)).await,
+            PutCandidateOutcome::Written
+        );
+        fixture.clock.set_secs(900);
+        assert_eq!(
+            store.put_candidate(&node_info("active", 1)).await,
+            PutCandidateOutcome::Written
+        );
+
+        let candidates = store.all_candidates().await.unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].addr, "active");
+        assert!(fixture.layer.contains("cluster/candidates/c3RhbGU.json"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_candidate_list_skips_corruption_missing_timestamp_mismatched_path_and_disappearance()
+     {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        assert_eq!(
+            store.put_candidate(&node_info("gone", 1)).await,
+            PutCandidateOutcome::Written
+        );
+
+        let gate = fixture.layer.pause_next_read();
+        let listing = tokio::spawn({
+            let store = store.clone();
+            async move { store.all_candidates().await }
+        });
+        gate.arrived.notified().await;
+        fixture.layer.remove_raw("cluster/candidates/Z29uZQ.json");
+        gate.release.notify_one();
+        assert!(listing.await.unwrap().unwrap().is_empty());
+
+        assert_eq!(
+            store.put_candidate(&node_info("reader", 1)).await,
+            PutCandidateOutcome::Written
+        );
+        assert_eq!(
+            store.put_candidate(&node_info("no-timestamp", 1)).await,
+            PutCandidateOutcome::Written
+        );
+        // Confirm the canonical record for "no-timestamp" is valid before stripping last_modified.
+        assert_eq!(store.all_candidates().await.unwrap().len(), 2);
+
+        let canonical_no_ts_path = "cluster/candidates/bm8tdGltZXN0YW1w.json";
+        assert_eq!(store.path("no-timestamp"), canonical_no_ts_path);
+        let no_ts_body = fixture.layer.body(canonical_no_ts_path);
+        let mut no_ts_meta = MetadataBuilder::file(no_ts_body.len() as u64);
+        no_ts_meta.etag("\"99\"").version("99");
+        fixture
+            .layer
+            .put_raw(canonical_no_ts_path, no_ts_body, no_ts_meta.build());
+
+        let reader_body = fixture.layer.body("cluster/candidates/cmVhZGVy.json");
+        let mut valid_meta = MetadataBuilder::file(reader_body.len() as u64);
+        valid_meta
+            .etag("\"100\"")
+            .version("100")
+            .last_modified(fixture.clock.timestamp());
+        let valid_meta = valid_meta.build();
+        fixture.layer.put_raw(
+            "cluster/candidates/mismatched.json",
+            reader_body,
+            valid_meta.clone(),
+        );
+        fixture.layer.put_raw(
+            "cluster/candidates/malformed.json",
+            b"invalid JSON".to_vec(),
+            valid_meta,
+        );
+
+        let candidates = store.all_candidates().await.unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].addr, "reader");
+
+        fixture.layer.fail_list_with(denied());
+        let error = store.all_candidates().await.unwrap_err();
+        assert!(matches!(error, Error::ElectionCandidateStorage { .. }));
+        assert_eq!(error.retry_hint(), RetryHint::NonRetryable);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_candidate_discovery_list_and_get_share_deadline() {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        publish_candidates(&store, &["a", "b", "c"]).await;
+        let list_gate = fixture.layer.pause_list();
+        let slow_get = fixture.layer.pause_read("cluster/candidates/YQ.json");
+        let start = tokio::time::Instant::now();
+        let discovery = tokio::spawn({
+            let store = store.clone();
+            async move { store.all_candidates().await.unwrap() }
+        });
+
+        list_gate.arrived.notified().await;
+        advance(Duration::from_millis(1500)).await;
+        list_gate.release.notify_one();
+        slow_get.arrived.notified().await;
+        let candidates = discovery.await.unwrap();
+        assert_eq!(start.elapsed(), Duration::from_secs(2));
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|info| info.addr.as_str())
+                .collect::<Vec<_>>(),
+            ["b", "c"]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_candidate_discovery_list_timeout_issues_no_get() {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        publish_candidates(&store, &["a"]).await;
+        let list_gate = fixture.layer.pause_list();
+        let start = tokio::time::Instant::now();
+        let discovery = tokio::spawn({
+            let store = store.clone();
+            async move { store.all_candidates().await }
+        });
+
+        list_gate.arrived.notified().await;
+        let error = discovery.await.unwrap().unwrap_err();
+        assert!(matches!(error, Error::ElectionCandidateStorage { .. }));
+        assert_eq!(error.retry_hint(), RetryHint::Retryable);
+        assert_eq!(start.elapsed(), Duration::from_secs(2));
+        assert!(fixture.layer.reads().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_candidate_discovery_limits_gets_and_returns_list_order() {
+        use base64::Engine;
+
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        let addresses = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
+        publish_candidates(&store, &addresses).await;
+        let gates = addresses.map(|addr| {
+            let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(addr);
+            fixture
+                .layer
+                .pause_read(&format!("cluster/candidates/{encoded}.json"))
+        });
+        let discovery = tokio::spawn({
+            let store = store.clone();
+            async move { store.all_candidates().await.unwrap() }
+        });
+
+        for gate in &gates[..8] {
+            tokio::time::timeout(Duration::from_millis(100), gate.arrived.notified())
+                .await
+                .expect("eight GETs can run concurrently");
+        }
+        assert_eq!(fixture.layer.reads().len(), 8);
+        gates[7].release.notify_one();
+        gates[8].arrived.notified().await;
+        for gate in gates[..7].iter().rev().chain([&gates[8]]) {
+            gate.release.notify_one();
+            tokio::task::yield_now().await;
+        }
+        let result = discovery.await.unwrap();
+        assert_eq!(
+            result
+                .iter()
+                .map(|info| info.addr.as_str())
+                .collect::<Vec<_>>(),
+            addresses
+        );
+    }
 }

@@ -1565,9 +1565,9 @@ impl ErrorExt for Error {
             ConnectEtcd { error, .. } | EtcdFailed { error, .. } | EtcdTxnFailed { error, .. } => {
                 retry_hint_from_etcd_error(error)
             }
-            WriteObject { error, .. } | ReadObject { error, .. } => {
-                retry_hint_from_opendal_error(error)
-            }
+            WriteObject { error, .. }
+            | ReadObject { error, .. }
+            | ElectionCandidateStorage { error, .. } => retry_hint_from_opendal_error(error),
             BuildKafkaClient { error, .. }
             | BuildKafkaCtrlClient { error, .. }
             | KafkaPartitionClient { error, .. }

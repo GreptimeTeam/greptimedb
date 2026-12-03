@@ -21,6 +21,8 @@ mod head;
 mod probe;
 mod store;
 #[cfg(test)]
+mod test_util;
+#[cfg(test)]
 mod tests;
 
 pub use authority::{
