@@ -82,7 +82,6 @@ mod tests {
     use mito2::test_util::TestEnv as MitoTestEnv;
     use object_store::ObjectStore;
     use object_store::services::Memory;
-    use store_api::region_engine::SettableRegionRoleState::{DowngradingLeader, Follower};
     use store_api::region_engine::{
         RegionRole, SetRegionRoleStateResponse, SettableRegionRoleState,
     };
@@ -275,7 +274,12 @@ StorageSstEntry { file_path: "test_metric_region/22_0000000042/metadata/<file_id
         let metadata_region_id = utils::to_metadata_region_id(region_id);
         assert_ne!(0, memtable_size(metadata_region_id));
 
-        set_role(&engine, region_id, DowngradingLeader).await;
+        set_role(
+            &engine,
+            region_id,
+            SettableRegionRoleState::DowngradingLeader,
+        )
+        .await;
         let flush = RegionFlushRequest {
             reason: Some(RegionFlushReason::Downgrading),
             ..Default::default()
@@ -293,7 +297,7 @@ StorageSstEntry { file_path: "test_metric_region/22_0000000042/metadata/<file_id
 
         // An attempt that timed out after making only the metadata region a Follower is retried;
         // only a downgrade's flush skips that Follower.
-        set_role(&mito, metadata_region_id, Follower).await;
+        set_role(&mito, metadata_region_id, SettableRegionRoleState::Follower).await;
         let err = engine
             .handle_request(region_id, RegionRequest::Flush(Default::default()))
             .await
@@ -306,10 +310,9 @@ StorageSstEntry { file_path: "test_metric_region/22_0000000042/metadata/<file_id
             .handle_request(region_id, RegionRequest::Flush(flush))
             .await
             .unwrap();
-        set_role(&engine, region_id, Follower).await;
+        set_role(&engine, region_id, SettableRegionRoleState::Follower).await;
     }
 
-    /// Changes the role state of `region_id` through `engine` and asserts that it succeeded.
     async fn set_role(
         engine: &dyn RegionEngine,
         region_id: RegionId,
@@ -339,8 +342,13 @@ StorageSstEntry { file_path: "test_metric_region/22_0000000042/metadata/<file_id
         assert_eq!(Some(false), mito.is_memtable_empty(metadata_region_id));
         let engine = env.metric();
         // A downgrade that made only the metadata region a Follower is retried.
-        set_role(&mito, metadata_region_id, Follower).await;
-        set_role(&engine, region_id, DowngradingLeader).await;
+        set_role(&mito, metadata_region_id, SettableRegionRoleState::Follower).await;
+        set_role(
+            &engine,
+            region_id,
+            SettableRegionRoleState::DowngradingLeader,
+        )
+        .await;
         let flush = RegionFlushRequest {
             reason: Some(RegionFlushReason::Downgrading),
             ..Default::default()

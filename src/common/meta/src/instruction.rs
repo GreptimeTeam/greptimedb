@@ -161,7 +161,7 @@ impl Display for RegionIdent {
 }
 
 /// The result of downgrade leader region.
-#[derive(Debug, Default, Serialize, Deserialize, PartialEq, Eq, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct DowngradeRegionReply {
     /// The [RegionId].
     /// For compatibility, it is defaulted to [RegionId::new(0, 0)].
