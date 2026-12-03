@@ -851,16 +851,15 @@ impl InstantRuntime {
                         .ok_or_else(|| missing_row(index as usize))?,
                 )?);
             }
-            let delta = self
-                .reports_delta_starts(&metric)
-                .then(|| DeltaStarts::of(&row));
+            let mut delta = DeltaStarts::default();
+            if self.reports_delta_starts(&metric) {
+                delta.read(&row);
+            }
             let sample_ms = i128::from(time[index as usize]);
             for position in 0..grid_len {
-                if let Some(delta) = &delta {
-                    let reported_ms =
-                        i128::from(spec.start_ms) + position as i128 * i128::from(spec.step_ms);
-                    delta.shift(&mut row, reported_ms - sample_ms)?;
-                }
+                let reported_ms =
+                    i128::from(spec.start_ms) + position as i128 * i128::from(spec.step_ms);
+                delta.shift(&mut row, reported_ms - sample_ms)?;
                 self.push_row(position, &row)?;
             }
             return match self.output.finish(metric.clone())? {
@@ -894,7 +893,7 @@ impl InstantRuntime {
         let mut row: Vec<Option<GridSample>> = (0..fields.len()).map(|_| None).collect();
         let mut read: Option<usize> = None;
         let delta_series = self.reports_delta_starts(&metric);
-        let mut delta = None;
+        let mut delta = DeltaStarts::default();
         for (index, timestamp) in indices.iter().zip(&timestamps) {
             let index = *index as usize;
             let position = grid_position(&grid, *timestamp)?;
@@ -905,11 +904,11 @@ impl InstantRuntime {
                     *slot = owned(sample)?;
                 }
                 read = Some(index);
-                delta = delta_series.then(|| DeltaStarts::of(&row));
+                if delta_series {
+                    delta.read(&row);
+                }
             }
-            if let Some(delta) = &delta {
-                delta.shift(&mut row, i128::from(*timestamp) - i128::from(time[index]))?;
-            }
+            delta.shift(&mut row, i128::from(*timestamp) - i128::from(time[index]))?;
             self.push_row(position, &row)?;
         }
         match self.output.finish(metric.clone())? {
@@ -983,20 +982,19 @@ impl InstantRuntime {
 /// A delta sample counts what happened between its start and its own time, and a root instant
 /// selection reports it at the evaluation time, so the start moves with it and the reported sample
 /// keeps its duration. A start of zero states none and stays.
+///
+/// One buffer serves a whole series and is filled only for rows holding a histogram with a known
+/// start, so scalar delta series never allocate it.
+#[derive(Default)]
 struct DeltaStarts(Vec<Option<i64>>);
 
 impl DeltaStarts {
-    fn of(row: &[Option<GridSample>]) -> Self {
-        Self(
-            row.iter()
-                .map(|slot| match slot {
-                    Some(GridSample::Histogram(histogram)) => {
-                        histogram.start_timestamp.filter(|&start| start != 0)
-                    }
-                    _ => None,
-                })
-                .collect(),
-        )
+    /// Records the stored starts of `row`, the source row just read.
+    fn read(&mut self, row: &[Option<GridSample>]) {
+        self.0.clear();
+        if row.iter().any(|slot| known_start(slot).is_some()) {
+            self.0.extend(row.iter().map(known_start));
+        }
     }
 
     /// Sets the starts of `row` to the stored ones moved by `shift_ms`, the reported time minus
@@ -1013,6 +1011,15 @@ impl DeltaStarts {
             }
         }
         Ok(())
+    }
+}
+
+fn known_start(slot: &Option<GridSample>) -> Option<i64> {
+    match slot {
+        Some(GridSample::Histogram(histogram)) => {
+            histogram.start_timestamp.filter(|&start| start != 0)
+        }
+        _ => None,
     }
 }
 
