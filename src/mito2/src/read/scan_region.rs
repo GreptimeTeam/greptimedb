@@ -48,6 +48,7 @@ use datatypes::value::timestamp_to_scalar_value;
 use futures::{FutureExt, StreamExt};
 use mito_codec::row_converter::{SortField, build_primary_key_codec_with_fields};
 use partition::expr::PartitionExpr;
+use serde_json::{Value as JsonValue, json};
 use smallvec::SmallVec;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataRef};
@@ -2253,6 +2254,21 @@ impl fmt::Debug for ExplainString<'_> {
     }
 }
 
+fn explain_json_type(target: &JsonNativeType) -> JsonValue {
+    match target {
+        JsonNativeType::Object(fields) => fields
+            .iter()
+            .map(|(name, ty)| (name.clone(), explain_json_type(ty)))
+            .collect(),
+        JsonNativeType::Array(item) => JsonValue::Array(vec![explain_json_type(item)]),
+        JsonNativeType::Number(number) => json!(number),
+        JsonNativeType::Null
+        | JsonNativeType::Bool
+        | JsonNativeType::String
+        | JsonNativeType::Variant => json!(target),
+    }
+}
+
 /// Context shared by different streams from a scanner.
 /// It contains the input and ranges to scan.
 pub struct StreamContext {
@@ -2352,6 +2368,20 @@ impl StreamContext {
 
         self.format_scan_details(f)?;
         if verbose {
+            let targets = self.input.read_cols.json_target_types();
+            if !targets.is_empty() {
+                let metadata = self.input.mapper.metadata();
+                let mut named_targets = BTreeMap::new();
+                for (&id, target) in targets.iter() {
+                    let column = metadata.column_by_id(id).ok_or(fmt::Error)?;
+                    named_targets.insert(&column.column_schema.name, explain_json_type(target));
+                }
+                write!(
+                    f,
+                    ", \"json_target_types\": {}",
+                    serde_json::to_string(&named_targets).map_err(|_| fmt::Error)?
+                )?;
+            }
             self.format_verbose_content(f)?;
         }
 
@@ -2705,6 +2735,19 @@ mod tests {
     use crate::sst::file::FileMeta;
     use crate::test_util::memtable_util::metadata_with_primary_key;
     use crate::test_util::scheduler_util::SchedulerEnv;
+
+    #[test]
+    fn test_explain_json_type_nested_array() {
+        let target =
+            JsonNativeType::Array(Box::new(JsonNativeType::Object(JsonObjectType::from([
+                ("Number".to_string(), JsonNativeType::u64()),
+                ("Object".to_string(), JsonNativeType::f64()),
+            ]))));
+        assert_eq!(
+            explain_json_type(&target),
+            json!([{"Number": "U64", "Object": "F64"}])
+        );
+    }
 
     async fn new_scan_input(metadata: RegionMetadataRef, filters: Vec<Expr>) -> ScanInputBuilder {
         let env = SchedulerEnv::new().await;
