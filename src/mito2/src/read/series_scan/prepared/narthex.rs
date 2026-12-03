@@ -483,6 +483,7 @@ mod tests {
     use api::v1::value::ValueData;
     use datatypes::arrow::array::AsArray;
     use datatypes::arrow::datatypes::UInt64Type;
+    use store_api::region_engine::RegionEngine;
     use store_api::region_request::RegionRequest;
     use store_api::storage::RegionId;
     use store_api::storage::consts::OP_TYPE_COLUMN_NAME;
