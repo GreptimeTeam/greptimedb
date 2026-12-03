@@ -463,7 +463,7 @@ impl ColumnarPreparedSource {
                 // Identity is the exact canonical sparse key. `tsid` is a hash, so rows
                 // that differ only in labels are different series and must both survive:
                 // re-encoding the artifact's own tags reproduces the SST key byte for byte.
-                let codec = SparsePrimaryKeyCodec::schemaless();
+                let codec = SparsePrimaryKeyCodec::schemaless().for_existing_keys();
                 let mut offsets = mito_codec::row_converter::SparseOffsetsCache::new();
                 let mut identity = Vec::new();
                 let mut previous: Option<Vec<u8>> = None;
@@ -753,8 +753,17 @@ impl ColumnarPreparedSource {
                     let bounds = context.input.time_range.as_ref();
                     let start = bounds.and_then(|r| *r.start()).and_then(|t| t.convert_to_ceil(unit)).map(|t| t.value());
                     let end = bounds.and_then(|r| *r.end()).and_then(|t| t.convert_to_ceil(unit)).map(|t| t.value());
+                    let page_batches = reader.supports_page_batches() && sample_partition.is_none()
+                        && sample_schema.as_ref().is_some_and(|schema| schema.fields().iter().all(|field| {
+                            metadata.column_by_name(field.name()).is_none_or(|column| column.semantic_type != SemanticType::Tag)
+                        }));
+                    let mut projection = sample_projection(&schema, &context);
+                    if page_batches && let Some(merge_schema) = &sample_schema {
+                        projection.retain(|name| merge_schema.index_of(name).is_ok());
+                    }
                     let mut batches = reader.read(SamplesReadRequest {
-                        projection: sample_projection(&schema, &context),
+                        projection,
+                        page_batches,
                         memory_pool: Some(scan_pool.clone()),
                         keys: Some(keys),
                         start,
@@ -762,20 +771,23 @@ impl ColumnarPreparedSource {
                         ..Default::default()
                     })?;
                     while let Some(samples) = batches.try_next().await? {
-                        // A block belongs to exactly one series, so the reader returns its
-                        // exact key once and the whole batch is attributed at once.
-                        let SamplesBatch { batch, key } = samples;
-                        let ordinal = candidates[range.clone()]
-                            .binary_search_by(|candidate| {
-                                candidate.key.as_slice().cmp(key.bytes())
-                            })
-                            .map_err(|_| invalid("sample contains an unselected series"))?
-                            + range.start;
                         let started = std::time::Instant::now();
-                        let flat = sample_to_flat(batch, &candidates[ordinal], &context, sample_schema.as_ref())?;
-                        let flat = match &sample_partition {
-                            Some(filter) => filter.filter(flat, &candidates[ordinal])?,
-                            None => flat,
+                        let flat = match samples {
+                            SamplesBatch::Page(batch) => sample_page_to_flat(
+                                batch,
+                                sample_schema.as_ref().ok_or_else(|| invalid("missing page merge schema"))?,
+                            )?,
+                            SamplesBatch::Series { batch, key } => {
+                                let ordinal = candidates[range.clone()]
+                                    .binary_search_by(|candidate| candidate.key.as_slice().cmp(key.bytes()))
+                                    .map_err(|_| invalid("sample contains an unselected series"))?
+                                    + range.start;
+                                let flat = sample_to_flat(batch, &candidates[ordinal], &context, sample_schema.as_ref())?;
+                                match &sample_partition {
+                                    Some(filter) => filter.filter(flat, &candidates[ordinal])?,
+                                    None => flat,
+                                }
+                            }
                         };
                         let mut flat = filter_visibility(flat, &context)?;
                         for filter in time_filters.iter() {
@@ -940,6 +952,30 @@ pub(crate) fn sample_merge_schema(
     raw.fields = fields;
     raw.predicates = predicates;
     Ok(Some(schema))
+}
+
+fn sample_page_to_flat(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
+    let columns = schema
+        .fields()
+        .iter()
+        .map(|field| {
+            let Some(array) = batch.column_by_name(field.name()) else {
+                if field.is_nullable() {
+                    return Ok(datatypes::arrow::array::new_null_array(
+                        field.data_type(),
+                        batch.num_rows(),
+                    ));
+                }
+                return Err(invalid(format!("missing sample column {}", field.name())));
+            };
+            if array.data_type() == field.data_type() {
+                Ok(array.clone())
+            } else {
+                cast(array, field.data_type()).context(ComputeArrowSnafu)
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+    RecordBatch::try_new(schema.clone(), columns).context(NewRecordBatchSnafu)
 }
 
 fn sample_to_flat(
