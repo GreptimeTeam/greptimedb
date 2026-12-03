@@ -17,8 +17,8 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use api::v1::region::RegionRequest;
 use api::v1::SemanticType;
+use api::v1::region::RegionRequest;
 use common_error::ext::RetryHint;
 use common_meta::peer::Peer;
 use datatypes::schema::ColumnSchema;
@@ -26,7 +26,7 @@ use store_api::codec::PrimaryKeyEncoding;
 use store_api::storage::{ColumnId, RegionId};
 use table::metadata::TableIdent;
 
-use crate::write_dispatcher::{write_region_id, WriteAttribution};
+use crate::write_dispatcher::{WriteAttribution, write_region_id};
 use crate::write_queue::ledger::ChargeGuard;
 use crate::write_queue::state::{RecordState, RecordStateError};
 
