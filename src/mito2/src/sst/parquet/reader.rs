@@ -790,15 +790,6 @@ impl ParquetReaderBuilder {
             .map(|metadata| metadata.region_id)
             .unwrap_or_else(|| read_format.metadata().region_id);
         let meta = self.file_handle.meta_ref();
-        let refuse = |detail: &str| -> Result<()> {
-            agreed_piece_rows_or_refuse(
-                scan_region_id,
-                &format!("file {} of region {}", meta.file_id, meta.region_id),
-                cursors,
-                detail,
-            )
-            .map(|_| ())
-        };
         let mut piece_exprs = Vec::with_capacity(cursors.len());
         for cursor in cursors {
             // A whole-domain cursor selects every row: it takes part in the per-row rule as a
@@ -814,10 +805,20 @@ impl ParquetReaderBuilder {
                 }
             })?
             else {
-                refuse(
+                // The identity names no piece this build can read back, so no row can be
+                // attributed to one: collapse the candidates into the single whole-domain piece
+                // they agree on, the way the memtable side does, and keep the region filter. A
+                // file another region shares holds rows this region's cursors say nothing about,
+                // and only that filter can exclude them.
+                let agreed = agreed_piece_rows_or_refuse(
+                    scan_region_id,
+                    &format!("file {} of region {}", meta.file_id, meta.region_id),
+                    cursors,
                     "it cannot read back the partition expression of one of its candidate pieces",
                 )?;
-                return Ok(None);
+                piece_exprs.clear();
+                piece_exprs.extend(agreed.map(|range| (None, range)));
+                break;
             };
             expr.collect_column_names(&mut referenced_columns);
             piece_exprs.push((Some(expr), cursor.rows_owed()));
@@ -3009,6 +3010,73 @@ mod tests {
                     "coalesce={coalesce} concurrency={CONCURRENCY} cold_storage_reads={expected_reads} warm_storage_reads=0"
                 );
             }
+        }
+    }
+
+    /// A shared file holds the rows of several regions' value domains, and the region filter is
+    /// what excludes the rows of the others. A candidate piece whose identity the parser reads
+    /// back as no expression cannot decide a piece, so the file is bounded by the rows every
+    /// candidate agrees on — but the region filter must survive that fallback: it is the only
+    /// thing that keeps another region's rows out, and a whole-domain piece cannot replace it.
+    #[tokio::test]
+    async fn test_partition_filter_keeps_the_region_filter_when_a_piece_states_no_expression() {
+        let source = crate::test_util::sst_util::sst_region_metadata_with_encoding(
+            PrimaryKeyEncoding::Sparse,
+        );
+        let props = WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![parquet::file::metadata::KeyValue::new(
+                crate::sst::parquet::PARQUET_METADATA_KEY.to_string(),
+                source.to_json().unwrap(),
+            )]))
+            .build();
+        let store = ObjectStore::new(Memory::default()).unwrap();
+        // One file of six rows, of which the series `b` row belongs to another region's domain.
+        let (fixture, metadata) = prefilter_test_builder_with(
+            store.clone(),
+            2,
+            3,
+            PageIndexPolicy::Skip,
+            Some(props),
+            Predicate::new(vec![col("tag_0").eq(lit("a"))]),
+            CacheStrategy::Disabled,
+        )
+        .await;
+        let mut expected = metadata.as_ref().clone();
+        expected.set_partition_expr(Some(
+            partition::expr::col("tag_0")
+                .eq(datatypes::value::Value::String("a".into()))
+                .as_json_str()
+                .unwrap(),
+        ));
+        let expected = Arc::new(expected);
+
+        for (cursors, expected_rows) in [
+            (vec![CursorShard::whole_domain(0)], 5),
+            (vec![CursorShard::new(Some(String::new()), 0)], 5),
+        ] {
+            // No predicate: the region filter of the reader is the only statement about the
+            // file's value domains.
+            let mut reader = ParquetReaderBuilder::new(
+                "prefilter_test".into(),
+                PathType::Bare,
+                fixture.file_handle.clone(),
+                store.clone(),
+            )
+            .expected_metadata(Some(expected.clone()))
+            .read_row_sequence(true)
+            .creator_slice_cursors(Some(Arc::new(cursors.clone())))
+            .build()
+            .await
+            .unwrap()
+            .unwrap();
+            let mut rows = 0;
+            while let Some(batch) = reader.next_record_batch().await.unwrap() {
+                rows += batch.num_rows();
+            }
+            assert_eq!(
+                expected_rows, rows,
+                "{cursors:?}: the region filter keeps the rows of the other domain out"
+            );
         }
     }
 

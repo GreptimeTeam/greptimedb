@@ -21,7 +21,8 @@ use store_api::region_request::{AlterKind, RegionAlterRequest, RegionRequest, Se
 use store_api::storage::{CursorShard, RegionId, ScanRequest};
 
 use super::scan_slice_test::{
-    create_region, legacy_scan, piece_cursor, piece_scan, scan_error, scan_row_sequences,
+    create_region, legacy_scan, piece_cursor, piece_identity, piece_scan, scan_error,
+    scan_row_sequences,
 };
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
@@ -191,6 +192,47 @@ async fn create_target(engine: &MitoEngine, target: RegionId) {
         .handle_request(target, RegionRequest::Create(request))
         .await
         .unwrap();
+}
+
+/// Creates the target region of a repartition, stating the value domain it owns.
+async fn create_target_with_expr(engine: &MitoEngine, target: RegionId, partition_expr: String) {
+    let request = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .insert_option("preserve_row_sequence", "true")
+        .partition_expr_json(Some(partition_expr))
+        .build();
+    engine
+        .handle_request(target, RegionRequest::Create(request))
+        .await
+        .unwrap();
+}
+
+/// Creates an append-only source region wide enough to hold the series `1`, `4` and `7`, writes
+/// one row of each and flushes them.
+///
+/// The file holds rows of several regions' value domains — the shared SST these tests need —
+/// numbered 1, 2 and 3 by the region that allocated them.
+async fn build_shared_source_file(
+    engine: &MitoEngine,
+    source: RegionId,
+) -> crate::sst::file::FileMeta {
+    let request = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .insert_option("preserve_row_sequence", "true")
+        .partition_expr_json(Some(piece_identity("0", "8")))
+        .build();
+    let schema = test_util::rows_schema(&request);
+    engine
+        .handle_request(source, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    let mut rows = test_util::build_rows_for_key("1", 0, 1, 0);
+    rows.extend(test_util::build_rows_for_key("4", 1, 2, 0));
+    rows.extend(test_util::build_rows_for_key("7", 2, 3, 0));
+    test_util::put_rows(engine, source, Rows { schema, rows }).await;
+    test_util::flush_region(engine, source, None).await;
+
+    only_file(engine, source)
 }
 
 /// A row no candidate piece selects cannot be attributed to a piece, and the least advanced
@@ -556,5 +598,131 @@ async fn test_piece_scan_refuses_an_unattributed_row_inside_the_union_of_the_ran
     assert!(
         err.to_string().contains("a file of region"),
         "the file's per-row rule is the one that must refuse the row: {err}"
+    );
+}
+
+/// A shared file holds the rows of several regions' value domains, and the region filter is what
+/// excludes the rows of the others. Those rows have no piece in this region's shard map, so
+/// attributing them would refuse a read whose own rows are all attributable.
+#[tokio::test]
+async fn test_piece_scan_exempts_the_rows_the_region_filter_excludes() {
+    let mut env = TestEnv::with_prefix("test_piece_scan_region_filter_excluded_rows").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let source = RegionId::new(1, 3);
+    let target = RegionId::new(1, 1);
+    // The same file adopted a second time: the region window decides which of its rows a read
+    // owns, so one region excludes the row of series 7 and the other one owns it.
+    let sibling = RegionId::new(1, 2);
+
+    let source_file = build_shared_source_file(&engine, source).await;
+    create_target_with_expr(&engine, target, piece_identity("0", "5")).await;
+    create_target_with_expr(&engine, sibling, piece_identity("0", "9")).await;
+    adopt_file(&engine, target, source_file.clone()).await;
+    adopt_file(&engine, sibling, source_file).await;
+
+    // Two pieces, cursors 0 and 1: the row of series 1 (number 1) is owed by `[0, 3)`, the row of
+    // series 4 (number 2) by `[3, 5)`, and the row of series 7 belongs to another region's domain.
+    let shards = || vec![piece_cursor("0", "3", 0), piece_cursor("3", "5", 1)];
+    let rows = scan_row_sequences(&engine, target, piece_scan(source, shards(), 0, 10)).await;
+    assert_eq!(
+        vec![(0, 1), (1000, 2)],
+        rows,
+        "the rows of the region's own domain are delivered, and the sibling's row is excluded \
+         before anything attributes it to a piece"
+    );
+
+    // The same file read through a region window that owns the row of series 7 as well: no cursor
+    // selects it, so the read still refuses instead of delivering it.
+    let err = scan_error(&engine, sibling, piece_scan(source, shards(), 0, 10)).await;
+    assert!(
+        matches!(err, Error::SequenceRangeUnsupported { .. }),
+        "a row inside the region window that no piece selects must fail the read: {err}"
+    );
+}
+
+/// A shard identity the parser reads back as no expression names no piece, so the file can only
+/// be bounded by the rows every candidate agrees on. The region filter is what keeps a shared
+/// file's other rows out, and it must survive that fallback: widening the read to them would
+/// deliver the rows of another region.
+#[tokio::test]
+async fn test_piece_scan_keeps_the_region_filter_for_an_identity_without_an_expression() {
+    let mut env = TestEnv::with_prefix("test_piece_scan_identity_without_expression").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let source = RegionId::new(1, 2);
+    let target = RegionId::new(1, 1);
+
+    let source_file = build_shared_source_file(&engine, source).await;
+    create_target_with_expr(&engine, target, piece_identity("0", "5")).await;
+    adopt_file(&engine, target, source_file).await;
+
+    // A cursor of 0 owes every row of the target's domain.
+    let expected = vec![(0, 1), (1000, 2)];
+    let rows = scan_row_sequences(
+        &engine,
+        target,
+        piece_scan(source, vec![CursorShard::whole_domain(0)], 0, 10),
+    )
+    .await;
+    assert_eq!(
+        expected, rows,
+        "a whole-domain cursor keeps the region filter"
+    );
+
+    // The same cursor stating an empty identity, which parses back as no expression at all.
+    let rows = scan_row_sequences(
+        &engine,
+        target,
+        piece_scan(
+            source,
+            vec![CursorShard::new(Some(String::new()), 0)],
+            0,
+            10,
+        ),
+    )
+    .await;
+    assert_eq!(
+        expected, rows,
+        "an identity that states no expression must not widen the read to the sibling's rows"
+    );
+}
+
+/// A request that states a cursor-shard map holding no shard states no cursor at all, so the read
+/// cannot tell which rows it already consumed and must refuse instead of reading them unfiltered.
+#[tokio::test]
+async fn test_piece_scan_refuses_a_shard_map_without_a_shard() {
+    let mut env = TestEnv::with_prefix("test_piece_scan_shard_map_without_shard").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region = RegionId::new(1, 1);
+
+    // Two rows that never reach a file: only the cursor decides which of them the read owes.
+    let schema = create_region(&engine, region, "primary_key").await;
+    test_util::put_rows(
+        &engine,
+        region,
+        Rows {
+            schema,
+            rows: test_util::build_rows_for_key("1", 0, 2, 0),
+        },
+    )
+    .await;
+
+    // One entry whose vector holds no shard.
+    let mut request = piece_scan(region, Vec::new(), 1, 20);
+    let err = scan_error(&engine, region, request.clone()).await;
+    assert!(
+        matches!(err, Error::SequenceRangeUnsupported { .. }),
+        "a shard map holding no shard states no cursor, so the read must refuse: {err}"
+    );
+    assert!(
+        err.to_string().contains("states no cursor shard"),
+        "the refusal must name the missing cursor shard: {err}"
+    );
+
+    // A map with no entry at all.
+    request.creator_cursor_shards = Some(Arc::new(BTreeMap::new()));
+    let err = scan_error(&engine, region, request).await;
+    assert!(
+        matches!(err, Error::SequenceRangeUnsupported { .. }),
+        "a map with no entry states no cursor either, so the read must refuse: {err}"
     );
 }

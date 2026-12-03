@@ -469,7 +469,7 @@ impl RangeBase {
             // piece the row belongs to, not by one bound for the whole file.
             if !partition_filter.creator_slices.is_empty() {
                 let sequence_mask =
-                    self.evaluate_creator_slices(&input, &record_batch, partition_filter)?;
+                    self.evaluate_creator_slices(&input, &record_batch, partition_filter, &mask)?;
                 mask = mask.bitand(&sequence_mask);
             }
         }
@@ -740,11 +740,17 @@ impl RangeBase {
     /// A row no piece expression selects has no piece to attribute it to, so it takes
     /// [`PartitionFilterContext::fallback_range`], which exists only when every candidate
     /// carries the same range. Otherwise the read fails rather than guessing.
+    ///
+    /// Only a row the read still delivers is attributed: `surviving` holds the rows the earlier
+    /// filters of `precise_filter_flat` kept, and a row they excluded — another region's row in
+    /// a shared file, say — has no piece here because this region's shard map says nothing about
+    /// it.
     fn evaluate_creator_slices(
         &self,
         input: &RecordBatch,
         record_batch: &RecordBatch,
         partition_filter: &PartitionFilterContext,
+        surviving: &BooleanBuffer,
     ) -> Result<BooleanBuffer> {
         let num_rows = input.num_rows();
         let slices = &partition_filter.creator_slices;
@@ -779,6 +785,10 @@ impl RangeBase {
 
         let mut kept = BooleanBufferBuilder::new(num_rows);
         for row in 0..num_rows {
+            if !surviving.value(row) {
+                kept.append(false);
+                continue;
+            }
             // The pieces are disjoint, so at most one expression selects a row, and a whole-domain
             // piece selects every row. If more than one selects it, a piece that still owes the
             // row is enough: one piece's range never widens another's.
@@ -898,9 +908,11 @@ mod tests {
         new_record_batch_with_custom_sequence, sst_region_metadata,
         sst_region_metadata_with_encoding,
     };
+    use api::v1::OpType;
     use datafusion_expr::{col, lit};
     use datatypes::arrow::array::{
-        BinaryDictionaryBuilder, TimestampMillisecondArray, UInt8Array, UInt64Array,
+        BinaryDictionaryBuilder, StringDictionaryBuilder, TimestampMillisecondArray, UInt8Array,
+        UInt64Array,
     };
     use datatypes::arrow::datatypes::UInt32Type;
     use datatypes::prelude::ConcreteDataType;
@@ -1192,6 +1204,108 @@ mod tests {
                 .unwrap();
             assert_eq!(filtered, batch.slice(1, 1));
         }
+    }
+
+    /// A flat batch of `(tag_0, sequence)` rows, encoded the way a file states the numbers its
+    /// allocating region assigned.
+    fn piece_batch(rows: &[(&str, u64)]) -> RecordBatch {
+        let metadata = Arc::new(sst_region_metadata());
+        let flat_schema = to_flat_sst_arrow_schema(&metadata, &FlatSchemaOptions::default());
+        let mut tag_0 = StringDictionaryBuilder::<UInt32Type>::new();
+        let mut tag_1 = StringDictionaryBuilder::<UInt32Type>::new();
+        let mut pk = BinaryDictionaryBuilder::<UInt32Type>::new();
+        let mut field = Vec::with_capacity(rows.len());
+        let mut ts = Vec::with_capacity(rows.len());
+        let mut sequences = Vec::with_capacity(rows.len());
+        let mut op_types = Vec::with_capacity(rows.len());
+        for (index, (tag, sequence)) in rows.iter().enumerate() {
+            tag_0.append_value(tag);
+            tag_1.append_value(tag);
+            pk.append(&crate::test_util::sst_util::new_primary_key(&[tag, tag]))
+                .unwrap();
+            field.push(index as u64);
+            ts.push(index as i64);
+            sequences.push(*sequence);
+            op_types.push(OpType::Put as u8);
+        }
+
+        RecordBatch::try_new(
+            flat_schema,
+            vec![
+                Arc::new(tag_0.finish()),
+                Arc::new(tag_1.finish()),
+                Arc::new(UInt64Array::from(field)),
+                Arc::new(TimestampMillisecondArray::from(ts)),
+                Arc::new(pk.finish()),
+                Arc::new(UInt64Array::from(sequences)),
+                Arc::new(UInt8Array::from(op_types)),
+            ],
+        )
+        .unwrap()
+    }
+
+    /// A shared file holds the rows of several regions' value domains, and the region filter is
+    /// what excludes the rows of the others. Those rows carry no cursor of this region's shard
+    /// map, so attributing them would refuse a read whose own rows are all attributable.
+    ///
+    /// The pieces `[0, 3)` and `[3, 5)` are cursors 0 and 1 of the region that allocated the file's
+    /// numbers, which owns the series `1` and `4` but not the series `7`.
+    #[test]
+    fn test_precise_filter_flat_attributes_only_the_rows_the_filters_keep() {
+        // The series `1`, `4` and `7`, numbered 1..3 by their creator.
+        let batch = piece_batch(&[("1", 1), ("4", 2), ("7", 3)]);
+
+        let batch_schema = batch.schema();
+        let tag_field = batch_schema.field(0);
+        let partition_schema = Arc::new(Schema::new(vec![ColumnSchema::new(
+            "tag_0".to_string(),
+            ConcreteDataType::from_arrow_type(tag_field.data_type()),
+            tag_field.is_nullable(),
+        )]));
+        let piece = |lo: &str, hi: &str, seq: u64| CreatorSliceFilter {
+            filter: Some(
+                partition_col("tag_0")
+                    .gt_eq(Value::String(lo.into()))
+                    .and(partition_col("tag_0").lt(Value::String(hi.into())))
+                    .try_as_physical_expr(partition_schema.arrow_schema())
+                    .unwrap(),
+            ),
+            range: SequenceRange::Gt { min: seq },
+        };
+        let base = |owned_until: &str| {
+            let mut base = new_test_range_base(vec![]);
+            base.partition_filter = Some(PartitionFilterContext {
+                region_partition_physical_expr: Some(
+                    partition_col("tag_0")
+                        .gt_eq(Value::String("0".into()))
+                        .and(partition_col("tag_0").lt(Value::String(owned_until.into())))
+                        .try_as_physical_expr(partition_schema.arrow_schema())
+                        .unwrap(),
+                ),
+                partition_schema: partition_schema.clone(),
+                creator_slices: vec![piece("0", "3", 0), piece("3", "5", 1)],
+                fallback_range: None,
+            });
+            base
+        };
+
+        // The region owns the series `1` and `4`: the row of series `7` is excluded before
+        // anything attributes it to a piece, so the read keeps the two rows it owes.
+        let filtered = base("5")
+            .precise_filter_flat(batch.clone(), false, false)
+            .unwrap()
+            .expect("the rows of the region's own domain are delivered");
+        assert_eq!(2, filtered.num_rows());
+
+        // A region window that owns the series `7` as well leaves its row unattributed, and the
+        // candidates disagree on the rows they owe, so the read refuses instead of delivering it.
+        let err = base("9")
+            .precise_filter_flat(batch, false, false)
+            .unwrap_err();
+        assert!(
+            matches!(err, crate::error::Error::SequenceRangeUnsupported { .. }),
+            "a row inside the region window that no piece selects must fail the read: {err}"
+        );
     }
 
     #[test]
