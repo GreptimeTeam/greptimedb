@@ -14,7 +14,6 @@
 
 #[cfg(test)]
 use std::cell::Cell;
-use std::sync::Arc;
 
 use async_stream::try_stream;
 use datatypes::arrow::array::{
@@ -398,6 +397,8 @@ impl RawFloatOutput {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use datatypes::arrow::array::{
         ArrayRef, BinaryArray, DictionaryArray, Float64Array, TimestampMillisecondArray,
         UInt8Array, UInt32Array, UInt64Array,
