@@ -2330,6 +2330,56 @@ mod merge_shape_tests {
         results
     }
 
+    #[test]
+    fn sort_rows_matches_stepwise_duplicate_detection() {
+        let make_rows = |host, entries: &[(usize, usize)]| {
+            let rows = entries
+                .iter()
+                .map(|(point, _)| (*point, None))
+                .collect::<Vec<_>>();
+            let mut filed = result_rows(metric("m", host), &rows);
+            filed.groups = entries.iter().map(|(_, group)| *group).collect();
+            filed
+        };
+        let scenarios: &[&[&[(usize, usize)]]] = &[
+            &[&[], &[(4, 0), (0, 0), (3, 0)]],
+            &[&[(9, 0), (2, 0), (9, 0), (2, 1)], &[(8, 0), (3, 0), (8, 0)]],
+            &[&[(8, 0), (2, 0), (2, 1)], &[(4, 0), (2, 7), (2, 6), (2, 7)]],
+        ];
+        for scenario in scenarios {
+            let mut results = field_of(
+                scenario
+                    .iter()
+                    .zip(["a", "b"])
+                    .map(|(rows, host)| make_rows(host, rows))
+                    .collect(),
+            );
+            let expected = (0..=9).find_map(|point| {
+                results
+                    .series
+                    .iter()
+                    .filter_map(|(key, rows)| {
+                        let mut groups = std::collections::HashSet::new();
+                        let mut count = 0;
+                        let mut same_group = false;
+                        for (&index, &group) in rows.points.iter().zip(&rows.groups) {
+                            if index == point {
+                                count += 1;
+                                same_group |= !groups.insert(group);
+                            }
+                        }
+                        (count >= 2).then(|| (point, same_group, key.clone()))
+                    })
+                    .max_by_key(|(_, same_group, _)| *same_group)
+            });
+            let actual = results
+                .sort_rows()
+                .map(|d| (d.point, d.within_group, d.key));
+            assert_eq!(actual, expected);
+            assert!(results.series.values().all(|rows| rows.points.is_sorted()));
+        }
+    }
+
     /// The one field's result table: one label set with holes in its points, one starting late, and
     /// one whose every sample was filtered.
     fn field_results() -> Results {
