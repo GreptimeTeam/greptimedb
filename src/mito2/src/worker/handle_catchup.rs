@@ -485,7 +485,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             hook.fire().await;
         }
         if let Some(state) = &self.series_index_task_state {
-            state.wake();
+            state.wake(region_id);
         }
         info!("Region {region_id} is caught up again into a new instance");
         let promoted = set_writable && {
@@ -613,7 +613,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         self.register_region(reopened_region.clone());
         drop(manager);
         if let Some(state) = &self.series_index_task_state {
-            state.wake();
+            state.wake(region_id);
         }
 
         Ok(reopened_region)

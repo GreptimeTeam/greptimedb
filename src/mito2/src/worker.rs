@@ -1793,7 +1793,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 // without waiting for the background opener to resume after the ACK.
                 let senders = self.opening_regions.remove_sender(region_id);
                 if let Some(state) = &self.series_index_task_state {
-                    state.wake();
+                    state.wake(region_id);
                 }
                 let _ = registered.send(());
                 for sender in senders {
@@ -1848,7 +1848,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                             && region.version().options.sst_format == Some(FormatType::Narthex)
                     })
                 {
-                    state.wake_after_grace_period();
+                    state.wake_after_grace_period(region_id);
                 }
                 let _ = drained.send(());
             }
@@ -1991,7 +1991,7 @@ impl<S> RegionWorkerLoop<S> {
         });
         region.apply_published_edit(edit, memtables_to_remove).await;
         if let Some(state) = wake {
-            state.wake_after_grace_period();
+            state.wake_after_grace_period(region.region_id);
         }
     }
 

@@ -294,12 +294,33 @@ pub struct WindowSequence {
 impl WindowSequence {
     /// Every fixed window touched by the inclusive SST bounds, including pre-epoch timestamps.
     pub(crate) fn starts(range: FileTimeRange, width: i64) -> impl Iterator<Item = i64> {
+        Self::starts_rotated(range, width, None)
+    }
+
+    /// Visits the windows after the cursor first, then wraps to the start of the range.
+    pub(crate) fn starts_rotated(
+        range: FileTimeRange,
+        width: i64,
+        after: Option<i64>,
+    ) -> impl Iterator<Item = i64> {
         let first = range.0.split().0.div_euclid(width);
         let last = range.1.split().0.div_euclid(width);
-        (first..=last).filter_map(move |n| {
-            n.checked_mul(width)
-                .filter(|s| s.checked_add(width).is_some())
-        })
+        let after = after.map(|start| start.div_euclid(width));
+        let (suffix, prefix) = match after {
+            Some(cursor) => (
+                cursor.checked_add(1).map(|next| first.max(next)..=last),
+                Some(first..=last.min(cursor)),
+            ),
+            None => (Some(first..=last), None),
+        };
+        suffix
+            .into_iter()
+            .flatten()
+            .chain(prefix.into_iter().flatten())
+            .filter_map(move |n| {
+                n.checked_mul(width)
+                    .filter(|s| s.checked_add(width).is_some())
+            })
     }
 
     pub(crate) fn intersects(&self, range: FileTimeRange) -> bool {

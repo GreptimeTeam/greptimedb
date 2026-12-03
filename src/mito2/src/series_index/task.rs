@@ -16,7 +16,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use common_meta::key::SchemaMetadataManagerRef;
@@ -31,7 +31,7 @@ use tokio::time::Instant;
 
 use crate::error::{InvalidRequestSnafu, RegionBusySnafu, Result, WorkerStoppedSnafu};
 use crate::metrics::SERIES_INDEX_BUILD_ELAPSED;
-use crate::region::{MitoRegionRef, RegionLeaderState, RegionMapRef, RegionRoleState};
+use crate::region::{MitoRegion, MitoRegionRef, RegionLeaderState, RegionMapRef, RegionRoleState};
 use crate::request::{
     BackgroundNotify, RegionEditOutcome, RegionEditResult, Waiters, WorkerRequest,
     WorkerRequestWithTime,
@@ -58,7 +58,7 @@ pub(crate) struct SeriesIndexTaskState {
     running: AtomicBool,
     sender: Sender<SeriesIndexCommand>,
     grace_period: Duration,
-    wake_at: Mutex<Option<Instant>>,
+    wake_at: Mutex<HashMap<RegionId, Instant>>,
     wake_changed: Notify,
     pub(crate) worker: Option<Sender<WorkerRequestWithTime>>,
 }
@@ -76,7 +76,7 @@ impl SeriesIndexTaskState {
                 running: AtomicBool::new(true),
                 sender,
                 grace_period,
-                wake_at: Mutex::new(None),
+                wake_at: Mutex::new(HashMap::new()),
                 wake_changed: Notify::new(),
                 worker: None,
             },
@@ -88,36 +88,45 @@ impl SeriesIndexTaskState {
         self.running.load(Ordering::Acquire)
     }
 
-    pub(crate) fn wake(&self) {
-        self.schedule_wake(Instant::now());
+    /// Requests immediate maintenance for this region.
+    pub(crate) fn wake(&self, region_id: RegionId) {
+        self.schedule_wake(region_id, Instant::now());
     }
 
-    /// Schedules a pass after newly installed samples have had time to compact.
-    pub(crate) fn wake_after_grace_period(&self) {
-        self.schedule_wake(Instant::now() + self.grace_period);
+    /// Schedules maintenance after the region's new samples have had time to compact.
+    pub(crate) fn wake_after_grace_period(&self, region_id: RegionId) {
+        self.schedule_wake(region_id, Instant::now() + self.grace_period);
     }
 
-    fn schedule_wake(&self, deadline: Instant) {
+    fn schedule_wake(&self, region_id: RegionId, deadline: Instant) {
         if !self.is_running() {
             return;
         }
         let mut wake_at = self.wake_at.lock().unwrap();
-        if wake_at.is_none_or(|current| deadline < current) {
-            *wake_at = Some(deadline);
+        if wake_at
+            .get(&region_id)
+            .is_none_or(|current| deadline < *current)
+        {
+            wake_at.insert(region_id, deadline);
             self.wake_changed.notify_one();
         }
     }
 
-    /// Consumes an elapsed wake before starting a pass. Wakes arriving during
+    /// Consumes elapsed wakes before starting a pass. Wakes arriving during
     /// the pass remain pending, even if the manual command queue is full.
-    fn take_due_wake(&self, now: Instant) -> bool {
+    fn take_due_wakes(&self, now: Instant, mut next: Instant) -> (Vec<RegionId>, Instant) {
         let mut wake_at = self.wake_at.lock().unwrap();
-        if wake_at.is_some_and(|deadline| deadline <= now) {
-            *wake_at = None;
-            true
-        } else {
-            false
-        }
+        let mut due = Vec::new();
+        wake_at.retain(|region_id, deadline| {
+            if *deadline <= now {
+                due.push(*region_id);
+                false
+            } else {
+                next = next.min(*deadline);
+                true
+            }
+        });
+        (due, next)
     }
 
     /// Returns a receiver for build completion, or RegionBusy if the queue is full.
@@ -170,6 +179,7 @@ pub(crate) fn spawn_series_index_tasks(
             bucket_width,
             min_files: min_files.max(1),
             failed_merge: HashMap::new(),
+            last_build_window: HashMap::new(),
             state,
             receiver,
             interval,
@@ -189,6 +199,8 @@ struct SeriesIndexTask {
     min_files: usize,
     /// Resume after a failed merge write on the next pass. Holds no reader pins.
     failed_merge: HashMap<RegionId, MergeRank>,
+    /// The last attempted automatic build for each region instance.
+    last_build_window: HashMap<RegionId, (Weak<MitoRegion>, i64)>,
     worker_id: u32,
     state: Arc<SeriesIndexTaskState>,
     receiver: Receiver<SeriesIndexCommand>,
@@ -282,9 +294,18 @@ impl SeriesIndexTask {
         while self.state.is_running() {
             // Check both deadlines before receiving so a busy channel cannot starve maintenance.
             let now = Instant::now();
-            let command = if self.state.take_due_wake(now) || now >= fallback {
-                self.maintain().await;
-                fallback = Instant::now() + interval;
+            let (due, deadline) = self.state.take_due_wakes(now, fallback);
+            let command = if now >= fallback || !due.is_empty() {
+                if now >= fallback {
+                    self.maintain_all().await;
+                    fallback = Instant::now() + interval;
+                } else {
+                    for id in due {
+                        if let Some(region) = self.regions.get_region(id) {
+                            self.maintain_region(region).await;
+                        }
+                    }
+                }
                 // Give a queued manual build a turn even when writes keep maintenance due.
                 match self.receiver.try_recv() {
                     Ok(command) => Some(command),
@@ -292,12 +313,6 @@ impl SeriesIndexTask {
                     Err(mpsc::error::TryRecvError::Disconnected) => None,
                 }
             } else {
-                let deadline = self
-                    .state
-                    .wake_at
-                    .lock()
-                    .unwrap()
-                    .map_or(fallback, |wake| wake.min(fallback));
                 tokio::select! {
                     _ = tokio::time::sleep_until(deadline) => continue,
                     _ = self.state.wake_changed.notified() => continue,
@@ -410,7 +425,11 @@ impl SeriesIndexTask {
         Ok(())
     }
 
-    async fn build_and_expire_narthex(&self, region: &MitoRegionRef, manual: bool) -> Result<()> {
+    async fn build_and_expire_narthex(
+        &mut self,
+        region: &MitoRegionRef,
+        manual: bool,
+    ) -> Result<()> {
         let (ssts, metadata, frontier, truncated_entry_id, options, series_window_seconds) = {
             let current = region.version_control.current();
             let version = current.version;
@@ -494,6 +513,15 @@ impl SeriesIndexTask {
         let mut total_timer = None;
         let mut next_wake: Option<Instant> = None;
         let selection_time = Instant::now();
+        let after = if manual {
+            None
+        } else {
+            self.last_build_window
+                .get(&region.region_id)
+                .filter(|(owner, _)| std::ptr::eq(owner.as_ptr(), Arc::as_ptr(region)))
+                .map(|(_, start)| *start)
+        };
+        let window_order = |start| (after.is_some_and(|cursor| start <= cursor), start);
         // Merge the ordered window starts lazily. One wide SST can span many windows,
         // and a periodic pass only needs the first buildable one.
         let can_build = !ttl.is_instant() && live_ranges.len() >= self.min_files;
@@ -509,10 +537,10 @@ impl SeriesIndexTask {
                     start = start.max(first);
                 }
                 let file = f.clone();
-                WindowSequence::starts((start, end), width)
+                WindowSequence::starts_rotated((start, end), width, after)
                     .map(move |start| (start, file.clone(), sequence))
             })
-            .kmerge_by(|a, b| a.0 < b.0)
+            .kmerge_by(|a, b| window_order(a.0) < window_order(b.0))
             .peekable();
         while let Some(&(start, _, _)) = windows.peek() {
             let previous = watermarks.get(&start).copied().unwrap_or_default();
@@ -556,15 +584,27 @@ impl SeriesIndexTask {
                     .with_label_values(&["build", "total"])
                     .start_timer()
             });
-            let output = match crate::sst::narthex::write_series(
+            if !manual {
+                self.last_build_window
+                    .insert(region.region_id, (Arc::downgrade(region), start));
+            }
+            let output = crate::sst::narthex::write_series(
                 &region.access_layer,
                 self.write_cache.as_ref(),
                 metadata.clone(),
                 &sources,
                 window,
             )
-            .await
-            {
+            .await;
+            if !manual {
+                if windows.peek().is_some() {
+                    self.state.wake_after_grace_period(region.region_id);
+                }
+                if let Some(deadline) = next_wake.take() {
+                    self.state.schedule_wake(region.region_id, deadline);
+                }
+            }
+            let output = match output {
                 Ok(output) => output,
                 Err(error) => {
                     for handle in handles {
@@ -576,14 +616,11 @@ impl SeriesIndexTask {
             handles.push(FileHandle::new(output.clone(), region.file_purger.clone()));
             edit.series_indexes_to_add.push(output);
             if !manual {
-                if windows.peek().is_some() {
-                    self.state.wake_after_grace_period();
-                }
                 break;
             }
         }
         if let Some(deadline) = next_wake {
-            self.state.schedule_wake(deadline);
+            self.state.schedule_wake(region.region_id, deadline);
         }
         if !handles.is_empty() || !edit.series_indexes_to_remove.is_empty() {
             let _publish = total_timer.as_ref().map(|_| {
@@ -655,16 +692,28 @@ impl SeriesIndexTask {
 
     /// Each worker contributes only its open regions, refreshed at maintenance boundaries.
     /// Runs periodic maintenance independently of incoming deletion requests.
-    async fn maintain(&mut self) {
+    async fn maintain_all(&mut self) {
         self.failed_merge
             .retain(|id, _| self.regions.get_region(*id).is_some());
+        self.last_build_window.retain(|id, (owner, _)| {
+            self.regions
+                .get_region(*id)
+                .is_some_and(|region| std::ptr::eq(owner.as_ptr(), Arc::as_ptr(&region)))
+        });
         for region in self.regions.list_regions() {
             if !self.state.is_running() {
                 break;
             }
-            if let Err(error) = self.reconcile_region(region.clone(), false).await {
-                warn!(error; "Failed to reconcile series indexes, worker: {}, region: {}", self.worker_id, region.region_id);
-            }
+            self.maintain_region(region).await;
+        }
+    }
+
+    async fn maintain_region(&mut self, region: MitoRegionRef) {
+        let region_id = region.region_id;
+        if self.state.is_running()
+            && let Err(error) = self.reconcile_region(region, false).await
+        {
+            warn!(error; "Failed to reconcile series indexes, worker: {}, region: {region_id}", self.worker_id);
         }
     }
 }
@@ -692,6 +741,7 @@ mod tests {
         inner: oio::Writer,
         entered: Arc<Notify>,
         release: Arc<Notify>,
+        fail: bool,
     }
 
     impl mock::Write for BlockingIndexWriter {
@@ -702,6 +752,12 @@ mod tests {
         async fn close(&mut self) -> mock::Result<mock::Metadata> {
             self.entered.notify_one();
             self.release.notified().await;
+            if self.fail {
+                return Err(mock::Error::new(
+                    mock::ErrorKind::Unexpected,
+                    "failed index build",
+                ));
+            }
             self.inner.close().await
         }
 
@@ -727,6 +783,7 @@ mod tests {
                         inner,
                         entered: writer_entered.clone(),
                         release: writer_release.clone(),
+                        fail: false,
                     })
                 } else {
                     inner
@@ -1147,6 +1204,7 @@ mod tests {
                         inner,
                         entered: writer_entered.clone(),
                         release: writer_release.clone(),
+                        fail: false,
                     })
                 } else {
                     inner
@@ -1184,6 +1242,166 @@ mod tests {
         tokio::time::sleep(interval / 2).await;
         release.notify_one();
         wait_for_coverage(&region, 0, second_sequence, interval / 2).await;
+        engine.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_automatic_build_rotates_after_failure() {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let writer_entered = entered.clone();
+        let writer_release = release.clone();
+        let writes = std::sync::atomic::AtomicUsize::new(0);
+        let layer = MockLayerBuilder::default()
+            .writer_factory(Arc::new(move |path, _, inner| {
+                if path.ends_with(".series") {
+                    let attempt = writes.fetch_add(1, Ordering::Relaxed);
+                    if attempt == 0 || attempt == 2 {
+                        return Box::new(BlockingIndexWriter {
+                            inner,
+                            entered: writer_entered.clone(),
+                            release: writer_release.clone(),
+                            fail: attempt == 0,
+                        });
+                    }
+                }
+                inner
+            }))
+            .build()
+            .unwrap();
+        let mut env = TestEnv::new().await.with_mock_layer(layer);
+        let engine = env
+            .create_engine(MitoConfig {
+                experimental_enable_series_index: true,
+                experimental_series_index_maintenance_interval: Duration::from_secs(1),
+                experimental_series_index_bucket_width: Duration::from_secs(10),
+                ..Default::default()
+            })
+            .await;
+        let id = RegionId::new(1, 0);
+        engine
+            .handle_request(
+                id,
+                RegionRequest::Create(sparse_metric_create_request("narthex")),
+            )
+            .await
+            .unwrap();
+        let _pause = engine.pause_compaction(id).await.unwrap();
+        let region = engine.get_region(id).unwrap();
+        let key = new_sparse_primary_key(&["initial"], &region.metadata(), 42, 1);
+        for ts in [1_000, 11_000] {
+            engine
+                .handle_request(id, sparse_metric_put(key.clone(), ts, Some(1.0)))
+                .await
+                .unwrap();
+        }
+        flush_region(&engine, id, None).await;
+
+        let timeout = Duration::from_secs(5);
+        tokio::time::timeout(timeout, entered.notified())
+            .await
+            .unwrap();
+        flush_sample(&engine, &region, "backfill", 2_000).await;
+        let sequence = region.version().flushed_sequence;
+        release.notify_one();
+
+        tokio::time::timeout(timeout, entered.notified())
+            .await
+            .unwrap();
+        let (early, late) = (watermark(&region, 0), watermark(&region, 10));
+        release.notify_one();
+        assert_eq!(None, early);
+        assert!(late.is_some());
+        wait_for_coverage(&region, 0, sequence, timeout).await;
+        engine.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_flush_wakes_leave_idle_region_to_fallback() {
+        use crate::time_provider::{StdTimeProvider, TimeProvider};
+
+        #[derive(Debug)]
+        struct MaintenanceClock;
+
+        impl TimeProvider for MaintenanceClock {
+            fn current_time_millis(&self) -> i64 {
+                StdTimeProvider.current_time_millis()
+            }
+
+            fn elapsed_since(&self, current_millis: i64) -> i64 {
+                StdTimeProvider.elapsed_since(current_millis)
+            }
+
+            fn wait_duration(&self, duration: Duration) -> Duration {
+                // Give several flush wakes time to run before the independent fallback.
+                if duration == Duration::from_millis(400) {
+                    Duration::from_secs(5)
+                } else {
+                    duration
+                }
+            }
+        }
+
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine_with_time(
+                MitoConfig {
+                    num_workers: 1,
+                    experimental_enable_series_index: true,
+                    experimental_series_index_maintenance_interval: Duration::from_millis(400),
+                    ..Default::default()
+                },
+                None,
+                None,
+                Arc::new(MaintenanceClock),
+            )
+            .await;
+        let idle_id = RegionId::new(1, 0);
+        let busy_id = RegionId::new(1, 1);
+        for id in [idle_id, busy_id] {
+            engine
+                .handle_request(
+                    id,
+                    RegionRequest::Create(sparse_metric_create_request("narthex")),
+                )
+                .await
+                .unwrap();
+        }
+        let _idle_pause = engine.pause_compaction(idle_id).await.unwrap();
+        let _busy_pause = engine.pause_compaction(busy_id).await.unwrap();
+        let idle = engine.get_region(idle_id).unwrap();
+        let busy = engine.get_region(busy_id).unwrap();
+        flush_sample(&engine, &idle, "idle", 1_000).await;
+        let idle_version = idle.version();
+        let idle_file = idle_version.ssts.levels()[0].files.values().next().unwrap();
+        idle_file.set_compacting(true);
+
+        let wake_timeout = Duration::from_secs(2);
+        flush_sample(&engine, &busy, "first", 1_000).await;
+        wait_for_coverage(&busy, 0, busy.version().flushed_sequence, wake_timeout).await;
+        // The manual request runs after the automatic batch that consumed the idle wake.
+        engine
+            .handle_request(busy_id, build_series_index_request())
+            .await
+            .unwrap();
+        idle_file.set_compacting(false);
+
+        for ts in [2_000, 3_000] {
+            flush_sample(&engine, &busy, "more", ts).await;
+            wait_for_coverage(&busy, 0, busy.version().flushed_sequence, wake_timeout).await;
+            assert_eq!(None, watermark(&idle, 0));
+        }
+        tokio::time::timeout(Duration::from_secs(6), async {
+            let mut ts = 4_000;
+            while watermark(&idle, 0).is_none() {
+                flush_sample(&engine, &busy, "more", ts).await;
+                wait_for_coverage(&busy, 0, busy.version().flushed_sequence, wake_timeout).await;
+                ts += 1;
+            }
+        })
+        .await
+        .expect("the fallback sweep should run while flush wakes continue");
+        assert_eq!(Some(idle_version.flushed_sequence), watermark(&idle, 0));
         engine.stop().await.unwrap();
     }
 
