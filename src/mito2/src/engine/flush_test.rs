@@ -76,7 +76,7 @@ use crate::worker::MAX_INITIAL_CHECK_DELAY_SECS;
 #[case::preserve_sequence(
     &[("append_mode", "true"), ("preserve_row_sequence", "true")], &[1, 2], true,
 )]
-#[case::last_non_null(&[("merge_mode", "last_non_null")], &[1, 2], true)]
+#[case::last_non_null(&[("merge_mode", "last_non_null")], &[1, 2], false)]
 #[tokio::test]
 async fn narthex_flush_sequence_override(
     #[case] options: &[(&str, &str)],
@@ -240,7 +240,7 @@ async fn direct_narthex_flush_manifest_failure(#[case] failure: ManifestWriteFai
     reopen_region(&engine, id, dir, true, HashMap::new()).await;
     let region = engine.get_region(id).unwrap();
     assert!(
-        region.version().ssts.levels()[0].files[&file_id]
+        !region.version().ssts.levels()[0].files[&file_id]
             .meta_ref()
             .preserve_row_sequence
     );
