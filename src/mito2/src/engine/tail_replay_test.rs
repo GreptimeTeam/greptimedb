@@ -3345,9 +3345,10 @@ enum MemtableRows {
 /// A region with rows in its memtable (mutable, only immutable, or written without the WAL) is
 /// not handed over when the latest manifest does not cover their entries, which the handoff floor
 /// would skip, or when they were written without the WAL, so that the memtable holds their only
-/// copy, even if the manifest covers their entries. The refused catchup ends and keeps the rows and this node's entries, so a Leader
-/// lease makes the region writable again. Without conditional manifest publication the catchup
-/// reopens the region and replays the rows, as before.
+/// copy, even if the manifest covers their entries. The refused catchup ends and keeps the rows
+/// and this node's entries, so a Leader lease makes the region writable again. Without
+/// conditional manifest publication the catchup reopens the region and replays the rows, as
+/// before.
 #[rstest]
 #[case::mutable(true, MemtableRows::Mutable)]
 #[case::immutable_only(true, MemtableRows::ImmutableOnly)]
@@ -4827,7 +4828,8 @@ enum TakeoverManifest {
     /// A later version, which the takeover began from, covers none of the rows, though it
     /// records another node's tail reaching this node's last entry.
     Behind,
-    /// A version past the installed one, which the takeover began from, covers the rows.
+    /// The latest stored version is past the installed one the takeover began from, and covers
+    /// the rows.
     PastCovering,
 }
 

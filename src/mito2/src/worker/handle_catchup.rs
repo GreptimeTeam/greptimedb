@@ -154,11 +154,11 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // WAL or holds rows written without it, whose only copy is the memtable, while a flush of
         // the region runs, which would report to the reopened instance, on a node without an id,
         // and for a leader in a transitional state, which keeps committing. A refused region keeps
-        // its rows. A retry succeeds once a Leader
-        // lease has made it writable again (the catchup is then skipped), the flush has reported,
-        // or the region was reopened without those rows. A takeover is a handover whose source
-        // reported no entry: the engine prepared it, and it commits after the manifest version it
-        // began from once its candidate lease arrives.
+        // its rows. A retry succeeds once a Leader lease has made it writable again (the catchup
+        // is then skipped), the flush has reported, or the region was reopened without those
+        // rows. A takeover is a handover whose source reported no entry: the engine prepared it,
+        // and it commits after the manifest version it began from once its candidate lease
+        // arrives.
         let conditional = request.set_writable && region.manifest_ctx.is_conditional_publication();
         let handover = match (request.entry_id, takeover) {
             (_, Some(prepared)) => Some((prepared.bound, Some(prepared))),
@@ -166,28 +166,36 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             _ => None,
         };
         let handover_has_rows = handover.is_some() && !region.version().memtables.is_empty();
-        let must_keep_rows = handover_has_rows
-            && (!region.is_follower()
-                || region.skip_wal()
-                || region.version().memtables.has_skip_wal_writes()
-                || self.flush_scheduler.is_flush_requested(region_id)
-                || self.file_ref_manager.node_id().is_none());
+        let rows_refusal = if !handover_has_rows {
+            None
+        } else if !region.is_follower() {
+            Some("has rows in its memtable but is not a Follower")
+        } else if region.skip_wal() {
+            Some("has rows in its memtable but skips the WAL")
+        } else if region.version().memtables.has_skip_wal_writes() {
+            Some("has rows in its memtable written without the WAL")
+        } else if self.flush_scheduler.is_flush_requested(region_id) {
+            Some("has rows in its memtable while a flush of it runs")
+        } else if self.file_ref_manager.node_id().is_none() {
+            Some("has rows in its memtable on a node without an id")
+        } else {
+            None
+        };
         // A tail replay of this instance that has not reported its end may still have a
         // committed edit for the worker to apply. A handover's edit applied first changes the
         // version's pending tails, so the worker would skip the replay's edit and leave its SSTs
         // out of the version. The edit of a replay of an earlier instance never applies to this
         // one (`apply_tails_edit` checks the instance), so only a replay of this instance refuses
         // the handover.
-        if handover.is_some()
-            && (must_keep_rows
-                || self
-                    .tail_replays
-                    .get(&region_id)
-                    .is_some_and(|(owner, _)| Arc::ptr_eq(owner, &region)))
-        {
-            warn!(
-                "Region {region_id} has rows in its memtable it cannot drop or its own running tail replay, refusing to hand it over"
-            );
+        let refusal = rows_refusal.or_else(|| {
+            let own_tail_replay = self
+                .tail_replays
+                .get(&region_id)
+                .is_some_and(|(owner, _)| Arc::ptr_eq(owner, &region));
+            (handover.is_some() && own_tail_replay).then_some("has its own tail replay running")
+        });
+        if let Some(reason) = refusal {
+            warn!("Region {region_id} {reason}, refusing to hand it over");
             region.manifest_ctx.end_catchup();
             sender.send(Err(error::RegionBusySnafu { region_id }.build()));
             return;
