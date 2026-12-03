@@ -1553,6 +1553,20 @@ pub trait RegionEngine: Send + Sync {
     /// Name of this engine
     fn name(&self) -> &str;
 
+    /// Captures a local view of the region and its persisted indexes.
+    fn index_snapshot(
+        &self,
+        region_id: RegionId,
+    ) -> Result<Box<dyn crate::index_snapshot::RegionIndexSnapshot>, BoxedError> {
+        Err(BoxedError::new(PlainError::new(
+            format!(
+                "Engine {} does not support index snapshots for {region_id}",
+                self.name()
+            ),
+            StatusCode::Unsupported,
+        )))
+    }
+
     /// Handles batch open region requests.
     async fn handle_batch_open_requests(
         &self,

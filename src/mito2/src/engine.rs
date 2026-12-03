@@ -103,6 +103,7 @@ mod remap_manifests_test;
 
 #[cfg(test)]
 mod apply_staging_manifest_test;
+mod index_snapshot;
 #[cfg(test)]
 mod partition_filter_test;
 mod puffin_index;
@@ -1784,6 +1785,29 @@ fn map_batch_responses(responses: Vec<(RegionId, Result<AffectedRows>)>) -> Batc
 
 #[async_trait]
 impl RegionEngine for MitoEngine {
+    fn index_snapshot(
+        &self,
+        region_id: RegionId,
+    ) -> Result<Box<dyn store_api::index_snapshot::RegionIndexSnapshot>, BoxedError> {
+        let region = self.inner.find_region(region_id).map_err(BoxedError::new)?;
+        let version = region.version();
+        let manager = region
+            .access_layer
+            .build_puffin_manager()
+            .with_puffin_metadata_cache(
+                self.inner
+                    .workers
+                    .cache_manager()
+                    .puffin_metadata_cache()
+                    .cloned(),
+            );
+        Ok(Box::new(index_snapshot::MitoIndexSnapshot {
+            metadata: version.metadata.clone(),
+            ssts: version.ssts.clone(),
+            manager,
+        }))
+    }
+
     fn name(&self) -> &str {
         MITO_ENGINE_NAME
     }

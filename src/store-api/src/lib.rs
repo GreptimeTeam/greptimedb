@@ -17,6 +17,7 @@
 pub mod codec;
 pub mod compaction_task;
 pub mod data_source;
+pub mod index_snapshot;
 mod inspect;
 pub mod logstore;
 pub mod metadata;
