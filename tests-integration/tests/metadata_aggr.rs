@@ -257,7 +257,7 @@ async fn test_metadata_count_logical_metric_skips_other_table_footers() {
     let sql = "SELECT count(*) FROM logical_a";
     assert_count(frontend, sql, 3).await;
     let plan = explain_count(frontend, sql).await;
-    assert!(plan.contains("MetadataAggrExec"), "{plan}");
+    assert!(plan.contains("PartialStatAggrExec"), "{plan}");
     assert!(plan.contains("SeqScan:"), "{plan}");
 
     // Loading a footer through this read path populates the enabled cache.

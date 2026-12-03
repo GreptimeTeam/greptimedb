@@ -330,6 +330,7 @@ impl MetricEngineInner {
 mod test {
     use std::collections::HashSet;
     use std::fmt;
+    use std::time::Duration;
 
     use api::v1::value::ValueData;
     use api::v1::{ColumnSchema, Row, Rows, Value};
@@ -677,6 +678,8 @@ mod test {
             prefix,
             MitoConfig {
                 experimental_metadata_aggr: true,
+                min_compaction_interval: Duration::from_secs(3600),
+                schedule_compaction_after_edit: false,
                 ..Default::default()
             },
             EngineConfig::default(),
@@ -723,13 +726,29 @@ mod test {
                 .await
                 .unwrap();
         }
+        let data_region_id = utils::to_data_region_id(physical_region_id);
         env.mito()
-            .handle_request(
-                utils::to_data_region_id(physical_region_id),
-                RegionRequest::Compact(Default::default()),
-            )
+            .handle_request(data_region_id, RegionRequest::Compact(Default::default()))
             .await
             .unwrap();
+        let region = env.mito().find_region(data_region_id).unwrap();
+        let expected_rows = (10 * logical_regions.len()) as u64;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let (files, _) = region.all_manifest_files().await;
+                if files.len() == 1
+                    && files[0].dedup_marker_trusted
+                    && files[0].num_rows == expected_rows
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!("compaction did not settle to one marker-trusted SST of {expected_rows} rows")
+        });
         env
     }
 
