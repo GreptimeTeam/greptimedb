@@ -53,7 +53,8 @@
 //! | Flush (memtable → SST)       | ✅ Yes                 | ✅ Yes                |
 //! | Local compaction             | ✅ Yes                 | ✅ Yes                |
 //! | Pending WAL tail replay      | ✅ Yes                 | ✅ Yes                |
-//! | Remote compaction            | ✅ (compactor node) ¹     | ✅ (compactor node) ¹    |
+//! | Remote compaction, per-unit  | ✅ (owning Datanode) ¹ | ✅ (owning Datanode) ¹ |
+//! | Remote compaction, whole-plan | ✅ (owning Datanode) ¹ | ✅ (owning Datanode) ¹ |
 //! | RegionEdit / bulk ingestion  | ❌ (files pre-written)  | ✅ Yes                |
 //! | Copy region                  | ❌ (object-store copy)  | ✅ Yes                |
 //! | Apply staging (promote)      | ❌ (delegates to edit)  | ✅ Yes ²               |
@@ -64,10 +65,13 @@
 //! | Async index build            | ❌ (index files only)   | ✅ Yes                |
 //! | Writable catchup ³           | ❌ (no SST files)       | ✅ Yes                |
 //!
-//! ¹ Remote compaction runs on a dedicated compactor node via `CompactionRegionOpener::open()`;
-//!   pass plugins via `OpenCompactionRegionRequest` to enable hooks there. `sst_infos` is
-//!   `#[serde(skip)]` over the wire, so each [`SstInfo`] is rebuilt from [`FileMeta`] with
-//!   empty footer/index — see [`SstFileInfo`] for field-level detail.
+//! ¹ Remote compaction never writes the region manifest on the Compactor. The owning
+//!   Datanode fires `on_sst_files_written` immediately before its manifest edit: inside
+//!   the guarded per-unit publication after revalidating the selected inputs, or in the
+//!   whole-plan result callback. `on_manifest_updated` fires on that Datanode when the
+//!   edit commits. `sst_infos` is `#[serde(skip)]` over the wire, so each [`SstInfo`] is
+//!   rebuilt from [`FileMeta`] with an empty footer/index — see [`SstFileInfo`] for
+//!   field-level detail.
 //! ² Apply staging fires `on_manifest_updated` once when `end_staging_locked` commits
 //!   all staged manifest actions (including the SST file additions) into the live manifest.
 //!   The intermediate staging `RegionEdit` is staged in memory and does not
