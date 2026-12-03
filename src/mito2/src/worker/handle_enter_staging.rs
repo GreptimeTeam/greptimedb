@@ -278,13 +278,17 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
         let result = match enter_staging_result.result {
             Ok(()) => {
-                info!(
-                    "Updating region {} staging partition directive to {:?}",
-                    region.region_id, enter_staging_result.partition_directive
-                );
-                region.finish_entering_staging(StagingPartitionInfo::from_partition_directive(
-                    enter_staging_result.partition_directive,
-                ))
+                let directive = enter_staging_result.partition_directive;
+                region
+                    .finish_entering_staging(StagingPartitionInfo::from_partition_directive(
+                        directive.clone(),
+                    ))
+                    .inspect(|_| {
+                        info!(
+                            "Updated region {} staging partition directive to {:?}",
+                            region.region_id, directive
+                        )
+                    })
             }
             Err(e) => {
                 region.switch_state_to_writable(RegionLeaderState::EnteringStaging);

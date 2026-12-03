@@ -1217,7 +1217,7 @@ async fn test_write_stall_on_enter_staging_with_format(flat_format: bool) {
 }
 
 #[tokio::test]
-async fn test_demotion_before_enter_staging_result_drops_partition_info() {
+async fn test_demotion_before_enter_staging_result_clears_partition_info() {
     let mut env = TestEnv::new().await;
     let listener = Arc::new(NotifyEnterStagingResultListener::default());
     let engine = env
@@ -1245,14 +1245,20 @@ async fn test_demotion_before_enter_staging_result_drops_partition_info() {
             )
             .await
     });
-    // Waits until the staging manifest is written and its result is held by the listener.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    listener.wait_begin().await;
     engine
         .set_region_role(region_id, RegionRole::Follower)
         .unwrap();
     listener.wake_notify();
 
-    assert!(enter_job.await.unwrap().is_err());
+    let err = enter_job.await.unwrap().unwrap_err();
+    assert_matches!(
+        err.into_inner().as_any().downcast_ref::<Error>().unwrap(),
+        Error::RegionState {
+            expect: RegionRoleState::Leader(RegionLeaderState::EnteringStaging),
+            ..
+        }
+    );
     let region = engine.get_region(region_id).unwrap();
     assert_eq!(RegionRoleState::Follower, region.state());
     assert!(region.manifest_ctx.staging_partition_info().is_none());

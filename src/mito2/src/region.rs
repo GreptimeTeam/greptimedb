@@ -195,29 +195,55 @@ enum RoleTransition {
 
 /// The role transition table of [ManifestContext::set_role].
 fn next_state(current: RegionRoleState, role: RegionRole) -> RoleTransition {
-    use RegionLeaderState::{Downgrading, EndingStaging, Staging, Writable};
-    use RegionRoleState::{Follower, Leader};
-    use RoleTransition::{Keep, Refuse, To};
-
     match role {
         RegionRole::Follower => match current {
-            Follower => Keep,
+            RegionRoleState::Follower => RoleTransition::Keep,
             // `leave_ending_staging` picks the next state from the commit result, the Leader
             // lease and a downgrade begun meanwhile.
-            Leader(EndingStaging) => Refuse,
-            _ => To(Follower),
+            RegionRoleState::Leader(RegionLeaderState::EndingStaging) => RoleTransition::Refuse,
+            RegionRoleState::Leader(
+                RegionLeaderState::Writable
+                | RegionLeaderState::Staging
+                | RegionLeaderState::EnteringStaging
+                | RegionLeaderState::Altering
+                | RegionLeaderState::Dropping
+                | RegionLeaderState::Truncating
+                | RegionLeaderState::Editing
+                | RegionLeaderState::Downgrading,
+            ) => RoleTransition::To(RegionRoleState::Follower),
         },
         RegionRole::Leader => match current {
-            Follower | Leader(Staging | Downgrading) => To(Leader(Writable)),
-            Leader(_) => Keep,
+            RegionRoleState::Follower
+            | RegionRoleState::Leader(
+                RegionLeaderState::Staging | RegionLeaderState::Downgrading,
+            ) => RoleTransition::To(RegionRoleState::Leader(RegionLeaderState::Writable)),
+            RegionRoleState::Leader(
+                RegionLeaderState::Writable
+                | RegionLeaderState::EnteringStaging
+                | RegionLeaderState::EndingStaging
+                | RegionLeaderState::Altering
+                | RegionLeaderState::Dropping
+                | RegionLeaderState::Truncating
+                | RegionLeaderState::Editing,
+            ) => RoleTransition::Keep,
         },
         RegionRole::DowngradingLeader => match current {
-            Leader(Writable | Staging) => To(Leader(Downgrading)),
-            Leader(Downgrading) => Keep,
-            _ => Refuse,
+            RegionRoleState::Leader(RegionLeaderState::Writable | RegionLeaderState::Staging) => {
+                RoleTransition::To(RegionRoleState::Leader(RegionLeaderState::Downgrading))
+            }
+            RegionRoleState::Leader(RegionLeaderState::Downgrading) => RoleTransition::Keep,
+            RegionRoleState::Follower
+            | RegionRoleState::Leader(
+                RegionLeaderState::EnteringStaging
+                | RegionLeaderState::EndingStaging
+                | RegionLeaderState::Altering
+                | RegionLeaderState::Dropping
+                | RegionLeaderState::Truncating
+                | RegionLeaderState::Editing,
+            ) => RoleTransition::Refuse,
         },
         // Staging is entered only through its own workflow.
-        RegionRole::StagingLeader => Keep,
+        RegionRole::StagingLeader => RoleTransition::Keep,
     }
 }
 
@@ -984,8 +1010,8 @@ impl MitoRegion {
 
     /// Publishes the partition info of a staging entry and switches the region from
     /// EnteringStaging to Staging. The info goes first, so a staging region always has it.
-    /// A role change may have left EnteringStaging after it dropped the info; the info is then
-    /// dropped again, so it does not outlive the staging entry.
+    /// A role change may have left EnteringStaging after it cleared the info; the info is then
+    /// cleared again, so it does not outlive the staging entry.
     pub(crate) fn finish_entering_staging(&self, info: StagingPartitionInfo) -> Result<()> {
         self.manifest_ctx.set_staging_partition_info(info);
         self.compare_exchange_state(
@@ -2751,7 +2777,7 @@ impl ManifestContext {
     }
 
     /// Sets the [`RegionRole`] following [next_state]. Leaving staging or becoming a follower
-    /// drops the staging partition info.
+    /// clears the staging partition info.
     ///
     /// Returns the state this call replaced, None if it left the state unchanged. It comes from
     /// the atomic operation that replaced it.
@@ -4260,7 +4286,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_follower_drops_staging_partition_info() {
+    async fn test_follower_clears_staging_partition_info() {
         let env = SchedulerEnv::new().await;
         let version_control = VersionControlBuilder::new().build();
         let ctx = env
@@ -4346,13 +4372,12 @@ mod tests {
 
     #[test]
     fn test_role_transition_table() {
-        use RegionLeaderState::*;
         use RoleTransition::{Keep, Refuse, To};
 
         let leader = RegionRoleState::Leader;
         let follower = To(RegionRoleState::Follower);
-        let writable = To(leader(Writable));
-        let downgrading = To(leader(Downgrading));
+        let writable = To(leader(RegionLeaderState::Writable));
+        let downgrading = To(leader(RegionLeaderState::Downgrading));
         let roles = [
             RegionRole::Follower,
             RegionRole::Leader,
@@ -4362,15 +4387,42 @@ mod tests {
         // Expected transitions per state, in the order of `roles`.
         let table = [
             (RegionRoleState::Follower, [Keep, writable, Keep, Refuse]),
-            (leader(Writable), [follower, Keep, Keep, downgrading]),
-            (leader(Staging), [follower, writable, Keep, downgrading]),
-            (leader(EnteringStaging), [follower, Keep, Keep, Refuse]),
-            (leader(EndingStaging), [Refuse, Keep, Keep, Refuse]),
-            (leader(Altering), [follower, Keep, Keep, Refuse]),
-            (leader(Dropping), [follower, Keep, Keep, Refuse]),
-            (leader(Truncating), [follower, Keep, Keep, Refuse]),
-            (leader(Editing), [follower, Keep, Keep, Refuse]),
-            (leader(Downgrading), [follower, writable, Keep, Keep]),
+            (
+                leader(RegionLeaderState::Writable),
+                [follower, Keep, Keep, downgrading],
+            ),
+            (
+                leader(RegionLeaderState::Staging),
+                [follower, writable, Keep, downgrading],
+            ),
+            (
+                leader(RegionLeaderState::EnteringStaging),
+                [follower, Keep, Keep, Refuse],
+            ),
+            (
+                leader(RegionLeaderState::EndingStaging),
+                [Refuse, Keep, Keep, Refuse],
+            ),
+            (
+                leader(RegionLeaderState::Altering),
+                [follower, Keep, Keep, Refuse],
+            ),
+            (
+                leader(RegionLeaderState::Dropping),
+                [follower, Keep, Keep, Refuse],
+            ),
+            (
+                leader(RegionLeaderState::Truncating),
+                [follower, Keep, Keep, Refuse],
+            ),
+            (
+                leader(RegionLeaderState::Editing),
+                [follower, Keep, Keep, Refuse],
+            ),
+            (
+                leader(RegionLeaderState::Downgrading),
+                [follower, writable, Keep, Keep],
+            ),
         ];
         for (current, expected) in table {
             for (role, expected) in roles.into_iter().zip(expected) {
