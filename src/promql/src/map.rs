@@ -150,15 +150,10 @@ pub fn map_math(schema: &SeriesSchema, series: &Series, op: MathOp) -> Result<Op
         for (point, index) in time.positions() {
             row.clear();
             for cursor in &mut cursors {
-                row.push(
-                    match cursor
-                        .at(index)
-                        .expect("the axis and the fields are aligned")
-                    {
-                        SampleRef::Float(value) => Some(op.calculate(value)),
-                        SampleRef::Missing | SampleRef::Histogram(_) => None,
-                    },
-                );
+                row.push(match cursor.at(index) {
+                    SampleRef::Float(value) => Some(op.calculate(value)),
+                    SampleRef::Missing | SampleRef::Histogram(_) => None,
+                });
             }
             builder.push(point, &row)?;
         }
@@ -299,11 +294,6 @@ pub fn constant_series(schema: &SeriesSchema, range: GridRange, scalar: f64) -> 
         fields,
     )
     .map_err(series_error)
-}
-
-/// `pi()` over `range`.
-pub fn map_pi(schema: &SeriesSchema, range: GridRange) -> Result<Series> {
-    constant_series(schema, range, PI)
 }
 
 fn map_float_fields(

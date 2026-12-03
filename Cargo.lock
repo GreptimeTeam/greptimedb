@@ -2042,37 +2042,29 @@ dependencies = [
  "async-stream",
  "async-trait",
  "base64 0.22.1",
- "cache",
  "chrono",
  "clap",
  "client",
  "common-base",
  "common-catalog",
- "common-config",
  "common-datasource",
  "common-error",
  "common-grpc",
  "common-macro",
  "common-meta",
- "common-procedure",
- "common-runtime",
  "common-telemetry",
  "common-test-util",
- "common-time",
  "common-wal",
  "datatypes",
- "etcd-client",
  "fs2",
  "futures",
  "humantime",
  "indicatif",
- "meta-client",
  "meta-srv",
  "object-store",
  "operator",
  "partition",
  "paste",
- "query",
  "rand 0.9.4",
  "reqwest 0.13.4",
  "serde",
@@ -2209,7 +2201,6 @@ dependencies = [
  "datafusion-physical-plan",
  "datanode",
  "datatypes",
- "etcd-client",
  "file-engine",
  "flow",
  "frontend",
@@ -2521,6 +2512,7 @@ dependencies = [
  "common-macro",
  "common-meta",
  "common-query",
+ "common-sketch",
  "common-telemetry",
  "common-time",
  "common-version",
@@ -2901,6 +2893,20 @@ version = "1.4.0-alpha.0"
 dependencies = [
  "serde",
  "strum 0.27.1",
+]
+
+[[package]]
+name = "common-sketch"
+version = "1.4.0-alpha.0"
+dependencies = [
+ "bincode",
+ "common-base",
+ "common-error",
+ "common-macro",
+ "datasketches 0.7.0",
+ "hyperloglogplus",
+ "ref-cast",
+ "snafu 0.8.6",
 ]
 
 [[package]]
@@ -4586,7 +4592,6 @@ dependencies = [
  "query",
  "rand 0.9.4",
  "relational-engine",
- "reqwest 0.13.4",
  "serde",
  "serde_json",
  "servers",
@@ -4606,6 +4611,11 @@ name = "datasketches"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c286de4e81ea2590afc24d754e0f83810c566f50a1388fa75ebd57928c0d9745"
+
+[[package]]
+name = "datasketches"
+version = "0.7.0"
+source = "git+https://github.com/apache/datasketches-rust.git?rev=8ea78996c96150d104c50c98617343dd004de178#8ea78996c96150d104c50c98617343dd004de178"
 
 [[package]]
 name = "datatypes"
@@ -5718,6 +5728,7 @@ dependencies = [
  "partition",
  "pipeline",
  "prometheus 0.14.0",
+ "promql",
  "promql-parser",
  "prost 0.14.1",
  "query",
@@ -8614,6 +8625,7 @@ version = "1.4.0-alpha.0"
 dependencies = [
  "api",
  "async-trait",
+ "auth",
  "axum 0.8.4",
  "axum-macros",
  "chrono",
@@ -8640,7 +8652,6 @@ dependencies = [
  "common-workload",
  "dashmap",
  "datatypes",
- "deadpool",
  "deadpool-postgres",
  "derive_builder 0.20.2",
  "either",
@@ -11212,6 +11223,7 @@ dependencies = [
  "serde_json",
  "snafu 0.8.6",
  "standalone",
+ "tokio",
 ]
 
 [[package]]
@@ -13843,7 +13855,6 @@ dependencies = [
  "moka",
  "mysql_async",
  "mysql_common 0.38.2",
- "notify",
  "object-pool",
  "once_cell",
  "opensrv-mysql",
@@ -15193,7 +15204,6 @@ dependencies = [
  "common-macro",
  "common-query",
  "common-recordbatch",
- "common-sql",
  "common-telemetry",
  "common-test-util",
  "common-time",
@@ -15239,7 +15249,7 @@ dependencies = [
  "census",
  "crc32fast",
  "crossbeam-channel",
- "datasketches",
+ "datasketches 0.2.0",
  "downcast-rs",
  "fastdivide",
  "fnv",

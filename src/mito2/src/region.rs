@@ -1592,6 +1592,7 @@ impl ManifestContext {
                 reload_pending: false,
                 catching_up: false,
                 stopped: false,
+                promoted_by: None,
             }),
             catchup_promoted_at: AtomicU64::new(0),
             replay_publication_uncertain: AtomicBool::new(false),
@@ -1716,6 +1717,16 @@ impl ManifestContext {
 
     pub(crate) async fn has_update(&self) -> Result<bool> {
         self.manifest_manager.read().await.has_update().await
+    }
+
+    /// Returns the latest manifest version in storage, at least the installed one. The listing
+    /// runs without the manifest lock, so it does not hold up commits or a stop.
+    pub(crate) async fn latest_stored_version(&self) -> Result<ManifestVersion> {
+        let (store, installed) = {
+            let manager = self.manifest_manager.read().await;
+            (manager.store(), manager.last_version())
+        };
+        store.latest_version(installed).await
     }
 
     /// Waits for the in-flight checkpoint of a stopped manager. A stopped manager starts no
@@ -2474,13 +2485,23 @@ impl ManifestContext {
         }
     }
 
-    /// Promotes a region that caught up to a writable leader and ends its catchup. Returns false
-    /// if the region waits for a reload or was stopped.
-    pub(crate) fn promote_after_catchup(&self, region_id: RegionId) -> bool {
+    /// Promotes a region that caught up to a writable leader and ends its catchup, recording the
+    /// catchup's `candidate_lease_id`. Returns false if the region waits for a reload or was
+    /// stopped.
+    pub(crate) fn promote_after_catchup(
+        &self,
+        region_id: RegionId,
+        candidate_lease_id: Option<u64>,
+    ) -> bool {
         let mut fence = self.promotion_fence.lock().unwrap();
         fence.catching_up = false;
-        self.promote_unless_reload_pending(&fence, region_id, true)
-            .promoted
+        let promoted = self
+            .promote_unless_reload_pending(&fence, region_id, true)
+            .promoted;
+        if promoted {
+            fence.promoted_by = candidate_lease_id;
+        }
+        promoted
     }
 
     /// Returns whether the region was stopped, so no catchup promotes it.
@@ -2488,14 +2509,20 @@ impl ManifestContext {
         self.promotion_fence.lock().unwrap().stopped
     }
 
-    /// Begins a catchup unless the region is writable (a writable or staging leader, as
-    /// [MitoRegion::is_writable]) and does not [await its Leader lease](Self::awaits_leader_lease),
-    /// and returns whether the region awaits its Leader lease, None if it begins none. Until the
-    /// catchup ends, Leader leases do not promote the region and end no wait, see
-    /// [Self::promote_after_catchup] and [Self::end_catchup]; the caller ends it on every path. A
-    /// writable region is demoted to Follower and ignores the Leader leases sent before. A lease
-    /// that ends the wait of a writable region holds the same lock.
-    pub(crate) fn begin_catchup(&self, region_id: RegionId) -> Option<bool> {
+    /// Begins a catchup with `candidate_lease_id` unless the region is writable (a writable or
+    /// staging leader, as [MitoRegion::is_writable]) and does not
+    /// [await its Leader lease](Self::awaits_leader_lease), and returns whether the region awaits
+    /// its Leader lease and, if so, whether the catchup repeats the catchup that promoted it
+    /// ([AwaitedPromotion]), None if it begins none. Until the catchup ends, Leader leases do not
+    /// promote the region and end no wait, see [Self::promote_after_catchup] and
+    /// [Self::end_catchup]; the caller ends it on every path. A writable region is demoted to
+    /// Follower and ignores the Leader leases sent before. A lease that ends the wait of a writable
+    /// region holds the same lock.
+    pub(crate) fn begin_catchup(
+        &self,
+        region_id: RegionId,
+        candidate_lease_id: Option<u64>,
+    ) -> Option<AwaitedPromotion> {
         let mut fence = self.promotion_fence.lock().unwrap();
         let writable = matches!(
             self.state.load(),
@@ -2510,7 +2537,15 @@ impl ManifestContext {
             fence.downgrade_started_at = Instant::now();
             self.set_role(RegionRole::Follower, region_id);
         }
-        Some(awaits_leader_lease)
+        // Registration generates a random nonzero candidate lease id. A matching id signals a
+        // retry of the migration whose catchup promoted the region.
+        Some(if !awaits_leader_lease {
+            AwaitedPromotion::NoPendingPromotion
+        } else if candidate_lease_id.is_some() && candidate_lease_id == fence.promoted_by {
+            AwaitedPromotion::SameMigration
+        } else {
+            AwaitedPromotion::OtherOrUnknownMigration
+        })
     }
 
     /// Records a StagingLeader lease as [Self::record_leader_lease] does, unless a catchup runs on
@@ -2525,8 +2560,10 @@ impl ManifestContext {
 
     /// Demotes the region to a follower for a lease the metasrv granted to it as the candidate of
     /// a migration, unless the region [awaits its Leader lease](Self::awaits_leader_lease) (a
-    /// catchup of the migration promoted it, and the route switch that follows grants that lease).
-    /// Returns the state this call replaced, None if it left the state unchanged.
+    /// catchup of the migration promoted it, and the route switch that follows grants that lease;
+    /// after a rollback, the lease may belong to the next migration, whose catchup carries its
+    /// own candidate lease id, see [Self::begin_catchup]). Returns the state this call replaced,
+    /// None if it left the state unchanged.
     ///
     /// It holds the lock of [Self::promote_after_catchup], so a promotion is either seen or
     /// happens after the demotion.
@@ -2547,11 +2584,15 @@ impl ManifestContext {
     /// does, without a catchup: it keeps the memtable and enables the node lease the engine
     /// shares.
     #[cfg(test)]
-    pub(crate) fn start_leader_lease_wait_for_test(&self, region_id: RegionId) {
+    pub(crate) fn start_leader_lease_wait_for_test(
+        &self,
+        region_id: RegionId,
+        candidate_lease_id: Option<u64>,
+    ) {
         self.node_lease.enable();
         self.leader_deadline
             .extend(Instant::now() + Duration::from_secs(60));
-        assert!(self.promote_after_catchup(region_id));
+        assert!(self.promote_after_catchup(region_id, candidate_lease_id));
         assert!(self.awaits_leader_lease());
     }
 
@@ -2886,6 +2927,23 @@ struct PromotionFence {
     /// Whether the region was stopped (closed, dropped or its worker cleaned up), so no promotion
     /// applies. The manifest manager also knows it, but a promotion decides under this lock only.
     stopped: bool,
+    /// The candidate lease id of the catchup that last promoted the region;
+    /// [ManifestContext::begin_catchup] reads it only while the region awaits that promotion's
+    /// Leader lease.
+    promoted_by: Option<u64>,
+}
+
+/// Whether a catchup that began on a region repeats the catchup whose promotion's Leader lease
+/// the region awaits, see [ManifestContext::begin_catchup].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AwaitedPromotion {
+    /// The region awaits no Leader lease.
+    NoPendingPromotion,
+    /// The catchup carries the candidate lease id recorded by the pending promotion.
+    SameMigration,
+    /// The catchup carries another id or none: one of a migration after a rolled-back one, or of
+    /// a migration recovered after a metasrv leader change, which registers a new id.
+    OtherOrUnknownMigration,
 }
 
 /// Regions indexed by ids.
@@ -3535,26 +3593,26 @@ mod tests {
         use futures::StreamExt;
 
         use super::ManifestSstProjection;
-        use crate::sst::file::{FileFormat, FileMeta, NarthexPartMeta, NarthexSamplesMeta};
+        use crate::sst::file::{FileFormat, FileMeta, NarthexSamplePartMeta, NarthexSamplesMeta};
 
         let env = SchedulerEnv::new().await;
         let region = build_test_region(&env).await;
         let id = FileId::random();
-        let path = format!(
-            "{}manifest.json",
-            crate::sst::location::narthex_file_dir(
-                &region.access_layer.build_region_dir(region.region_id),
-                id
-            )
+        let dir = crate::sst::location::narthex_file_dir(
+            &region.access_layer.build_region_dir(region.region_id),
+            id,
         );
+        let path = crate::sst::location::narthex_part_path(&dir, 0, "samples");
         let mut edit = empty_edit();
         edit.files_to_add.push(FileMeta {
             file_id: id,
             region_id: region.region_id,
             file_size: 2,
             format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
-                manifest_size: 1,
-                parts: smallvec::smallvec![NarthexPartMeta { file_size: 1 }],
+                parts: smallvec::smallvec![NarthexSamplePartMeta {
+                    file_size: 2,
+                    tail_size: 1
+                }],
             })),
             ..Default::default()
         });
@@ -3623,7 +3681,7 @@ mod tests {
             .leader_deadline
             .extend(std::time::Instant::now() + std::time::Duration::from_secs(60));
         region.set_role(RegionRole::Follower);
-        assert!(manifest_ctx.promote_after_catchup(region.region_id));
+        assert!(manifest_ctx.promote_after_catchup(region.region_id, None));
         assert!(region.is_writable());
         assert!(manifest_ctx.awaits_leader_lease());
     }
@@ -3746,12 +3804,19 @@ mod tests {
             .promote_unless_downgrade_started_after(std::time::Instant::now(), region.region_id);
         assert!(promotion.ended_wait.is_some());
         assert!(!region.manifest_ctx.awaits_leader_lease());
-        assert_eq!(region.manifest_ctx.begin_catchup(region.region_id), None);
+        assert_eq!(
+            region.manifest_ctx.begin_catchup(region.region_id, None),
+            None
+        );
         assert!(region.is_writable());
         region.set_role(RegionRole::Follower);
         region.stop().await;
         assert!(region.manifest_ctx.is_stopped());
-        assert!(!region.manifest_ctx.promote_after_catchup(region.region_id));
+        assert!(
+            !region
+                .manifest_ctx
+                .promote_after_catchup(region.region_id, None)
+        );
         assert!(region.is_follower());
     }
 
@@ -3767,7 +3832,7 @@ mod tests {
         assert!(!manifest_ctx.must_verify_commit());
 
         region.set_role(RegionRole::Follower);
-        assert!(manifest_ctx.promote_after_catchup(region.region_id));
+        assert!(manifest_ctx.promote_after_catchup(region.region_id, None));
         assert!(manifest_ctx.must_verify_commit());
 
         std::thread::sleep(std::time::Duration::from_millis(1));
@@ -3783,7 +3848,7 @@ mod tests {
         let sent_before = std::time::Instant::now();
         region.set_role(RegionRole::Follower);
         std::thread::sleep(std::time::Duration::from_millis(1));
-        assert!(manifest_ctx.promote_after_catchup(region.region_id));
+        assert!(manifest_ctx.promote_after_catchup(region.region_id, None));
 
         assert!(
             manifest_ctx
@@ -3809,7 +3874,7 @@ mod tests {
         let env = SchedulerEnv::new().await;
         let region = build_test_region_with_checkpoint_distance(&env, 1).await;
         let manifest_ctx = &region.manifest_ctx;
-        manifest_ctx.start_leader_lease_wait_for_test(region.region_id);
+        manifest_ctx.start_leader_lease_wait_for_test(region.region_id, None);
         let action_list =
             RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit::default()));
 
@@ -3830,7 +3895,7 @@ mod tests {
         let env = SchedulerEnv::new().await;
         let region = build_test_region(&env).await;
         let manifest_ctx = &region.manifest_ctx;
-        manifest_ctx.start_leader_lease_wait_for_test(region.region_id);
+        manifest_ctx.start_leader_lease_wait_for_test(region.region_id, None);
         // Two leases that read the same wait before either ends it.
         let promoted_at = manifest_ctx.catchup_promoted_at.load(Ordering::Relaxed);
 
@@ -3913,7 +3978,7 @@ mod tests {
             .await
             .unwrap();
         let manifest_ctx = &region.manifest_ctx;
-        manifest_ctx.start_leader_lease_wait_for_test(region.region_id);
+        manifest_ctx.start_leader_lease_wait_for_test(region.region_id, None);
         let index_source =
             IndexBuildSource::new(source.clone(), region.version().metadata.schema_version);
         let mut updated = source.clone();

@@ -55,11 +55,6 @@ impl NodeMetric {
     pub const CURRENT_RESERVED_BYTES: &'static str = "current_reserved_bytes";
     /// The highest byte count this node reserved during the execution.
     pub const PEAK_RESERVED_BYTES: &'static str = "peak_reserved_bytes";
-    /// How many groups this node tracks, counted per partition: a group reached by several
-    /// partitions is one entry in each.
-    pub const GROUPS: &'static str = "groups";
-    /// How many state entries this node tracks.
-    pub const STATE_ENTRIES: &'static str = "state_entries";
 
     /// Every metric a node may report.
     pub const ALL: &'static [&'static str] = &[
@@ -72,8 +67,6 @@ impl NodeMetric {
         Self::SELF_COMPUTE_TIME_NS,
         Self::CURRENT_RESERVED_BYTES,
         Self::PEAK_RESERVED_BYTES,
-        Self::GROUPS,
-        Self::STATE_ENTRIES,
     ];
 }
 
@@ -169,8 +162,6 @@ pub struct NodeMetrics {
     self_compute_time: Time,
     current_reserved_bytes: Gauge,
     peak_reserved_bytes: Gauge,
-    groups: Gauge,
-    state_entries: Gauge,
 }
 
 impl Default for NodeMetrics {
@@ -185,14 +176,13 @@ impl Default for NodeMetrics {
             self_compute_time: Time::new(),
             current_reserved_bytes: Gauge::new(),
             peak_reserved_bytes: Gauge::new(),
-            groups: Gauge::new(),
-            state_entries: Gauge::new(),
         }
     }
 }
 
 /// Whether `name` is a figure a node of a native tree reports, rather than one of an operator.
-pub fn is_node_metric(name: &str) -> bool {
+#[cfg(test)]
+pub(crate) fn is_node_metric(name: &str) -> bool {
     name.strip_prefix(NATIVE_PREFIX)
         .is_some_and(|rest| rest.starts_with('.'))
 }
@@ -277,18 +267,6 @@ impl NodeMetrics {
             partitioned(name, NodeMetric::PEAK_RESERVED_BYTES, partition),
             &self.peak_reserved_bytes,
         );
-        gauge(
-            set,
-            partition,
-            named(name, NodeMetric::GROUPS),
-            &self.groups,
-        );
-        gauge(
-            set,
-            partition,
-            named(name, NodeMetric::STATE_ENTRIES),
-            &self.state_entries,
-        );
         MetricBuilder::new(set)
             .with_partition(partition)
             .build(MetricValue::Time {
@@ -325,13 +303,6 @@ impl NodeMetrics {
         self.peak_reserved_bytes.set_max(bytes);
     }
 
-    /// Records the size of the grouping and state this node holds. No production node calls this
-    /// yet, so `groups` and `state_entries` report zero.
-    pub fn record_state(&self, groups: usize, entries: usize) {
-        self.groups.set(groups);
-        self.state_entries.set(entries);
-    }
-
     /// Starts timing this node's own work. Drop the guard before polling an input: self time
     /// excludes the inputs' work.
     pub fn timer(&self) -> datafusion::physical_plan::metrics::ScopedTimerGuard<'_> {
@@ -356,7 +327,7 @@ mod tests {
 
     #[test]
     fn fresh_exports_register_exactly_the_declared_metrics_without_growth() {
-        assert_eq!(NodeMetric::ALL.len(), 11);
+        assert_eq!(NodeMetric::ALL.len(), 9);
         let metrics = NodeMetrics::default();
         for _ in 0..2 {
             let set = ExecutionPlanMetricsSet::new();

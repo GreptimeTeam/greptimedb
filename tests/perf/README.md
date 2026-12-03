@@ -79,6 +79,10 @@ pending_rows_flush_interval = "1s"
 max_batch_rows = 100000
 ```
 
+A case that measures the frontend rollup cache can add
+`[scenario.remote_write.prom_store.candidate_promql_rollup_cache]`; see
+[Frontend rollup cache configuration](#frontend-rollup-cache-configuration).
+
 Cases can optionally add `[scenario.remote_write.value]` to control the generated
 sample values without changing label cardinality or the runner lifecycle:
 
@@ -193,6 +197,38 @@ before trusting the query measurements. Use
 `--fixture-generator /path/to/query_perf_fixture` to provide the Rust helper to
 the outer driver.
 
+### Frontend rollup cache configuration
+
+A remote-write case can render the frontend `[promql_rollup_cache]` section
+(`src/frontend/src/promql_query_cache.rs`) into the candidate's config only, so one
+case compares an uncached base against a cached candidate:
+
+```toml
+[scenario.remote_write.prom_store.candidate_promql_rollup_cache]
+tail = "0s"
+ttl = "1h"
+```
+
+Every field is optional and only the ones a case sets are rendered, so the
+frontend owns every default. Values are the strings the frontend parses itself:
+`max_bytes` is a `ReadableSize` (`256MB`), and `chunk`, `tail`, and `ttl` are
+`humantime` durations (`5m`, `0s`, `1h`). Rendering the table enables the cache;
+the base render writes no table at all, which leaves the frontend default
+(disabled). `query_regression_runner render-remote-config --target base|candidate`
+picks the side and defaults to `base`.
+
+The cache serves only PromQL range queries whose expression is in the
+`selector`/`rate`/`sum` allowlist (`src/query/src/promql/window.rs`) and whose
+points are all older than `now - tail`. `chunk` is a target rather than the length
+used: planning aligns it down to a whole number of the step and floors it at 20
+steps. The cache is read-through and bounded by `ttl` alone — nothing probes the
+source — so a case that wants warm measured iterations writes historical data,
+keeps the measured range out of the tail, and lets the first `warmup` repetition
+fill. A bare top-level selector is in the allowlist but bypasses the cache
+(`windowed_expr_is_bare_selector`), and so is any query that does not go through
+`kind = "prom_http"`: that endpoint marks the output unordered, which is the path
+the cache serves.
+
 Large manual remote-write cases can set `sample_chunk_size` to split ingestion by
 time. For each chunk, `prepare-remote` invokes `query_perf_fixture prom-remote-write` with the
 same series cardinality but a shorter `--samples-per-series` and an advanced
@@ -246,6 +282,29 @@ The routine default set also includes
 `tests/perf/query_cases/mito_prefilter_all_match/case.toml`. It covers the
 Mito prefilter all-match path, a mixed integer/float filter, and integer and
 float selective controls over a 262144-row direct SST fixture.
+
+### Rollup cache case
+
+`tests/perf/query_cases/prom_rollup_cache_warm_range/case.toml` measures the
+frontend rollup cache serving warm historical PromQL ranges against an uncached
+base. The header of that file states the chunk geometry and what each query is
+there for; [Query repetitions and latency thresholds](#query-repetitions-and-latency-thresholds)
+covers how `warmup` fills the cache and how a speedup gate fails a no-op cache.
+
+The case is in the `heavy` group rather than the routine `all` set: it measures a
+candidate-only feature instead of gating a routine scan path, so it runs on demand
+with `--cases heavy`, or on its own when given its path.
+
+```bash
+uv run --no-project python .github/scripts/query-regression-run.py \
+  --cases heavy \
+  --base-bin "$BASE_GREPTIME" --candidate-bin "$CANDIDATE_GREPTIME" \
+  --fixture-generator "$FIXTURE_GENERATOR" --runner "$RUNNER" \
+  --work-dir "$WORK_DIR"
+```
+
+The base build may predate the `[promql_rollup_cache]` option: the base render
+never emits it, so such a build only ever sees keys it can parse.
 
 ## OTLP trace load scenario
 
@@ -371,8 +430,31 @@ measurement), because every request gets its own session context and a `SET`
 statement only affects the statements of its own request. A base build that does
 not know a setting yet therefore keeps measuring the query without it. Setting it
 on both targets through `base_session_sql` and `candidate_session_sql` compares
-two implementations behind the same opt-in, e.g. the nested and the materialized
+two implementations behind the same opt-in, e.g. two versions of the materialized
 broadcast join.
+
+### Query repetitions and latency thresholds
+
+Each `[[scenario.queries]]` entry runs its `warmup` repetitions, then its
+`iterations` measured repetitions, against each target. `warmup` is where a
+read-through cache such as the rollup cache fills: the first repetition executes
+and stores, the rest hit, and the measured repetitions then measure the cached
+path. There is no separate settle or refresh step to wait for.
+
+Two latency thresholds are supported, both on the candidate median:
+
+- `max_candidate_latency_regression_pct` (default gate): fails when the candidate
+  median is more than this percentage slower than the base median. `25` allows
+  25%.
+- `min_candidate_latency_speedup_pct` (feature gate): fails when the candidate
+  does not save at least this percentage of the base median. `50` requires the
+  candidate to be at least twice as fast. Use it for cases whose whole point is
+  that a candidate-only feature is in effect, so that a silently inert feature
+  (option ignored, expression outside a feature's allowlist, cache entry aged
+  out) fails instead of passing with base-equal latency.
+
+Any other key in a query's `thresholds` table fails the case as an unsupported
+threshold rather than being ignored.
 
 ## Native PromQL route enforcement
 
@@ -456,12 +538,12 @@ stops only both datanodes, writes File-object-store destination TOMLs, invokes
 `measure` (with one frontend restart retry). `materialize` uses OpenDAL and only
 replaces the fixture's exact region prefix in each target data home.
 
-For `prom_remote_write_then_query`, it renders a target frontend configuration
-with `render-remote-config`, starts both clusters, runs `prepare-remote` and
-`measure`, stops both datanodes, then runs `finalize-remote`. Finalization owns
-storage inspection and read-bench against the quiescent data homes. Both paths
-write `query-regression-report.json` in the case work directory and always clean
-up the remaining components.
+For `prom_remote_write_then_query`, it renders one frontend configuration per
+target with `render-remote-config --target <target>`, starts both clusters, runs
+`prepare-remote` and `measure`, stops both datanodes, then runs
+`finalize-remote`. Finalization owns storage inspection and read-bench against
+the quiescent data homes. Both paths write `query-regression-report.json` in the
+case work directory and always clean up the remaining components.
 
 For local orchestration after building the three binaries, invoke the outer
 driver directly:

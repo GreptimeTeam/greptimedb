@@ -47,21 +47,134 @@ use tokio::sync::Notify;
 use crate::access_layer::AccessLayerRef;
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
+use crate::engine::compaction_test::ManifestWriteFailure;
 use crate::engine::listener::{EventListener, FlushListener, StallListener};
 use crate::engine::region_hook::{RegionGcInfo, RegionHook, RegionHookRef, SstFileInfo};
 use crate::error::Error;
 use crate::manifest::action::RegionMetaActionList;
 use crate::memtable::RangesOptions;
+use crate::test_util::sst_util::new_sparse_primary_key;
 use crate::test_util::{
     CreateRequestBuilder, LogStoreFactory, MockWriteBufferManager, TestEnv,
     build_delete_rows_for_key, build_rows, build_rows_for_key, build_rows_with_fields, delete_rows,
     delete_rows_schema, flush_region, kafka_log_store_factory, multiple_log_store_factories,
     prepare_test_for_kafka_log_store, put_rows, raft_engine_log_store_factory, reopen_region,
-    rows_schema, single_kafka_log_store_factory,
+    rows_schema, single_kafka_log_store_factory, sparse_metric_create_request, sparse_metric_put,
 };
 use crate::time_provider::TimeProvider;
 use crate::time_provider::mock::MockTimeProvider;
 use crate::worker::MAX_INITIAL_CHECK_DELAY_SECS;
+
+#[rstest]
+#[case::rejected(ManifestWriteFailure::BeforeWrite)]
+#[case::lost_reply(ManifestWriteFailure::AfterWrite)]
+#[tokio::test]
+async fn direct_narthex_flush_manifest_failure(#[case] failure: ManifestWriteFailure) {
+    let armed = Arc::new(AtomicBool::new(false));
+    let inject = armed.clone();
+    let layer = object_store::layers::mock::MockLayerBuilder::default()
+        .writer_factory(Arc::new(move |path, _, inner| {
+            if path.contains("/manifest/")
+                && path.contains(".json")
+                && inject.swap(false, Ordering::SeqCst)
+            {
+                failure.writer(inner)
+            } else {
+                inner
+            }
+        }))
+        .build()
+        .unwrap();
+    let mut env = TestEnv::new().await.with_mock_layer(layer);
+    let cache_dir = env.data_home().join("write-cache");
+    let engine = env
+        .create_engine(
+            MitoConfig {
+                enable_refill_cache_on_read: false,
+                ..Default::default()
+            }
+            .enable_write_cache(
+                cache_dir.to_string_lossy().into_owned(),
+                ReadableSize::mb(64),
+                None,
+            ),
+        )
+        .await;
+    let id = RegionId::new(1024, 0);
+    let request = sparse_metric_create_request("narthex");
+    let dir = request.table_dir.clone();
+    engine
+        .handle_request(id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    let region = engine.get_region(id).unwrap();
+    let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
+    for time in [1000, 2000] {
+        engine
+            .handle_request(id, sparse_metric_put(key.clone(), time, Some(1.0)))
+            .await
+            .unwrap();
+    }
+    let mem = region
+        .version()
+        .memtables
+        .list_memtables()
+        .into_iter()
+        .next()
+        .unwrap();
+    mem.compact(false).unwrap();
+    let ranges = mem.ranges(None, RangesOptions::default()).unwrap();
+    let encoded = ranges.ranges.values().next().unwrap().encoded().unwrap();
+    let file_id = encoded.sst_info.file_id;
+    let prefix =
+        crate::sst::location::narthex_file_dir(&region.access_layer.build_region_dir(id), file_id);
+    armed.store(true, Ordering::SeqCst);
+    engine
+        .handle_request(id, RegionRequest::Flush(RegionFlushRequest::default()))
+        .await
+        .unwrap_err();
+    assert!(!armed.load(Ordering::SeqCst));
+    let landed = matches!(failure, ManifestWriteFailure::AfterWrite);
+    let store = region.access_layer.object_store();
+    assert_eq!(
+        landed,
+        store
+            .exists(&format!("{prefix}part-0.samples"))
+            .await
+            .unwrap()
+    );
+    let disk = engine.cache_manager().write_cache().unwrap().file_cache();
+    let key = crate::cache::file_cache::IndexKey::new(
+        id,
+        file_id,
+        crate::cache::file_cache::FileType::Samples(Some(0)),
+    );
+    assert_eq!(disk.get(key).await.is_some(), landed);
+    assert_eq!(
+        disk.local_store()
+            .exists(&disk.cache_file_path(key))
+            .await
+            .unwrap(),
+        landed
+    );
+    if !landed {
+        flush_region(&engine, id, None).await;
+        assert!(
+            region.version().ssts.levels()[0]
+                .files
+                .contains_key(&file_id)
+        );
+        assert!(disk.get(key).await.is_some());
+    }
+    reopen_region(&engine, id, dir, true, HashMap::new()).await;
+    let stream = engine
+        .scan_to_stream(id, ScanRequest::default())
+        .await
+        .unwrap();
+    let batches = RecordBatches::try_collect(stream).await.unwrap();
+    assert_eq!(2, batches.iter().map(|b| b.num_rows()).sum::<usize>());
+    engine.stop().await.unwrap();
+}
 
 async fn set_write_buffer_size_to_current_usage(engine: &MitoEngine, region_id: RegionId) {
     let version = engine.get_region(region_id).unwrap().version();

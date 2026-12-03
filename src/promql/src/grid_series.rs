@@ -212,7 +212,26 @@ impl GridSeriesBuilder {
         index: usize,
         values: &[Option<GridSample>],
     ) -> Result<()> {
-        if !self.start_row(index, values.len(), values.iter().all(Option::is_none))? {
+        self.push_owned(index, values, values.iter().all(Option::is_none))
+    }
+
+    /// Like [`GridSeriesBuilder::push_samples`], keeping a row whose fields are all missing as a
+    /// row of nulls.
+    pub(crate) fn push_stored_row(
+        &mut self,
+        index: usize,
+        values: &[Option<GridSample>],
+    ) -> Result<()> {
+        self.push_owned(index, values, false)
+    }
+
+    fn push_owned(
+        &mut self,
+        index: usize,
+        values: &[Option<GridSample>],
+        drop_row: bool,
+    ) -> Result<()> {
+        if !self.start_row(index, values.len(), drop_row)? {
             return Ok(());
         }
         for (field, value) in self.fields.iter_mut().zip(values) {

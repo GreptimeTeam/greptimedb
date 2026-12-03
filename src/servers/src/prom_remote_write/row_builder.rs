@@ -33,6 +33,19 @@ pub struct PromCtx {
     pub physical_table: Option<String>,
 }
 
+impl From<PromCtx> for ContextOpt {
+    fn from(prom_ctx: PromCtx) -> Self {
+        let mut opt = ContextOpt::default();
+        if let Some(schema) = prom_ctx.schema {
+            opt.set_schema(schema);
+        }
+        if let Some(physical_table) = prom_ctx.physical_table {
+            opt.set_physical_table(physical_table);
+        }
+        opt
+    }
+}
+
 #[derive(Default, Debug)]
 pub struct TablesBuilder<'a> {
     pub tables: HashMap<PromCtx, HashMap<String, TableBuilder<'a>>>,
@@ -67,14 +80,7 @@ impl<'a> TablesBuilder<'a> {
         self.tables
             .drain()
             .map(|(prom, mut tables)| {
-                let mut opt = ContextOpt::default();
-                if let Some(physical_table) = prom.physical_table {
-                    opt.set_physical_table(physical_table);
-                }
-                if let Some(schema) = prom.schema {
-                    opt.set_schema(schema);
-                }
-
+                let opt = ContextOpt::from(prom);
                 let mut ctx_req = ContextReq::default();
                 let reqs = tables
                     .drain()

@@ -118,7 +118,7 @@ impl UpgradeRegionsHandler {
 
             // Ignores the catchup requests for writable regions, except those a catchup made
             // writable with no Leader lease since: they may lack what the leader has written
-            // since, and the engine catches them up again.
+            // since, so the engine still needs to handle the upgrade.
             if confirmed {
                 warn!(
                     "Region {} is writable, ignores the catchup request",
@@ -138,6 +138,7 @@ impl UpgradeRegionsHandler {
                     metadata_replay_entry_id,
                     replay_timeout,
                     location_id,
+                    candidate_lease_id,
                     ..
                 } = upgrade_region;
                 match timeout {
@@ -167,6 +168,7 @@ impl UpgradeRegionsHandler {
                         metadata_entry_id: metadata_last_entry_id,
                         checkpoint,
                         source_node_id: location_id,
+                        candidate_lease_id,
                     },
                 ));
             }
@@ -342,6 +344,7 @@ mod tests {
                         assert_eq!(request.entry_id, Some(10));
                         assert_eq!(request.metadata_entry_id, Some(5));
                         assert_eq!(request.source_node_id, location_id);
+                        assert_eq!(request.candidate_lease_id, Some(9));
                         Ok(0)
                     }));
                 });
@@ -356,6 +359,7 @@ mod tests {
                         last_entry_id: Some(10),
                         metadata_last_entry_id: Some(5),
                         location_id,
+                        candidate_lease_id: Some(9),
                         replay_timeout: Duration::from_secs(1),
                         ..Default::default()
                     }],

@@ -73,6 +73,11 @@ impl TestClient {
             axum::serve(listener, svc).await.expect("server error");
         });
 
+        Self::from_addr(addr)
+    }
+
+    /// Connects to a running HTTP server.
+    pub fn from_addr(addr: SocketAddr) -> Self {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()

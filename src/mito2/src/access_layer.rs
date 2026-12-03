@@ -45,6 +45,7 @@ use crate::error::{
 use crate::metrics::{COMPACTION_STAGE_ELAPSED, FLUSH_ELAPSED, TAIL_REPLAY_ELAPSED};
 use crate::read::FlatSource;
 use crate::region::options::IndexOptions;
+use crate::series_index::samples::bulk::NarthexBulkPart;
 use crate::sst::file::{FileHandle, RegionFileId, RegionIndexId};
 use crate::sst::index::build::IndexBuildInputs;
 use crate::sst::index::intermediate::IntermediateManager;
@@ -583,6 +584,27 @@ impl AccessLayer {
         Ok(sst_info)
     }
 
+    /// Uploads the complete sample parts before making their codec manifest available.
+    pub(crate) async fn put_narthex_part(
+        &self,
+        region: RegionId,
+        artifact: &NarthexBulkPart,
+        cache_manager: &CacheManagerRef,
+    ) -> Result<()> {
+        let prefix = crate::sst::location::narthex_file_dir(
+            &self.build_region_dir(region),
+            artifact.file_id(),
+        );
+        artifact
+            .upload(
+                &self.object_store,
+                &prefix,
+                region,
+                cache_manager.write_cache().map(Arc::as_ref),
+            )
+            .await
+    }
+
     /// Puts encoded SST bytes to the write cache (if enabled) and uploads it to the object store.
     ///
     /// Builds the SST's indexes from `data` into `sst_info.index_metadata` when
@@ -840,6 +862,11 @@ pub(crate) async fn new_fs_cache_store(root: &str) -> Result<ObjectStore> {
     // Preserve native filesystem prefixes such as Windows UNC shares.
     let atomic_write_dir = Path::new(root).join(ATOMIC_WRITE_DIR);
     clean_dir(&atomic_write_dir.to_string_lossy()).await?;
+
+    // A process can exit after the Narthex codec closes a part but before its upload.
+    let narthex_stage =
+        Path::new(root).join(crate::cache::write_cache::WriteCache::narthex_stage(""));
+    clean_dir(&narthex_stage.to_string_lossy()).await?;
 
     // Compatible code. Remove this after a major release.
     let old_atomic_temp_dir = join_dir(root, OLD_ATOMIC_WRITE_DIR);

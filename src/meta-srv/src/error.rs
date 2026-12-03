@@ -18,7 +18,6 @@ use common_error::status_code::StatusCode;
 use common_macro::stack_trace_debug;
 use common_meta::DatanodeId;
 use common_procedure::ProcedureId;
-use common_runtime::JoinError;
 use common_wal::kafka::rskafka_client_error_to_retry_hint;
 use snafu::{Location, Snafu};
 use store_api::storage::RegionId;
@@ -216,45 +215,6 @@ pub enum Error {
         source: common_meta::error::Error,
     },
 
-    #[snafu(display("Failed to invalidate table cache"))]
-    InvalidateTableCache {
-        #[snafu(implicit)]
-        location: Location,
-        source: common_meta::error::Error,
-    },
-
-    #[snafu(display("Failed to list catalogs"))]
-    ListCatalogs {
-        #[snafu(implicit)]
-        location: Location,
-        source: BoxedError,
-    },
-
-    #[snafu(display("Failed to list {}'s schemas", catalog))]
-    ListSchemas {
-        #[snafu(implicit)]
-        location: Location,
-        catalog: String,
-        source: BoxedError,
-    },
-
-    #[snafu(display("Failed to list {}.{}'s tables", catalog, schema))]
-    ListTables {
-        #[snafu(implicit)]
-        location: Location,
-        catalog: String,
-        schema: String,
-        source: BoxedError,
-    },
-
-    #[snafu(display("Failed to join a future"))]
-    Join {
-        #[snafu(implicit)]
-        location: Location,
-        #[snafu(source)]
-        error: JoinError,
-    },
-
     #[snafu(display(
         "Failed to request {}, required: {}, but only {} available",
         select_target,
@@ -289,29 +249,12 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Failed to execute via Etcd"))]
-    EtcdFailed {
-        #[snafu(source)]
-        error: etcd_client::Error,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[snafu(display("Failed to connect to Etcd"))]
     ConnectEtcd {
         #[snafu(source)]
         error: etcd_client::Error,
         #[snafu(implicit)]
         location: Location,
-    },
-
-    #[snafu(display("Failed to read file: {}", path))]
-    FileIo {
-        #[snafu(source)]
-        error: std::io::Error,
-        #[snafu(implicit)]
-        location: Location,
-        path: String,
     },
 
     #[snafu(display("Failed to bind address {}", addr))]
@@ -347,13 +290,6 @@ pub enum Error {
 
     #[snafu(display("Invalid lease key: {}", key))]
     InvalidLeaseKey {
-        key: String,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("Invalid datanode stat key: {}", key))]
-    InvalidStatKey {
         key: String,
         #[snafu(implicit)]
         location: Location,
@@ -480,15 +416,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[cfg(feature = "mysql_kvbackend")]
-    #[snafu(display("Failed to decode sql value"))]
-    DecodeSqlValue {
-        #[snafu(source)]
-        error: sqlx::error::Error,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[snafu(display("Failed to find table route for {table_id}"))]
     TableRouteNotFound {
         table_id: TableId,
@@ -520,18 +447,6 @@ pub enum Error {
 
     #[snafu(display("Metasrv has no leader at this moment"))]
     NoLeader {
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("Leader lease expired"))]
-    LeaderLeaseExpired {
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("Leader lease changed during election"))]
-    LeaderLeaseChanged {
         #[snafu(implicit)]
         location: Location,
     },
@@ -613,14 +528,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Invalid utf-8 value"))]
-    InvalidUtf8Value {
-        #[snafu(source)]
-        error: std::string::FromUtf8Error,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[snafu(display("Missing required parameter, param: {:?}", param))]
     MissingRequiredParameter { param: String },
 
@@ -669,20 +576,6 @@ pub enum Error {
     #[snafu(display("A prune task for topic {} is already running", topic))]
     PruneTaskAlreadyRunning {
         topic: String,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("Schema already exists, name: {schema_name}"))]
-    SchemaAlreadyExists {
-        schema_name: String,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("Table already exists: {table_name}"))]
-    TableAlreadyExists {
-        table_name: String,
         #[snafu(implicit)]
         location: Location,
     },
@@ -925,34 +818,6 @@ pub enum Error {
     },
 
     #[cfg(feature = "pg_kvbackend")]
-    #[snafu(display("Failed to execute via postgres, sql: {}", sql))]
-    PostgresExecution {
-        #[snafu(source)]
-        error: tokio_postgres::Error,
-        sql: String,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[cfg(feature = "pg_kvbackend")]
-    #[snafu(display("Failed to get Postgres client"))]
-    GetPostgresClient {
-        #[snafu(implicit)]
-        location: Location,
-        #[snafu(source)]
-        error: deadpool::managed::PoolError<tokio_postgres::Error>,
-    },
-
-    #[cfg(any(feature = "pg_kvbackend", feature = "mysql_kvbackend"))]
-    #[snafu(display("Sql execution timeout, sql: {}, duration: {:?}", sql, duration))]
-    SqlExecutionTimeout {
-        #[snafu(implicit)]
-        location: Location,
-        sql: String,
-        duration: std::time::Duration,
-    },
-
-    #[cfg(feature = "pg_kvbackend")]
     #[snafu(display("Failed to create connection pool for Postgres"))]
     CreatePostgresPool {
         #[snafu(source)]
@@ -961,36 +826,9 @@ pub enum Error {
         location: Location,
     },
 
-    #[cfg(feature = "pg_kvbackend")]
-    #[snafu(display("Failed to get connection from Postgres pool: {}", reason))]
-    GetPostgresConnection {
-        reason: String,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[cfg(feature = "mysql_kvbackend")]
-    #[snafu(display("Failed to execute via mysql, sql: {}", sql))]
-    MySqlExecution {
-        #[snafu(source)]
-        error: sqlx::Error,
-        #[snafu(implicit)]
-        location: Location,
-        sql: String,
-    },
-
     #[cfg(feature = "mysql_kvbackend")]
     #[snafu(display("Failed to create mysql pool"))]
     CreateMySqlPool {
-        #[snafu(source)]
-        error: sqlx::Error,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[cfg(feature = "mysql_kvbackend")]
-    #[snafu(display("Failed to acquire mysql client from pool"))]
-    AcquireMySqlClient {
         #[snafu(source)]
         error: sqlx::Error,
         #[snafu(implicit)]
@@ -1212,16 +1050,12 @@ define_into_tonic_status!(Error);
 impl ErrorExt for Error {
     fn status_code(&self) -> StatusCode {
         match self {
-            Error::EtcdFailed { .. }
-            | Error::ConnectEtcd { .. }
-            | Error::FileIo { .. }
+            Error::ConnectEtcd { .. }
             | Error::TcpBind { .. }
             | Error::SerializeConfig { .. }
             | Error::SerializeToJson { .. }
             | Error::DeserializeFromJson { .. }
             | Error::NoLeader { .. }
-            | Error::LeaderLeaseExpired { .. }
-            | Error::LeaderLeaseChanged { .. }
             | Error::CreateChannel { .. }
             | Error::BatchGet { .. }
             | Error::Range { .. }
@@ -1234,7 +1068,6 @@ impl ErrorExt for Error {
             | Error::MailboxReceiver { .. }
             | Error::StartGrpc { .. }
             | Error::PublishMessage { .. }
-            | Error::Join { .. }
             | Error::ChooseItems { .. }
             | Error::FlowStateHandler { .. }
             | Error::BuildWalProvider { .. }
@@ -1258,14 +1091,10 @@ impl ErrorExt for Error {
 
             Error::Unsupported { .. } => StatusCode::Unsupported,
 
-            Error::SchemaAlreadyExists { .. } => StatusCode::DatabaseAlreadyExists,
-
-            Error::TableAlreadyExists { .. } => StatusCode::TableAlreadyExists,
             Error::EmptyKey { .. }
             | Error::MissingRequiredParameter { .. }
             | Error::MissingRequestHeader { .. }
             | Error::InvalidLeaseKey { .. }
-            | Error::InvalidStatKey { .. }
             | Error::InvalidInactiveRegionKey { .. }
             | Error::InvalidNodeSchedulingKey { .. }
             | Error::ParseNum { .. }
@@ -1290,7 +1119,6 @@ impl ErrorExt for Error {
             | Error::TableRouteNotFound { .. }
             | Error::TableInfoNotFound { .. }
             | Error::DatanodeTableNotFound { .. }
-            | Error::InvalidUtf8Value { .. }
             | Error::UnexpectedInstructionReply { .. }
             | Error::Unexpected { .. }
             | Error::RegionOperatingRace { .. }
@@ -1305,7 +1133,6 @@ impl ErrorExt for Error {
             | Error::InvalidClusterInfoFormat { source, .. }
             | Error::InvalidDatanodeStatFormat { source, .. }
             | Error::InvalidNodeInfoFormat { source, .. } => source.status_code(),
-            Error::InvalidateTableCache { source, .. } => source.status_code(),
             Error::SubmitProcedure { source, .. }
             | Error::WaitProcedure { source, .. }
             | Error::QueryProcedure { source, .. } => source.status_code(),
@@ -1315,9 +1142,6 @@ impl ErrorExt for Error {
             Error::StartProcedureManager { source, .. }
             | Error::StopProcedureManager { source, .. } => source.status_code(),
 
-            Error::ListCatalogs { source, .. }
-            | Error::ListSchemas { source, .. }
-            | Error::ListTables { source, .. } => source.status_code(),
             Error::StartTelemetryTask { source, .. } => source.status_code(),
 
             Error::NextSequence { source, .. }
@@ -1358,18 +1182,9 @@ impl ErrorExt for Error {
             Error::NoEnoughAvailableNode { .. } => StatusCode::RuntimeResourcesExhausted,
 
             #[cfg(feature = "pg_kvbackend")]
-            Error::CreatePostgresPool { .. }
-            | Error::GetPostgresClient { .. }
-            | Error::GetPostgresConnection { .. }
-            | Error::PostgresExecution { .. } => StatusCode::Internal,
+            Error::CreatePostgresPool { .. } => StatusCode::Internal,
             #[cfg(feature = "mysql_kvbackend")]
-            Error::MySqlExecution { .. }
-            | Error::CreateMySqlPool { .. }
-            | Error::ParseMySqlUrl { .. }
-            | Error::DecodeSqlValue { .. }
-            | Error::AcquireMySqlClient { .. } => StatusCode::Internal,
-            #[cfg(any(feature = "pg_kvbackend", feature = "mysql_kvbackend"))]
-            Error::SqlExecutionTimeout { .. } => StatusCode::Internal,
+            Error::CreateMySqlPool { .. } | Error::ParseMySqlUrl { .. } => StatusCode::Internal,
         }
     }
 
@@ -1385,30 +1200,16 @@ impl ErrorExt for Error {
             | Error::MailboxTimeout { .. }
             | Error::NoEnoughAvailableNode { .. }
             | Error::NoLeader { .. }
-            | Error::LeaderLeaseExpired { .. }
-            | Error::LeaderLeaseChanged { .. }
             | Error::PeerUnavailable { .. } => RetryHint::Retryable,
 
-            Error::ConnectEtcd { error, .. } | Error::EtcdFailed { error, .. } => {
+            Error::ConnectEtcd { error, .. } => {
                 common_meta::error::retry_hint_from_etcd_error(error)
             }
 
-            #[cfg(feature = "pg_kvbackend")]
-            Error::PostgresExecution { error, .. } => {
-                common_meta::error::retry_hint_from_postgres_error(error)
-            }
-            #[cfg(feature = "pg_kvbackend")]
-            Error::GetPostgresClient { error, .. } => {
-                common_meta::error::retry_hint_from_postgres_pool_error(error)
-            }
             #[cfg(feature = "mysql_kvbackend")]
-            Error::MySqlExecution { error, .. }
-            | Error::CreateMySqlPool { error, .. }
-            | Error::AcquireMySqlClient { error, .. } => {
+            Error::CreateMySqlPool { error, .. } => {
                 common_meta::error::retry_hint_from_sqlx_error(error)
             }
-            #[cfg(any(feature = "pg_kvbackend", feature = "mysql_kvbackend"))]
-            Error::SqlExecutionTimeout { .. } => RetryHint::Retryable,
 
             Error::ListActiveFrontends { source, .. }
             | Error::ListActiveDatanodes { source, .. }
@@ -1421,7 +1222,6 @@ impl ErrorExt for Error {
             | Error::PeekSequence { source, .. }
             | Error::SubmitDdlTask { source, .. }
             | Error::SubmitReconcileProcedure { source, .. }
-            | Error::InvalidateTableCache { source, .. }
             | Error::ConvertProtoData { source, .. }
             | Error::TableMetadataManager { source, .. }
             | Error::RuntimeSwitchManager { source, .. }
@@ -1443,11 +1243,9 @@ impl ErrorExt for Error {
             | Error::AllocateWalOptions { source, .. }
             | Error::RepartitionGcRequirement { source, .. } => source.retry_hint(),
 
-            Error::Other { source, .. }
-            | Error::ListCatalogs { source, .. }
-            | Error::ListSchemas { source, .. }
-            | Error::ListTables { source, .. }
-            | Error::DowngradeLeader { source, .. } => source.retry_hint(),
+            Error::Other { source, .. } | Error::DowngradeLeader { source, .. } => {
+                source.retry_hint()
+            }
 
             Error::SubmitProcedure { source, .. }
             | Error::WaitProcedure { source, .. }

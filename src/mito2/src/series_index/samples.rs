@@ -17,33 +17,33 @@
 pub(crate) mod bulk;
 mod codec;
 mod histogram;
+mod ipc_pages;
 mod key_pages;
 mod metadata;
 #[cfg(test)]
 pub(crate) use histogram::tests::{TestHistogram, histogram_array};
+pub(crate) use metadata::{Group, Page, PageReference};
 pub(crate) mod reader;
 #[cfg(test)]
 mod tests;
-mod writer;
+pub(crate) mod writer;
 
+use bytes::Bytes;
 use std::collections::HashSet;
 use std::sync::Arc;
 
 use common_query::native_histogram::{is_native_histogram_value_type, native_histogram_value_type};
 use datatypes::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use datatypes::data_type::DataType as _;
-use object_store::ObjectStore;
 use serde::{Deserialize, Serialize};
-use store_api::metadata::RegionMetadataRef;
 use store_api::storage::FileId;
 
 use crate::error::Result;
 use crate::series_index::artifact::ArtifactFormat;
 use crate::series_index::columnar::{invalid, require, unsupported};
-use crate::series_index::format::FormatWriter;
 use crate::series_index::identity::IdentityEncoding;
 use crate::series_index::{MetricSeriesId, TABLE_ID_COLUMN, TSID_COLUMN};
-use crate::sst::location;
+use crate::sst::file::NarthexSamplePartMeta;
 
 /// Reject unsupported narthex schemas before accepting mutations that cannot flush.
 pub(crate) fn validate_narthex_metadata(
@@ -118,7 +118,6 @@ pub(crate) fn check_histogram_batch(
         .try_for_each(histogram::check_array_sample_sizes)
 }
 
-const VERSION: u32 = 1;
 const MANIFEST_LIMIT: usize = 64 * 1024 * 1024;
 const MAX_ROWS: usize = 8192;
 const MAX_FIELDS: usize = 1024;
@@ -131,6 +130,7 @@ const PRIMARY_KEY: &str = store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
 /// Internal packing knobs; the backend is disabled unless selected explicitly.
 #[derive(Debug, Clone)]
 pub(crate) struct ColumnarSamplesFormat {
+    pub(crate) ipc_pages: bool,
     pub(crate) block_rows: usize,
     pub(crate) part_bytes: u64,
     pub(crate) metadata_bytes: usize,
@@ -140,6 +140,7 @@ pub(crate) struct ColumnarSamplesFormat {
 impl Default for ColumnarSamplesFormat {
     fn default() -> Self {
         Self {
+            ipc_pages: false,
             block_rows: MAX_ROWS,
             part_bytes: 512 * 1024 * 1024,
             metadata_bytes: 4 * 1024 * 1024,
@@ -148,33 +149,14 @@ impl Default for ColumnarSamplesFormat {
         }
     }
 }
-impl ColumnarSamplesFormat {
-    pub(crate) fn writer(
-        &self,
-        metadata: RegionMetadataRef,
-        store: ObjectStore,
-        prefix: &str,
-        source_file_id: FileId,
-        generation: FileId,
-    ) -> Result<Box<dyn FormatWriter>> {
-        Ok(Box::new(writer::SamplesWriter::new(
-            self.clone(),
-            metadata,
-            store,
-            prefix,
-            source_file_id,
-            generation,
-        )?))
-    }
-}
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct TimestampColumn {
     column_id: u32,
     name: String,
     unit: TimestampUnit,
 }
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum TimestampUnit {
     Second,
@@ -200,7 +182,7 @@ impl TimestampUnit {
         }
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct ValueColumn {
     column_id: u32,
     name: String,
@@ -256,8 +238,6 @@ impl ValueColumn {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Part {
     part_id: u32,
-    directory_bytes: u64,
-    file_size: u64,
     num_rows: u64,
     num_blocks: u64,
     first: MetricSeriesId,
@@ -266,7 +246,7 @@ struct Part {
     max_timestamp: i64,
 }
 impl Part {
-    fn from_groups(part_id: u32, file_size: u64, groups: &[metadata::Group]) -> Result<Self> {
+    fn from_groups(part_id: u32, groups: &[metadata::Group]) -> Result<Self> {
         let mut bounds = groups
             .first()
             .ok_or_else(|| invalid("empty sample part"))?
@@ -285,8 +265,6 @@ impl Part {
         }
         Ok(Self {
             part_id,
-            file_size,
-            directory_bytes: (groups.len() * metadata::GROUP_BYTES) as u64,
             num_rows: rows,
             num_blocks: blocks,
             first: bounds.first,
@@ -296,26 +274,53 @@ impl Part {
         })
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SamplesLayout {
+    SeriesBlocks,
+    ArrowIpc,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Manifest {
-    /// Resolved from the owning file, not persisted in the codec manifest.
-    #[serde(skip)]
-    prefix: String,
     format: ArtifactFormat,
-    version: u32,
+    layout: SamplesLayout,
     /// Mandatory discriminator; see [`IdentityEncoding`]. Never defaulted on read.
     identity_encoding: IdentityEncoding,
-    region_id: u64,
     source_file_id: FileId,
     generation: FileId,
     timestamp: TimestampColumn,
     fields: Vec<ValueColumn>,
     files: Vec<Part>,
 }
+#[derive(Debug)]
+pub(crate) struct MemorySamplePart {
+    pub(crate) bytes: Bytes,
+    pub(crate) tail_size: u64,
+}
+
+impl From<&MemorySamplePart> for NarthexSamplePartMeta {
+    fn from(part: &MemorySamplePart) -> Self {
+        Self {
+            file_size: part.bytes.len() as u64,
+            tail_size: part.tail_size,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct MemoryArtifact {
+    file_id: FileId,
+    parts: Vec<MemorySamplePart>,
+    /// Decoded keys addressed by the resident block descriptors.
+    keys: Bytes,
+    blocks: Vec<(usize, metadata::Block)>,
+    fields: Vec<ValueColumn>,
+}
+
 impl Manifest {
     fn retained_size(&self) -> usize {
         std::mem::size_of::<Self>()
-            + self.prefix.capacity()
             + self.timestamp.name.capacity()
             + self.files.capacity() * std::mem::size_of::<Part>()
             + self.fields.capacity() * std::mem::size_of::<ValueColumn>()
@@ -326,12 +331,6 @@ impl Manifest {
                 .sum::<usize>()
     }
 
-    fn path(&self) -> String {
-        location::narthex_manifest_path(&self.prefix)
-    }
-    fn part_path(&self, id: u32) -> String {
-        format!("{}part-{id}.samples", self.prefix)
-    }
     fn validate_schema(&self) -> Result<()> {
         require(
             (1..=MAX_FIELDS).contains(&self.fields.len()),

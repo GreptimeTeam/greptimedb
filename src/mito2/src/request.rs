@@ -23,12 +23,14 @@ use api::helper::{
     proto_value_type_match,
 };
 use api::v1::column_def::options_from_column_schema;
+use api::v1::value::ValueData;
 use api::v1::{ColumnDataType, ColumnSchema, OpType, Rows, SemanticType, Value, WriteHint};
 use common_telemetry::info;
-use datatypes::arrow::array::{Array, ArrayRef};
+use datatypes::arrow::array::{Array, ArrayRef, AsArray};
 use datatypes::arrow::datatypes::DataType as ArrowDataType;
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::prelude::DataType;
+use mito_codec::row_converter::sparse::MAX_SPARSE_KEY_BYTES;
 use partition::expr::PartitionExpr;
 use prometheus::HistogramTimer;
 use prost::Message;
@@ -63,6 +65,7 @@ use crate::memtable::MemtableId;
 use crate::memtable::bulk::part::BulkPart;
 use crate::metrics::COMPACTION_ELAPSED_TOTAL;
 use crate::region::MitoRegionRef;
+use crate::region::catchup::TakeoverPrepared;
 use crate::region::options::RegionOptions;
 use crate::sst::file::FileMeta;
 use crate::sst::index::{IndexBuildType, ResultMpscSender};
@@ -183,6 +186,20 @@ impl WriteRequest {
                 reason: "sparse regions require pre-encoded primary keys",
             }
         );
+        if self.primary_key_encoding() == PrimaryKeyEncoding::Sparse
+            && let Some(index) = self.column_index_by_name(PRIMARY_KEY_COLUMN_NAME)
+        {
+            ensure!(
+                !self.rows.rows.iter().any(|row| matches!(
+                    &row.values[index].value_data,
+                    Some(ValueData::BinaryValue(key)) if key.len() > MAX_SPARSE_KEY_BYTES
+                )),
+                InvalidRequestSnafu {
+                    region_id: self.region_id,
+                    reason: oversized_sparse_key_reason(),
+                }
+            );
+        }
         Ok(())
     }
 
@@ -631,6 +648,13 @@ pub fn check_bulk_insert_batch(metadata: &RegionMetadata, batch: &RecordBatch) -
                 ),
             }
         );
+        ensure!(
+            !sparse_key_array_exceeds_limit(primary_key.as_ref()),
+            InvalidRequestSnafu {
+                region_id,
+                reason: oversized_sparse_key_reason(),
+            }
+        );
     }
     let mut needs_fill = false;
     check_request_columns(region_id, metadata, columns, |column| {
@@ -642,6 +666,30 @@ pub fn check_bulk_insert_batch(metadata: &RegionMetadata, batch: &RecordBatch) -
         }
     })?;
     Ok(needs_fill)
+}
+
+fn oversized_sparse_key_reason() -> String {
+    format!("encoded sparse primary key exceeds {MAX_SPARSE_KEY_BYTES} bytes")
+}
+
+/// Checks lengths after the bulk schema has established the Binary key type.
+fn sparse_key_array_exceeds_limit(keys: &dyn Array) -> bool {
+    if let Some(dictionary) = keys.as_any_dictionary_opt() {
+        let values = dictionary.values().as_binary::<i32>();
+        values
+            .iter()
+            .flatten()
+            .any(|key| key.len() > MAX_SPARSE_KEY_BYTES)
+            && dictionary
+                .normalized_keys()
+                .into_iter()
+                .any(|index| values.value_length(index) as usize > MAX_SPARSE_KEY_BYTES)
+    } else {
+        keys.as_binary::<i32>()
+            .iter()
+            .flatten()
+            .any(|key| key.len() > MAX_SPARSE_KEY_BYTES)
+    }
 }
 
 /// Validate proto value schema.
@@ -894,12 +942,13 @@ impl WorkerRequest {
         region_id: RegionId,
         request: RegionCatchupRequest,
         entry_receiver: Option<WalEntryReceiver>,
+        takeover: Option<Result<TakeoverPrepared>>,
     ) -> (WorkerRequest, Receiver<Result<AffectedRows>>) {
         let (sender, receiver) = oneshot::channel();
         let worker_request = WorkerRequest::Ddl(SenderDdlRequest {
             region_id,
             sender: sender.into(),
-            request: DdlRequest::Catchup((request, entry_receiver)),
+            request: DdlRequest::Catchup((request, entry_receiver, takeover)),
         });
         (worker_request, receiver)
     }
@@ -1006,7 +1055,7 @@ impl WorkerRequest {
             RegionRequest::Catchup(v) => WorkerRequest::Ddl(SenderDdlRequest {
                 region_id,
                 sender: sender.into(),
-                request: DdlRequest::Catchup((v, None)),
+                request: DdlRequest::Catchup((v, None, None)),
             }),
             RegionRequest::EnterStaging(v) => WorkerRequest::Ddl(SenderDdlRequest {
                 region_id,
@@ -1145,7 +1194,13 @@ pub(crate) enum DdlRequest {
     Compact(RegionCompactRequest),
     BuildIndex(RegionBuildIndexRequest),
     Truncate(RegionTruncateRequest),
-    Catchup((RegionCatchupRequest, Option<WalEntryReceiver>)),
+    Catchup(
+        (
+            RegionCatchupRequest,
+            Option<WalEntryReceiver>,
+            Option<Result<TakeoverPrepared>>,
+        ),
+    ),
     EnterStaging(EnterStagingRequest),
     ApplyStagingManifest(ApplyStagingManifestRequest),
 }
@@ -1618,6 +1673,8 @@ pub(crate) struct RegionEditResult {
     pub(crate) edit: RegionEdit,
     /// Result from the manifest manager.
     pub(crate) result: std::result::Result<RegionEditOutcome, Arc<Error>>,
+    /// Whether to preload Narthex SST files after applying the edit.
+    pub(crate) preload_sst_cache: bool,
     /// Whether region state need to be set to Writable after handling this request.
     pub(crate) update_region_state: bool,
     /// The region is in staging mode before handling this request.
@@ -1648,6 +1705,11 @@ pub(crate) struct CaughtUpAgain {
     pub(crate) result: Result<MitoRegionRef>,
     /// Whether the catchup promotes the region.
     pub(crate) set_writable: bool,
+    /// The candidate lease id of the catchup, which the promotion records.
+    pub(crate) candidate_lease_id: Option<u64>,
+    /// What the engine prepared for a takeover, which commits only after its version and while
+    /// the latest lease is its candidate's.
+    pub(crate) takeover: Option<TakeoverPrepared>,
     /// Receives the result of the catchup.
     pub(crate) sender: OptionOutputTx,
 }
@@ -1658,9 +1720,10 @@ pub(crate) struct CaughtUpAgain {
 pub(crate) struct HandedOver {
     /// The instance the catchup handed over.
     pub(crate) region: MitoRegionRef,
-    /// The committed edit, None for a region that skips the WAL, whose catchup committed an
-    /// empty one.
-    pub(crate) edit: Option<RegionEdit>,
+    /// The committed handover edit.
+    pub(crate) edit: RegionEdit,
+    /// The candidate lease id of the catchup, which the promotion records.
+    pub(crate) candidate_lease_id: Option<u64>,
     /// Receives the result of the catchup.
     pub(crate) sender: OptionOutputTx,
 }

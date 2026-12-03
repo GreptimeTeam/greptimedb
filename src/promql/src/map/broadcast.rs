@@ -201,17 +201,15 @@ pub fn map_math_with_parameters(
     for (point, index) in time.positions() {
         values.clear();
         for (axis, cursor) in parameter_axes.iter().zip(&mut parameter_cursors) {
-            let value = axis.row_of(point).and_then(|row| {
-                float_sample(cursor.at(row).expect("parameter rows only increase"))
-            });
+            let value = axis
+                .row_of(point)
+                .and_then(|row| float_sample(cursor.at(row)));
             values.extend(value);
         }
         let op = (values.len() == parameters.len()).then(|| function.at(&values));
         row.clear();
         for cursor in &mut field_cursors {
-            let sample = cursor
-                .at(index)
-                .expect("the axis and the fields are aligned");
+            let sample = cursor.at(index);
             row.push(match (op, sample) {
                 (Some(op), SampleRef::Float(value)) => op.calculate(value),
                 _ => None,
@@ -263,17 +261,10 @@ fn map_grid_scalar(
     let mut dropped_histogram = false;
     for pair in vector_time.intersect_runs(scalar_time) {
         for offset in 0..pair.len {
-            let scalar = float_sample(
-                scalar_samples
-                    .at(pair.other_row + offset)
-                    .expect("the shared run lies inside the scalar axis"),
-            );
+            let scalar = float_sample(scalar_samples.at(pair.other_row + offset));
             row.clear();
             for field in &mut field_samples {
-                let sample = match field
-                    .at(pair.row + offset)
-                    .expect("the shared run lies inside the vector axis")
-                {
+                let sample = match field.at(pair.row + offset) {
                     SampleRef::Float(value) => Some(value),
                     SampleRef::Missing => None,
                     SampleRef::Histogram(_) => {
