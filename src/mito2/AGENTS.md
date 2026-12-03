@@ -192,7 +192,8 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
 - A catchup with `set_writable` and the source's last entry, of a region whose manifest is
   published conditionally and that does not await the Leader lease of a promotion by a catchup
   with the same candidate lease id (`AwaitedPromotion` from `begin_catchup`), hands the region over
-  without replaying: see `hand_over` and `HANDOVER_SEQUENCE_GAP` in `region/catchup.rs`. It
+  without replaying (a metadata-path region excepted, below): see `hand_over` and
+  `HANDOVER_SEQUENCE_GAP` in `region/catchup.rs`. It
   refuses an awaiting region that is still a leader after `begin_catchup`, or an instance whose
   tail replay has not reported its end. A Follower with rows that passes the checks in
   `handle_catchup_request` is reopened without them only when the latest manifest's
@@ -206,7 +207,12 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   A takeover (no reported entry) is prepared by `prepare_takeovers` in `engine.rs` (manifest
   version, one heartbeat request, one WAL listing per source, even after ALTER enables skip_wal)
   and waits for its candidate lease (`GrantedLeases::wait_for_candidate_lease`) before it
-  commits after that version.
+  commits after that version. A region at a `PathType::Metadata` path (a metric engine's metadata
+  region) records no tail: its handover or takeover replays the source's range into SSTs first
+  and commits them with its floor (`MitoRegion::replays_source_before_writable`,
+  `TailReplayTask::replay_for_catchup`); stopping the region cancels the replay. A takeover with a
+  range to replay lists the source's WAL prefix once more in that replay, before the upgrade
+  replies; at most `MAX_CONCURRENT_CATCHUP_REPLAYS` (`tail_replay.rs`) run at a time.
 - A downgrade's flush (`RegionFlushReason::Downgrading`) of a region whose manifest is published
   conditionally writes nothing unless the memtable may hold rows written without the WAL
   (`MitoRegion::downgrade_needs_flush`); the next leader recovers the logged rows from a tail of

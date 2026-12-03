@@ -556,6 +556,19 @@ pub enum Error {
         source: BoxedError,
     },
 
+    #[snafu(display(
+        "Failed to replay the WAL of node {} for the catchup of region {}",
+        node_id,
+        region_id
+    ))]
+    ReplayNodeWal {
+        region_id: RegionId,
+        node_id: u64,
+        source: Arc<Error>,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Failed to list the WAL of node {} for region {}", node_id, region_id))]
     ListNodeWal {
         region_id: RegionId,
@@ -1743,6 +1756,7 @@ impl ErrorExt for Error {
             | ResolveWalProvider { source, .. }
             | CheckWalHistory { source, .. }
             | HandoffWal { source, .. } => source.status_code(),
+            ReplayNodeWal { source, .. } => source.status_code(),
             CompressObject { .. }
             | DecompressObject { .. }
             | SerdeJson { .. }
@@ -1969,6 +1983,7 @@ impl ErrorExt for Error {
             | RegionStopped { .. }
             | RegionBusy { .. }
             | RegionPendingTails { .. }
+            | ReplayNodeWal { .. }
             | EndStaging { .. }
             | EndStagingPending { .. }
             | ManualCompactionAlreadyRunning { .. }

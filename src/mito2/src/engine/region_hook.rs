@@ -62,7 +62,7 @@
 //! | Enter staging                | ❌ (no SST files)       | ❌ (in memory)        |
 //! | Operations during staging    | N/A                    | ❌ (in memory)        |
 //! | Async index build            | ❌ (index files only)   | ✅ Yes                |
-//! | Writable catchup ³           | ❌ (no SST files)       | ✅ Yes                |
+//! | Writable catchup ³           | ❌ (no SST files) ⁴     | ✅ Yes                |
 //!
 //! ¹ Remote compaction runs on a dedicated compactor node via `CompactionRegionOpener::open()`;
 //!   pass plugins via `OpenCompactionRegionRequest` to enable hooks there. `sst_infos` is
@@ -77,6 +77,9 @@
 //!   records this node's handoff floor. If the source bound exceeds its replay start, it also records the
 //!   region's pending tails with the source's new tail appended, and the raised committed
 //!   sequence.
+//! ⁴ Except the handover or takeover of a region at a metadata path (a metric engine's metadata
+//!   region): it replays the source's entries into SSTs, fires `on_sst_files_written` for them,
+//!   and its edit adds them instead of appending a tail.
 //!
 //! The following paths do **not** trigger any hook:
 //! - Follower region sync, and a catchup that does not make the region writable (manifest
@@ -308,8 +311,9 @@ pub struct VerifiedSstFileInfo<'a> {
 pub trait RegionHook: Send + Sync + Debug {
     /// Called after SST **data files** are physically written, before manifest commit.
     ///
-    /// This fires only when mito2 itself writes SST files (flush, compaction and the replay
-    /// of pending WAL tails).
+    /// This fires only when mito2 itself writes SST files (flush, compaction, the replay
+    /// of pending WAL tails, and the replay of a source's WAL in the catchup of a region at a
+    /// metadata path).
     /// It does **not** fire when SST files are pre-written externally (bulk ingestion,
     /// copy region) or when only index files are written (async index build).
     ///

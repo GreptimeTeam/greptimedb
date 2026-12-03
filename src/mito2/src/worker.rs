@@ -177,6 +177,9 @@ pub(crate) struct WorkerGroup {
     intermediate_manager: IntermediateManager,
     /// Schema metadata manager.
     schema_metadata_manager: SchemaMetadataManagerRef,
+    /// Limits of the tail replays the workers run.
+    #[cfg(test)]
+    tail_replay_limits: TailReplayLimits,
 }
 
 impl WorkerGroup {
@@ -321,6 +324,8 @@ impl WorkerGroup {
             gc_limiter,
             node_lease,
             granted_leases,
+            #[cfg(test)]
+            tail_replay_limits,
             object_store_manager,
             puffin_manager_factory,
             intermediate_manager,
@@ -432,6 +437,12 @@ impl WorkerGroup {
     /// Returns the latest lease each region of this group received.
     pub(crate) fn granted_leases(&self) -> &GrantedLeases {
         &self.granted_leases
+    }
+
+    /// Returns the limits of the tail replays the workers run.
+    #[cfg(test)]
+    pub(crate) fn tail_replay_limits(&self) -> &TailReplayLimits {
+        &self.tail_replay_limits
     }
 
     /// Tells the worker of `region` that a lease ended its wait for its Leader lease, without
@@ -626,6 +637,8 @@ impl WorkerGroup {
             gc_limiter,
             node_lease,
             granted_leases,
+            #[cfg(test)]
+            tail_replay_limits,
             object_store_manager,
             puffin_manager_factory,
             intermediate_manager,
@@ -2166,6 +2179,14 @@ impl WorkerListener {
         #[cfg(any(test, feature = "test"))]
         if let Some(listener) = &self.listener {
             listener.on_tail_lease_check(_region_id);
+        }
+    }
+
+    /// A replay waits for a permit.
+    pub(crate) fn on_replay_permit_wait(&self, _region_id: RegionId) {
+        #[cfg(any(test, feature = "test"))]
+        if let Some(listener) = &self.listener {
+            listener.on_replay_permit_wait(_region_id);
         }
     }
 
