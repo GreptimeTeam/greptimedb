@@ -186,13 +186,14 @@ impl<'a> SplitReadRowHelper<'a> {
             column.datatype,
             column.datatype_extension.clone(),
         )
+        .and_then(ConcreteDataType::try_from)
         .map_err(|err| {
             error::InvalidPartitionInputSnafu {
                 reason: err.to_string(),
             }
             .build()
         })?;
-        let mut builder = ConcreteDataType::from(data_type).create_mutable_vector(self.rows.len());
+        let mut builder = data_type.create_mutable_vector(self.rows.len());
         for row in &self.rows {
             let value =
                 row.values

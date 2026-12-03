@@ -126,7 +126,7 @@ pub(crate) fn rows_to_aligned_record_batch(
 
     for (src_idx, col) in rows.schema.iter().enumerate() {
         let wrapper = ColumnDataTypeWrapper::try_new(col.datatype, col.datatype_extension.clone())?;
-        let src_arrow_type = ConcreteDataType::from(wrapper).as_arrow_type();
+        let src_arrow_type = ConcreteDataType::try_from(wrapper)?.as_arrow_type();
 
         match &src_arrow_type {
             ArrowDataType::Float64 => {
@@ -195,7 +195,7 @@ pub(crate) fn identify_missing_columns_from_proto(
     let mut missing = Vec::new();
     for col in rows_schema {
         let wrapper = ColumnDataTypeWrapper::try_new(col.datatype, col.datatype_extension.clone())?;
-        let arrow_type = ConcreteDataType::from(wrapper).as_arrow_type();
+        let arrow_type = ConcreteDataType::try_from(wrapper)?.as_arrow_type();
         if matches!(arrow_type, ArrowDataType::Utf8)
             && !target_tags.contains(&col.column_name)
             && target_schema.column_with_name(&col.column_name).is_none()

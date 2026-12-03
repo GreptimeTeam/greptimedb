@@ -24,7 +24,8 @@ use datatypes::json::value::{JsonNumber, JsonValue, JsonValueRef, JsonVariant, J
 use datatypes::prelude::{ConcreteDataType, ValueRef};
 use datatypes::types::json_type::JsonNativeType;
 use datatypes::types::{
-    IntervalType, JsonFormat, JsonType, StructField, StructType, TimeType, TimestampType,
+    Decimal128Type, IntervalType, JsonFormat, JsonType, StructField, StructType, TimeType,
+    TimestampType,
 };
 use datatypes::value::{ListValueRef, OrderedF32, OrderedF64, StructValueRef, Value};
 use datatypes::vectors::VectorRef;
@@ -109,9 +110,11 @@ pub fn timestamp_datatype(unit: TimeUnit) -> ColumnDataType {
     }
 }
 
-impl From<ColumnDataTypeWrapper> for ConcreteDataType {
-    fn from(datatype_wrapper: ColumnDataTypeWrapper) -> Self {
-        match datatype_wrapper.datatype {
+impl TryFrom<ColumnDataTypeWrapper> for ConcreteDataType {
+    type Error = error::Error;
+
+    fn try_from(datatype_wrapper: ColumnDataTypeWrapper) -> Result<Self> {
+        Ok(match datatype_wrapper.datatype {
             ColumnDataType::Boolean => ConcreteDataType::boolean_datatype(),
             ColumnDataType::Int8 => ConcreteDataType::int8_datatype(),
             ColumnDataType::Int16 => ConcreteDataType::int16_datatype(),
@@ -150,9 +153,8 @@ impl From<ColumnDataTypeWrapper> for ConcreteDataType {
                             datatype: type_ext.datatype(),
                             datatype_ext: type_ext.datatype_extension.clone().map(|d| *d),
                         };
-                        ConcreteDataType::json2(JsonNativeType::from(&ConcreteDataType::from(
-                            inner_type,
-                        )))
+                        let inner_type = ConcreteDataType::try_from(inner_type)?;
+                        ConcreteDataType::json2(JsonNativeType::from(&inner_type))
                     }
                     None => ConcreteDataType::Json(JsonType::null()),
                     _ => {
@@ -189,7 +191,13 @@ impl From<ColumnDataTypeWrapper> for ConcreteDataType {
                     .as_ref()
                     .and_then(|datatype_ext| datatype_ext.type_ext.as_ref())
                 {
-                    ConcreteDataType::decimal128_datatype(d.precision as u8, d.scale as i8)
+                    let decimal = Decimal128Type::try_new(d.precision, d.scale).context(
+                        error::InvalidDecimalTypeSnafu {
+                            precision: d.precision,
+                            scale: d.scale,
+                        },
+                    )?;
+                    ConcreteDataType::Decimal128(decimal)
                 } else {
                     ConcreteDataType::decimal128_default_datatype()
                 }
@@ -215,7 +223,8 @@ impl From<ColumnDataTypeWrapper> for ConcreteDataType {
                         datatype: d.datatype(),
                         datatype_ext: d.datatype_extension.clone().map(|d| *d),
                     };
-                    ConcreteDataType::list_datatype(Arc::new(item_type.into()))
+                    let item_type = ConcreteDataType::try_from(item_type)?;
+                    ConcreteDataType::list_datatype(Arc::new(item_type))
                 } else {
                     // invalid state: type extension not found
                     ConcreteDataType::null_datatype()
@@ -235,9 +244,10 @@ impl From<ColumnDataTypeWrapper> for ConcreteDataType {
                                 datatype: f.datatype(),
                                 datatype_ext: f.datatype_extension.clone(),
                             };
-                            StructField::new(f.name.clone(), field_type.into(), true)
+                            let field_type = ConcreteDataType::try_from(field_type)?;
+                            Ok(StructField::new(f.name.clone(), field_type, true))
                         })
-                        .collect::<Vec<_>>();
+                        .collect::<Result<Vec<_>>>()?;
                     ConcreteDataType::struct_datatype(StructType::new(Arc::new(fields)))
                 } else {
                     // invalid state: type extension not found
@@ -258,13 +268,16 @@ impl From<ColumnDataTypeWrapper> for ConcreteDataType {
                         datatype: d.value_datatype(),
                         datatype_ext: d.value_datatype_extension.clone().map(|ext| *ext),
                     };
-                    ConcreteDataType::dictionary_datatype(key_type.into(), value_type.into())
+                    ConcreteDataType::dictionary_datatype(
+                        ConcreteDataType::try_from(key_type)?,
+                        ConcreteDataType::try_from(value_type)?,
+                    )
                 } else {
                     // invalid state: type extension not found
                     ConcreteDataType::null_datatype()
                 }
             }
-        }
+        })
     }
 }
 
@@ -761,6 +774,12 @@ pub fn convert_to_pb_decimal128(v: Decimal128) -> v1::Decimal128 {
     v1::Decimal128 { hi, lo }
 }
 
+/// Converts a gRPC value into a [`ValueRef`] of the column type described by `datatype_ext`.
+///
+/// # Panics
+/// Panics if a list or struct value has no matching type extension, or if its nested type
+/// cannot be converted into a [`ConcreteDataType`]. Callers must convert the column type
+/// with [`ConcreteDataType::try_from`] before decoding its values.
 pub fn pb_value_to_value_ref<'a>(
     value: &'a v1::Value,
     datatype_ext: Option<&'a ColumnDataTypeExtension>,
@@ -841,13 +860,14 @@ pub fn pb_value_to_value_ref<'a>(
                     }
                 })
                 .expect("list must contain datatype ext");
-            let item_type = ConcreteDataType::from(ColumnDataTypeWrapper::new(
+            let item_type = ConcreteDataType::try_from(ColumnDataTypeWrapper::new(
                 list_datatype_ext.datatype(),
                 list_datatype_ext
                     .datatype_extension
                     .as_ref()
                     .map(|ext| *ext.clone()),
-            ));
+            ))
+            .expect("list item type must be validated with the column type");
             let items = list
                 .items
                 .iter()
@@ -879,10 +899,11 @@ pub fn pb_value_to_value_ref<'a>(
                 .fields
                 .iter()
                 .map(|field| {
-                    let field_type = ConcreteDataType::from(ColumnDataTypeWrapper::new(
+                    let field_type = ConcreteDataType::try_from(ColumnDataTypeWrapper::new(
                         field.datatype(),
                         field.datatype_extension.clone(),
-                    ));
+                    ))
+                    .expect("struct field type must be validated with the column type");
                     let field_name = field.name.clone();
                     StructField::new(field_name, field_type, true)
                 })
@@ -921,11 +942,8 @@ pub fn is_column_type_value_eq(
     expect_type: &ConcreteDataType,
 ) -> bool {
     ColumnDataTypeWrapper::try_new(type_value, type_extension)
-        .map(|wrapper| {
-            let datatype = ConcreteDataType::from(wrapper);
-            expect_type == &datatype
-        })
-        .unwrap_or(false)
+        .and_then(ConcreteDataType::try_from)
+        .is_ok_and(|datatype| expect_type == &datatype)
 }
 
 pub fn encode_json_value(value: JsonValue) -> v1::JsonValue {
@@ -1362,11 +1380,15 @@ mod tests {
                 }),
             )
         );
-        assert_eq!(ConcreteDataType::from(wrapper), datatype);
+        assert_eq!(ConcreteDataType::try_from(wrapper).unwrap(), datatype);
 
         for extension in [None, Some(ColumnDataTypeExtension::default())] {
             assert_eq!(
-                ConcreteDataType::from(ColumnDataTypeWrapper::new(ColumnDataType::Json, extension)),
+                ConcreteDataType::try_from(ColumnDataTypeWrapper::new(
+                    ColumnDataType::Json,
+                    extension
+                ))
+                .unwrap(),
                 datatype
             );
         }
@@ -1417,95 +1439,119 @@ mod tests {
     fn test_concrete_datatype_from_column_datatype() {
         assert_eq!(
             ConcreteDataType::boolean_datatype(),
-            ColumnDataTypeWrapper::boolean_datatype().into()
+            ColumnDataTypeWrapper::boolean_datatype()
+                .try_into()
+                .unwrap()
         );
         assert_eq!(
             ConcreteDataType::int8_datatype(),
-            ColumnDataTypeWrapper::int8_datatype().into()
+            ColumnDataTypeWrapper::int8_datatype().try_into().unwrap()
         );
         assert_eq!(
             ConcreteDataType::int16_datatype(),
-            ColumnDataTypeWrapper::int16_datatype().into()
+            ColumnDataTypeWrapper::int16_datatype().try_into().unwrap()
         );
         assert_eq!(
             ConcreteDataType::int32_datatype(),
-            ColumnDataTypeWrapper::int32_datatype().into()
+            ColumnDataTypeWrapper::int32_datatype().try_into().unwrap()
         );
         assert_eq!(
             ConcreteDataType::int64_datatype(),
-            ColumnDataTypeWrapper::int64_datatype().into()
+            ColumnDataTypeWrapper::int64_datatype().try_into().unwrap()
         );
         assert_eq!(
             ConcreteDataType::uint8_datatype(),
-            ColumnDataTypeWrapper::uint8_datatype().into()
+            ColumnDataTypeWrapper::uint8_datatype().try_into().unwrap()
         );
         assert_eq!(
             ConcreteDataType::uint16_datatype(),
-            ColumnDataTypeWrapper::uint16_datatype().into()
+            ColumnDataTypeWrapper::uint16_datatype().try_into().unwrap()
         );
         assert_eq!(
             ConcreteDataType::uint32_datatype(),
-            ColumnDataTypeWrapper::uint32_datatype().into()
+            ColumnDataTypeWrapper::uint32_datatype().try_into().unwrap()
         );
         assert_eq!(
             ConcreteDataType::uint64_datatype(),
-            ColumnDataTypeWrapper::uint64_datatype().into()
+            ColumnDataTypeWrapper::uint64_datatype().try_into().unwrap()
         );
         assert_eq!(
             ConcreteDataType::float32_datatype(),
-            ColumnDataTypeWrapper::float32_datatype().into()
+            ColumnDataTypeWrapper::float32_datatype()
+                .try_into()
+                .unwrap()
         );
         assert_eq!(
             ConcreteDataType::float64_datatype(),
-            ColumnDataTypeWrapper::float64_datatype().into()
+            ColumnDataTypeWrapper::float64_datatype()
+                .try_into()
+                .unwrap()
         );
         assert_eq!(
             ConcreteDataType::binary_datatype(),
-            ColumnDataTypeWrapper::binary_datatype().into()
+            ColumnDataTypeWrapper::binary_datatype().try_into().unwrap()
         );
         assert_eq!(
             ConcreteDataType::string_datatype(),
-            ColumnDataTypeWrapper::string_datatype().into()
+            ColumnDataTypeWrapper::string_datatype().try_into().unwrap()
         );
         assert_eq!(
             ConcreteDataType::date_datatype(),
-            ColumnDataTypeWrapper::date_datatype().into()
+            ColumnDataTypeWrapper::date_datatype().try_into().unwrap()
         );
         assert_eq!(
             ConcreteDataType::timestamp_microsecond_datatype(),
-            ColumnDataTypeWrapper::datetime_datatype().into()
+            ColumnDataTypeWrapper::datetime_datatype()
+                .try_into()
+                .unwrap()
         );
         assert_eq!(
             ConcreteDataType::timestamp_millisecond_datatype(),
-            ColumnDataTypeWrapper::timestamp_millisecond_datatype().into()
+            ColumnDataTypeWrapper::timestamp_millisecond_datatype()
+                .try_into()
+                .unwrap()
         );
         assert_eq!(
             ConcreteDataType::time_datatype(TimeUnit::Millisecond),
-            ColumnDataTypeWrapper::time_millisecond_datatype().into()
+            ColumnDataTypeWrapper::time_millisecond_datatype()
+                .try_into()
+                .unwrap()
         );
         assert_eq!(
             ConcreteDataType::interval_datatype(IntervalUnit::DayTime),
-            ColumnDataTypeWrapper::interval_day_time_datatype().into()
+            ColumnDataTypeWrapper::interval_day_time_datatype()
+                .try_into()
+                .unwrap()
         );
         assert_eq!(
             ConcreteDataType::interval_datatype(IntervalUnit::YearMonth),
-            ColumnDataTypeWrapper::interval_year_month_datatype().into()
+            ColumnDataTypeWrapper::interval_year_month_datatype()
+                .try_into()
+                .unwrap()
         );
         assert_eq!(
             ConcreteDataType::interval_datatype(IntervalUnit::MonthDayNano),
-            ColumnDataTypeWrapper::interval_month_day_nano_datatype().into()
+            ColumnDataTypeWrapper::interval_month_day_nano_datatype()
+                .try_into()
+                .unwrap()
         );
         assert_eq!(
             ConcreteDataType::decimal128_datatype(10, 2),
-            ColumnDataTypeWrapper::decimal128_datatype(10, 2).into()
+            ColumnDataTypeWrapper::decimal128_datatype(10, 2)
+                .try_into()
+                .unwrap()
         );
         assert_eq!(
             ConcreteDataType::vector_datatype(3),
-            ColumnDataTypeWrapper::vector_datatype(3).into()
+            ColumnDataTypeWrapper::vector_datatype(3)
+                .try_into()
+                .unwrap()
         );
         assert_eq!(
             ConcreteDataType::list_datatype(Arc::new(ConcreteDataType::string_datatype())),
-            ColumnDataTypeWrapper::list_datatype(ColumnDataTypeWrapper::string_datatype()).into()
+            ColumnDataTypeWrapper::list_datatype(ColumnDataTypeWrapper::string_datatype())
+                .try_into()
+                .unwrap()
         );
         assert_eq!(
             ConcreteDataType::dictionary_datatype(
@@ -1516,7 +1562,8 @@ mod tests {
                 ColumnDataTypeWrapper::int32_datatype(),
                 ColumnDataTypeWrapper::string_datatype()
             )
-            .into()
+            .try_into()
+            .unwrap()
         );
         let struct_type = StructType::new(Arc::new(vec![
             StructField::new("id".to_string(), ConcreteDataType::int64_datatype(), true),
@@ -1543,7 +1590,8 @@ mod tests {
                     ColumnDataTypeWrapper::string_datatype()
                 )
             ])
-            .into()
+            .try_into()
+            .unwrap()
         );
         assert_eq!(
             ConcreteDataType::json2(JsonNativeType::Object(JsonObjectType::from([
@@ -1594,7 +1642,8 @@ mod tests {
                     })))
                 })
             )
-            .into()
+            .try_into()
+            .unwrap()
         )
     }
 

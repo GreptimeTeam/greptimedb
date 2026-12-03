@@ -75,10 +75,11 @@ fn validate_row_input_columns<'a>(
             })?;
         let data_type =
             ColumnDataTypeWrapper::try_new(source.datatype, source.datatype_extension.clone())
+                .and_then(ConcreteDataType::try_from)
                 .map_err(BoxedError::new)
                 .context(error::ExternalSnafu)?;
         ensure!(
-            ConcreteDataType::from(data_type) == target.data_type,
+            data_type == target.data_type,
             error::InvalidInsertRequestSnafu {
                 reason: format!("Input datatype differs for column {}", source.column_name),
             }
@@ -995,7 +996,8 @@ mod tests {
                 ValueData::TimestampNanosecondValue(42),
             ),
         ] {
-            let target_type = ConcreteDataType::from(ColumnDataTypeWrapper::new(datatype, None));
+            let target_type =
+                ConcreteDataType::try_from(ColumnDataTypeWrapper::new(datatype, None)).unwrap();
             let schema = Schema::new(vec![
                 ColumnSchema::new("ts", target_type, false).with_time_index(true),
             ]);
@@ -1218,7 +1220,11 @@ mod tests {
         ];
         for (datatype, valid) in types {
             let (kind, extension) = datatype.to_parts();
-            let schema = Schema::new(vec![ColumnSchema::new("nested", datatype.into(), true)]);
+            let schema = Schema::new(vec![ColumnSchema::new(
+                "nested",
+                datatype.try_into().unwrap(),
+                true,
+            )]);
             let mut column = source("nested", kind);
             column.datatype_extension = extension;
             let mut rows = Rows {

@@ -67,10 +67,9 @@ fn json_settings_from_proto(settings: api::v1::JsonSettings) -> Result<JsonSetti
         .type_hints
         .into_iter()
         .map(|hint| {
-            let data_type = ConcreteDataType::from(
-                ColumnDataTypeWrapper::try_new(hint.data_type, hint.datatype_extension)
-                    .context(error::ColumnDataTypeSnafu)?,
-            );
+            let data_type = ColumnDataTypeWrapper::try_new(hint.data_type, hint.datatype_extension)
+                .and_then(ConcreteDataType::try_from)
+                .context(error::ColumnDataTypeSnafu)?;
 
             Ok(JsonTypeHint {
                 path: hint.path,
@@ -223,9 +222,11 @@ pub fn alter_expr_to_request(
             let modify_column_type_requests = modify_column_types
                 .into_iter()
                 .map(|cct| {
-                    let target_type =
-                        ColumnDataTypeWrapper::new(cct.target_type(), cct.target_type_extension)
-                            .into();
+                    let target_type = ConcreteDataType::try_from(ColumnDataTypeWrapper::new(
+                        cct.target_type(),
+                        cct.target_type_extension,
+                    ))
+                    .context(error::ColumnDataTypeSnafu)?;
 
                     Ok(ModifyColumnTypeRequest {
                         column_name: cct.column_name,

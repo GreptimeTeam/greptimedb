@@ -315,8 +315,10 @@ pub struct ColumnMetadata {
     json_settings: OnceCell<JsonSettings>,
 }
 
-impl From<ColumnSchema> for ColumnMetadata {
-    fn from(value: ColumnSchema) -> Self {
+impl TryFrom<ColumnSchema> for ColumnMetadata {
+    type Error = api::error::Error;
+
+    fn try_from(value: ColumnSchema) -> std::result::Result<Self, Self::Error> {
         let datatype = value.datatype();
         let semantic_type = value.semantic_type();
         let ColumnSchema {
@@ -329,18 +331,18 @@ impl From<ColumnSchema> for ColumnMetadata {
 
         let column_schema = datatypes::schema::ColumnSchema::new(
             column_name,
-            ColumnDataTypeWrapper::new(datatype, datatype_extension).into(),
+            ConcreteDataType::try_from(ColumnDataTypeWrapper::new(datatype, datatype_extension))?,
             semantic_type != SemanticType::Timestamp,
         );
 
         let metadata = collect_column_options(options.as_ref());
         let column_schema = column_schema.with_metadata(metadata);
 
-        Self {
+        Ok(Self {
             column_schema,
             semantic_type,
             json_settings: OnceCell::new(),
-        }
+        })
     }
 }
 
@@ -403,16 +405,19 @@ impl SchemaInfo {
         }
     }
 
-    pub fn from_schema_list(schema_list: Vec<ColumnSchema>) -> Self {
+    pub fn from_schema_list(schema_list: Vec<ColumnSchema>) -> Result<Self> {
         let mut index = HashMap::new();
         for (i, schema) in schema_list.iter().enumerate() {
             index.insert(schema.column_name.clone(), i);
         }
-        Self {
-            schema: schema_list.into_iter().map(Into::into).collect(),
+        Ok(Self {
+            schema: schema_list
+                .into_iter()
+                .map(ColumnMetadata::try_from)
+                .collect::<std::result::Result<_, _>>()?,
             index,
             tables: HashMap::new(),
-        }
+        })
     }
 
     pub fn set_table(&mut self, table: Option<Arc<Table>>) {
@@ -879,7 +884,8 @@ fn identity_pipeline_inner(
             .map(|ts| ts.get_column_name().to_string())
             .unwrap_or_else(|| greptime_timestamp().to_string()),
         custom_ts
-            .map(|c| ConcreteDataType::from(ColumnDataTypeWrapper::new(c.get_datatype(), None)))
+            .map(|c| ConcreteDataType::try_from(ColumnDataTypeWrapper::new(c.get_datatype(), None)))
+            .transpose()?
             .unwrap_or_else(|| {
                 if pipeline_ctx.channel == Channel::Prometheus {
                     ConcreteDataType::timestamp_millisecond_datatype()

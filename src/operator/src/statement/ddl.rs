@@ -2694,10 +2694,10 @@ fn parse_partitions_for_logical_validation(
                 .find(|c| &c.name == pc)
                 .context(ColumnNotFoundSnafu { msg: pc.clone() })?;
             let column_name = &column.name;
-            let data_type = ConcreteDataType::from(
+            let data_type =
                 ColumnDataTypeWrapper::try_new(column.data_type, column.datatype_extension.clone())
-                    .context(ColumnDataTypeSnafu)?,
-            );
+                    .and_then(ConcreteDataType::try_from)
+                    .context(ColumnDataTypeSnafu)?;
             Ok((column_name, data_type))
         })
         .collect::<Result<HashMap<_, _>>>()?;
@@ -2980,10 +2980,10 @@ fn find_partition_entries(
                 // unwrap is safe here because we have checked that partition columns are defined
                 .unwrap();
             let column_name = &column.name;
-            let data_type = ConcreteDataType::from(
+            let data_type =
                 ColumnDataTypeWrapper::try_new(column.data_type, column.datatype_extension.clone())
-                    .context(ColumnDataTypeSnafu)?,
-            );
+                    .and_then(ConcreteDataType::try_from)
+                    .context(ColumnDataTypeSnafu)?;
             Ok((column_name, data_type))
         })
         .collect::<Result<HashMap<_, _>>>()?;

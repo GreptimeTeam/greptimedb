@@ -52,7 +52,8 @@ pub fn try_as_column_schema(column_def: &ColumnDef) -> Result<ColumnSchema> {
     let data_type = ColumnDataTypeWrapper::try_new(
         column_def.data_type,
         column_def.datatype_extension.clone(),
-    )?;
+    )?
+    .try_into()?;
 
     let constraint = if column_def.default_constraint.is_empty() {
         None
@@ -94,7 +95,7 @@ pub fn try_as_column_schema(column_def: &ColumnDef) -> Result<ColumnSchema> {
         }
     }
 
-    let schema = ColumnSchema::new(&column_def.name, data_type.into(), column_def.is_nullable)
+    let schema = ColumnSchema::new(&column_def.name, data_type, column_def.is_nullable)
         .with_metadata(metadata);
     schema
         .compression_options()
