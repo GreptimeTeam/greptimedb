@@ -1787,6 +1787,15 @@ pub trait RegionEngine: Send + Sync {
             .map(|role| role != RegionRole::Follower)
     }
 
+    /// Returns whether the region may hold rows that only a flush persists: rows written with
+    /// `skip_wal`, or any row of a region without a WAL. True may be conservative; false means
+    /// exactly that the region holds no such unflushed rows. Whether another node can recover the
+    /// region's logged rows from its WAL, and up to which entry, is a separate condition. The
+    /// default returns false, which suits an engine that keeps no such rows.
+    fn has_skip_wal_writes(&self, _region_id: RegionId) -> bool {
+        false
+    }
+
     fn as_any(&self) -> &dyn Any;
 }
 

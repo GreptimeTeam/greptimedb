@@ -182,72 +182,6 @@ pub fn rewrite_merge_sort_exprs(
     Ok(new_merge_sort)
 }
 
-/// Return all the original columns(at original node) for the given aliased columns at the aliased node
-///
-/// if `original_node` is None, it means original columns are from leaf node
-///
-/// Return value use `BTreeMap` to have deterministic order for choose first alias when multiple alias exist
-#[allow(unused)]
-pub fn original_column_for(
-    aliased_columns: &BTreeSet<Column>,
-    aliased_node: LogicalPlan,
-    original_node: Option<Arc<LogicalPlan>>,
-) -> DfResult<BTreeMap<Column, Column>> {
-    let schema_cols: BTreeSet<Column> = aliased_node.schema().columns().iter().cloned().collect();
-    let cur_aliases: BTreeMap<Column, Column> = aliased_columns
-        .iter()
-        .filter(|c| schema_cols.contains(c))
-        .map(|c| (c.clone(), c.clone()))
-        .collect();
-
-    if cur_aliases.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-
-    original_column_for_inner(cur_aliases, &aliased_node, &original_node)
-}
-
-fn original_column_for_inner(
-    mut cur_aliases: BTreeMap<Column, Column>,
-    node: &LogicalPlan,
-    original_node: &Option<Arc<LogicalPlan>>,
-) -> DfResult<BTreeMap<Column, Column>> {
-    let mut current_node = node;
-
-    loop {
-        // Base case: check if we've reached the target node
-        if let Some(original_node) = original_node
-            && *current_node == **original_node
-        {
-            return Ok(cur_aliases);
-        } else if current_node.inputs().is_empty() {
-            // leaf node reached
-            return Ok(cur_aliases);
-        }
-
-        // Validate node has exactly one child
-        if current_node.inputs().len() != 1 {
-            return Err(datafusion::error::DataFusionError::Internal(format!(
-                "only accept plan with at most one child, found: {}",
-                current_node
-            )));
-        }
-
-        // Get alias layer and update aliases
-        let layer = get_alias_layer_from_node(current_node)?;
-        let mut new_aliases = BTreeMap::new();
-        for (start_alias, cur_alias) in cur_aliases {
-            if let Some(old_column) = layer.get_old_from_new(cur_alias.clone()) {
-                new_aliases.insert(start_alias, old_column);
-            }
-        }
-
-        // Move to child node and continue iteration
-        cur_aliases = new_aliases;
-        current_node = current_node.inputs()[0];
-    }
-}
-
 /// Return all the aliased columns(at aliased node) for the given original columns(at original node)
 ///
 /// if `original_node` is None, it means original columns are from leaf node
@@ -493,23 +427,6 @@ impl AliasLayer {
         }
         res_cols
     }
-
-    pub fn get_old_from_new(&self, new_column: Column) -> Option<Column> {
-        for (old, new_set) in &self.old_to_new {
-            if new_set.iter().any(|n| {
-                if n.name() != new_column.name() {
-                    return false;
-                }
-                match (&n.relation, &new_column.relation) {
-                    (Some(r1), Some(r2)) => r1.resolved_eq(r2),
-                    _ => true,
-                }
-            }) {
-                return Some(old.clone());
-            }
-        }
-        None
-    }
 }
 
 fn get_alias_original_column(alias: &Alias) -> Option<Column> {
@@ -593,32 +510,13 @@ mod tests {
         );
 
         assert_eq!(
-            original_column_for(&[qcol("pk5"), qcol("pk4")].into(), plan.clone(), None).unwrap(),
-            [(qcol("pk5"), qcol("t.pk3")), (qcol("pk4"), qcol("t.pk3"))].into()
-        );
-
-        assert_eq!(
             aliased_columns_for(&[qcol("pk3")].into(), &plan, None).unwrap(),
             [(qcol("pk3"), [qcol("pk5"), qcol("pk4")].into())].into()
-        );
-        assert_eq!(
-            original_column_for(&[qcol("pk1"), qcol("pk2")].into(), child.clone(), None).unwrap(),
-            [(qcol("pk1"), qcol("t.pk3")), (qcol("pk2"), qcol("t.pk3"))].into()
         );
 
         assert_eq!(
             aliased_columns_for(&[qcol("pk3")].into(), &child, None).unwrap(),
             [(qcol("pk3"), [qcol("pk1"), qcol("pk2")].into())].into()
-        );
-
-        assert_eq!(
-            original_column_for(
-                &[qcol("pk4"), qcol("pk5")].into(),
-                plan.clone(),
-                Some(Arc::new(child.clone()))
-            )
-            .unwrap(),
-            [(qcol("pk4"), qcol("pk2")), (qcol("pk5"), qcol("pk1"))].into()
         );
     }
 
@@ -658,28 +556,6 @@ mod tests {
             aliased_columns_for(&[qcol("t.number")].into(), &plan, None).unwrap(),
             [(qcol("t.number"), [qcol("a.number")].into())].into()
         );
-
-        // Test original_column_for from final plan to scan
-        assert_eq!(
-            original_column_for(
-                &[qcol("a.number")].into(),
-                plan.clone(),
-                Some(Arc::new(scan_plan.clone()))
-            )
-            .unwrap(),
-            [(qcol("a.number"), qcol("t.number"))].into()
-        );
-
-        // Test original_column_for from final plan to sort
-        assert_eq!(
-            original_column_for(
-                &[qcol("a.number")].into(),
-                plan.clone(),
-                Some(Arc::new(sort_plan.clone()))
-            )
-            .unwrap(),
-            [(qcol("a.number"), qcol("t.number"))].into()
-        );
     }
 
     #[test]
@@ -709,39 +585,6 @@ mod tests {
 
         let first_proj = plan.inputs()[0].clone();
         let scan_plan = first_proj.inputs()[0].clone();
-
-        // Test original_column_for from final plan to scan
-        assert_eq!(
-            original_column_for(
-                &[qcol("pk1")].into(),
-                plan.clone(),
-                Some(Arc::new(scan_plan.clone()))
-            )
-            .unwrap(),
-            [(qcol("pk1"), qcol("t.pk2"))].into()
-        );
-
-        // Test original_column_for from final plan to first projection
-        assert_eq!(
-            original_column_for(
-                &[qcol("pk1")].into(),
-                plan.clone(),
-                Some(Arc::new(first_proj.clone()))
-            )
-            .unwrap(),
-            [(qcol("pk1"), qcol("pk3"))].into()
-        );
-
-        // Test original_column_for from final plan to leaf
-        assert_eq!(
-            original_column_for(
-                &[qcol("pk1")].into(),
-                plan.clone(),
-                Some(Arc::new(plan.clone()))
-            )
-            .unwrap(),
-            [(qcol("pk1"), qcol("pk1"))].into()
-        );
 
         // Test aliased_columns_for from scan to first projection
         assert_eq!(
@@ -918,21 +761,6 @@ mod tests {
 
         let proj_plan = plan.clone();
         let second_aggr = proj_plan.inputs()[0].clone();
-
-        // Test original_column_for from projection to second aggregate for aggr gen column
-        assert_eq!(
-            original_column_for(
-                &[Column::from_name("min_max_number")].into(),
-                plan.clone(),
-                Some(Arc::new(second_aggr.clone()))
-            )
-            .unwrap(),
-            [(
-                Column::from_name("min_max_number"),
-                Column::from_name("min(max(t.number))")
-            )]
-            .into()
-        );
 
         // Test aliased_columns_for from second aggregate to projection
         assert_eq!(

@@ -57,7 +57,6 @@ fn deserialize_max_copy_in_payload<'de, D: Deserializer<'de>>(
 pub struct PostgresOptions {
     pub enable: bool,
     pub addr: String,
-    pub runtime_size: usize,
     #[serde(default = "Default::default")]
     pub tls: TlsOption,
     /// Server-side keep-alive time.
@@ -85,7 +84,6 @@ impl Default for PostgresOptions {
         Self {
             enable: true,
             addr: "127.0.0.1:4003".to_string(),
-            runtime_size: 2,
             tls: Default::default(),
             keep_alive: std::time::Duration::from_secs(0),
             max_copy_in_payload: default_max_copy_in_payload(),
@@ -101,7 +99,7 @@ mod tests {
     fn test_max_copy_in_payload() {
         let parse = |value: &str| {
             toml::from_str::<PostgresOptions>(&format!(
-                "enable = true\naddr = '127.0.0.1:4003'\nruntime_size = 2\nmax_copy_in_payload = {value}"
+                "enable = true\naddr = '127.0.0.1:4003'\nmax_copy_in_payload = {value}"
             ))
         };
         for value in ["-1", "'-1MiB'", "'0.5B'", "'1e-999B'"] {

@@ -14,10 +14,10 @@
 
 use api::v1::value::ValueData;
 use api::v1::{ColumnDataType, Row, Rows};
-use servers::error::{self, Result as ServerResult};
+use servers::error;
 use servers::otlp::coerce::{
-    coerce_value_data, is_supported_trace_coercion, resolve_new_trace_column_type,
-    trace_value_datatype,
+    TraceCoerceError, coerce_value_data, is_supported_trace_coercion,
+    resolve_new_trace_column_type, trace_value_datatype,
 };
 
 use crate::instance::otlp::trace_semconv::trace_semconv_fixed_type;
@@ -128,24 +128,19 @@ impl PreparedTraceColumnRewrites {
 ///
 /// Existing table schema is authoritative unless the only incompatible case is
 /// widening an existing Int64 column to Float64 for incoming Int64/Float64 data.
+/// Callers attach the table and column context to an unsupported mix.
 pub(super) fn choose_trace_reconcile_decision(
     column_name: &str,
     observed_types: &[ColumnDataType],
     existing_type: Option<ColumnDataType>,
-) -> ServerResult<Option<TraceReconcileDecision>> {
+) -> Result<Option<TraceReconcileDecision>, TraceCoerceError> {
     if let Some(fixed_type) = trace_semconv_fixed_type(column_name) {
         return choose_fixed_trace_reconcile_decision(fixed_type, observed_types, existing_type);
     }
 
     let Some(existing_type) = existing_type else {
         return resolve_new_trace_column_type(observed_types.iter().copied())
-            .map(|target_type| target_type.map(TraceReconcileDecision::UseRequestLocal))
-            .map_err(|_| {
-                error::InvalidParameterSnafu {
-                    reason: "unsupported trace type mix".to_string(),
-                }
-                .build()
-            });
+            .map(|target_type| target_type.map(TraceReconcileDecision::UseRequestLocal));
     };
 
     if observed_types.iter().all(|&request_type| {
@@ -168,17 +163,14 @@ pub(super) fn choose_trace_reconcile_decision(
         )));
     }
 
-    error::InvalidParameterSnafu {
-        reason: "unsupported trace type mix".to_string(),
-    }
-    .fail()
+    Err(TraceCoerceError::Unsupported)
 }
 
 fn choose_fixed_trace_reconcile_decision(
     fixed_type: ColumnDataType,
     observed_types: &[ColumnDataType],
     existing_type: Option<ColumnDataType>,
-) -> ServerResult<Option<TraceReconcileDecision>> {
+) -> Result<Option<TraceReconcileDecision>, TraceCoerceError> {
     let Some(existing_type) = existing_type else {
         return Ok(Some(TraceReconcileDecision::UseRequestLocal(fixed_type)));
     };
@@ -199,10 +191,7 @@ fn choose_fixed_trace_reconcile_decision(
         return Ok(Some(TraceReconcileDecision::AlterExistingTo(fixed_type)));
     }
 
-    error::InvalidParameterSnafu {
-        reason: "unsupported trace type mix".to_string(),
-    }
-    .fail()
+    Err(TraceCoerceError::Unsupported)
 }
 
 /// Prepares an atomic rewrite plan without mutating the input rows.
@@ -333,9 +322,10 @@ mod tests {
     use common_error::status_code::StatusCode;
 
     use super::{
-        PendingTraceColumnRewrite, TraceReconcileDecision, choose_trace_reconcile_decision,
-        describe_trace_value, enrich_trace_reconcile_error, is_trace_reconcile_candidate_type,
-        prepare_trace_column_rewrites, push_observed_trace_type, truncate_for_diagnostics,
+        PendingTraceColumnRewrite, TraceCoerceError, TraceReconcileDecision,
+        choose_trace_reconcile_decision, describe_trace_value, enrich_trace_reconcile_error,
+        is_trace_reconcile_candidate_type, prepare_trace_column_rewrites, push_observed_trace_type,
+        truncate_for_diagnostics,
     };
 
     #[test]
@@ -399,13 +389,14 @@ mod tests {
 
     #[test]
     fn test_choose_trace_reconcile_decision_existing_int64_with_boolean_is_error() {
-        let err = choose_trace_reconcile_decision(
-            "span_attributes.attr_numeric",
-            &[ColumnDataType::Boolean, ColumnDataType::Int64],
-            Some(ColumnDataType::Int64),
-        )
-        .unwrap_err();
-        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        assert_eq!(
+            choose_trace_reconcile_decision(
+                "span_attributes.attr_numeric",
+                &[ColumnDataType::Boolean, ColumnDataType::Int64],
+                Some(ColumnDataType::Int64),
+            ),
+            Err(TraceCoerceError::Unsupported)
+        );
     }
 
     #[test]
@@ -468,13 +459,14 @@ mod tests {
 
     #[test]
     fn test_choose_trace_reconcile_decision_whitelisted_existing_conflicting_type_is_error() {
-        let err = choose_trace_reconcile_decision(
-            "span_attributes.server.port",
-            &[ColumnDataType::Int64],
-            Some(ColumnDataType::String),
-        )
-        .unwrap_err();
-        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        assert_eq!(
+            choose_trace_reconcile_decision(
+                "span_attributes.server.port",
+                &[ColumnDataType::Int64],
+                Some(ColumnDataType::String),
+            ),
+            Err(TraceCoerceError::Unsupported)
+        );
     }
 
     #[test]

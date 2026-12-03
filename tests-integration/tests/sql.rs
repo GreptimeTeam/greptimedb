@@ -2068,6 +2068,19 @@ pub async fn test_postgres_extended_query_row_returning_statements(store_type: S
     assert_eq!(1, rows[0].columns().len());
     assert_eq!("TIMEZONE", rows[0].columns()[0].name());
     let _ = rows[0].get::<_, String>(0);
+    let rows = client
+        .query("SHOW VARIABLES \"query.parallelism\"", &[])
+        .await
+        .unwrap();
+    assert_eq!("query.parallelism", rows[0].columns()[0].name());
+
+    // ---- SHOW CREATE TABLE: `Table` + `Create Table` columns ----
+    let rows = client
+        .query("SHOW CREATE TABLE demo_metrics", &[])
+        .await
+        .unwrap();
+    let names: Vec<&str> = rows[0].columns().iter().map(|c| c.name()).collect();
+    assert_eq!(vec!["Table", "Create Table"], names);
 
     // ---- DESCRIBE TABLE: fixed six-column string schema ----
     let rows = client

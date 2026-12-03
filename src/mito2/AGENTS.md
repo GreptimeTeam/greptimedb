@@ -94,7 +94,10 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
   checks. Shared SSTs require Enterprise capability. Compatibility fixtures:
   `tests/compatibility/manifest/table_compaction/` and
   `tests/compatibility/manifest/pending_tails/`.
-- **SST/Parquet layout** (`sst/`): readers must stay compatible with existing files.
+- **SST layout** (`sst/`): readers must stay compatible with existing files.
+  [Narthex samples](../../docs/formats/mito-samples.md) use series blocks or
+  Arrow IPC with a shared part tail. The region manifest records each part and
+  tail size for reads, cache, copy, and cleanup.
   Metadata COUNT (`read/scan_region/aggr.rs`) uses the footer for both file-local
   uniqueness and all-Put evidence. Only writers that fold versions may add
   `greptimedb.deduped`. LastNonNull can retain delete barriers, so it requires
@@ -190,9 +193,13 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   published conditionally and that does not await the Leader lease of a promotion by a catchup
   with the same candidate lease id (`AwaitedPromotion` from `begin_catchup`), hands the region over
   without replaying: see `hand_over` and `HANDOVER_SEQUENCE_GAP` in `region/catchup.rs`. It
-  refuses an awaiting region that is still a leader after `begin_catchup`, a region with rows
-  in its memtable, or an instance whose tail replay has not reported its end;
-  the worker applies the committed edit (`handle_handed_over`). A manifest sync and a
+  refuses an awaiting region that is still a leader after `begin_catchup`, or an instance whose
+  tail replay has not reported its end. A Follower with rows that passes the checks in
+  `handle_catchup_request` is reopened without them only when the latest manifest's
+  `wal_replay_start` for this node reaches its last entry id, so a restart of this node would skip
+  them too, and, for a takeover, is the version it began from (`reopen_region`); otherwise the
+  handover is refused. The worker applies the committed edit (`handle_handed_over`). A manifest
+  sync and a
   follower's skip-WAL change are refused while the instance is in a catchup, or is fenced while
   the worker holds a catchup or reload registration for the region (`is_catching_up_or_reloading`);
   a follower opened after a close is not refused for its predecessor's catchup.
@@ -200,6 +207,14 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   version, one heartbeat request, one WAL listing per source, even after ALTER enables skip_wal)
   and waits for its candidate lease (`GrantedLeases::wait_for_candidate_lease`) before it
   commits after that version.
+- A downgrade's flush (`RegionFlushReason::Downgrading`) of a region whose manifest is published
+  conditionally writes nothing unless the memtable may hold rows written without the WAL
+  (`MitoRegion::downgrade_needs_flush`); the next leader recovers the logged rows from a tail of
+  this node: a handover up to the reported last entry, which is durable; a takeover up to the bound
+  its listing of this node's WAL returns, which misses entries an `enqueued` WAL has not yet
+  uploaded. A change to Follower reports the last entry id only once the provider's durability
+  barrier passes it (`set_role_state_gracefully` in `worker.rs`); for the object store WAL, once
+  the entries through it are uploaded.
 - A leader that is writable, altering or editing replays its pending tails in one
   background task (`tail_replay.rs`), started by the worker when a lease, catchup or
   role change makes the region writable, or when it registers a region created or opened
@@ -298,3 +313,6 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
 
 Update this file when you add/rename a top-level module, change the write/read
 path entry points, or alter a persisted format (manifest, SST, WAL).
+
+A new `FileMeta` field (`sst/file.rs`) must stay optional and fail closed when
+absent, and needs manifest fixture coverage.

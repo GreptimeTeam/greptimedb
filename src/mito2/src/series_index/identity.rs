@@ -22,6 +22,7 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
+use bytes::Bytes;
 use datatypes::arrow::buffer::Buffer;
 use mito_codec::row_converter::SparseOffsetsCache;
 use mito_codec::row_converter::sparse::SparsePrimaryKeyView;
@@ -113,7 +114,7 @@ pub(crate) struct ExactSeriesKey {
     /// Order-preserving `(table_id, tsid)` prefix decoded from `key`.
     id: MetricSeriesId,
     /// Canonical sparse primary-key encoding of the whole series.
-    key: Buffer,
+    key: Bytes,
 }
 
 impl ExactSeriesKey {
@@ -141,8 +142,13 @@ impl ExactSeriesKey {
             mito_codec::row_converter::sparse::read_prevalidated_series_ids(key)?;
         Some(Self {
             id: MetricSeriesId { table_id, tsid },
-            key: Buffer::from(key.to_vec()),
+            key: Bytes::copy_from_slice(key),
         })
+    }
+
+    /// Wraps an exact key with the ID stored alongside it by the IPC writer.
+    pub(crate) fn from_ipc_directory(id: MetricSeriesId, key: Bytes) -> Self {
+        Self { id, key }
     }
 
     /// The reserved `(table_id, tsid)` prefix. It is a coarse bucket, not identity.
@@ -152,12 +158,12 @@ impl ExactSeriesKey {
 
     /// The canonical bytes; the only thing that decides identity.
     pub(crate) fn bytes(&self) -> &[u8] {
-        self.key.as_slice()
+        self.key.as_ref()
     }
 
     /// Shares the canonical key bytes with Arrow output.
     pub(crate) fn buffer(&self) -> Buffer {
-        self.key.clone()
+        Buffer::from(self.key.clone())
     }
 
     /// Builds the key from a view already validated against `key`.
@@ -167,7 +173,7 @@ impl ExactSeriesKey {
                 table_id: view.table_id(),
                 tsid: view.tsid(),
             },
-            key: Buffer::from(key.to_vec()),
+            key: Bytes::copy_from_slice(key),
         }
     }
 }

@@ -2651,8 +2651,8 @@ async fn native_aggregate_complete_over_four_nonempty_mito_partitions() {
         const GROUP_B: &[(&str, &str)] = &[("job", "b")];
         [(GROUP_A, a), (GROUP_B, b)]
     }
-    // Both tables have exactly one value field (`v`), so a bare table selector reads it. A
-    // `__field__` matcher would narrow the field set, and the native route declines such a query.
+    // Both tables have exactly one value field (`v`), so a bare table selector reads it, and a
+    // `__field__` matcher naming it would select the same field.
     let cases = [
         case(format!("sum by (job) ({GAUGE_TABLE})"), &by_job(18.0, 12.0)),
         // The gauge's groups average to 6 and 6, and the producer's plan line has to name the

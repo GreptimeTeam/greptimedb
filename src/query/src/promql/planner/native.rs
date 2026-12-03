@@ -54,9 +54,8 @@ use promql::extension_plan::{
     matching_operands_drop_key,
 };
 use promql::native::plan::{
-    BoundAggregate, BoundInput, InstantValue, NativeExpr, NativeNode, NativeTree, NativeType,
-    aggregate_state_binding, binary_output_field_kind, fused_output_tags, native_tree_supported,
-    uniform_field_kind,
+    BoundInput, InstantValue, NativeExpr, NativeNode, NativeTree, NativeType,
+    binary_output_field_kind, fused_output_tags, native_tree_supported, uniform_field_kind,
 };
 use promql::native::segment::{
     self, NATIVE_ORDERING, canonical_boundary_stages, canonical_local_prefix,
@@ -86,11 +85,12 @@ use crate::promql::error::{
     UnsupportedExprSnafu,
 };
 use crate::promql::native_compile::{
-    InfoInput, bind_evaluated_binary, compile_selectors_with_grid, compile_statement_with_grid,
-    info_input, statement_grid, subquery_child_grid,
+    InfoInput, bind_evaluated_binary, bind_evaluated_broadcast, compile_selectors_with_grid,
+    compile_statement_with_grid, constant_value, info_input, statement_grid, subquery_child_grid,
 };
 use crate::promql::planner::{
-    DEFAULT_FIELD_COLUMN, DEFAULT_TIME_INDEX_COLUMN, GrownStack, PromPlanner,
+    DB_COLUMN_MATCHER, DEFAULT_FIELD_COLUMN, DEFAULT_TIME_INDEX_COLUMN, FIELD_COLUMN_MATCHER,
+    GrownStack, PromPlanner, SCHEMA_COLUMN_MATCHER,
 };
 use crate::query_engine::QueryEngineState;
 
@@ -299,6 +299,7 @@ impl PromPlanner {
     async fn prepare_one_scan(
         &mut self,
         matchers: Matchers,
+        alternative_groups: &[AlternativeGroup],
         logical_scan_id: &mut Option<u32>,
         logical_ids_differ: &mut bool,
         statement_kind: &mut Option<FieldKind>,
@@ -310,14 +311,56 @@ impl PromPlanner {
             return Ok(declined("selector_without_table_or_time_index"));
         };
         let tags = self.ctx.tag_columns.clone();
-        let fields = self.ctx.field_columns.clone();
-        // The raw series scan has no equivalent of the `__field__` projection.
-        if self.ctx.field_column_matcher.is_some() || fields.is_empty() {
-            return Ok(declined("field_selector_without_raw_series_equivalent"));
-        }
+        // A `__field__` matcher selects among the table's field columns, resolved as the existing
+        // plan resolves it; one naming a column the table lacks refuses the statement.
+        let reads_a_field_selection = self.ctx.field_column_matcher.is_some();
+        let selected_fields = match &self.ctx.field_column_matcher {
+            Some(field_matchers) => {
+                let Ok(fields) =
+                    Self::field_columns_selected_by(field_matchers, &self.ctx.field_columns)
+                else {
+                    return Ok(declined("field_selector_names_a_column_the_table_lacks"));
+                };
+                fields
+            }
+            None => self.ctx.field_columns.clone(),
+        };
         // Built by the existing path's method so both paths read the same columns.
         let table_ref = self.table_ref()?;
         let mut input = self.create_table_scan_plan(table_ref).await?;
+        // This route declares no text value and one value column per field kind, so a text column
+        // is read only where the table keys by it, as a label; otherwise it has no place here.
+        let mut fields = Vec::with_capacity(selected_fields.len());
+        let mut reads_a_text_column = false;
+        for name in &selected_fields {
+            let Some(data_type) = Self::field_column_type(input.schema(), name) else {
+                return Ok(declined("field_missing_from_source_schema"));
+            };
+            if Self::string_value_data_type(data_type).is_some() {
+                reads_a_text_column = true;
+            } else {
+                fields.push(name.clone());
+            }
+        }
+        if reads_a_text_column {
+            return Ok(declined(if reads_a_field_selection {
+                "field_selector_names_a_text_column"
+            } else {
+                "text_field_is_not_a_table_key"
+            }));
+        }
+        if fields.is_empty() {
+            return Ok(declined("selector_reads_no_field"));
+        }
+        let mut read: Vec<&str> = tags.iter().map(String::as_str).collect();
+        read.push(time.as_str());
+        read.extend(fields.iter().map(String::as_str));
+        if row_matchers_need_a_dropped_column(&matchers, alternative_groups, input.schema(), &read)
+        {
+            return Ok(declined(
+                "field_selector_and_row_matcher_need_different_columns",
+            ));
+        }
         let logical_scan = metric_scan_and_table_id(&input);
         let has_verified_metric_rewrite = logical_scan.is_some();
         // Two logical tables over one physical table scan the same table; only their ids tell the
@@ -331,31 +374,14 @@ impl PromPlanner {
         }
         let scan = match logical_scan {
             Some((mut scan, predicate, _)) => {
-                // Preserve logical field order and the table restriction on the direct
-                // physical scan.
-                let source_schema = scan.source.schema();
-                let Some(mut ordered_projection) = fields
-                    .iter()
-                    .map(|field| source_schema.index_of(field).ok())
-                    .collect::<Option<Vec<_>>>()
+                let Some(projection) =
+                    field_first_projection(&scan, &selected_fields, &self.ctx.field_columns)
                 else {
                     return Ok(declined("field_missing_from_source_schema"));
                 };
-                let original_projection = scan.projection.as_ref();
-                let selected_indices = original_projection
-                    .cloned()
-                    .unwrap_or_else(|| (0..source_schema.fields().len()).collect());
-                for index in selected_indices {
-                    let is_field = fields
-                        .iter()
-                        .any(|field| field == source_schema.field(index).name());
-                    if !is_field && !ordered_projection.contains(&index) {
-                        ordered_projection.push(index);
-                    }
-                }
                 scan.filters.push(predicate);
                 scan = TableScanBuilder::from(scan)
-                    .with_projection(Some(ordered_projection))
+                    .with_projection(Some(projection))
                     .build()
                     .context(DataFusionPlanningSnafu)?;
                 input = LogicalPlan::TableScan(scan.clone());
@@ -371,7 +397,29 @@ impl PromPlanner {
                     input = LogicalPlan::TableScan(scan.clone());
                 }
                 match &input {
-                    LogicalPlan::TableScan(scan) => scan.clone(),
+                    LogicalPlan::TableScan(plain) => {
+                        let plain = plain.clone();
+                        // A plain scan reads every column; narrowing it means projecting the
+                        // selection, since the raw series scan reports one field per field column it
+                        // is handed.
+                        if !reads_a_field_selection {
+                            plain
+                        } else {
+                            let Some(projection) = field_first_projection(
+                                &plain,
+                                &selected_fields,
+                                &self.ctx.field_columns,
+                            ) else {
+                                return Ok(declined("field_missing_from_source_schema"));
+                            };
+                            let scan = TableScanBuilder::from(plain)
+                                .with_projection(Some(projection))
+                                .build()
+                                .context(DataFusionPlanningSnafu)?;
+                            input = LogicalPlan::TableScan(scan.clone());
+                            scan
+                        }
+                    }
                     _ => return Ok(declined("selector_plan_is_not_a_table_scan")),
                 }
             }
@@ -417,25 +465,12 @@ impl PromPlanner {
         if tags.iter().any(|tag| tag == METRIC_NAME) {
             return Ok(declined("tag_named_metric_name"));
         }
-        let sub_millisecond_time_index = table_meta
-            .schema
-            .timestamp_column()
-            .map(|column| column.data_type.as_arrow_type())
-            .is_some_and(|data_type| {
-                matches!(
-                    data_type,
-                    ArrowDataType::Timestamp(
-                        ArrowTimeUnit::Microsecond | ArrowTimeUnit::Nanosecond,
-                        _
-                    )
-                )
-            });
         // Admitted: such inputs are read through a raw source, which reconciles the fragments.
         let split_series = !table_meta
             .partition_column_names()
             .all(|column| tags.iter().any(|tag| tag == column));
         // Every field must read as one kind: `Float64` or the native histogram struct; any other
-        // type, or a statement whose fields disagree, keeps the existing plan. The raw scan casts
+        // type, or a statement whose fields disagree, refuses the statement. The raw scan casts
         // numeric fields to `Float64`, and the answer publishes `Float64` even where the existing
         // plan keeps the field's own type, as in the Prometheus data model.
         let read_types = fields
@@ -449,11 +484,6 @@ impl PromPlanner {
         };
         if statement_kind.is_some_and(|kind| kind != field_kind) {
             return Ok(declined("selectors_disagree_on_field_kind"));
-        }
-        // A histogram window keeps one time per sample, where a time index finer than milliseconds
-        // needs the window time beside the payload (`promql::raw_time`).
-        if field_kind == FieldKind::Histogram && sub_millisecond_time_index {
-            return Ok(declined("histogram_over_a_sub_millisecond_time_index"));
         }
         *statement_kind = Some(field_kind);
         let series_schema = Arc::new(SeriesSchema {
@@ -471,7 +501,7 @@ impl PromPlanner {
             return Ok(declined("selector_plan_is_not_a_table_scan"));
         }
         if reads_rows {
-            input = row_source_input(input, &tags, &time, &fields, matchers)?;
+            input = row_source_input(input, &tags, &time, &fields, matchers, alternative_groups)?;
             input = LogicalPlan::Extension(Extension {
                 node: Arc::new(
                     RowSeriesSource::try_new(
@@ -486,6 +516,7 @@ impl PromPlanner {
             });
         } else {
             let mut filters = Self::matchers_to_expr(matchers, input.schema())?;
+            filters.extend(alternative_conjuncts(alternative_groups, input.schema())?);
             if let LogicalPlan::TableScan(table_scan) = &mut input {
                 table_scan.filters.append(&mut filters);
             }
@@ -698,8 +729,8 @@ impl PromPlanner {
 
     /// Combines two native operands without a legacy join.
     ///
-    /// Each operand of a binary expression is planned as an evaluated series frame. Declines when
-    /// the grids differ or the kernels cannot answer the matching or output kind.
+    /// A scalar operand enters the node as the compiled scalar rather than as an input; a shape the
+    /// kernels refuse declines with the cause the route records, never to the existing plan.
     async fn try_plan_native_composed_binary(
         &mut self,
         expr: &PromExpr,
@@ -721,55 +752,34 @@ impl PromPlanner {
             return Ok(None);
         };
         let saved = self.ctx.clone();
-        let _ = take_native_decline();
-        let left = self
-            .try_plan_native(
-                &binary.lhs,
-                query_engine_state,
-                FusedOutputFormat::SeriesFrame,
-            )
-            .await;
-        let left_cause = take_native_decline();
-        self.ctx = saved.clone();
-        let Some(NativePlanned::Frame(left)) = left? else {
-            return Ok(declined(
-                left_cause.unwrap_or("left_operand_is_not_a_frame"),
-            ));
-        };
-        let _ = take_native_decline();
-        let right = self
-            .try_plan_native(
-                &binary.rhs,
-                query_engine_state,
-                FusedOutputFormat::SeriesFrame,
-            )
-            .await;
-        let right_cause = take_native_decline();
-        self.ctx = saved;
-        let Some(NativePlanned::Frame(right)) = right? else {
-            return Ok(declined(
-                right_cause.unwrap_or("right_operand_is_not_a_frame"),
-            ));
-        };
-        if left.grid.spec() != right.grid.spec() {
-            return Ok(declined("operand_grids_differ"));
+        // Only vector sides are offered as frames below: a scalar is bound afterwards, against the
+        // grid the frame it meets answers on.
+        let is_scalar = |operand: &PromExpr| operand.value_type() == ValueType::Scalar;
+        let (left_scalar, right_scalar) = (is_scalar(&binary.lhs), is_scalar(&binary.rhs));
+        if left_scalar && right_scalar {
+            return Ok(None);
         }
-        let NativeFramePlan {
-            plan: left_plan,
-            output: left_output,
-            tags: left_tags,
-            kind: left_kind,
-            time: left_time,
-            grid: left_grid,
-        } = left;
-        let NativeFramePlan {
-            plan: right_plan,
-            output: right_output,
-            tags: right_tags,
-            kind: right_kind,
-            ..
-        } = right;
-        let source_tags = [left_tags, right_tags];
+        let mut frames: [Option<NativeFramePlan>; 2] = [None, None];
+        for (index, operand) in [&binary.lhs, &binary.rhs].into_iter().enumerate() {
+            if is_scalar(operand) {
+                continue;
+            }
+            let _ = take_native_decline();
+            let planned = self
+                .try_plan_native(operand, query_engine_state, FusedOutputFormat::SeriesFrame)
+                .await;
+            let cause = take_native_decline();
+            self.ctx = saved.clone();
+            let Some(NativePlanned::Frame(frame)) = planned? else {
+                return Ok(declined(cause.unwrap_or(if index == 0 {
+                    "left_operand_is_not_a_frame"
+                } else {
+                    "right_operand_is_not_a_frame"
+                })));
+            };
+            frames[index] = Some(frame);
+        }
+        self.ctx = saved;
         let evaluated = |source_index, output: &NativeType| NativeNode {
             expr: NativeExpr::Input(BoundInput {
                 source_index,
@@ -779,23 +789,162 @@ impl PromPlanner {
             }),
             output: output.clone(),
         };
-        let tree = match bind_evaluated_binary(
-            binary,
-            evaluated(0, &left_output),
-            evaluated(1, &right_output),
-        ) {
+        let [left_frame, right_frame] = frames;
+        let (tree, children, source_tags, time, grid, kinds) = match (left_frame, right_frame) {
+            (Some(left), Some(right)) => {
+                if left.grid.spec() != right.grid.spec() {
+                    return Ok(declined("operand_grids_differ"));
+                }
+                let NativeFramePlan {
+                    plan: left_plan,
+                    output: left_output,
+                    tags: left_tags,
+                    kind: left_kind,
+                    time: left_time,
+                    grid: left_grid,
+                } = left;
+                let NativeFramePlan {
+                    plan: right_plan,
+                    output: right_output,
+                    tags: right_tags,
+                    kind: right_kind,
+                    ..
+                } = right;
+                let tree = match bind_evaluated_binary(
+                    binary,
+                    evaluated(0, &left_output),
+                    evaluated(1, &right_output),
+                ) {
+                    Ok(tree) => tree,
+                    Err(DataFusionError::NotImplemented(_)) => {
+                        return Ok(declined("no_kernel_for_the_operator_pair"));
+                    }
+                    Err(error) => return Err(error).context(DataFusionPlanningSnafu),
+                };
+                (
+                    tree,
+                    vec![left_plan, right_plan],
+                    vec![left_tags, right_tags],
+                    left_time,
+                    left_grid,
+                    (left_kind, right_kind),
+                )
+            }
+            // One side is a scalar: a broadcast over the frame side, which is then the node's only
+            // input, while the scalar enters as the compiled node beside it.
+            (left, right) => {
+                let Some(frame) = left.or(right) else {
+                    return Ok(declined("composition_has_no_frame_operand"));
+                };
+                let scalar_expr = if left_scalar {
+                    &binary.lhs
+                } else {
+                    &binary.rhs
+                };
+                let Some(scalar) = self.native_scalar_operand(scalar_expr, &frame.grid)? else {
+                    return Ok(None);
+                };
+                // Prometheus does define a per-point scale of a histogram (`h / time()`), but the
+                // dynamic-scalar kernel errors on a non-float sample instead of scaling it
+                // (`#10812`), so the pair is refused until that kernel answers histograms.
+                if frame.kind == FieldKind::Histogram && constant_value(scalar_expr).is_none() {
+                    return Ok(declined("histogram_over_a_dynamic_scalar"));
+                }
+                let NativeFramePlan {
+                    plan,
+                    output,
+                    tags,
+                    kind,
+                    time,
+                    grid,
+                } = frame;
+                let vector = evaluated(0, &output);
+                let (left, right) = if left_scalar {
+                    (scalar, vector)
+                } else {
+                    (vector, scalar)
+                };
+                let kinds = if left_scalar {
+                    (FieldKind::Float, kind)
+                } else {
+                    (kind, FieldKind::Float)
+                };
+                let tree = match bind_evaluated_broadcast(binary, left, right) {
+                    Ok(tree) => tree,
+                    Err(DataFusionError::NotImplemented(_)) => {
+                        return Ok(declined("no_kernel_for_the_operator_pair"));
+                    }
+                    Err(error) => return Err(error).context(DataFusionPlanningSnafu),
+                };
+                (tree, vec![plan], vec![tags], time, grid, kinds)
+            }
+        };
+        Self::publish_native_composition(
+            expr,
+            format,
+            tree,
+            &source_tags,
+            children,
+            time,
+            grid,
+            kinds,
+        )
+    }
+
+    /// The scalar node a composition broadcasts over its vector side, or `None` when this route
+    /// does not bind one.
+    fn native_scalar_operand(
+        &self,
+        expr: &PromExpr,
+        grid: &Arc<EvalGrid>,
+    ) -> Result<Option<NativeNode>> {
+        let Some(stmt) = self.native_statement(expr) else {
+            return Ok(declined("scalar_operand_has_no_evaluation_grid"));
+        };
+        let Ok(statement) = statement_grid(&stmt) else {
+            return Ok(declined("statement_grid_unavailable"));
+        };
+        if statement.spec() != grid.spec() {
+            return Ok(declined("operand_grids_differ"));
+        }
+        let tree = match compile_statement_with_grid(&stmt, statement) {
             Ok(tree) => tree,
             Err(DataFusionError::NotImplemented(_)) => {
-                return Ok(declined("no_kernel_for_the_operator_pair"));
+                return Ok(declined("scalar_operand_has_no_kernel"));
             }
             Err(error) => return Err(error).context(DataFusionPlanningSnafu),
         };
+        let evaluated = matches!(
+            &tree.root().output,
+            NativeType::Scalar(scalar) if scalar.spec() == grid.spec()
+        );
+        if !evaluated {
+            return Ok(declined("scalar_operand_is_not_a_scalar"));
+        }
+        Ok(Some(tree.root().clone()))
+    }
+
+    /// Publishes a bound composition as one node over `children`.
+    ///
+    /// `kinds` are the pair's kinds in the order the operands were written, a scalar side being a
+    /// float; `source_tags` names each child's labels.
+    #[allow(clippy::too_many_arguments)]
+    fn publish_native_composition(
+        expr: &PromExpr,
+        format: FusedOutputFormat,
+        tree: NativeTree,
+        source_tags: &[Vec<String>],
+        children: Vec<LogicalPlan>,
+        time: String,
+        grid: Arc<EvalGrid>,
+        kinds: (FieldKind, FieldKind),
+    ) -> Result<Option<NativePlanned>> {
         let NativeExpr::Binary { matching, .. } = &tree.root().expr else {
             return Ok(declined("bound_root_is_not_the_binary"));
         };
         let Some(root_kind) = binary_output_field_kind(
-            left_kind,
-            right_kind,
+            kinds.0,
+            kinds.1,
             matching.op,
             matching.return_bool,
             matching.fill,
@@ -809,7 +958,7 @@ impl PromPlanner {
         let metadata = match format {
             FusedOutputFormat::PlainRows => None,
             FusedOutputFormat::SeriesFrame => {
-                let Some(tags) = fused_output_tags(tree.root(), &source_tags) else {
+                let Some(tags) = fused_output_tags(tree.root(), source_tags) else {
                     return Ok(declined("composition_has_no_output_labels"));
                 };
                 Some((tree.root().output.clone(), tags))
@@ -817,13 +966,8 @@ impl PromPlanner {
         };
         let output_schema = match format {
             FusedOutputFormat::PlainRows => {
-                let Some(schema) = Self::fused_root_schema(
-                    &expression,
-                    &tree,
-                    &source_tags,
-                    &left_time,
-                    root_kind,
-                )?
+                let Some(schema) =
+                    Self::fused_root_schema(&expression, &tree, source_tags, &time, root_kind)?
                 else {
                     return Ok(declined("composition_has_no_value_columns"));
                 };
@@ -846,12 +990,12 @@ impl PromPlanner {
             Arc::from(expression.as_str()),
             tree,
             FusedSeriesBinding {
-                grid: Arc::clone(&left_grid),
-                time_index: left_time.clone(),
+                grid: Arc::clone(&grid),
+                time_index: time.clone(),
                 tags: Vec::new(),
                 metric_name: None,
             },
-            vec![left_plan, right_plan],
+            children,
             output_schema,
             format,
         ) else {
@@ -860,12 +1004,10 @@ impl PromPlanner {
         let plan = LogicalPlan::Extension(Extension {
             node: Arc::new(node),
         });
-        Ok(Some(native_planned(
-            plan, metadata, root_kind, left_time, left_grid,
-        )))
+        Ok(Some(native_planned(plan, metadata, root_kind, time, grid)))
     }
 
-    /// Plans `prom_expr` as one native node, or returns `None` to keep the existing plan.
+    /// Plans `prom_expr` as one native node, or returns `None` with the cause the route recorded.
     ///
     /// The expression text names the value columns. Table, time index, tag and field columns come
     /// from the planner's resolved selector context.
@@ -961,7 +1103,8 @@ impl PromPlanner {
                 }
                 Err(error) => return Err(error).context(DataFusionPlanningSnafu),
             };
-            // A scalar root has no labels to match, so it cannot be a frame operand.
+            // A frame consumer decodes series, and a composition binds a scalar side as the scalar
+            // it is, so a scalar published as a frame could not be read.
             let evaluated = matches!(
                 &tree.root().output,
                 NativeType::Samples(schema) if schema.eval_grid.is_some()
@@ -1042,14 +1185,17 @@ impl PromPlanner {
             let mut statement_kind: Option<FieldKind> = None;
             for selector in &selectors {
                 self.ctx = original_context.clone();
-                if !selector.matchers.or_matchers.is_empty() {
-                    return Ok(declined("or_matchers_have_no_single_raw_scan"));
+                let Some(alternatives) = AlternativeFilters::of_selector(selector) else {
+                    return Ok(declined("or_matchers_name_different_tables"));
+                };
+                if let Some(reason) = alternatives.merge_refusal() {
+                    return Ok(declined(reason));
                 }
                 // A nameless selector enumerates the schema's logical metric tables, one scan each,
                 // unioned into one input.
                 if discovers_metric_name(selector) {
-                    let name_matchers = selector.matchers.find_matchers(METRIC_NAME);
-                    let mut ordinary_matchers = selector.matchers.clone();
+                    let name_matchers = alternatives.shared.find_matchers(METRIC_NAME);
+                    let mut ordinary_matchers = alternatives.shared.clone();
                     ordinary_matchers
                         .matchers
                         .retain(|matcher| matcher.name != METRIC_NAME);
@@ -1111,10 +1257,19 @@ impl PromPlanner {
                     // rows, so a matcher that rejects the empty string cannot match anything there.
                     metrics.retain(|table| {
                         let schema = table.schema();
-                        matchers.matchers.iter().all(|matcher| {
-                            matcher.is_match("")
-                                || schema.column_schema_by_name(&matcher.name).is_some()
-                        })
+                        let keeps = |matchers: &Matchers| {
+                            matchers.matchers.iter().all(|matcher| {
+                                matcher.is_match("")
+                                    || schema.column_schema_by_name(&matcher.name).is_some()
+                            })
+                        };
+                        keeps(&matchers)
+                            && (alternatives.groups.is_empty()
+                                || alternatives
+                                    .groups
+                                    .iter()
+                                    .map(|group| &group.rows)
+                                    .any(keeps))
                     });
                     metrics.sort_by_key(|table| table.table_info().name.clone());
                     if metrics.len() > MAX_DISCOVERED_METRICS {
@@ -1164,6 +1319,7 @@ impl PromPlanner {
                         )) = self
                             .prepare_one_scan(
                                 matchers.clone(),
+                                &alternatives.groups,
                                 &mut logical_scan_id,
                                 &mut logical_ids_differ,
                                 &mut statement_kind,
@@ -1258,7 +1414,7 @@ impl PromPlanner {
                     continue;
                 }
                 let matchers =
-                    match self.preprocess_label_matchers(&selector.matchers, &selector.name) {
+                    match self.preprocess_label_matchers(&alternatives.shared, &selector.name) {
                         Ok(m) => m,
                         Err(_) => return Ok(declined("selector_matchers_cannot_be_preprocessed")),
                     };
@@ -1278,6 +1434,7 @@ impl PromPlanner {
                 let Some(one) = self
                     .prepare_one_scan(
                         matchers,
+                        &alternatives.groups,
                         &mut logical_scan_id,
                         &mut logical_ids_differ,
                         &mut statement_kind,
@@ -1556,15 +1713,35 @@ impl PromPlanner {
                 .with_input_time_units(&input_time_units),
         )
         .context(DataFusionPlanningSnafu)?;
-        // A range modifier reads the samples around its window, which this route only places on a
-        // millisecond timeline.
+        // A `smoothed` window interpolates between the samples at its boundaries and an `anchored`
+        // window picks them, on the payload milliseconds the window carries (`extended_rate`),
+        // which samples finer than a millisecond share. `@` and `offset` are not affected: the
+        // offset is applied on the raw ticks before the payloads are formed.
         if compiled.tree.root().any(&|node| {
             matches!(&node.expr, NativeExpr::Window { input, op }
                 if op.window.modifier.is_some()
                     && matches!(&input.expr, NativeExpr::Input(input)
                         if !input.time_unit.is_whole_millis()))
         }) {
-            return Ok(declined("range_modifier_over_a_sub_millisecond_time_index"));
+            return Ok(declined(
+                "experimental_range_modifier_over_a_sub_millisecond_time_index",
+            ));
+        }
+        // A window retains a histogram sample with the window time it was read at, which only a raw
+        // input finer than a millisecond produces; `RangeEvaluator::ingest` has no such form.
+        if compiled.tree.root().any(&|node| {
+            matches!(&node.expr, NativeExpr::Window { input, .. }
+                if input
+                        .output
+                        .samples()
+                        .is_some_and(|schema| schema.eval_grid.is_none())
+                    && input.output_field_kind(statement_kind) == Some(FieldKind::Histogram)
+                    && input
+                        .inputs()
+                        .into_iter()
+                        .any(|input| !input.time_unit.is_whole_millis()))
+        }) {
+            return Ok(declined("histogram_over_a_sub_millisecond_time_index"));
         }
         // A range selector root reads its window on a one-millisecond grid with no lookback, which
         // selects only the samples exactly on a grid point and would drop those between two.
@@ -1771,14 +1948,6 @@ impl PromPlanner {
                 None
             };
             if let Some((partial, final_tree)) = split {
-                // A histogram answer is admitted only when the cut aggregate exports histogram
-                // state (`sum`/`avg` over native histograms).
-                let histogram_state = split_exports_histogram_state(&partial);
-                if root_kind != FieldKind::Float
-                    && !(root_kind == FieldKind::Histogram && histogram_state)
-                {
-                    return Ok(declined("split_aggregate_folds_float_state_only"));
-                }
                 // Built from the complete tree, since the partial stage may add labels. The split
                 // is validated against the row layout in either format.
                 let Some(value_schema) =
@@ -2110,6 +2279,7 @@ fn row_source_input(
     time: &str,
     fields: &[String],
     matchers: Matchers,
+    alternative_groups: &[AlternativeGroup],
 ) -> Result<LogicalPlan> {
     let column = |name: &str| DfExpr::Column(datafusion::common::Column::from_name(name));
     let mut exprs = tags
@@ -2129,7 +2299,11 @@ fn row_source_input(
         .context(DataFusionPlanningSnafu)?
         .build()
         .context(DataFusionPlanningSnafu)?;
-    let filters = PromPlanner::matchers_to_expr(matchers, projected.schema())?;
+    let mut filters = PromPlanner::matchers_to_expr(matchers, projected.schema())?;
+    filters.extend(alternative_conjuncts(
+        alternative_groups,
+        projected.schema(),
+    )?);
     let Some(predicate) = datafusion_expr::utils::conjunction(filters) else {
         return Ok(projected);
     };
@@ -2203,7 +2377,8 @@ fn epoch_millis(millis: i64) -> Option<SystemTime> {
 
 /// `tree` with its root instant selection reporting the selected rows as stored, `None` when the
 /// root is not a selection of samples. The existing planner answers a selected row whose fields
-/// are all null with that row; a selection of samples drops it.
+/// are all null with that row; a selection of samples drops it. See [`InstantValue::Row`] for the
+/// start of a delta histogram.
 fn stored_rows(tree: &NativeTree) -> std::result::Result<Option<NativeTree>, DataFusionError> {
     if !matches!(
         &tree.root().expr,
@@ -2507,22 +2682,6 @@ fn scan_time_filter(
     }
 }
 
-/// Whether this aggregate's state carries a native histogram, per [`aggregate_state_binding`], the
-/// table the compiler and the split bind from.
-fn binds_histogram_state(op: &BoundAggregate) -> bool {
-    aggregate_state_binding(op.kind, op.field_kind).is_some_and(|(kind, _)| kind.is_histogram())
-}
-
-/// Whether the state a split tree exports is a native histogram's.
-///
-/// Read from the partial tree's root, the cut aggregate.
-fn split_exports_histogram_state(partial: &NativeTree) -> bool {
-    match &partial.root().expr {
-        NativeExpr::Aggregate { op, .. } => binds_histogram_state(op),
-        _ => false,
-    }
-}
-
 /// Whether `plan` was built by the native fused-series route.
 ///
 /// The native route is the one that builds a [`FusedSeries`] node; the legacy route never
@@ -2552,7 +2711,162 @@ pub(crate) fn same_table_scans<'a>(plans: impl IntoIterator<Item = &'a LogicalPl
 /// The most metric tables one discovered selector will scan; more is a planning error.
 const MAX_DISCOVERED_METRICS: usize = 1024;
 
+/// What a selector reads, and the rows each of its `or` alternatives keeps.
+///
+/// Alternatives are row filters over one table, so they become one scan's predicate rather than one
+/// scan each: a scan per group would report a twice-kept series twice and hand rows in group order.
+/// What the groups must agree on is what is read: an alternative's `__field__` selection and its
+/// `__name__` / `__schema__` / `__database__` are its own, so one scan refuses what they disagree on.
+#[derive(Debug, Clone)]
+struct AlternativeFilters {
+    shared: Matchers,
+    /// One per alternative; empty when the selector states no alternatives.
+    groups: Vec<AlternativeGroup>,
+    alternative_names_a_table: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct AlternativeGroup {
+    rows: Matchers,
+    /// The `__field__` matchers this group states; `None` reads every field.
+    fields: Option<Vec<Matcher>>,
+}
+
+fn names_what_is_read(matcher: &Matcher) -> bool {
+    matches!(
+        matcher.name.as_str(),
+        FIELD_COLUMN_MATCHER | METRIC_NAME | SCHEMA_COLUMN_MATCHER | DB_COLUMN_MATCHER
+    )
+}
+
+/// The selection plus `matcher`'s column, or `None` when it disagrees about the table.
+fn merge_into_selection(selection: &mut Vec<Matcher>, matcher: &Matcher) -> Option<()> {
+    match matcher.name.as_str() {
+        FIELD_COLUMN_MATCHER => {
+            if !selection.contains(matcher) {
+                selection.push(matcher.clone());
+            }
+        }
+        _ => match selection.iter().find(|held| held.name == matcher.name) {
+            Some(held) if held != matcher => return None,
+            Some(_) => {}
+            None => selection.push(matcher.clone()),
+        },
+    }
+    Some(())
+}
+
+impl AlternativeFilters {
+    /// Splits `selector`'s matchers into what it reads and the rows each group keeps.
+    fn of_selector(selector: &VectorSelector) -> Option<Self> {
+        if selector.matchers.or_matchers.is_empty() {
+            return Some(Self {
+                shared: selector.matchers.clone(),
+                groups: Vec::new(),
+                alternative_names_a_table: false,
+            });
+        }
+        // promql-parser moves the matchers before the first `or` into that `or`'s own group, so
+        // `selector.matchers.matchers` is empty here and every matcher arrives through a group.
+        let mut selection = Vec::new();
+        let mut alternative_names_a_table = false;
+        let mut groups: Vec<AlternativeGroup> =
+            Vec::with_capacity(selector.matchers.or_matchers.len());
+        for group in &selector.matchers.or_matchers {
+            let mut rows = Vec::new();
+            let mut fields = Vec::new();
+            for matcher in group {
+                if matcher.name == FIELD_COLUMN_MATCHER {
+                    merge_into_selection(&mut selection, matcher)?;
+                    fields.push(matcher.clone());
+                } else if names_what_is_read(matcher) {
+                    merge_into_selection(&mut selection, matcher)?;
+                    alternative_names_a_table = true;
+                } else {
+                    rows.push(matcher.clone());
+                }
+            }
+            let group = AlternativeGroup {
+                rows: Matchers::new(rows),
+                fields: (!fields.is_empty()).then_some(fields),
+            };
+            if !groups.contains(&group) {
+                groups.push(group);
+            }
+        }
+        Some(Self {
+            shared: Matchers::new(selection),
+            groups,
+            alternative_names_a_table,
+        })
+    }
+
+    fn merge_refusal(&self) -> Option<&'static str> {
+        if self.alternative_names_a_table {
+            return Some("or_alternatives_name_a_table");
+        }
+        if !self
+            .groups
+            .windows(2)
+            .all(|pair| pair[0].fields == pair[1].fields)
+        {
+            return Some("or_alternatives_select_different_fields");
+        }
+        None
+    }
+}
+
+/// The conjuncts a selector's alternatives add to its scan.
+///
+/// A group with no row filter keeps every row the shared matchers keep, so nothing narrows the scan.
+fn alternative_conjuncts(groups: &[AlternativeGroup], schema: &DFSchemaRef) -> Result<Vec<DfExpr>> {
+    let conjunctions = groups
+        .iter()
+        .map(|group| {
+            Ok(PromPlanner::matchers_to_expr(group.rows.clone(), schema)?
+                .into_iter()
+                .reduce(|left, right| left.and(right)))
+        })
+        .collect::<Result<Vec<Option<DfExpr>>>>()?;
+    match conjunctions.len() {
+        0 => Ok(Vec::new()),
+        1 => Ok(conjunctions.into_iter().flatten().collect()),
+        _ => {
+            if conjunctions.iter().any(Option::is_none) {
+                return Ok(Vec::new());
+            }
+            Ok(conjunctions
+                .into_iter()
+                .flatten()
+                .reduce(|left, right| left.or(right))
+                .into_iter()
+                .collect())
+        }
+    }
+}
+
+/// Whether a row matcher names a column the selector's own projection drops: `read` is what the
+/// projection keeps, and a column the table lacks stays the empty label Prometheus compares against.
+fn row_matchers_need_a_dropped_column(
+    matchers: &Matchers,
+    groups: &[AlternativeGroup],
+    schema: &DFSchemaRef,
+    read: &[&str],
+) -> bool {
+    let named = matchers
+        .matchers
+        .iter()
+        .chain(groups.iter().flat_map(|group| group.rows.matchers.iter()))
+        .filter(|matcher| !names_what_is_read(matcher))
+        .filter_map(|matcher| PromPlanner::find_case_sensitive_column(schema, &matcher.name));
+    named
+        .into_iter()
+        .any(|column| !read.contains(&column.as_str()))
+}
+
 /// Whether a selector names no single table and has to enumerate the schema's metric tables.
+///
+/// The matchers inside a selector's `or` alternatives are row filters, so it still needs discovery.
 ///
 /// Public so the authorization layer gives the same answer as the planner.
 pub fn discovers_metric_name(selector: &VectorSelector) -> bool {
@@ -2563,13 +2877,22 @@ pub fn discovers_metric_name(selector: &VectorSelector) -> bool {
     let has_exact_name_matcher = name_matchers.len() == 1 && !has_non_equal_name_matcher;
     selector.name.is_none()
         && !has_exact_name_matcher
-        && selector.matchers.or_matchers.is_empty()
         && (name_matchers.len() > 1
             || has_non_equal_name_matcher
-            || selector.matchers.matchers.iter().any(|matcher| {
-                !["__schema__", "__database__", "__field__", METRIC_NAME]
+            || selector
+                .matchers
+                .matchers
+                .iter()
+                .chain(selector.matchers.or_matchers.iter().flatten())
+                .any(|matcher| {
+                    ![
+                        SCHEMA_COLUMN_MATCHER,
+                        DB_COLUMN_MATCHER,
+                        FIELD_COLUMN_MATCHER,
+                        METRIC_NAME,
+                    ]
                     .contains(&matcher.name.as_str())
-            }))
+                }))
 }
 
 /// One side of a set operation, as the slice of the pre-order selector list it reads.
@@ -2812,6 +3135,34 @@ fn metric_scan_and_table_id(
         return None;
     };
     Some((scan.clone(), filter.predicate.clone(), *table_id))
+}
+
+/// The scan projection that reads `fields` followed by the scan's non-field columns: the region scan
+/// requires the requested field sequence to match its projection exactly, so a field column `fields`
+/// does not name is dropped rather than read beside the selection.
+fn field_first_projection(
+    scan: &datafusion::logical_expr::TableScan,
+    fields: &[String],
+    table_fields: &[String],
+) -> Option<Vec<usize>> {
+    let source_schema = scan.source.schema();
+    let mut projection = fields
+        .iter()
+        .map(|field| source_schema.index_of(field).ok())
+        .collect::<Option<Vec<_>>>()?;
+    let read_indices = scan
+        .projection
+        .clone()
+        .unwrap_or_else(|| (0..source_schema.fields().len()).collect());
+    for index in read_indices {
+        let is_field = table_fields
+            .iter()
+            .any(|field| field == source_schema.field(index).name());
+        if !is_field && !projection.contains(&index) {
+            projection.push(index);
+        }
+    }
+    Some(projection)
 }
 
 #[cfg(test)]

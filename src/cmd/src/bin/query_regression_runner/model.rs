@@ -133,6 +133,19 @@ pub(super) struct PromStore {
     pub(super) max_concurrent_flushes: u64,
     pub(super) worker_channel_capacity: u64,
     pub(super) max_inflight_requests: u64,
+    /// Rollup cache rendered into the candidate frontend configuration only.
+    #[serde(default)]
+    pub(super) candidate_promql_rollup_cache: Option<PromqlRollupCache>,
+}
+
+/// The frontend `[promql_rollup_cache]` section as the strings the frontend
+/// parses. An unset bound is not rendered, so the frontend default applies.
+#[derive(Clone, Debug, Deserialize)]
+pub(super) struct PromqlRollupCache {
+    pub(super) max_bytes: Option<String>,
+    pub(super) chunk: Option<String>,
+    pub(super) tail: Option<String>,
+    pub(super) ttl: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

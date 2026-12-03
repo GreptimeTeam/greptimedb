@@ -69,7 +69,7 @@ fn collect_times(batches: &[SamplesBatch]) -> Vec<(u32, u64, i64)> {
 }
 
 fn exact_keys(batches: &[SamplesBatch]) -> Vec<ExactSeriesKey> {
-    batches.iter().map(|batch| batch.key.clone()).collect()
+    batches.iter().map(|batch| batch.key().clone()).collect()
 }
 
 /// A region with the 1,024 fields the manifest allows, so the widest possible descriptor and
@@ -147,10 +147,13 @@ async fn key_longer_than_one_page_round_trips() {
         .unwrap();
     // Both rows belong to one exact series, so they come back as one batch carrying that key.
     assert_eq!(vec![(1, 7, 100), (1, 7, 200)], collect_times(&batches));
-    assert_eq!(selection.bytes().as_ptr(), batches[0].key.bytes().as_ptr());
+    assert_eq!(
+        selection.bytes().as_ptr(),
+        batches[0].key().bytes().as_ptr()
+    );
     assert_eq!(vec![selection], exact_keys(&batches));
     // The stored key is the writer's key byte for byte.
-    let (manifest, trailer, page, bytes) = root_page(&store, &handle).await;
+    let (_, trailer, page, bytes) = root_page(&store, &handle).await;
     let Page::Leaf(blocks) = page else {
         panic!("one leaf page holds the fixture")
     };
@@ -175,7 +178,7 @@ async fn key_longer_than_one_page_round_trips() {
     assert!(metadata::descriptor_bytes(blocks[0].columns.len()) + 12 < 65_536 / 2);
     // The key area is part of the part, not of any page.
     assert!(trailer.key_end > trailer.payload_end);
-    assert!(manifest.files[0].file_size > trailer.key_end);
+    assert!(super::sample_parts(&handle)[0].file_size > trailer.key_end);
 }
 
 /// At the 1,024-field maximum the old layout left `65,536 - (12 + 48 + 44 * 1,027) = 20,288`
@@ -297,8 +300,8 @@ async fn corrupt_key_reference_is_rejected_before_rows() {
         encoding: 1,
         compression: 0,
     };
-    rewritten.extend_from_slice(&metadata::encode_directory(&[trailer]));
-    let handle = rewrite_part(&store, handle, manifest, rewritten).await;
+    rewritten.extend_from_slice(&super::encode_tail(&manifest, 0, &[trailer]));
+    let handle = rewrite_part(&store, handle, rewritten).await;
     let reader = format.reader(store, handle).await.unwrap();
     let mut stream = reader.read(request(&[TABLE_ID_COLUMN])).unwrap();
     let error = stream
@@ -355,7 +358,10 @@ async fn colliding_series_keep_their_own_exact_keys() {
             .await
             .unwrap();
         assert_eq!(expected, collect_times(&batches));
-        assert_eq!(selection.bytes().as_ptr(), batches[0].key.bytes().as_ptr());
+        assert_eq!(
+            selection.bytes().as_ptr(),
+            batches[0].key().bytes().as_ptr()
+        );
         assert_eq!(vec![selection], exact_keys(&batches));
     }
     // One copy per series: two references, in block order, and the area holds both keys.
@@ -511,7 +517,7 @@ async fn key_bytes_that_disagree_with_the_descriptor_are_rejected() {
 async fn part_root(store: &ObjectStore, handle: &FileHandle, part: u32) -> (Group, Page, Vec<u8>) {
     let manifest = super::manifest(store, handle).await;
     let bytes = store
-        .read(&manifest.part_path(part))
+        .read(&super::sample_part_path(handle, part))
         .await
         .unwrap()
         .to_bytes()
@@ -554,8 +560,8 @@ async fn edit_keys(
     group.key_end = replacement.len() as u64;
     replacement.extend_from_slice(&bytes[old..group.root.payload.end().unwrap() as usize]);
     group.root.payload.offset = group.key_end;
-    replacement.extend(metadata::encode_directory(&[group]));
-    super::rewrite_numbered_part(store, handle, manifest, part, replacement).await
+    replacement.extend(super::encode_tail(&manifest, part, &[group]));
+    super::rewrite_numbered_part(store, handle, part, replacement).await
 }
 
 /// Rewrites the two stored key entries of a two-series part in place.
@@ -1443,8 +1449,8 @@ async fn carried_key_with_a_different_final_frame_keeps_its_own_identity() {
         .await
         .unwrap();
     assert_eq!(batches.len(), 2);
-    for (batch, key) in batches.iter().zip(&keys) {
-        assert_eq!(batch.key.bytes(), key.as_slice());
+    for (batch, key) in batches.iter().zip(keys) {
+        assert_eq!(batch.key().bytes(), key);
     }
 
     let selected = exact(&meta, &[&format!("{common}b"), "z"], 1, 7);
@@ -1457,5 +1463,5 @@ async fn carried_key_with_a_different_final_frame_keeps_its_own_identity() {
         .await
         .unwrap();
     assert_eq!(vec![(1, 7, 10)], collect_times(&batches));
-    assert_eq!(selected.bytes().as_ptr(), batches[0].key.bytes().as_ptr());
+    assert_eq!(selected.bytes().as_ptr(), batches[0].key().bytes().as_ptr());
 }

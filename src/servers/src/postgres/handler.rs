@@ -44,7 +44,11 @@ use pgwire::messages::data::DataRow;
 use query::dist_analyze_output_schema;
 use query::planner::DfLogicalPlanner;
 use query::query_engine::DescribeResult;
-use query::sql::DESCRIBE_TABLE_OUTPUT_SCHEMA;
+use query::sql::{
+    DESCRIBE_TABLE_OUTPUT_SCHEMA, SHOW_CREATE_DATABASE_OUTPUT_SCHEMA,
+    SHOW_CREATE_FLOW_OUTPUT_SCHEMA, SHOW_CREATE_TABLE_OUTPUT_SCHEMA,
+    SHOW_CREATE_VIEW_OUTPUT_SCHEMA, show_variable_column_name,
+};
 use session::Session;
 use session::context::QueryContextRef;
 use snafu::ResultExt;
@@ -706,30 +710,18 @@ fn describe_fields(
             let schema: Schema = plan.schema().clone().try_into().map_err(convert_err)?;
             schema_to_pg(&schema, format, None).map_err(convert_err)
         }
-        // We can cover only part of show statements
-        // these show create statements will return 2 columns
-        SqlPlan::Statement(
-            Statement::ShowCreateDatabase(_)
-            | Statement::ShowCreateTable(_)
-            | Statement::ShowCreateFlow(_)
-            | Statement::ShowCreateView(_),
-            _,
-        ) => Ok(vec![
-            FieldInfo::new(
-                "name".to_string(),
-                None,
-                None,
-                Type::TEXT,
-                format.format_for(0),
-            ),
-            FieldInfo::new(
-                "create_statement".to_string(),
-                None,
-                None,
-                Type::TEXT,
-                format.format_for(1),
-            ),
-        ]),
+        SqlPlan::Statement(Statement::ShowCreateDatabase(_), _) => {
+            schema_to_pg(&SHOW_CREATE_DATABASE_OUTPUT_SCHEMA, format, None).map_err(convert_err)
+        }
+        SqlPlan::Statement(Statement::ShowCreateTable(_), _) => {
+            schema_to_pg(&SHOW_CREATE_TABLE_OUTPUT_SCHEMA, format, None).map_err(convert_err)
+        }
+        SqlPlan::Statement(Statement::ShowCreateFlow(_), _) => {
+            schema_to_pg(&SHOW_CREATE_FLOW_OUTPUT_SCHEMA, format, None).map_err(convert_err)
+        }
+        SqlPlan::Statement(Statement::ShowCreateView(_), _) => {
+            schema_to_pg(&SHOW_CREATE_VIEW_OUTPUT_SCHEMA, format, None).map_err(convert_err)
+        }
         #[cfg(feature = "enterprise")]
         SqlPlan::Statement(Statement::ShowCreateTrigger(_), _) => Ok(vec![
             FieldInfo::new(
@@ -793,15 +785,6 @@ fn describe_fields(
                 format.format_for(5),
             ),
         ]),
-
-        #[cfg(feature = "enterprise")]
-        SqlPlan::Statement(Statement::ShowTriggers(_), _) => Ok(vec![FieldInfo::new(
-            "name".to_string(),
-            None,
-            None,
-            Type::TEXT,
-            format.format_for(0),
-        )]),
         // we will not support other show statements for extended query protocol at least for now.
         // because the return columns is not predictable at this stage
         SqlPlan::Shortcut(query) => {
@@ -815,9 +798,8 @@ fn describe_fields(
                 Ok(vec![])
             }
         }
-        // Single column named after the variable (see `query::sql::show_variable`).
         SqlPlan::Statement(Statement::ShowVariables(show), _) => Ok(vec![FieldInfo::new(
-            show.variable.to_string().to_uppercase(),
+            show_variable_column_name(&show.variable),
             None,
             None,
             Type::TEXT,
