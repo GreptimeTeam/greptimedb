@@ -1617,7 +1617,7 @@ async fn submit_abandoned(
     workers.submit_to_worker(region_id, request).await.unwrap();
 }
 
-/// Waits until the monotonic clock is past `instant`.
+/// A lease fence accepts a lease sent at its own instant, so a test of it waits past an instant.
 fn tick_past(instant: Instant) {
     while Instant::now() <= instant {}
 }
@@ -1637,6 +1637,7 @@ fn apply_leader_lease(engine: &MitoEngine, region_id: RegionId, sent_at: Instant
 async fn test_abandoned_downgrade_is_dropped_at_pickup(#[case] state: SettableRegionRoleState) {
     let (_env, engine, region, rows) = create_leader_region("abandoned-downgrade-pickup").await;
     let (region_id, sent_before) = (region.region_id, Instant::now());
+    tick_past(sent_before);
     submit_abandoned(&engine, region_id, state).await;
     // The worker handles the put after the abandoned change.
     let put = submit_request(&engine, region_id, put_request(rows)).await;
@@ -1661,8 +1662,7 @@ async fn test_abandoned_downgrade_is_dropped_under_the_manifest_lock(
     let (region_id, manifest) = (region.region_id, &region.manifest_ctx.manifest_manager);
     let read_guard = manifest.read().await;
     let role_change = submit_role_change(&engine, region_id, state).await;
-    // The worker fenced writes when it picked the change up; its step queues for the lock, so
-    // the fair lock takes no more readers.
+    // The worker fenced writes at pickup; its step queued for the fair lock refuses readers.
     let put = submit_request(&engine, region_id, put_request(rows.clone())).await;
     let error = write_result(None, put).await.unwrap_err();
     assert_eq!(StatusCode::RegionNotReady, error.status_code());
