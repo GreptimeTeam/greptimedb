@@ -20,16 +20,13 @@ mod election;
 mod head;
 mod probe;
 mod store;
-#[cfg(feature = "testing")]
-pub mod testing;
-#[cfg(any(test, feature = "testing"))]
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 mod tests;
 
 pub use authority::{
     Authority, AuthorityMutation, AuthorityPrecondition, AuthorityStatus, FencingToken,
     TakeoverOutcome,
 };
-pub use election::ObjectStoreElection;
+pub use election::{ElectionEvent, ObjectStoreElection};
 pub use head::{AuthorityHead, HEAD_FORMAT_VERSION, NodeIdentity};
 pub use store::{AuthorityState, HeadStore};

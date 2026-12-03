@@ -15,28 +15,40 @@
 #[cfg(test)]
 mod tests;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use common_telemetry::warn;
 use futures::{StreamExt, stream};
-use object_store::{Entry, Error, ErrorKind, Metadata};
+use object_store::{Entry, Error, ErrorKind, Metadata, ObjectStore, util};
 use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
-use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep, sleep_until, timeout_at};
+use tokio::time::{Instant, sleep_until, timeout_at};
 use uuid::Uuid;
 
-use crate::election::object_store::HeadStore;
-use crate::election::{CANDIDATE_LEASE_SECS, KEEP_ALIVE_INTERVAL_SECS, MetasrvNodeInfo};
+use crate::election::object_store::authority::utc_now_ns;
+use crate::election::{CANDIDATE_LEASE_SECS, MetasrvNodeInfo};
 use crate::error::{self, Result};
 
-const REFRESH_INTERVAL: Duration = Duration::from_secs(KEEP_ALIVE_INTERVAL_SECS);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
 const DISCOVERY_CONCURRENCY: usize = 8;
-const INITIAL_BACKOFF: Duration = Duration::from_millis(100);
-const MAX_BACKOFF: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PutCandidateOutcome {
+    Written,
+    TemporaryFailure,
+    PermanentFailure,
+}
+
+/// Storage and discovery I/O for candidate records under `<prefix>/candidates/`.
+pub(crate) struct CandidateStore {
+    operator: ObjectStore,
+    candidate_prefix: String,
+    wall_now_ns: Arc<dyn Fn() -> i128 + Send + Sync>,
+}
 
 #[derive(Serialize, Deserialize)]
 struct CandidateRecord {
@@ -44,56 +56,65 @@ struct CandidateRecord {
     refresh_id: Uuid,
 }
 
-impl HeadStore {
-    pub(super) async fn register_candidate(
-        &self,
-        node_info: &MetasrvNodeInfo,
-        now: impl Fn() -> i128 + Copy,
-    ) {
-        tokio::join!(self.refresh(node_info), self.clean_periodically(now));
+impl CandidateStore {
+    pub(crate) fn new(operator: ObjectStore, prefix: &str) -> Self {
+        Self::with_clock(operator, prefix, Arc::new(utc_now_ns))
     }
 
-    async fn refresh(&self, node_info: &MetasrvNodeInfo) {
-        let path = self.path(&node_info.addr);
-        let mut backoff = INITIAL_BACKOFF;
-        loop {
-            let body = serde_json::to_vec(&CandidateRecord {
-                node_info: node_info.clone(),
-                refresh_id: Uuid::new_v4(),
-            });
-            let result = match body {
-                Ok(body) => bounded(self.operator.write(&path, body)).await,
-                Err(error) => {
-                    warn!(error; "Could not serialize object store election candidate at {path}");
-                    sleep(REFRESH_INTERVAL).await;
-                    continue;
-                }
-            };
-            let delay = match result {
-                Ok(_) => {
-                    backoff = INITIAL_BACKOFF;
-                    REFRESH_INTERVAL
-                }
-                Err(error) => {
-                    warn!(error; "Could not refresh object store election candidate at {path}");
-                    if error.is_temporary() {
-                        let delay = backoff;
-                        backoff = (backoff * 2).min(MAX_BACKOFF);
-                        delay
-                    } else {
-                        backoff = INITIAL_BACKOFF;
-                        REFRESH_INTERVAL
-                    }
-                }
-            };
-            sleep(delay).await;
+    #[cfg(test)]
+    pub(crate) fn new_for_test(
+        operator: ObjectStore,
+        prefix: &str,
+        wall_now_ns: Arc<dyn Fn() -> i128 + Send + Sync>,
+    ) -> Self {
+        Self::with_clock(operator, prefix, wall_now_ns)
+    }
+
+    fn with_clock(
+        operator: ObjectStore,
+        prefix: &str,
+        wall_now_ns: Arc<dyn Fn() -> i128 + Send + Sync>,
+    ) -> Self {
+        // OpenDAL list entries use paths relative to the configured root.
+        let candidate_prefix = util::join_dir(prefix, "candidates")
+            .trim_start_matches('/')
+            .to_string();
+        Self {
+            operator,
+            candidate_prefix,
+            wall_now_ns,
         }
     }
 
-    pub(super) async fn all_candidates(
-        &self,
-        now: impl Fn() -> i128,
-    ) -> Result<Vec<MetasrvNodeInfo>> {
+    /// Writes a fresh candidate record for `node_info` with a new refresh identifier.
+    pub(crate) async fn put_candidate(&self, node_info: &MetasrvNodeInfo) -> PutCandidateOutcome {
+        let path = self.path(&node_info.addr);
+        let body = match serde_json::to_vec(&CandidateRecord {
+            node_info: node_info.clone(),
+            refresh_id: Uuid::new_v4(),
+        }) {
+            Ok(body) => body,
+            Err(error) => {
+                warn!(error; "Could not serialize object store election candidate at {path}");
+                return PutCandidateOutcome::PermanentFailure;
+            }
+        };
+        match bounded(self.operator.write(&path, body)).await {
+            Ok(_) => PutCandidateOutcome::Written,
+            Err(error) => {
+                let outcome = if error.is_temporary() {
+                    PutCandidateOutcome::TemporaryFailure
+                } else {
+                    PutCandidateOutcome::PermanentFailure
+                };
+                warn!(error; "Could not refresh object store election candidate at {path}");
+                outcome
+            }
+        }
+    }
+
+    /// Lists and reads fresh candidates within the shared discovery deadline.
+    pub(crate) async fn all_candidates(&self) -> Result<Vec<MetasrvNodeInfo>> {
         let deadline = Instant::now() + DISCOVERY_TIMEOUT;
         let entries = self.list(deadline).await?;
         let reads = stream::iter(entries.into_iter().enumerate())
@@ -117,7 +138,7 @@ impl HeadStore {
                 },
             }
         }
-        let now = now();
+        let now = (self.wall_now_ns)();
         completed.sort_unstable_by_key(|(index, _, _)| *index);
         Ok(completed
             .into_iter()
@@ -126,55 +147,50 @@ impl HeadStore {
             .collect())
     }
 
-    async fn clean_periodically(&self, now: impl Fn() -> i128) {
+    /// Scans candidate records once and conditionally deletes entries past their TTL.
+    pub(crate) async fn clean_expired(&self) {
         let capability = self.operator.info().capability();
-        // HeadStore adds only instrumentation, so these conditions are native.
+        // The shared operator from HeadStore carries only instrumentation layers, so
+        // these conditions reflect native backend capabilities.
         if !capability.delete
             || !(capability.delete_with_if_match || capability.delete_with_if_version_match)
         {
             return;
         }
+        let entries = match self.list(Instant::now() + IO_TIMEOUT).await {
+            Ok(entries) => entries,
+            Err(error) => {
+                warn!(error; "Could not list object store election candidates for cleanup");
+                return;
+            }
+        };
 
-        let mut interval = interval_at(Instant::now() + REFRESH_INTERVAL, REFRESH_INTERVAL);
-        interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        loop {
-            interval.tick().await;
-            let entries = match self.list(Instant::now() + IO_TIMEOUT).await {
-                Ok(entries) => entries,
-                Err(error) => {
-                    warn!(error; "Could not list object store election candidates for cleanup");
-                    continue;
-                }
+        for entry in entries {
+            let Some((_, metadata)) = self.read(&entry, Instant::now() + IO_TIMEOUT).await else {
+                continue;
             };
-
-            for entry in entries {
-                let Some((_, metadata)) = self.read(&entry, Instant::now() + IO_TIMEOUT).await
-                else {
-                    continue;
-                };
-                // Match the version-first selection of OpenDAL's if_not_changed.
-                let identity = match (capability.delete_with_if_version_match, metadata.version()) {
-                    (true, Some(version)) => Some(version),
-                    _ if capability.delete_with_if_match => {
-                        metadata.etag().filter(|etag| etag.trim() != "*")
-                    }
-                    _ => None,
-                };
-                if expired(&metadata, now())
-                    && identity.is_some_and(|id| !id.trim().is_empty())
-                    && let Err(error) = bounded(
-                        self.operator
-                            .delete_with(entry.path())
-                            .if_not_changed(&metadata),
-                    )
-                    .await
-                    && !matches!(
-                        error.kind(),
-                        ErrorKind::ConditionNotMatch | ErrorKind::Conflict | ErrorKind::NotFound
-                    )
-                {
-                    warn!(error; "Could not delete expired object store election candidate at {}", entry.path());
+            // Match the version-first selection of OpenDAL's if_not_changed.
+            let identity = match (capability.delete_with_if_version_match, metadata.version()) {
+                (true, Some(version)) => Some(version),
+                _ if capability.delete_with_if_match => {
+                    metadata.etag().filter(|etag| etag.trim() != "*")
                 }
+                _ => None,
+            };
+            if expired(&metadata, (self.wall_now_ns)())
+                && identity.is_some_and(|id| !id.trim().is_empty())
+                && let Err(error) = bounded(
+                    self.operator
+                        .delete_with(entry.path())
+                        .if_not_changed(&metadata),
+                )
+                .await
+                && !matches!(
+                    error.kind(),
+                    ErrorKind::ConditionNotMatch | ErrorKind::Conflict | ErrorKind::NotFound
+                )
+            {
+                warn!(error; "Could not delete expired object store election candidate at {}", entry.path());
             }
         }
     }

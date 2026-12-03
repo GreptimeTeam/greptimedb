@@ -15,11 +15,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
-#[cfg(test)]
 use common_error::ext::{ErrorExt, RetryHint};
-#[cfg(test)]
 use common_error::status_code::StatusCode;
-#[cfg(test)]
 use object_store::layers::RetryLayer;
 use object_store::layers::mock::{
     Buffer, BytesRange, Capability, Error, ErrorKind, Metadata, MetadataBuilder, OpCopy,
@@ -784,7 +781,6 @@ async fn test_head_write_retry_detection_control() {
     }
 }
 
-#[cfg(test)]
 async fn failed_write(store: &HeadStore, backend: &Backend, replace: bool) -> crate::error::Error {
     let expected = if replace {
         store.create_initial_head().await.unwrap();
@@ -972,7 +968,6 @@ async fn test_head_state_namespace_binding() {
     assert_eq!(backend.data.lock().unwrap().writes, 1);
 }
 
-#[cfg(test)]
 fn metadata_value(etag: Option<&str>, version: Option<&str>, time: bool) -> Metadata {
     let mut builder = MetadataBuilder::file(0);
     if let Some(etag) = etag {
@@ -1080,10 +1075,8 @@ async fn test_probe_rejects_mutation_despite_conflict() {
     }
 }
 
-#[cfg(test)]
 const INITIAL: &str =
     r#"{"format_version":1,"owner":null,"epoch":0,"lease_deadline_ms":0,"write_seq":0}"#;
-#[cfg(test)]
 const OWNED: &str = r#"{"format_version":1,"owner":{"addr":"127.0.0.1:3002","incarnation_id":"550e8400-e29b-41d4-a716-446655440000"},"epoch":1,"lease_deadline_ms":1794528010000,"write_seq":1}"#;
 
 #[test]

@@ -22,100 +22,71 @@ use rand::Rng;
 use snafu::OptionExt;
 use tokio::sync::broadcast::{self, Receiver, Sender};
 use tokio::sync::watch;
-use tokio::time::{sleep, sleep_until};
+use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep, sleep_until};
 
-use crate::election::object_store::authority::{CLOCK_GUARD, LEASE};
+use crate::election::object_store::candidates::{CandidateStore, PutCandidateOutcome};
 use crate::election::object_store::{
     Authority, AuthorityStatus, FencingToken, HeadStore, NodeIdentity, TakeoverOutcome,
 };
-use crate::election::{
-    Election, LeaderChangeMessage, LeaderKey, LeaderTerm, LeaderTermGate, LeaderValue,
-    MetasrvNodeInfo,
-};
+use crate::election::{KEEP_ALIVE_INTERVAL_SECS, MetasrvNodeInfo};
 use crate::error::{self, Result};
 
-/// Election and discovery for one metasrv process sharing one Authority writer.
+const CANDIDATE_REFRESH_INTERVAL: Duration = Duration::from_secs(KEEP_ALIVE_INTERVAL_SECS);
+const CANDIDATE_INITIAL_BACKOFF: Duration = Duration::from_millis(100);
+const CANDIDATE_MAX_BACKOFF: Duration = Duration::from_secs(5);
+
+/// Local leadership transitions published by [`ObjectStoreElection`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElectionEvent {
+    /// A confirmed takeover published a new local term.
+    Elected(FencingToken),
+    /// An active published local term retired.
+    StepDown(FencingToken),
+}
+
+/// Election and discovery for one metasrv process sharing one [`Authority`] writer.
 pub struct ObjectStoreElection {
     authority: Authority,
+    candidates: CandidateStore,
     identity: NodeIdentity,
-    store: Arc<HeadStore>,
     terms: Mutex<Terms>,
     campaign: tokio::sync::Mutex<()>,
     registration: tokio::sync::Mutex<()>,
 }
 
-struct Terms {
-    active: Option<Term>,
-    require_readiness: bool,
-    events: Option<Sender<LeaderChangeMessage>>,
-}
-
-impl Terms {
-    fn subscribe(&self) -> Receiver<LeaderChangeMessage> {
-        self.events
-            .as_ref()
-            .map_or_else(|| broadcast::channel(1).1, Sender::subscribe)
-    }
-}
-
-struct Term {
-    token: FencingToken,
-    id: LeaderTerm,
-    ready: bool,
-    key: Arc<dyn LeaderKey>,
-    infancy: bool,
-}
-
-#[derive(Debug)]
-struct ObjectStoreLeaderKey {
-    name: String,
-    key: String,
-    term: LeaderTerm,
-}
-
-impl LeaderKey for ObjectStoreLeaderKey {
-    fn name(&self) -> &[u8] {
-        self.name.as_bytes()
-    }
-
-    fn key(&self) -> &[u8] {
-        self.key.as_bytes()
-    }
-
-    fn term(&self) -> Option<LeaderTerm> {
-        Some(self.term)
-    }
-
-    fn revision(&self) -> i64 {
-        self.term.epoch as i64
-    }
-
-    fn lease_id(&self) -> i64 {
-        self.revision()
-    }
-}
-
 impl ObjectStoreElection {
     /// Creates an election for the identity generated once at process startup.
     pub fn new(store: Arc<HeadStore>, identity: NodeIdentity) -> Self {
-        let authority = Authority::new(store.clone(), identity.clone());
-        Self::with_authority(store, identity, authority, 100)
+        let candidates = CandidateStore::new(store.operator.clone(), store.prefix());
+        let authority = Authority::new(store, identity.clone());
+        Self::with_components(identity, authority, candidates)
     }
 
-    fn with_authority(
+    #[cfg(test)]
+    pub(crate) fn new_for_test(
         store: Arc<HeadStore>,
         identity: NodeIdentity,
-        authority: Authority,
-        event_capacity: usize,
+        wall_now_ns: impl Fn() -> i128 + Send + Sync + 'static,
     ) -> Self {
-        let (events, _) = broadcast::channel(event_capacity);
+        let clock: Arc<dyn Fn() -> i128 + Send + Sync> = Arc::new(wall_now_ns);
+        let candidates =
+            CandidateStore::new_for_test(store.operator.clone(), store.prefix(), clock.clone());
+        let authority = Authority::new_for_election_test(store, identity.clone(), move || clock());
+        Self::with_components(identity, authority, candidates)
+    }
+
+    fn with_components(
+        identity: NodeIdentity,
+        authority: Authority,
+        candidates: CandidateStore,
+    ) -> Self {
+        let (events, _) = broadcast::channel(100);
         Self {
             authority,
+            candidates,
             identity,
-            store,
             terms: Mutex::new(Terms {
                 active: None,
-                require_readiness: false,
                 events: Some(events),
             }),
             campaign: tokio::sync::Mutex::new(()),
@@ -123,33 +94,99 @@ impl ObjectStoreElection {
         }
     }
 
-    #[cfg(any(test, feature = "testing"))]
-    pub(super) fn new_for_test(
-        store: Arc<HeadStore>,
-        identity: NodeIdentity,
-        wall_now_ns: impl Fn() -> i128 + Send + Sync + 'static,
-    ) -> Self {
-        Self::new_for_test_with_capacity(store, identity, wall_now_ns, 100)
+    /// Returns this process's [`NodeIdentity`].
+    pub fn identity(&self) -> &NodeIdentity {
+        &self.identity
     }
 
-    #[cfg(any(test, feature = "testing"))]
-    pub(super) fn new_for_test_with_capacity(
-        store: Arc<HeadStore>,
-        identity: NodeIdentity,
-        wall_now_ns: impl Fn() -> i128 + Send + Sync + 'static,
-        event_capacity: usize,
-    ) -> Self {
-        let authority =
-            Authority::new_for_election_test(store.clone(), identity.clone(), wall_now_ns);
-        Self::with_authority(store, identity, authority, event_capacity)
+    /// Returns the fencing token of the active published local term, if its lease is still live.
+    pub fn current_token(&self) -> Option<FencingToken> {
+        self.with_live_term(|term| term.token)
     }
 
-    #[cfg(feature = "testing")]
-    pub(super) fn send_event_for_test(&self, message: LeaderChangeMessage) {
-        self.terms().events.as_ref().unwrap().send(message).unwrap();
+    /// Returns `true` while a published local term matches [`Authority`]'s active term and deadline.
+    pub fn is_leader(&self) -> bool {
+        self.current_token().is_some()
     }
 
-    /// Stops local leadership and discovery, waits for active drivers and closes
+    /// Returns `true` once after a new local term is published, while that term remains active.
+    pub fn in_leader_infancy(&self) -> bool {
+        self.with_live_term(|term| std::mem::take(&mut term.infancy))
+            .unwrap_or(false)
+    }
+
+    /// Publishes and refreshes this node's candidate record until shutdown.
+    pub async fn register_candidate(&self, node_info: &MetasrvNodeInfo) -> Result<()> {
+        let _registration = self.registration.lock().await;
+        tokio::select! {
+            biased;
+            _ = self.authority.wait_closed() => {},
+            _ = async {
+                tokio::join!(
+                    self.refresh_candidate(node_info),
+                    self.clean_candidates_periodically(),
+                );
+            } => {},
+        }
+        error::AuthorityClosedSnafu.fail()
+    }
+
+    /// Lists fresh candidate records within the shared discovery budget.
+    pub async fn all_candidates(&self) -> Result<Vec<MetasrvNodeInfo>> {
+        tokio::select! {
+            biased;
+            _ = self.authority.wait_closed() => error::AuthorityClosedSnafu.fail(),
+            result = self.candidates.all_candidates() => result,
+        }
+    }
+
+    /// Drives takeovers and waits for [`Authority`] to renew or retire each term until shutdown.
+    pub async fn campaign(&self) -> Result<()> {
+        let _campaign = self.campaign.lock().await;
+        self.drive_campaign().await;
+        error::AuthorityClosedSnafu.fail()
+    }
+
+    /// Retires any active published local term without modifying the remote Head.
+    pub fn reset_campaign(&self) {
+        let mut terms = self.terms();
+        if let Some(epoch) = terms.active.as_ref().map(|term| term.token.epoch()) {
+            self.finish_term(&mut terms, epoch);
+        }
+    }
+
+    /// Reads the Head and returns the current owner if its routing window has not elapsed.
+    pub async fn leader(&self) -> Result<NodeIdentity> {
+        let leader = self
+            .authority
+            .active_leader()
+            .await?
+            .context(error::ElectionNoLeaderSnafu)?;
+        if leader.owner == self.identity
+            && self.current_token().map(|token| token.epoch()) != Some(leader.epoch)
+        {
+            return error::ElectionNoLeaderSnafu.fail();
+        }
+        Ok(leader.owner)
+    }
+
+    /// Clears ownership in the Head if this node holds an active published local term.
+    pub async fn resign(&self) -> Result<()> {
+        if let Some(token) = self.current_token() {
+            self.authority.resign(&token).await?;
+        }
+        Ok(())
+    }
+
+    /// Subscribes to local leadership transition events.
+    pub fn subscribe_leader_change(&self) -> Receiver<ElectionEvent> {
+        self.terms()
+            .events
+            .as_ref()
+            .map_or_else(|| broadcast::channel(1).1, Sender::subscribe)
+    }
+
+    /// Stops local leadership and discovery, waits for active drivers, and closes
     /// the event stream. An already authorized remote PUT may still complete.
     pub async fn shutdown(&self) {
         self.authority.shutdown().await;
@@ -158,57 +195,67 @@ impl ObjectStoreElection {
         self.terms().events.take();
     }
 
+    async fn refresh_candidate(&self, node_info: &MetasrvNodeInfo) {
+        let mut backoff = CANDIDATE_INITIAL_BACKOFF;
+        loop {
+            let delay = match self.candidates.put_candidate(node_info).await {
+                PutCandidateOutcome::Written | PutCandidateOutcome::PermanentFailure => {
+                    backoff = CANDIDATE_INITIAL_BACKOFF;
+                    CANDIDATE_REFRESH_INTERVAL
+                }
+                PutCandidateOutcome::TemporaryFailure => {
+                    let delay = backoff;
+                    backoff = (backoff * 2).min(CANDIDATE_MAX_BACKOFF);
+                    delay
+                }
+            };
+            sleep(delay).await;
+        }
+    }
+
+    async fn clean_candidates_periodically(&self) {
+        let mut interval = interval_at(
+            Instant::now() + CANDIDATE_REFRESH_INTERVAL,
+            CANDIDATE_REFRESH_INTERVAL,
+        );
+        interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            self.candidates.clean_expired().await;
+        }
+    }
+
     fn terms(&self) -> MutexGuard<'_, Terms> {
         self.terms.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn with_live_term<T>(&self, f: impl FnOnce(&mut Term) -> T) -> Option<T> {
-        self.with_active_lease(&mut self.terms(), f)
-    }
-
-    fn with_active_lease<T>(&self, terms: &mut Terms, f: impl FnOnce(&mut Term) -> T) -> Option<T> {
+        let mut terms = self.terms();
         let term = terms.active.as_mut()?;
-        self.authority.with_status(|status| match status {
-            AuthorityStatus::Leader { epoch, .. } if epoch == term.token.epoch() => Some(f(term)),
-            _ => None,
-        })
+        self.authority
+            .is_active_epoch(term.token.epoch())
+            .then(|| f(term))
     }
 
     fn publish(&self, token: FencingToken) -> Option<PublishedTerm<'_>> {
         let mut terms = self.terms();
         let epoch = token.epoch();
-        self.authority.with_status(|status| {
-            let AuthorityStatus::Leader { epoch: current, .. } = status else {
-                return None;
-            };
-            if current != epoch || terms.active.is_some() {
-                return None;
-            }
-            let id = LeaderTerm {
-                incarnation_id: self.identity.incarnation_id,
-                epoch,
-            };
-            let key: Arc<dyn LeaderKey> = Arc::new(ObjectStoreLeaderKey {
-                name: self.store.head_path.clone(),
-                key: format!("{}:{epoch}", id.incarnation_id),
-                term: id,
-            });
-            let _ = terms
-                .events
-                .as_ref()?
-                .send(LeaderChangeMessage::Elected(key.clone()));
-            terms.active = Some(Term {
-                token,
-                id,
-                ready: !terms.require_readiness,
-                key,
-                // Metasrv already resets its caches in the readiness flow.
-                infancy: !terms.require_readiness,
-            });
-            Some(PublishedTerm {
-                election: self,
-                epoch,
-            })
+        let Some(events) = &terms.events else {
+            self.authority.retire_leader(epoch);
+            return None;
+        };
+        if terms.active.is_some() || !self.authority.is_active_epoch(epoch) {
+            self.authority.retire_leader(epoch);
+            return None;
+        }
+        let _ = events.send(ElectionEvent::Elected(token));
+        terms.active = Some(Term {
+            token,
+            infancy: true,
+        });
+        Some(PublishedTerm {
+            election: self,
+            epoch,
         })
     }
 
@@ -222,7 +269,7 @@ impl ObjectStoreElection {
             if let Some(term) = terms.active.take()
                 && let Some(events) = &terms.events
             {
-                let _ = events.send(LeaderChangeMessage::StepDown(term.key));
+                let _ = events.send(ElectionEvent::StepDown(term.token));
             }
         }
     }
@@ -287,6 +334,16 @@ impl ObjectStoreElection {
     }
 }
 
+struct Terms {
+    active: Option<Term>,
+    events: Option<Sender<ElectionEvent>>,
+}
+
+struct Term {
+    token: FencingToken,
+    infancy: bool,
+}
+
 /// Owns cleanup even when the caller drops its campaign future.
 struct PublishedTerm<'a> {
     election: &'a ObjectStoreElection,
@@ -297,140 +354,5 @@ impl Drop for PublishedTerm<'_> {
     fn drop(&mut self) {
         self.election
             .finish_term(&mut self.election.terms(), self.epoch);
-    }
-}
-
-impl LeaderTermGate for ObjectStoreElection {
-    fn require_readiness(&self) {
-        let mut terms = self.terms();
-        if !terms.require_readiness {
-            terms.require_readiness = true;
-            if let Some(term) = &mut terms.active {
-                term.ready = false;
-                term.infancy = false;
-            }
-        }
-    }
-
-    fn current_term(&self) -> Option<LeaderTerm> {
-        self.with_live_term(|term| term.id)
-    }
-
-    fn subscribe_with_current_term(&self) -> (Receiver<LeaderChangeMessage>, Option<LeaderTerm>) {
-        let mut terms = self.terms();
-        let events = terms.subscribe();
-        let current = self.with_active_lease(&mut terms, |term| term.id);
-        (events, current)
-    }
-
-    fn mark_ready(&self, id: LeaderTerm) -> bool {
-        self.with_live_term(|term| {
-            if term.id == id {
-                term.ready = true;
-                true
-            } else {
-                false
-            }
-        })
-        .unwrap_or(false)
-    }
-
-    fn clear_readiness(&self) {
-        let mut terms = self.terms();
-        if terms.require_readiness
-            && let Some(term) = &mut terms.active
-        {
-            term.ready = false;
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl Election for ObjectStoreElection {
-    type Leader = LeaderValue;
-
-    fn is_leader(&self) -> bool {
-        self.with_live_term(|term| term.ready).unwrap_or(false)
-    }
-
-    fn leader_term_gate(&self) -> Option<&dyn LeaderTermGate> {
-        Some(self)
-    }
-
-    fn in_leader_infancy(&self) -> bool {
-        self.with_live_term(|term| std::mem::take(&mut term.infancy))
-            .unwrap_or(false)
-    }
-
-    async fn register_candidate(&self, node_info: &MetasrvNodeInfo) -> Result<()> {
-        let _registration = self.registration.lock().await;
-        tokio::select! {
-            biased;
-            _ = self.authority.wait_closed() => {},
-            _ = self.store.register_candidate(node_info, || self.authority.wall_now_ns()) => {},
-        }
-        error::AuthorityClosedSnafu.fail()
-    }
-
-    async fn all_candidates(&self) -> Result<Vec<MetasrvNodeInfo>> {
-        tokio::select! {
-            biased;
-            _ = self.authority.wait_closed() => error::AuthorityClosedSnafu.fail(),
-            result = self.store.all_candidates(|| self.authority.wall_now_ns()) => result,
-        }
-    }
-
-    async fn campaign(&self) -> Result<()> {
-        // Keep one driver through all terms. Metasrv's reset after campaign()
-        // returns can only occur after shutdown, when no other term can start.
-        let _campaign = self.campaign.lock().await;
-        self.drive_campaign().await;
-        error::AuthorityClosedSnafu.fail()
-    }
-
-    async fn reset_campaign(&self) {
-        let mut terms = self.terms();
-        if let Some(epoch) = terms.active.as_ref().map(|term| term.token.epoch()) {
-            self.finish_term(&mut terms, epoch);
-        }
-    }
-
-    async fn leader(&self) -> Result<LeaderValue> {
-        let state = self.authority.head().await?;
-        let now = self.authority.wall_now_ns();
-        if !self.authority.is_current_owner(&state)? {
-            return error::ElectionNoLeaderSnafu.fail();
-        }
-        let owner = state
-            .head()
-            .owner
-            .as_ref()
-            .filter(|owner| !owner.addr.is_empty())
-            .context(error::ElectionNoLeaderSnafu)?;
-        let modified = state
-            .metadata()
-            .last_modified()
-            .context(error::AuthorityMetadataSnafu {
-                reason: "read returned no last_modified",
-            })?;
-        if now >= modified.into_inner().as_nanosecond() + (LEASE - CLOCK_GUARD).as_nanos() as i128
-            || (owner == &self.identity
-                && self.with_live_term(|term| term.token.epoch()) != Some(state.head().epoch()))
-        {
-            return error::ElectionNoLeaderSnafu.fail();
-        }
-
-        Ok(LeaderValue(owner.addr.clone()))
-    }
-
-    async fn resign(&self) -> Result<()> {
-        if let Some(token) = self.with_live_term(|term| term.token) {
-            self.authority.resign(&token).await?;
-        }
-        Ok(())
-    }
-
-    fn subscribe_leader_change(&self) -> Receiver<LeaderChangeMessage> {
-        self.terms().subscribe()
     }
 }

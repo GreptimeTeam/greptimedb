@@ -48,9 +48,9 @@ impl AuthorityState {
 /// Protocol-specific storage. Writes are never transparently retried.
 pub struct HeadStore {
     pub(crate) operator: ObjectStore,
+    prefix: String,
     pub(crate) head_path: String,
     pub(crate) probe_prefix: String,
-    pub(super) candidate_prefix: String,
     scope: Arc<StoreScope>,
 }
 
@@ -91,17 +91,18 @@ impl HeadStore {
         let operator = util::with_instrument_layers(operator, false);
         Self {
             operator,
+            prefix: prefix.to_string(),
             head_path: util::join_path(prefix, "authority/head.json"),
             probe_prefix: util::join_dir(prefix, "probes"),
-            // OpenDAL list entries use paths relative to the configured root.
-            candidate_prefix: util::join_dir(prefix, "candidates")
-                .trim_start_matches('/')
-                .to_string(),
             scope: Arc::new(StoreScope),
         }
     }
 
-    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    #[cfg(test)]
     pub(crate) fn new_for_test(operator: ObjectStore, prefix: &str) -> Self {
         Self::new(operator, prefix)
     }

@@ -402,7 +402,7 @@ struct AuthorityState {
 # Existing Election integration
 Keep the existing `Election` trait and routing flow. `campaign()` drives takeovers and waits for Authority to renew or retire each term. Result resolution and service recovery follow *Outcomes*. `is_leader()` admits requests only while the published term matches Authority’s active term and its local deadline has yet to elapse. Head updates also enforce fencing and preconditions.
 
-Metasrv enables term readiness on the shared object-store election before serving requests. It clears both caches and runs the leadership startup callbacks, then checks the same process incarnation and epoch under the lease's admission lock before opening requests. When event delivery lags, Metasrv retires the started term, resubscribes, and initializes the term reported by the local election snapshot. Confirmed ownership loss, reset, and resignation retire an active term through the same event handlers. Remember retired terms locally even while the Head still names this node. `Elected` and `StepDown` occur only on actual transitions, and the infancy flag remains one-shot. Standalone Metasrv does not use this backend.
+Confirmed ownership loss, reset, and resignation retire an active term through the same existing event handlers. Remember retired terms locally even while the Head still names this node. `Elected` and `StepDown` occur only on actual transitions, and the infancy flag remains one-shot. Standalone Metasrv does not use this backend.
 
 ## Routing hints
 

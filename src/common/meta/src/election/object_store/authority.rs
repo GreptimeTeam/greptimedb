@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use chrono::Utc;
+use snafu::OptionExt;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until};
@@ -32,9 +33,9 @@ use crate::election::object_store::authority::writer::{Request, Resignation, Wri
 use crate::election::object_store::{AuthorityHead, AuthorityState, HeadStore, NodeIdentity};
 use crate::error::{self, Error, Result};
 
-pub(super) const LEASE: Duration = Duration::from_secs(10);
+const LEASE: Duration = Duration::from_secs(10);
 const RENEW_INTERVAL: Duration = Duration::from_secs(5);
-pub(super) const CLOCK_GUARD: Duration = Duration::from_secs(2);
+const CLOCK_GUARD: Duration = Duration::from_secs(2);
 const GET_TIMEOUT: Duration = Duration::from_millis(500);
 const QUEUE_CAPACITY: usize = 32;
 
@@ -148,6 +149,13 @@ pub enum AuthorityMutation {
     Resign,
 }
 
+/// Current Head owner verified within the conservative routing window.
+#[derive(Debug)]
+pub(crate) struct ActiveLeader {
+    pub(crate) owner: NodeIdentity,
+    pub(crate) epoch: u64,
+}
+
 /// Node-local Authority. Share one instance and its writer across callers.
 pub struct Authority {
     inner: Arc<Inner>,
@@ -161,18 +169,14 @@ impl Authority {
         Self::start(
             store,
             identity,
-            || {
-                let now = Utc::now();
-                i128::from(now.timestamp()) * 1_000_000_000
-                    + i128::from(now.timestamp_subsec_nanos())
-            },
+            utc_now_ns,
             QUEUE_CAPACITY,
             common_runtime::spawn_global,
         )
     }
 
-    #[cfg(any(test, feature = "testing"))]
-    pub(super) fn new_for_election_test(
+    #[cfg(test)]
+    pub(crate) fn new_for_election_test(
         store: Arc<HeadStore>,
         identity: NodeIdentity,
         wall_now_ns: impl Fn() -> i128 + Send + Sync + 'static,
@@ -211,21 +215,56 @@ impl Authority {
 
     /// Returns the local state, accounting for any elapsed monotonic deadline.
     pub fn status(&self) -> AuthorityStatus {
-        self.with_status(|status| status)
+        self.inner.update(|control, _| control.status)
     }
 
-    /// Runs a short local admission check under the writer's control lock.
-    pub(super) fn with_status<T>(&self, f: impl FnOnce(AuthorityStatus) -> T) -> T {
-        self.inner.update(|control, _| f(control.status))
+    /// Returns `true` if `epoch` is the active local leader term before its deadline.
+    pub(crate) fn is_active_epoch(&self, epoch: u64) -> bool {
+        self.inner.update(|control, _| {
+            matches!(
+                control.status,
+                AuthorityStatus::Leader { epoch: current, .. } if current == epoch
+            )
+        })
     }
 
-    pub(super) fn subscribe_status(&self) -> watch::Receiver<AuthorityStatus> {
+    /// Reads a coherent Head and returns its owner if still current and within the routing window.
+    pub(crate) async fn active_leader(&self) -> Result<Option<ActiveLeader>> {
+        let state = self.head().await?;
+        let now = (self.inner.wall_now_ns)();
+        if !self.is_current_owner(&state)? {
+            return Ok(None);
+        }
+        let Some(owner) = state
+            .head()
+            .owner
+            .as_ref()
+            .filter(|owner| !owner.addr.is_empty())
+        else {
+            return Ok(None);
+        };
+        let modified = state
+            .metadata()
+            .last_modified()
+            .context(error::AuthorityMetadataSnafu {
+                reason: "read returned no last_modified",
+            })?;
+        if now >= modified.into_inner().as_nanosecond() + (LEASE - CLOCK_GUARD).as_nanos() as i128 {
+            return Ok(None);
+        }
+        Ok(Some(ActiveLeader {
+            owner: owner.clone(),
+            epoch: state.head().epoch(),
+        }))
+    }
+
+    pub(crate) fn subscribe_status(&self) -> watch::Receiver<AuthorityStatus> {
         self.inner.status_tx.subscribe()
     }
 
     /// Checks whether a coherent read is still usable for routing. Historical
     /// reads can help resolve writes, even after seeing a newer owner.
-    pub(super) fn is_current_owner(&self, state: &AuthorityState) -> Result<bool> {
+    fn is_current_owner(&self, state: &AuthorityState) -> Result<bool> {
         self.inner.update(|control, _| {
             Admission::Read.check(control.status)?;
             Ok(control.snapshot.as_ref().is_some_and(|floor| {
@@ -235,11 +274,7 @@ impl Authority {
         })
     }
 
-    pub(super) fn wall_now_ns(&self) -> i128 {
-        (self.inner.wall_now_ns)()
-    }
-
-    pub(super) async fn wait_closed(&self) {
+    pub(crate) async fn wait_closed(&self) {
         self.inner
             .wait_until(|status| status == AuthorityStatus::Closed)
             .await;
@@ -247,7 +282,7 @@ impl Authority {
 
     /// Stops a published epoch locally. A resignation already in flight keeps
     /// its frozen deadline and completes through the writer.
-    pub(super) fn retire_leader(&self, epoch: u64) {
+    pub(crate) fn retire_leader(&self, epoch: u64) {
         self.inner.retire_leader(epoch);
     }
 
@@ -579,4 +614,9 @@ fn invalid_snapshot(reason: &'static str) -> Error {
 
 fn timeout(operation: &'static str) -> Error {
     error::AuthorityTimeoutSnafu { operation }.build()
+}
+
+pub(crate) fn utc_now_ns() -> i128 {
+    let now = Utc::now();
+    i128::from(now.timestamp()) * 1_000_000_000 + i128::from(now.timestamp_subsec_nanos())
 }

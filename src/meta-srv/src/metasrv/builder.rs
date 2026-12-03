@@ -691,13 +691,6 @@ impl MetasrvBuilder {
                 .with_role_idle_limit(Role::Datanode, datanode_lease.saturating_mul(5)),
         );
 
-        if let Some(gate) = election
-            .as_ref()
-            .and_then(|election| election.leader_term_gate())
-        {
-            gate.require_readiness();
-        }
-
         Ok(Metasrv {
             node_expiry_listener,
             state,

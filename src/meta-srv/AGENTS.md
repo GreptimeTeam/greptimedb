@@ -63,11 +63,7 @@ abstraction, election, key encoding, and the DDL manager live in `common-meta`;
   the recovered-procedure and concurrent-submission tests when changing this boundary.
 - **Leader election**: via `common-meta`'s election; transitions in `state.rs`.
   Node registration cleanup follows leadership when election is enabled and the
-  metasrv lifecycle otherwise. Object-store election uses the shared election
-  reference to gate requests until the current term's caches and leadership
-  callbacks are initialized. Its listener resynchronizes from the local lease
-  after lagging and retires each started term through the same cleanup path.
-  The builder sets role-specific idle limits on
+  metasrv lifecycle otherwise. The builder sets role-specific idle limits on
   the shared `NodeExpiryListener`.
 
 ## Public surface

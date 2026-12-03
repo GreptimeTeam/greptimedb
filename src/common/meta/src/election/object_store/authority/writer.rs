@@ -33,7 +33,7 @@ const READBACK_RESERVE: Duration = Duration::from_secs(1);
 const INITIAL_BACKOFF: Duration = Duration::from_millis(50);
 const MAX_BACKOFF: Duration = Duration::from_millis(400);
 
-pub(super) enum Request {
+pub(crate) enum Request {
     Takeover(oneshot::Sender<Result<TakeoverReply>>),
     Mutate {
         epoch: u64,
@@ -68,7 +68,7 @@ pub(crate) struct Writer {
 }
 
 impl Writer {
-    pub(super) fn new(inner: Arc<Inner>, request_rx: mpsc::Receiver<Request>) -> Self {
+    pub(crate) fn new(inner: Arc<Inner>, request_rx: mpsc::Receiver<Request>) -> Self {
         Self {
             inner,
             request_rx,

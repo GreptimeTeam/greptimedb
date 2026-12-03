@@ -25,7 +25,6 @@ use common_telemetry::{error, info, warn};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::broadcast::{self, Receiver, Sender};
-use uuid::Uuid;
 
 use crate::error::Result;
 
@@ -109,29 +108,6 @@ pub enum LeaderChangeMessage {
     StepDown(Arc<dyn LeaderKey>),
 }
 
-/// Identifies a published local lease across both restarts and re-elections.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LeaderTerm {
-    pub incarnation_id: Uuid,
-    pub epoch: u64,
-}
-
-/// Lets Metasrv admit requests only after initializing a specific lease.
-pub trait LeaderTermGate: Send + Sync {
-    fn require_readiness(&self);
-
-    /// Returns the locally published lease, including while it is being initialized.
-    fn current_term(&self) -> Option<LeaderTerm>;
-
-    /// Subscribes and snapshots the local lease without losing a transition between them.
-    fn subscribe_with_current_term(&self) -> (Receiver<LeaderChangeMessage>, Option<LeaderTerm>);
-
-    /// Opens admission only if this exact term still holds a valid lease.
-    fn mark_ready(&self, term: LeaderTerm) -> bool;
-
-    fn clear_readiness(&self);
-}
-
 /// LeaderKey is a key that represents the leader of metasrv.
 /// The structure is corresponding to [etcd_client::LeaderKey].
 pub trait LeaderKey: Send + Sync + Debug {
@@ -141,11 +117,6 @@ pub trait LeaderKey: Send + Sync + Debug {
     /// The key in byte. key is an opaque key representing the ownership of the election. If the key
     /// is deleted, then leadership is lost.
     fn key(&self) -> &[u8];
-
-    /// A complete term identity, when the election supports term readiness.
-    fn term(&self) -> Option<LeaderTerm> {
-        None
-    }
 
     /// The creation revision of the key.
     fn revision(&self) -> i64;
@@ -234,11 +205,6 @@ pub trait Election: Send + Sync {
 
     /// Returns `true` if current node is the leader.
     fn is_leader(&self) -> bool;
-
-    /// Exposes opt-in initialization fencing for backends with local terms.
-    fn leader_term_gate(&self) -> Option<&dyn LeaderTermGate> {
-        None
-    }
 
     /// When a new leader is born, it may need some initialization
     /// operations (asynchronous), this method tells us when these

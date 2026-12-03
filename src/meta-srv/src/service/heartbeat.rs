@@ -295,14 +295,6 @@ where
         req: &HeartbeatRequest,
         is_handshake: bool,
     ) -> Option<Result<HeartbeatResponse>> {
-        // Gate term-managed requests before any handler can update in-memory state.
-        if let Some(election) = &self.ctx.election
-            && election.leader_term_gate().is_some()
-            && !election.is_leader()
-        {
-            return Some(Ok(header_only(Some(Error::is_not_leader()))));
-        }
-
         let node_epoch = req.node_epoch;
         if self.sender_id.role != Role::Datanode || (node_epoch == 0 && is_handshake) {
             return None;
