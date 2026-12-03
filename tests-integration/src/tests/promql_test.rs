@@ -2876,10 +2876,11 @@ async fn native_host_value_rows(output: Output) -> Vec<(String, f64)> {
     rows
 }
 
-/// Alternatives that read their own field or name their own table are refused by the native route:
-/// a single scan carries one field list, and reads one table, for all of them.
+/// An `or` group reads its own field of its own rows: MetricsQL gives each group a whole selector,
+/// so groups selecting different fields read one scan each and answer the union of what they read.
+/// An alternative that names a table is still refused: one scan would read it for its siblings too.
 #[tokio::test(flavor = "multi_thread")]
-async fn native_promql_or_alternatives_with_their_own_field_or_table_are_refused() {
+async fn native_promql_or_alternatives_read_their_own_fields() {
     common_telemetry::init_default_ut_logging();
     let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
         "native_promql_or_field_alternatives",
@@ -2895,30 +2896,55 @@ async fn native_promql_or_alternatives_with_their_own_field_or_table_are_refused
     )
     .await;
 
-    for (query, refusal) in [
+    // `host="a"` carries `v=2` and `host="c"` `w=8`, so the groups answer those two samples, as the
+    // same `or` written out does.
+    for (query, written_out, expected) in [
         (
             r#"native_or_field{__field__="v", host="a" or __field__="w", host="c"}"#,
-            "or_alternatives_select_different_fields",
+            r#"native_or_field{__field__="v", host="a"} or native_or_field{__field__="w", host="c"}"#,
+            vec![("a".to_string(), 2.0), ("c".to_string(), 8.0)],
         ),
         (
+            // A group that names no rows keeps every row reading its field.
             r#"native_or_field{__field__="v", host="a" or __field__="w"}"#,
-            "or_alternatives_select_different_fields",
+            r#"native_or_field{__field__="v", host="a"} or native_or_field{__field__="w"}"#,
+            vec![("a".to_string(), 2.0), ("c".to_string(), 8.0)],
         ),
-        // A schema named by one alternative is that alternative's own: one scan would read it for
-        // the other, which never asked for it.
         (
-            r#"native_or_field{__schema__="public", host="a" or host="b"}"#,
-            "or_alternatives_name_a_table",
+            // A known gap, pinned to the written `or` rather than to what the query means: two
+            // groups whose fields differ but whose labels agree are one label set, and the union
+            // keeps a label set once per grid point, the left group's sample winning, so the right
+            // group's sample is dropped. A series' identity carries its metric name - the field
+            // here - so the two groups should each keep a sample; that gap is the binary `or`'s as
+            // well and is fixed elsewhere.
+            r#"native_or_field{__field__="v", host="a" or __field__="w", host="a"}"#,
+            r#"native_or_field{__field__="v", host="a"} or native_or_field{__field__="w", host="a"}"#,
+            vec![("a".to_string(), 2.0)],
         ),
     ] {
         let sql = format!("TQL EVAL (0, 0, '1s') {query}");
         observer.clear();
-        assert_native_decline(&instance, &sql, refusal, query).await;
-        assert!(
-            observer.fused().is_none(),
-            "{query}: one scan cannot answer these alternatives as they are written"
+        let native = native_host_value_rows(native_tql_output(&instance, &sql, true).await).await;
+        assert_native_rows_plan(&observer);
+        let sql = format!("TQL EVAL (0, 0, '1s') {written_out}");
+        let written = native_host_value_rows(native_tql_output(&instance, &sql, true).await).await;
+        assert_eq!(
+            written, native,
+            "{query} answers what `{written_out}` answers"
         );
+        assert_eq!(expected, native, "{query}");
     }
+
+    // A schema named by one alternative is that alternative's own: one scan would read it for the
+    // other, which never asked for it.
+    let query = r#"native_or_field{__schema__="public", host="a" or host="b"}"#;
+    let sql = format!("TQL EVAL (0, 0, '1s') {query}");
+    observer.clear();
+    assert_native_decline(&instance, &sql, "or_alternatives_name_a_table", query).await;
+    assert!(
+        observer.fused().is_none(),
+        "{query}: one scan cannot answer these alternatives as they are written"
+    );
 
     // One alternative on its own reads its own field of its own rows: the row of `host="a"` carries
     // `v=2` and `w=6`, and the selection answers `2` only.
