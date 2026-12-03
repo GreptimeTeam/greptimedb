@@ -236,16 +236,31 @@ pub(crate) async fn standalone() -> Arc<dyn MockInstance> {
 }
 
 /// Twenty-minute chunks at the tests' one-minute step, a ten-minute tail older
-/// than every fixed test point, and an hour-long ttl so a filled chunk outlives
-/// the test.
+/// than every fixed test point, and an hour-long age backstop so a filled chunk
+/// outlives the test.
+///
+/// `refresh_interval` only bounds how often a production refresher would run: the
+/// standalone test frontend never starts one (`Frontend::start` does, and these tests
+/// build the frontend by hand), so a test calls [`refresh_rollup_cache`] and observes a
+/// round it ran rather than a period it waited for.
 pub(crate) fn rollup_cache_options() -> PromqlRollupCacheOptions {
     PromqlRollupCacheOptions {
         enable: true,
         max_bytes: ReadableSize::mb(256),
         chunk: Duration::from_secs(1_200),
         tail: Duration::from_secs(600),
-        ttl: Duration::from_secs(3_600),
+        refresh_interval: Duration::from_millis(50),
+        max_age: Duration::from_secs(3_600),
     }
+}
+
+/// Runs one background round of the rollup cache installed in `frontend`.
+///
+/// The round is the production one, invoked directly instead of by a timer: the request
+/// path never probes, so a round is the only thing that proves a source table, and this is
+/// what makes an end-to-end assertion deterministic.
+pub(crate) async fn refresh_rollup_cache(frontend: &Arc<Instance>) {
+    frontend.refresh_rollup_cache_once_for_test().await;
 }
 
 pub(crate) async fn standalone_with_rollup_cache() -> Arc<dyn MockInstance> {
