@@ -454,9 +454,13 @@ impl SamplesWriter {
             let encoder = self.ipc_encoder.as_mut().unwrap();
             let page = loop {
                 let input = samples.slice(offset, rows);
-                if let Some(page) =
-                    encoder.encode(&input, batch.column(key).as_ref(), offset, self.position)?
-                {
+                if let Some(page) = encoder.encode(
+                    &input,
+                    batch.column(key).as_ref(),
+                    offset,
+                    self.position,
+                    self.sequence_override,
+                )? {
                     break page;
                 }
                 require(rows > 1, "single IPC sample exceeds page byte limit")?;

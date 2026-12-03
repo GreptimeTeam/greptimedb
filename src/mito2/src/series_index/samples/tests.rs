@@ -233,12 +233,15 @@ fn sample_batch(
 const REGION_DIR: &str = "table/region/";
 
 #[rstest::rstest]
-#[case::undersized_maximum([6, 4], 5, "sample sequence exceeds the requested maximum")]
-#[case::unsorted_input([4, 6], 9, "sample input is not sorted")]
+#[case::undersized_maximum([6, 4], 5, false, "sample sequence exceeds the requested maximum")]
+#[case::unsorted_input([4, 6], 9, false, "sample input is not sorted")]
+#[case::unsorted_across_batches([4, 6], 9, true, "sample input is not sorted")]
 #[tokio::test]
 async fn sequence_override_validates_original_values(
+    #[values(false, true)] ipc_pages: bool,
     #[case] sequences: [u64; 2],
     #[case] maximum: u64,
+    #[case] split_batch: bool,
     #[case] error: &str,
 ) {
     let metadata = metadata();
@@ -252,10 +255,19 @@ async fn sequence_override_validates_original_values(
     );
     let id = FileId::random();
     let prefix = location::narthex_file_dir(REGION_DIR, id);
-    let mut writer = Box::new(
-        writer::SamplesWriter::new(Default::default(), metadata, store(), &prefix, id, id).unwrap(),
-    );
+    let format = ColumnarSamplesFormat {
+        ipc_pages,
+        ..Default::default()
+    };
+    let mut writer =
+        Box::new(writer::SamplesWriter::new(format, metadata, store(), &prefix, id, id).unwrap());
     writer.set_sequence_override(Some(maximum));
+    let batch = if split_batch {
+        writer.write(&batch.slice(0, 1)).await.unwrap();
+        batch.slice(1, 1)
+    } else {
+        batch
+    };
     assert!(
         writer
             .write(&batch)

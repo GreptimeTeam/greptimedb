@@ -70,14 +70,15 @@ use crate::time_provider::mock::MockTimeProvider;
 use crate::worker::MAX_INITIAL_CHECK_DELAY_SECS;
 
 #[rstest]
-#[case::override_sequence(false, "last_row", [2, 2], false)]
-#[case::preserve_sequence(true, "last_row", [1, 2], true)]
-#[case::no_maximum(false, "last_non_null", [1, 2], true)]
+#[case::ipc_override(false, "last_row", &[2, 2], false)]
+#[case::columnar_override(false, "last_row", &[9; 9], false)]
+#[case::preserve_sequence(true, "last_row", &[1, 2], true)]
+#[case::no_maximum(false, "last_non_null", &[1, 2], true)]
 #[tokio::test]
 async fn narthex_flush_sequence_override(
     #[case] preserve_row_sequence: bool,
     #[case] merge_mode: &str,
-    #[case] expected_sequences: [u64; 2],
+    #[case] expected_sequences: &[u64],
     #[case] expected_trust: bool,
 ) {
     let mut env = TestEnv::new().await;
@@ -103,7 +104,9 @@ async fn narthex_flush_sequence_override(
         .unwrap();
     let region = engine.get_region(id).unwrap();
     let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
-    for time in [1000, 2000] {
+    // A single series with more than eight points selects the columnar layout.
+    let rows = expected_sequences.len() as i64;
+    for time in (1..=rows).map(|row| row * 1000) {
         engine
             .handle_request(id, sparse_metric_put(key.clone(), time, Some(1.0)))
             .await
@@ -114,7 +117,7 @@ async fn narthex_flush_sequence_override(
     let files = &version.ssts.levels()[0].files;
     assert_eq!(files.len(), 1);
     let file = files.values().next().unwrap();
-    assert_eq!(file.meta_ref().sequence.unwrap().get(), 2);
+    assert_eq!(file.meta_ref().sequence.unwrap().get(), rows as u64);
     assert_eq!(file.meta_ref().preserve_row_sequence, expected_trust);
 
     let reader = SamplesReader::open(
