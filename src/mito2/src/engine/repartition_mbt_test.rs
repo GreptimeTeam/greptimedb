@@ -1609,6 +1609,9 @@ impl StorageModel {
                         entry_id: None,
                         metadata_entry_id: None,
                         checkpoint: None,
+                        // No takeover: the region is promoted where it already runs.
+                        source_node_id: None,
+                        candidate_lease_id: None,
                     }),
                 )
                 .await
