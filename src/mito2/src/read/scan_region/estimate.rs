@@ -20,6 +20,8 @@
 //! disk or object-store I/O.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use api::v1::SemanticType;
@@ -95,7 +97,11 @@ pub(crate) async fn estimate_version_scan(
     cache_strategy: &CacheStrategy,
     request: &RegionScanEstimateRequest,
 ) -> Option<u64> {
-    let mut budget = BudgetTracker::new(request.deadline, request.max_work_units);
+    let mut budget = BudgetTracker::new(
+        request.deadline,
+        request.max_work_units,
+        request.consumed_work_units.clone(),
+    );
     if !budget.check_deadline() {
         return None;
     }
@@ -158,6 +164,9 @@ fn expected_columns_match(metadata: &RegionMetadata, expected: &[ExpectedScanCol
         let Some(col) = metadata.column_by_name(&col_spec.name) else {
             return false;
         };
+        if col_spec.is_nullable != col.column_schema.is_nullable() {
+            return false;
+        }
         let actual_arrow = col.column_schema.data_type.as_arrow_type();
         actual_arrow == col_spec.data_type
             || (col.semantic_type == SemanticType::Tag
@@ -361,7 +370,9 @@ impl ParsedFilters {
                     return None;
                 };
                 let col_meta = metadata.column_by_name(&col.name)?;
-                if col_meta.column_schema.is_nullable() {
+                if col_meta.column_schema.is_nullable()
+                    || col_meta.column_schema.data_type.is_json2()
+                {
                     required_not_null_col_ids.insert(col_meta.column_id);
                 }
                 continue;
@@ -465,6 +476,7 @@ fn parse_leading_tag_eq<'a>(
 struct BudgetTracker {
     deadline: Option<Instant>,
     remaining_units: Option<usize>,
+    consumed_units: Option<Arc<AtomicUsize>>,
     steps_since_clock: usize,
 }
 
@@ -473,14 +485,20 @@ impl BudgetTracker {
         Self {
             deadline: None,
             remaining_units: None,
+            consumed_units: None,
             steps_since_clock: 0,
         }
     }
 
-    fn new(deadline: Option<Instant>, max_work_units: Option<usize>) -> Self {
+    fn new(
+        deadline: Option<Instant>,
+        max_work_units: Option<usize>,
+        consumed_units: Option<Arc<AtomicUsize>>,
+    ) -> Self {
         Self {
             deadline,
             remaining_units: max_work_units,
+            consumed_units,
             steps_since_clock: 0,
         }
     }
@@ -490,8 +508,12 @@ impl BudgetTracker {
     }
 
     fn consume(&mut self, units: usize) -> bool {
+        if let Some(counter) = &self.consumed_units {
+            counter.fetch_add(units, Ordering::Relaxed);
+        }
         if let Some(rem) = &mut self.remaining_units {
             let Some(next) = rem.checked_sub(units) else {
+                *rem = 0;
                 return false;
             };
             *rem = next;
@@ -733,6 +755,16 @@ fn plan_not_null_checks(
         let Some(sst_col) = sst_region.column_by_id(col_id) else {
             // Schema evolution: column was added (or dropped & re-added with a new ColumnId)
             // after this SST was written.
+            if current_col.column_schema.is_default_impure() {
+                return None;
+            }
+            if current_col.column_schema.data_type.is_json2() {
+                if current_col.column_schema.is_nullable() {
+                    zero_rows = true;
+                    continue;
+                }
+                return None;
+            }
             match current_col.column_schema.create_default() {
                 Ok(Some(val)) if val.is_null() => {
                     zero_rows = true;
@@ -908,11 +940,14 @@ async fn estimate_files<'a>(
 
         let Some(sst) = resident else {
             // Cold cache or compact-only entry: zero decodes, zero I/O.
+            if file_key_class == KeyClassification::Disjoint {
+                continue;
+            }
             if !parsed.required_not_null_col_ids.is_empty() {
                 return None;
             }
             match file_key_class {
-                KeyClassification::Disjoint => continue,
+                KeyClassification::Disjoint => unreachable!(),
                 KeyClassification::AllMatch => {
                     let (hit, total) = parsed.window.overlap_ticks(f_min, f_max)?;
                     acc.add_unit(manifest_rows, hit, total)?;
@@ -931,6 +966,10 @@ async fn estimate_files<'a>(
             parsed.time_unit,
             parsed.leading_tag_eq.is_some(),
         )?;
+        if file_key_class == KeyClassification::Disjoint {
+            continue;
+        }
+
         let parquet_meta = sst.parquet_metadata();
         if !budget.consume(parquet_meta.row_groups().len()) {
             return None;
@@ -944,10 +983,6 @@ async fn estimate_files<'a>(
             NotNullFilePlan::ZeroRows => continue,
             NotNullFilePlan::CheckLeaves(leaves) => leaves,
         };
-
-        if file_key_class == KeyClassification::Disjoint {
-            continue;
-        }
 
         // Prefer row-group-level model when all non-empty row groups have exact time bounds;
         // never mix row-group and file-level estimates within one file.
@@ -1026,8 +1061,6 @@ async fn estimate_files<'a>(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use datafusion_expr::{Cast, col, lit};
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::{ColumnDefaultConstraint, ColumnSchema};
@@ -1427,5 +1460,245 @@ mod tests {
             eval_with_meta(readded_non_null_meta, vec![col("k").is_not_null()]).await,
             Some(4)
         );
+
+        // 5. [P1-2] ADD COLUMN k (id=6, impure function default `now()`): must return None without
+        //    evaluating the impure default constraint at planning time!
+        let mut impure_default_builder = RegionMetadataBuilder::new(region_id);
+        impure_default_builder
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new("k0", ConcreteDataType::string_datatype(), true),
+                semantic_type: SemanticType::Tag,
+                column_id: 1,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 2,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "k",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    true,
+                )
+                .with_default_constraint(Some(ColumnDefaultConstraint::Function(
+                    "now()".to_string(),
+                )))
+                .unwrap(),
+                semantic_type: SemanticType::Field,
+                column_id: 6,
+            })
+            .primary_key(vec![1]);
+        let impure_default_meta = Arc::new(impure_default_builder.build().unwrap());
+        assert_eq!(
+            eval_with_meta(impure_default_meta, vec![col("k").is_not_null()]).await,
+            None
+        );
+
+        // 6. [P1-2] Missing `Json2` column on older SST: nullable `Json2` pads NULL -> Some(0);
+        //    non-nullable `Json2` -> None.
+        let make_json2_meta = |nullable: bool, col_id: ColumnId| {
+            let mut b = RegionMetadataBuilder::new(region_id);
+            b.push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new("k0", ConcreteDataType::string_datatype(), true),
+                semantic_type: SemanticType::Tag,
+                column_id: 1,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 2,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "k",
+                    ConcreteDataType::Json(datatypes::types::JsonType::null()),
+                    nullable,
+                ),
+                semantic_type: SemanticType::Field,
+                column_id: col_id,
+            })
+            .primary_key(vec![1]);
+            Arc::new(b.build().unwrap())
+        };
+        assert_eq!(
+            eval_with_meta(make_json2_meta(true, 7), vec![col("k").is_not_null()]).await,
+            Some(0)
+        );
+        assert_eq!(
+            eval_with_meta(make_json2_meta(false, 8), vec![col("k").is_not_null()]).await,
+            None
+        );
+
+        // 7. [P2-1] File-level `KeyClassification::Disjoint` short-circuits BEFORE `IS NOT NULL`
+        //    in both hot cache (even on legacy PrimaryKey SST where Tag `k0 IS NOT NULL` has no
+        //    leaf null_count, and without charging row-group budget) and cold cache!
+        let file_with_pk = FileHandle::new(
+            FileMeta {
+                region_id,
+                file_id: file.file_id().file_id(),
+                num_rows: 4,
+                time_range: (Timestamp::new_millisecond(0), Timestamp::new_millisecond(3)),
+                primary_key_min: Some(pk_bytes.clone().into()),
+                primary_key_max: Some(pk_bytes.into()),
+                ..Default::default()
+            },
+            new_noop_file_purger(),
+        );
+        let disjoint_filters = vec![col("k0").eq(lit("other_dev")), col("k0").is_not_null()];
+        let mapper = FlatProjectionMapper::new(&old_meta, [0, 1, 2]).unwrap();
+        let hot_input = ScanInput::builder(env.access_layer.clone(), mapper)
+            .with_append_mode(true)
+            .with_cache(cache_strategy.clone())
+            .with_files(vec![file_with_pk.clone()])
+            .with_predicate(PredicateGroup::new(&old_meta, &disjoint_filters).unwrap())
+            .with_time_range(Some(build_time_range_predicate(
+                "ts",
+                TimeUnit::Millisecond,
+                &disjoint_filters,
+            )))
+            .build();
+        let parsed = ParsedFilters::parse(&old_meta, &disjoint_filters).unwrap();
+        let consumed = Arc::new(AtomicUsize::new(0));
+        // Only 1 work unit allowed (for the file manifest itself; row-group units must NOT be charged!).
+        let mut tight_budget = BudgetTracker::new(None, Some(1), Some(consumed.clone()));
+        assert_eq!(
+            estimate_files(
+                &old_meta,
+                hot_input.primary_key_mapper(),
+                None,
+                &cache_strategy,
+                [file_with_pk].iter(),
+                &parsed,
+                &mut tight_budget,
+            )
+            .await,
+            Some(0)
+        );
+        assert_eq!(consumed.load(Ordering::Relaxed), 1);
+
+        // Cold-cache disjoint SST (new random FileId absent from CacheManager) with `k IS NOT NULL`:
+        let cold_disjoint_file = FileHandle::new(
+            FileMeta {
+                region_id,
+                file_id: FileId::random(),
+                num_rows: 4,
+                time_range: (Timestamp::new_millisecond(0), Timestamp::new_millisecond(3)),
+                primary_key_min: Some(
+                    pk_codec
+                        .encode([ValueRef::String("dev1")].into_iter())
+                        .unwrap()
+                        .into(),
+                ),
+                primary_key_max: Some(
+                    pk_codec
+                        .encode([ValueRef::String("dev1")].into_iter())
+                        .unwrap()
+                        .into(),
+                ),
+                ..Default::default()
+            },
+            new_noop_file_purger(),
+        );
+        let cold_filters = vec![col("k0").eq(lit("other_dev")), col("k").is_not_null()];
+        let cold_parsed = ParsedFilters::parse(&old_meta, &cold_filters).unwrap();
+        let mut cold_budget = BudgetTracker::unbounded();
+        assert_eq!(
+            estimate_files(
+                &old_meta,
+                hot_input.primary_key_mapper(),
+                None,
+                &cache_strategy,
+                [cold_disjoint_file].iter(),
+                &cold_parsed,
+                &mut cold_budget,
+            )
+            .await,
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn test_expected_columns_nullability_mismatch_rejected() {
+        let region_id = RegionId::new(1, 77);
+        let mut builder = RegionMetadataBuilder::new(region_id);
+        builder
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new("host", ConcreteDataType::string_datatype(), true),
+                semantic_type: SemanticType::Tag,
+                column_id: 1,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "device_id",
+                    ConcreteDataType::int64_datatype(),
+                    true,
+                ),
+                semantic_type: SemanticType::Field,
+                column_id: 2,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 3,
+            })
+            .primary_key(vec![1]);
+        let meta = builder.build().unwrap();
+
+        // Matching nullability (including Dictionary(UInt32, Utf8) for Tag) -> accepted.
+        let dict_utf8 = ArrowDataType::Dictionary(
+            Box::new(ArrowDataType::UInt32),
+            Box::new(ArrowDataType::Utf8),
+        );
+        assert!(expected_columns_match(
+            &meta,
+            &[
+                ExpectedScanColumn {
+                    name: "host".to_string(),
+                    data_type: dict_utf8.clone(),
+                    is_nullable: true,
+                },
+                ExpectedScanColumn {
+                    name: "device_id".to_string(),
+                    data_type: ArrowDataType::Int64,
+                    is_nullable: true,
+                },
+            ]
+        ));
+
+        // Caller expects `device_id` NOT NULL while region metadata has `is_nullable = true` -> rejected!
+        assert!(!expected_columns_match(
+            &meta,
+            &[ExpectedScanColumn {
+                name: "device_id".to_string(),
+                data_type: ArrowDataType::Int64,
+                is_nullable: false,
+            }]
+        ));
+
+        // Reverse mismatch (`ts` is non-nullable in region metadata, caller expects nullable) -> rejected!
+        assert!(!expected_columns_match(
+            &meta,
+            &[ExpectedScanColumn {
+                name: "ts".to_string(),
+                data_type: ArrowDataType::Timestamp(
+                    datatypes::arrow::datatypes::TimeUnit::Millisecond,
+                    None
+                ),
+                is_nullable: true,
+            }]
+        ));
     }
 }

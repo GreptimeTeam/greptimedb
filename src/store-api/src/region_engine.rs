@@ -18,6 +18,7 @@ use std::any::Any;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::{Debug, Display};
 use std::pin::Pin;
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -1553,6 +1554,8 @@ pub struct ExpectedScanColumn {
     pub name: String,
     /// Expected Arrow data type observed by the caller.
     pub data_type: datatypes::arrow::datatypes::DataType,
+    /// Expected nullability observed by the caller.
+    pub is_nullable: bool,
 }
 
 /// Request to estimate expected output rows of a static region scan from
@@ -1569,6 +1572,8 @@ pub struct RegionScanEstimateRequest {
     pub deadline: Option<Instant>,
     /// Optional maximum metadata units (SSTs / row groups) to inspect before returning `None`.
     pub max_work_units: Option<usize>,
+    /// Optional counter accumulating metadata units consumed by this call for cross-region budgets.
+    pub consumed_work_units: Option<Arc<AtomicUsize>>,
 }
 
 #[async_trait]

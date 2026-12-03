@@ -31,6 +31,7 @@ use datafusion_expr::{
 };
 use datatypes::arrow::datatypes::DataType as ArrowDataType;
 use datatypes::data_type::DataType;
+use session::context::QueryContext;
 use store_api::mito_engine_options::APPEND_MODE_KEY;
 use store_api::region_engine::RegionStatistic;
 use store_api::storage::RegionId;
@@ -39,7 +40,7 @@ use tokio::sync::Semaphore;
 
 use crate::dist_plan::RemoteDynFilterProducerId;
 use crate::dist_plan::merge_scan::MergeScanLogicalPlan;
-use crate::options::{JoinEstimateMode, JoinEstimateOptions};
+use crate::options::{FlowQueryExtensions, JoinEstimateMode, JoinEstimateOptions};
 
 /// Cached in-memory region statistics snapshot for one `(peer_id, region_id)` pair.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -214,6 +215,21 @@ impl JoinEstimateQueryScope {
     }
 }
 
+/// Returns `true` when `query_ctx` carries any snapshot sequence fences, `sst_min_sequence`
+/// bounds, or Flow incremental/watermark extensions (`FlowQueryExtensions`), or when flow
+/// extension parsing fails.
+///
+/// Purely read-only: never mutates `QueryContext` snapshot maps or extensions.
+pub fn query_context_has_sequence_or_flow_fences(query_ctx: &QueryContext) -> bool {
+    if !query_ctx.snapshots().is_empty() || !query_ctx.sst_min_sequences().is_empty() {
+        return true;
+    }
+    !matches!(
+        FlowQueryExtensions::parse_flow_extensions(&query_ctx.extensions()),
+        Ok(None)
+    )
+}
+
 /// Inspects the post-Analyzer, post-Optimizer logical plan and builds a [`JoinEstimateQueryScope`]
 /// iff `JoinEstimateOptions` is enabled and at least one eligible equijoin passes the bilateral guard.
 pub(crate) fn build_join_estimate_query_scope(
@@ -225,6 +241,11 @@ pub(crate) fn build_join_estimate_query_scope(
     if options.mode == JoinEstimateMode::Off
         || options.timeout.is_zero()
         || options.max_regions == 0
+    {
+        return None;
+    }
+    if let Some(query_ctx) = session_state.config().get_extension::<QueryContext>()
+        && query_context_has_sequence_or_flow_fences(&query_ctx)
     {
         return None;
     }
@@ -1022,5 +1043,43 @@ mod tests {
             build_join_estimate_query_scope(&cte_join, &state).is_none(),
             "CTE aggregate join must not inject single-side expected row estimates"
         );
+
+        // [P1-3] QueryContext carrying snapshot sequence fences, sst_min_sequences, or
+        // FlowQueryExtensions must be rejected at Frontend scope admission without mutating maps!
+        let snapshot_ctx = QueryContext::arc();
+        snapshot_ctx.set_snapshot(RegionId::new(100, 1).as_u64(), 42);
+        assert!(query_context_has_sequence_or_flow_fences(&snapshot_ctx));
+        let mut fenced_state = state.clone();
+        fenced_state
+            .config_mut()
+            .set_extension(snapshot_ctx.clone());
+        assert!(build_join_estimate_query_scope(&self_join, &fenced_state).is_none());
+        assert_eq!(snapshot_ctx.snapshots().len(), 1);
+
+        let sst_min_ctx = Arc::new(
+            session::context::QueryContextBuilder::default()
+                .sst_min_sequences(Arc::new(RwLock::new(HashMap::from([(
+                    RegionId::new(100, 1).as_u64(),
+                    7u64,
+                )]))))
+                .build(),
+        );
+        assert!(query_context_has_sequence_or_flow_fences(&sst_min_ctx));
+        let mut sst_min_state = state.clone();
+        sst_min_state.config_mut().set_extension(sst_min_ctx);
+        assert!(build_join_estimate_query_scope(&self_join, &sst_min_state).is_none());
+
+        let flow_ctx = Arc::new(
+            session::context::QueryContextBuilder::default()
+                .set_extension(
+                    crate::options::FLOW_RETURN_REGION_SEQ.to_string(),
+                    "true".to_string(),
+                )
+                .build(),
+        );
+        assert!(query_context_has_sequence_or_flow_fences(&flow_ctx));
+        let mut flow_state = state;
+        flow_state.config_mut().set_extension(flow_ctx);
+        assert!(build_join_estimate_query_scope(&self_join, &flow_state).is_none());
     }
 }

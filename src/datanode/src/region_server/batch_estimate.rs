@@ -16,6 +16,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use arrow_flight::flight_descriptor::DescriptorType;
@@ -34,8 +35,7 @@ use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_expr::utils::expr_to_columns;
 use datafusion_expr::{BinaryExpr, Expr, FetchType, LogicalPlan, Operator, SkipType};
 use datatypes::arrow::datatypes::{Schema as ArrowSchema, SchemaRef as ArrowSchemaRef};
-use futures_util::future::join_all;
-use query::options::FlowQueryExtensions;
+use query::dist_plan::query_context_has_sequence_or_flow_fences;
 use servers::error::SuspendedSnafu;
 use session::context::{QueryContext, QueryContextRef};
 use snafu::ensure;
@@ -201,6 +201,9 @@ impl RegionServer {
                 return encode_flight_estimate_response(&unknown_estimates(&region_ids));
             }
         };
+        if query_context_has_sequence_or_flow_fences(&query_ctx) {
+            return encode_flight_estimate_response(&unknown_estimates(&region_ids));
+        }
 
         let engine_ctx = match self.inner.query_engine.engine_context(query_ctx.clone()) {
             Ok(ctx) => ctx,
@@ -265,15 +268,12 @@ impl RegionServer {
         query_ctx: QueryContextRef,
         deadline: Instant,
     ) -> Vec<(RegionId, Option<u64>)> {
-        if self.is_suspended() || request.region_ids.is_empty() || Instant::now() >= deadline {
+        if self.is_suspended()
+            || request.region_ids.is_empty()
+            || Instant::now() >= deadline
+            || query_context_has_sequence_or_flow_fences(&query_ctx)
+        {
             return unknown_estimates(&request.region_ids);
-        }
-
-        // Reject Flow incremental queries (which read bounded sequence slices, not full snapshots)
-        // and any malformed flow extensions without mutating QueryContext.
-        match FlowQueryExtensions::parse_flow_extensions(&query_ctx.extensions()) {
-            Ok(None) => {}
-            Ok(Some(_)) | Err(_) => return unknown_estimates(&request.region_ids),
         }
 
         let Some(extracted) =
@@ -282,58 +282,68 @@ impl RegionServer {
             return unknown_estimates(&request.region_ids);
         };
 
-        let per_region_work_units = match request.max_work_units {
-            Some(budget) if budget < request.region_ids.len() => {
-                return unknown_estimates(&request.region_ids);
-            }
-            Some(budget) => Some(budget / request.region_ids.len()),
-            None => None,
-        };
-
         let table_id = request.table_id;
-        let tasks = request.region_ids.iter().copied().map(|region_id| {
-            let extracted = extracted.clone();
-            let query_ctx = query_ctx.clone();
-            async move {
-                if region_id.table_id() != table_id || Instant::now() >= deadline {
-                    return (region_id, None);
-                }
-                if query_ctx.get_snapshot(region_id.as_u64()).is_some()
-                    || query_ctx.sst_min_sequence(region_id.as_u64()).is_some()
-                {
-                    return (region_id, None);
-                }
+        let mut remaining_work_units = request.max_work_units;
+        let region_consumed = Arc::new(AtomicUsize::new(0));
+        let mut out = Vec::with_capacity(request.region_ids.len());
 
-                let engine = match self.inner.region_map.get(&region_id) {
-                    Some(entry) => match entry.value() {
-                        RegionEngineWithStatus::Ready(engine) => engine.clone(),
-                        RegionEngineWithStatus::Registering(_)
-                        | RegionEngineWithStatus::Deregistering(_) => return (region_id, None),
-                    },
-                    None => return (region_id, None),
-                };
-
-                let engine_req = RegionScanEstimateRequest {
-                    expected_columns: extracted.expected_columns,
-                    filters: extracted.filters,
-                    limit: extracted.limit,
-                    deadline: Some(deadline),
-                    max_work_units: per_region_work_units,
-                };
-                match engine.estimate_scan_rows(region_id, engine_req).await {
-                    Ok(Some(rows)) => {
-                        let capped = match extracted.limit {
-                            Some(fetch) => rows.min(u64::try_from(fetch).unwrap_or(u64::MAX)),
-                            None => rows,
-                        };
-                        (region_id, Some(capped))
-                    }
-                    Ok(None) | Err(_) => (region_id, None),
-                }
+        for &region_id in &request.region_ids {
+            if region_id.table_id() != table_id
+                || Instant::now() >= deadline
+                || remaining_work_units == Some(0)
+            {
+                out.push((region_id, None));
+                continue;
             }
-        });
+            if query_ctx.get_snapshot(region_id.as_u64()).is_some()
+                || query_ctx.sst_min_sequence(region_id.as_u64()).is_some()
+            {
+                out.push((region_id, None));
+                continue;
+            }
 
-        join_all(tasks).await
+            let engine = match self.inner.region_map.get(&region_id) {
+                Some(entry) => match entry.value() {
+                    RegionEngineWithStatus::Ready(engine) => engine.clone(),
+                    RegionEngineWithStatus::Registering(_)
+                    | RegionEngineWithStatus::Deregistering(_) => {
+                        out.push((region_id, None));
+                        continue;
+                    }
+                },
+                None => {
+                    out.push((region_id, None));
+                    continue;
+                }
+            };
+
+            region_consumed.store(0, Ordering::Relaxed);
+            let engine_req = RegionScanEstimateRequest {
+                expected_columns: extracted.expected_columns.clone(),
+                filters: extracted.filters.clone(),
+                limit: extracted.limit,
+                deadline: Some(deadline),
+                max_work_units: remaining_work_units,
+                consumed_work_units: remaining_work_units.map(|_| region_consumed.clone()),
+            };
+            let result = engine.estimate_scan_rows(region_id, engine_req).await;
+            if let Some(rem) = &mut remaining_work_units {
+                let used = region_consumed.load(Ordering::Relaxed).max(1);
+                *rem = rem.saturating_sub(used);
+            }
+            match result {
+                Ok(Some(rows)) => {
+                    let capped = match extracted.limit {
+                        Some(fetch) => rows.min(u64::try_from(fetch).unwrap_or(u64::MAX)),
+                        None => rows,
+                    };
+                    out.push((region_id, Some(capped)));
+                }
+                Ok(None) | Err(_) => out.push((region_id, None)),
+            }
+        }
+
+        out
     }
 }
 
@@ -538,6 +548,7 @@ fn extract_estimable_scan_plan(
                     expected_columns.push(ExpectedScanColumn {
                         name: field.name().clone(),
                         data_type: field.data_type().clone(),
+                        is_nullable: field.is_nullable(),
                     });
                 }
 
@@ -872,7 +883,7 @@ mod tests {
         );
 
         // Also verify outer `Limit(0, 250)` caps per-region estimates (`min(400, 250) = 250`, `min(600, 250) = 250`).
-        let limited_plan = LogicalPlanBuilder::from(scan_plan)
+        let limited_plan = LogicalPlanBuilder::from(scan_plan.clone())
             .limit(0, Some(250))
             .unwrap()
             .build()
@@ -890,6 +901,67 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(capped, vec![(r0, Some(250)), (r1, Some(250))]);
+
+        // [P1-1] Nullability mismatch (`label` claimed NOT NULL in caller schema while nullable in region) -> None!
+        let mismatched_nullability_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("device_id", DataType::Int64, false),
+            Field::new("label", DataType::Utf8, false),
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                false,
+            ),
+        ]));
+        let null_mismatch = requester
+            .handle_batch_estimate(BatchScanEstimateRequest {
+                header: None,
+                table_id: 200,
+                table_schema: mismatched_nullability_schema,
+                region_ids: vec![r0, r1],
+                plan: Arc::new(scan_plan.clone()),
+                timeout: Duration::from_secs(2),
+                max_work_units: Some(4096),
+            })
+            .await
+            .unwrap();
+        assert_eq!(null_mismatch, vec![(r0, None), (r1, None)]);
+
+        // [P1-3] QueryContext carrying snapshot sequence fences or FlowQueryExtensions -> rejected!
+        let fenced_qc = QueryContext::arc();
+        fenced_qc.set_snapshot(r0.as_u64(), 10);
+        let fenced_header = Some(api::v1::region::RegionRequestHeader {
+            query_context: Some(fenced_qc.as_ref().into()),
+            ..Default::default()
+        });
+        let fenced_resp = requester
+            .handle_batch_estimate(BatchScanEstimateRequest {
+                header: fenced_header,
+                table_id: 200,
+                table_schema: schema.clone(),
+                region_ids: vec![r0, r1],
+                plan: Arc::new(scan_plan.clone()),
+                timeout: Duration::from_secs(2),
+                max_work_units: Some(4096),
+            })
+            .await
+            .unwrap();
+        assert_eq!(fenced_resp, vec![(r0, None), (r1, None)]);
+
+        // [P2-2] Cross-region shared `max_work_units` budget: each region has 1 SST + 1 row group = 2 units.
+        // With `max_work_units = Some(3)`, `r0` consumes 2 units (`Some(400)`) leaving 1 unit, so `r1` degrades to `None`!
+        let shared_budget = requester
+            .handle_batch_estimate(BatchScanEstimateRequest {
+                header: None,
+                table_id: 200,
+                table_schema: schema.clone(),
+                region_ids: vec![r0, r1],
+                plan: Arc::new(scan_plan),
+                timeout: Duration::from_secs(2),
+                max_work_units: Some(3),
+            })
+            .await
+            .unwrap();
+        assert_eq!(shared_budget, vec![(r0, Some(400)), (r1, None)]);
 
         server_handle.abort();
 

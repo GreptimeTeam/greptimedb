@@ -32,7 +32,8 @@ use futures::future::join_all;
 use partition::manager::PartitionRuleManagerRef;
 use query::dist_plan::{
     RegionStatSnapshotCache, RegionStatSnapshotCacheRef, estimate_heartbeat_uniform_rows,
-    merge_all_or_nothing_region_estimates, remote_plan_row_bound,
+    merge_all_or_nothing_region_estimates, query_context_has_sequence_or_flow_fences,
+    remote_plan_row_bound,
 };
 use query::error::{RegionQuerySnafu, Result as QueryResult};
 use query::options::JoinEstimateMode;
@@ -196,6 +197,7 @@ impl FrontendRegionQueryHandler {
     ) -> Option<usize> {
         if ctx.options.mode == JoinEstimateMode::Off
             || ctx.read_preference != ReadPreference::Leader
+            || query_context_has_sequence_or_flow_fences(ctx.query_ctx)
         {
             return None;
         }

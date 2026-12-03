@@ -52,7 +52,9 @@ use table::table::adapter::DfTableProviderAdapter;
 use table::table_name::TableName;
 
 use crate::dist_plan::PredicateExtractor;
-use crate::dist_plan::join_estimate::{JoinEstimateQueryScope, occurrence_key_for_node};
+use crate::dist_plan::join_estimate::{
+    JoinEstimateQueryScope, occurrence_key_for_node, query_context_has_sequence_or_flow_fences,
+};
 use crate::dist_plan::merge_scan::{MergeScanExec, MergeScanLogicalPlan};
 use crate::dist_plan::merge_sort::{MergeSortExec, MergeSortLogicalPlan};
 use crate::dist_plan::region_pruner::{ConstraintPruner, partition_comparison_matches};
@@ -267,6 +269,7 @@ impl ExtensionPlanner for DistExtensionPlanner {
 
         let expected_num_rows = if !regions.is_empty()
             && label_set_source.is_none()
+            && !query_context_has_sequence_or_flow_fences(&query_ctx)
             && let Some(scope) = session_state
                 .config()
                 .get_extension::<JoinEstimateQueryScope>()

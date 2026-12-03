@@ -373,14 +373,17 @@ async fn test_scan_estimate_guards_memtable_partition_and_zero_io() {
                     Box::new(ArrowDataType::UInt32),
                     Box::new(ArrowDataType::Utf8),
                 ),
+                is_nullable: true,
             },
             ExpectedScanColumn {
                 name: "ts".to_string(),
                 data_type: ArrowDataType::Timestamp(ArrowTimeUnit::Millisecond, None),
+                is_nullable: false,
             },
         ],
         deadline: Some(Instant::now() + Duration::from_secs(5)),
         max_work_units: Some(16),
+        consumed_work_units: None,
     };
     assert_eq!(
         engine
@@ -405,6 +408,7 @@ async fn test_scan_estimate_guards_memtable_partition_and_zero_io() {
                     expected_columns: vec![ExpectedScanColumn {
                         name: "tag_0".to_string(),
                         data_type: ArrowDataType::Int64,
+                        is_nullable: true,
                     }],
                     ..est_req.clone()
                 },
