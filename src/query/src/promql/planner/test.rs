@@ -8244,7 +8244,7 @@ async fn native_fused_multi_source_matching_segment_is_constructed() {
         native_two_table_provider(vec![]).await,
     )
     .await;
-    let fused = find_fused_series(&plan).expect("native segmented fused root: {plan}");
+    let fused = find_fused_series(&plan).expect("the plan has a native segmented fused root");
     let segments = fused
         .children()
         .iter()
@@ -8328,7 +8328,7 @@ async fn native_fused_multi_source_aggregate_segmentation_plan() {
     let plan =
         build_native_fused_plan_with_provider("sum(max by (tag_0) (m)) / sum(n)", true, provider)
             .await;
-    let fused = find_fused_series(&plan).expect("native multi-source fused root: {plan:?}");
+    let fused = find_fused_series(&plan).expect("the plan has a native multi-source fused root");
     assert_eq!(
         2,
         fused.children().len(),
@@ -8375,7 +8375,7 @@ async fn native_fused_multi_source_segments_bind_their_own_table_scan() {
         native_two_table_provider(vec![]).await,
     )
     .await;
-    let fused = find_fused_series(&plan).expect("native multi-source fused root: {plan:?}");
+    let fused = find_fused_series(&plan).expect("the plan has a native multi-source fused root");
     let mut bound = Vec::new();
     for child in fused.children() {
         let LogicalPlan::Extension(Extension { node }) = child else {
@@ -9475,17 +9475,13 @@ async fn native_fused_clamp_aggregate_is_admitted() {
     );
 }
 
-/// A label rewrite keeps the existing plan, on every shape, because the native runtime refuses a
-/// label set its rewrite creates twice where the existing plan answers it.
+/// A label rewrite is planned natively on every shape below and declares the label it writes.
 ///
-/// The node's tags are copied from the existing plan, so a rewritten label is declarable - but the
-/// runtime is why this shape is not admitted: two series a rewrite gives one label set collide, and
-/// `a_label_rewrite_relabels_series_and_refuses_a_shared_point` (`promql/src/native/execute/tests.rs`)
-/// pins that refusal. The existing plan has no such check, so admitting the shape would turn an
-/// answer into an error. Every shape below therefore keeps the existing plan, the two-occurrence one
-/// included: the refusal sits in `collect_selectors`, ahead of any placement decision.
+/// Two series the rewrite puts under one label set are refused at runtime where they share a point,
+/// as Prometheus does; `a_label_rewrite_relabels_series_and_refuses_a_shared_point`
+/// (`promql/src/native/execute/tests.rs`) pins that refusal.
 #[tokio::test]
-async fn native_fused_label_rewrites_keep_legacy_output_labels() {
+async fn native_fused_label_rewrites_plan_natively() {
     for query in [
         // The rewrite at the statement root...
         r#"label_replace(some_metric, "newlabel", "$1", "tag_0", "(.*)")"#,
@@ -9500,12 +9496,15 @@ async fn native_fused_label_rewrites_keep_legacy_output_labels() {
     ] {
         let native = build_native_fused_plan(query, true).await;
         let display = native.display_indent().to_string();
+        let fused = find_fused_series(&native).unwrap_or_else(|| {
+            panic!("`{query}` is a point-wise rewrite the native route admits: {display}")
+        });
         assert!(
-            find_fused_series(&native).is_some(),
-            "`{query}` is a point-wise rewrite the native route admits: {display}"
-        );
-        assert!(
-            display.contains("newlabel"),
+            fused
+                .schema()
+                .fields()
+                .iter()
+                .any(|field| field.name() == "newlabel"),
             "`{query}` must declare the rewritten label: {display}"
         );
         let without_flag = build_native_fused_plan(query, false).await;
@@ -10073,10 +10072,24 @@ async fn single_abs() {
     do_single_instant_function_call("abs", "abs").await;
 }
 
+/// The plan `fn_name` builds above `some_metric{tag_0!="bar"}`, whose own plan
+/// `do_single_instant_function_call` pins.
+async fn plan_above_selector(fn_name: &str) -> String {
+    let plan = indie_query_plan(&format!(r#"{fn_name}(some_metric{{tag_0!="bar"}})"#)).await;
+    plan.lines()
+        .take_while(|line| !line.trim_start().starts_with("PromInstantManipulate:"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[tokio::test]
-#[should_panic]
 async fn single_absent() {
-    do_single_instant_function_call("absent", "").await;
+    assert_eq!(
+        plan_above_selector("absent").await,
+        "PromAbsent: start=0, end=100000000, step=5000 [timestamp:Timestamp(ms);N, field_0:Float64;N]\
+            \n  Sort: some_metric.timestamp ASC NULLS LAST [timestamp:Timestamp(ms), first_value(some_metric.field_0):Float64;N]\
+            \n    Aggregate: groupBy=[[some_metric.timestamp]], aggr=[[first_value(some_metric.field_0)]] [timestamp:Timestamp(ms), first_value(some_metric.field_0):Float64;N]"
+    );
 }
 
 #[tokio::test]
@@ -10105,27 +10118,36 @@ async fn single_log10() {
 }
 
 #[tokio::test]
-#[should_panic]
 async fn single_scalar() {
-    do_single_instant_function_call("scalar", "").await;
+    assert_eq!(
+        plan_above_selector("scalar").await,
+        "ScalarCalculate: tags=[\"tag_0\"] [timestamp:Timestamp(ms), scalar(field_0):Float64;N]"
+    );
 }
 
 #[tokio::test]
-#[should_panic]
 async fn single_sgn() {
-    do_single_instant_function_call("sgn", "").await;
+    do_single_instant_function_call("sgn", "signum").await;
 }
 
 #[tokio::test]
-#[should_panic]
 async fn single_sort() {
-    do_single_instant_function_call("sort", "").await;
+    assert_eq!(
+        plan_above_selector("sort").await,
+        "Sort: field_0 ASC NULLS FIRST [timestamp:Timestamp(ms), field_0:Float64;N, tag_0:Utf8]\
+            \n  Filter: field_0 IS NOT NULL [timestamp:Timestamp(ms), field_0:Float64;N, tag_0:Utf8]\
+            \n    Projection: some_metric.timestamp, some_metric.field_0 AS field_0, some_metric.tag_0 [timestamp:Timestamp(ms), field_0:Float64;N, tag_0:Utf8]"
+    );
 }
 
 #[tokio::test]
-#[should_panic]
 async fn single_sort_desc() {
-    do_single_instant_function_call("sort_desc", "").await;
+    assert_eq!(
+        plan_above_selector("sort_desc").await,
+        "Sort: field_0 DESC NULLS FIRST [timestamp:Timestamp(ms), field_0:Float64;N, tag_0:Utf8]\
+            \n  Filter: field_0 IS NOT NULL [timestamp:Timestamp(ms), field_0:Float64;N, tag_0:Utf8]\
+            \n    Projection: some_metric.timestamp, some_metric.field_0 AS field_0, some_metric.tag_0 [timestamp:Timestamp(ms), field_0:Float64;N, tag_0:Utf8]"
+    );
 }
 
 #[tokio::test]
@@ -10179,9 +10201,8 @@ async fn single_acos() {
 }
 
 #[tokio::test]
-#[should_panic]
 async fn single_acosh() {
-    do_single_instant_function_call("acosh", "").await;
+    do_single_instant_function_call("acosh", "acosh").await;
 }
 
 #[tokio::test]
@@ -10190,9 +10211,8 @@ async fn single_asin() {
 }
 
 #[tokio::test]
-#[should_panic]
 async fn single_asinh() {
-    do_single_instant_function_call("asinh", "").await;
+    do_single_instant_function_call("asinh", "asinh").await;
 }
 
 #[tokio::test]
@@ -10201,9 +10221,8 @@ async fn single_atan() {
 }
 
 #[tokio::test]
-#[should_panic]
 async fn single_atanh() {
-    do_single_instant_function_call("atanh", "").await;
+    do_single_instant_function_call("atanh", "atanh").await;
 }
 
 #[tokio::test]
@@ -10212,9 +10231,8 @@ async fn single_cos() {
 }
 
 #[tokio::test]
-#[should_panic]
 async fn single_cosh() {
-    do_single_instant_function_call("cosh", "").await;
+    do_single_instant_function_call("cosh", "cosh").await;
 }
 
 #[tokio::test]
@@ -10223,9 +10241,8 @@ async fn single_sin() {
 }
 
 #[tokio::test]
-#[should_panic]
 async fn single_sinh() {
-    do_single_instant_function_call("sinh", "").await;
+    do_single_instant_function_call("sinh", "sinh").await;
 }
 
 #[tokio::test]
@@ -10234,21 +10251,18 @@ async fn single_tan() {
 }
 
 #[tokio::test]
-#[should_panic]
 async fn single_tanh() {
-    do_single_instant_function_call("tanh", "").await;
+    do_single_instant_function_call("tanh", "tanh").await;
 }
 
 #[tokio::test]
-#[should_panic]
 async fn single_deg() {
-    do_single_instant_function_call("deg", "").await;
+    do_single_instant_function_call("deg", "degrees").await;
 }
 
 #[tokio::test]
-#[should_panic]
 async fn single_rad() {
-    do_single_instant_function_call("rad", "").await;
+    do_single_instant_function_call("rad", "radians").await;
 }
 
 // {
@@ -10273,12 +10287,18 @@ async fn single_rad() {
 //     },
 // },
 async fn do_aggregate_expr_plan(fn_name: &str, plan_name: &str) {
-    do_aggregate_expr_plan_with_display(fn_name, plan_name, plan_name).await;
+    do_aggregate_expr_plan_with_display(fn_name, plan_name, plan_name, "Float64;N").await;
 }
 
 /// `display_name` is the aggregate function as the plan shows it, `plan_name` the name of the
-/// output column; they differ for PromQL `min`/`max`.
-async fn do_aggregate_expr_plan_with_display(fn_name: &str, plan_name: &str, display_name: &str) {
+/// output column; they differ for PromQL `min`/`max`. `value_type` is the output columns' type as
+/// the schema shows it.
+async fn do_aggregate_expr_plan_with_display(
+    fn_name: &str,
+    plan_name: &str,
+    display_name: &str,
+    value_type: &str,
+) {
     let display = |field: &str| {
         if display_name == plan_name {
             format!("{plan_name}({field})")
@@ -10311,8 +10331,8 @@ async fn do_aggregate_expr_plan_with_display(fn_name: &str, plan_name: &str, dis
         .await
         .unwrap();
     let expected_no_without = String::from(
-        "Sort: some_metric.tag_1 ASC NULLS LAST, some_metric.timestamp ASC NULLS LAST [tag_1:Utf8, timestamp:Timestamp(ms), TEMPLATE(some_metric.field_0):Float64;N, TEMPLATE(some_metric.field_1):Float64;N]\
-            \n  Aggregate: groupBy=[[some_metric.tag_1, some_metric.timestamp]], aggr=[[DISPLAY_0, DISPLAY_1]] [tag_1:Utf8, timestamp:Timestamp(ms), TEMPLATE(some_metric.field_0):Float64;N, TEMPLATE(some_metric.field_1):Float64;N]\
+        "Sort: some_metric.tag_1 ASC NULLS LAST, some_metric.timestamp ASC NULLS LAST [tag_1:Utf8, timestamp:Timestamp(ms), TEMPLATE(some_metric.field_0):VALUE_TYPE, TEMPLATE(some_metric.field_1):VALUE_TYPE]\
+            \n  Aggregate: groupBy=[[some_metric.tag_1, some_metric.timestamp]], aggr=[[DISPLAY_0, DISPLAY_1]] [tag_1:Utf8, timestamp:Timestamp(ms), TEMPLATE(some_metric.field_0):VALUE_TYPE, TEMPLATE(some_metric.field_1):VALUE_TYPE]\
             \n    PromInstantManipulate: range=[0..100000000], lookback=[1000], interval=[5000], time index=[timestamp] [tag_0:Utf8, tag_1:Utf8, timestamp:Timestamp(ms), field_0:Float64;N, field_1:Float64;N]\
             \n      PromSeriesDivide: tags=[\"tag_0\", \"tag_1\"] [tag_0:Utf8, tag_1:Utf8, timestamp:Timestamp(ms), field_0:Float64;N, field_1:Float64;N]\
             \n        Sort: some_metric.tag_0 ASC NULLS FIRST, some_metric.tag_1 ASC NULLS FIRST, some_metric.timestamp ASC NULLS FIRST [tag_0:Utf8, tag_1:Utf8, timestamp:Timestamp(ms), field_0:Float64;N, field_1:Float64;N]\
@@ -10320,6 +10340,7 @@ async fn do_aggregate_expr_plan_with_display(fn_name: &str, plan_name: &str, dis
             \n            TableScan: some_metric [tag_0:Utf8, tag_1:Utf8, timestamp:Timestamp(ms), field_0:Float64;N, field_1:Float64;N]"
     )
     .replace("TEMPLATE", plan_name)
+    .replace("VALUE_TYPE", value_type)
     .replace("DISPLAY_0", &display("some_metric.field_0"))
     .replace("DISPLAY_1", &display("some_metric.field_1"));
     assert_eq!(
@@ -10343,14 +10364,15 @@ async fn do_aggregate_expr_plan_with_display(fn_name: &str, plan_name: &str, dis
         .await
         .unwrap();
     let expected_without = String::from(
-        "Sort: some_metric.tag_0 ASC NULLS LAST, some_metric.timestamp ASC NULLS LAST [tag_0:Utf8, timestamp:Timestamp(ms), TEMPLATE(some_metric.field_0):Float64;N, TEMPLATE(some_metric.field_1):Float64;N]\
-            \n  Aggregate: groupBy=[[some_metric.tag_0, some_metric.timestamp]], aggr=[[DISPLAY_0, DISPLAY_1]] [tag_0:Utf8, timestamp:Timestamp(ms), TEMPLATE(some_metric.field_0):Float64;N, TEMPLATE(some_metric.field_1):Float64;N]\
+        "Sort: some_metric.tag_0 ASC NULLS LAST, some_metric.timestamp ASC NULLS LAST [tag_0:Utf8, timestamp:Timestamp(ms), TEMPLATE(some_metric.field_0):VALUE_TYPE, TEMPLATE(some_metric.field_1):VALUE_TYPE]\
+            \n  Aggregate: groupBy=[[some_metric.tag_0, some_metric.timestamp]], aggr=[[DISPLAY_0, DISPLAY_1]] [tag_0:Utf8, timestamp:Timestamp(ms), TEMPLATE(some_metric.field_0):VALUE_TYPE, TEMPLATE(some_metric.field_1):VALUE_TYPE]\
             \n    PromInstantManipulate: range=[0..100000000], lookback=[1000], interval=[5000], time index=[timestamp] [tag_0:Utf8, tag_1:Utf8, timestamp:Timestamp(ms), field_0:Float64;N, field_1:Float64;N]\
             \n      PromSeriesDivide: tags=[\"tag_0\", \"tag_1\"] [tag_0:Utf8, tag_1:Utf8, timestamp:Timestamp(ms), field_0:Float64;N, field_1:Float64;N]\
             \n        Sort: some_metric.tag_0 ASC NULLS FIRST, some_metric.tag_1 ASC NULLS FIRST, some_metric.timestamp ASC NULLS FIRST [tag_0:Utf8, tag_1:Utf8, timestamp:Timestamp(ms), field_0:Float64;N, field_1:Float64;N]\
             \n          Filter: some_metric.tag_0 != Utf8(\"bar\") AND some_metric.timestamp >= TimestampMillisecond(-999, None) AND some_metric.timestamp <= TimestampMillisecond(100000000, None) [tag_0:Utf8, tag_1:Utf8, timestamp:Timestamp(ms), field_0:Float64;N, field_1:Float64;N]\
             \n            TableScan: some_metric [tag_0:Utf8, tag_1:Utf8, timestamp:Timestamp(ms), field_0:Float64;N, field_1:Float64;N]"
     ).replace("TEMPLATE", plan_name)
+    .replace("VALUE_TYPE", value_type)
     .replace("DISPLAY_0", &display("some_metric.field_0"))
     .replace("DISPLAY_1", &display("some_metric.field_1"));
     assert_eq!(plan.display_indent_schema().to_string(), expected_without);
@@ -11122,10 +11144,7 @@ async fn timestamp_binary_join_rejects_default_matching_on_mismatched_labels() {
         .unwrap();
     let plan_str = plan.display_indent_schema().to_string();
 
-    assert!(
-        plan_str.contains("Boolean(false)") || plan_str.contains("false"),
-        "{plan_str}"
-    );
+    assert!(plan_str.contains("Boolean(false)"), "{plan_str}");
 }
 
 #[tokio::test]
@@ -12628,19 +12647,18 @@ async fn aggregate_avg() {
 }
 
 #[tokio::test]
-#[should_panic] // output type doesn't match
 async fn aggregate_count() {
-    do_aggregate_expr_plan("count", "count").await;
+    do_aggregate_expr_plan_with_display("count", "count", "count", "Int64").await;
 }
 
 #[tokio::test]
 async fn aggregate_min() {
-    do_aggregate_expr_plan_with_display("min", "min", "prom_min").await;
+    do_aggregate_expr_plan_with_display("min", "min", "prom_min", "Float64;N").await;
 }
 
 #[tokio::test]
 async fn aggregate_max() {
-    do_aggregate_expr_plan_with_display("max", "max", "prom_max").await;
+    do_aggregate_expr_plan_with_display("max", "max", "prom_max", "Float64;N").await;
 }
 
 #[tokio::test]
@@ -13344,16 +13362,9 @@ async fn a_histogram_fold_is_admitted_below_a_pointwise_operator() {
         let display = plan.display_indent_schema().to_string();
         let final_node = find_final_split(&plan)
             .unwrap_or_else(|| panic!("{query} kept the existing plan: {display}"));
-        // Named after the expression now, so the histogram type is what identifies the column.
-        let histogram_type = native_histogram_value_type().as_arrow_type();
-        let fields = final_node.schema().fields();
-        let field = fields
-            .iter()
-            .find(|field| field.data_type() == &histogram_type)
-            .unwrap_or_else(|| panic!("{query} published no field column: {display}"));
         assert_eq!(
-            &histogram_type,
-            field.data_type(),
+            &native_histogram_value_type().as_arrow_type(),
+            native_value_field(final_node, query).data_type(),
             "{query} answered something other than the histogram it folded: {display}"
         );
     }
@@ -13362,8 +13373,7 @@ async fn a_histogram_fold_is_admitted_below_a_pointwise_operator() {
 /// An aggregate over a float produced from histograms still runs natively.
 ///
 /// `count_over_time` answers a count per window, so what the aggregate folds is floats even though
-/// the series it reads are histograms. The gate asks what kind enters each aggregate, so this stays
-/// on the route while `sum(h)` and `sum(rate(h[5m]))` do not.
+/// the series it reads are histograms.
 #[tokio::test]
 async fn a_float_prefix_over_histograms_aggregates_natively() {
     let table_provider = build_test_native_histogram_table_provider("some_metric").await;
@@ -13383,18 +13393,12 @@ async fn a_float_prefix_over_histograms_aggregates_natively() {
     );
 }
 
-/// A histogram statement runs natively as soon as no aggregate consumes it.
-///
-/// This is the admission the route gained: the field's own type decides, so a selector, a range
-/// function that answers histograms and scalar arithmetic over them all run here, while an
-/// aggregate that would fold them keeps the existing plan. `rate` is in the histogram-answering
-/// set, so `sum(rate(h[5m]))` is refused by the same rule as `sum(h)`.
-/// A histogram is counted by `count`/`group`, skipped by `min`/`max`/`stddev`/`stdvar`/`quantile`
-/// and folded by `sum`/`avg`, so all of them fold it natively.
+/// A histogram is counted by `count`/`group` and skipped by `min`/`max`/`stddev`/`stdvar`/`quantile`,
+/// so all of them fold it natively into a float answer.
 ///
 /// Prometheus counts every present sample whatever its type is, answers `1` for a non-empty group,
-/// and ignores a histogram where it would have to order or average the values. The second half
-/// pins the shapes this route still cannot fold: an aggregate the split cannot carry.
+/// and ignores a histogram where it would have to order or average the values. The second half pins
+/// that the statement still plans natively, without a recorded decline, when the split declines it.
 #[tokio::test]
 async fn presence_and_order_aggregates_fold_histograms_natively() {
     for query in [
@@ -13493,8 +13497,10 @@ async fn a_float_function_over_a_split_histogram_fold_publishes_floats() {
     }
 }
 
+/// A histogram statement with no aggregate runs natively: the field's own type decides, so a
+/// selector, a range function that answers histograms and scalar arithmetic over them all run here.
 #[tokio::test]
-async fn histogram_statements_run_natively_until_an_aggregate_folds_them() {
+async fn histogram_statements_without_an_aggregate_run_natively() {
     // A bare scan drops nothing, and `last_over_time` keeps the metric name, so neither hands out a
     // label set two of its series could meet under.
     for query in ["some_metric", "last_over_time(some_metric[5m])"] {
@@ -19096,22 +19102,10 @@ async fn histogram_state_crosses_a_canonical_merge() {
     )
     .await;
     let display = plan.display_indent_schema().to_string();
-    assert!(
-        find_fused_series(&plan).is_some(),
-        "the multi-input histogram tree kept the existing plan: {display}"
-    );
-    // The column is named after the expression now, so its type is what identifies it.
-    let histogram_type = native_histogram_value_type().as_arrow_type();
-    let fields = plan.schema().fields();
-    let field = fields
-        .iter()
-        .find(|field| field.data_type() == &histogram_type)
-        .unwrap_or_else(|| {
-            panic!("the multi-input histogram tree published no histogram field: {display}")
-        });
+    let fused = find_fused_series(&plan).expect("the multi-input histogram tree runs natively");
     assert_eq!(
-        &histogram_type,
-        field.data_type(),
+        &native_histogram_value_type().as_arrow_type(),
+        native_value_field(fused, "the multi-input histogram tree").data_type(),
         "the multi-input histogram tree answers the histograms it folded: {display}"
     );
 }

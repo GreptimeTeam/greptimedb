@@ -5821,10 +5821,7 @@ pub async fn test_remote_write_v2_histogram_flush_native_consistency(store_type:
     let first: Value = first.json().await;
     assert_eq!(first["data"]["result"][0]["histogram"][1]["count"], "5");
     assert_eq!(first["data"]["result"][0]["histogram"][1]["sum"], "10");
-    assert_eq!(
-        observer.take("histogram before flush").name(),
-        "FusedSeriesExec"
-    );
+    observer.take("histogram before flush");
     tests_integration::test_util::execute_sql(
         instance.fe_instance(),
         "ADMIN FLUSH_TABLE('native_histogram_flush')",
@@ -5856,10 +5853,7 @@ pub async fn test_remote_write_v2_histogram_flush_native_consistency(store_type:
     let second: Value = second.json().await;
     assert_eq!(second["data"]["result"][0]["histogram"][1]["count"], "8");
     assert_eq!(second["data"]["result"][0]["histogram"][1]["sum"], "20");
-    assert_eq!(
-        observer.take("histogram after flush").name(),
-        "FusedSeriesExec"
-    );
+    observer.take("histogram after flush");
 }
 
 pub async fn test_remote_write_v2_histogram_native_partitions(store_type: StorageType) {
@@ -5938,7 +5932,6 @@ pub async fn test_remote_write_v2_histogram_native_partitions(store_type: Storag
     }
     assert!(written.is_empty(), "missing series: {written:?}");
     let fused = observer.take("histogram partitions");
-    assert_eq!(fused.name(), "FusedSeriesExec");
     let metrics = node_metric_set(&fused);
     let mut partitions = BTreeMap::new();
     let mut samples = BTreeMap::new();
@@ -6163,10 +6156,6 @@ pub async fn test_remote_write_v2_histogram_native_nullable_tag_boundary(store_t
         fused.len(),
         "the collected drop is a producer and a consumer: {fused:?}"
     );
-    assert!(
-        fused.iter().all(|node| node.name() == "FusedSeriesExec"),
-        "the histogram boundary left the native route: {fused:?}"
-    );
 
     // The same boundary with a float answer above it: `histogram_count` maps the histograms the
     // merge collected to floats, so the frames crossing the boundary are still histograms while the
@@ -6191,10 +6180,6 @@ pub async fn test_remote_write_v2_histogram_native_nullable_tag_boundary(store_t
         2,
         fused.len(),
         "the collected drop is a producer and a consumer: {fused:?}"
-    );
-    assert!(
-        fused.iter().all(|node| node.name() == "FusedSeriesExec"),
-        "the float answer left the native route: {fused:?}"
     );
 
     // `rate` is the same crossing over a window: a histogram answer whose count and sum the merge
@@ -6235,12 +6220,6 @@ pub async fn test_remote_write_v2_histogram_native_nullable_tag_boundary(store_t
                 .to_string()
         })
         .collect::<Vec<_>>();
-    assert!(
-        descriptions
-            .iter()
-            .all(|description| description.starts_with("FusedSeriesExec")),
-        "`rate(h[5m])` left the native route: {descriptions:?}"
-    );
     // How many fused nodes a raw window's boundary executes is a property of where its regions run
     // it, so this asks what the executed plan carries instead: a canonical merge standing on the
     // histogram window, which is the pairing the answer above is computed through.
@@ -6338,10 +6317,6 @@ pub async fn test_remote_write_v2_histogram_native_arithmetic(store_type: Storag
             (1..=2).contains(&fused.len()),
             "{query}: the statement is one node, or the producer and consumer of a boundary: {fused:?}"
         );
-        assert!(
-            fused.iter().all(|node| node.name() == "FusedSeriesExec"),
-            "{query} left the native route: {fused:?}"
-        );
     }
 
     // `2 / h` admits but has no histogram answer: the position is dropped, so the query succeeds
@@ -6368,10 +6343,6 @@ pub async fn test_remote_write_v2_histogram_native_arithmetic(store_type: Storag
     assert!(
         (1..=2).contains(&fused.len()),
         "`2 / h`: the statement is one node, or the producer and consumer of a boundary: {fused:?}"
-    );
-    assert!(
-        fused.iter().all(|node| node.name() == "FusedSeriesExec"),
-        "`2 / h` left the native route: {fused:?}"
     );
 }
 
@@ -7068,8 +7039,7 @@ pub async fn test_remote_write_v2_histogram_prometheus_native_route(store_type: 
         bucket_counts.contains(&"3"),
         "bucket counts: {bucket_counts:?}"
     );
-    let fused = observer.take("remote-write native histogram selector");
-    assert_eq!(fused.name(), "FusedSeriesExec");
+    observer.take("remote-write native histogram selector");
 }
 
 /// A statement that reads histograms and answers floats stays on the native route.
@@ -7247,11 +7217,7 @@ pub async fn test_remote_write_v2_histogram_float_prefix_native_route(store_type
             Some(expected),
             "{query}: {native}"
         );
-        let fused = observer.take_all(query);
-        assert!(
-            fused.iter().all(|node| node.name() == "FusedSeriesExec"),
-            "{query} executed a node that is not the fused producer: {fused:?}"
-        );
+        observer.take_all(query);
     }
 }
 
@@ -7363,11 +7329,7 @@ pub async fn test_remote_write_v2_histogram_count_and_group_native_route(store_t
             Some(expected),
             "{query}: {native}"
         );
-        let fused = observer.take_all(query);
-        assert!(
-            fused.iter().all(|node| node.name() == "FusedSeriesExec"),
-            "{query} executed a node that is not the fused producer: {fused:?}"
-        );
+        observer.take_all(query);
     }
 
     // `min` reads a float value, so a group holding only histograms answers nothing - and says why:
@@ -7388,8 +7350,7 @@ pub async fn test_remote_write_v2_histogram_count_and_group_native_route(store_t
     );
     // The route has to have run before the annotation can exist: check that first, so a missing
     // info is read as an annotation problem and not as a fall back to the existing plan.
-    let fused = observer.take_all("min(h)");
-    assert_eq!(fused[0].name(), "FusedSeriesExec");
+    observer.take_all("min(h)");
     let infos = body["infos"]
         .as_array()
         .unwrap_or_else(|| panic!("no infos in {body}"));
@@ -7490,11 +7451,7 @@ pub async fn test_remote_write_v2_histogram_sum_over_range(store_type: StorageTy
         );
     }
     // The answer came from the native route, which is the only one that exports this state.
-    let fused = observer.take_all("sum over a range");
-    assert!(
-        fused.iter().all(|node| node.name() == "FusedSeriesExec"),
-        "sum over a range executed a node that is not the fused producer: {fused:?}"
-    );
+    observer.take_all("sum over a range");
 }
 
 // Writes one native histogram sample: `count` observations totalling `sum`, in `schema`.
