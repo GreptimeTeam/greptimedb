@@ -186,17 +186,28 @@ impl RemoteUnitScheduler {
                 .fail();
             }
         };
-        let result = receiver.await.map_err(|_| {
-            RemoteCompactionSnafu {
-                region_id,
-                job_id,
-                reason: "Remote notifier dropped without a result",
+        let result = match receiver.await {
+            Ok(result) => result,
+            Err(_) => {
+                // Revoking here is the only safe way to tell "no publisher can
+                // write" from "the publisher already claimed". The drop guard
+                // revokes too late to close that race.
+                if !permit.0.revoke() {
+                    self.fence_claimed_publication().await;
+                }
+                return RemoteCompactionSnafu {
+                    region_id,
+                    job_id,
+                    reason: "Remote notifier dropped without a result",
+                }
+                .fail();
             }
-            .build()
-        })?;
-        ensure!(
-            result.region_id == region_id && job_id.is_none_or(|id| result.job_id == id),
-            RemoteCompactionSnafu {
+        };
+        if result.region_id != region_id || job_id.is_some_and(|id| result.job_id != id) {
+            if !permit.0.revoke() {
+                self.fence_claimed_publication().await;
+            }
+            return RemoteCompactionSnafu {
                 region_id,
                 job_id,
                 reason: format!(
@@ -204,12 +215,27 @@ impl RemoteUnitScheduler {
                     result.job_id, result.region_id
                 ),
             }
-        );
+            .fail();
+        }
         let edit = result.region_edit?;
         // A guarded publisher has already crossed this boundary. Notifiers reporting
         // an already-published edit must pass the same worker apply fence.
         ensure!(task.state.mark_commit_started(), CompactionCancelledSnafu);
         Ok(Some(edit))
+    }
+
+    /// Fences the owning region after a claimed publication loses its callback.
+    ///
+    /// The claim is irreversible, so revoking the publication cannot stop the
+    /// publisher. If its edit is persisted, the worker's live version does not
+    /// include it; reloading the region from the manifest restores that state
+    /// instead of trusting a failed callback.
+    async fn fence_claimed_publication(&self) {
+        let mut manager = self.region.manifest_ctx.manifest_manager.write().await;
+        self.region
+            .manifest_ctx
+            .fence_for_reload(&mut manager, self.region.region_id)
+            .await;
     }
 
     fn build_job(&self, unit: &CompactionUnit, permit: RemotePublication) -> RemoteJob {
@@ -266,23 +292,27 @@ impl Notifier for UnitNotifier {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::Duration;
 
-    use store_api::storage::FileId;
-    use tokio::sync::mpsc;
+    use store_api::metadata::RegionMetadataRef;
+    use store_api::storage::{FileId, RegionId};
+    use tokio::sync::{Notify, mpsc, oneshot};
     use tokio::time::timeout;
 
     use super::*;
+    use crate::compaction::CompactionOutput;
     use crate::compaction::compactor::{CompactionContext, MergeOutput, test_compaction_region_in};
     use crate::compaction::scheduler::state::{CompactingFiles, CompactionExecution};
+    use crate::engine::region_hook::{RegionHook, RegionHookRef, SstFileInfo};
     use crate::error::Error;
-    use crate::manifest::action::{RegionMetaAction, RegionMetaActionList};
+    use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
     use crate::request::{
         BackgroundNotify, CompactionUnitNotification, WorkerRequest, WorkerRequestWithTime,
     };
     use crate::schedule::CancellableTaskState;
     use crate::schedule::remote_job_scheduler::{
-        JobId, RemoteJobScheduler, RemoteJobSchedulerError,
+        JobId, Notifier, RemoteJobScheduler, RemoteJobSchedulerError,
     };
     use crate::sst::file::{FileHandle, FileMeta, UncommittedSsts};
     use crate::test_util::new_noop_file_purger;
@@ -426,6 +456,10 @@ mod tests {
             worker.try_recv().is_err(),
             "unexpected terminal notification"
         );
+        assert!(
+            !late.manifest_ctx.is_reload_pending(),
+            "a submission without a claim must not fence"
+        );
         let output = MergeOutput {
             files_to_remove: vec![meta],
             compaction_time_window: Some(3600),
@@ -439,5 +473,182 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, Error::StaleCompactionExecution { .. }));
+    }
+
+    #[derive(Debug, Default)]
+    struct BlockingHook {
+        entered: Notify,
+        resume: Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl RegionHook for BlockingHook {
+        async fn on_sst_files_written(
+            &self,
+            _: RegionId,
+            _: &RegionMetadataRef,
+            _: &[SstFileInfo<'_>],
+        ) {
+            self.entered.notify_one();
+            self.resume.notified().await;
+        }
+    }
+
+    struct HoldingScheduler(mpsc::UnboundedSender<(CompactionRegion, Box<dyn Notifier>)>);
+
+    #[async_trait::async_trait]
+    impl RemoteJobScheduler for HoldingScheduler {
+        async fn schedule(
+            &self,
+            job: RemoteJob,
+            notifier: Box<dyn Notifier>,
+        ) -> Result<JobId, RemoteJobSchedulerError> {
+            let RemoteJob::CompactionJob(job) = job;
+            self.0.send((job.compaction_region, notifier)).unwrap();
+            Ok(JobId::parse_str("00000000-0000-0000-0000-000000000010").unwrap())
+        }
+    }
+
+    fn merge_task(
+        region: &CompactionRegion,
+        inputs: Vec<FileHandle>,
+        request_sender: mpsc::Sender<WorkerRequestWithTime>,
+    ) -> CompactionTask {
+        let picked = PickerOutput {
+            outputs: vec![CompactionOutput {
+                output_level: 1,
+                inputs: inputs.clone(),
+                filter_deleted: false,
+                output_time_range: None,
+            }],
+            time_window_size: 3600,
+            ..Default::default()
+        };
+        CompactionTask {
+            state: CancellableTaskState::new(),
+            execution: CompactionExecution::new(1, CompactingFiles::try_new(&picked).unwrap()),
+            compaction_context: CompactionContext::try_from(region).unwrap(),
+            unit: CompactionUnit::from_picker(picked).unwrap().pop().unwrap(),
+            request_sender,
+            listener: Default::default(),
+            memory_manager: Default::default(),
+            memory_policy: Default::default(),
+            estimated_memory_bytes: 0,
+            uncommitted: UncommittedSsts::new(region.region_id, region.access_layer.clone(), None),
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::blocked_in_hook(true)]
+    #[case::after_commit(false)]
+    #[tokio::test]
+    async fn test_lost_callback_fences_a_claimed_publication(#[case] blocked: bool) {
+        const TIMEOUT: Duration = Duration::from_secs(10);
+        let env = SchedulerEnv::new().await;
+        let region = test_compaction_region_in(&env).await;
+        let a = FileMeta {
+            region_id: region.region_id,
+            file_id: FileId::random(),
+            level: 0,
+            ..Default::default()
+        };
+        let b = FileMeta {
+            region_id: region.region_id,
+            file_id: FileId::random(),
+            level: 0,
+            ..Default::default()
+        };
+        region
+            .manifest_ctx
+            .update_manifest_for_compaction(RegionMetaActionList::with_action(
+                RegionMetaAction::Edit(RegionEdit {
+                    files_to_add: vec![a.clone(), b.clone()],
+                    ..Default::default()
+                }),
+            ))
+            .await
+            .unwrap();
+        let hook = Arc::new(BlockingHook::default());
+        if blocked {
+            region.plugins.insert::<RegionHookRef>(hook.clone());
+        }
+        let inputs = vec![
+            FileHandle::new(a.clone(), new_noop_file_purger()),
+            FileHandle::new(b.clone(), new_noop_file_purger()),
+        ];
+        let (tx, mut worker) = mpsc::channel(2);
+        let task = merge_task(&region, inputs, tx);
+        let (captured, mut held) = mpsc::unbounded_channel();
+        let remote = Arc::new(RemoteUnitScheduler::new(
+            region.clone(),
+            Arc::new(HoldingScheduler(captured)),
+            Instant::now(),
+            TimeToLive::default(),
+            0,
+        ));
+        let (done, released) = oneshot::channel();
+        remote.submit(
+            task,
+            |_, _| crate::error::InvalidSchedulerStateSnafu.fail(),
+            Box::pin(async move {
+                let _ = done.send(());
+            }),
+        );
+        let (job_region, notifier) = timeout(TIMEOUT, held.recv()).await.unwrap().unwrap();
+        let output_meta = FileMeta {
+            region_id: region.region_id,
+            file_id: FileId::random(),
+            level: 1,
+            ..Default::default()
+        };
+        let output = MergeOutput {
+            files_to_add: vec![output_meta.clone()],
+            files_to_remove: vec![a.clone(), b.clone()],
+            compaction_time_window: Some(3600),
+            ..Default::default()
+        };
+        let permit = job_region.remote_publication.as_ref().unwrap().clone();
+        let publish_region = job_region.clone();
+        let mut publish = Some(tokio::spawn(async move {
+            permit.publish(&publish_region, output).await
+        }));
+        if blocked {
+            timeout(TIMEOUT, hook.entered.notified()).await.unwrap();
+            drop(notifier);
+        } else {
+            assert!(publish.take().unwrap().await.unwrap().is_ok());
+            drop(notifier);
+        }
+
+        let request = timeout(TIMEOUT, worker.recv()).await.unwrap().unwrap();
+        let WorkerRequest::Background {
+            notify:
+                BackgroundNotify::CompactionUnit(CompactionUnitNotification::Finished {
+                    result,
+                    applied,
+                    ..
+                }),
+            ..
+        } = request.request
+        else {
+            panic!("expected Finished");
+        };
+        let err = result.unwrap_err();
+        assert!(
+            matches!(err.as_ref(), Error::RemoteCompaction { reason, .. } if reason.contains("notifier dropped"))
+        );
+        assert!(region.manifest_ctx.is_reload_pending());
+
+        if blocked {
+            hook.resume.notify_one();
+            assert!(publish.take().unwrap().await.unwrap().is_err());
+        }
+        let manifest = region.manifest_ctx.manifest().await;
+        assert_eq!(
+            blocked,
+            manifest.files.keys().all(|id| *id != output_meta.file_id)
+        );
+        applied.send(()).unwrap();
+        timeout(TIMEOUT, released).await.unwrap().unwrap();
     }
 }
