@@ -1836,7 +1836,10 @@ impl Inserter {
     /// Returns `Some(reason)` if the config or request hint disables automatic
     /// table creation. Exempt private system tables are handled by
     /// [`Self::is_auto_create_exempt_private_table`].
-    fn auto_create_disabled_reason(&self, ctx: &QueryContextRef) -> Result<Option<&'static str>> {
+    pub fn auto_create_disabled_reason(
+        &self,
+        ctx: &QueryContextRef,
+    ) -> Result<Option<&'static str>> {
         let auto_create_table_hint = ctx
             .extension(AUTO_CREATE_TABLE_KEY)
             .map(|v| v.parse::<bool>())
@@ -2449,7 +2452,9 @@ impl Inserter {
         })
     }
 
-    async fn create_physical_table_on_demand(
+    /// Returns the physical metric table in the context's schema, creating it
+    /// when missing and auto-create is enabled.
+    pub async fn create_physical_table_on_demand(
         &self,
         ctx: &QueryContextRef,
         physical_table: String,

@@ -112,6 +112,8 @@ fn mito_catchup_requests(
                 // source's unflushed metadata yet: it replays only this node's WAL and commits
                 // with no candidate-lease check. The candidate lease id tells a repeat of the
                 // migration's catchup from one of another migration.
+                // Since this catchup takes no tail, `flush_region` keeps the metadata region fully
+                // flushed on a downgrade; the two change together.
                 source_node_id: None,
                 candidate_lease_id: req.candidate_lease_id,
             },

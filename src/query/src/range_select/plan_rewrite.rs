@@ -260,8 +260,9 @@ fn parse_align_to(
                 .map(|dt| dt.timestamp_millis())
                 .unwrap_or_else(|| Timestamp::current_millis().value()));
         }
-        // default align to unix epoch 0 (timezone aware)
-        "" => return Ok(timezone.map(|tz| tz.local_minus_utc() * 1000).unwrap_or(0)),
+        // default align to unix epoch 0 (timezone aware): 1970-01-01T00:00:00 in the session
+        // timezone, which is `-local_minus_utc` in UTC.
+        "" => return Ok(timezone.map(|tz| -tz.local_minus_utc() * 1000).unwrap_or(0)),
         _ => (),
     }
 
@@ -1786,10 +1787,10 @@ mod test {
         // test default
         let args = vec!["".lit()];
         assert_eq!(0, parse_align_to(&args, 0, None, None).unwrap());
-        // test default with timezone
+        // test default with timezone: local midnight of 1970-01-01 in the session timezone
         let args = vec!["".lit()];
         assert_eq!(
-            -36000 * 1000,
+            36000 * 1000,
             parse_align_to(
                 &args,
                 0,
@@ -1799,7 +1800,7 @@ mod test {
             .unwrap()
         );
         assert_eq!(
-            28800 * 1000,
+            -28800 * 1000,
             parse_align_to(
                 &args,
                 0,

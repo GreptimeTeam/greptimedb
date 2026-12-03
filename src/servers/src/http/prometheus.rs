@@ -61,6 +61,7 @@ use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use session::context::{Channel, QueryContext, QueryContextRef};
+use session::hints::PROMQL_ROLLUP_CACHE_NOCACHE;
 use snafu::{Location, OptionExt, ResultExt, ensure};
 use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME, LOGICAL_TABLE_METADATA_KEY,
@@ -605,6 +606,7 @@ pub struct RangeQuery {
     lookback: Option<String>,
     timeout: Option<String>,
     db: Option<String>,
+    nocache: Option<String>,
 }
 
 #[axum_macros::debug_handler]
@@ -630,6 +632,15 @@ pub async fn range_query(
             .unwrap_or_else(|| DEFAULT_LOOKBACK_STRING.to_string()),
         alias: None,
     };
+
+    if params
+        .nocache
+        .or(form_params.nocache)
+        .as_deref()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        query_ctx.set_extension(PROMQL_ROLLUP_CACHE_NOCACHE, "true");
+    }
 
     // update catalog and schema in query context if necessary
     if let Err(error) = select_database(
@@ -2729,6 +2740,8 @@ mod tests {
         label_lookups: Mutex<Vec<Vec<Matcher>>>,
         queries: Mutex<Vec<String>>,
         ordered_outputs: Mutex<Vec<bool>>,
+        /// Whether each executed query asked the rollup cache to stay out of it.
+        nocache: Mutex<Vec<bool>>,
     }
 
     #[async_trait::async_trait]
@@ -2756,12 +2769,16 @@ mod tests {
         async fn do_query_parsed(
             &self,
             query: ParsedPromQuery,
-            _: QueryContextRef,
+            query_ctx: QueryContextRef,
         ) -> Result<Output> {
             self.ordered_outputs
                 .lock()
                 .unwrap()
                 .push(query.requires_output_ordering());
+            self.nocache
+                .lock()
+                .unwrap()
+                .push(query_ctx.extension(PROMQL_ROLLUP_CACHE_NOCACHE).is_some());
             self.queries
                 .lock()
                 .unwrap()
@@ -2943,6 +2960,7 @@ mod tests {
                     label_lookups: Mutex::new(Vec::new()),
                     queries: Mutex::new(Vec::new()),
                     ordered_outputs: Mutex::new(Vec::new()),
+                    nocache: Mutex::new(Vec::new()),
                 });
                 let app = axum::Router::new()
                     .route(
@@ -3027,6 +3045,7 @@ mod tests {
                 label_lookups: Mutex::new(Vec::new()),
                 queries: Mutex::new(Vec::new()),
                 ordered_outputs: Mutex::new(Vec::new()),
+                nocache: Mutex::new(Vec::new()),
             });
             let ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
             if !explicit {
@@ -3052,6 +3071,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn range_query_honors_nocache_from_the_url_and_from_the_post_form() {
+        let handler = Arc::new(TestPrometheusHandler {
+            catalog_manager: MemoryCatalogManager::new(),
+            deny_operation: false,
+            denied_table: None,
+            metric_names: Vec::new(),
+            label_metric_names: Vec::new(),
+            label_lookups: Mutex::new(Vec::new()),
+            queries: Mutex::new(Vec::new()),
+            ordered_outputs: Mutex::new(Vec::new()),
+            nocache: Mutex::new(Vec::new()),
+        });
+        let state: PrometheusHandlerRef = handler.clone();
+
+        // A client that fills the whole request as a form puts the flag in the body,
+        // which is where every other field of such a request already comes from.
+        for (url_nocache, form_nocache, expected) in [
+            (None, Some("1"), true),
+            (None, Some("true"), true),
+            (None, None, false),
+            (Some("1"), None, true),
+            (Some("true"), None, true),
+            // The URL wins over the body, exactly as it does for the other fields.
+            (Some("0"), Some("1"), false),
+        ] {
+            range_query(
+                None,
+                State(state.clone()),
+                Query(RangeQuery {
+                    nocache: url_nocache.map(str::to_string),
+                    ..Default::default()
+                }),
+                Extension(QueryContext::with(
+                    DEFAULT_CATALOG_NAME,
+                    DEFAULT_SCHEMA_NAME,
+                )),
+                Form(RangeQuery {
+                    query: Some("sort(vector(1))".to_string()),
+                    start: Some("0".to_string()),
+                    end: Some("1".to_string()),
+                    step: Some("1s".to_string()),
+                    nocache: form_nocache.map(str::to_string),
+                    ..Default::default()
+                }),
+            )
+            .await;
+            let recorded = *handler.nocache.lock().unwrap().last().unwrap();
+            assert_eq!(
+                expected, recorded,
+                "url {url_nocache:?} against form {form_nocache:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn range_query_does_not_require_execution_output_ordering() {
         let handler = Arc::new(TestPrometheusHandler {
             catalog_manager: MemoryCatalogManager::new(),
@@ -3062,6 +3136,7 @@ mod tests {
             label_lookups: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
+            nocache: Mutex::new(Vec::new()),
         });
         let state: PrometheusHandlerRef = handler.clone();
         instant_query(
@@ -3119,6 +3194,7 @@ mod tests {
             label_lookups: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
+            nocache: Mutex::new(Vec::new()),
         });
         let response = range_query(
             None,
@@ -3159,6 +3235,7 @@ mod tests {
             label_lookups: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
+            nocache: Mutex::new(Vec::new()),
         });
         let query_ctx = QueryContext::with("promql_timer_test", "parse_error");
         let db = query_ctx.get_db_string();
@@ -3211,6 +3288,7 @@ mod tests {
             label_lookups: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
+            nocache: Mutex::new(Vec::new()),
         })
     }
 
@@ -3363,6 +3441,7 @@ mod tests {
             label_lookups: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
+            nocache: Mutex::new(Vec::new()),
         })
     }
 
@@ -3505,6 +3584,7 @@ mod tests {
             label_lookups: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
+            nocache: Mutex::new(Vec::new()),
         });
         let state: PrometheusHandlerRef = handler.clone();
         let query_ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
@@ -4225,6 +4305,7 @@ mod tests {
             label_lookups: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
+            nocache: Mutex::new(Vec::new()),
         });
         let ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
         let response = labels_query(
@@ -4744,6 +4825,7 @@ mod tests {
                 label_lookups: Mutex::new(Vec::new()),
                 queries: Mutex::new(Vec::new()),
                 ordered_outputs: Mutex::new(Vec::new()),
+                nocache: Mutex::new(Vec::new()),
             })),
             Query(MetadataQuery::default()),
             Extension(query_ctx.clone()),
@@ -4760,6 +4842,7 @@ mod tests {
             label_lookups: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
+            nocache: Mutex::new(Vec::new()),
         });
         let response = metadata_query(
             None,
