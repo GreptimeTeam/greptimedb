@@ -74,9 +74,7 @@ use promql_parser::parser::{
 };
 use session::context::{MetricDiscoveryScope, QueryContextRef};
 use snafu::{OptionExt, ResultExt, ensure};
-use store_api::metric_engine_consts::{
-    DATA_SCHEMA_TABLE_ID_COLUMN_NAME, METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY,
-};
+use store_api::metric_engine_consts::{METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY};
 use store_api::region_engine::RawLabelSource;
 
 use crate::parser::AliasExpr;
@@ -90,7 +88,7 @@ use crate::promql::native_compile::{
 };
 use crate::promql::planner::{
     DB_COLUMN_MATCHER, DEFAULT_FIELD_COLUMN, DEFAULT_TIME_INDEX_COLUMN, FIELD_COLUMN_MATCHER,
-    GrownStack, PromPlanner, SCHEMA_COLUMN_MATCHER,
+    GrownStack, PromPlanner, SCHEMA_COLUMN_MATCHER, table_id_restriction,
 };
 use crate::query_engine::QueryEngineState;
 
@@ -3117,23 +3115,11 @@ fn metric_scan_and_table_id(
     let LogicalPlan::Filter(filter) = plan else {
         return None;
     };
-    let Expr::BinaryExpr(binary) = &filter.predicate else {
-        return None;
-    };
-    if binary.op != datafusion::logical_expr::Operator::Eq
-        || !matches!(binary.left.as_ref(), Expr::Column(column) if column.name == DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
-    {
-        return None;
-    }
-    let Expr::Literal(datafusion::scalar::ScalarValue::UInt32(Some(table_id)), _) =
-        binary.right.as_ref()
-    else {
-        return None;
-    };
+    let table_id = table_id_restriction(&filter.predicate)?;
     let LogicalPlan::TableScan(scan) = filter.input.as_ref() else {
         return None;
     };
-    Some((scan.clone(), filter.predicate.clone(), *table_id))
+    Some((scan.clone(), filter.predicate.clone(), table_id))
 }
 
 /// The scan projection that reads `fields` followed by the scan's non-field columns: the region scan
