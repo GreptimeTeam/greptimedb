@@ -21,8 +21,8 @@ use std::time::Instant;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datatypes::arrow::array::{
     ArrayRef, BinaryArray, DictionaryArray, Float64Array, Int64Array, TimestampMicrosecondArray,
-    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt8Array,
-    UInt32Array, UInt64Array, new_null_array,
+    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt32Array,
+    UInt64Array, new_null_array,
 };
 use datatypes::arrow::compute::{cast, take};
 use datatypes::arrow::datatypes::{DataType, SchemaRef, UInt32Type};
@@ -139,11 +139,11 @@ impl NarthexBulkPart {
                             payload.encoding,
                             rows,
                         )?))),
-                        3 => Ok(Arc::new(UInt8Array::from(codec::decode_operations(
+                        3 => Ok(Arc::new(codec::decode_operations(
                             &bytes,
                             payload.encoding,
                             rows,
-                        )?))),
+                        )?)),
                         _ if *ty == DataType::Float64 => {
                             decode_float_column(&bytes, rows, col.nulls, 0..rows)
                         }
@@ -1296,9 +1296,8 @@ async fn read_block(
                         column.payload.encoding,
                         block.rows as usize,
                     )?;
-                    Arc::new(UInt8Array::from_iter_values(
-                        selected.iter().map(|&i| values[i]),
-                    ))
+                    // Sorted timestamps and half-open time clipping leave a contiguous slice.
+                    Arc::new(values.slice(selected[0], selected.len()))
                 }
                 field => {
                     let field = manifest
