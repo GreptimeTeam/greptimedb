@@ -37,7 +37,7 @@ use datatypes::vectors::{
     TimestampNanosecondVector, TimestampSecondVector, UInt8Vector, UInt64Vector,
 };
 use mito_codec::key_values::KeyValue;
-use mito_codec::row_converter::{DensePrimaryKeyCodec, PrimaryKeyCodec, PrimaryKeyCodecExt};
+use mito_codec::row_converter::{DensePrimaryKeyCodec, PrimaryKeyCodecExt};
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metadata::RegionMetadataRef;
 use store_api::storage::{ColumnId, SequenceNumber, SequenceRange};
@@ -54,8 +54,8 @@ use crate::memtable::stats::WriteMetrics;
 use crate::memtable::{
     AllocTracker, BatchToRecordBatchContext, BoxedBatchIterator, BoxedRecordBatchIterator,
     IterBuilder, KeyValues, MemScanMetrics, Memtable, MemtableBuilder, MemtableId, MemtableRange,
-    MemtableRangeContext, MemtableRanges, MemtableRef, MemtableStats, PieceCursor, RangesOptions,
-    RegionPieceCursors, read_column_ids_from_projection,
+    MemtableRangeContext, MemtableRanges, MemtableRef, MemtableStats, RangesOptions,
+    read_column_ids_from_projection,
 };
 use crate::metrics::{
     MEMTABLE_ACTIVE_FIELD_BUILDER_COUNT, MEMTABLE_ACTIVE_SERIES_COUNT, READ_ROWS_TOTAL,
@@ -370,7 +370,6 @@ impl Memtable for TimeSeriesMemtable {
     ) -> Result<MemtableRanges> {
         let predicate = options.predicate;
         let sequence = options.sequence;
-        let creator_slices = options.creator_slices;
         let read_column_ids = read_column_ids_from_projection(&self.region_metadata, projection);
         let projection = if let Some(projection) = projection {
             projection.iter().copied().collect()
@@ -391,7 +390,6 @@ impl Memtable for TimeSeriesMemtable {
             dedup: self.dedup,
             merge_mode: self.merge_mode,
             sequence,
-            creator_slices,
             batch_to_record_batch,
         });
         let context = Arc::new(MemtableRangeContext::new(self.id, builder, predicate));
@@ -550,7 +548,6 @@ impl SeriesSet {
     }
 
     /// Iterates all series in [SeriesSet].
-    #[allow(clippy::too_many_arguments)]
     fn iter_series(
         &self,
         projection: HashSet<ColumnId>,
@@ -558,7 +555,6 @@ impl SeriesSet {
         dedup: bool,
         merge_mode: MergeMode,
         sequence: Option<SequenceRange>,
-        creator_slices: Option<RegionPieceCursors>,
         mem_scan_metrics: Option<MemScanMetrics>,
     ) -> Result<Iter> {
         let primary_key_schema = primary_key_schema(&self.region_metadata);
@@ -579,7 +575,6 @@ impl SeriesSet {
             dedup,
             merge_mode,
             sequence,
-            creator_slices,
             mem_scan_metrics,
         )
     }
@@ -630,9 +625,6 @@ struct Iter {
     dedup: bool,
     merge_mode: MergeMode,
     sequence: Option<SequenceRange>,
-    /// The cursor of each piece a row may belong to
-    /// ([`RangesOptions::creator_slices`](crate::memtable::RangesOptions::creator_slices)).
-    creator_slices: Option<RegionPieceCursors>,
     metrics: Metrics,
     mem_scan_metrics: Option<MemScanMetrics>,
 }
@@ -650,7 +642,6 @@ impl Iter {
         dedup: bool,
         merge_mode: MergeMode,
         sequence: Option<SequenceRange>,
-        creator_slices: Option<RegionPieceCursors>,
         mem_scan_metrics: Option<MemScanMetrics>,
     ) -> Result<Self> {
         let predicate = predicate
@@ -680,7 +671,6 @@ impl Iter {
             dedup,
             merge_mode,
             sequence,
-            creator_slices,
             metrics: Metrics::default(),
             mem_scan_metrics,
         })
@@ -754,15 +744,12 @@ impl Iterator for Iter {
             self.last_key = Some(primary_key.clone());
 
             let values = series.compact(&self.metadata);
-            let creator_slices = self.creator_slices.as_deref().map(Vec::as_slice);
             let batch = values.and_then(|v| {
                 v.to_batch(
                     primary_key,
                     &self.metadata,
                     &self.projection,
                     self.sequence,
-                    creator_slices,
-                    Some(&*self.codec as &dyn PrimaryKeyCodec),
                     self.dedup,
                     self.merge_mode,
                 )
@@ -1236,21 +1223,12 @@ pub struct Values {
 impl Values {
     /// Converts [Values] to `Batch`, applies the optional sequence filter, sorts the batch
     /// according to `timestamp, sequence` desc, and applies dedup/merge according to `merge_mode`.
-    ///
-    /// `creator_slices` is the cursor of each piece a row may belong to
-    /// ([`RangesOptions::creator_slices`](crate::memtable::RangesOptions::creator_slices)): when
-    /// present, a row is kept only when its sequence lies in the range of the piece its tag
-    /// values fall into, which replaces the lower bound `sequence` states. `codec` decodes the
-    /// primary key the piece is resolved from.
-    #[allow(clippy::too_many_arguments)]
     pub fn to_batch(
         &self,
         primary_key: &[u8],
         metadata: &RegionMetadataRef,
         projection: &HashSet<ColumnId>,
         sequence: Option<SequenceRange>,
-        creator_slices: Option<&[PieceCursor]>,
-        codec: Option<&dyn PrimaryKeyCodec>,
         dedup: bool,
         merge_mode: MergeMode,
     ) -> Result<Batch> {
@@ -1277,10 +1255,6 @@ impl Values {
         // - avoid dropping a timestamp when the newest row is out of range
         // - avoid filling null fields from rows that should be excluded by the sequence filter.
         batch.filter_by_sequence(sequence)?;
-        // The cursor of the piece this series belongs to replaces the lower bound of
-        // `sequence`: that bound is the least advanced piece of the region, so it cannot tell
-        // a row of a more advanced piece from a consumed one.
-        batch.filter_by_creator_slices(creator_slices, metadata, codec)?;
 
         match (dedup, merge_mode) {
             // append-only, keep duplicate rows.
@@ -1385,9 +1359,6 @@ struct TimeSeriesIterBuilder {
     predicate: PredicateGroup,
     dedup: bool,
     sequence: Option<SequenceRange>,
-    /// The cursor of each piece a row may belong to
-    /// ([`RangesOptions::creator_slices`](crate::memtable::RangesOptions::creator_slices)).
-    creator_slices: Option<RegionPieceCursors>,
     merge_mode: MergeMode,
     batch_to_record_batch: Arc<BatchToRecordBatchContext>,
 }
@@ -1400,7 +1371,6 @@ impl IterBuilder for TimeSeriesIterBuilder {
             self.dedup,
             self.merge_mode,
             self.sequence,
-            self.creator_slices.clone(),
             metrics,
         )?;
         if self.merge_mode == MergeMode::LastNonNull {
@@ -1643,8 +1613,6 @@ mod tests {
                 &schema,
                 &[0, 1, 2, 3, 4].into_iter().collect(),
                 None,
-                None,
-                None,
                 true,
                 MergeMode::LastRow,
             )
@@ -1715,8 +1683,6 @@ mod tests {
                 &schema,
                 &projection,
                 Some(SequenceRange::LtEq { max: 2 }),
-                None,
-                None,
                 true,
                 MergeMode::LastNonNull,
             )
@@ -1764,8 +1730,6 @@ mod tests {
                 &schema,
                 &projection,
                 Some(SequenceRange::Gt { min: 1 }),
-                None,
-                None,
                 true,
                 MergeMode::LastNonNull,
             )
@@ -2249,7 +2213,6 @@ mod tests {
             dedup,
             merge_mode,
             sequence,
-            creator_slices: None,
             batch_to_record_batch: adapter_context,
         }
     }
