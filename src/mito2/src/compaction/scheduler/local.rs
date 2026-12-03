@@ -153,6 +153,11 @@ impl CompactionBatchState {
 }
 
 impl CompactionBatch {
+    /// Returns whether a configured remote batch still has an unfinished remote unit.
+    ///
+    /// A unit that fell back to local execution clears its remote flag. A finished
+    /// unit is excluded even before its task exits. This gates cancellation, which
+    /// cannot stop a remote executor.
     pub(crate) fn has_remote_jobs(&self) -> bool {
         self.remote.is_some()
             && self.units.values().any(|unit| {
