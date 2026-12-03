@@ -75,7 +75,7 @@ use crate::region_write_ctx::{RegionWriteCtx, WriteSource};
 use crate::request::OptionOutputTx;
 use crate::schedule::scheduler::SchedulerRef;
 use crate::sst::FormatType;
-use crate::sst::file::FileHandle;
+use crate::sst::file::{FileFormat, FileHandle};
 use crate::sst::file_purger::{FilePurgerRef, create_file_purger};
 use crate::sst::file_ref::FileReferenceManagerRef;
 use crate::sst::index::IndexBuildType;
@@ -1342,14 +1342,13 @@ fn maybe_load_cache(
     write_cache.load_region_cache(task);
 }
 
-/// Uses only a resident manifest or a local region backend during startup.
+/// Loads descriptors from resident objects or a local region backend during startup.
 async fn preload_narthex_descriptor(
     manager: &CacheManagerRef,
     file: FileHandle,
     region_dir: &str,
     local_store: Option<&object_store::ObjectStore>,
 ) -> Result<bool> {
-    let id = file.file_id();
     let Some(context) = crate::cache::columnar::MetadataCache::preload(manager) else {
         return Ok(false);
     };
@@ -1358,12 +1357,17 @@ async fn preload_narthex_descriptor(
         store.clone()
     } else if let Some(write) = manager.write_cache() {
         let disk = write.file_cache();
-        let kind = if series {
-            FileType::Series(None)
-        } else {
-            FileType::Samples(None)
+        let id = file.file_id();
+        let is_resident =
+            |kind| disk.contains_key(&IndexKey::new(id.region_id(), id.file_id(), kind));
+        let resident = match &file.meta_ref().format {
+            FileFormat::NarthexSamples(meta) => {
+                (0..meta.parts.len()).all(|part| is_resident(FileType::Samples(Some(part as u32))))
+            }
+            FileFormat::NarthexSeriesIndex(_) => is_resident(FileType::Series(None)),
+            FileFormat::Parquet => false,
         };
-        if !disk.contains_key(&IndexKey::new(id.region_id(), id.file_id(), kind)) {
+        if !resident {
             return Ok(false);
         }
         disk.local_store()

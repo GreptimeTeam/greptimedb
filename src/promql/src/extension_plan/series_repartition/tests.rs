@@ -5621,7 +5621,7 @@ async fn ready_chain_yields_after_a_charged_prefix_and_drop_releases_it() {
     let (sender, receiver) = mpsc::unbounded_channel();
     let routing = Routing::new(1);
     let senders = [sender];
-    let mut read = Box::pin(read_evaluated_chains(
+    let mut read = Box::pin(read_chains(
         &mut source,
         0,
         &routing,
@@ -6012,8 +6012,7 @@ async fn discarded_open_chain_eof_is_still_an_error() {
         Box::pin(futures::stream::iter(vec![Ok((series, false))]));
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
     let reservation = MemoryConsumer::new("discarded-open-eof-test").register(&pool);
-    let result =
-        read_evaluated_chains(&mut input, 0, &Routing::new(1), &[sender], &reservation).await;
+    let result = read_chains(&mut input, 0, &Routing::new(1), &[sender], &reservation).await;
     assert!(
         matches!(result, Stop::Failed(_)),
         "open discarded chain EOF is not clean"
@@ -7766,7 +7765,7 @@ async fn a_merged_field_is_charged_what_the_queue_holds_once_the_merge_charge_is
     // The outer node's own queue: filled by its read, and read by nobody.
     let (sender, mut receiver) = mpsc::unbounded_channel();
     let read_ahead = MemoryConsumer::new("OuterQueue").register(&context.runtime_env().memory_pool);
-    let stop = read_raw_chains(&mut stream, 0, &Routing::new(1), &[sender], &read_ahead).await;
+    let stop = read_chains(&mut stream, 0, &Routing::new(1), &[sender], &read_ahead).await;
     if let Stop::Failed(error) = stop {
         panic!("the inner publication could not be read: {error}");
     }

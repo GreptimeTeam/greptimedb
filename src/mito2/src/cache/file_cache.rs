@@ -833,12 +833,16 @@ impl IndexKey {
         let Some(objects) = file.narthex_objects(region_dir) else {
             return Vec::new();
         };
-        let manifest_index = objects.len() - 1;
+        let has_manifest = matches!(
+            &file.format,
+            crate::sst::file::FileFormat::NarthexSeriesIndex(_)
+        );
+        let manifest_index = has_manifest.then(|| objects.len() - 1);
         objects
             .into_iter()
             .enumerate()
             .map(|(i, object)| {
-                let part = (i != manifest_index).then_some(i as u32);
+                let part = (Some(i) != manifest_index).then_some(i as u32);
                 let kind = match &file.format {
                     crate::sst::file::FileFormat::NarthexSamples(_) => FileType::Samples(part),
                     crate::sst::file::FileFormat::NarthexSeriesIndex(_) => FileType::Series(part),
