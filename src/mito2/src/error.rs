@@ -101,6 +101,15 @@ pub enum Error {
         error: object_store::Error,
     },
 
+    #[snafu(display("Source metadata file disappeared while copying {path}"))]
+    MetadataCopyFileNotFound {
+        path: String,
+        #[snafu(source)]
+        error: object_store::Error,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display(
         "Manifest delta {} disappeared after it was listed, path: {}",
         version,
@@ -161,6 +170,17 @@ pub enum Error {
     ))]
     ManifestCheckpointVanished {
         version: ManifestVersion,
+        manifest_dir: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "Manifest checkpoint {checkpoint_version} in {manifest_dir} covers replay start {replay_start_version}"
+    ))]
+    ManifestCheckpointAdvanced {
+        replay_start_version: ManifestVersion,
+        checkpoint_version: ManifestVersion,
         manifest_dir: String,
         #[snafu(implicit)]
         location: Location,
@@ -425,6 +445,17 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display(
+        "Cannot remap regions that hold files they did not create: {}",
+        offenders
+    ))]
+    ForeignFilePartitionExpr {
+        /// One entry per offending file: the holding region and the file it must settle.
+        offenders: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Files lost during remapping: old={}, new={}", old_count, new_count))]
     FilesLost {
         old_count: usize,
@@ -525,6 +556,16 @@ pub enum Error {
         source: BoxedError,
     },
 
+    #[snafu(display("Failed to list the WAL of node {} for region {}", node_id, region_id))]
+    ListNodeWal {
+        region_id: RegionId,
+        node_id: u64,
+        #[snafu(implicit)]
+        location: Location,
+        /// Shared by the takeovers of a batch whose source's WAL failed to list.
+        source: Arc<BoxedError>,
+    },
+
     #[snafu(display("Failed to decode WAL entry, region_id: {}", region_id))]
     DecodeWal {
         region_id: RegionId,
@@ -552,6 +593,14 @@ pub enum Error {
 
     #[snafu(display("Failed to check the WAL history, region_id: {}", region_id))]
     CheckWalHistory {
+        region_id: RegionId,
+        #[snafu(implicit)]
+        location: Location,
+        source: BoxedError,
+    },
+
+    #[snafu(display("Failed to hand the WAL of region {} over to this node", region_id))]
+    HandoffWal {
         region_id: RegionId,
         #[snafu(implicit)]
         location: Location,
@@ -616,14 +665,6 @@ pub enum Error {
 
     #[snafu(display("Failed to evaluate partition filter"))]
     EvalPartitionFilter {
-        #[snafu(implicit)]
-        location: Location,
-        #[snafu(source)]
-        error: datafusion::error::DataFusionError,
-    },
-
-    #[snafu(display("Failed to merge candidate series"))]
-    MergeCandidateSeries {
         #[snafu(implicit)]
         location: Location,
         #[snafu(source)]
@@ -807,6 +848,18 @@ pub enum Error {
     ))]
     RegionLeaseNotReceived {
         region_id: RegionId,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "Region {} did not receive the lease of its migration candidate: {}",
+        region_id,
+        reason
+    ))]
+    CandidateLeaseNotReceived {
+        region_id: RegionId,
+        reason: String,
         #[snafu(implicit)]
         location: Location,
     },
@@ -1103,12 +1156,6 @@ pub enum Error {
     BiErrors {
         first: Box<Error>,
         second: Box<Error>,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("Encode null value"))]
-    IndexEncodeNull {
         #[snafu(implicit)]
         location: Location,
     },
@@ -1625,6 +1672,7 @@ impl Error {
             Error::OpenDal { error, .. } => error.kind() == ErrorKind::NotFound,
             Error::ManifestDeltaNotFound { .. } => true,
             Error::LoadSstMeta { source, .. }
+            | Error::ScanSeries { source, .. }
             | Error::LoadParquetPage { source, .. }
             | Error::LoadRangeResult { source, .. } => source.is_object_not_found(),
             _ => false,
@@ -1681,8 +1729,10 @@ impl ErrorExt for Error {
             SstWriteMemoryExceeded { .. } => StatusCode::RuntimeResourcesExhausted,
             DataTypeMismatch { source, .. } => source.status_code(),
             OpenDal { .. }
+            | MetadataCopyFileNotFound { .. }
             | ManifestDeltaNotFound { .. }
             | ManifestVersionConflict { .. }
+            | ManifestCheckpointAdvanced { .. }
             | ManifestCheckpointVanished { .. }
             | ReadParquet { .. } => StatusCode::StorageUnavailable,
             WriteWal { source, .. }
@@ -1691,7 +1741,8 @@ impl ErrorExt for Error {
             | DeleteWal { source, .. }
             | WaitWalDurable { source, .. }
             | ResolveWalProvider { source, .. }
-            | CheckWalHistory { source, .. } => source.status_code(),
+            | CheckWalHistory { source, .. }
+            | HandoffWal { source, .. } => source.status_code(),
             CompressObject { .. }
             | DecompressObject { .. }
             | SerdeJson { .. }
@@ -1702,7 +1753,6 @@ impl ErrorExt for Error {
             | CreateDefault { .. }
             | InvalidParquet { .. }
             | OperateAbortedIndex { .. }
-            | IndexEncodeNull { .. }
             | NoCheckpoint { .. }
             | NoManifests { .. }
             | FilesLost { .. }
@@ -1748,7 +1798,6 @@ impl ErrorExt for Error {
             | DecodeWal { .. }
             | ComputeArrow { .. }
             | EvalPartitionFilter { .. }
-            | MergeCandidateSeries { .. }
             | BiErrors { .. }
             | StopScheduler { .. }
             | ComputeVector { .. }
@@ -1783,6 +1832,7 @@ impl ErrorExt for Error {
             }
             FlushRegion { source, .. } | BuildIndexAsync { source, .. } => source.status_code(),
             IndexBuildIncomplete { .. } => StatusCode::IllegalState,
+            ForeignFilePartitionExpr { .. } => StatusCode::IllegalState,
             RegionDropped { .. } => StatusCode::Cancelled,
             RegionClosed { .. } => StatusCode::Cancelled,
             StaleCompactionExecution { .. } => StatusCode::Cancelled,
@@ -1795,7 +1845,9 @@ impl ErrorExt for Error {
             RegionState { .. } | UpdateManifest { .. } => StatusCode::RegionNotReady,
             RegionLeaseExpired { .. }
             | RegionLeaseNotReceived { .. }
+            | CandidateLeaseNotReceived { .. }
             | UnacknowledgedWrite { .. } => StatusCode::RegionNotReady,
+            ListNodeWal { source, .. } => source.status_code(),
             RegionPendingTails { .. } => StatusCode::RegionNotReady,
             RemoteWalUnsupported { .. } => StatusCode::Unsupported,
             TailEntryMissing { .. } => StatusCode::StorageUnavailable,
@@ -1901,6 +1953,7 @@ impl ErrorExt for Error {
             | RejectWriteInStaging { .. }
             | RegionLeaseExpired { .. }
             | RegionLeaseNotReceived { .. }
+            | CandidateLeaseNotReceived { .. }
             | UnacknowledgedWrite { .. }
             | RegionState {
                 state: RegionRoleState::Follower,
@@ -1920,8 +1973,10 @@ impl ErrorExt for Error {
             | EndStagingPending { .. }
             | ManualCompactionAlreadyRunning { .. }
             | FlushableRegionState { .. }
+            | MetadataCopyFileNotFound { .. }
             | ManifestDeltaNotFound { .. }
             | ManifestVersionConflict { .. }
+            | ManifestCheckpointAdvanced { .. }
             | ManifestCheckpointVanished { .. } => RetryHint::Retryable,
 
             OpenDal { error, .. }
@@ -1936,8 +1991,10 @@ impl ErrorExt for Error {
             | WaitWalDurable { source, .. }
             | ResolveWalProvider { source, .. }
             | CheckWalHistory { source, .. }
+            | HandoffWal { source, .. }
             | FetchManifests { source, .. }
             | External { source, .. } => source.retry_hint(),
+            ListNodeWal { source, .. } => source.retry_hint(),
 
             OpenRegion { source, .. }
             | LoadSstMeta { source, .. }

@@ -388,11 +388,6 @@ lazy_static! {
         &[TYPE_LABEL]
     )
     .unwrap();
-    // TODO(narthex-merge): overlaps main's cache_loading_metrics(); pick one once the loader accounting is unified
-    /// Counts cache loaders that actually ran.
-    pub static ref CACHE_LOAD: IntCounterVec = register_int_counter_vec!(
-        "greptime_mito_cache_load", "Cache loaders that actually ran", &["type"]
-    ).unwrap();
     /// Cache miss counter.
     pub static ref CACHE_MISS: IntCounterVec = register_int_counter_vec!(
         "greptime_mito_cache_miss",
@@ -451,35 +446,7 @@ lazy_static! {
 
 // Index metrics.
 lazy_static! {
-    /// Approximate published index bytes in open regions, refreshed by maintenance.
-    pub static ref SERIES_INDEX_DISK_BYTES: IntGauge = register_int_gauge!(
-        "greptime_mito_series_index_disk_bytes", "estimated series and range index bytes in open regions"
-    ).unwrap();
-    /// Maintenance passes deferred by the estimated disk usage.
-    pub static ref SERIES_INDEX_CAPACITY_DEFERRED: IntCounter = register_int_counter!(
-        "greptime_mito_series_index_capacity_deferred_total", "series-index capacity deferrals"
-    ).unwrap();
-    // Index metrics.
-    /// Outcomes of series-index reconciliation passes.
-    pub static ref SERIES_INDEX_RECONCILE_TOTAL: IntCounterVec = register_int_counter_vec!(
-        "greptime_mito_series_index_reconcile_total",
-        "series-index reconciliation passes",
-        &["result"],
-    ).unwrap();
-    /// Elapsed time of series-index reconciliation phases.
-    pub static ref SERIES_INDEX_RECONCILE_ELAPSED: HistogramVec = register_histogram_vec!(
-        "greptime_mito_series_index_reconcile_elapsed",
-        "series-index reconciliation elapsed time",
-        &["phase"],
-        exponential_buckets(0.01, 10.0, 7).unwrap(),
-    ).unwrap();
-    /// Series and range index file operations.
-    pub static ref SERIES_INDEX_FILE_OPERATION_TOTAL: IntCounterVec = register_int_counter_vec!(
-        "greptime_mito_series_index_file_operation_total",
-        "series-index file operations",
-        &["index_type", "operation", "result"],
-    ).unwrap();
-    /// Number of stale index publications rejected at each publication stage.
+    /// Stale index publications rejected.
     pub static ref INDEX_PUBLICATION_STALE_TOTAL: IntCounterVec =
         register_int_counter_vec!(
             "greptime_mito_index_publication_stale_total",

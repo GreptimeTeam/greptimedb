@@ -250,22 +250,12 @@ async fn test_staging_state_validation_patterns() {
     assert!(writable_is_writable, "Writable regions should be writable");
 
     // Test flushable state check
-    let staging_is_flushable = matches!(
-        staging_state,
-        RegionRoleState::Leader(RegionLeaderState::Writable)
-            | RegionRoleState::Leader(RegionLeaderState::Staging)
-            | RegionRoleState::Leader(RegionLeaderState::Downgrading)
-    );
-    assert!(staging_is_flushable, "Staging regions should be flushable");
-
-    let writable_is_flushable = matches!(
-        writable_state,
-        RegionRoleState::Leader(RegionLeaderState::Writable)
-            | RegionRoleState::Leader(RegionLeaderState::Staging)
-            | RegionRoleState::Leader(RegionLeaderState::Downgrading)
+    assert!(
+        staging_state.is_flushable(),
+        "Staging regions should be flushable"
     );
     assert!(
-        writable_is_flushable,
+        writable_state.is_flushable(),
         "Writable regions should be flushable"
     );
 }
@@ -456,6 +446,7 @@ async fn test_staging_write_partition_expr_version_with_format(flat_format: bool
 
     let result = engine
         .remap_manifests(RemapManifestsRequest {
+            validate_only: false,
             region_id,
             input_regions: vec![region_id],
             region_mapping: [(region_id, vec![region_id])].into_iter().collect(),
@@ -2695,6 +2686,7 @@ async fn test_apply_staging_manifest_revalidates_after_close_during_read() {
         let partition_expr = float_range_expr("field_0", 0., 100.).as_json_str().unwrap();
         let manifests = engine
             .remap_manifests(RemapManifestsRequest {
+                validate_only: false,
                 region_id,
                 input_regions: vec![region_id],
                 region_mapping: [(region_id, vec![region_id])].into_iter().collect(),

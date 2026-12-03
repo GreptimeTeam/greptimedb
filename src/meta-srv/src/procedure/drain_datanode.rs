@@ -36,6 +36,7 @@ use common_procedure::{
 use common_telemetry::{error, info};
 use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
+use store_api::region_engine::RegionRole;
 use store_api::storage::RegionId;
 
 use crate::error::{self, Result};
@@ -48,9 +49,9 @@ use crate::procedure::drain_datanode::manager::{
 };
 use crate::procedure::region_migration::manager::RegionMigrationManagerRef;
 
-/// The default number of leader regions migrated concurrently.
+/// The default number of regions migrated concurrently.
 pub const DEFAULT_PARALLELISM: usize = 4;
-/// The maximum number of leader regions migrated concurrently.
+/// The maximum number of regions migrated concurrently.
 pub const MAX_PARALLELISM: usize = 32;
 /// The default budget of the whole drain.
 pub const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(20 * 60);
@@ -77,9 +78,9 @@ pub enum DrainDatanodeStrategy {
 pub struct PersistentContext {
     /// The datanode to drain.
     pub node_id: DatanodeId,
-    /// The pinned destination of leader regions. Resolved by the selector when `None`.
+    /// The pinned destination of regions. Resolved by the selector when `None`.
     pub target_node_id: Option<DatanodeId>,
-    /// The number of leader regions migrated concurrently.
+    /// The number of regions migrated concurrently.
     pub parallelism: usize,
     /// The error handling strategy.
     pub strategy: DrainDatanodeStrategy,
@@ -90,6 +91,8 @@ pub struct PersistentContext {
 /// A dispatched migration sub-procedure that is not settled yet.
 #[derive(Debug, Clone)]
 pub struct SubprocedureMeta {
+    /// The role of the regions on the source datanode at dispatch.
+    pub source_role: RegionRole,
     /// The regions migrated by the sub-procedure.
     pub region_ids: Vec<RegionId>,
     /// The procedure id of the sub-procedure.
@@ -99,17 +102,18 @@ pub struct SubprocedureMeta {
 /// The in-memory data of [`DrainDatanodeProcedure`].
 ///
 /// It is not persisted: a restart begins a fresh scan. Scans are bounded by
-/// [`MAX_RESCAN_ROUNDS`] per run and rediscover regions that are still led by
-/// the drained datanode and have no running migration. Recovered migrations own their
-/// lifecycle and may finish after this drain procedure ends.
+/// [`MAX_RESCAN_ROUNDS`] per run and rediscover regions still hosted by
+/// the drained datanode.
 #[derive(Debug, Default)]
 pub struct VolatileContext {
     /// Paused metadata scan; dropped and rebuilt after a metadata read error.
     pub(crate) scan: Option<utils::scan::RegionScan>,
     /// Number of followers seen in the current scan.
     pub follower_count: usize,
-    /// The number of regions confirmed to have left the source while collecting batch results.
-    pub migrated: usize,
+    /// Leader regions confirmed to have left the source.
+    pub migrated_leaders: usize,
+    /// Follower regions confirmed to have left the source.
+    pub migrated_followers: usize,
     /// The regions given up by [`DrainDatanodeStrategy::TryAll`] in this run.
     pub failed_regions: Vec<RegionId>,
     /// The number of full scan attempts in this run, including failed reads.
@@ -121,9 +125,9 @@ pub struct VolatileContext {
 pub struct DrainDatanodeProcedureTask {
     /// The datanode to drain.
     pub node_id: DatanodeId,
-    /// The pinned destination of leader regions. Resolved by the selector when `None`.
+    /// The pinned destination of regions. Resolved by the selector when `None`.
     pub target_node_id: Option<DatanodeId>,
-    /// The number of leader regions migrated concurrently.
+    /// The number of regions migrated concurrently.
     pub parallelism: usize,
     /// The error handling strategy.
     pub strategy: DrainDatanodeStrategy,
@@ -143,7 +147,7 @@ pub struct Context {
     pub node_scheduling_manager: NodeSchedulingManagerRef,
     /// The region migration manager, used to build migration sub-procedures.
     pub region_migration_manager: RegionMigrationManagerRef,
-    /// The selector context, used to resolve the destination of a leader region.
+    /// The selector context, used to resolve the destination of a region.
     pub selector_ctx: SelectorContext,
 }
 
@@ -223,13 +227,8 @@ pub(crate) trait State: Sync + Send + Debug {
     fn as_any(&self) -> &dyn Any;
 }
 
-/// The procedure draining a datanode.
-///
-/// It fences the datanode, migrates every leader region off it through
-/// [`RegionMigrationProcedure`](crate::procedure::region_migration::RegionMigrationProcedure)
-/// sub-procedures, and rescans for regions that still need a new migration. Migrations
-/// already registered in the tracker continue independently and may outlive this
-/// procedure. Follower regions are counted but not removed yet.
+/// Fences the datanode and drains leader regions, plus followers when a factory is installed.
+/// Each scan selects the next batch from current table routes.
 pub(crate) struct DrainDatanodeProcedure {
     state: Box<dyn State>,
     context: Context,
@@ -347,7 +346,9 @@ mod tests {
     use crate::procedure::drain_datanode::cursor::DrainDatanodeCursor;
     use crate::procedure::drain_datanode::dispatch::Dispatch;
     use crate::procedure::drain_datanode::test_util::create_kafka_table;
-    use crate::procedure::region_migration::utils::RegionMigrationTaskBatch;
+    use crate::procedure::region_migration::utils::{
+        self as migration_utils, RegionMigrationTaskBatch,
+    };
     use api::v1::meta::heartbeat_request::NodeWorkloads;
     use common_error::ext::ErrorExt;
     use common_error::status_code::StatusCode;
@@ -367,12 +368,12 @@ mod tests {
     use crate::procedure::drain_datanode::drain_datanode_start::DrainDatanodeStart;
     use crate::procedure::drain_datanode::manager::DrainDatanodeProcedureTracker;
     use crate::procedure::drain_datanode::test_util::{
-        TestEnv, follower_region, leader_region, new_persistent_context, run_until_done,
-        spawn_mock_datanode, wait_for_terminal_state,
+        TestEnv, assert_migrated_regions, follower_region, leader_region, new_persistent_context,
+        run_until_done, spawn_mock_datanode, wait_for_terminal_state,
     };
     use crate::procedure::drain_datanode::{
         DEFAULT_PARALLELISM, DrainDatanodeProcedure, DrainDatanodeProcedureTask,
-        DrainDatanodeStrategy, State,
+        DrainDatanodeStrategy, State, utils,
     };
     use crate::procedure::region_migration::test_util::TestingEnv;
     use crate::service::mailbox::Channel;
@@ -395,7 +396,7 @@ mod tests {
             .unwrap();
 
         assert!(matches!(status, Status::Done { .. }));
-        assert_eq!(0, ctx.volatile_ctx.migrated);
+        assert_migrated_regions(&ctx, 0, 0);
         assert_eq!(1, ctx.volatile_ctx.follower_count);
         assert!(
             !env.node_scheduling_manager
@@ -462,7 +463,7 @@ mod tests {
         };
         assert_eq!(regions, failed_regions);
         assert_eq!(regions, ctx.volatile_ctx.failed_regions);
-        assert_eq!(0, ctx.volatile_ctx.migrated);
+        assert_migrated_regions(&ctx, 0, 0);
     }
 
     #[tokio::test]
@@ -563,11 +564,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_drain_datanode_recovered_migration_outlives_parent() {
+    async fn test_drain_datanode_rescan_limit_during_recovered_migration() {
         let env = TestEnv::new().await;
         let region_id = RegionId::new(1024, 1);
         env.create_table(vec![leader_region(region_id, 1)]).await;
-        assert_recovered_migration_outlives_parent(env, vec![region_id]).await;
+        assert_recovered_migration_outlives_drain(env, vec![region_id]).await;
     }
 
     #[tokio::test]
@@ -575,10 +576,10 @@ mod tests {
         let env = TestEnv::new().await;
         create_kafka_table(&env, 1024, 3, 1).await;
         let regions = (0..3).map(|i| RegionId::new(1024, i)).collect();
-        assert_recovered_migration_outlives_parent(env, regions).await;
+        assert_recovered_migration_outlives_drain(env, regions).await;
     }
 
-    async fn assert_recovered_migration_outlives_parent(
+    async fn assert_recovered_migration_outlives_drain(
         mut env: TestEnv,
         region_ids: Vec<RegionId>,
     ) {
@@ -659,7 +660,7 @@ mod tests {
                 .all(|id| !env.region_migration_manager.tracker().contains(*id))
         );
 
-        // Queue mailbox requests without replying until the recovered parent has ended.
+        // Queue mailbox requests without replying until recovery has registered the child.
         let mailbox_ctx = env.env.mailbox_context();
         let mut receivers = Vec::new();
         for node_id in [1, 2] {
@@ -674,11 +675,6 @@ mod tests {
         let drain_manager = env.drain_manager();
         drain_manager.try_start().unwrap();
         env.procedure_manager().start().await.unwrap();
-        assert!(
-            wait_for_terminal_state(env.procedure_manager(), parent_id)
-                .await
-                .is_done()
-        );
         assert!(
             region_ids
                 .iter()
@@ -701,6 +697,20 @@ mod tests {
                 .len()
         );
 
+        let state = wait_for_terminal_state(env.procedure_manager(), parent_id).await;
+        let ProcedureState::Failed { error } = state else {
+            panic!("expected drain to exhaust its scans: {state:?}");
+        };
+        let common_procedure::Error::External { source, .. } = error.as_ref() else {
+            panic!("unexpected drain error: {error:?}");
+        };
+        assert!(
+            matches!(
+                source.as_any().downcast_ref::<error::Error>(),
+                Some(error::Error::DrainDatanodeRescanExceeded { .. })
+            ),
+            "{source:?}"
+        );
         for rx in receivers {
             spawn_mock_datanode(mailbox.clone(), rx);
         }
@@ -711,19 +721,19 @@ mod tests {
         );
         for &region_id in &region_ids {
             assert!(
-                !crate::procedure::drain_datanode::utils::leads_region(
-                    &env.table_metadata_manager,
-                    1,
-                    region_id,
-                )
-                .await
-                .unwrap()
+                !utils::get_region_route(&env.table_metadata_manager, region_id)
+                    .await
+                    .unwrap()
+                    .is_some_and(|route| migration_utils::datanode_hosts_region(&route, 1))
             );
         }
         // Completion must release the recovered guard and clean its own checkpoints.
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                let mut records = store.walk_top_down("procedure/").await.unwrap();
+                let mut records = store
+                    .walk_top_down(&format!("procedure/{child_id}/"))
+                    .await
+                    .unwrap();
                 if records.try_next().await.unwrap().is_none()
                     && region_ids
                         .iter()
@@ -891,7 +901,7 @@ mod tests {
                 assert!(next.as_any().is::<DrainDatanodeCursor>());
                 assert!(matches!(status, Status::Executing { persist: false, .. }));
                 assert!(ctx.volatile_ctx.failed_regions.is_empty());
-                assert_eq!(0, ctx.volatile_ctx.migrated);
+                assert_migrated_regions(&ctx, 0, 0);
                 assert!(!env.region_migration_manager.tracker().contains(region_id));
             }
         }

@@ -13,29 +13,38 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use api::v1::Rows;
+use api::v1::{Rows, SemanticType};
 use bytes::Bytes;
 use common_base::Plugins;
 use common_recordbatch::RecordBatches;
 use common_time::Timestamp;
 use common_time::timestamp::TimeUnit;
+use datatypes::prelude::ConcreteDataType;
+use datatypes::schema::ColumnSchema;
 use parquet::file::metadata::ParquetMetaData;
+use store_api::metadata::ColumnMetadata;
 use store_api::region_engine::{RegionEngine, RegionRole};
-use store_api::region_request::{RegionRequest, RegionTruncateRequest};
+use store_api::region_request::{
+    AddColumn, AlterKind, RegionAlterRequest, RegionRequest, RegionTruncateRequest,
+    SetRegionOption, UnsetRegionOption,
+};
 use store_api::storage::{FileId, RegionId};
 
-use super::{PublicationOutcome, TableCompactionSnapshot};
+use super::{PublicationOutcome, TableCompactionSnapshot, is_table_compaction_metadata_compatible};
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
 use crate::engine::lease_test::promote_to_await_leader_lease;
 use crate::engine::region_hook::{RegionHook, RegionHookRef, VerifiedSstFileInfo};
 use crate::error::Error;
 use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
-use crate::region::MitoRegionRef;
+use crate::region::{MitoRegionRef, RegionLeaderState};
+use crate::request::{RegionEditRequest, WorkerRequest};
 use crate::sst::file::{ColumnIndexMetadata, FileMeta, IndexType, LEVEL_SHARED, SHARED_LEVEL_SLOT};
 use crate::sst::location;
+use crate::test_util::sst_util::new_sparse_primary_key;
 use crate::test_util::{
     CreateRequestBuilder, TestEnv, build_rows, flush_region, put_rows, reopen_region, rows_schema,
+    sparse_metric_create_request, sparse_metric_put,
 };
 
 fn config() -> MitoConfig {
@@ -50,6 +59,7 @@ async fn copy_sst(region: &MitoRegionRef, source: &FileMeta, level: u8) -> FileM
     let mut output = source.clone();
     output.file_id = FileId::random();
     output.level = level;
+    output.dedup_marker_trusted = false;
     let access = &region.access_layer;
     let path = |file: &FileMeta| {
         location::sst_file_path(access.table_dir(), file.file_id(), access.path_type())
@@ -74,7 +84,7 @@ async fn copy_sst(region: &MitoRegionRef, source: &FileMeta, level: u8) -> FileM
 
 /// Input admission is deliberately separate from the compaction API.
 async fn seed(engine: &MitoEngine, region_id: RegionId) -> (TableCompactionSnapshot, FileMeta) {
-    let (snapshot, outputs) = seed_shared_inputs(engine, region_id, &[(0, 3)]).await;
+    let (snapshot, outputs) = seed_shared_inputs(engine, region_id, &[(0, 3)], false).await;
     let output = outputs.into_iter().next().unwrap();
     (snapshot, output)
 }
@@ -85,6 +95,7 @@ async fn seed_shared_inputs(
     engine: &MitoEngine,
     region_id: RegionId,
     row_ranges: &[(usize, usize)],
+    trusted_inputs: bool,
 ) -> (TableCompactionSnapshot, Vec<FileMeta>) {
     let create = CreateRequestBuilder::new().build();
     engine
@@ -103,34 +114,87 @@ async fn seed_shared_inputs(
         .await;
         flush_region(engine, region_id, None).await;
     }
+    promote_flushed_files(engine, region_id, row_ranges.len(), trusted_inputs).await
+}
+
+async fn promote_flushed_files(
+    engine: &MitoEngine,
+    region_id: RegionId,
+    file_count: usize,
+    trusted_inputs: bool,
+) -> (TableCompactionSnapshot, Vec<FileMeta>) {
     let region = engine.get_region(region_id).unwrap();
     let originals = region.version().ssts.levels()[0]
         .files()
         .map(|file| file.meta_ref().clone())
         .collect::<Vec<_>>();
-    assert_eq!(row_ranges.len(), originals.len());
+    assert_eq!(file_count, originals.len());
     let mut shared = Vec::with_capacity(originals.len());
     for original in &originals {
-        shared.push(copy_sst(&region, original, LEVEL_SHARED).await);
+        let mut file = copy_sst(&region, original, LEVEL_SHARED).await;
+        file.dedup_marker_trusted = trusted_inputs && original.dedup_marker_trusted;
+        shared.push(file);
     }
-    engine
-        .edit_region(
-            region_id,
-            RegionEdit {
-                files_to_add: shared,
-                files_to_remove: originals,
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    let edit = RegionEdit {
+        files_to_add: shared,
+        files_to_remove: originals,
+        ..Default::default()
+    };
+    if trusted_inputs {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let request = RegionEditRequest::new(region_id, edit, false, tx).for_copy_region();
+        engine
+            .inner
+            .workers
+            .submit_to_worker(region_id, WorkerRequest::EditRegion(request))
+            .await
+            .unwrap();
+        rx.await.unwrap().unwrap();
+    } else {
+        engine.edit_region(region_id, edit).await.unwrap();
+    }
     let snapshot = engine.table_compaction_snapshot(region_id).unwrap();
-    assert_eq!(row_ranges.len(), snapshot.inputs.len());
+    assert_eq!(file_count, snapshot.inputs.len());
     let mut outputs = Vec::with_capacity(snapshot.inputs.len());
     for input in &snapshot.inputs {
         outputs.push(copy_sst(&region, input, 0).await);
     }
     (snapshot, outputs)
+}
+
+#[rstest::rstest]
+#[case::older_snapshot(true, false, false, PublicationOutcome::Applied)]
+#[case::unproven_manifest(false, true, false, PublicationOutcome::StaleInputs)]
+#[case::changed_rows(true, false, true, PublicationOutcome::StaleInputs)]
+#[tokio::test]
+async fn test_table_compaction_snapshot_dedup_marker_compatibility(
+    #[case] manifest_trusted: bool,
+    #[case] snapshot_trusted: bool,
+    #[case] changed_rows: bool,
+    #[case] expected: PublicationOutcome,
+) {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(config()).await;
+    let region_id = RegionId::new(1, 1);
+    let (mut snapshot, outputs) =
+        seed_shared_inputs(&engine, region_id, &[(0, 3)], manifest_trusted).await;
+    let region = engine.get_region(region_id).unwrap();
+    let manifest = region.manifest_ctx.manifest().await;
+    let input = &mut snapshot.inputs[0];
+    assert_eq!(input, manifest.files[&input.file_id].as_ref());
+    assert_eq!(input.dedup_marker_trusted, manifest_trusted);
+    input.dedup_marker_trusted = snapshot_trusted;
+    if changed_rows {
+        input.num_rows += 1;
+    }
+    assert_eq!(
+        engine
+            .publish_table_compaction(region_id, snapshot, outputs)
+            .await
+            .unwrap(),
+        expected
+    );
+    assert_eq!(row_count(&engine, region_id).await, 3);
 }
 
 async fn row_count(engine: &MitoEngine, region_id: RegionId) -> usize {
@@ -147,12 +211,24 @@ async fn row_count(engine: &MitoEngine, region_id: RegionId) -> usize {
     .sum()
 }
 
+#[rstest::rstest]
+#[case::fresh(false)]
+#[case::replay(true)]
 #[tokio::test]
-async fn test_publication_refused_awaiting_leader_lease() {
+async fn test_publication_refused_awaiting_leader_lease(#[case] replay: bool) {
     let mut env = TestEnv::new().await;
     let engine = env.create_engine(config()).await;
     let region_id = RegionId::new(1, 1);
     let (snapshot, output) = seed(&engine, region_id).await;
+    if replay {
+        assert_eq!(
+            PublicationOutcome::Applied,
+            engine
+                .publish_table_compaction(region_id, snapshot.clone(), vec![output.clone()])
+                .await
+                .unwrap()
+        );
+    }
     engine.require_write_lease();
     engine.freeze_lease_clock(Instant::now());
     promote_to_await_leader_lease(&engine, region_id).await;
@@ -196,25 +272,16 @@ async fn test_duplicate_publication_and_later_replacement_do_not_readmit_inputs(
     let (snapshot, output) = seed(&engine, region_id).await;
     let region = engine.get_region(region_id).unwrap();
     let sequence = region.version_control.committed_sequence();
+    let version = region.manifest_ctx.manifest_version().await;
     let (first, second) = tokio::join!(
         engine.publish_table_compaction(region_id, snapshot.clone(), vec![output.clone()]),
         engine.publish_table_compaction(region_id, snapshot.clone(), vec![output.clone()])
     );
-    let outcomes = [first.unwrap(), second.unwrap()];
     assert_eq!(
-        1,
-        outcomes
-            .iter()
-            .filter(|outcome| **outcome == PublicationOutcome::Applied)
-            .count()
+        [PublicationOutcome::Applied; 2],
+        [first.unwrap(), second.unwrap()]
     );
-    assert_eq!(
-        1,
-        outcomes
-            .iter()
-            .filter(|outcome| **outcome == PublicationOutcome::StaleInputs)
-            .count()
-    );
+    assert_eq!(version + 1, region.manifest_ctx.manifest_version().await);
     assert_eq!(sequence, region.version_control.committed_sequence());
     assert_eq!(sequence, region.version_control.current().last_sequence);
     assert_eq!(3, row_count(&engine, region_id).await);
@@ -227,7 +294,10 @@ async fn test_duplicate_publication_and_later_replacement_do_not_readmit_inputs(
     let replacement = copy_sst(&region, &output, 0).await;
     let edit = RegionEdit {
         files_to_remove: vec![output.clone()],
-        files_to_add: vec![replacement.clone()],
+        files_to_add: vec![FileMeta {
+            dedup_marker_trusted: true,
+            ..replacement.clone()
+        }],
         ..Default::default()
     };
     region
@@ -251,19 +321,62 @@ async fn test_duplicate_publication_and_later_replacement_do_not_readmit_inputs(
         .delete(&path)
         .await
         .unwrap();
-    assert_eq!(
-        PublicationOutcome::StaleInputs,
-        engine
-            .publish_table_compaction(region_id, snapshot, vec![output.clone()])
-            .await
-            .unwrap()
-    );
+    // Neither the removed file nor the new file with its proof omitted matches a replay.
+    for retry_output in [output.clone(), replacement.clone()] {
+        assert_eq!(
+            PublicationOutcome::StaleInputs,
+            engine
+                .publish_table_compaction(region_id, snapshot.clone(), vec![retry_output])
+                .await
+                .unwrap()
+        );
+    }
     let manifest = region.manifest_ctx.manifest().await;
     assert_eq!(1, manifest.files.len());
-    assert!(manifest.files.contains_key(&replacement.file_id));
+    assert!(manifest.files[&replacement.file_id].dedup_marker_trusted);
     assert!(!manifest.files.contains_key(&output.file_id));
     reopen_region(&engine, region_id, "test".into(), true, Default::default()).await;
     assert_eq!(3, row_count(&engine, region_id).await);
+}
+
+#[tokio::test]
+async fn test_replay_requires_all_inputs_absent_and_all_outputs_matching() {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(config()).await;
+    let region_id = RegionId::new(1, 1);
+    let (snapshot, outputs) =
+        seed_shared_inputs(&engine, region_id, &[(0, 3), (3, 6)], false).await;
+    let mut subset = snapshot.clone();
+    subset.inputs.truncate(1);
+    let output = outputs[0].clone();
+    assert_eq!(
+        PublicationOutcome::Applied,
+        engine
+            .publish_table_compaction(region_id, subset.clone(), vec![output.clone()])
+            .await
+            .unwrap()
+    );
+    let region = engine.get_region(region_id).unwrap();
+    let version = region.manifest_ctx.manifest_version().await;
+    let different = FileMeta {
+        file_size: output.file_size + 1,
+        ..output.clone()
+    };
+    for (request, expected_outputs) in [
+        (snapshot, vec![output]),
+        (subset.clone(), outputs),
+        (subset, vec![different]),
+    ] {
+        assert_eq!(
+            PublicationOutcome::StaleInputs,
+            engine
+                .publish_table_compaction(region_id, request, expected_outputs)
+                .await
+                .unwrap()
+        );
+    }
+    assert_eq!(version, region.manifest_ctx.manifest_version().await);
+    assert_eq!(6, row_count(&engine, region_id).await);
 }
 
 #[tokio::test]
@@ -292,7 +405,7 @@ async fn test_partial_success_can_retry_both_regions_without_duplicate_files() {
         engine.publish_table_compaction(a, snapshot_a, vec![output_a.clone()]),
         engine.publish_table_compaction(b, snapshot_b, vec![output_b.clone()])
     );
-    assert_eq!(PublicationOutcome::StaleInputs, retry_a.unwrap());
+    assert_eq!(PublicationOutcome::Applied, retry_a.unwrap());
     assert_eq!(PublicationOutcome::Applied, retry_b.unwrap());
     for (id, output) in [(a, output_a), (b, output_b)] {
         let region = engine.get_region(id).unwrap();
@@ -353,6 +466,13 @@ async fn test_invalid_results_preserve_inputs_and_reopen_can_replan() {
         ),
         (
             FileMeta {
+                max_row_group_decoded_size: output.max_row_group_decoded_size + 1,
+                ..output.clone()
+            },
+            statistics_mismatch,
+        ),
+        (
+            FileMeta {
                 primary_key_min: Some(Bytes::from_static(b"not-the-footer-minimum")),
                 ..output.clone()
             },
@@ -395,6 +515,13 @@ async fn test_invalid_results_preserve_inputs_and_reopen_can_replan() {
         (
             FileMeta {
                 sequence: None,
+                ..output.clone()
+            },
+            invalid_output,
+        ),
+        (
+            FileMeta {
+                dedup_marker_trusted: true,
                 ..output.clone()
             },
             invalid_output,
@@ -525,26 +652,23 @@ async fn test_invalid_results_preserve_inputs_and_reopen_can_replan() {
         snapshot.inputs,
         engine.table_compaction_snapshot(region_id).unwrap().inputs
     );
-    let mut stale = snapshot;
-    stale.options["append_mode"] = serde_json::json!(true);
-    assert_eq!(
-        PublicationOutcome::StaleInputs,
-        engine
-            .publish_table_compaction(region_id, stale, vec![output.clone()])
-            .await
-            .unwrap()
-    );
-    assert_eq!(version, region.manifest_ctx.manifest_version().await);
     reopen_region(&engine, region_id, "test".into(), true, Default::default()).await;
     // V1 refreshes the snapshot after restart instead of resuming a Prepared task.
     // The public snapshot contract is JSON, so a serde round trip must still publish.
     let fresh = engine.table_compaction_snapshot(region_id).unwrap();
-    let fresh: TableCompactionSnapshot =
+    let mut fresh: TableCompactionSnapshot =
         serde_json::from_value(serde_json::to_value(&fresh).unwrap()).unwrap();
+    fresh.options["append_mode"] = serde_json::json!(true);
+    // Writers of older versions leave the decoded size unknown.
+    assert!(output.max_row_group_decoded_size > 0);
+    let legacy_output = FileMeta {
+        max_row_group_decoded_size: 0,
+        ..output
+    };
     assert_eq!(
         PublicationOutcome::Applied,
         engine
-            .publish_table_compaction(region_id, fresh, vec![output])
+            .publish_table_compaction(region_id, fresh, vec![legacy_output])
             .await
             .unwrap()
     );
@@ -614,45 +738,64 @@ async fn test_indexed_output_with_real_index_object_publishes() {
     assert_eq!(3, row_count(&engine, region_id).await);
 }
 
-/// A preserve-row-sequence region trusts output markers only when the typed
-/// snapshot options and the admitted inputs both carry the marker.
-#[tokio::test]
-async fn test_preserve_row_sequence_option_drives_output_admission() {
-    let mut env = TestEnv::new().await;
-    let engine = env.create_engine(config()).await;
-    let region_id = RegionId::new(1, 1);
+async fn set_sequence_preservation(engine: &MitoEngine, region_id: RegionId, enabled: bool) {
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Alter(RegionAlterRequest {
+                kind: AlterKind::SetRegionOptions {
+                    options: vec![SetRegionOption::PreserveRowSequence(enabled)],
+                },
+            }),
+        )
+        .await
+        .unwrap();
+}
+
+async fn seed_sequence_inputs(engine: &MitoEngine, region_id: RegionId, mixed: bool) {
     let create = CreateRequestBuilder::new()
         .insert_option("append_mode", "true")
-        .insert_option("preserve_row_sequence", "true")
+        .insert_option(
+            "preserve_row_sequence",
+            if mixed { "false" } else { "true" },
+        )
         .build();
     engine
         .handle_request(region_id, RegionRequest::Create(create.clone()))
         .await
         .unwrap();
-    put_rows(
-        &engine,
-        region_id,
-        Rows {
-            schema: rows_schema(&create),
-            rows: build_rows(0, 3),
-        },
-    )
-    .await;
-    flush_region(&engine, region_id, None).await;
+    let flush_rows = async |start, end| {
+        put_rows(
+            engine,
+            region_id,
+            Rows {
+                schema: rows_schema(&create),
+                rows: build_rows(start, end),
+            },
+        )
+        .await;
+        flush_region(engine, region_id, None).await;
+    };
+    if mixed {
+        flush_rows(0, 5).await;
+        set_sequence_preservation(engine, region_id, true).await;
+        flush_rows(5, 10).await;
+    } else {
+        flush_rows(0, 3).await;
+    }
     let region = engine.get_region(region_id).unwrap();
-    let original = region.version().ssts.levels()[0]
+    let originals: Vec<_> = region.version().ssts.levels()[0]
         .files()
-        .next()
-        .unwrap()
-        .meta_ref()
-        .clone();
-    assert!(original.preserve_row_sequence);
-    // A generic import clears the trust marker, so install the admitted shared
-    // input directly: this is the shape table compaction receives after admission.
-    let shared = copy_sst(&region, &original, LEVEL_SHARED).await;
+        .map(|file| file.meta_ref().clone())
+        .collect();
+    // A generic import clears the trust marker. Keep both the marker and the flush sequence.
+    let mut shared = Vec::new();
+    for original in &originals {
+        shared.push(copy_sst(&region, original, LEVEL_SHARED).await);
+    }
     let edit = RegionEdit {
-        files_to_add: vec![shared],
-        files_to_remove: vec![original],
+        files_to_add: shared,
+        files_to_remove: originals,
         ..Default::default()
     };
     region
@@ -665,6 +808,15 @@ async fn test_preserve_row_sequence_option_drives_output_admission() {
     region
         .version_control
         .apply_edit(Some(edit), &[], region.file_purger.clone());
+}
+
+#[tokio::test]
+async fn test_preserve_row_sequence_option_drives_output_admission() {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(config()).await;
+    let region_id = RegionId::new(1, 1);
+    seed_sequence_inputs(&engine, region_id, false).await;
+    let region = engine.get_region(region_id).unwrap();
     let snapshot = engine.table_compaction_snapshot(region_id).unwrap();
     assert_eq!(
         Some(true),
@@ -705,6 +857,83 @@ async fn test_preserve_row_sequence_option_drives_output_admission() {
         manifest.files.get(&output.file_id).map(AsRef::as_ref)
     );
     assert_eq!(3, row_count(&engine, region_id).await);
+}
+
+#[rstest::rstest]
+#[case::fresh(false, false)]
+#[case::mixed(false, true)]
+#[case::replay(true, false)]
+#[case::mixed_replay(true, true)]
+#[tokio::test]
+async fn test_publication_after_enabling_sequence_preservation(
+    #[case] replay: bool,
+    #[case] mixed: bool,
+) {
+    use store_api::storage::ScanRequest;
+
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(config()).await;
+    let region_id = RegionId::new(1, 1);
+    seed_sequence_inputs(&engine, region_id, mixed).await;
+    let region = engine.get_region(region_id).unwrap();
+    set_sequence_preservation(&engine, region_id, false).await;
+    let snapshot = engine.table_compaction_snapshot(region_id).unwrap();
+    let max_sequence = snapshot
+        .inputs
+        .iter()
+        .map(|file| file.sequence.unwrap())
+        .max()
+        .unwrap();
+    let mut outputs = Vec::new();
+    for input in &snapshot.inputs {
+        let mut output = copy_sst(&region, input, 0).await;
+        output.preserve_row_sequence = false;
+        output.sequence = Some(max_sequence);
+        outputs.push(output);
+    }
+    let publish = || engine.publish_table_compaction(region_id, snapshot.clone(), outputs.clone());
+    if replay {
+        assert_eq!(PublicationOutcome::Applied, publish().await.unwrap());
+    }
+    set_sequence_preservation(&engine, region_id, true).await;
+    let version = region.manifest_ctx.manifest_version().await;
+    if replay {
+        assert_eq!(PublicationOutcome::Applied, publish().await.unwrap());
+    } else {
+        let scan = async || {
+            let stream = engine
+                .scan_to_stream(
+                    region_id,
+                    ScanRequest {
+                        exact_sequence_range: true,
+                        memtable_min_sequence: Some(if mixed { 5 } else { 0 }),
+                        memtable_max_sequence: Some(max_sequence.get()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            RecordBatches::try_collect(stream).await.unwrap()
+        };
+        let before = scan().await;
+        assert_eq!(
+            if mixed { 5 } else { 3 },
+            before.iter().map(|batch| batch.num_rows()).sum::<usize>()
+        );
+        assert_eq!(PublicationOutcome::StaleInputs, publish().await.unwrap());
+
+        // A stale job must be told to replan even if its output object is gone.
+        let access = &region.access_layer;
+        let path =
+            location::sst_file_path(access.table_dir(), outputs[0].file_id(), access.path_type());
+        access.object_store().delete(&path).await.unwrap();
+        assert_eq!(PublicationOutcome::StaleInputs, publish().await.unwrap());
+        assert_eq!(
+            before.pretty_print().unwrap(),
+            scan().await.pretty_print().unwrap()
+        );
+    }
+    assert_eq!(version, region.manifest_ctx.manifest_version().await);
 }
 
 #[tokio::test]
@@ -758,6 +987,29 @@ async fn test_empty_target_replacement_preserves_other_shared_reference() {
 }
 
 #[tokio::test]
+async fn test_snapshot_during_edit_and_alter() {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(config()).await;
+    let region_id = RegionId::new(1, 1);
+    let (expected, _) = seed(&engine, region_id).await;
+    let region = engine.get_region(region_id).unwrap();
+
+    region.set_editing(RegionLeaderState::Writable).unwrap();
+    assert_eq!(
+        expected.inputs,
+        engine.table_compaction_snapshot(region_id).unwrap().inputs
+    );
+    region.switch_state_to_writable(RegionLeaderState::Editing);
+
+    region.set_altering().unwrap();
+    assert_eq!(
+        expected.inputs,
+        engine.table_compaction_snapshot(region_id).unwrap().inputs
+    );
+    region.switch_state_to_writable(RegionLeaderState::Altering);
+}
+
+#[tokio::test]
 async fn test_staging_rejects_publication_without_changing_files() {
     use store_api::region_request::{EnterStagingRequest, StagingPartitionDirective};
     let mut env = TestEnv::new().await;
@@ -782,6 +1034,12 @@ async fn test_staging_rejects_publication_without_changing_files() {
             .is_err()
     );
     assert!(region.is_staging());
+    region.set_editing(RegionLeaderState::Staging).unwrap();
+    assert!(matches!(
+        engine.table_compaction_snapshot(region_id),
+        Err(Error::RegionBusy { .. })
+    ));
+    region.switch_state_to_staging(RegionLeaderState::Editing);
     assert_eq!(version, region.manifest_ctx.manifest_version().await);
     assert_eq!(
         1,
@@ -873,23 +1131,19 @@ async fn test_uncertain_write_recovers_files_before_retry(#[case] persisted: boo
     reopen_region(&engine, region_id, "test".into(), true, Default::default()).await;
     let fresh = engine.table_compaction_snapshot(region_id).unwrap();
     assert_eq!(!persisted, !fresh.inputs.is_empty());
-    if persisted {
-        assert_eq!(
-            PublicationOutcome::StaleInputs,
-            engine
-                .publish_table_compaction(region_id, snapshot, vec![output])
-                .await
-                .unwrap()
-        );
-    } else {
-        assert_eq!(
-            PublicationOutcome::Applied,
-            engine
-                .publish_table_compaction(region_id, fresh, vec![output])
-                .await
-                .unwrap()
-        );
-    }
+    let region = engine.get_region(region_id).unwrap();
+    let version = region.manifest_ctx.manifest_version().await;
+    assert_eq!(
+        PublicationOutcome::Applied,
+        engine
+            .publish_table_compaction(region_id, snapshot, vec![output])
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        version + u64::from(!persisted),
+        region.manifest_ctx.manifest_version().await
+    );
     assert_eq!(3, row_count(&engine, region_id).await);
 }
 
@@ -1056,14 +1310,14 @@ async fn test_multiple_outputs_verify_notify_once_and_release_footers(#[case] wi
         env.create_engine(config()).await
     };
     let region_id = RegionId::new(1, 1);
-    let (snapshot, outputs) = seed_shared_inputs(&engine, region_id, &[(0, 3), (3, 6)]).await;
-    assert_eq!(
-        PublicationOutcome::Applied,
-        engine
-            .publish_table_compaction(region_id, snapshot, outputs.clone())
-            .await
-            .unwrap()
-    );
+    let (snapshot, outputs) =
+        seed_shared_inputs(&engine, region_id, &[(0, 3), (3, 6)], false).await;
+    let publish = || engine.publish_table_compaction(region_id, snapshot.clone(), outputs.clone());
+    assert_eq!(PublicationOutcome::Applied, publish().await.unwrap());
+    let region = engine.get_region(region_id).unwrap();
+    let installed = region.version();
+    assert_eq!(PublicationOutcome::Applied, publish().await.unwrap());
+    assert!(Arc::ptr_eq(&installed, &region.version()));
     let expected_notifications = usize::from(with_hook);
     assert_eq!(
         expected_notifications * outputs.len(),
@@ -1087,7 +1341,6 @@ async fn test_multiple_outputs_verify_notify_once_and_release_footers(#[case] wi
     } else {
         assert_eq!(0, recorder.manifest_updates.load(Ordering::SeqCst));
     }
-    let region = engine.get_region(region_id).unwrap();
     let manifest = region.manifest_ctx.manifest().await;
     assert_eq!(outputs.len(), manifest.files.len());
     for output in &outputs {
@@ -1107,7 +1360,8 @@ async fn test_failed_verification_does_not_notify_hook() {
     let mut env = TestEnv::new().await;
     let engine = env.create_engine_with_plugins(config(), plugins).await;
     let region_id = RegionId::new(1, 1);
-    let (snapshot, outputs) = seed_shared_inputs(&engine, region_id, &[(0, 3), (3, 6)]).await;
+    let (snapshot, outputs) =
+        seed_shared_inputs(&engine, region_id, &[(0, 3), (3, 6)], false).await;
     let region = engine.get_region(region_id).unwrap();
     let version = region.manifest_ctx.manifest_version().await;
     let invalid = FileMeta {
@@ -1136,4 +1390,146 @@ async fn test_failed_verification_does_not_notify_hook() {
         engine.table_compaction_snapshot(region_id).unwrap().inputs
     );
     assert_eq!(6, row_count(&engine, region_id).await);
+}
+
+#[tokio::test]
+async fn test_table_compaction_publication_after_nullable_tag_added() {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(config()).await;
+    let region_id = RegionId::new(1, 1);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(sparse_metric_create_request("flat")),
+        )
+        .await
+        .unwrap();
+    let region = engine.get_region(region_id).unwrap();
+    let key = new_sparse_primary_key(&["old"], &region.metadata(), 42, 7);
+    engine
+        .handle_request(region_id, sparse_metric_put(key, 1000, Some(1.0)))
+        .await
+        .unwrap();
+    flush_region(&engine, region_id, None).await;
+    let (snapshot, outputs) = promote_flushed_files(&engine, region_id, 1, false).await;
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Alter(RegionAlterRequest {
+                kind: AlterKind::AddColumns {
+                    columns: vec![AddColumn {
+                        column_metadata: ColumnMetadata {
+                            column_schema: ColumnSchema::new(
+                                "new_tag",
+                                ConcreteDataType::string_datatype(),
+                                true,
+                            ),
+                            semantic_type: SemanticType::Tag,
+                            column_id: 3,
+                        },
+                        location: None,
+                    }],
+                },
+            }),
+        )
+        .await
+        .unwrap();
+    // The second publication models a lost acknowledgement after installing the output.
+    for _ in 0..2 {
+        assert_eq!(
+            PublicationOutcome::Applied,
+            engine
+                .publish_table_compaction(region_id, snapshot.clone(), outputs.clone())
+                .await
+                .unwrap()
+        );
+    }
+    let batches = RecordBatches::try_collect(
+        engine
+            .scan_to_stream(region_id, Default::default())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        1,
+        batches.iter().map(|batch| batch.num_rows()).sum::<usize>()
+    );
+    for batch in batches.iter() {
+        let tag = batch.column_by_name("new_tag").unwrap();
+        assert_eq!(tag.len(), tag.null_count());
+    }
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_publication_after_drop_field_and_option_changes() {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(config()).await;
+    let region_id = RegionId::new(1, 1);
+    let (snapshot, output) = seed(&engine, region_id).await;
+    let alter =
+        |kind| engine.handle_request(region_id, RegionRequest::Alter(RegionAlterRequest { kind }));
+    alter(AlterKind::DropColumns {
+        names: vec!["field_0".into()],
+    })
+    .await
+    .unwrap();
+    alter(AlterKind::SetRegionOptions {
+        options: vec![SetRegionOption::CompactionOutputParallelism(Some(2))],
+    })
+    .await
+    .unwrap();
+
+    let scan = || async {
+        RecordBatches::try_collect(
+            engine
+                .scan_to_stream(region_id, Default::default())
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    };
+    let before = scan().await;
+    assert_eq!(
+        3,
+        before.iter().map(|batch| batch.num_rows()).sum::<usize>()
+    );
+    assert!(
+        before
+            .iter()
+            .all(|batch| batch.column_by_name("field_0").is_none())
+    );
+    let publish =
+        || engine.publish_table_compaction(region_id, snapshot.clone(), vec![output.clone()]);
+    assert_eq!(PublicationOutcome::Applied, publish().await.unwrap());
+    alter(AlterKind::UnsetRegionOptions {
+        keys: vec![UnsetRegionOption::CompactionOutputParallelism],
+    })
+    .await
+    .unwrap();
+    assert_eq!(PublicationOutcome::Applied, publish().await.unwrap());
+    assert_eq!(
+        before.pretty_print().unwrap(),
+        scan().await.pretty_print().unwrap()
+    );
+
+    let mut changed = (*snapshot.metadata).clone();
+    changed.set_partition_expr(Some("changed".into()));
+    assert!(!is_table_compaction_metadata_compatible(
+        &snapshot.metadata,
+        &changed
+    ));
+    let mut stale = snapshot;
+    stale.metadata = Arc::new(changed);
+    assert_eq!(
+        PublicationOutcome::StaleInputs,
+        engine
+            .publish_table_compaction(region_id, stale, vec![output])
+            .await
+            .unwrap()
+    );
+    engine.stop().await.unwrap();
 }

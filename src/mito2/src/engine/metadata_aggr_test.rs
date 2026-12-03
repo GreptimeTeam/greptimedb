@@ -1,0 +1,1982 @@
+// Copyright 2023 Greptime Team
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use datafusion::catalog::Session;
+use datafusion::datasource::TableProvider;
+use datafusion::logical_expr::{Expr, TableType};
+use datafusion::physical_plan::expressions::{
+    BinaryExpr, Column, DynamicFilterPhysicalExpr, col as physical_col, lit as physical_lit,
+};
+use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::{
+    ExecutionPlan, StatisticsArgs, StatisticsContext, collect, displayable,
+};
+use datafusion::prelude::SessionContext;
+use datafusion_common::ScalarValue;
+use datafusion_common::stats::Precision;
+use datafusion_expr::{Operator, col, lit};
+use datatypes::arrow::datatypes::SchemaRef;
+use object_store::layers::mock::MockLayerBuilder;
+use store_api::region_engine::{PrepareRequest, RegionEngine, RegionScannerRef};
+use store_api::region_request::{RegionDeleteRequest, RegionPutRequest, RegionRequest};
+use store_api::storage::{RegionId, ScanRequest, TimeSeriesRowSelector};
+use table::table::scan::RegionScanExec;
+
+use crate::config::MitoConfig;
+use crate::engine::MitoEngine;
+use crate::engine::compaction_test::{compact, delete_and_flush, put_and_flush};
+use crate::sst::file::{FileHandle, RegionFileId};
+use crate::test_util::{self, CreateRequestBuilder, TestEnv};
+
+/// Exercises DataFusion's normal SQL physical optimizer over a real Mito scan.
+/// GreptimeDB's SQL-to-count hint is covered separately by ScanHintRule tests.
+#[derive(Debug)]
+struct CountTable {
+    plan: Arc<dyn ExecutionPlan>,
+}
+
+#[async_trait]
+impl TableProvider for CountTable {
+    fn schema(&self) -> SchemaRef {
+        self.plan.schema()
+    }
+    fn table_type(&self) -> TableType {
+        TableType::Base
+    }
+    async fn scan(
+        &self,
+        _state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        _filters: &[Expr],
+        _limit: Option<usize>,
+    ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+        if let Some(projection) = projection {
+            let schema = self.plan.schema();
+            let exprs: Vec<(Arc<dyn datafusion::physical_plan::PhysicalExpr>, String)> = projection
+                .iter()
+                .map(|index| {
+                    let name = schema.field(*index).name();
+                    (Arc::new(Column::new(name, *index)) as _, name.clone())
+                })
+                .collect();
+            Ok(Arc::new(ProjectionExec::try_new(exprs, self.plan.clone())?))
+        } else {
+            Ok(self.plan.clone())
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_metadata_aggr_compaction_sql_and_fallback() {
+    run_compaction_sql_and_fallback("last_row").await;
+}
+
+/// Compaction certifies LastNonNull outputs once delete barriers are removed.
+#[tokio::test]
+async fn test_metadata_aggr_compaction_sql_and_fallback_last_non_null() {
+    run_compaction_sql_and_fallback("last_non_null").await;
+}
+
+async fn run_compaction_sql_and_fallback(merge_mode: &str) {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let observed = reads.clone();
+    let layer = MockLayerBuilder::default()
+        .reader_factory(Arc::new(move |path, _, inner| {
+            if path.ends_with(".parquet") {
+                observed.fetch_add(1, Ordering::Relaxed);
+            }
+            inner
+        }))
+        .build()
+        .unwrap();
+    let mut env = TestEnv::new().await.with_mock_layer(layer);
+    let config = MitoConfig {
+        experimental_metadata_aggr: true,
+        min_compaction_interval: Duration::from_secs(3600),
+        schedule_compaction_after_edit: false,
+        ..Default::default()
+    };
+    let engine = env.create_engine(config.clone()).await;
+    let region_id = RegionId::new(1, 1);
+    env.get_schema_metadata_manager()
+        .register_region_table_info(
+            region_id.table_id(),
+            "count_test",
+            "greptime",
+            "public",
+            None,
+            env.get_kv_backend(),
+        )
+        .await;
+    let create = CreateRequestBuilder::new()
+        .insert_option("merge_mode", merge_mode)
+        .insert_option("compaction.type", "twcs")
+        .insert_option("compaction.twcs.trigger_file_num", "2")
+        .build();
+    let schema = test_util::rows_schema(&create);
+    let table_dir = create.table_dir.clone();
+    let options = create.options.clone();
+    engine
+        .handle_request(region_id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    for range in [0..5, 2..7, 0..3] {
+        put_and_flush(&engine, region_id, &schema, range).await;
+    }
+    delete_and_flush(&engine, region_id, &schema, 1..2).await;
+    let request = ScanRequest {
+        metadata_aggr_hint: true,
+        ..Default::default()
+    };
+    let scanner = engine
+        .handle_query(region_id, request.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        scanner.properties().exact_num_rows(),
+        None,
+        "overlapping flush outputs may share rows"
+    );
+    compact(&engine, region_id).await;
+    let region = engine.get_region(region_id).unwrap();
+    let version = region.version();
+    let files = version
+        .ssts
+        .levels()
+        .iter()
+        .flat_map(|level| level.files.values())
+        .collect::<Vec<_>>();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].meta_ref().num_rows, 6);
+    drop(version);
+    drop(region);
+
+    // Verify the capability survives manifest persistence and reopening.
+    test_util::reopen_region(&engine, region_id, table_dir, true, options).await;
+    // Only hinted COUNT scans prepare a count.
+    let ordinary = engine
+        .handle_query(region_id, ScanRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(ordinary.properties().exact_num_rows(), None);
+    drop(ordinary);
+    // The first count may load the file's Parquet metadata. Later ones are
+    // served from the SST metadata cache without opening the SST.
+    let scanner = engine
+        .handle_query(region_id, request.clone())
+        .await
+        .unwrap();
+    assert_eq!(scanner.properties().exact_num_rows(), Some(6));
+    drop(scanner);
+    reads.store(0, Ordering::Relaxed);
+    let scanner = engine
+        .handle_query(region_id, request.clone())
+        .await
+        .unwrap();
+    assert_eq!(scanner.properties().exact_num_rows(), Some(6));
+    let scan: Arc<dyn ExecutionPlan> =
+        Arc::new(RegionScanExec::new(scanner, request.clone(), None).unwrap());
+    let ctx = SessionContext::new();
+    ctx.register_table("t", Arc::new(CountTable { plan: scan }))
+        .unwrap();
+    let df = ctx.sql("SELECT count(*) FROM t").await.unwrap();
+    let plan = df.create_physical_plan().await.unwrap();
+    let text = displayable(plan.as_ref()).indent(true).to_string();
+    assert!(text.contains("PlaceholderRowExec"), "{text}");
+    let batches = collect(plan, ctx.task_ctx()).await.unwrap();
+    assert_eq!(
+        ScalarValue::try_from_array(batches[0].column(0), 0).unwrap(),
+        ScalarValue::Int64(Some(6))
+    );
+    assert_eq!(
+        reads.load(Ordering::Relaxed),
+        0,
+        "optimized COUNT must not open any SST"
+    );
+
+    let ts = |v| lit(ScalarValue::TimestampMillisecond(Some(v), None));
+    for (filters, expected) in [
+        (
+            vec![col("ts").gt_eq(ts(0)).and(col("ts").lt(ts(7000)))],
+            Some(6),
+        ),
+        (vec![col("ts").lt(ts(3000))], None),
+        (vec![col("ts").gt(ts(7000))], Some(0)),
+    ] {
+        let scanner = engine
+            .handle_query(
+                region_id,
+                ScanRequest {
+                    filters,
+                    ..request.clone()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(scanner.properties().exact_num_rows(), expected);
+    }
+
+    // A new deletion in memory invalidates the complete count; ordinary scan
+    // still resolves the tombstone against the compacted file.
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Delete(RegionDeleteRequest {
+                rows: api::v1::Rows {
+                    schema: schema.clone(),
+                    rows: test_util::build_rows_for_key("a", 2, 3, 0),
+                },
+                hint: None,
+                partition_expr_version: None,
+            }),
+        )
+        .await
+        .unwrap();
+    let scanner = engine
+        .handle_query(region_id, request.clone())
+        .await
+        .unwrap();
+    assert_eq!(scanner.properties().exact_num_rows(), None);
+    let baseline = common_recordbatch::RecordBatches::try_collect(
+        engine
+            .scan_to_stream(region_id, ScanRequest::default())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        baseline.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+        5
+    );
+    // Ordinary writes retain their original behavior.
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Put(RegionPutRequest {
+                rows: api::v1::Rows {
+                    schema,
+                    rows: test_util::build_rows_for_key("a", 2, 3, 0),
+                },
+                hint: None,
+                partition_expr_version: None,
+                skip_wal: false,
+            }),
+        )
+        .await
+        .unwrap();
+    engine.stop().await.unwrap();
+}
+
+/// Deletions are read from the SST's `__op_type` statistics: a flushed file
+/// without overlaps is exact unless it holds a delete marker.
+#[tokio::test]
+async fn test_metadata_aggr_reads_deletes_from_sst_statistics() {
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            experimental_metadata_aggr: true,
+            ..Default::default()
+        })
+        .await;
+    let request = ScanRequest {
+        metadata_aggr_hint: true,
+        ..Default::default()
+    };
+    for (region_id, delete) in [(RegionId::new(1, 1), false), (RegionId::new(1, 2), true)] {
+        let create = CreateRequestBuilder::new().build();
+        let schema = test_util::rows_schema(&create);
+        engine
+            .handle_request(region_id, RegionRequest::Create(create))
+            .await
+            .unwrap();
+        test_util::put_rows(
+            &engine,
+            region_id,
+            api::v1::Rows {
+                schema: schema.clone(),
+                rows: test_util::build_rows_for_key("a", 0, 5, 0),
+            },
+        )
+        .await;
+        if delete {
+            // The tombstone of a missing row is flushed into the same file.
+            engine
+                .handle_request(
+                    region_id,
+                    RegionRequest::Delete(RegionDeleteRequest {
+                        rows: api::v1::Rows {
+                            schema: schema.clone(),
+                            rows: test_util::build_rows_for_key("a", 10, 11, 0),
+                        },
+                        hint: None,
+                        partition_expr_version: None,
+                    }),
+                )
+                .await
+                .unwrap();
+        }
+        test_util::flush_region(&engine, region_id, None).await;
+        let region = engine.get_region(region_id).unwrap();
+        let num_files = region.version().ssts.levels()[0].files.len();
+        assert_eq!(num_files, 1);
+
+        let scanner = engine
+            .handle_query(region_id, request.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            scanner.properties().exact_num_rows(),
+            (!delete).then_some(5),
+            "delete={delete}"
+        );
+        let rows = common_recordbatch::RecordBatches::try_collect(
+            engine
+                .scan_to_stream(region_id, ScanRequest::default())
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows.iter().map(|batch| batch.num_rows()).sum::<usize>(), 5);
+    }
+    engine.stop().await.unwrap();
+}
+
+#[rstest::rstest]
+#[case::marked(true)]
+#[case::unmarked(false)]
+#[tokio::test]
+async fn test_metadata_aggr_replacement_with_duplicate_rows_falls_back(#[case] marked: bool) {
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            experimental_metadata_aggr: true,
+            schedule_compaction_after_edit: false,
+            min_compaction_interval: Duration::from_secs(3600),
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let create = CreateRequestBuilder::new()
+        .insert_option("compaction.type", "twcs")
+        .insert_option("compaction.twcs.time_window", "1h")
+        .insert_option("compaction.twcs.trigger_file_num", "2")
+        .build();
+    let table_dir = create.table_dir.clone();
+    let options = create.options.clone();
+    let schema = test_util::rows_schema(&create);
+    engine
+        .handle_request(region_id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    put_and_flush(&engine, region_id, &schema, 0..3).await;
+    put_and_flush(&engine, region_id, &schema, 10..13).await;
+    let request = ScanRequest {
+        metadata_aggr_hint: true,
+        ..Default::default()
+    };
+    let scan = engine
+        .handle_query(region_id, request.clone())
+        .await
+        .unwrap();
+    assert_eq!(scan.properties().exact_num_rows(), Some(6));
+    drop(scan);
+
+    let region = engine.get_region(region_id).unwrap();
+    let version = region.version();
+    let file = version.ssts.levels()[0]
+        .files
+        .values()
+        .min_by_key(|file| file.time_range().0)
+        .unwrap();
+    // Preserve physical row count and time bounds, but replace the middle row
+    // with a second put for the first row's (primary key, timestamp).
+    let replacement_file = replace_sst_rows(&engine, file, vec![0, 0, 2], marked, None).await;
+    let replacement_id = replacement_file.file_id();
+
+    for reopened in [false, true] {
+        if reopened {
+            test_util::reopen_region(&engine, region_id, table_dir.clone(), true, options.clone())
+                .await;
+        }
+        let region = engine.get_region(region_id).unwrap();
+        let manifest = region.manifest_ctx.manifest().await;
+        assert!(!manifest.files[&replacement_id].dedup_marker_trusted);
+        let scan = engine
+            .handle_query(region_id, request.clone())
+            .await
+            .unwrap();
+        assert_eq!(scan.properties().exact_num_rows(), None);
+        for request in [request.clone(), ScanRequest::default()] {
+            let rows = common_recordbatch::RecordBatches::try_collect(
+                engine.scan_to_stream(region_id, request).await.unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(rows.iter().map(|batch| batch.num_rows()).sum::<usize>(), 5);
+        }
+    }
+
+    let cache = engine.cache_manager();
+    cache.remove_parquet_meta_data(replacement_file).await;
+    assert!(
+        cache
+            .get_parquet_meta_data_from_mem_cache(replacement_file)
+            .await
+            .is_none()
+    );
+    let mut cold = engine
+        .handle_query(region_id, request.clone())
+        .await
+        .unwrap();
+    assert_eq!(cold.properties().exact_num_rows(), None);
+    assert!(cold.take_statistics_split().is_none());
+    assert_eq!(scanned_rows(cold, request.clone()).await, 5);
+    assert!(
+        cache
+            .get_parquet_meta_data_from_mem_cache(replacement_file)
+            .await
+            .is_some()
+    );
+    assert_eq!(
+        split_rows(&engine, region_id, request.clone()).await,
+        Some((3, 2))
+    );
+
+    compact(&engine, region_id).await;
+    let region = engine.get_region(region_id).unwrap();
+    let manifest = region.manifest_ctx.manifest().await;
+    assert!(!manifest.files.contains_key(&replacement_id));
+    assert_eq!(manifest.files.len(), 1);
+    assert!(manifest.files.values().next().unwrap().dedup_marker_trusted);
+    let scan = engine.handle_query(region_id, request).await.unwrap();
+    assert_eq!(scan.properties().exact_num_rows(), Some(5));
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_metadata_aggr_preserves_dedup_across_residual_row_groups() {
+    use common_time::Timestamp;
+
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            experimental_metadata_aggr: true,
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let create = CreateRequestBuilder::new()
+        .insert_option("append_mode", "false")
+        .insert_option("memtable.type", "time_series")
+        .insert_option("compaction.type", "twcs")
+        .insert_option("compaction.twcs.time_window", "1h")
+        .insert_option("compaction.twcs.active_window.trigger_file_num", "10")
+        .insert_option("compaction.twcs.inactive_window.trigger_file_num", "10")
+        .build();
+    let schema = test_util::rows_schema(&create);
+    engine
+        .handle_request(region_id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    for group in [
+        &[("a", 0), ("a", 10)][..],
+        &[("a", 0), ("e", 2)],
+        &[("e", 4), ("i", 4)],
+        &[("i", 6)],
+    ] {
+        let rows = group
+            .iter()
+            .flat_map(|&(key, second)| test_util::build_rows_for_key(key, second, second + 1, 0))
+            .collect();
+        put_and_flush_rows(
+            &engine,
+            region_id,
+            api::v1::Rows {
+                schema: schema.clone(),
+                rows,
+            },
+        )
+        .await;
+    }
+
+    let region = engine.get_region(region_id).unwrap();
+    let version = region.version();
+    let time = Timestamp::new_millisecond(6_000);
+    let file = version.ssts.levels()[0]
+        .files
+        .values()
+        .find(|file| file.time_range() == (time, time))
+        .unwrap();
+    let replacement = replace_sst_rows(&engine, file, vec![0, 0], true, Some(1)).await;
+    let manifest = region.manifest_ctx.manifest().await;
+    assert_eq!(manifest.files.len(), 4);
+    let imported = &manifest.files[&replacement.file_id()];
+    assert_eq!(imported.num_row_groups, 2);
+    assert!(!imported.dedup_marker_trusted);
+
+    let request = ScanRequest {
+        metadata_aggr_hint: true,
+        ..Default::default()
+    };
+    assert_eq!(plain_rows(&engine, region_id, request.clone()).await, 6);
+    // The first two files form a group spanning a..e and 0..10s. The exact
+    // file at 4s joins that group and extends it to include the import at 6s.
+    // Keep both row groups of the import together after removing the exact file.
+    assert_eq!(split_rows(&engine, region_id, request).await, Some((2, 4)));
+    engine.stop().await.unwrap();
+}
+
+/// Publishes a rewritten SST through the external import path. The selected
+/// rows preserve the source file's time and primary-key bounds.
+async fn replace_sst_rows(
+    engine: &MitoEngine,
+    file: &FileHandle,
+    row_indices: Vec<u32>,
+    marked: bool,
+    max_row_group_rows: Option<usize>,
+) -> RegionFileId {
+    use bytes::Bytes;
+    use datatypes::arrow::array::UInt32Array;
+    use datatypes::arrow::compute::take_record_batch;
+    use parquet::arrow::ArrowWriter;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use parquet::file::properties::WriterProperties;
+    use store_api::storage::FileId;
+
+    use crate::manifest::action::RegionEdit;
+    use crate::sst::file::FileMeta;
+    use crate::sst::parquet::PARQUET_METADATA_KEY;
+    use crate::sst::parquet::metadata::DEDUPED_SST_KEY;
+
+    let region_id = file.region_id();
+    let region = engine.get_region(region_id).unwrap();
+    let table_dir = region.access_layer.table_dir();
+    let path_type = region.access_layer.path_type();
+    let store = region.access_layer.object_store();
+    let bytes = store
+        .read(&file.file_path(table_dir, path_type))
+        .await
+        .unwrap()
+        .to_bytes();
+    let reader = ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
+    let entries = reader
+        .metadata()
+        .file_metadata()
+        .key_value_metadata()
+        .unwrap();
+    assert!(entries.iter().any(|entry| entry.key == DEDUPED_SST_KEY));
+    let entries = entries
+        .iter()
+        .filter(|entry| {
+            entry.key == PARQUET_METADATA_KEY || (marked && entry.key == DEDUPED_SST_KEY)
+        })
+        .cloned()
+        .collect();
+    let batch = reader.build().unwrap().next().unwrap().unwrap();
+    let batch = take_record_batch(&batch, &UInt32Array::from(row_indices)).unwrap();
+    let mut replacement_bytes = Vec::new();
+    let props = WriterProperties::builder()
+        .set_key_value_metadata(Some(entries))
+        .set_max_row_group_row_count(max_row_group_rows)
+        .build();
+    let mut writer =
+        ArrowWriter::try_new(&mut replacement_bytes, batch.schema(), Some(props)).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let replacement_bytes = Bytes::from(replacement_bytes);
+    let num_row_groups = ParquetRecordBatchReaderBuilder::try_new(replacement_bytes.clone())
+        .unwrap()
+        .metadata()
+        .num_row_groups();
+    let replacement = FileMeta {
+        file_id: FileId::random(),
+        file_size: replacement_bytes.len() as u64,
+        num_rows: batch.num_rows() as u64,
+        num_row_groups: num_row_groups as u64,
+        dedup_marker_trusted: true,
+        ..file.meta_ref().clone()
+    };
+    let replacement_id = RegionFileId::new(region_id, replacement.file_id);
+    store
+        .write(
+            &replacement.file_path(table_dir, path_type),
+            replacement_bytes,
+        )
+        .await
+        .unwrap();
+    engine
+        .edit_region(
+            region_id,
+            RegionEdit {
+                files_to_add: vec![replacement],
+                files_to_remove: vec![file.meta_ref().clone()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    replacement_id
+}
+
+#[rstest::rstest]
+#[case::after_flush(false)]
+#[case::before_flush_notification(true)]
+#[tokio::test]
+async fn test_metadata_aggr_external_reimport_revokes_trust_on_indexed_sst(
+    #[case] delay_flush_notification: bool,
+) {
+    use common_base::Plugins;
+    use store_api::ManifestVersion;
+    use tokio::sync::Notify;
+
+    use crate::engine::region_hook::{RegionHook, RegionHookRef};
+    use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
+
+    #[derive(Debug, Default)]
+    struct PauseFlushPublication {
+        committed: Notify,
+        resume: Notify,
+    }
+
+    #[async_trait]
+    impl RegionHook for PauseFlushPublication {
+        async fn on_manifest_updated(
+            &self,
+            _region_id: RegionId,
+            actions: &RegionMetaActionList,
+            _version: ManifestVersion,
+        ) {
+            if actions.actions.iter().any(|action| {
+                matches!(action, RegionMetaAction::Edit(edit) if edit.flushed_entry_id.is_some())
+            }) {
+                self.committed.notify_one();
+                self.resume.notified().await;
+            }
+        }
+    }
+
+    let mut env = TestEnv::new().await;
+    let plugins = Plugins::new();
+    let hook = Arc::new(PauseFlushPublication::default());
+    if delay_flush_notification {
+        plugins.insert(hook.clone() as RegionHookRef);
+    }
+    let engine = env
+        .create_engine_with_plugins(
+            MitoConfig {
+                experimental_metadata_aggr: true,
+                schedule_compaction_after_edit: false,
+                ..Default::default()
+            },
+            plugins,
+        )
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let create = CreateRequestBuilder::new().build_with_index();
+    let schema = test_util::rows_schema(&create);
+    let table_dir = create.table_dir.clone();
+    let options = create.options.clone();
+    engine
+        .handle_request(region_id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    test_util::put_rows(
+        &engine,
+        region_id,
+        api::v1::Rows {
+            schema,
+            rows: test_util::build_rows_for_key("a", 0, 3, 0),
+        },
+    )
+    .await;
+    let pending_flush = if delay_flush_notification {
+        let engine = engine.clone();
+        let task =
+            tokio::spawn(async move { test_util::flush_region(&engine, region_id, None).await });
+        tokio::time::timeout(Duration::from_secs(10), hook.committed.notified())
+            .await
+            .unwrap();
+        Some(task)
+    } else {
+        test_util::flush_region(&engine, region_id, None).await;
+        None
+    };
+
+    let region = engine.get_region(region_id).unwrap();
+    let manifest = region.manifest_ctx.manifest().await;
+    let file = manifest.files.values().next().unwrap().as_ref().clone();
+    assert!(file.dedup_marker_trusted && file.exists_index());
+    let request = ScanRequest {
+        metadata_aggr_hint: true,
+        ..Default::default()
+    };
+    if pending_flush.is_none() {
+        let scan = engine
+            .handle_query(region_id, request.clone())
+            .await
+            .unwrap();
+        assert_eq!(scan.properties().exact_num_rows(), Some(3));
+    }
+
+    let imported = engine
+        .edit_region(
+            region_id,
+            RegionEdit {
+                files_to_add: vec![file.clone()],
+                ..Default::default()
+            },
+        )
+        .await;
+    if let Some(task) = pending_flush {
+        hook.resume.notify_one();
+        task.await.unwrap();
+    }
+    imported.unwrap();
+    for reopened in [false, true] {
+        if reopened {
+            test_util::reopen_region(&engine, region_id, table_dir.clone(), true, options.clone())
+                .await;
+        }
+        let region = engine.get_region(region_id).unwrap();
+        let manifest = region.manifest_ctx.manifest().await;
+        let version = region.version();
+        let handle = &version.ssts.levels()[0].files[&file.file_id];
+        assert!(!manifest.files[&file.file_id].dedup_marker_trusted);
+        assert!(!handle.dedup_marker_trusted());
+        assert_eq!(handle.index_id(), file.index_id());
+        let scan = engine
+            .handle_query(region_id, request.clone())
+            .await
+            .unwrap();
+        assert_eq!(scan.properties().exact_num_rows(), None);
+        let rows = common_recordbatch::RecordBatches::try_collect(
+            engine
+                .scan_to_stream(region_id, request.clone())
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows.iter().map(|batch| batch.num_rows()).sum::<usize>(), 3);
+    }
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_metadata_aggr_falls_back_after_legacy_checkpoint_rewrite() {
+    use std::collections::HashMap;
+    use std::num::NonZeroU64;
+
+    use serde::{Deserialize, Serialize};
+    use store_api::storage::FileId;
+
+    use crate::manifest::action::RegionCheckpoint;
+    use crate::sst::file::{ColumnIndexMetadata, FileFormat, FileTimeRange, IndexTypes};
+
+    // Freeze the old file schema so re-encoding drops fields an old binary
+    // would ignore, even if the current deserializer understands them.
+    #[derive(Deserialize, Serialize)]
+    struct LegacyFileMeta {
+        region_id: RegionId,
+        file_id: FileId,
+        time_range: FileTimeRange,
+        level: u8,
+        file_size: u64,
+        max_row_group_uncompressed_size: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        max_row_group_decoded_size: Option<u64>,
+        available_indexes: IndexTypes,
+        indexes: Vec<ColumnIndexMetadata>,
+        index_file_size: u64,
+        index_version: u64,
+        num_rows: u64,
+        num_row_groups: u64,
+        sequence: Option<NonZeroU64>,
+        partition_expr: Option<String>,
+        num_series: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        primary_key_min: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        primary_key_max: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        preserve_row_sequence: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        format: Option<FileFormat>,
+    }
+
+    #[derive(Deserialize, Serialize)]
+    struct LegacyManifest {
+        files: HashMap<FileId, LegacyFileMeta>,
+        #[serde(flatten)]
+        other_fields: serde_json::Map<String, serde_json::Value>,
+    }
+
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            experimental_metadata_aggr: true,
+            manifest_checkpoint_distance: 0,
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let create = CreateRequestBuilder::new().build();
+    let schema = test_util::rows_schema(&create);
+    let table_dir = create.table_dir.clone();
+    let options = create.options.clone();
+    engine
+        .handle_request(region_id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    put_and_flush(&engine, region_id, &schema, 0..3).await;
+
+    let request = ScanRequest {
+        filters: vec![col("ts").lt(lit(ScalarValue::TimestampMillisecond(Some(5000), None)))],
+        metadata_aggr_hint: true,
+        ..Default::default()
+    };
+    {
+        let scan = engine
+            .handle_query(region_id, request.clone())
+            .await
+            .unwrap();
+        assert_eq!(scan.properties().exact_num_rows(), Some(3));
+    }
+
+    let (version, mut file) = {
+        let region = engine.get_region(region_id).unwrap();
+        let manager = region.manifest_ctx.manifest_manager.read().await;
+        let manifest = manager.manifest();
+        let version = manifest.manifest_version;
+        assert_eq!(manifest.files.len(), 1);
+        let file = manifest.files.values().next().unwrap().as_ref().clone();
+        assert!(file.dedup_marker_trusted);
+        let legacy: LegacyManifest =
+            serde_json::from_value(serde_json::to_value(manifest.as_ref()).unwrap()).unwrap();
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "last_version": version,
+            "compacted_actions": version + 1,
+            "checkpoint": legacy,
+        }))
+        .unwrap();
+
+        let mut store = manager.store();
+        store.save_checkpoint(version, &bytes).await.unwrap();
+        let (loaded_version, loaded_bytes) = store.load_last_checkpoint().await.unwrap().unwrap();
+        assert_eq!(loaded_version, version);
+        assert_eq!(
+            RegionCheckpoint::decode(&loaded_bytes)
+                .unwrap()
+                .last_version,
+            version
+        );
+        assert!(
+            !std::str::from_utf8(&loaded_bytes)
+                .unwrap()
+                .contains("\"dedup_marker_trusted\"")
+        );
+        (version, file)
+    };
+
+    test_util::reopen_region(&engine, region_id, table_dir, true, options).await;
+    let region = engine.get_region(region_id).unwrap();
+    let recovered = region.manifest_ctx.manifest().await;
+    assert_eq!(recovered.manifest_version, version);
+    file.dedup_marker_trusted = false;
+    assert_eq!(recovered.files[&file.file_id].as_ref(), &file);
+
+    let scan = engine
+        .handle_query(region_id, request.clone())
+        .await
+        .unwrap();
+    assert_eq!(scan.properties().exact_num_rows(), None);
+    for request in [request, ScanRequest::default()] {
+        let rows = common_recordbatch::RecordBatches::try_collect(
+            engine.scan_to_stream(region_id, request).await.unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows.iter().map(|batch| batch.num_rows()).sum::<usize>(), 3);
+    }
+    engine.stop().await.unwrap();
+}
+
+#[rstest::rstest]
+#[case::non_append_key_filter(false, false, "b", 1)]
+#[case::append_time_filter(true, false, "a", 2)]
+#[case::key_overlap(false, true, "b", 1)]
+#[case::time_overlap(false, true, "a", 3)]
+#[tokio::test]
+async fn test_metadata_aggr_replacement_with_stale_bounds_falls_back(
+    #[case] append: bool,
+    #[case] keep_second_file: bool,
+    #[case] replacement_key: &str,
+    #[case] replacement_second: usize,
+) {
+    use store_api::region_request::RegionOpenRequest;
+
+    use crate::manifest::action::RegionEdit;
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let observed = reads.clone();
+    let layer = MockLayerBuilder::default()
+        .reader_factory(Arc::new(move |path, _, inner| {
+            if path.ends_with(".parquet") {
+                observed.fetch_add(1, Ordering::Relaxed);
+            }
+            inner
+        }))
+        .build()
+        .unwrap();
+    let mut env = TestEnv::new().await.with_mock_layer(layer);
+    let config = MitoConfig {
+        experimental_metadata_aggr: true,
+        // Isolate query I/O from the background preloader on region open.
+        preload_index_cache: false,
+        schedule_compaction_after_edit: false,
+        ..Default::default()
+    };
+    let engine = env.create_engine(config.clone()).await;
+    let region_id = RegionId::new(1, 1);
+    let create = CreateRequestBuilder::new()
+        .insert_option("append_mode", if append { "true" } else { "false" })
+        .build();
+    let table_dir = create.table_dir.clone();
+    let path_type = create.path_type;
+    let schema = test_util::rows_schema(&create);
+    engine
+        .handle_request(region_id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    let region = engine.get_region(region_id).unwrap();
+    let store = region.access_layer.object_store().clone();
+
+    let changed_time = replacement_second != 1;
+    // In the time-overlap case the old file straddles the lower query bound,
+    // so the ordinary scan cannot prune it using its manifest.
+    let rows_per_file = if keep_second_file && changed_time {
+        2
+    } else {
+        1
+    };
+    let put = |key, second| api::v1::Rows {
+        schema: schema.clone(),
+        rows: test_util::build_rows_for_key(key, second, second + rows_per_file, 0),
+    };
+    test_util::put_rows(&engine, region_id, put("a", 1)).await;
+    test_util::flush_region(&engine, region_id, None).await;
+    let old_file = region.version().ssts.levels()[0]
+        .files
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    let ts = || lit(ScalarValue::TimestampMillisecond(Some(1500), None));
+    let filters = if keep_second_file {
+        vec![]
+    } else if changed_time {
+        vec![col("ts").lt_eq(ts())]
+    } else {
+        vec![col("tag_0").eq(lit("a"))]
+    };
+    let request = ScanRequest {
+        filters,
+        metadata_aggr_hint: true,
+        ..Default::default()
+    };
+    let lower_bound_request = ScanRequest {
+        filters: vec![col("ts").gt_eq(ts())],
+        ..request.clone()
+    };
+    if !keep_second_file {
+        let scan = engine
+            .handle_query(region_id, request.clone())
+            .await
+            .unwrap();
+        assert_eq!(scan.properties().exact_num_rows(), Some(1));
+        if changed_time {
+            let scan = engine
+                .handle_query(region_id, lower_bound_request.clone())
+                .await
+                .unwrap();
+            assert_eq!(scan.properties().exact_num_rows(), Some(0));
+        }
+    }
+
+    test_util::put_rows(&engine, region_id, put(replacement_key, replacement_second)).await;
+    test_util::flush_region(&engine, region_id, None).await;
+    let second_file = region.version().ssts.levels()[0]
+        .files
+        .values()
+        .find(|file| file.file_id() != old_file.file_id())
+        .unwrap()
+        .clone();
+    let residual_request = (keep_second_file && changed_time).then(|| lower_bound_request.clone());
+    if keep_second_file {
+        let scan = engine
+            .handle_query(region_id, request.clone())
+            .await
+            .unwrap();
+        assert_eq!(scan.properties().exact_num_rows(), Some(2 * rows_per_file));
+        if let Some(residual_request) = &residual_request {
+            let mut scanner = engine
+                .handle_query(region_id, residual_request.clone())
+                .await
+                .unwrap();
+            let split = scanner
+                .take_statistics_split()
+                .expect("disjoint SST bounds");
+            assert_eq!(split.exact_rows, rows_per_file);
+        }
+    }
+
+    let bytes = store
+        .read(&second_file.file_path(&table_dir, path_type))
+        .await
+        .unwrap();
+    let replacement = crate::sst::file::FileMeta {
+        file_size: bytes.len() as u64,
+        ..old_file.meta_ref().clone()
+    };
+    // Reproduce an older sst-replace edit that kept its file ID and manifest bounds.
+    store
+        .write(&replacement.file_path(&table_dir, path_type), bytes)
+        .await
+        .unwrap();
+    engine
+        .edit_region(
+            region_id,
+            RegionEdit {
+                files_to_add: vec![replacement],
+                files_to_remove: if keep_second_file {
+                    vec![]
+                } else {
+                    vec![second_file.meta_ref().clone()]
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let engine = env.reopen_engine(engine, config).await;
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Open(RegionOpenRequest {
+                engine: String::new(),
+                table_dir,
+                path_type,
+                options: Default::default(),
+                skip_wal_replay: false,
+                checkpoint: None,
+                requirements: Default::default(),
+            }),
+        )
+        .await
+        .unwrap();
+    if !keep_second_file && changed_time {
+        // Time pruning uses the manifest just as the ordinary scan does, even
+        // if an older offline replacement left stale bounds there.
+        reads.store(0, Ordering::Relaxed);
+        let scan = engine
+            .handle_query(region_id, lower_bound_request)
+            .await
+            .unwrap();
+        assert_eq!(scan.properties().exact_num_rows(), Some(0));
+        assert_eq!(reads.load(Ordering::Relaxed), 0);
+    }
+    if let Some(residual_request) = &residual_request {
+        // A cold residual footer leaves the ordinary scan in place. Even the
+        // other file's footer is unnecessary once the proof cannot succeed.
+        assert!(
+            engine
+                .cache_manager()
+                .get_parquet_meta_data_from_mem_cache(old_file.file_id())
+                .await
+                .is_none()
+        );
+        reads.store(0, Ordering::Relaxed);
+        let mut scanner = engine
+            .handle_query(region_id, residual_request.clone())
+            .await
+            .unwrap();
+        assert_eq!(scanner.properties().exact_num_rows(), None);
+        assert!(scanner.take_statistics_split().is_none());
+        assert_eq!(reads.load(Ordering::Relaxed), 0);
+    }
+    let mut scan = engine
+        .handle_query(region_id, request.clone())
+        .await
+        .unwrap();
+    assert_eq!(scan.properties().exact_num_rows(), None);
+    assert!(scan.take_statistics_split().is_none());
+    if let Some(residual_request) = residual_request {
+        let cache = engine.cache_manager();
+        assert_eq!(reads.load(Ordering::Relaxed), 0);
+        assert!(
+            cache
+                .get_parquet_meta_data_from_mem_cache(old_file.file_id())
+                .await
+                .is_none()
+        );
+        // Preparing either query leaves the untrusted replacement cold. Read
+        // it through a plain scan before checking the stale cached bounds.
+        plain_rows(&engine, region_id, residual_request.clone()).await;
+        assert!(
+            cache
+                .get_parquet_meta_data_from_mem_cache(old_file.file_id())
+                .await
+                .is_some()
+        );
+        let mut scanner = engine
+            .handle_query(region_id, residual_request)
+            .await
+            .unwrap();
+        assert_eq!(scanner.properties().exact_num_rows(), None);
+        assert!(scanner.take_statistics_split().is_none());
+    }
+    if !keep_second_file {
+        // Execute the same scanner whose statistics were inspected above.
+        let plan = Arc::new(RegionScanExec::new(scan, request, None).unwrap());
+        let ctx = SessionContext::new();
+        ctx.register_table("t", Arc::new(CountTable { plan }))
+            .unwrap();
+        let df = ctx.sql("SELECT count(*) FROM t").await.unwrap();
+        let batches = df.collect().await.unwrap();
+        assert_eq!(
+            ScalarValue::try_from_array(batches[0].column(0), 0).unwrap(),
+            ScalarValue::Int64(Some(0))
+        );
+    }
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_metadata_aggr_cold_residual_footer_falls_back_without_reads() {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let observed = reads.clone();
+    let layer = MockLayerBuilder::default()
+        .reader_factory(Arc::new(move |path, _, inner| {
+            if path.ends_with(".parquet") {
+                observed.fetch_add(1, Ordering::Relaxed);
+            }
+            inner
+        }))
+        .build()
+        .unwrap();
+    let mut env = TestEnv::new().await.with_mock_layer(layer);
+    let engine = env
+        .create_engine(MitoConfig {
+            experimental_metadata_aggr: true,
+            enable_write_cache: false,
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let residual_file = flush_disjoint_ssts(&engine, region_id).await;
+    let request = partial_time_request();
+    assert_eq!(
+        split_rows(&engine, region_id, request.clone()).await,
+        Some((3, 1))
+    );
+
+    let cache = engine.cache_manager();
+    cache.remove_parquet_meta_data(residual_file).await;
+    assert!(
+        cache
+            .get_parquet_meta_data_from_mem_cache(residual_file)
+            .await
+            .is_none()
+    );
+    reads.store(0, Ordering::Relaxed);
+    let mut scanner = engine
+        .handle_query(region_id, request.clone())
+        .await
+        .unwrap();
+    assert!(scanner.take_statistics_split().is_none());
+    assert_eq!(scanner.properties().exact_num_rows(), None);
+    assert_eq!(reads.load(Ordering::Relaxed), 0);
+
+    let plan = Arc::new(RegionScanExec::new(scanner, request, None).unwrap());
+    assert_eq!(count_rows(plan).await, 4);
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_metadata_aggr_discards_split_after_dynamic_filter() {
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            experimental_metadata_aggr: true,
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    flush_disjoint_ssts(&engine, region_id).await;
+    let request = partial_time_request();
+    assert_eq!(
+        split_rows(&engine, region_id, request.clone()).await,
+        Some((3, 1))
+    );
+
+    let mut scanner = engine
+        .handle_query(region_id, request.clone())
+        .await
+        .unwrap();
+    assert_eq!(scanner.name(), "SeqScan");
+    let time = physical_col("ts", scanner.schema().arrow_schema()).unwrap();
+    let predicate = Arc::new(BinaryExpr::new(
+        time.clone(),
+        Operator::GtEq,
+        physical_lit(ScalarValue::TimestampMillisecond(Some(15_000), None)),
+    ));
+    let filter = Arc::new(DynamicFilterPhysicalExpr::new(vec![time], predicate));
+    assert_eq!(
+        scanner.add_dyn_filter_to_predicate(vec![filter.clone()]),
+        vec![true]
+    );
+    assert!(scanner.take_statistics_split().is_none());
+
+    let scan = Arc::new(RegionScanExec::new(scanner, request, None).unwrap());
+    let plan = Arc::new(FilterExec::try_new(filter, scan).unwrap());
+    assert_eq!(count_rows(plan).await, 2);
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_metadata_aggr_discards_split_after_range_subset() {
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            experimental_metadata_aggr: true,
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    flush_disjoint_ssts(&engine, region_id).await;
+    let request = partial_time_request();
+
+    let mut reordered = engine
+        .handle_query(region_id, request.clone())
+        .await
+        .unwrap();
+    let mut ranges = reordered.properties().partitions[0].clone();
+    assert_eq!(ranges.len(), 2);
+    ranges.reverse();
+    let residual_range = *ranges.iter().min_by_key(|range| range.start).unwrap();
+    reordered
+        .prepare(PrepareRequest::default().with_ranges(vec![ranges]))
+        .unwrap();
+    let split = reordered
+        .take_statistics_split()
+        .expect("the full range set is preserved");
+    assert_eq!(split.exact_rows, 3);
+    assert_eq!(scanned_rows(split.residual, request.clone()).await, 1);
+
+    let mut scanner = engine
+        .handle_query(region_id, request.clone())
+        .await
+        .unwrap();
+    assert_eq!(scanner.name(), "SeqScan");
+    scanner
+        .prepare(PrepareRequest::default().with_ranges(vec![vec![residual_range]]))
+        .unwrap();
+    assert!(scanner.take_statistics_split().is_none());
+    assert_eq!(scanned_rows(scanner, request).await, 1);
+    engine.stop().await.unwrap();
+}
+
+/// Flushes two disjoint, trusted SSTs and returns the ID of the earlier one.
+async fn flush_disjoint_ssts(engine: &MitoEngine, region_id: RegionId) -> RegionFileId {
+    let create = CreateRequestBuilder::new()
+        .insert_option("append_mode", "false")
+        .insert_option("memtable.type", "time_series")
+        .insert_option("compaction.type", "twcs")
+        .insert_option("compaction.twcs.time_window", "1h")
+        .build();
+    let schema = test_util::rows_schema(&create);
+    engine
+        .handle_request(region_id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    for seconds in [&[10, 15, 20][..], &[0, 8][..]] {
+        let rows = seconds
+            .iter()
+            .flat_map(|&second| test_util::build_rows_for_key("a", second, second + 1, 0))
+            .collect();
+        put_and_flush_rows(
+            engine,
+            region_id,
+            api::v1::Rows {
+                schema: schema.clone(),
+                rows,
+            },
+        )
+        .await;
+    }
+
+    let region = engine.get_region(region_id).unwrap();
+    let manifest = region.manifest_ctx.manifest().await;
+    assert_eq!(manifest.files.len(), 2);
+    assert!(
+        manifest
+            .files
+            .values()
+            .all(|file| file.dedup_marker_trusted)
+    );
+    let cache = engine.cache_manager();
+    // Wait for both asynchronous flush prewarms before a query can load the
+    // same footer, or an eviction can race a late insertion.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for file in manifest.files.values() {
+            let id = RegionFileId::new(region_id, file.file_id);
+            while cache
+                .get_parquet_meta_data_from_mem_cache(id)
+                .await
+                .is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    })
+    .await
+    .expect("flush metadata prewarming did not complete");
+
+    let residual = manifest
+        .files
+        .values()
+        .min_by_key(|file| file.time_range.0)
+        .unwrap();
+    RegionFileId::new(region_id, residual.file_id)
+}
+
+fn partial_time_request() -> ScanRequest {
+    ScanRequest {
+        filters: vec![col("ts").gt_eq(lit(ScalarValue::TimestampMillisecond(Some(5_000), None)))],
+        metadata_aggr_hint: true,
+        ..Default::default()
+    }
+}
+
+async fn count_rows(plan: Arc<dyn ExecutionPlan>) -> i64 {
+    let ctx = SessionContext::new();
+    ctx.register_table("t", Arc::new(CountTable { plan }))
+        .unwrap();
+    let batches = ctx
+        .sql("SELECT count(*) FROM t")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let ScalarValue::Int64(Some(rows)) =
+        ScalarValue::try_from_array(batches[0].column(0), 0).unwrap()
+    else {
+        panic!("expected a non-null Int64 COUNT result");
+    };
+    rows
+}
+
+#[tokio::test]
+async fn test_metadata_aggr_time_pruning_skips_cold_footers() {
+    let reads = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observed = reads.clone();
+    let layer = MockLayerBuilder::default()
+        .reader_factory(Arc::new(move |path, _, inner| {
+            if path.ends_with(".parquet") {
+                observed.lock().unwrap().push(path.to_owned());
+            }
+            inner
+        }))
+        .build()
+        .unwrap();
+    let mut env = TestEnv::new().await.with_mock_layer(layer);
+    let config = MitoConfig {
+        experimental_metadata_aggr: true,
+        enable_write_cache: false,
+        preload_index_cache: false,
+        schedule_compaction_after_edit: false,
+        ..Default::default()
+    };
+    let engine = env.create_engine(config.clone()).await;
+    let region_id = RegionId::new(1, 1);
+    let create = CreateRequestBuilder::new().build();
+    let table_dir = create.table_dir.clone();
+    let options = create.options.clone();
+    let schema = test_util::rows_schema(&create);
+    engine
+        .handle_request(region_id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    put_and_flush(&engine, region_id, &schema, 0..3).await;
+    put_and_flush(&engine, region_id, &schema, 10..13).await;
+    let inside = engine
+        .get_region(region_id)
+        .unwrap()
+        .version()
+        .ssts
+        .levels()[0]
+        .files
+        .values()
+        .max_by_key(|file| file.time_range().0)
+        .unwrap()
+        .file_id();
+
+    let engine = env.reopen_engine(engine, config).await;
+    test_util::reopen_region(&engine, region_id, table_dir, false, options).await;
+    reads.lock().unwrap().clear();
+    let request = ScanRequest {
+        filters: vec![col("ts").gt_eq(lit(ScalarValue::TimestampMillisecond(Some(10_000), None)))],
+        metadata_aggr_hint: true,
+        ..Default::default()
+    };
+    let scanner = engine.handle_query(region_id, request).await.unwrap();
+    assert_eq!(scanner.properties().exact_num_rows(), Some(3));
+    let reads = reads.lock().unwrap().clone();
+    assert!(!reads.is_empty(), "the in-range footer starts cold");
+    assert!(
+        reads
+            .iter()
+            .all(|path| path.ends_with(&format!("{}.parquet", inside.file_id()))),
+        "{reads:?}"
+    );
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_metadata_aggr_statistics_follow_row_visibility() {
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            experimental_metadata_aggr: true,
+            ..Default::default()
+        })
+        .await;
+    for append in [false, true] {
+        let region_id = RegionId::new(1, if append { 2 } else { 1 });
+        let create = CreateRequestBuilder::new()
+            .insert_option("append_mode", if append { "true" } else { "false" })
+            .build();
+        let schema = test_util::rows_schema(&create);
+        engine
+            .handle_request(region_id, RegionRequest::Create(create))
+            .await
+            .unwrap();
+        put_and_flush(&engine, region_id, &schema, 0..3).await;
+
+        let request = ScanRequest {
+            metadata_aggr_hint: true,
+            ..Default::default()
+        };
+        let scan = engine
+            .handle_query(region_id, request.clone())
+            .await
+            .unwrap();
+        if append {
+            assert_eq!(scan.properties().exact_num_rows(), None);
+        }
+        let plan = RegionScanExec::new(scan, request.clone(), None).unwrap();
+        let row_count = |plan: &RegionScanExec| {
+            StatisticsContext::new()
+                .compute(plan, &StatisticsArgs::new())
+                .unwrap()
+                .num_rows
+        };
+        assert_eq!(row_count(&plan), Precision::Exact(3));
+        let filter = Arc::new(DynamicFilterPhysicalExpr::new(vec![], physical_lit(false)));
+        assert_eq!(plan.add_dyn_filters_to_predicate(vec![filter]), vec![true]);
+        assert_eq!(row_count(&plan), Precision::Absent);
+
+        let fence = engine
+            .get_region(region_id)
+            .unwrap()
+            .version()
+            .flushed_sequence;
+        test_util::put_rows(
+            &engine,
+            region_id,
+            api::v1::Rows {
+                schema: schema.clone(),
+                rows: test_util::build_rows_for_key("a", 3, 4, 0),
+            },
+        )
+        .await;
+        for request in [
+            ScanRequest {
+                memtable_max_sequence: Some(fence),
+                ..request.clone()
+            },
+            ScanRequest {
+                snapshot_on_scan: true,
+                ..request.clone()
+            },
+            ScanRequest {
+                series_row_selector: Some(TimeSeriesRowSelector::LastRow { after_merge: true }),
+                ..request.clone()
+            },
+            ScanRequest {
+                limit: Some(1),
+                ..request.clone()
+            },
+        ] {
+            let scan = engine
+                .handle_query(region_id, request.clone())
+                .await
+                .unwrap();
+            let plan = RegionScanExec::new(scan, request, None).unwrap();
+            assert_eq!(row_count(&plan), Precision::Absent);
+        }
+    }
+    engine.stop().await.unwrap();
+}
+
+/// A strict lower bound past the largest timestamp matches no row. The count
+/// must agree with a plain scan rather than cover the file.
+#[tokio::test]
+async fn test_metadata_aggr_strict_bound_past_max() {
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            experimental_metadata_aggr: true,
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let create = CreateRequestBuilder::new().build();
+    let schema = test_util::rows_schema(&create);
+    engine
+        .handle_request(region_id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    test_util::put_rows(
+        &engine,
+        region_id,
+        api::v1::Rows {
+            schema,
+            rows: test_util::build_rows_for_key("a", 0, 5, 0),
+        },
+    )
+    .await;
+    test_util::flush_region(&engine, region_id, None).await;
+
+    let max = || lit(ScalarValue::TimestampMillisecond(Some(i64::MAX), None));
+    for filter in [col("ts").gt(max()), max().lt(col("ts"))] {
+        let filters = vec![filter];
+        let scanner = engine
+            .handle_query(
+                region_id,
+                ScanRequest {
+                    filters: filters.clone(),
+                    metadata_aggr_hint: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let rows = common_recordbatch::RecordBatches::try_collect(
+            engine
+                .scan_to_stream(
+                    region_id,
+                    ScanRequest {
+                        filters: filters.clone(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let scanned = rows.iter().map(|batch| batch.num_rows()).sum::<usize>();
+        assert_eq!(scanned, 0, "{filters:?}");
+        assert_eq!(
+            scanner.properties().exact_num_rows(),
+            Some(scanned),
+            "{filters:?}"
+        );
+    }
+    engine.stop().await.unwrap();
+}
+
+/// Rows a scanner yields.
+async fn scanned_rows(scanner: RegionScannerRef, request: ScanRequest) -> usize {
+    let plan = Arc::new(RegionScanExec::new(scanner, request, None).unwrap());
+    datafusion::physical_plan::collect(plan, SessionContext::new().task_ctx())
+        .await
+        .unwrap()
+        .iter()
+        .map(|batch| batch.num_rows())
+        .sum()
+}
+
+/// Rows a plain scan of the region yields for `request`.
+async fn plain_rows(engine: &MitoEngine, region_id: RegionId, request: ScanRequest) -> usize {
+    let request = ScanRequest {
+        metadata_aggr_hint: false,
+        ..request
+    };
+    let scanner = engine
+        .handle_query(region_id, request.clone())
+        .await
+        .unwrap();
+    scanned_rows(scanner, request).await
+}
+
+/// The rows a hinted scan counts from metadata and the rows its residual scan
+/// yields, or `None` if it does not split.
+async fn split_rows(
+    engine: &MitoEngine,
+    region_id: RegionId,
+    request: ScanRequest,
+) -> Option<(usize, usize)> {
+    let mut scanner = engine
+        .handle_query(region_id, request.clone())
+        .await
+        .unwrap();
+    let split = scanner.take_statistics_split()?;
+    Some((
+        split.exact_rows,
+        scanned_rows(split.residual, request).await,
+    ))
+}
+
+/// Metadata rows and residual rows of the hinted scans of
+/// [`test_metadata_aggr_fourteen_day_workload`], in its order.
+struct FourteenDaySplits {
+    whole: Option<(usize, usize)>,
+    from_day_7: Option<(usize, usize)>,
+    days_5_to_10: Option<(usize, usize)>,
+    after_put: Option<(usize, usize)>,
+    after_delete: Option<(usize, usize)>,
+}
+
+/// Days 0..7 are compacted into one file, days 7..13 are separate flushes,
+/// and day 13 is still in the memtable. The memtable partition follows the
+/// 7-day compaction window, `[7d, 14d)`.
+///
+/// - A time-series memtable range is bounded by that partition, so it keeps
+///   the files of days 7..13 residual. Only the compacted file is counted
+///   from metadata.
+/// - A bulk memtable range is bounded by the part it captured, day 13, so
+///   every file is counted from metadata.
+#[rstest::rstest]
+#[case::time_series("primary_key", "time_series", FourteenDaySplits {
+    whole: Some((7_000, 7_000)),
+    from_day_7: None,
+    // The memtable lies outside the query range, so it is not captured and
+    // bounds nothing; the compacted file is only partly covered.
+    days_5_to_10: Some((3_000, 2_000)),
+    // The put creates partition `[14d, 21d)`, the delete `[0, 7d)`.
+    after_put: Some((7_000, 7_001)),
+    after_delete: None,
+})]
+#[case::bulk("flat", "bulk", FourteenDaySplits {
+    whole: Some((13_000, 1_000)),
+    from_day_7: Some((6_000, 1_000)),
+    days_5_to_10: Some((3_000, 2_000)),
+    after_put: Some((13_000, 1_001)),
+    // The deletion's part overlaps the compacted file only.
+    after_delete: Some((6_000, 8_000)),
+})]
+#[tokio::test]
+async fn test_metadata_aggr_fourteen_day_workload(
+    #[case] sst_format: &str,
+    #[case] memtable: &str,
+    #[case] splits: FourteenDaySplits,
+) {
+    use api::v1::value::ValueData;
+    use store_api::region_request::RegionFlushRequest;
+
+    const DAY_SECONDS: usize = 86_400;
+    let reads = Arc::new(Mutex::new(Vec::<String>::new()));
+    let observed = reads.clone();
+    let layer = MockLayerBuilder::default()
+        .reader_factory(Arc::new(move |path, _, inner| {
+            if path.ends_with(".parquet") {
+                observed.lock().unwrap().push(path.to_string());
+            }
+            inner
+        }))
+        .build()
+        .unwrap();
+    let mut env = TestEnv::new().await.with_mock_layer(layer);
+    let engine = env
+        .create_engine(MitoConfig {
+            experimental_metadata_aggr: true,
+            min_compaction_interval: Duration::from_secs(3600),
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(2, 1);
+    let create = CreateRequestBuilder::new()
+        .insert_option("compaction.type", "twcs")
+        .insert_option("compaction.twcs.time_window", "7d")
+        .insert_option("compaction.twcs.trigger_file_num", "2")
+        .insert_option("sst_format", sst_format)
+        .insert_option("memtable.type", memtable)
+        .build();
+    let schema = test_util::rows_schema(&create);
+    engine
+        .handle_request(region_id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    let day_rows = |day: usize| {
+        let mut rows = test_util::build_rows_for_key("a", 0, 1000, 0);
+        for (minute, row) in rows.iter_mut().enumerate() {
+            row.values[2].value_data = Some(ValueData::TimestampMillisecondValue(
+                ((day * DAY_SECONDS + minute * 60) * 1000) as i64,
+            ));
+        }
+        api::v1::Rows {
+            schema: schema.clone(),
+            rows,
+        }
+    };
+    for day in 0..14 {
+        test_util::put_rows(&engine, region_id, day_rows(day)).await;
+        if day < 13 {
+            engine
+                .handle_request(
+                    region_id,
+                    RegionRequest::Flush(RegionFlushRequest::default()),
+                )
+                .await
+                .unwrap();
+        }
+        if day == 6 {
+            compact(&engine, region_id).await;
+        }
+    }
+
+    // Ordinary scans are never split, even with the option enabled. Execute
+    // the scan once to warm the footers before checking the split's I/O.
+    let ordinary = ScanRequest::default();
+    let mut scanner = engine
+        .handle_query(region_id, ordinary.clone())
+        .await
+        .unwrap();
+    assert!(scanner.take_statistics_split().is_none());
+    assert_eq!(scanned_rows(scanner, ordinary).await, 14_000);
+
+    // The residual scanner keeps the properties the metric engine sets after
+    // Mito returns the scanner. This hinted scan also loads the files' metadata.
+    let hinted = ScanRequest {
+        metadata_aggr_hint: true,
+        ..Default::default()
+    };
+    let mut scanner = engine
+        .handle_query(region_id, hinted.clone())
+        .await
+        .unwrap();
+    scanner.set_logical_region(true);
+    scanner.set_query_load_region_id(RegionId::new(2, 7));
+    let split = scanner.take_statistics_split().unwrap();
+    assert_eq!(Some(split.exact_rows), splits.whole.map(|(exact, _)| exact));
+    assert!(split.residual.properties().is_logical_region());
+    assert_eq!(
+        split.residual.properties().query_load_region_id(),
+        Some(RegionId::new(2, 7))
+    );
+    assert_eq!(split.residual.properties().exact_num_rows(), None);
+    drop(split);
+
+    let mut scanner = engine
+        .handle_query(region_id, hinted.clone())
+        .await
+        .unwrap();
+    scanner
+        .prepare(
+            store_api::region_engine::PrepareRequest::default()
+                .with_distinguish_partition_range(true),
+        )
+        .unwrap();
+    assert!(scanner.take_statistics_split().is_none());
+
+    // A dynamic predicate invalidates the prepared split.
+    let mut scanner = engine
+        .handle_query(region_id, hinted.clone())
+        .await
+        .unwrap();
+    scanner.add_dyn_filter_to_predicate(vec![datafusion::physical_plan::expressions::lit(true)]);
+    assert!(scanner.take_statistics_split().is_none());
+
+    let ts = |day: i64| {
+        lit(ScalarValue::TimestampMillisecond(
+            Some(day * 86_400_000),
+            None,
+        ))
+    };
+    // (filters, count, exact count, metadata and residual rows of a split)
+    for (filters, expected_count, exact, split) in [
+        (vec![], 14_000, None, splits.whole),
+        // The memtable lies outside the query range, so it is not scanned.
+        (vec![col("ts").lt(ts(7))], 7_000, Some(7_000), None),
+        (vec![col("ts").gt_eq(ts(7))], 7_000, None, splits.from_day_7),
+        (
+            vec![col("ts").gt_eq(ts(5)).and(col("ts").lt(ts(10)))],
+            5_000,
+            None,
+            splits.days_5_to_10,
+        ),
+    ] {
+        reads.lock().unwrap().clear();
+        let request = ScanRequest {
+            filters,
+            ..hinted.clone()
+        };
+        let scanner = engine
+            .handle_query(region_id, request.clone())
+            .await
+            .unwrap();
+        assert_eq!(scanner.properties().exact_num_rows(), exact, "{request:?}");
+        // The files' metadata is cached, so neither proof opens an SST.
+        let paths = reads.lock().unwrap().clone();
+        assert!(paths.is_empty(), "COUNT opened SSTs: {paths:?}");
+        assert_eq!(
+            split_rows(&engine, region_id, request.clone()).await,
+            split,
+            "{request:?}"
+        );
+        assert_eq!(
+            plain_rows(&engine, region_id, request).await,
+            expected_count
+        );
+    }
+
+    for (timestamp, delete, expected, split) in [
+        (15 * 86_400_000, false, 14_001, splits.after_put),
+        (86_400_000, true, 14_000, splits.after_delete),
+    ] {
+        let mut rows = test_util::build_rows_for_key("a", 0, 1, 0);
+        rows[0].values[2].value_data = Some(ValueData::TimestampMillisecondValue(timestamp));
+        let rows = api::v1::Rows {
+            schema: schema.clone(),
+            rows,
+        };
+        let request = if delete {
+            RegionRequest::Delete(RegionDeleteRequest {
+                rows,
+                hint: None,
+                partition_expr_version: None,
+            })
+        } else {
+            RegionRequest::Put(RegionPutRequest {
+                rows,
+                hint: None,
+                partition_expr_version: None,
+                skip_wal: false,
+            })
+        };
+        engine.handle_request(region_id, request).await.unwrap();
+        assert_eq!(split_rows(&engine, region_id, hinted.clone()).await, split);
+        assert_eq!(
+            plain_rows(&engine, region_id, hinted.clone()).await,
+            expected
+        );
+    }
+    engine.stop().await.unwrap();
+}
+
+/// A captured memtable range bounds its rows by its container, not by the
+/// rows present when it was captured. File A holds `a@100`, file B holds
+/// `b@0` and `b@200`, and the memtable holds `a@memtable_second` when the
+/// split is prepared. `a@100` is written again before the split executes.
+///
+/// - A time-series range reads its live series set, so it sees the later
+///   write. In the same daily partition A overlaps the container and stays
+///   residual, although it is disjoint from the memtable's rows. In another
+///   partition A is exact, and the later write lands in a partition the scan
+///   never captured.
+/// - A bulk range reads the parts captured with it, so A is exact even in the
+///   same partition, and the later write lands in a part the scan never read.
+#[rstest::rstest]
+#[case::time_series_same_partition("primary_key", "time_series", 0, None)]
+#[case::time_series_other_partition("primary_key", "time_series", 2 * 86_400, Some((1, 1)))]
+#[case::bulk_same_partition("flat", "bulk", 0, Some((1, 1)))]
+#[tokio::test]
+async fn test_metadata_aggr_split_bounds_memtables_by_container(
+    #[case] sst_format: &str,
+    #[case] memtable: &str,
+    #[case] memtable_second: usize,
+    #[case] split: Option<(usize, usize)>,
+) {
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            experimental_metadata_aggr: true,
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let create = CreateRequestBuilder::new()
+        .insert_option("sst_format", sst_format)
+        .insert_option("memtable.type", memtable)
+        .build();
+    let schema = test_util::rows_schema(&create);
+    engine
+        .handle_request(region_id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    let rows = |key: &str, seconds: &[usize]| api::v1::Rows {
+        schema: schema.clone(),
+        rows: seconds
+            .iter()
+            .flat_map(|&second| test_util::build_rows_for_key(key, second, second + 1, 0))
+            .collect(),
+    };
+    put_and_flush_rows(&engine, region_id, rows("a", &[100])).await;
+    put_and_flush_rows(&engine, region_id, rows("b", &[0, 200])).await;
+    test_util::put_rows(&engine, region_id, rows("a", &[memtable_second])).await;
+
+    let request = ScanRequest {
+        filters: vec![col("tag_0").eq(lit("a"))],
+        metadata_aggr_hint: true,
+        ..Default::default()
+    };
+    let mut scanner = engine
+        .handle_query(region_id, request.clone())
+        .await
+        .unwrap();
+    let prepared = scanner.take_statistics_split();
+    // Written after the split is prepared, before it executes.
+    test_util::put_rows(&engine, region_id, rows("a", &[100])).await;
+
+    let actual = match prepared {
+        Some(prepared) => Some((
+            prepared.exact_rows,
+            scanned_rows(prepared.residual, request.clone()).await,
+        )),
+        None => None,
+    };
+    assert_eq!(actual, split);
+    // Whether or not the scan splits, `a@100` is counted once.
+    assert_eq!(plain_rows(&engine, region_id, request).await, 2);
+    engine.stop().await.unwrap();
+}
+
+async fn put_and_flush_rows(engine: &MitoEngine, region_id: RegionId, rows: api::v1::Rows) {
+    test_util::put_rows(engine, region_id, rows).await;
+    test_util::flush_region(engine, region_id, None).await;
+}

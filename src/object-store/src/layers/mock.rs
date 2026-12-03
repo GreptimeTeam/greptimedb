@@ -35,6 +35,9 @@ pub type MockDeleterFactory = Arc<dyn Fn(oio::Deleter) -> oio::Deleter + Send + 
 pub type StatInterceptor =
     Arc<dyn Fn(&str) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
+pub type TryListerFactory =
+    Arc<dyn Fn(&str, OpList, oio::Lister) -> Result<oio::Lister> + Send + Sync>;
+
 pub type CopyInterceptor = Arc<dyn Fn(&str, &str, OpCopy) -> Option<Result<()>> + Send + Sync>;
 
 #[derive(Builder)]
@@ -45,6 +48,8 @@ pub struct MockLayer {
     reader_factory: Option<MockReaderFactory>,
     #[builder(setter(strip_option), default)]
     lister_factory: Option<MockListerFactory>,
+    #[builder(setter(strip_option), default)]
+    try_lister_factory: Option<TryListerFactory>,
     #[builder(setter(strip_option), default)]
     deleter_factory: Option<MockDeleterFactory>,
     #[builder(setter(strip_option), default)]
@@ -59,6 +64,7 @@ impl Clone for MockLayer {
             writer_factory: self.writer_factory.clone(),
             reader_factory: self.reader_factory.clone(),
             lister_factory: self.lister_factory.clone(),
+            try_lister_factory: self.try_lister_factory.clone(),
             deleter_factory: self.deleter_factory.clone(),
             copy_interceptor: self.copy_interceptor.clone(),
             stat_interceptor: self.stat_interceptor.clone(),
@@ -79,6 +85,7 @@ impl Layer for MockLayer {
             writer_factory: self.writer_factory.clone(),
             reader_factory: self.reader_factory.clone(),
             lister_factory: self.lister_factory.clone(),
+            try_lister_factory: self.try_lister_factory.clone(),
             deleter_factory: self.deleter_factory.clone(),
             copy_interceptor: self.copy_interceptor.clone(),
             stat_interceptor: self.stat_interceptor.clone(),
@@ -91,6 +98,7 @@ struct MockService {
     writer_factory: Option<MockWriterFactory>,
     reader_factory: Option<MockReaderFactory>,
     lister_factory: Option<MockListerFactory>,
+    try_lister_factory: Option<TryListerFactory>,
     deleter_factory: Option<MockDeleterFactory>,
     copy_interceptor: Option<CopyInterceptor>,
     stat_interceptor: Option<StatInterceptor>,
@@ -170,6 +178,9 @@ impl Service for MockService {
 
     fn list(&self, ctx: &OperationContext, path: &str, args: OpList) -> Result<Self::Lister> {
         let lister = self.inner.list(ctx, path, args.clone())?;
+        if let Some(factory) = &self.try_lister_factory {
+            return factory(path, args, lister);
+        }
         if let Some(lister_factory) = self.lister_factory.as_ref() {
             Ok(lister_factory(path, args, lister))
         } else {

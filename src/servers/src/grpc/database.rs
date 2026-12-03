@@ -73,7 +73,7 @@ impl GreptimeDatabase for DatabaseService {
             None
         } else if let Some(limiter) = request.extensions().get::<ServerMemoryLimiter>() {
             let message_size = request.get_ref().encoded_len() as u64;
-            Some(limiter.acquire(message_size).await?)
+            Some(limiter.admit_stream(message_size).await?)
         } else {
             None
         };
@@ -157,7 +157,7 @@ impl GreptimeDatabase for DatabaseService {
                     None
                 } else if let Some(limiter_ref) = &limiter {
                     let message_size = request.encoded_len() as u64;
-                    Some(limiter_ref.acquire(message_size).await?)
+                    Some(limiter_ref.admit_stream(message_size).await?)
                 } else {
                     None
                 };

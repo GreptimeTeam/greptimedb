@@ -53,15 +53,16 @@ use common_procedure::{
     Context as ProcedureContext, EventContext, LockKey, Procedure, Status, StringKey,
 };
 use common_telemetry::{debug, error, info};
-use manager::RegionMigrationProcedureGuard;
 pub use manager::{
-    RegionMigrationManagerRef, RegionMigrationProcedureTask, RegionMigrationProcedureTracker,
-    RegionMigrationTriggerReason,
+    RegionFollowerMigrationProcedureFactory, RegionFollowerMigrationProcedureFactoryRef,
+    RegionMigrationManager, RegionMigrationManagerRef, RegionMigrationProcedureGuard,
+    RegionMigrationProcedureTask, RegionMigrationProcedureTracker, RegionMigrationTriggerReason,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use snafu::{OptionExt, ResultExt};
 use store_api::storage::{RegionId, TableId};
 use tokio::time::Instant;
+pub use utils::RegionMigrationTaskBatch;
 
 use self::migration_start::RegionMigrationStart;
 use crate::error::{self, Result};
@@ -1644,13 +1645,12 @@ mod tests {
         let from_peer_id = persistent_context.from_peer.id;
         let to_peer_id = persistent_context.to_peer.id;
         let from_peer = persistent_context.from_peer.clone();
-        let to_peer = persistent_context.to_peer.clone();
         let region_id = persistent_context.region_ids[0];
         let table_info = new_test_table_info(1024);
         let region_routes = vec![RegionRoute {
             region: Region::new_test(region_id),
             leader_peer: Some(from_peer),
-            follower_peers: vec![to_peer],
+            follower_peers: vec![],
             ..Default::default()
         }];
 

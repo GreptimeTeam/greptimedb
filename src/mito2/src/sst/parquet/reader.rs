@@ -49,7 +49,6 @@ use partition::expr::PartitionExpr;
 use snafu::{OptionExt, ResultExt};
 use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataRef};
 use store_api::region_request::PathType;
-use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
 use store_api::storage::{ColumnId, FileId};
 use table::predicate::Predicate;
 
@@ -65,7 +64,6 @@ use crate::error::{
 use crate::metrics::{READ_ROWS_TOTAL, READ_STAGE_ELAPSED};
 use crate::read::prune::FlatPruneReader;
 use crate::read::read_columns::ReadColumns;
-use crate::series_index::SeriesIndexReadContext;
 use crate::sst::file::FileHandle;
 use crate::sst::index::bloom_filter::applier::{
     BloomFilterIndexApplierRef, BloomFilterIndexApplyMetrics,
@@ -187,7 +185,6 @@ macro_rules! handle_index_error {
 /// Parquet SST reader builder.
 pub struct ParquetReaderBuilder {
     /// Index snapshot and store used to determine range-index availability.
-    series_index: Option<SeriesIndexReadContext>,
     /// SST directory.
     table_dir: String,
     /// Path type for generating file paths.
@@ -246,7 +243,6 @@ impl ParquetReaderBuilder {
         object_store: ObjectStore,
     ) -> ParquetReaderBuilder {
         ParquetReaderBuilder {
-            series_index: None,
             memory_tracker: None,
             table_dir,
             path_type,
@@ -269,13 +265,6 @@ impl ParquetReaderBuilder {
             defer_optional_page_index: false,
             batch_size: DEFAULT_READ_BATCH_SIZE,
         }
-    }
-
-    /// Sets the captured series-index context for range-index reads.
-    #[must_use]
-    pub(crate) fn series_index(mut self, context: Option<SeriesIndexReadContext>) -> Self {
-        self.series_index = context;
-        self
     }
 
     /// Sets the scan-wide hint for rows in a decoded batch.
@@ -367,6 +356,7 @@ impl ParquetReaderBuilder {
     }
 
     /// Sets whether to run the reduced-column predicate prefilter pass.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn enable_predicate_prefilter(mut self, enable: bool) -> Self {
         self.enable_predicate_prefilter = enable;
@@ -665,19 +655,6 @@ impl ParquetReaderBuilder {
 
         let partition_filter = self.build_partition_filter(&read_format, &prune_schema)?;
 
-        let range_index_store = self.series_index.as_ref().and_then(|context| {
-            let region_id = self
-                .expected_metadata
-                .as_ref()
-                .unwrap_or(&region_meta)
-                .region_id;
-            (self.file_handle.region_id() == region_id
-                && context
-                    .version
-                    .range_indexes
-                    .contains_key(&self.file_handle.file_id().file_id()))
-            .then(|| context.store.clone())
-        });
         let context = FileRangeContext::new(
             reader_builder,
             RangeBase {
@@ -691,7 +668,6 @@ impl ParquetReaderBuilder {
                 pre_filter_mode: self.pre_filter_mode,
                 partition_filter,
             },
-            range_index_store,
         );
 
         metrics.build_cost += start.elapsed();
@@ -779,6 +755,19 @@ impl ParquetReaderBuilder {
             region_partition_physical_expr,
             partition_schema,
         }))
+    }
+
+    /// Reads the file's Parquet metadata for callers that only need file and
+    /// row group statistics. Uses the same metadata caches as scans and skips
+    /// the page index.
+    pub(crate) async fn read_statistics(&self) -> Result<Arc<CachedSstMeta>> {
+        let file_path = self.file_handle.file_path(&self.table_dir, self.path_type);
+        let file_size = self.file_handle.meta_ref().file_size;
+        let mut metrics = MetadataCacheMetrics::default();
+        let (metadata, _) = self
+            .read_parquet_metadata(&file_path, file_size, &mut metrics, PageIndexPolicy::Skip)
+            .await?;
+        Ok(metadata)
     }
 
     /// Reads parquet metadata of specific file.
@@ -1565,8 +1554,8 @@ pub(crate) struct ReaderFilterMetrics {
     pub(crate) pruner_cache_miss: usize,
     /// Duration spent waiting for pruner to build file ranges.
     pub(crate) pruner_prune_cost: Duration,
-    /// Number of files filtered by manifest time-range pruning.
-    pub(crate) files_time_range_pruned: usize,
+    /// Number of files pruned by their manifest time range or primary key range.
+    pub(crate) files_manifest_pruned: usize,
 }
 
 impl ReaderFilterMetrics {
@@ -1596,7 +1585,7 @@ impl ReaderFilterMetrics {
         self.pruner_cache_hit += other.pruner_cache_hit;
         self.pruner_cache_miss += other.pruner_cache_miss;
         self.pruner_prune_cost += other.pruner_prune_cost;
-        self.files_time_range_pruned += other.files_time_range_pruned;
+        self.files_manifest_pruned += other.files_manifest_pruned;
 
         // Merge optional applier metrics
         if let Some(other_metrics) = &other.inverted_index_apply_metrics {
@@ -1893,53 +1882,6 @@ impl RowGroupReaderBuilder {
             )
             .await?;
         self.make_projected_stream(stream)
-    }
-
-    /// Builds the normal projection without running the generic predicate prefilter.
-    ///
-    /// The series reader uses this after computing its own primary-key-only row
-    /// selection.
-    pub(crate) async fn build_without_prefilter(
-        &self,
-        build_ctx: RowGroupBuildContext<'_>,
-    ) -> Result<ProjectedRecordBatchStream> {
-        let stream = self
-            .build_with_projection(
-                build_ctx.row_group_idx,
-                build_ctx.row_selection,
-                self.projection.mask.clone(),
-                build_ctx.fetch_metrics,
-            )
-            .await?;
-        self.make_projected_stream(stream)
-    }
-
-    /// Builds a stream that reads only the encoded primary-key column.
-    ///
-    /// It preserves the normal reader's binary-or-dictionary decision. This path deliberately
-    /// skips the normal prefilter pass: the caller reads `__primary_key` once and applies all
-    /// encoded-primary-key filters to the returned batches.
-    pub(crate) async fn build_primary_key(
-        &self,
-        build_ctx: RowGroupBuildContext<'_>,
-    ) -> Result<ProjectedRecordBatchStream> {
-        let parquet_schema = self.parquet_meta.file_metadata().schema_descr();
-        let primary_key_index = parquet_schema
-            .columns()
-            .iter()
-            .position(|column| column.name() == PRIMARY_KEY_COLUMN_NAME)
-            .context(UnexpectedSnafu {
-                reason: "SST does not contain __primary_key",
-            })?;
-        let projection = ProjectionMask::leaves(parquet_schema, [primary_key_index]);
-
-        self.build_with_projection(
-            build_ctx.row_group_idx,
-            build_ctx.row_selection,
-            projection,
-            build_ctx.fetch_metrics,
-        )
-        .await
     }
 
     fn make_projected_stream(
@@ -2568,20 +2510,6 @@ impl ParquetReader {
 
     pub fn parquet_metadata(&self) -> Arc<ParquetMetaData> {
         self.context.reader_builder().parquet_meta.clone()
-    }
-
-    #[cfg(feature = "enterprise")]
-    pub(crate) fn fetched_store_page_bytes(&self) -> Result<u64> {
-        self.fetch_metrics
-            .data
-            .lock()
-            .map(|metrics| metrics.page_size_to_fetch_store)
-            .map_err(|_| {
-                crate::error::UnexpectedSnafu {
-                    reason: "Source fetch metrics lock poisoned",
-                }
-                .build()
-            })
     }
 }
 

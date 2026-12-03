@@ -29,18 +29,20 @@ use object_store::ObjectStore;
 use object_store::layers::mock::{self, MockLayerBuilder, oio};
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::RegionMetadataRef;
-use store_api::storage::FileId;
+use store_api::storage::{FileId, RegionId};
 
-use super::metadata::{
-    Bounds, HEADER_SIZE, KEY_CHECKSUM_BYTES, Page, PayloadReference, TRAILER_SIZE, Trailer,
-};
+use super::metadata::{Bounds, Group, HEADER_SIZE, Page, PayloadReference, TAIL_TRAILER_SIZE};
 use super::*;
-use crate::series_index::artifact::{SamplesEntry, SamplesFileHandle};
 use crate::series_index::columnar::codec as columnar_codec;
-use crate::series_index::format::{SamplesBatch, SamplesFormat, SamplesReadRequest};
-use crate::series_index::identity::{ExactSeriesKey, IdentityEncoding};
-use crate::series_index::purger::series_index_channel;
-use crate::sst::file::RegionFileId;
+use crate::series_index::format::{
+    FormatWriter, SamplesBatch, SamplesFormatReader, SamplesReadRequest,
+};
+use crate::series_index::identity::ExactSeriesKey;
+use crate::sst::file::{
+    FileFormat, FileHandle, FileMeta, NarthexSamplePartMeta, NarthexSamplesMeta, RegionFileId,
+};
+use crate::sst::location;
+use crate::test_util::new_noop_file_purger;
 use crate::test_util::sst_util::{new_sparse_primary_key, sst_region_metadata_with_encoding};
 
 type Sample = (u32, u64, i64, u64, u8, Option<u64>);
@@ -54,6 +56,83 @@ fn metadata() -> RegionMetadataRef {
         .data_type = ConcreteDataType::float64_datatype();
     Arc::new(m)
 }
+
+#[test]
+fn test_narthex_requires_one_value_field() {
+    use crate::region::options::RegionOptions;
+    use crate::sst::FormatType;
+
+    for field_count in [0, 1, 2] {
+        let mut metadata = metadata().as_ref().clone();
+        let field = metadata.field_columns().next().unwrap().clone();
+        metadata
+            .column_metadatas
+            .retain(|column| column.semantic_type != api::v1::SemanticType::Field);
+        for i in 0..field_count {
+            let mut column = field.clone();
+            column.column_id = 100 + i;
+            column.column_schema.name = format!("value_{i}");
+            metadata.column_metadatas.push(column);
+        }
+        let metadata = store_api::metadata::RegionMetadataBuilder::from_existing(metadata)
+            .build()
+            .unwrap();
+        let options = RegionOptions {
+            sst_format: Some(FormatType::Narthex),
+            ..Default::default()
+        };
+        let result = options.validate_schema(&metadata);
+        if field_count == 1 {
+            result.unwrap();
+        } else {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("exactly one value field")
+            );
+        }
+        let parquet_options = RegionOptions {
+            sst_format: Some(FormatType::Flat),
+            ..Default::default()
+        };
+        parquet_options.validate_schema(&metadata).unwrap();
+    }
+}
+
+#[test]
+fn memory_block_keeps_one_large_primary_key() {
+    use datatypes::arrow::array::{DictionaryArray, UInt32Array};
+    use datatypes::arrow::compute::take_record_batch;
+
+    let metadata = metadata();
+    let tag = "x".repeat(256 * 1024);
+    let key = new_sparse_primary_key(&[&tag, "b"], &metadata, 1, 42);
+    let row = keyed_batch(&metadata, std::slice::from_ref(&key), &[0], true);
+    let half = take_record_batch(&row, &UInt32Array::from(vec![0; 4096])).unwrap();
+    let mut writer = writer::SamplesWriter::memory(metadata, Default::default()).unwrap();
+    writer.push_memory(&half).unwrap();
+    writer.push_memory(&half).unwrap();
+    let part = writer.finish_memory().unwrap();
+    let batches = part.read(row.schema()).collect::<Result<Vec<_>>>().unwrap();
+    let [block] = batches.as_slice() else {
+        panic!("expected one block");
+    };
+    let keys = block
+        .column(2)
+        .as_any()
+        .downcast_ref::<DictionaryArray<UInt32Type>>()
+        .unwrap();
+    assert_eq!(8192, keys.len());
+    let values = keys
+        .values()
+        .as_any()
+        .downcast_ref::<BinaryArray>()
+        .unwrap();
+    assert_eq!(1, values.len());
+    assert_eq!(key.as_slice(), values.value(0));
+}
+
 fn store() -> ObjectStore {
     ObjectStore::new(object_store::services::Memory::default()).unwrap()
 }
@@ -151,42 +230,171 @@ fn sample_batch(
     )
     .unwrap()
 }
+const REGION_DIR: &str = "table/region/";
+
+impl ColumnarSamplesFormat {
+    pub(crate) fn writer(
+        &self,
+        metadata: RegionMetadataRef,
+        store: ObjectStore,
+        prefix: &str,
+        source_file_id: FileId,
+        generation: FileId,
+    ) -> Result<Box<dyn FormatWriter>> {
+        Ok(Box::new(writer::SamplesWriter::new(
+            self.clone(),
+            metadata,
+            store,
+            prefix,
+            source_file_id,
+            generation,
+        )?))
+    }
+
+    async fn reader(
+        &self,
+        store: ObjectStore,
+        handle: FileHandle,
+    ) -> Result<Box<dyn SamplesFormatReader>> {
+        Ok(Box::new(
+            reader::SamplesReader::open(store, handle, REGION_DIR).await?,
+        ))
+    }
+}
+
+fn samples_handle(
+    id: RegionFileId,
+    parts: smallvec::SmallVec<[NarthexSamplePartMeta; 1]>,
+) -> FileHandle {
+    FileHandle::new(
+        FileMeta {
+            region_id: id.region_id(),
+            file_id: id.file_id(),
+            file_size: parts.iter().map(|p| p.file_size).sum(),
+            format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta { parts })),
+            ..Default::default()
+        },
+        new_noop_file_purger(),
+    )
+}
+
+fn sample_parts(handle: &FileHandle) -> &smallvec::SmallVec<[NarthexSamplePartMeta; 1]> {
+    match &handle.meta_ref().format {
+        FileFormat::NarthexSamples(meta) => &meta.parts,
+        _ => panic!("expected samples"),
+    }
+}
+
 async fn build(
     format: &ColumnarSamplesFormat,
     store: &ObjectStore,
     meta: RegionMetadataRef,
     batches: &[RecordBatch],
-) -> SamplesFileHandle {
+) -> FileHandle {
     let file_id = FileId::random();
-    let generation = FileId::random();
-    let prefix = format!("{}/samples/{generation}/", meta.region_id.as_u64());
+    let prefix = location::narthex_file_dir(REGION_DIR, file_id);
     let mut writer = format
-        .writer(meta.clone(), store.clone(), &prefix, file_id, generation)
-        .await
+        .writer(meta.clone(), store.clone(), &prefix, file_id, file_id)
         .unwrap();
     for batch in batches {
         writer.write(batch).await.unwrap();
     }
     let artifact = writer.finish().await.unwrap();
-    let (purger, _) = series_index_channel(store.clone());
-    SamplesFileHandle::new(
+    samples_handle(
         RegionFileId::new(meta.region_id, file_id),
-        SamplesEntry {
-            file_id,
-            artifact,
-            source_file_ids: Vec::new(),
-            window: None,
-            source_windows: Default::default(),
-        },
-        purger,
+        artifact
+            .objects
+            .iter()
+            .map(NarthexSamplePartMeta::try_from)
+            .collect::<Result<_>>()
+            .unwrap(),
     )
 }
+
+async fn upload_memory_part(
+    store: &ObjectStore,
+    region_id: RegionId,
+    part: &super::bulk::NarthexBulkPart,
+) -> FileHandle {
+    let prefix = location::narthex_file_dir(REGION_DIR, part.file_id());
+    part.upload(store, &prefix, region_id, None).await.unwrap();
+    samples_handle(
+        RegionFileId::new(region_id, part.file_id()),
+        part.parts()
+            .iter()
+            .map(NarthexSamplePartMeta::from)
+            .collect(),
+    )
+}
+
+fn part_tail_size(bytes: &[u8]) -> usize {
+    let (index, descriptor) =
+        metadata::decode_tail_trailer(&bytes[bytes.len() - TAIL_TRAILER_SIZE..]).unwrap();
+    index as usize + descriptor as usize + TAIL_TRAILER_SIZE
+}
+
+fn encode_tail(manifest: &Manifest, part: u32, groups: &[Group]) -> Vec<u8> {
+    let mut descriptor = manifest.clone();
+    descriptor.files = vec![manifest.files[part as usize].clone()];
+    metadata::encode_part_tail(groups, &serde_json::to_vec(&descriptor).unwrap())
+}
+
+/// Replaces a single part and updates its recorded sizes.
+async fn rewrite_part(store: &ObjectStore, handle: FileHandle, bytes: Vec<u8>) -> FileHandle {
+    rewrite_numbered_part(store, handle, 0, bytes).await
+}
+
+async fn rewrite_numbered_part(
+    store: &ObjectStore,
+    handle: FileHandle,
+    part: u32,
+    bytes: Vec<u8>,
+) -> FileHandle {
+    let mut parts = sample_parts(&handle).clone();
+    parts[part as usize] = NarthexSamplePartMeta {
+        file_size: bytes.len() as u64,
+        tail_size: part_tail_size(&bytes) as u64,
+    };
+    store
+        .write(&sample_part_path(&handle, part), bytes)
+        .await
+        .unwrap();
+    samples_handle(handle.file_id(), parts)
+}
+
+/// Return the logical bytes indexed by descriptor offsets in this fixture.
+fn logical_key_area(group: &Group, bytes: &[u8]) -> Vec<u8> {
+    let mut logical = bytes[..group.payload_end as usize].to_vec();
+    let remaining = group.logical_key_end - group.payload_end;
+    let count = remaining.div_ceil(super::key_pages::PAGE_BYTES as u64) as usize;
+    let start = group.payload_end as usize;
+    let sizes = &bytes[start..start + 4 * count];
+    let mut position = start + sizes.len();
+    for &entry in sizes.as_chunks::<4>().0 {
+        let stored = u32::from_le_bytes(entry) as usize;
+        let raw = &bytes[position..position + stored];
+        let decoded =
+            (group.logical_key_end as usize - logical.len()).min(super::key_pages::PAGE_BYTES);
+        if stored == decoded {
+            logical.extend_from_slice(raw);
+        } else {
+            logical.extend(zstd::bulk::decompress(raw, decoded).unwrap());
+        }
+        position += stored;
+    }
+    assert_eq!(group.key_end as usize, position);
+    logical
+}
+
+fn part_groups(bytes: &[u8]) -> Vec<Group> {
+    let start = bytes.len() - part_tail_size(bytes);
+    let (directory, _) = metadata::decode_part_tail(&bytes[start..]).unwrap();
+    metadata::decode_groups(directory, start as u64).unwrap()
+}
+
 /// Reads the descriptor and root page of a one-part artifact, plus the part's bytes. Tests
 /// use it to inspect what the reader decodes and to rewrite a stored page.
-async fn root_page(
-    store: &ObjectStore,
-    handle: &SamplesFileHandle,
-) -> (Manifest, Trailer, Page, Vec<u8>) {
+async fn root_page(store: &ObjectStore, handle: &FileHandle) -> (Manifest, Group, Page, Vec<u8>) {
     let manifest = manifest(store, handle).await;
     assert_eq!(
         1,
@@ -194,13 +402,12 @@ async fn root_page(
         "one part keeps the root page addressable"
     );
     let bytes = store
-        .read(&manifest.part_path(0))
+        .read(&sample_part_path(handle, 0))
         .await
         .unwrap()
         .to_bytes()
         .to_vec();
-    let trailer_start = bytes.len() - TRAILER_SIZE as usize;
-    let trailer = Trailer::decode(&bytes[trailer_start..], bytes.len() as u64).unwrap();
+    let [trailer]: [Group; 1] = part_groups(&bytes).try_into().unwrap();
     assert_eq!(1, trailer.depth, "one leaf keeps the root page addressable");
     let start = trailer.root.payload.offset as usize;
     let stored = &bytes[start..start + trailer.root.payload.stored as usize];
@@ -215,16 +422,108 @@ async fn root_page(
     (manifest, trailer, page, bytes)
 }
 
-async fn manifest(store: &ObjectStore, handle: &SamplesFileHandle) -> Manifest {
-    let path = &handle
-        .entry()
-        .artifact
-        .objects
-        .iter()
-        .find(|o| o.path.ends_with("manifest.json"))
+#[tokio::test]
+async fn cached_sample_tails_resolve_parts_in_the_current_directory() {
+    let store = store();
+    let meta = metadata();
+    let rows = [(1, 1, 0, 1, 1, Some(42))];
+    let handle = build(
+        &ColumnarSamplesFormat::default(),
+        &store,
+        meta.clone(),
+        &[batch(&meta, &rows, true)],
+    )
+    .await;
+    let strategy = crate::cache::CacheStrategy::EnableAll(Arc::new(
+        crate::cache::CacheManager::builder()
+            .sst_meta_cache_size(1024 * 1024)
+            .build(),
+    ));
+    reader::SamplesReader::open_cached(
+        store.clone(),
+        handle.clone(),
+        REGION_DIR,
+        strategy.columnar_metadata(),
+    )
+    .await
+    .unwrap();
+
+    let source = sample_part_path(&handle, 0);
+    let other_dir = "other-region/";
+    let target = location::narthex_part_path(
+        &location::narthex_file_dir(other_dir, handle.meta_ref().file_id),
+        0,
+        "samples",
+    );
+    store
+        .write(&target, store.read(&source).await.unwrap().to_bytes())
+        .await
+        .unwrap();
+    store.delete(&source).await.unwrap();
+
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let observed = reads.clone();
+    let store = store.layer(
+        MockLayerBuilder::default()
+            .reader_factory(Arc::new(move |path, _, inner| {
+                Box::new(RecordingRead {
+                    inner,
+                    path: path.into(),
+                    reads: observed.clone(),
+                })
+            }))
+            .build()
+            .unwrap(),
+    );
+    let reader =
+        reader::SamplesReader::open_cached(store, handle, other_dir, strategy.columnar_metadata())
+            .await
+            .unwrap();
+    assert!(
+        reads.lock().unwrap().is_empty(),
+        "the tail should come from cache"
+    );
+    let batches = reader
+        .read(full_request())
         .unwrap()
-        .path;
-    serde_json::from_slice(&store.read(path).await.unwrap().to_bytes()).unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(rows.as_slice(), collect_rows(&batches));
+    assert!(
+        reads
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(path, _)| path == &target)
+    );
+}
+
+fn sample_part_path(handle: &FileHandle, part: u32) -> String {
+    let prefix = location::narthex_file_dir(REGION_DIR, handle.meta_ref().file_id);
+    location::narthex_part_path(&prefix, part as usize, "samples")
+}
+
+async fn manifest(store: &ObjectStore, handle: &FileHandle) -> Manifest {
+    let prefix = location::narthex_file_dir(REGION_DIR, handle.meta_ref().file_id);
+    let mut result: Option<Manifest> = None;
+    for (index, part) in sample_parts(handle).iter().enumerate() {
+        let path = location::narthex_part_path(&prefix, index, "samples");
+        let bytes = store
+            .read_with(&path)
+            .range(part.file_size - part.tail_size..part.file_size)
+            .await
+            .unwrap()
+            .to_bytes();
+        let (_, json) = metadata::decode_part_tail(&bytes).unwrap();
+        let mut descriptor: Manifest = serde_json::from_slice(json).unwrap();
+        if let Some(result) = &mut result {
+            result.files.append(&mut descriptor.files);
+        } else {
+            result = Some(descriptor);
+        }
+    }
+    result.unwrap()
 }
 fn request(names: &[&str]) -> SamplesReadRequest {
     SamplesReadRequest {
@@ -335,8 +634,9 @@ fn sample_codecs_preserve_bits_and_reject_corruption() {
         );
     }
 }
+#[rstest::rstest]
 #[tokio::test]
-async fn lossless_round_trip_all_units_and_input_batches() {
+async fn lossless_round_trip_all_units_and_input_batches(#[values(false, true)] direct: bool) {
     for timestamp_type in [
         ConcreteDataType::timestamp_second_datatype(),
         ConcreteDataType::timestamp_millisecond_datatype(),
@@ -363,13 +663,32 @@ async fn lossless_round_trip_all_units_and_input_batches() {
             (1, 42, 0, 7, 1, Some(u64::MAX)),
             (2, 42, 5, u64::MAX, 1, None),
         ];
-        let handle = build(
-            &format,
-            &store,
-            m.clone(),
-            &[batch(&m, &rows[..2], false), batch(&m, &rows[2..], true)],
-        )
-        .await;
+        let batches = [batch(&m, &rows[..2], false), batch(&m, &rows[2..], true)];
+        let handle = if direct {
+            let mut writer = super::writer::SamplesWriter::memory(
+                m.clone(),
+                ColumnarSamplesFormat {
+                    part_bytes: 1,
+                    ..format.clone()
+                },
+            )
+            .unwrap();
+            for batch in &batches {
+                writer.push_memory(batch).unwrap();
+            }
+            let part = writer.finish_memory().unwrap();
+            assert!(part.parts().len() > 1);
+            let mut keys = part.primary_keys().collect::<Vec<_>>();
+            keys.dedup();
+            let expected: Vec<Bytes> = [1, 2]
+                .into_iter()
+                .map(|table_id| new_sparse_primary_key(&["a", "b"], &m, table_id, 42).into())
+                .collect();
+            assert_eq!(expected, keys);
+            upload_memory_part(&store, m.region_id, &part).await
+        } else {
+            build(&format, &store, m.clone(), &batches).await
+        };
         let reader = format.reader(store.clone(), handle.clone()).await.unwrap();
         let result = reader
             .read(full_request())
@@ -389,7 +708,7 @@ async fn lossless_round_trip_all_units_and_input_batches() {
             no_columns.iter().map(|b| b.num_rows()).sum::<usize>(),
             rows.len()
         );
-        for object in &handle.entry().artifact.objects {
+        for object in handle.meta_ref().narthex_objects(REGION_DIR).unwrap() {
             assert_eq!(
                 store.read(&object.path).await.unwrap().len() as u64,
                 object.file_size
@@ -406,6 +725,7 @@ async fn equal_timestamps_cross_leaves_and_parts() {
         // One block descriptor plus header; a block now also stores its exact series key.
         page_bytes: 288,
         root_capacity: 2,
+        part_bytes: 450,
         ..Default::default()
     };
     let rows: Vec<_> = (0..7)
@@ -414,17 +734,15 @@ async fn equal_timestamps_cross_leaves_and_parts() {
         .collect();
     let handle = build(&format, &store, m.clone(), &[batch(&m, &rows, true)]).await;
     let manifest = manifest(&store, &handle).await;
-    assert!(manifest.files.len() >= 4);
-    let first = store.read(&manifest.part_path(0)).await.unwrap().to_bytes();
-    assert_eq!(
-        Trailer::decode(
-            &first[first.len() - TRAILER_SIZE as usize..],
-            first.len() as u64
-        )
+    assert!(manifest.files.len() >= 2);
+    let first = store
+        .read(&sample_part_path(&handle, 0))
+        .await
         .unwrap()
-        .depth,
-        2
-    );
+        .to_bytes();
+    let groups = part_groups(&first);
+    assert!(groups.len() >= 2);
+    assert_eq!(groups[0].depth, 2);
     let reader = format.reader(store, handle).await.unwrap();
     for (start, end) in [(99, 100), (100, 101), (101, 102), (50, 101)] {
         let mut req = full_request();
@@ -518,6 +836,7 @@ async fn long_keys_round_trip() {
     let reference = blocks[0].key;
     reference.validate(trailer.keys()).unwrap();
     let end = reference.offset + u64::from(reference.length);
+    let bytes = logical_key_area(&trailer, &bytes);
     assert_eq!(
         key.as_slice(),
         &bytes[reference.offset as usize..end as usize]
@@ -527,11 +846,17 @@ async fn long_keys_round_trip() {
 /// The captured pair in the samples artifact: two distinct series with one
 /// `table_id`/`tsid` whose timestamps restart. Every block records which exact key
 /// owns it, so each series keeps its own samples and never sees the partner's.
+#[rstest::rstest]
+#[case::grouped(false)]
+#[case::ipc(true)]
 #[tokio::test]
-async fn colliding_tsids_are_retained_and_owned_exactly() {
+async fn colliding_tsids_are_retained_and_owned_exactly(#[case] ipc_pages: bool) {
     let store = store();
     let meta = metadata();
-    let format = ColumnarSamplesFormat::default();
+    let format = ColumnarSamplesFormat {
+        ipc_pages,
+        ..Default::default()
+    };
     let first = new_sparse_primary_key(&["host-020078", "z"], &meta, 1, 7);
     let partner = new_sparse_primary_key(&["host-029838", "z"], &meta, 1, 7);
     for dictionary in [false, true] {
@@ -689,7 +1014,6 @@ async fn out_of_order_series_are_refused() {
     let prefix = format!("{}/samples/{generation}/", meta.region_id.as_u64());
     let mut writer = format
         .writer(meta.clone(), store.clone(), &prefix, file_id, generation)
-        .await
         .unwrap();
     writer
         .write(&keyed_batch(
@@ -718,7 +1042,6 @@ async fn out_of_order_series_are_refused() {
             FileId::random(),
             generation,
         )
-        .await
         .unwrap();
     writer
         .write(&keyed_batch(
@@ -743,19 +1066,22 @@ async fn empty_selection_and_validation() {
     let store = store();
     let m = metadata();
     let format = ColumnarSamplesFormat::default();
-    let handle = build(&format, &store, m, &[]).await;
-    assert!(manifest(&store, &handle).await.files.is_empty());
-    assert_eq!(handle.entry().artifact.objects.len(), 1);
-    let reader = format.reader(store, handle).await.unwrap();
+    let empty = build(&format, &store, m.clone(), &[]).await;
     assert!(
-        reader
-            .read(full_request())
-            .unwrap()
-            .try_collect::<Vec<_>>()
-            .await
+        empty
+            .meta_ref()
+            .narthex_objects(REGION_DIR)
             .unwrap()
             .is_empty()
     );
+    let handle = build(
+        &format,
+        &store,
+        m.clone(),
+        &[batch(&m, &[(1, 1, 0, 1, 1, Some(42))], false)],
+    )
+    .await;
+    let reader = format.reader(store, handle).await.unwrap();
     assert!(reader.read(request(&["unknown"])).is_err());
     assert!(reader.read(request(&["ts", "ts"])).is_err());
     let mut req = request(&[]);
@@ -789,7 +1115,6 @@ async fn failed_writer_and_abort_remove_outputs() {
         let prefix = format!("{}/samples/{generation}/", m.region_id.as_u64());
         let mut writer = format
             .writer(m.clone(), store.clone(), &prefix, id, generation)
-            .await
             .unwrap();
         writer
             .write(&batch(
@@ -831,7 +1156,6 @@ async fn failed_writer_and_abort_remove_outputs() {
     assert!(
         format
             .writer(m, store, "wrong", FileId::random(), FileId::random())
-            .await
             .is_err()
     );
 }
@@ -854,25 +1178,37 @@ impl mock::Read for RecordingRead {
         self.inner.read(range).await
     }
 }
+#[rstest::rstest]
+#[case::object_store(false)]
+#[case::direct_upload(true)]
 #[tokio::test]
-async fn selective_reads_pin_the_artifact() {
+async fn group_pruning_preserves_colliding_keys_and_skips_unselected_ranges(#[case] direct: bool) {
     let store = store();
-    let m = metadata();
-    let format = ColumnarSamplesFormat::default();
-    let built = build(
-        &format,
-        &store,
-        m.clone(),
-        &[batch(
-            &m,
-            &[(1, 1, 0, 1, 1, Some(7)), (2, 1, 10, 1, 1, None)],
-            false,
-        )],
-    )
-    .await;
-    let (purger, mut purges) = series_index_channel(store.clone());
-    let handle = SamplesFileHandle::new(built.file_id(), built.entry().clone(), purger);
-    drop(built);
+    let meta = metadata();
+    let format = ColumnarSamplesFormat {
+        block_rows: 1,
+        metadata_bytes: 256,
+        ..Default::default()
+    };
+    let selected = exact(&meta, &["a", "b"], 1, 7);
+    let partner = exact(&meta, &["a", "c"], 1, 7);
+    let other = exact(&meta, &["a", "d"], 1, 8);
+    let keys = [&selected, &selected, &partner, &other].map(|key| key.bytes().to_vec());
+    let batch = keyed_batch(&meta, &keys, &[10, 50, 50, 50], true);
+    let handle = if direct {
+        let mut writer = writer::SamplesWriter::memory(meta.clone(), format.clone()).unwrap();
+        writer.push_memory(&batch).unwrap();
+        let part = writer.finish_memory().unwrap();
+        upload_memory_part(&store, meta.region_id, &part).await
+    } else {
+        build(&format, &store, meta, &[batch]).await
+    };
+    let manifest = manifest(&store, &handle).await;
+    assert_eq!(1, manifest.files.len());
+    let path = sample_part_path(&handle, 0);
+    let bytes = store.read(&path).await.unwrap().to_bytes();
+    let groups = part_groups(&bytes);
+    assert_eq!(4, groups.len());
     let reads = Arc::new(Mutex::new(Vec::new()));
     let observed = reads.clone();
     let layer = MockLayerBuilder::default()
@@ -886,24 +1222,233 @@ async fn selective_reads_pin_the_artifact() {
         .build()
         .unwrap();
     let reader = format
+        .reader(store.clone().layer(layer), handle.clone())
+        .await
+        .unwrap();
+    let mut req = full_request();
+    req.keys = Some(BTreeSet::from([selected.clone()]));
+    req.start = Some(50);
+    let batches = reader
+        .read(req)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].key(), &selected);
+    let rows = collect_rows(&batches);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].2, 50);
+    // Group 0 misses on time and group 3 misses on ID. Group 2 shares both
+    // coarse bounds with the match, so only its exact key can disqualify it.
+    {
+        let reads = reads.lock().unwrap();
+        let touched: Vec<_> = groups
+            .iter()
+            .map(|group| {
+                let end = group.root.payload.end().unwrap();
+                reads.iter().any(|(file, range)| {
+                    file == &path
+                        && range.offset() < end
+                        && range.offset() + range.size().unwrap() > group.start
+                })
+            })
+            .collect();
+        assert_eq!(touched, [false, true, true, false]);
+    }
+
+    // Each group starts at relative offset zero in its cache extent. Reopening
+    // the reader must retrieve the correct key and payload for every group.
+    let env = crate::test_util::TestEnv::new().await;
+    let write_cache = env
+        .create_write_cache(
+            super::tests::store(),
+            common_base::readable_size::ReadableSize::mb(8),
+        )
+        .await;
+    let strategy = crate::cache::CacheStrategy::EnableAll(Arc::new(
+        crate::cache::CacheManager::builder()
+            .write_cache(Some(write_cache.clone()))
+            .page_cache_size(1024 * 1024)
+            .sst_meta_cache_size(1024 * 1024)
+            .build(),
+    ));
+    let cold = reader::SamplesReader::open_cached(
+        store.clone(),
+        handle.clone(),
+        REGION_DIR,
+        strategy.columnar_metadata(),
+    )
+    .await
+    .unwrap();
+    let mut pruned = full_request();
+    pruned.start = Some(20);
+    pruned.end = Some(30);
+    assert!(
+        cold.read(pruned)
+            .unwrap()
+            .try_next()
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Queue an independent download behind any part refill so we can observe the FIFO worker.
+    use crate::cache::file_cache::{FileType, IndexKey};
+    let disk = write_cache.file_cache();
+    let barrier_key = IndexKey::new(
+        handle.region_id(),
+        FileId::random(),
+        FileType::Samples(None),
+    );
+    let FileFormat::NarthexSamples(meta) = &handle.meta_ref().format else {
+        unreachable!()
+    };
+    disk.queue_download(
+        barrier_key,
+        path.clone(),
+        store.clone(),
+        meta.parts[0].file_size,
+        Some(handle.clone()),
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !disk.contains_key(&barrier_key) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!disk.contains_key(&IndexKey::new(
+        handle.region_id(),
+        manifest.generation,
+        FileType::Samples(Some(0))
+    )));
+
+    for change_tail_size in [false, true] {
+        let mut conflict = handle.meta_ref().clone();
+        if change_tail_size {
+            let FileFormat::NarthexSamples(samples) = &mut conflict.format else {
+                unreachable!()
+            };
+            samples.parts[0].tail_size += 1;
+        } else {
+            conflict.file_size += 1;
+        }
+        let bad_size = FileHandle::new(conflict, new_noop_file_purger());
+        assert!(
+            reader::SamplesReader::open_cached(
+                store.clone(),
+                bad_size,
+                REGION_DIR,
+                strategy.columnar_metadata()
+            )
+            .await
+            .is_err()
+        );
+    }
+    let expected = format
+        .reader(store.clone(), handle.clone())
+        .await
+        .unwrap()
+        .read(full_request())
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let reader = reader::SamplesReader::open_cached(
+            store.clone(),
+            handle.clone(),
+            REGION_DIR,
+            strategy.columnar_metadata(),
+        )
+        .await
+        .unwrap();
+        let actual = reader
+            .read(full_request())
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(collect_rows(&actual), collect_rows(&expected));
+        assert_eq!(
+            actual.iter().map(|b| b.key()).collect::<Vec<_>>(),
+            expected.iter().map(|b| b.key()).collect::<Vec<_>>()
+        );
+    }
+
+    // A key area cannot start in the previous group.
+    let directory_start = groups.last().unwrap().root.payload.end().unwrap() as usize;
+    let mut bad = groups;
+    bad[1].payload_end = bad[0].payload_end;
+    let mut rewritten = bytes[..directory_start].to_vec();
+    rewritten.extend(encode_tail(&manifest, 0, &bad));
+    store.write(&path, rewritten).await.unwrap();
+    let reader = format.reader(store, handle).await.unwrap();
+    let err = reader
+        .read(full_request())
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("invalid sample group boundaries"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn selective_reads_pin_the_artifact() {
+    let store = store();
+    let m = metadata();
+    let format = ColumnarSamplesFormat::default();
+    let handle = build(
+        &format,
+        &store,
+        m.clone(),
+        &[batch(
+            &m,
+            &[(1, 1, 0, 1, 1, Some(7)), (2, 1, 10, 1, 1, None)],
+            false,
+        )],
+    )
+    .await;
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let observed = reads.clone();
+    let layer = MockLayerBuilder::default()
+        .reader_factory(Arc::new(move |path, _, inner| {
+            Box::new(RecordingRead {
+                inner,
+                path: path.into(),
+                reads: observed.clone(),
+            })
+        }))
+        .build()
+        .unwrap();
+    let tail_size = sample_parts(&handle)[0].tail_size;
+    let reader = format
         .reader(store.layer(layer), handle.clone())
         .await
         .unwrap();
-    reads.lock().unwrap().clear();
     let mut req = request(&["field_0"]);
     req.table_id = Some(2);
     let stream = reader.read(req).unwrap();
-    handle.mark_deleted();
+
     drop(handle);
     drop(reader);
-    assert!(purges.try_recv().is_err());
+
     let result = stream.try_collect::<Vec<_>>().await.unwrap();
     assert_eq!(result.len(), 1);
     assert_eq!(result[0].column(0).null_count(), 1);
-    assert!(purges.try_recv().is_ok());
-    // Header, trailer, one leaf/root, and the selected block's key from the key area. The
-    // all-null projected field has no payload.
-    assert_eq!(reads.lock().unwrap().len(), 4);
+    // One tail, one leaf/root and the selected key frame. The all-null field has no payload.
+    let reads = reads.lock().unwrap();
+    assert_eq!(reads.len(), 4);
+    assert!(
+        reads
+            .iter()
+            .any(|(_, range)| range.size() == Some(tail_size)),
+        "the cold scan must fetch the directory and footer together"
+    );
 }
 #[test]
 fn payload_limits_and_timestamp_envelopes() {
@@ -936,14 +1481,21 @@ fn payload_limits_and_timestamp_envelopes() {
         max: 50,
     });
     assert_eq!((bounds.min, bounds.max), (0, 200));
-    let (mut reference, bytes) = metadata::pack(&[1, 2, 3], (1u64 << 32) + 5, 1, false).unwrap();
+    let mut compressor = zstd::bulk::Compressor::new(1).unwrap();
+    let mut scratch = Vec::new();
+    let mut bytes = vec![1, 2, 3];
+    let mut reference =
+        metadata::pack_chunk_tail(&mut compressor, &mut bytes, &mut scratch, 0, 1).unwrap();
+    reference.offset = (1u64 << 32) + 5;
     reference
         .validate(16, reference.end().unwrap(), false)
         .unwrap();
     assert_eq!(reference.unpack(&bytes).unwrap(), [1, 2, 3]);
     reference.offset = u64::MAX;
     assert!(reference.end().is_err());
-    let (mut reference, bytes) = metadata::pack(&vec![0; 1024], 16, 1, false).unwrap();
+    let mut bytes = vec![0; 1024];
+    let mut reference =
+        metadata::pack_chunk_tail(&mut compressor, &mut bytes, &mut scratch, 0, 1).unwrap();
     reference.decoded = 1000;
     assert!(reference.unpack(&bytes).is_err());
 }
@@ -960,15 +1512,17 @@ async fn malformed_framing_and_payload_corruption() {
     )
     .await;
     let manifest = manifest(&store, &handle).await;
-    let path = manifest.part_path(0);
+    let path = sample_part_path(&handle, 0);
     let original = store.read(&path).await.unwrap().to_vec();
-    let end = original.len() - TRAILER_SIZE as usize;
-    let trailer = Trailer::decode(&original[end..], original.len() as u64).unwrap();
+    let trailer = part_groups(&original).remove(0);
+    let end = trailer.root.payload.end().unwrap() as usize;
     for (encoding, compression) in [(99, 0), (1, 99)] {
-        let mut unsupported = Trailer::decode(&original[end..], original.len() as u64).unwrap();
-        unsupported.root.payload.encoding = encoding;
-        unsupported.root.payload.compression = compression;
-        assert!(Trailer::decode(&unsupported.encode(), original.len() as u64).is_err());
+        let mut bad = trailer.clone();
+        bad.root.payload.encoding = encoding;
+        bad.root.payload.compression = compression;
+        let tail = encode_tail(&manifest, 0, &[bad]);
+        let (entries, _) = metadata::decode_part_tail(&tail).unwrap();
+        assert!(metadata::decode_groups(entries, end as u64).is_err());
     }
     let decoded = trailer
         .root
@@ -1000,18 +1554,20 @@ async fn malformed_framing_and_payload_corruption() {
             .await
             .is_err()
     );
-    for offset in [0, end + 72, end + TRAILER_SIZE as usize - 8] {
+    for offset in [
+        end + 64,
+        original.len() - TAIL_TRAILER_SIZE,
+        original.len() - 8,
+    ] {
         let mut bad = original.clone();
         bad[offset] ^= 3;
         store.write(&path, bad).await.unwrap();
-        assert!(
-            reader
-                .read(full_request())
-                .unwrap()
-                .try_collect::<Vec<_>>()
-                .await
-                .is_err()
-        );
+        let result = async {
+            let reader = format.reader(store.clone(), handle.clone()).await?;
+            reader.read(full_request())?.try_collect::<Vec<_>>().await
+        }
+        .await;
+        assert!(result.is_err());
     }
     for length in 0..decoded.len() {
         assert!(
@@ -1025,472 +1581,19 @@ async fn malformed_framing_and_payload_corruption() {
             .is_err()
         );
     }
-    let mut entry = handle.entry().clone();
-    entry
-        .artifact
-        .objects
-        .push(entry.artifact.objects[0].clone());
-    let (purger, _) = series_index_channel(store.clone());
-    let bad = SamplesFileHandle::new(handle.file_id(), entry, purger);
+    let mut file = handle.meta_ref().clone();
+    let FileFormat::NarthexSamples(samples) = &mut file.format else {
+        unreachable!()
+    };
+    samples.parts.clear();
+    let bad = FileHandle::new(file, new_noop_file_purger());
     assert!(format.reader(store, bad).await.is_err());
-}
-
-#[rstest::rstest]
-#[case(vec![1000, 2000], 1, true)]
-#[case(vec![-1, 0, 86_399_999, 86_400_000], 3, true)]
-#[case(vec![86_399_999, 86_400_000], 2, false)]
-#[case((1000..1065).collect(), 2, true)]
-#[tokio::test]
-async fn real_samples_reconcile_reopen_and_retire(
-    #[case] expected_times: Vec<i64>,
-    #[case] windows: usize,
-    #[case] flush_each: bool,
-) {
-    use crate::config::MitoConfig;
-    use crate::series_index::format::SeriesFormats;
-    use crate::series_index::maintenance::reconcile_series_indexes;
-    use crate::test_util::TestEnv;
-    let mut env = TestEnv::with_prefix("columnar-samples-reconcile").await;
-    let (engine, region) = crate::series_index::tests::prepare_region_with_metadata_and_flush(
-        &mut env,
-        &expected_times,
-        MitoConfig {
-            experimental_enable_series_index: true,
-            experimental_series_index_maintenance_interval: Duration::from_secs(3600),
-            min_compaction_interval: Duration::from_secs(3600),
-            ..Default::default()
-        },
-        metadata(),
-        flush_each,
-    )
-    .await;
-    if !flush_each {
-        assert!(
-            region
-                .version()
-                .ssts
-                .levels()
-                .iter()
-                .flat_map(|l| l.files())
-                .any(|f| {
-                    let (a, b) = f.time_range();
-                    crate::series_index::builder::sample_day(a)
-                        != crate::series_index::builder::sample_day(b)
-                })
-        );
-    }
-    let format = Arc::new(ColumnarSamplesFormat::default());
-    *region.series_index_version_control.formats.write().unwrap() = Arc::new(SeriesFormats {
-        samples: Some(format.clone()),
-        ..Default::default()
-    });
-    let store = region.series_index_store.clone().unwrap();
-    let (purger, mut purges) = series_index_channel(store.clone());
-    let reconcile = || {
-        reconcile_series_indexes(
-            0,
-            store.clone(),
-            region.clone(),
-            Duration::from_secs(100),
-            0,
-            purger.clone(),
-            false,
-            true,
-        )
-    };
-    assert_eq!(reconcile().await.unwrap().built_samples, windows);
-    assert_eq!(reconcile().await.unwrap().built_samples, 0);
-    let reopened =
-        crate::series_index::catalog::load_version_control(&store, region.region_id, &purger).await;
-    assert_eq!(reopened.current().samples.len(), windows);
-    let mut timestamps = Vec::new();
-    for handle in reopened.current().samples.values() {
-        let day = handle.entry().window.unwrap();
-        let manifest_path = format!(
-            "{}manifest.json",
-            samples_prefix(
-                region.region_id.as_u64(),
-                handle.entry().artifact.generation
-            )
-        );
-        let manifest: Manifest =
-            serde_json::from_slice(&store.read(&manifest_path).await.unwrap().to_bytes()).unwrap();
-        // All source chunks for this series/day are repacked into one block.
-        assert_eq!(manifest.files.iter().map(|p| p.num_blocks).sum::<u64>(), 1);
-        assert!(
-            manifest
-                .files
-                .iter()
-                .all(|p| p.min_timestamp.div_euclid(86_400_000) == day
-                    && p.max_timestamp.div_euclid(86_400_000) == day)
-        );
-        let reader = format.reader(store.clone(), handle.clone()).await.unwrap();
-        let batches = reader
-            .read(full_request())
-            .unwrap()
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap();
-        timestamps.extend(collect_rows(&batches).into_iter().map(|row| row.2));
-    }
-    timestamps.sort_unstable();
-    assert_eq!(timestamps, expected_times);
-    // A missing artifact triggers rebuilding; failure to publish its replacement
-    // must retain the prior snapshot/catalog and retire only the new generation.
-    let before = region.series_index_version();
-    let catalog_path = crate::series_index::catalog::samples_catalog_path(region.region_id);
-    let catalog = store.read(&catalog_path).await.unwrap().to_bytes();
-    let old = before.samples.values().next().unwrap();
-    store
-        .delete(&old.entry().artifact.objects[0].path)
-        .await
-        .unwrap();
-    let layer = MockLayerBuilder::default()
-        .writer_factory(Arc::new(|path, _, inner| {
-            if path.ends_with("samples.json") {
-                Box::new(FaultyWriter {
-                    inner,
-                    fail_write: true,
-                    closing: None,
-                })
-            } else {
-                inner
-            }
-        }))
-        .build()
-        .unwrap();
-    assert!(
-        reconcile_series_indexes(
-            0,
-            store.clone().layer(layer),
-            region.clone(),
-            Duration::from_secs(100),
-            0,
-            purger.clone(),
-            false,
-            true
-        )
-        .await
-        .is_err()
-    );
-    assert!(Arc::ptr_eq(&before, &region.series_index_version()));
-    assert_eq!(catalog, store.read(&catalog_path).await.unwrap().to_bytes());
-    let rebuilt_days = before
-        .samples
-        .values()
-        .filter(|h| h.entry().source_file_ids == old.entry().source_file_ids)
-        .count();
-    for _ in 0..rebuilt_days {
-        let cleanup = purges.try_recv().unwrap().objects.unwrap();
-        assert_eq!(cleanup.len(), 2);
-        assert!(cleanup.iter().all(|path| before.samples.values().all(|h| {
-            h.entry()
-                .artifact
-                .objects
-                .iter()
-                .all(|object| object.path != *path)
-        })));
-    }
-    assert!(purges.try_recv().is_err());
-
-    // A successful rebuild replaces the generation it supersedes, and that generation is retired:
-    // the published snapshot keeps its objects alive, so it is purged only once the last reader of
-    // the superseded generation is dropped. This pass also rebuilds the day whose generation the
-    // failed publish above left behind.
-    drop(before);
-    let current = region.series_index_version();
-    let retired = current.samples.values().next().unwrap().clone();
-    let retired_paths: BTreeSet<String> = retired
-        .entry()
-        .artifact
-        .objects
-        .iter()
-        .map(|object| object.path.clone())
-        .collect();
-    store
-        .delete(&retired.entry().artifact.objects[0].path)
-        .await
-        .unwrap();
-    let rebuilt = reconcile().await.unwrap();
-    assert!(rebuilt.built_samples > 0);
-    let next = region.series_index_version();
-    assert!(!Arc::ptr_eq(&current, &next));
-    assert!(
-        next.samples
-            .values()
-            .all(|handle| handle.entry().file_id != retired.entry().file_id)
-    );
-    assert!(next.samples.values().all(|handle| {
-        handle
-            .entry()
-            .artifact
-            .objects
-            .iter()
-            .all(|object| !retired_paths.contains(&object.path))
-    }));
-    // Nothing is released while the superseded snapshot and its handle are still alive.
-    assert!(purges.try_recv().is_err());
-    // A reader outlives the snapshot it was taken from, so hold a handle on every generation the
-    // superseded snapshot published: a rebuild can replace several of them at once, and releasing
-    // the snapshot must release none while those handles are alive.
-    let readers: Vec<_> = current
-        .samples
-        .values()
-        .filter(|handle| handle.entry().file_id != retired.entry().file_id)
-        .cloned()
-        .collect();
-    drop(current);
-    // The purge follows the last reader handle, not the snapshot: `retired` and `readers` still
-    // hold the superseded generations, so dropping the published snapshot that owned one of their
-    // handles each must not release them.
-    assert!(purges.try_recv().is_err());
-    drop(retired);
-    let mut purged = BTreeSet::new();
-    while let Ok(request) = purges.try_recv() {
-        purged.extend(request.objects.unwrap());
-    }
-    assert!(retired_paths.is_subset(&purged));
-    // The generations kept alive above are superseded as well, so they are released with their
-    // last reader handle, not with the snapshot.
-    drop(readers);
-    while let Ok(request) = purges.try_recv() {
-        purged.extend(request.objects.unwrap());
-    }
-    // Only superseded generations are released; nothing the snapshot still points at is purged.
-    assert!(
-        region
-            .series_index_version()
-            .samples
-            .values()
-            .all(|handle| handle
-                .entry()
-                .artifact
-                .objects
-                .iter()
-                .all(|object| !purged.contains(&object.path)))
-    );
-    use store_api::region_engine::RegionEngine;
-    engine.stop().await.unwrap();
-}
-
-/// An artifact written by the previous layout keeps its key in every block descriptor and names
-/// that older encoding in its manifest.
-///
-/// Nothing else separates it from a current artifact: it is structurally valid, ordered, and has
-/// the same version. Without the layout in `identity_encoding`, maintenance opens it, finds it
-/// sound, and keeps it - and only the first part read fails. The manifest must be refused instead,
-/// so an unreadable artifact is rebuilt before it is ever marked reusable.
-#[tokio::test]
-async fn inline_key_artifact_is_rebuilt_not_reused() {
-    use std::collections::HashMap;
-
-    use crate::config::MitoConfig;
-    use crate::series_index::format::SeriesFormats;
-    use crate::series_index::maintenance::reconcile_series_indexes;
-    use crate::series_index::version::SeriesIndexVersion;
-    use crate::test_util::TestEnv;
-
-    let mut env = TestEnv::with_prefix("columnar-samples-inline-keys").await;
-    let (engine, region) = crate::series_index::tests::prepare_region_with_metadata_and_flush(
-        &mut env,
-        &[1000, 2000],
-        MitoConfig {
-            experimental_enable_series_index: true,
-            experimental_series_index_maintenance_interval: Duration::from_secs(3600),
-            min_compaction_interval: Duration::from_secs(3600),
-            ..Default::default()
-        },
-        metadata(),
-        true,
-    )
-    .await;
-    let format = Arc::new(ColumnarSamplesFormat::default());
-    *region.series_index_version_control.formats.write().unwrap() = Arc::new(SeriesFormats {
-        samples: Some(format.clone()),
-        ..Default::default()
-    });
-    let store = region.series_index_store.clone().unwrap();
-    let (purger, _purges) = series_index_channel(store.clone());
-    let reconcile = || {
-        reconcile_series_indexes(
-            0,
-            store.clone(),
-            region.clone(),
-            Duration::from_secs(100),
-            0,
-            purger.clone(),
-            false,
-            true,
-        )
-    };
-    assert_eq!(1, reconcile().await.unwrap().built_samples);
-
-    // Rewrite every samples manifest to the value an artifact written before the key area carries.
-    let current = region.series_index_version();
-    let mut samples = HashMap::new();
-    for (id, handle) in &current.samples {
-        let mut entry = handle.entry().clone();
-        for object in &mut entry.artifact.objects {
-            if !object.path.ends_with("manifest.json") {
-                continue;
-            }
-            let bytes = store.read(&object.path).await.unwrap().to_bytes();
-            let mut manifest: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            manifest["identity_encoding"] = serde_json::json!("exact-sparse-key");
-            let rewritten = serde_json::to_vec(&manifest).unwrap();
-            object.file_size = rewritten.len() as u64;
-            store.write(&object.path, rewritten).await.unwrap();
-        }
-        entry.artifact.file_size = entry
-            .artifact
-            .objects
-            .iter()
-            .map(|object| object.file_size)
-            .sum();
-        samples.insert(
-            *id,
-            SamplesFileHandle::new(handle.file_id(), entry, purger.clone()),
-        );
-    }
-    region
-        .series_index_version_control
-        .publish(Arc::new(SeriesIndexVersion {
-            samples: samples.clone(),
-            range_indexes: current.range_indexes.clone(),
-            series_indexes: current.series_indexes.clone(),
-            index_buckets: current.index_buckets.clone(),
-        }));
-
-    // The manifest alone refuses it: no part has to be read to see the old layout.
-    let legacy = samples.values().next().unwrap().clone();
-    let error = format
-        .reader(store.clone(), legacy.clone())
-        .await
-        .err()
-        .expect("an inline-key artifact must be refused at open");
-    let message = error.to_string();
-    assert!(message.contains("rebuild"), "{message}");
-
-    // Maintenance must rebuild it, not mark it reusable and fail on the first read.
-    let stats = reconcile().await.unwrap();
-    assert_eq!(
-        1, stats.built_samples,
-        "an artifact the format refuses must be rebuilt"
-    );
-    let rebuilt = region.series_index_version();
-    assert_eq!(1, rebuilt.samples.len());
-    for handle in rebuilt.samples.values() {
-        assert_ne!(
-            handle.entry().artifact.generation,
-            legacy.entry().artifact.generation,
-            "the refused artifact must be replaced"
-        );
-        let manifest = manifest(&store, handle).await;
-        assert_eq!(
-            IdentityEncoding::CURRENT_SAMPLES,
-            manifest.identity_encoding
-        );
-        let reader = format.reader(store.clone(), handle.clone()).await.unwrap();
-        let batches = reader
-            .read(full_request())
-            .unwrap()
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap();
-        let mut times = collect_rows(&batches)
-            .into_iter()
-            .map(|row| row.2)
-            .collect::<Vec<_>>();
-        times.sort_unstable();
-        assert_eq!(vec![1000, 2000], times);
-    }
-    use store_api::region_engine::RegionEngine;
-    engine.stop().await.unwrap();
-}
-
-/// Fields the frozen v1 manifest still has; unknown-to-the-current-format ones are
-/// deliberately not parsed, so the artifact reaches the reader's rejection path.
-#[derive(serde::Deserialize)]
-struct FrozenV1Manifest {
-    region_id: u64,
-    source_file_id: FileId,
-    generation: FileId,
-}
-
-async fn frozen_v1_handle(store: &ObjectStore) -> SamplesFileHandle {
-    let bytes =
-        include_str!("../../../../../tests/compatibility/wire/mito_columnar_samples/v1-part.hex")
-            .split_whitespace()
-            .collect::<String>();
-    let bytes = (0..bytes.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&bytes[i..i + 2], 16).unwrap())
-        .collect::<Vec<_>>();
-    let json = include_str!(
-        "../../../../../tests/compatibility/wire/mito_columnar_samples/v1-manifest.json"
-    );
-    let frozen: FrozenV1Manifest = serde_json::from_str(json).unwrap();
-    let prefix = crate::series_index::samples::samples_prefix(frozen.region_id, frozen.generation);
-    let manifest_path = format!("{prefix}manifest.json");
-    let part_path = format!("{prefix}part-0.samples");
-    store.write(&part_path, bytes.clone()).await.unwrap();
-    store.write(&manifest_path, json).await.unwrap();
-    let objects = vec![
-        crate::series_index::artifact::ArtifactObject {
-            path: manifest_path,
-            file_size: json.len() as u64,
-        },
-        crate::series_index::artifact::ArtifactObject {
-            path: part_path,
-            file_size: bytes.len() as u64,
-        },
-    ];
-    let artifact = crate::series_index::artifact::ArtifactMetadata {
-        format: ArtifactFormat::ColumnarSamples,
-        generation: frozen.generation,
-        file_size: (json.len() + bytes.len()) as u64,
-        objects,
-    };
-    let (purger, _) = series_index_channel(store.clone());
-    SamplesFileHandle::new(
-        RegionFileId::new(
-            store_api::storage::RegionId::from_u64(frozen.region_id),
-            frozen.source_file_id,
-        ),
-        SamplesEntry {
-            source_file_ids: Vec::new(),
-            window: None,
-            source_windows: Default::default(),
-            file_id: frozen.source_file_id,
-            artifact,
-        },
-        purger,
-    )
-}
-
-/// A frozen artifact written under hash-only identity must be rejected, never read:
-/// it is structurally valid and ordered, so nothing else distinguishes it, and the
-/// labels a collapsed block lost cannot be recovered from it.
-#[tokio::test]
-async fn frozen_v1_samples_fixture_is_rejected() {
-    let store = store();
-    let handle = frozen_v1_handle(&store).await;
-    let format = ColumnarSamplesFormat::default();
-    let error = format
-        .reader(store.clone(), handle)
-        .await
-        .err()
-        .expect("a v1 samples artifact must be rejected");
-    // The compatibility property, not the wording of the discriminator: the artifact is
-    // refused, and the remedy the caller is told about is a rebuild.
-    let message = error.to_string();
-    assert!(message.contains("rebuild"), "{message}");
 }
 
 /// Rewrites the stored root page so every field column carries an unknown codec, and returns a
 /// handle whose descriptor sizes match the rewritten bytes. Everything else stays valid.
-async fn unknown_field_codec(store: &ObjectStore, handle: SamplesFileHandle) -> SamplesFileHandle {
-    let (mut manifest, mut trailer, page, mut bytes) = root_page(store, &handle).await;
+async fn unknown_field_codec(store: &ObjectStore, handle: FileHandle) -> FileHandle {
+    let (manifest, mut trailer, page, mut bytes) = root_page(store, &handle).await;
     let Page::Leaf(mut blocks) = page else {
         panic!("the root page must be a leaf")
     };
@@ -1510,33 +1613,13 @@ async fn unknown_field_codec(store: &ObjectStore, handle: SamplesFileHandle) -> 
         offset: start as u64,
         stored: encoded.len() as u32,
         decoded: encoded.len() as u32,
-        checksum: codec::checksum(&encoded),
         encoding: 1,
         compression: 0,
     };
     // The payload area ends where the pages begin, so only the page's own reference and the
     // file length change.
-    trailer.file_length = (bytes.len() + TRAILER_SIZE as usize) as u64;
-    bytes.extend_from_slice(&trailer.encode());
-    let part_path = manifest.part_path(0);
-    store.write(&part_path, bytes.clone()).await.unwrap();
-    manifest.files[0].file_size = bytes.len() as u64;
-    let manifest_path = manifest.path();
-    let json = serde_json::to_vec(&manifest).unwrap();
-    store.write(&manifest_path, json.clone()).await.unwrap();
-    let mut entry = handle.entry().clone();
-    for object in &mut entry.artifact.objects {
-        if object.path == part_path {
-            object.file_size = bytes.len() as u64;
-        } else if object.path == manifest_path {
-            object.file_size = json.len() as u64;
-        } else {
-            panic!("unexpected samples object {}", object.path);
-        }
-    }
-    entry.artifact.file_size = entry.artifact.objects.iter().map(|o| o.file_size).sum();
-    let (purger, _receiver) = series_index_channel(store.clone());
-    SamplesFileHandle::new(handle.file_id(), entry, purger)
+    bytes.extend_from_slice(&encode_tail(&manifest, 0, &[trailer]));
+    rewrite_part(store, handle, bytes).await
 }
 
 /// A column whose codec the format does not know can only be skipped: a query that does not
@@ -1629,12 +1712,10 @@ async fn wide_schema_byte_bound_and_unsupported_input() {
     assert!(
         format
             .writer(wrong, store.clone(), &prefix, id, generation)
-            .await
             .is_err()
     );
     let mut writer = format
         .writer(m.clone(), store, &prefix, id, generation)
-        .await
         .unwrap();
     let mut bad = (*m).clone();
     bad.column_metadatas
@@ -1681,22 +1762,27 @@ impl mock::Write for FaultyWriter {
         self.inner.abort().await
     }
 }
+#[rstest::rstest]
 #[tokio::test]
-async fn output_failures_and_cancelled_finish_clean_up() {
+async fn output_failures_and_cancelled_finish_clean_up(#[values(false, true)] direct: bool) {
     let m = metadata();
-    let format = ColumnarSamplesFormat::default();
-    for (manifest_only, fail_write, cancel) in [
+    let format = ColumnarSamplesFormat {
+        part_bytes: 1,
+        ..Default::default()
+    };
+    for (second_part_only, fail_write, cancel) in [
         (false, true, false),
         (false, false, false),
         (true, false, false),
         (false, false, true),
+        (true, false, true),
     ] {
         let store = store();
         let closing = Arc::new(tokio::sync::Notify::new());
         let observed = closing.clone();
         let layer = MockLayerBuilder::default()
             .writer_factory(Arc::new(move |path, _, inner| {
-                if !manifest_only || path.ends_with("manifest.json") {
+                if !second_part_only || path.ends_with("part-1.samples") {
                     Box::new(FaultyWriter {
                         inner,
                         fail_write,
@@ -1711,29 +1797,50 @@ async fn output_failures_and_cancelled_finish_clean_up() {
         let id = FileId::random();
         let generation = FileId::random();
         let prefix = format!("{}/samples/{generation}/", m.region_id.as_u64());
-        let mut writer = format
-            .writer(
-                m.clone(),
-                store.clone().layer(layer),
-                &prefix,
-                id,
-                generation,
-            )
-            .await
-            .unwrap();
-        writer
-            .write(&batch(&m, &[(1, 1, 0, 1, 1, Some(7))], false))
-            .await
-            .unwrap();
+        let target = store.clone().layer(layer);
+        let batch = batch(
+            &m,
+            &[(1, 1, 0, 1, 1, Some(7)), (1, 2, 0, 2, 0, None)],
+            false,
+        );
+        let prefix_for_write = prefix.clone();
+        let metadata = m.clone();
+        let format = format.clone();
+        let write = async move {
+            if direct {
+                let region_id = metadata.region_id;
+                let mut writer = super::writer::SamplesWriter::memory(
+                    metadata,
+                    ColumnarSamplesFormat {
+                        part_bytes: 1,
+                        ..Default::default()
+                    },
+                )?;
+                writer.push_memory(&batch)?;
+                let part = writer.finish_memory()?;
+                assert_eq!(part.parts().len(), 2);
+                part.upload(&target, &prefix_for_write, region_id, None)
+                    .await
+            } else {
+                let mut writer =
+                    format.writer(metadata, target, &prefix_for_write, id, generation)?;
+                writer.write(&batch).await?;
+                writer.finish().await.map(|_| ())
+            }
+        };
         if cancel {
-            let task = tokio::spawn(async move { writer.finish().await });
+            let task = tokio::spawn(write);
             tokio::time::timeout(Duration::from_secs(5), closing.notified())
                 .await
                 .unwrap();
             task.abort();
             assert!(task.await.unwrap_err().is_cancelled());
+            if direct {
+                // Flush owns the final objects when it cancels a direct upload.
+                continue;
+            }
         } else {
-            assert!(writer.finish().await.is_err());
+            assert!(write.await.is_err());
         }
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -1773,14 +1880,11 @@ async fn batches_column_io_reuses_readers_and_releases_reservations() {
         (1, 1, 30, 1, 1, Some(10)),
     ];
     let handle = build(&format, &store, m.clone(), &[batch(&m, &input, false)]).await;
-    let part_size = handle
-        .entry()
-        .artifact
-        .objects
-        .iter()
-        .find(|object| object.path.ends_with(".samples"))
-        .unwrap()
-        .file_size;
+    let FileFormat::NarthexSamples(samples) = &handle.meta_ref().format else {
+        unreachable!()
+    };
+    let part_size = samples.parts[0].file_size;
+    let tail_size = samples.parts[0].tail_size;
     let reads = Arc::new(Mutex::new(Vec::new()));
     let creations = Arc::new(AtomicUsize::new(0));
     let observed = reads.clone();
@@ -1816,11 +1920,10 @@ async fn batches_column_io_reuses_readers_and_releases_reservations() {
     assert_eq!(1, creations.load(Ordering::Relaxed));
     {
         let reads = reads.lock().unwrap();
-        // Each stream reads framing/root, one payload read across both blocks, and the part's
-        // exact keys from the key area.
-        assert_eq!(10, reads.len());
+        // Both streams reuse the tail, then read the root, payload, and key frames.
+        assert_eq!(8, reads.len());
         assert_eq!(
-            2 * part_size,
+            2 * (part_size - HEADER_SIZE - tail_size),
             reads
                 .iter()
                 .map(|(_, range)| range.size().unwrap())
@@ -1922,15 +2025,14 @@ async fn boundary_blocks_fetch_remaining_columns_only_for_selected_rows() {
         .await
         .unwrap();
     assert!(batches.is_empty());
-    assert_eq!(1, creations.load(Ordering::Relaxed));
+    assert_eq!(2, creations.load(Ordering::Relaxed));
     // Anchor the timestamp read by provenance rather than by position: the timestamp chunk is
     // the first chunk of a part, so its read starts at the payload header. Positional indexing
     // would silently point at the key-area read instead.
     let timestamp_read = {
         let reads = reads.lock().unwrap();
-        // Header, trailer, root, the selected block's key, then timestamps only. The other part
-        // is pruned.
-        assert_eq!(5, reads.len());
+        // Only the first part reads its root, key frames, and timestamps.
+        assert_eq!(4, reads.len());
         reads
             .iter()
             .find(|(_, range)| range.offset() == HEADER_SIZE)
@@ -1951,9 +2053,8 @@ async fn boundary_blocks_fetch_remaining_columns_only_for_selected_rows() {
     assert_eq!(input[1..5], collect_rows(&batches));
     assert_eq!(2, creations.load(Ordering::Relaxed));
     let reads = reads.lock().unwrap();
-    // Both boundary blocks read timestamps before fetching remaining columns, and each part
-    // reads its own keys.
-    assert_eq!(12, reads.len());
+    // Both boundary blocks read timestamps before fetching remaining columns.
+    assert_eq!(10, reads.len());
     assert_eq!(
         Some(&timestamp_read),
         reads
@@ -2001,11 +2102,8 @@ async fn series_read_windows_are_bounded_and_gap_rows_are_not_returned() {
     assert_eq!(input, collect_rows(&all));
     let (full_bytes, first_window_bytes) = {
         let reads = reads.lock().unwrap();
-        // Header, trailer, root (one leaf: a fixed 56-byte descriptor no longer carries the
-        // series key, so this fixture's 260 blocks fit one page where a key-carrying descriptor
-        // needed two), three windows of at most 128 blocks, and one merged key read for the
-        // page's selected keys.
-        assert_eq!(7, reads.len());
+        // One root, three payload windows, and the selected keys. The tail was read at open.
+        assert_eq!(6, reads.len());
         // The initial read-ahead window is the first read of block 0's first column: it starts
         // at the payload header, while the header, trailer, and page reads do not. Anchor on
         // that range rather than on an index so a reordered traversal cannot point the
@@ -2068,7 +2166,7 @@ async fn series_read_windows_are_bounded_and_gap_rows_are_not_returned() {
     assert_eq!(vec![input[0], input[2]], collect_rows(&selected));
     // The intervening series is read as a gap, but never decoded or returned: only the
     // leaf that owns both selected blocks and one payload window are fetched.
-    assert_eq!(5, reads.lock().unwrap().len());
+    assert_eq!(4, reads.lock().unwrap().len());
 
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
     // The first pool rejects read-ahead outright. The second admits the first 128-block,
@@ -2115,162 +2213,6 @@ async fn series_read_windows_are_bounded_and_gap_rows_are_not_returned() {
     }
 }
 
-#[ignore = "TODO(narthex-merge): native payload byte cache is disabled after the merge; re-enable with a dedicated page-cache budget"]
-#[tokio::test]
-async fn aligned_payload_cache_reuses_gap_bytes_across_readers() {
-    use crate::cache::{CacheManager, CacheStrategy};
-    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
-
-    let store = store();
-    let m = metadata();
-    let input = (1..=2)
-        .flat_map(|id| (0..3).map(move |t| (1, id, t, 1, 1, Some(t as u64))))
-        .collect::<Vec<_>>();
-    let handle = build(
-        &ColumnarSamplesFormat::default(),
-        &store,
-        m.clone(),
-        &[batch(&m, &input, false)],
-    )
-    .await;
-    // The part's key area, so the loop below can tell a key read from a payload read.
-    let (_, framing, _, _) = root_page(&store, &handle).await;
-    let key_area = framing.keys();
-    let reads = Arc::new(Mutex::new(Vec::new()));
-    let observed = reads.clone();
-    let store = store.layer(
-        MockLayerBuilder::default()
-            .reader_factory(Arc::new(move |path, _, inner| {
-                Box::new(RecordingRead {
-                    inner,
-                    path: path.into(),
-                    reads: observed.clone(),
-                })
-            }))
-            .build()
-            .unwrap(),
-    );
-    let strategy = CacheStrategy::EnableAll(Arc::new(
-        CacheManager::builder()
-            .page_cache_size(1024 * 1024)
-            .sst_meta_cache_size(1024 * 1024)
-            .build(),
-    ));
-    let namespace = FileId::random();
-    for id in [1, 2, 1] {
-        reads.lock().unwrap().clear();
-        let reader = reader::SamplesReader::open_cached(
-            store.clone(),
-            handle.clone(),
-            strategy.columnar_metadata(namespace),
-        )
-        .await
-        .unwrap()
-        .with_payload_cache(strategy.columnar_payload(namespace));
-        let mut request = full_request();
-        request.keys = Some([exact(&m, &["a", "b"], 1, id)].into());
-        request.start = Some(1);
-        request.end = Some(3);
-        let rows = reader
-            .read(request)
-            .unwrap()
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap();
-        assert_eq!(
-            input
-                .iter()
-                .copied()
-                .filter(|r| r.1 == id && r.2 >= 1)
-                .collect::<Vec<_>>(),
-            collect_rows(&rows)
-        );
-        if id == 2 {
-            // A different series reuses the aligned over-read for its payload, including boundary
-            // values. Its exact key is new, and the key area is part of the same part file, so
-            // the only read left is the aligned block that covers it.
-            let reads = reads.lock().unwrap();
-            assert!(
-                reads.len() <= 1
-                    && reads.iter().all(|(_, range)| {
-                        range.offset() >= key_area.start
-                            && range.offset() + range.size().unwrap() <= key_area.end
-                    }),
-                "a different series must reuse the aligned over-read, including boundary values"
-            );
-        }
-    }
-    let reader =
-        reader::SamplesReader::open_cached(store, handle, strategy.columnar_metadata(namespace))
-            .await
-            .unwrap()
-            .with_payload_cache(strategy.columnar_payload(namespace));
-    let pool = Arc::new(GreedyMemoryPool::new(1024 * 1024));
-    let mut request = full_request();
-    request.memory_pool = Some(pool.clone());
-    let mut stream = reader.read(request).unwrap();
-    assert!(stream.try_next().await.unwrap().is_some());
-    assert!(pool.reserved() > 0);
-    drop(stream);
-    assert_eq!(0, pool.reserved());
-    let pool = Arc::new(GreedyMemoryPool::new(1));
-    let mut request = full_request();
-    request.memory_pool = Some(pool.clone());
-    assert!(reader.read(request).unwrap().try_next().await.is_err());
-    assert_eq!(0, pool.reserved());
-}
-
-#[tokio::test]
-async fn aligned_payload_cache_assembles_columns_across_blocks() {
-    use crate::cache::{CacheManager, CacheStrategy};
-    let store = store();
-    let m = metadata();
-    // Non-repeating payload bits force a value column across cache boundaries.
-    let input = (0..8192)
-        .map(|t| {
-            (
-                1,
-                1,
-                t,
-                1,
-                1,
-                Some((t as u64).wrapping_mul(0x9e3779b97f4a7c15)),
-            )
-        })
-        .collect::<Vec<_>>();
-    let handle = build(
-        &ColumnarSamplesFormat::default(),
-        &store,
-        m.clone(),
-        &[batch(&m, &input, false)],
-    )
-    .await;
-    let strategy = CacheStrategy::EnableAll(Arc::new(
-        CacheManager::builder().page_cache_size(1024 * 1024).build(),
-    ));
-    let reader = reader::SamplesReader::open(store, handle)
-        .await
-        .unwrap()
-        .with_payload_cache(strategy.columnar_payload(FileId::random()));
-    let (a, b) = tokio::join!(
-        reader.read(full_request()).unwrap().try_collect::<Vec<_>>(),
-        reader.read(full_request()).unwrap().try_collect::<Vec<_>>()
-    );
-    assert_eq!(input, collect_rows(&a.unwrap()));
-    assert_eq!(input, collect_rows(&b.unwrap()));
-    assert_eq!(
-        input,
-        collect_rows(
-            &reader
-                .read(full_request())
-                .unwrap()
-                .try_collect::<Vec<_>>()
-                .await
-                .unwrap()
-        )
-    );
-}
-
 /// Keys live in the part's key area, not in the metadata pages: a page keeps a fixed-size
 /// reference whatever the key length is, and the area holds one copy per covered series.
 #[tokio::test]
@@ -2296,11 +2238,9 @@ async fn keys_are_kept_out_of_metadata_pages() {
         page.retained_size()
     );
     assert_eq!(
-        keys.iter()
-            .map(|key| key.len() as u64 + KEY_CHECKSUM_BYTES)
-            .sum::<u64>(),
-        trailer.key_end - trailer.payload_end,
-        "the key area holds one copy of each key and its checksum"
+        keys.iter().map(|key| key.len() as u64).sum::<u64>(),
+        trailer.logical_key_end - trailer.payload_end,
+        "the key area holds one copy of each key"
     );
 }
 
@@ -2434,12 +2374,12 @@ async fn exact_key_is_emitted_once_per_batch() {
         .unwrap();
     assert_eq!(8192, batches.iter().map(|b| b.num_rows()).sum::<usize>());
     let expected = exact(&m, &[label.as_str(), "z"], 1, 7);
-    assert!(batches.iter().all(|batch| batch.key == expected));
+    assert!(batches.iter().all(|batch| batch.key() == &expected));
     // The key is the batch's, not a column: the artifact schema keeps it, output batches do not.
     assert!(
         batches
             .iter()
-            .all(|batch| batch.batch.column_by_name(PRIMARY_KEY).is_none())
+            .all(|batch| batch.column_by_name(PRIMARY_KEY).is_none())
     );
     assert_eq!(0, pool.reserved());
 }
@@ -2542,54 +2482,809 @@ async fn sparse_cached_reads_fit_the_scan_pool(#[case] capacity: usize) {
     )
     .await;
     let strategy = CacheStrategy::EnableAll(Arc::new(
-        CacheManager::builder()
-            .page_cache_size(16 * 1024 * 1024)
-            .build(),
+        CacheManager::builder().page_cache_size(1024 * 1024).build(),
     ));
-    for cached in [false, true] {
-        let mut reader = reader::SamplesReader::open(store.clone(), handle.clone())
+    let reader =
+        reader::SamplesReader::open_cached(store, handle, REGION_DIR, strategy.columnar_metadata())
             .await
             .unwrap();
-        if cached {
-            reader = reader.with_payload_cache(strategy.columnar_payload(FileId::random()));
-        }
-        let pool = Arc::new(GreedyMemoryPool::new(capacity));
+    let pool = Arc::new(GreedyMemoryPool::new(capacity));
+    let mut request = full_request();
+    request.memory_pool = Some(pool.clone());
+    request.keys = Some(
+        (0..256)
+            .step_by(2)
+            .map(|tsid| exact(&m, &["a", "b"], 1, tsid))
+            .collect(),
+    );
+    let rows = reader
+        .read(request.clone())
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(
+        collect_rows(&rows),
+        input
+            .iter()
+            .copied()
+            .filter(|r| r.1 % 2 == 0)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[tokio::test]
+async fn aligned_payload_cache_reuses_gap_bytes_across_readers() {
+    use crate::cache::{CacheManager, CacheStrategy};
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    let store = store();
+    let m = metadata();
+    let input = (1..=2)
+        .flat_map(|id| (0..3).map(move |t| (1, id, t, 1, 1, Some(t as u64))))
+        .collect::<Vec<_>>();
+    let handle = build(
+        &ColumnarSamplesFormat::default(),
+        &store,
+        m.clone(),
+        &[batch(&m, &input, false)],
+    )
+    .await;
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let observed = reads.clone();
+    let store = store.layer(
+        MockLayerBuilder::default()
+            .reader_factory(Arc::new(move |path, _, inner| {
+                Box::new(RecordingRead {
+                    inner,
+                    path: path.into(),
+                    reads: observed.clone(),
+                })
+            }))
+            .build()
+            .unwrap(),
+    );
+    let strategy = CacheStrategy::EnableAll(Arc::new(
+        CacheManager::builder()
+            .page_cache_size(1024 * 1024)
+            .sst_meta_cache_size(1024 * 1024)
+            .build(),
+    ));
+    for id in [1, 2] {
+        reads.lock().unwrap().clear();
+        let reader = reader::SamplesReader::open_cached(
+            store.clone(),
+            handle.clone(),
+            REGION_DIR,
+            strategy.columnar_metadata(),
+        )
+        .await
+        .unwrap();
         let mut request = full_request();
-        request.memory_pool = Some(pool.clone());
-        request.keys = Some(
-            (0..256)
-                .step_by(2)
-                .map(|tsid| exact(&m, &["a", "b"], 1, tsid))
-                .collect(),
+        request.keys = Some([exact(&m, &["a", "b"], 1, id)].into());
+        request.start = Some(1);
+        request.end = Some(3);
+        let rows = reader
+            .read(request)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(
+            input
+                .iter()
+                .copied()
+                .filter(|r| r.1 == id && r.2 >= 1)
+                .collect::<Vec<_>>(),
+            collect_rows(&rows)
         );
-        for warm in [false, true] {
-            if warm && cached {
-                let mut prime = request.clone();
-                prime.memory_pool = None;
-                reader
-                    .read(prime)
-                    .unwrap()
-                    .try_collect::<Vec<_>>()
-                    .await
-                    .unwrap();
-            }
-            let rows = reader
-                .read(request.clone())
-                .unwrap()
-                .try_collect::<Vec<_>>()
-                .await
-                .unwrap();
-            assert_eq!(
-                collect_rows(&rows),
-                input
-                    .iter()
-                    .copied()
-                    .filter(|r| r.1 % 2 == 0)
-                    .collect::<Vec<_>>()
+        if id == 2 {
+            assert!(
+                reads.lock().unwrap().is_empty(),
+                "a different series must reuse the aligned over-read, including boundary values"
             );
-            assert_eq!(pool.reserved(), 0);
         }
     }
+    let reader =
+        reader::SamplesReader::open_cached(store, handle, REGION_DIR, strategy.columnar_metadata())
+            .await
+            .unwrap();
+    let pool = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+    let mut request = full_request();
+    request.memory_pool = Some(pool.clone());
+    let mut stream = reader.read(request).unwrap();
+    assert!(stream.try_next().await.unwrap().is_some());
+    assert!(pool.reserved() > 0);
+    drop(stream);
+    assert_eq!(0, pool.reserved());
+    let pool = Arc::new(GreedyMemoryPool::new(1));
+    let mut request = full_request();
+    request.memory_pool = Some(pool.clone());
+    assert!(reader.read(request).unwrap().try_next().await.is_err());
+    assert_eq!(0, pool.reserved());
 }
 
 mod keys;
+
+/// Narthex readers pin the samples SST until the stream is dropped.
+#[tokio::test]
+async fn narthex_file_reader_pins_sst_lifetime() {
+    use crate::sst::file_purger::FilePurger;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct CountingPurger(Arc<AtomicUsize>);
+    impl FilePurger for CountingPurger {
+        fn purge_file(&self, _: FileMeta) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let store = store();
+    let meta = metadata();
+    let rows = vec![
+        (1, 2, 100, 7, 0, Some(1.5f64.to_bits())),
+        (1, 2, 101, 8, 0, None),
+    ];
+    let built = build(
+        &ColumnarSamplesFormat::default(),
+        &store,
+        meta.clone(),
+        &[batch(&meta, &rows, false)],
+    )
+    .await;
+    let file_meta = built.meta_ref();
+    let restored: FileMeta =
+        serde_json::from_str(&serde_json::to_string(file_meta).unwrap()).unwrap();
+    assert_eq!(file_meta, &restored);
+    drop(built);
+    let purged = Arc::new(AtomicUsize::new(0));
+    let file = FileHandle::new(restored, Arc::new(CountingPurger(purged.clone())));
+    let reader = reader::SamplesReader::open(store, file.clone(), REGION_DIR)
+        .await
+        .unwrap();
+    file.mark_deleted();
+    drop(file);
+    let stream = reader.read(full_request()).unwrap();
+    drop(reader);
+    assert_eq!(0, purged.load(Ordering::Relaxed));
+    let batches: Vec<_> = stream.try_collect().await.unwrap();
+    assert_eq!(rows, collect_rows(&batches));
+    assert_eq!(1, purged.load(Ordering::Relaxed));
+}
+
+#[test]
+fn narthex_region_schema_rejected_before_writes() {
+    let options = crate::region::options::RegionOptions {
+        sst_format: Some(crate::sst::FormatType::Narthex),
+        ..Default::default()
+    };
+    options.validate_schema(&metadata()).unwrap();
+    let unsupported_field = sst_region_metadata_with_encoding(PrimaryKeyEncoding::Sparse);
+    assert!(options.validate_schema(&unsupported_field).is_err());
+    let dense = sst_region_metadata_with_encoding(PrimaryKeyEncoding::Dense);
+    assert!(options.validate_schema(&dense).is_err());
+}
+
+#[tokio::test]
+async fn narthex_write_error_cleans_completed_parts_before_returning() {
+    let store = store();
+    let metadata = metadata();
+    let format = ColumnarSamplesFormat {
+        block_rows: 1,
+        part_bytes: 1,
+        ..Default::default()
+    };
+    let mut writer = format
+        .writer(
+            metadata.clone(),
+            store.clone(),
+            "narthex-error/",
+            FileId::random(),
+            FileId::random(),
+        )
+        .unwrap();
+    writer
+        .write(&batch(
+            &metadata,
+            &[
+                (1, 1, 1000, 1, 0, Some(1.0_f64.to_bits())),
+                (1, 2, 1000, 1, 0, Some(2.0_f64.to_bits())),
+                (1, 3, 1000, 1, 0, Some(3.0_f64.to_bits())),
+            ],
+            true,
+        ))
+        .await
+        .unwrap();
+    assert!(
+        !store
+            .list_with("narthex-error/")
+            .recursive(true)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let error = crate::series_index::columnar::invalid("injected source error");
+    let error = crate::sst::narthex::abort_narthex_write(writer, error).await;
+    assert!(error.to_string().contains("injected source error"));
+    assert!(
+        store
+            .list_with("narthex-error/")
+            .recursive(true)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn narthex_prepared_discovery_empty_projection_skips_payload() {
+    let store = store();
+    let metadata = metadata();
+    let rows = (1..=2)
+        .flat_map(|id| (0..10).map(move |time| (1, id, time, 1, 1, Some(1.0f64.to_bits()))))
+        .collect::<Vec<_>>();
+    let handle = build(
+        &ColumnarSamplesFormat::default(),
+        &store,
+        metadata.clone(),
+        &[batch(&metadata, &rows, false)],
+    )
+    .await;
+    let (_, framing, _, _) = root_page(&store, &handle).await;
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let observed = reads.clone();
+    let store = store.layer(
+        MockLayerBuilder::default()
+            .reader_factory(Arc::new(move |path, _, inner| {
+                Box::new(RecordingRead {
+                    inner,
+                    path: path.into(),
+                    reads: observed.clone(),
+                })
+            }))
+            .build()
+            .unwrap(),
+    );
+    let reader = reader::SamplesReader::open(store, handle, REGION_DIR)
+        .await
+        .unwrap();
+    let discovered = reader
+        .read(SamplesReadRequest::default())
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(
+        20,
+        discovered
+            .iter()
+            .map(|batch| batch.num_rows())
+            .sum::<usize>()
+    );
+    assert!(discovered.iter().all(|batch| batch.num_columns() == 0));
+    assert_eq!(
+        2,
+        discovered
+            .iter()
+            .map(|batch| batch.key())
+            .collect::<BTreeSet<_>>()
+            .len()
+    );
+    let reads = reads.lock().unwrap();
+    assert!(reads.iter().any(|(path, _)| path.ends_with(".samples")));
+    for (path, range) in reads.iter().filter(|(path, _)| path.ends_with(".samples")) {
+        let end = range.offset() + range.size().unwrap();
+        assert!(
+            end <= HEADER_SIZE || range.offset() >= framing.payload_end,
+            "preparation read sample payload: {path} {range:?}"
+        );
+    }
+}
+
+/// Native histogram fields round-trip through an artifact. A block ends before its histogram
+/// chunk would outgrow the chunk limit, and the stored chunk is only readable as the field type
+/// the manifest records.
+#[rstest::rstest]
+#[case::series_blocks(false)]
+#[case::ipc_retry(true)]
+#[tokio::test]
+async fn native_histogram_fields_round_trip_and_split_by_chunk_limit(#[case] ipc_pages: bool) {
+    use datatypes::arrow::compute::concat;
+
+    use super::histogram::tests::{TestHistogram, fixture, histogram_array};
+
+    let mut m = sst_region_metadata_with_encoding(PrimaryKeyEncoding::Sparse);
+    m.column_metadatas
+        .iter_mut()
+        .find(|c| c.column_id == 2)
+        .unwrap()
+        .column_schema
+        .data_type = native_histogram_value_type().clone();
+    let m = Arc::new(m);
+    let small = histogram_array(&fixture());
+    // Bucket counts whose XOR deltas stay wide, so the rows together encode past one chunk.
+    let large = histogram_array(
+        &(0..24)
+            .map(|i| {
+                Some(TestHistogram {
+                    sum: i as f64,
+                    positive_spans: vec![(0, 8000)],
+                    floats: Some((
+                        8000.0,
+                        0.0,
+                        (0..8000).map(|j| ((i * 8000 + j) as f64).sqrt()).collect(),
+                        vec![],
+                    )),
+                    ..Default::default()
+                })
+            })
+            .collect::<Vec<_>>(),
+    );
+    assert!(histogram::encode(&large).unwrap().len() > metadata::CHUNK_LIMIT);
+    let values = concat(&[&small as &dyn Array, &large]).unwrap();
+    let keys = (0..values.len())
+        .map(|i| new_sparse_primary_key(&["a", "b"], &m, 1, if i < small.len() { 1 } else { 2 }))
+        .collect::<Vec<_>>();
+    let times = (0..small.len() as i64)
+        .chain(0..large.len() as i64)
+        .collect::<Vec<_>>();
+    let input = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("field_0", values.data_type().clone(), true),
+            Field::new(
+                "ts",
+                DataType::Timestamp(datatypes::arrow::datatypes::TimeUnit::Millisecond, None),
+                false,
+            ),
+            Field::new("__primary_key", DataType::Binary, false),
+            Field::new(SEQUENCE, DataType::UInt64, false),
+            Field::new(OPERATION, DataType::UInt8, false),
+        ])),
+        vec![
+            values.clone(),
+            Arc::new(datatypes::arrow::array::TimestampMillisecondArray::from(
+                times,
+            )),
+            Arc::new(BinaryArray::from_iter_values(
+                keys.iter().map(Vec::as_slice),
+            )),
+            Arc::new(UInt64Array::from(vec![1; values.len()])),
+            Arc::new(UInt8Array::from(vec![1; values.len()])),
+        ],
+    )
+    .unwrap();
+    if ipc_pages {
+        let store = store();
+        let format = ColumnarSamplesFormat {
+            ipc_pages: true,
+            ..Default::default()
+        };
+        let file_id = FileId::random();
+        let prefix = location::narthex_file_dir(REGION_DIR, file_id);
+        let mut writer = writer::SamplesWriter::new(
+            format.clone(),
+            m.clone(),
+            store.clone(),
+            &prefix,
+            file_id,
+            file_id,
+        )
+        .unwrap();
+        // The first attempt crosses the series boundary and exceeds the cap.
+        // Each individual row fits, so nothing should be lost during retry.
+        writer.set_ipc_sample_bytes_limit(256 * 1024);
+        writer.write(&input).await.unwrap();
+        let artifact = Box::new(writer).finish().await.unwrap();
+        let handle = samples_handle(
+            RegionFileId::new(m.region_id, file_id),
+            artifact
+                .objects
+                .iter()
+                .map(NarthexSamplePartMeta::try_from)
+                .collect::<Result<_>>()
+                .unwrap(),
+        );
+        let bytes = store
+            .read(&sample_part_path(&handle, 0))
+            .await
+            .unwrap()
+            .to_vec();
+        assert!(part_groups(&bytes).len() > 1);
+        let batches = format
+            .reader(store, handle)
+            .await
+            .unwrap()
+            .read(request(&["field_0", "ts"]))
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let decoded = concat(
+            &batches
+                .iter()
+                .map(|batch| batch.column(0).as_ref())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert_eq!(&values, &decoded);
+        let decoded_time = concat(
+            &batches
+                .iter()
+                .map(|batch| batch.column(1).as_ref())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert_eq!(input.column_by_name("ts").unwrap(), &decoded_time);
+        return;
+    }
+
+    let mut bulk = super::writer::SamplesWriter::memory(m.clone(), Default::default()).unwrap();
+    bulk.push_memory(&input).unwrap();
+    let encoded = bulk.finish_memory().unwrap();
+    let batches = encoded
+        .read(input.schema())
+        .collect::<crate::error::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(
+        input,
+        datatypes::arrow::compute::concat_batches(&input.schema(), &batches).unwrap()
+    );
+    let store = store();
+    let format = ColumnarSamplesFormat::default();
+    // Two input batches, so a block also concatenates rows borrowed from different batches.
+    let handle = build(
+        &format,
+        &store,
+        m.clone(),
+        &[input.slice(0, 10), input.slice(10, input.num_rows() - 10)],
+    )
+    .await;
+    let read = |handle: FileHandle| {
+        let store = store.clone();
+        let format = format.clone();
+        async move {
+            format
+                .reader(store, handle)
+                .await
+                .unwrap()
+                .read(request(&["field_0"]))
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+        }
+    };
+    let batches = read(handle.clone()).await.unwrap();
+    assert!(
+        batches.len() > 2,
+        "the large series spans more than one block"
+    );
+    let decoded = concat(
+        &batches
+            .iter()
+            .map(|b| b.column(0).as_ref())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    assert_eq!(&values, &decoded);
+
+    let mut stored = manifest(&store, &handle).await;
+    stored.fields[0].data_type = FLOAT64_TYPE.to_string();
+    let bytes = store
+        .read(&sample_part_path(&handle, 0))
+        .await
+        .unwrap()
+        .to_vec();
+    let groups = part_groups(&bytes);
+    let mut rewritten = bytes[..bytes.len() - part_tail_size(&bytes)].to_vec();
+    rewritten.extend(encode_tail(&stored, 0, &groups));
+    let handle = rewrite_part(&store, handle, rewritten).await;
+    let error = read(handle).await.unwrap_err();
+    assert!(
+        error.to_string().contains("does not match its field type"),
+        "{error}"
+    );
+}
+
+/// Read-ahead must not fail a histogram block that fits the pool on its own. The histogram
+/// reservation is only known once the chunk header is read, after the block's first reservation.
+#[tokio::test]
+async fn histogram_reservation_releases_read_ahead() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool, MemoryReservation};
+
+    #[derive(Debug)]
+    struct PeakPool {
+        inner: GreedyMemoryPool,
+        peak: AtomicUsize,
+    }
+    impl std::fmt::Display for PeakPool {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "peak")
+        }
+    }
+    impl MemoryPool for PeakPool {
+        fn name(&self) -> &str {
+            "peak"
+        }
+        fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+            self.inner.grow(reservation, additional);
+            self.peak
+                .fetch_max(self.inner.reserved(), Ordering::Relaxed);
+        }
+        fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+            self.inner.shrink(reservation, shrink);
+        }
+        fn try_grow(
+            &self,
+            reservation: &MemoryReservation,
+            additional: usize,
+        ) -> datafusion::common::Result<()> {
+            self.inner.try_grow(reservation, additional)?;
+            self.peak
+                .fetch_max(self.inner.reserved(), Ordering::Relaxed);
+            Ok(())
+        }
+        fn reserved(&self) -> usize {
+            self.inner.reserved()
+        }
+    }
+
+    let mut m = sst_region_metadata_with_encoding(PrimaryKeyEncoding::Sparse);
+    m.column_metadatas
+        .iter_mut()
+        .find(|c| c.column_id == 2)
+        .unwrap()
+        .column_schema
+        .data_type = native_histogram_value_type().clone();
+    let m = Arc::new(m);
+    // Equal, compressible rows: several equal blocks whose chunks all fit one read-ahead window.
+    let values = histogram_array(
+        &(0..300)
+            .map(|_| {
+                Some(TestHistogram {
+                    positive_spans: vec![(0, 1000)],
+                    floats: Some((1000.0, 0.0, vec![1.0; 1000], vec![])),
+                    ..Default::default()
+                })
+            })
+            .collect::<Vec<_>>(),
+    );
+    let store = store();
+    let format = ColumnarSamplesFormat::default();
+    let rows = values.len();
+    let key = new_sparse_primary_key(&["a", "b"], &m, 1, 1);
+    let input = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("field_0", values.data_type().clone(), true),
+            Field::new(
+                "ts",
+                DataType::Timestamp(datatypes::arrow::datatypes::TimeUnit::Millisecond, None),
+                false,
+            ),
+            Field::new("__primary_key", DataType::Binary, false),
+            Field::new(SEQUENCE, DataType::UInt64, false),
+            Field::new(OPERATION, DataType::UInt8, false),
+        ])),
+        vec![
+            Arc::new(values.clone()),
+            Arc::new(
+                datatypes::arrow::array::TimestampMillisecondArray::from_iter_values(
+                    0..rows as i64,
+                ),
+            ),
+            Arc::new(BinaryArray::from_iter_values(vec![key.as_slice(); rows])),
+            Arc::new(UInt64Array::from(vec![1; rows])),
+            Arc::new(UInt8Array::from(vec![1; rows])),
+        ],
+    )
+    .unwrap();
+    let handle = build(&format, &store, m.clone(), &[input]).await;
+    let reader = format.reader(store, handle).await.unwrap();
+    let read = |pool: Arc<dyn MemoryPool>| {
+        let mut request = request(&["field_0"]);
+        request.memory_pool = Some(pool);
+        reader.read(request).unwrap().try_collect::<Vec<_>>()
+    };
+    let peak = Arc::new(PeakPool {
+        inner: GreedyMemoryPool::new(usize::MAX),
+        peak: AtomicUsize::new(0),
+    });
+    assert!(read(peak.clone()).await.unwrap().len() > 2);
+    // The peak decodes a block while the window is held. The same block needs less without the
+    // window, so a pool one byte smaller must still read everything.
+    let pool = Arc::new(GreedyMemoryPool::new(peak.peak.load(Ordering::Relaxed) - 1));
+    let batches = read(pool.clone()).await.unwrap();
+    let decoded = datatypes::arrow::compute::concat(
+        &batches
+            .iter()
+            .map(|b| b.column(0).as_ref())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    assert_eq!(&values as &dyn Array, decoded.as_ref());
+    drop(batches);
+    assert_eq!(0, pool.reserved());
+}
+
+#[test]
+fn small_chunk_threshold_and_raw_fallback() {
+    let mut compressor = zstd::bulk::Compressor::new(1).unwrap();
+    let mut scratch = Vec::new();
+    for (input, compression) in [
+        (vec![0; 127], 0),
+        (vec![0; 128], 0),
+        (vec![0; 129], 1),
+        ((0..=128).collect(), 0),
+    ] {
+        let mut bytes = vec![42; 13];
+        bytes.extend_from_slice(&input);
+        let reference =
+            metadata::pack_chunk_tail(&mut compressor, &mut bytes, &mut scratch, 13, 1).unwrap();
+        assert_eq!(reference.compression, compression);
+        assert_eq!(&bytes[..13], &[42; 13]);
+        assert_eq!(reference.unpack(&bytes[13..]).unwrap(), input);
+    }
+}
+
+#[tokio::test]
+async fn samples_preserve_opaque_label_suffix() {
+    let meta = metadata();
+    let store = store();
+    let format = ColumnarSamplesFormat::default();
+    let mut key = new_sparse_primary_key(&["host", "z"], &meta, 1, 7);
+    key.truncate(23);
+    let input = keyed_batch(&meta, std::slice::from_ref(&key), &[100], false);
+    let handle = build(&format, &store, meta, &[input]).await;
+    let batches = format
+        .reader(store, handle)
+        .await
+        .unwrap()
+        .read(full_request())
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(batches[0].key().bytes(), key);
+    assert!(ExactSeriesKey::from_prevalidated_sparse_key(&key[..21]).is_none());
+}
+
+#[tokio::test]
+async fn ipc_pages_round_trip_with_series_spanning_parts() {
+    let store = store();
+    let meta = metadata();
+    let format = ColumnarSamplesFormat {
+        ipc_pages: true,
+        part_bytes: 1,
+        ..Default::default()
+    };
+    let mut rows: Vec<_> = (0..1100)
+        .map(|i| (1, 7, i, 2, (i % 2) as u8, (i % 3 != 0).then_some(i as u64)))
+        .collect();
+    rows.push((1, 8, 0, 1, 0, Some(99)));
+    let handle = build(&format, &store, meta.clone(), &[batch(&meta, &rows, true)]).await;
+    let objects = handle.meta_ref().narthex_objects(REGION_DIR).unwrap();
+    assert_eq!(2, objects.len());
+    let reader = format.reader(store, handle).await.unwrap();
+    let batches = reader
+        .read(full_request())
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(collect_rows(&batches), rows);
+    let request = SamplesReadRequest {
+        keys: Some(std::collections::BTreeSet::from([batches[0].key().clone()])),
+        start: Some(1023),
+        end: Some(1025),
+        ..full_request()
+    };
+    let filtered = reader
+        .read(request)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(collect_rows(&filtered), rows[1023..1025]);
+
+    let pages = reader
+        .read(SamplesReadRequest {
+            page_batches: true,
+            ..full_request()
+        })
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(collect_rows(&pages), rows);
+    assert!(
+        pages
+            .iter()
+            .all(|batch| matches!(batch, SamplesBatch::Page(_)))
+    );
+}
+
+/// Exercise the production writer at the cutoff with a series split between batches.
+#[tokio::test]
+async fn streamed_sst_selects_ipc_at_short_series_cutoff() {
+    use crate::access_layer::{AccessLayer, Metrics, OperationType, SstWriteRequest, WriteType};
+    use crate::cache::CacheManager;
+    use crate::sst::FormatType;
+    use crate::sst::parquet::WriteOptions;
+    use crate::test_util::TestEnv;
+    use crate::test_util::sst_util::new_flat_source_from_record_batches;
+    use store_api::region_request::PathType;
+
+    let mut env = TestEnv::new().await;
+    let access_layer = AccessLayer::new(
+        "test",
+        PathType::Bare,
+        env.init_object_store_manager(),
+        env.get_puffin_manager(),
+        env.get_intermediate_manager(),
+    );
+    let metadata = metadata();
+    for (points, expect_ipc) in [(7, true), (8, true), (9, false)] {
+        let rows = (1..=3)
+            .flat_map(|id| (0..points).map(move |time| (1, id, time, 2, 1, Some(id))))
+            .collect::<Vec<_>>();
+        let split = points as usize + 1;
+        let source = new_flat_source_from_record_batches(vec![
+            batch(&metadata, &rows[..split], true),
+            batch(&metadata, &rows[split..], true),
+        ]);
+        let files = access_layer
+            .write_sst(
+                SstWriteRequest {
+                    index_build_inputs: None,
+                    op_type: OperationType::Compact,
+                    metadata: metadata.clone(),
+                    source,
+                    cache_manager: Arc::new(CacheManager::builder().build()),
+                    max_sequence: None,
+                    sst_write_format: FormatType::Narthex,
+                    preserve_row_sequence: true,
+                    index_options: Default::default(),
+                    index_config: Default::default(),
+                    inverted_index_config: Default::default(),
+                    fulltext_index_config: Default::default(),
+                    bloom_filter_index_config: Default::default(),
+                },
+                &WriteOptions::default(),
+                &mut Metrics::new(WriteType::Compaction),
+            )
+            .await
+            .unwrap();
+        let [file] = files.as_slice() else {
+            panic!("expected one samples SST")
+        };
+        assert_eq!(3, file.num_series);
+        assert_eq!(rows.len(), file.num_rows);
+        let handle = FileHandle::new(
+            FileMeta {
+                region_id: metadata.region_id,
+                file_id: file.file_id,
+                file_size: file.file_size,
+                format: file.format.clone(),
+                ..Default::default()
+            },
+            new_noop_file_purger(),
+        );
+        let reader = reader::SamplesReader::open(
+            access_layer.object_store().clone(),
+            handle,
+            &access_layer.build_region_dir(metadata.region_id),
+        )
+        .await
+        .unwrap();
+        assert_eq!(expect_ipc, reader.supports_page_batches());
+        let batches = reader
+            .read(full_request())
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(rows, collect_rows(&batches));
+    }
+}

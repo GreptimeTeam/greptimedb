@@ -45,6 +45,7 @@ use crate::error::{
 use crate::metrics::{COMPACTION_STAGE_ELAPSED, FLUSH_ELAPSED, TAIL_REPLAY_ELAPSED};
 use crate::read::FlatSource;
 use crate::region::options::IndexOptions;
+use crate::series_index::samples::bulk::NarthexBulkPart;
 use crate::sst::file::{FileHandle, RegionFileId, RegionIndexId};
 use crate::sst::index::build::IndexBuildInputs;
 use crate::sst::index::intermediate::IntermediateManager;
@@ -402,6 +403,21 @@ impl AccessLayer {
             provider.can_merge_inputs &= write_opts.max_file_size.is_none();
         }
         let context = context.unwrap_or_default();
+        if request.sst_write_format == FormatType::Narthex {
+            if context.limits.is_some() {
+                return crate::error::UnsupportedOperationSnafu {
+                    err_msg: "Narthex table compaction is unsupported",
+                }
+                .fail();
+            }
+            return crate::sst::narthex::write_samples(
+                self,
+                request,
+                context.guard,
+                context.cancellation,
+            )
+            .await;
+        }
         let limits = context.limits;
         let guard = context.guard.clone();
         let cancellation = context.cancellation.clone();
@@ -439,12 +455,12 @@ impl AccessLayer {
             // bypass it.
             let store = self.object_store.clone();
             let path_provider = RegionFilePathFactory::new(self.table_dir.clone(), self.path_type);
-            let puffin_factory = if limits.is_some() {
-                self.puffin_manager_factory
-                    .clone()
-                    .with_write_buffer_size(write_opts.write_buffer_size.as_bytes() as usize)
+            let puffin_factory = self.puffin_manager_factory.clone();
+            #[cfg(feature = "enterprise")]
+            let puffin_factory = if let Some(limits) = limits {
+                puffin_factory.with_upload_limits(limits.upload_limits)
             } else {
-                self.puffin_manager_factory.clone()
+                puffin_factory
             };
             let indexer_builder = IndexerBuilderImpl {
                 index_build_inputs: request.index_build_inputs,
@@ -464,7 +480,7 @@ impl AccessLayer {
             // TODO(yingwen): If we support other non-fs stores without the write cache, then
             // we may have find a way to check whether we need the cleaner.
             let cleaner = TempFileCleaner::new(region_id, self.object_store.clone());
-            let mut writer = ParquetWriter::new_with_object_store(
+            let writer = ParquetWriter::new_with_object_store(
                 self.object_store.clone(),
                 request.metadata,
                 request.index_config,
@@ -482,6 +498,13 @@ impl AccessLayer {
             .with_write_guard(guard)
             .with_cancellation(cancellation)
             .with_memory_limits(limits);
+            #[cfg(feature = "enterprise")]
+            let writer = if let Some(limits) = limits {
+                writer.with_upload_limits(limits.upload_limits)
+            } else {
+                writer
+            };
+            let mut writer = writer;
             match request.sst_write_format {
                 FormatType::PrimaryKey => {
                     writer
@@ -491,6 +514,12 @@ impl AccessLayer {
                             write_opts,
                         )
                         .await?
+                }
+                FormatType::Narthex => {
+                    return crate::error::UnsupportedOperationSnafu {
+                        err_msg: "narthex writer must bypass Parquet cache",
+                    }
+                    .fail();
                 }
                 FormatType::Flat => {
                     writer
@@ -553,6 +582,27 @@ impl AccessLayer {
         }
 
         Ok(sst_info)
+    }
+
+    /// Uploads the complete sample parts before making their codec manifest available.
+    pub(crate) async fn put_narthex_part(
+        &self,
+        region: RegionId,
+        artifact: &NarthexBulkPart,
+        cache_manager: &CacheManagerRef,
+    ) -> Result<()> {
+        let prefix = crate::sst::location::narthex_file_dir(
+            &self.build_region_dir(region),
+            artifact.file_id(),
+        );
+        artifact
+            .upload(
+                &self.object_store,
+                &prefix,
+                region,
+                cache_manager.write_cache().map(Arc::as_ref),
+            )
+            .await
     }
 
     /// Puts encoded SST bytes to the write cache (if enabled) and uploads it to the object store.
@@ -649,7 +699,8 @@ impl AccessLayer {
                 }
 
                 let path = entry.path();
-                if !path.ends_with(".parquet") && !path.ends_with(".puffin") {
+                if !path.ends_with(".parquet") && !path.ends_with(".puffin")
+                    && crate::sst::location::parse_narthex_file_id(path).is_none() {
                     continue;
                 }
 
@@ -811,6 +862,11 @@ pub(crate) async fn new_fs_cache_store(root: &str) -> Result<ObjectStore> {
     // Preserve native filesystem prefixes such as Windows UNC shares.
     let atomic_write_dir = Path::new(root).join(ATOMIC_WRITE_DIR);
     clean_dir(&atomic_write_dir.to_string_lossy()).await?;
+
+    // A process can exit after the Narthex codec closes a part but before its upload.
+    let narthex_stage =
+        Path::new(root).join(crate::cache::write_cache::WriteCache::narthex_stage(""));
+    clean_dir(&narthex_stage.to_string_lossy()).await?;
 
     // Compatible code. Remove this after a major release.
     let old_atomic_temp_dir = join_dir(root, OLD_ATOMIC_WRITE_DIR);

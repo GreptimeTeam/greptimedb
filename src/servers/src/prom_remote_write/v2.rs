@@ -28,7 +28,7 @@ use api::greptime_proto::io::prometheus::write::v2::{Request, TimeSeries};
 #[cfg(test)]
 use api::v1::ColumnSchema;
 use api::v1::value::ValueData;
-use api::v1::{ColumnDataType, RowInsertRequest, Rows, SemanticType, Value};
+use api::v1::{ColumnDataType, RowInsertRequest, SemanticType, Value};
 use bytes::{Buf, Bytes};
 use common_memory_manager::{MemoryGuard, OnExhaustedPolicy};
 #[cfg(test)]
@@ -1076,16 +1076,8 @@ fn apply_remote_write_special_label(name: &str, value: &str, prom_ctx: &mut Prom
 fn into_context_req(tables: HashMap<PromCtx, HashMap<String, TableData>>) -> ContextReq {
     let mut ctx_req = ContextReq::default();
     for (prom_ctx, tables) in tables {
-        let mut opt = ContextOpt::default();
-        if let Some(schema) = prom_ctx.schema {
-            opt.set_schema(schema);
-        }
-        if let Some(physical_table) = prom_ctx.physical_table {
-            opt.set_physical_table(physical_table);
-        }
-
         ctx_req.add_rows(
-            opt,
+            ContextOpt::from(prom_ctx),
             tables.into_iter().map(|(table_name, table_data)| {
                 table_data_to_row_insert_request(table_name, table_data)
             }),
@@ -1095,17 +1087,9 @@ fn into_context_req(tables: HashMap<PromCtx, HashMap<String, TableData>>) -> Con
 }
 
 fn table_data_to_row_insert_request(table_name: String, table_data: TableData) -> RowInsertRequest {
-    let num_columns = table_data.num_columns();
-    let (schema, mut rows) = table_data.into_schema_and_rows();
-    for row in &mut rows {
-        if num_columns > row.values.len() {
-            row.values.resize(num_columns, Value { value_data: None });
-        }
-    }
-
     RowInsertRequest {
         table_name,
-        rows: Some(Rows { schema, rows }),
+        rows: Some(table_data.into_rows()),
     }
 }
 
@@ -1250,6 +1234,7 @@ pub mod test_util {
 mod tests {
     use std::sync::Arc;
 
+    use api::v1::Rows;
     use api::v1::value::ValueData;
     use common_query::prelude::{greptime_timestamp, greptime_value, set_default_prefix};
     use session::context::QueryContext;

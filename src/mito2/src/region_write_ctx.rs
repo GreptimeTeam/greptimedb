@@ -304,8 +304,23 @@ impl RegionWriteCtx {
         if self.has_skip_wal_writes {
             self.version.memtables.mutable.mark_skip_wal_writes();
         }
+        let mutable_memtable = self.version.memtables.mutable.clone();
+        // Held bytes shrink when the memtable encodes parts, so count written data by the decoded
+        // bytes, which only grow with writes.
+        let prev_decoded_bytes = self
+            .written_bytes
+            .as_ref()
+            .map(|_| mutable_memtable.decoded_bytes());
         self.write_mutations().await;
         self.write_bulk().await;
+        if let (Some(written_bytes), Some(prev_decoded_bytes)) =
+            (&self.written_bytes, prev_decoded_bytes)
+        {
+            let bytes = mutable_memtable
+                .decoded_bytes()
+                .saturating_sub(prev_decoded_bytes);
+            written_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+        }
         self.publish_sequence_and_entry_id();
     }
 
@@ -325,11 +340,6 @@ impl RegionWriteCtx {
         }
 
         let mutable_memtable = self.version.memtables.mutable.clone();
-        let prev_memory_usage = if self.written_bytes.is_some() {
-            Some(mutable_memtable.memory_usage())
-        } else {
-            None
-        };
 
         let mut mutations = mem::take(&mut self.wal_entry.mutations)
             .into_iter()
@@ -365,12 +375,6 @@ impl RegionWriteCtx {
                     notify.err = Some(Arc::new(err));
                 }
             }
-        }
-
-        if let Some(written_bytes) = &self.written_bytes {
-            let new_memory_usage = mutable_memtable.memory_usage();
-            let bytes = new_memory_usage.saturating_sub(prev_memory_usage.unwrap_or_default());
-            written_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
         }
     }
 
@@ -418,11 +422,6 @@ impl RegionWriteCtx {
             .start_timer();
 
         let mutable_memtable = &self.version.memtables.mutable;
-        let prev_memory_usage = if self.written_bytes.is_some() {
-            Some(mutable_memtable.memory_usage())
-        } else {
-            None
-        };
 
         if self.bulk_parts.len() == 1 {
             let part = self.bulk_parts.swap_remove(0);
@@ -451,12 +450,6 @@ impl RegionWriteCtx {
             } else {
                 self.put_num += num_rows;
             }
-        }
-
-        if let Some(written_bytes) = &self.written_bytes {
-            let new_memory_usage = mutable_memtable.memory_usage();
-            let bytes = new_memory_usage.saturating_sub(prev_memory_usage.unwrap_or_default());
-            written_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
         }
     }
 
