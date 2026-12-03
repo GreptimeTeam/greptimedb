@@ -14,6 +14,7 @@
 use std::collections::HashSet;
 
 use snafu::ensure;
+use store_api::storage::RegionId;
 
 use crate::engine::table_compaction::{
     PublicationContext, is_table_compaction_metadata_compatible, output,
@@ -205,5 +206,68 @@ fn validate_files(
             reason: "Invalid region-local compaction output"
         }
     );
+    validate_row_sequence_provenance(region_id, &edit.files_to_remove, &edit.files_to_add)
+}
+
+/// Rejects an output's original-row-sequence claim unless every pinned input
+/// proves it: a router decides per row which input feeds an output.
+fn validate_row_sequence_provenance(
+    region_id: RegionId,
+    inputs: &[FileMeta],
+    outputs: &[FileMeta],
+) -> Result<()> {
+    let claimed = outputs
+        .iter()
+        .any(|output| output.has_original_row_sequences());
+    ensure!(
+        !claimed
+            || inputs.iter().all(|input| {
+                input.region_id == region_id && input.has_original_row_sequences()
+            }),
+        InvalidRequestSnafu {
+            region_id,
+            reason: "Original row sequences are unprovable for this input inventory"
+        }
+    );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use store_api::storage::FileId;
+
+    use super::*;
+    use crate::sst::file::RowSequenceProvenance;
+
+    fn proved(region_id: RegionId, prove: bool) -> FileMeta {
+        let file_id = FileId::random();
+        FileMeta {
+            region_id,
+            file_id,
+            row_sequence_provenance: prove.then_some(RowSequenceProvenance::Original),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_unproved_input_rejects_original_output() {
+        let region_id = RegionId::new(1, 1);
+        let inputs = [proved(region_id, true), proved(region_id, false)];
+        let outputs = [proved(region_id, true)];
+
+        let error = validate_row_sequence_provenance(region_id, &inputs, &outputs).unwrap_err();
+        assert!(
+            matches!(&error, crate::error::Error::InvalidRequest { region_id: id, .. } if *id == region_id),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn test_proved_inputs_allow_original_output() {
+        let region_id = RegionId::new(1, 1);
+        let inputs = [proved(region_id, true), proved(region_id, true)];
+        let outputs = [proved(region_id, true)];
+
+        validate_row_sequence_provenance(region_id, &inputs, &outputs).unwrap();
+    }
 }

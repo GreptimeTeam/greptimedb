@@ -44,13 +44,15 @@ use rstest::rstest;
 use store_api::logstore::LogStore;
 use store_api::logstore::provider::Provider;
 use store_api::region_engine::{
-    RegionEngine, RegionManifestInfo, RegionRole, SettableRegionRoleState,
+    RegionEngine, RegionManifestInfo, RegionRole, SetRegionRoleStateResponse,
+    SettableRegionRoleState,
 };
 use store_api::region_request::{
     EnterStagingRequest, PathType, RegionAlterRequest, RegionBuildIndexRequest,
     RegionCatchupRequest, RegionCloseRequest, RegionCompactRequest,
-    RegionDiscardPendingTailsRequest, RegionDropRequest, RegionFlushRequest, RegionOpenRequest,
-    RegionPutRequest, RegionRequest, RegionTruncateRequest, StagingPartitionDirective,
+    RegionDiscardPendingTailsRequest, RegionDropRequest, RegionFlushReason, RegionFlushRequest,
+    RegionOpenRequest, RegionPutRequest, RegionRequest, RegionTruncateRequest,
+    StagingPartitionDirective,
 };
 use store_api::storage::{RegionId, ScanRequest};
 use tokio::sync::Semaphore;
@@ -3341,15 +3343,47 @@ async fn test_catchup_of_region_with_rows_in_memtable(
     assert_eq!(expected, count_rows(&region.engine, region.region_id).await);
 }
 
-/// Rows still in the source's WAL when ALTER enables skip_wal survive a migration.
+/// Downgrades the region as a migration does and returns the last entry id it reports.
+async fn downgrade(engine: &MitoEngine, region_id: RegionId) -> EntryId {
+    let response = engine
+        .set_region_role_state_gracefully(region_id, SettableRegionRoleState::DowngradingLeader)
+        .await
+        .unwrap();
+    assert!(
+        matches!(response, SetRegionRoleStateResponse::Success(_)),
+        "{response:?}"
+    );
+    let flush = RegionFlushRequest {
+        reason: Some(RegionFlushReason::Downgrading),
+        ..Default::default()
+    };
+    engine
+        .handle_request(region_id, RegionRequest::Flush(flush))
+        .await
+        .unwrap();
+    let response = engine
+        .set_region_role_state_gracefully(region_id, SettableRegionRoleState::Follower)
+        .await
+        .unwrap();
+    let SetRegionRoleStateResponse::Success(success) = response else {
+        panic!("{response:?}");
+    };
+    success.last_entry_id().unwrap()
+}
+
+/// Rows still in the source's WAL when ALTER enables skip_wal survive a migration: the source's
+/// downgrade does not flush them, and the candidate recovers them from the source's tail, by a
+/// handover from the reported last entry or by a takeover once that report was lost.
 #[rstest]
-#[case::handover(UptoKind::Reported, 6)]
-#[case::takeover(UptoKind::Listed, 6)]
-#[case::start_only_takeover(UptoKind::Listed, 0)]
+#[case::handover(UptoKind::Reported, 6, 0)]
+#[case::handover_after_flush(UptoKind::Reported, 6, 3)]
+#[case::takeover(UptoKind::Listed, 6, 0)]
+#[case::start_only_takeover(UptoKind::Listed, 0, 0)]
 #[tokio::test]
 async fn test_migration_replays_pre_alter_skip_wal_rows(
     #[case] kind: UptoKind,
     #[case] rows: usize,
+    #[case] flushed_rows: usize,
 ) {
     let wal_store = ObjectStore::new(Memory::default()).unwrap();
     let config = wal_config();
@@ -3369,8 +3403,19 @@ async fn test_migration_replays_pre_alter_skip_wal_rows(
         .await;
     let id = RegionId::new(1, 1);
     let (table_dir, schema, _) = create_leased_region_on(&source, id).await;
-    if rows > 0 {
-        put_range(&source, id, &schema, 0, rows).await;
+    let mut flushed_last = 0;
+    if flushed_rows > 0 {
+        put_range(&source, id, &schema, 0, flushed_rows).await;
+        flushed_last = source
+            .get_region(id)
+            .unwrap()
+            .version_control
+            .current()
+            .last_entry_id;
+        flush_region(&source, id, None).await;
+    }
+    if rows > flushed_rows {
+        put_range(&source, id, &schema, flushed_rows, rows).await;
     }
     source
         .handle_request(id, set_skip_wal_request(true))
@@ -3378,8 +3423,15 @@ async fn test_migration_replays_pre_alter_skip_wal_rows(
         .unwrap();
     let source_region = source.get_region(id).unwrap();
     let last = source_region.version_control.current().last_entry_id;
-    assert_eq!(0, source_region.version().flushed_entry_id);
-    source.set_region_role(id, RegionRole::Follower).unwrap();
+    let flushed_entry_id = source_region.version().flushed_entry_id;
+    assert_eq!(flushed_last, flushed_entry_id);
+    assert!(flushed_rows == 0 || (0 < flushed_entry_id && flushed_entry_id < last));
+    let store = env.get_object_store().unwrap();
+    let region_dir = region_dir_from_table_dir(&table_dir, id, PathType::Bare);
+    let ssts = count_ssts(&store, &region_dir).await;
+    assert_eq!(last, downgrade(&source, id).await);
+    assert!(!source.has_skip_wal_writes(id));
+    assert_eq!(ssts, count_ssts(&store, &region_dir).await);
 
     let mut env = env.with_node_id(REMOTE_NODE_ID);
     let listener = Arc::new(TailReplayListener::default());
@@ -3437,7 +3489,7 @@ async fn test_migration_replays_pre_alter_skip_wal_rows(
         panic!("expected a pending tail")
     };
     assert_eq!(
-        (NODE_ID, 0, kind),
+        (NODE_ID, flushed_entry_id, kind),
         (tail.node_id, tail.after, tail.upto_kind)
     );
     if reported {

@@ -82,9 +82,10 @@ impl State for UpdateMetadata {
                         "Failed to broadcast the invalidate table cache message during the rollback, error: {err:?}"
                     );
                 };
+                let reason = ctx.volatile_ctx.rollback_reason.as_deref();
                 Ok((
                     Box::new(RegionMigrationAbort::new(
-                        "Failed to upgrade the candidate region.",
+                        reason.unwrap_or("Failed to upgrade the candidate region."),
                     )),
                     Status::executing(false),
                 ))

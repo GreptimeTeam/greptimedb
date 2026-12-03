@@ -248,6 +248,7 @@ fn mock_instruction_reply(message: &MailboxMessage) -> Option<MailboxMessage> {
                         metadata_last_entry_id: Some(1),
                         exists: true,
                         error: None,
+                        has_skip_wal_writes: false,
                     })
                     .collect(),
             ))

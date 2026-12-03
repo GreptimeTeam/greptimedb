@@ -406,6 +406,12 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return;
         }
 
+        if request.reason == Some(RegionFlushReason::Downgrading) && !region.downgrade_needs_flush()
+        {
+            sender.send(Ok(0));
+            return;
+        }
+
         let reason = resolve_flush_reason(request.reason, region.is_downgrading());
         let mut task =
             self.new_flush_task(&region, reason, request.row_group_size, self.config.clone());
