@@ -56,11 +56,11 @@ struct UnitExecution {
 
 /// Balances the inflight charge for a polled job on completion, unwind or drop.
 /// An unpolled job never acquires a charge.
-pub(super) struct InflightCompaction(IntGauge);
+pub(crate) struct InflightCompaction(IntGauge);
 
 impl InflightCompaction {
     /// Runs the job inside the same accounting scope on every exit path.
-    pub(super) async fn run<T>(job: impl Future<Output = T>, gauge: IntGauge) -> T {
+    pub(crate) async fn run<T>(job: impl Future<Output = T>, gauge: IntGauge) -> T {
         let _inflight = Self::start(gauge);
         job.await
     }
