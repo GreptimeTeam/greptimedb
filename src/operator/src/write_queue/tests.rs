@@ -121,9 +121,7 @@ fn bulk_insert_request(region_id: RegionId) -> Arc<RegionRequest> {
 }
 
 fn shared_guard_vec(shared: &SharedCharge) -> Vec<SharedCharge> {
-    let mut guards = Vec::with_capacity(1);
-    guards.push(Arc::clone(shared));
-    guards
+    vec![Arc::clone(shared)]
 }
 
 fn record_init(charge: RecordCharge, retry_budget: Duration) -> RecordInit {
