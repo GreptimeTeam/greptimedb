@@ -25,19 +25,19 @@ use tests_integration::standalone::GreptimeDbStandaloneBuilder;
 const COUNT_SQL: &str = "SELECT count(*) FROM metadata_count";
 
 #[rstest::rstest]
-#[case::enabled(true)]
-#[case::disabled(false)]
+#[case::default(None)]
+#[case::disabled(Some(false))]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_metadata_count_non_append(#[case] enabled: bool) {
+async fn test_metadata_count_non_append(#[case] configured: Option<bool>) {
     common_telemetry::init_default_ut_logging();
-    let standalone = GreptimeDbStandaloneBuilder::new("metadata_count_non_append")
-        .with_mito_config(MitoConfig {
+    let mut builder = GreptimeDbStandaloneBuilder::new("metadata_count_non_append");
+    if let Some(enabled) = configured {
+        builder = builder.with_mito_config(MitoConfig {
             experimental_metadata_aggr: enabled,
-            schedule_compaction_after_edit: false,
             ..Default::default()
-        })
-        .build()
-        .await;
+        });
+    }
+    let standalone = builder.build().await;
     let frontend = standalone.fe_instance();
 
     execute_sql(
@@ -56,7 +56,7 @@ async fn test_metadata_count_non_append(#[case] enabled: bool) {
 
     // The region has one SST and no mutable rows. Every row can be counted
     // from metadata, but only when the flag is enabled.
-    assert_count_and_scan(frontend, 3, !enabled).await;
+    assert_count_and_scan(frontend, 3, configured == Some(false)).await;
 
     // A tombstone overlaps one of the settled rows. COUNT must fall back to
     // the ordinary scan (with either setting) to reconcile the deletion.
