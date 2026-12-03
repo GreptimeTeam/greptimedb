@@ -811,6 +811,7 @@ async fn cached_block_projection(
     block: &Block,
     projection: &[String],
     decoded: &mut HashMap<String, Arc<Decoded>>,
+    metrics: &mut ColumnarReadMetrics,
 ) -> Result<bool> {
     // Discovery projects the TSID and all tags, leaving row counts to their
     // own cache entry. This fixed set is independent of the caller's filters.
@@ -956,7 +957,8 @@ async fn read_block(
     if selected.is_empty() {
         return Ok(None);
     }
-    let used = cached_block_projection(area, block, &request.projection, &mut decoded).await?;
+    let used =
+        cached_block_projection(area, block, &request.projection, &mut decoded, metrics).await?;
     *metrics.counts.entry("series_block_projection").or_default() += u64::from(used);
     let mut columns = Vec::with_capacity(request.projection.len());
     for name in &request.projection {
