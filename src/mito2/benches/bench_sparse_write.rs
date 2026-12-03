@@ -31,6 +31,7 @@ use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::data_type::ConcreteDataType;
 use datatypes::schema::ColumnSchema;
 use mito_codec::key_values::KeyValues;
+use mito_codec::row_converter::sparse::SparseLabelOrders;
 use mito_codec::row_converter::{self, CompositeValues, PrimaryKeyCodec, SparsePrimaryKeyCodec};
 use mito2::memtable::bulk::part::{self, BulkPart, BulkPartConverter};
 use mito2::sst::{self, FlatSchemaOptions};
@@ -44,6 +45,11 @@ use store_api::storage::consts::{PRIMARY_KEY_COLUMN_NAME, ReservedColumnId};
 
 const ROWS_PER_BATCH: usize = 4096;
 const TABLE_ID: u32 = 1024;
+
+/// Name of the label column `column_id`: its order need not match the column ID order.
+fn label_name(column_id: u32) -> String {
+    format!("tag_{column_id}")
+}
 
 fn build_metadata(num_tags: u32) -> RegionMetadataRef {
     let mut builder = RegionMetadataBuilder::new(RegionId::new(TABLE_ID, 0));
@@ -70,7 +76,7 @@ fn build_metadata(num_tags: u32) -> RegionMetadataRef {
         let column_id = index * 17 % num_tags;
         builder.push_column_metadata(ColumnMetadata {
             column_schema: ColumnSchema::new(
-                format!("tag_{column_id}"),
+                label_name(column_id),
                 ConcreteDataType::string_datatype(),
                 true,
             ),
@@ -103,7 +109,7 @@ fn build_keys(num_series: usize, num_tags: u32, value_bytes: usize, unicode: boo
     let codec = SparsePrimaryKeyCodec::schemaless();
     (0..num_series)
         .map(|series| {
-            let tags: Vec<_> = (0..num_tags)
+            let mut tags: Vec<_> = (0..num_tags)
                 .map(|index| {
                     // Label name order need not match physical column ID order.
                     let column_id = index * 17 % num_tags;
@@ -118,6 +124,8 @@ fn build_keys(num_series: usize, num_tags: u32, value_bytes: usize, unicode: boo
                     (column_id, value)
                 })
                 .collect();
+            // Keys are stored with their labels in label-name order, whatever their column IDs.
+            tags.sort_unstable_by_key(|(column_id, _)| label_name(*column_id));
             let mut key = Vec::new();
             // Permute distinct TSIDs so even one-row-per-series input needs sorting.
             let tsid = (series * 17 % num_series) as u64;
@@ -316,6 +324,7 @@ fn bench_sparse_write(c: &mut Criterion) {
         (512, 16, true),
     ] {
         let metadata = build_metadata(num_tags);
+        let label_orders = SparseLabelOrders::new(&metadata);
         let codec = row_converter::build_primary_key_codec(&metadata);
         let schema = sst::to_flat_sst_arrow_schema(
             &metadata,
@@ -338,13 +347,13 @@ fn bench_sparse_write(c: &mut Criterion) {
 
             let mut converter = new_converter();
             converter.append_key_values(&rows).unwrap();
-            check_output(&converter.convert().unwrap(), &keys);
+            check_output(&converter.convert(&label_orders).unwrap(), &keys);
             group.bench_function(BenchmarkId::new("rows", &name), |b| {
                 b.iter_batched(
                     new_converter,
                     |mut converter| {
                         converter.append_key_values(black_box(&rows)).unwrap();
-                        black_box(converter.convert().unwrap())
+                        black_box(converter.convert(&label_orders).unwrap())
                     },
                     // A wide-label batch can own tens of MiB; do not retain many outputs.
                     BatchSize::PerIteration,
@@ -354,9 +363,17 @@ fn bench_sparse_write(c: &mut Criterion) {
             for (input, dictionary) in [("bulk_binary", false), ("bulk_dictionary", true)] {
                 let part = build_bulk(&keys, dictionary);
                 let convert = |part| {
-                    part::convert_bulk_part(part, &metadata, codec.clone(), schema.clone(), true)
-                        .unwrap()
-                        .unwrap()
+                    part::convert_bulk_part(
+                        part,
+                        &metadata,
+                        &label_orders,
+                        codec.clone(),
+                        schema.clone(),
+                        true,
+                        false,
+                    )
+                    .unwrap()
+                    .unwrap()
                 };
                 check_output(&convert(part.clone()), &keys);
                 group.bench_function(BenchmarkId::new(input, &name), |b| {
@@ -371,13 +388,13 @@ fn bench_sparse_write(c: &mut Criterion) {
             let raw_rows = build_raw_rows(&metadata, &keys);
             let mut converter = new_converter();
             converter.append_key_values(&raw_rows).unwrap();
-            check_output(&converter.convert().unwrap(), &keys);
+            check_output(&converter.convert(&label_orders).unwrap(), &keys);
             group.bench_function(BenchmarkId::new("raw_rows", &name), |b| {
                 b.iter_batched(
                     new_converter,
                     |mut converter| {
                         converter.append_key_values(black_box(&raw_rows)).unwrap();
-                        black_box(converter.convert().unwrap())
+                        black_box(converter.convert(&label_orders).unwrap())
                     },
                     BatchSize::PerIteration,
                 );

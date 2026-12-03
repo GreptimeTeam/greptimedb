@@ -447,7 +447,8 @@ impl RegionOpener {
         let part_duration = options.compaction.time_window();
         // Initial memtable id is 0.
         let mutable =
-            TimePartitions::new(metadata.clone(), memtable_builder.clone(), 0, part_duration);
+            TimePartitions::new(metadata.clone(), memtable_builder.clone(), 0, part_duration)
+                .require_name_order(sst_format == FormatType::Narthex);
 
         debug!(
             "Create region {} with options: {:?}, default_flat_format: {}",
@@ -632,7 +633,8 @@ impl RegionOpener {
             .or(manifest.compaction_time_window);
         // Initial memtable id is 0.
         let mutable =
-            TimePartitions::new(metadata.clone(), memtable_builder.clone(), 0, part_duration);
+            TimePartitions::new(metadata.clone(), memtable_builder.clone(), 0, part_duration)
+                .require_name_order(region_options.sst_format == Some(FormatType::Narthex));
 
         // Updates region options by manifest before creating version.
         let version_builder = version_builder_from_manifest(

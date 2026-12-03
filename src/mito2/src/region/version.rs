@@ -37,6 +37,7 @@ use crate::memtable::time_partition::TimePartitions;
 use crate::memtable::version::{MemtableVersion, MemtableVersionRef};
 use crate::memtable::{MemtableBuilderRef, MemtableId};
 use crate::region::options::RegionOptions;
+use crate::sst::FormatType;
 use crate::sst::file::{FileMeta, FileMetaRef};
 use crate::sst::file_purger::FilePurgerRef;
 use crate::sst::version::{SstVersion, SstVersionRef};
@@ -182,15 +183,24 @@ impl VersionControl {
     pub(crate) fn mark_dropped(&self) {
         let version = self.current().version;
         let memtable_builder = version.memtables.mutable.memtable_builder().clone();
-        let new_mutable =
-            Self::new_mutable_from_version(&version, version.metadata.clone(), memtable_builder);
+        let new_mutable = Self::new_mutable_from_version(
+            &version,
+            version.metadata.clone(),
+            &version.options,
+            memtable_builder,
+        );
 
         let mut data = self.data.write().unwrap();
         data.is_dropped = true;
         data.version.ssts.mark_all_deleted();
         // Reset version so we can release the reference to memtables and SSTs.
-        let new_version =
-            Arc::new(VersionBuilder::new(version.metadata.clone(), new_mutable).build());
+        // Keep the installed options consistent with the mutable ranked above, so a
+        // dropped region's version does not claim a different format than its memtables.
+        let new_version = Arc::new(
+            VersionBuilder::new(version.metadata.clone(), new_mutable)
+                .options(version.options.clone())
+                .build(),
+        );
         data.version = new_version;
     }
 
@@ -201,8 +211,12 @@ impl VersionControl {
     pub(crate) fn alter_schema(&self, metadata: RegionMetadataRef) {
         let version = self.current().version;
         let memtable_builder = version.memtables.mutable.memtable_builder().clone();
-        let new_mutable =
-            Self::new_mutable_from_version(&version, metadata.clone(), memtable_builder);
+        let new_mutable = Self::new_mutable_from_version(
+            &version,
+            metadata.clone(),
+            &version.options,
+            memtable_builder,
+        );
         debug_assert!(version.memtables.mutable.is_empty());
         debug_assert!(version.memtables.immutables().is_empty());
         let new_version = Arc::new(
@@ -240,9 +254,9 @@ impl VersionControl {
         memtable_builder: MemtableBuilderRef,
     ) {
         let version = self.current().version;
-        // Use the new metadata to build `TimePartitions`.
+        // Use the new metadata and options to build `TimePartitions`.
         let new_mutable =
-            Self::new_mutable_from_version(&version, metadata.clone(), memtable_builder);
+            Self::new_mutable_from_version(&version, metadata.clone(), &options, memtable_builder);
         debug_assert!(version.memtables.mutable.is_empty());
         debug_assert!(version.memtables.immutables().is_empty());
         let new_version = Arc::new(
@@ -270,6 +284,7 @@ impl VersionControl {
                 let new_mutable = Self::new_mutable_from_version(
                     &version,
                     version.metadata.clone(),
+                    &version.options,
                     memtable_builder,
                 );
                 let new_version = Arc::new(
@@ -308,8 +323,12 @@ impl VersionControl {
     ) {
         let version = self.current().version;
         let memtable_builder = version.memtables.mutable.memtable_builder().clone();
-        let new_mutable =
-            Self::new_mutable_from_version(&version, version.metadata.clone(), memtable_builder);
+        let new_mutable = Self::new_mutable_from_version(
+            &version,
+            version.metadata.clone(),
+            &version.options,
+            memtable_builder,
+        );
         let new_version = Arc::new(
             VersionBuilder::from_version(version)
                 .memtables(MemtableVersion::new(new_mutable))
@@ -329,9 +348,12 @@ impl VersionControl {
         version_data.version = version;
     }
 
+    /// Builds the mutable memtables that replace `version`'s, ranked for `metadata` and gated by
+    /// `options`: the schema and options the new version installs, not the ones it replaces.
     fn new_mutable_from_version(
         version: &Version,
         metadata: RegionMetadataRef,
+        options: &RegionOptions,
         memtable_builder: MemtableBuilderRef,
     ) -> TimePartitions {
         TimePartitions::new(
@@ -340,6 +362,7 @@ impl VersionControl {
             version.memtables.mutable.next_memtable_id(),
             Some(version.memtables.mutable.part_duration()),
         )
+        .require_name_order(options.sst_format == Some(FormatType::Narthex))
     }
 }
 

@@ -118,10 +118,12 @@ impl MemtableVersion {
             }
 
             // Update the time window.
-            let mutable = self
-                .mutable
-                .partitions
-                .new_with_part_duration(time_window, None);
+            let mutable = self.mutable.partitions.empty_for(
+                metadata.clone(),
+                self.mutable.partitions.requires_name_order(),
+                time_window,
+                None,
+            );
             common_telemetry::debug!(
                 "Freeze empty memtable, update partition duration from {:?} to {:?}",
                 self.mutable.part_duration(),
@@ -287,15 +289,22 @@ impl MutableMemtables {
         self.partitions.part_duration()
     }
 
-    /// Creates empty time partitions with an optional new duration and builder.
+    /// Creates empty time partitions for `metadata` with an optional new duration and builder.
+    ///
     /// The returned partitions do not share data or write state with this object.
-    pub(crate) fn new_with_part_duration(
+    pub(crate) fn empty_for(
         &self,
+        metadata: RegionMetadataRef,
+        require_name_order: bool,
         part_duration: Option<Duration>,
         memtable_builder: Option<MemtableBuilderRef>,
     ) -> TimePartitions {
-        self.partitions
-            .new_with_part_duration(part_duration, memtable_builder)
+        self.partitions.empty_for(
+            metadata,
+            require_name_order,
+            part_duration,
+            memtable_builder,
+        )
     }
 
     /// Returns the mutable memory usage.

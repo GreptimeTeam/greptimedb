@@ -319,10 +319,14 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         } else {
             None
         };
-        let new_mutable = version
-            .memtables
-            .mutable
-            .new_with_part_duration(version.compaction_time_window, memtable_builder);
+        // The manifest installs its own metadata, so the replacement memtables must rank that
+        // schema and format, not the ones the memtables they replace were created with.
+        let new_mutable = version.memtables.mutable.empty_for(
+            manifest.metadata.clone(),
+            region_options.sst_format == Some(crate::sst::FormatType::Narthex),
+            version.compaction_time_window,
+            memtable_builder,
+        );
         // Here it assumes the leader has backfilled the partition_expr of the metadata.
         let metadata = manifest.metadata.clone();
 

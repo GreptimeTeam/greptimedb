@@ -15,7 +15,7 @@
 //! Partitions memtables by time.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
 
 use common_telemetry::debug;
@@ -30,10 +30,11 @@ use datatypes::arrow::array::{
 use datatypes::arrow::buffer::{BooleanBuffer, MutableBuffer};
 use datatypes::arrow::datatypes::{DataType, Int64Type, SchemaRef};
 use mito_codec::key_values::KeyValue;
+use mito_codec::row_converter::sparse::SparseLabelOrders;
 use mito_codec::row_converter::{PrimaryKeyCodec, build_primary_key_codec};
 use smallvec::{SmallVec, smallvec};
 use snafu::{OptionExt, ResultExt};
-use store_api::metadata::RegionMetadataRef;
+use store_api::metadata::{RegionMetadata, RegionMetadataRef};
 
 use crate::error;
 use crate::error::{InvalidRequestSnafu, Result};
@@ -216,6 +217,52 @@ pub struct TimePartitions {
     /// Cached schema for bulk insert.
     /// This field is Some if the memtable uses bulk insert.
     bulk_schema: Option<SchemaRef>,
+    /// Whether pre-encoded sparse keys must be in label-name order; see [`SparseLabelOrders`].
+    require_name_order: bool,
+    /// Label orders of the region's tags, ranked once instead of once per mutation.
+    label_orders: LabelOrders,
+}
+
+/// The label orders of a region's metadata, kept across writes.
+///
+/// The ranks follow [`RegionMetadata::schema_version`], which an alter bumps.
+#[derive(Debug)]
+struct LabelOrders {
+    cached: RwLock<CachedLabelOrders>,
+}
+
+#[derive(Debug)]
+struct CachedLabelOrders {
+    schema_version: u64,
+    orders: Arc<SparseLabelOrders>,
+}
+
+impl LabelOrders {
+    /// Ranks the tag columns of `metadata`.
+    fn new(metadata: &RegionMetadata) -> Self {
+        Self {
+            cached: RwLock::new(CachedLabelOrders {
+                schema_version: metadata.schema_version,
+                orders: Arc::new(SparseLabelOrders::new(metadata)),
+            }),
+        }
+    }
+
+    /// Returns the label orders of `metadata`, rebuilding them if its schema version changed.
+    fn get(&self, metadata: &RegionMetadata) -> Arc<SparseLabelOrders> {
+        {
+            let cached = self.cached.read().unwrap();
+            if cached.schema_version == metadata.schema_version {
+                return cached.orders.clone();
+            }
+        }
+        let mut cached = self.cached.write().unwrap();
+        if cached.schema_version != metadata.schema_version {
+            cached.schema_version = metadata.schema_version;
+            cached.orders = Arc::new(SparseLabelOrders::new(metadata));
+        }
+        cached.orders.clone()
+    }
 }
 
 pub type TimePartitionsRef = Arc<TimePartitions>;
@@ -234,6 +281,7 @@ impl TimePartitions {
             let opts = FlatSchemaOptions::from_encoding(metadata.primary_key_encoding);
             to_flat_sst_arrow_schema(&metadata, &opts)
         });
+        let label_orders = LabelOrders::new(&metadata);
 
         Self {
             inner: Mutex::new(inner),
@@ -242,7 +290,21 @@ impl TimePartitions {
             builder,
             primary_key_codec,
             bulk_schema,
+            require_name_order: false,
+            label_orders,
         }
+    }
+
+    /// Requires pre-encoded sparse keys to be in label-name order.
+    #[must_use]
+    pub fn require_name_order(mut self, require: bool) -> Self {
+        self.require_name_order = require;
+        self
+    }
+
+    /// Returns the label orders of the region's metadata.
+    fn label_orders(&self) -> Arc<SparseLabelOrders> {
+        self.label_orders.get(&self.metadata)
     }
 
     /// Write key values to memtables.
@@ -257,9 +319,11 @@ impl TimePartitions {
                 self.primary_key_codec.clone(),
                 // Always store primary keys for bulk mode.
                 true,
-            );
+            )
+            .require_name_order(self.require_name_order);
             converter.append_key_values(kvs)?;
-            let part = converter.convert()?;
+            let label_orders = self.label_orders();
+            let part = converter.convert(&label_orders)?;
 
             return self.write_bulk_inner(part);
         }
@@ -295,13 +359,16 @@ impl TimePartitions {
     pub fn write_bulk(&self, part: BulkPart) -> Result<()> {
         // Convert the bulk part if bulk_schema is Some
         let part = if let Some(bulk_schema) = &self.bulk_schema {
+            let label_orders = self.label_orders();
             let converted = crate::memtable::bulk::part::convert_bulk_part(
                 part,
                 &self.metadata,
+                &label_orders,
                 self.primary_key_codec.clone(),
                 bulk_schema.clone(),
                 // Always store primary keys for bulk mode.
                 true,
+                self.require_name_order,
             )?;
             match converted {
                 Some(p) => p,
@@ -456,7 +523,8 @@ impl TimePartitions {
                 self.builder.clone(),
                 inner.next_memtable_id,
                 Some(part_duration),
-            );
+            )
+            .require_name_order(self.require_name_order);
         };
 
         let old_stats = old_part.memtable.stats();
@@ -485,6 +553,8 @@ impl TimePartitions {
             builder: self.builder.clone(),
             primary_key_codec: self.primary_key_codec.clone(),
             bulk_schema: self.bulk_schema.clone(),
+            require_name_order: self.require_name_order,
+            label_orders: LabelOrders::new(metadata),
         }
     }
 
@@ -534,21 +604,32 @@ impl TimePartitions {
         inner.next_memtable_id
     }
 
-    /// Creates a new empty partition list from this list and a `part_duration`.
-    /// It falls back to the old partition duration if `part_duration` is `None`.
-    pub(crate) fn new_with_part_duration(
+    /// Creates empty partitions for `metadata`, the metadata that replaces this list's.
+    ///
+    /// `require_name_order` describes the format `metadata` is stored in. The label ranks are
+    /// built from `metadata`, as an installed manifest may carry a schema this list never saw.
+    /// `part_duration` and `memtable_builder` fall back to this list's when they are `None`.
+    pub(crate) fn empty_for(
         &self,
+        metadata: RegionMetadataRef,
+        require_name_order: bool,
         part_duration: Option<Duration>,
         memtable_builder: Option<MemtableBuilderRef>,
     ) -> Self {
         debug_assert!(self.is_empty());
 
         Self::new(
-            self.metadata.clone(),
+            metadata,
             memtable_builder.unwrap_or_else(|| self.builder.clone()),
             self.next_memtable_id(),
             Some(part_duration.unwrap_or(self.part_duration)),
         )
+        .require_name_order(require_name_order)
+    }
+
+    /// Returns whether pre-encoded sparse keys must be in label-name order.
+    pub(crate) fn requires_name_order(&self) -> bool {
+        self.require_name_order
     }
 
     /// Returns all partitions.
@@ -1016,22 +1097,24 @@ mod tests {
     }
 
     #[test]
-    fn test_new_with_part_duration() {
+    fn test_empty_for() {
         let metadata = memtable_util::metadata_for_test();
         let builder = Arc::new(TimeSeriesMemtableBuilder::default());
         let partitions = TimePartitions::new(metadata.clone(), builder.clone(), 0, None);
 
-        let new_parts = partitions.new_with_part_duration(Some(Duration::from_secs(5)), None);
+        let new_parts =
+            partitions.empty_for(metadata.clone(), false, Some(Duration::from_secs(5)), None);
         assert_eq!(Duration::from_secs(5), new_parts.part_duration());
         assert_eq!(0, new_parts.next_memtable_id());
 
         // Won't update the duration if it's None.
-        let new_parts = new_parts.new_with_part_duration(None, None);
+        let new_parts = new_parts.empty_for(metadata.clone(), false, None, None);
         assert_eq!(Duration::from_secs(5), new_parts.part_duration());
         // Don't need to create new memtables.
         assert_eq!(0, new_parts.next_memtable_id());
 
-        let new_parts = new_parts.new_with_part_duration(Some(Duration::from_secs(10)), None);
+        let new_parts =
+            new_parts.empty_for(metadata.clone(), false, Some(Duration::from_secs(10)), None);
         assert_eq!(Duration::from_secs(10), new_parts.part_duration());
         // Don't need to create new memtables.
         assert_eq!(0, new_parts.next_memtable_id());
@@ -1039,7 +1122,7 @@ mod tests {
         let builder = Arc::new(TimeSeriesMemtableBuilder::default());
         let partitions = TimePartitions::new(metadata.clone(), builder.clone(), 0, None);
         // Need to build a new memtable as duration is still None.
-        let new_parts = partitions.new_with_part_duration(None, None);
+        let new_parts = partitions.empty_for(metadata.clone(), false, None, None);
         assert_eq!(INITIAL_TIME_WINDOW, new_parts.part_duration());
         assert_eq!(0, new_parts.next_memtable_id());
     }
