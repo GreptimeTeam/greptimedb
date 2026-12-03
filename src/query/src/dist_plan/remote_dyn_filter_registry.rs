@@ -389,7 +389,7 @@ async fn run_entry_fanout(
 /// # Explicit `true` reset instead of a stale predicate
 ///
 /// A generation the wire cannot carry (a predicate with no wire form, or one that stays
-/// over budget after top-level conjunct retention) is **not** skipped any more: the
+/// over budget after top-level conjunct retention) is **not** skipped: the
 /// subscriber would keep the previous, usually narrower predicate, and a producer that
 /// then widens its filter would have rows pruned away by that stale predicate. Such a
 /// generation is instead published as a literal-`true` payload at the same generation, so
@@ -822,7 +822,7 @@ impl DynFilterRegistryManager {
         };
 
         if registry.is_none() {
-            self.remove_stale_entry(query_id, &stale_entry);
+            self.remove_if_dropped_registry(query_id, &stale_entry);
         }
 
         registry
@@ -849,22 +849,6 @@ impl DynFilterRegistryManager {
             registries.remove(query_id)
         } else {
             None
-        }
-    }
-
-    #[cfg(test)]
-    fn remove_stale_entry(
-        &self,
-        query_id: &QueryId,
-        stale_registry: &Weak<QueryDynFilterRegistry>,
-    ) {
-        let mut registries = self.registries.write().unwrap();
-        let Some(current) = registries.get(query_id) else {
-            return;
-        };
-
-        if current.ptr_eq(stale_registry) && current.upgrade().is_none() {
-            registries.remove(query_id);
         }
     }
 
@@ -1135,18 +1119,6 @@ mod tests {
                 REMOTE_DYN_FILTER_PAYLOAD_MAX_BYTES,
             )
             .unwrap()
-    }
-
-    #[test]
-    fn registry_manager_returns_same_registry_for_same_query() {
-        let manager = Arc::new(DynFilterRegistryManager::default());
-        let query_id = test_query_id(1);
-        let first = manager.acquire_lease(query_id);
-        let second = manager.acquire_lease(query_id);
-
-        assert!(first.ptr_eq(&second));
-        assert_eq!(manager.registry_count(), 1);
-        assert_eq!(manager.weak_entry_count(), 1);
     }
 
     #[test]

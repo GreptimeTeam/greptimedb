@@ -22,6 +22,7 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
+use bytes::Bytes;
 use mito_codec::row_converter::SparseOffsetsCache;
 use mito_codec::row_converter::sparse::SparsePrimaryKeyView;
 use snafu::ResultExt;
@@ -112,7 +113,7 @@ pub(crate) struct ExactSeriesKey {
     /// Order-preserving `(table_id, tsid)` prefix decoded from `key`.
     id: MetricSeriesId,
     /// Canonical sparse primary-key encoding of the whole series.
-    key: Box<[u8]>,
+    key: Bytes,
 }
 
 impl ExactSeriesKey {
@@ -140,8 +141,13 @@ impl ExactSeriesKey {
             mito_codec::row_converter::sparse::read_prevalidated_series_ids(key)?;
         Some(Self {
             id: MetricSeriesId { table_id, tsid },
-            key: key.into(),
+            key: Bytes::copy_from_slice(key),
         })
+    }
+
+    /// Wraps an exact key with the ID stored alongside it by the IPC writer.
+    pub(crate) fn from_ipc_directory(id: MetricSeriesId, key: Bytes) -> Self {
+        Self { id, key }
     }
 
     /// The reserved `(table_id, tsid)` prefix. It is a coarse bucket, not identity.
@@ -161,7 +167,7 @@ impl ExactSeriesKey {
                 table_id: view.table_id(),
                 tsid: view.tsid(),
             },
-            key: key.into(),
+            key: Bytes::copy_from_slice(key),
         }
     }
 }
@@ -209,7 +215,7 @@ impl std::borrow::Borrow<[u8]> for ExactSeriesKey {
 
 impl Hash for ExactSeriesKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.key.hash(state);
+        self.bytes().hash(state);
     }
 }
 

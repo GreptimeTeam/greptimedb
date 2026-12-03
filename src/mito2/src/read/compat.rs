@@ -28,6 +28,7 @@ use datatypes::data_type::ConcreteDataType;
 use datatypes::prelude::DataType;
 use datatypes::value::Value;
 use datatypes::vectors::{Helper, VectorRef};
+use mito_codec::row_converter::sparse::SparsePrimaryKeyCodec;
 use mito_codec::row_converter::{
     CompositeValues, PrimaryKeyCodec, SortField, build_primary_key_codec,
     build_primary_key_codec_with_fields,
@@ -422,7 +423,12 @@ impl FlatRewritePrimaryKey {
         if expect.primary_key_encoding == actual.primary_key_encoding {
             return None;
         }
-        let codec = build_primary_key_codec(expect);
+        let codec: Arc<dyn PrimaryKeyCodec> =
+            if expect.primary_key_encoding == PrimaryKeyEncoding::Sparse {
+                Arc::new(SparsePrimaryKeyCodec::new(expect).for_existing_keys())
+            } else {
+                build_primary_key_codec(expect)
+            };
         let old_codec = build_primary_key_codec(actual);
 
         Some(FlatRewritePrimaryKey {
@@ -574,8 +580,12 @@ impl FlatCompatPrimaryKey {
         debug_assert!(!fields.is_empty());
 
         // Create converter to append values.
-        let converter =
-            build_primary_key_codec_with_fields(expect.primary_key_encoding, fields.into_iter());
+        let converter: Arc<dyn PrimaryKeyCodec> =
+            if expect.primary_key_encoding == PrimaryKeyEncoding::Sparse {
+                Arc::new(SparsePrimaryKeyCodec::with_fields(fields).for_existing_keys())
+            } else {
+                build_primary_key_codec_with_fields(expect.primary_key_encoding, fields.into_iter())
+            };
 
         Ok(Self {
             rewriter,
