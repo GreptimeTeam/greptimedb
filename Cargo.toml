@@ -152,7 +152,7 @@ datafusion-proto = "=55.1.0"
 datafusion-sql = "=55.1.0"
 datafusion-substrait = "=55.1.0"
 datafusion_object_store = { package = "object_store", version = "0.13.2" }
-datasketches = { git = "https://github.com/apache/datasketches-rust.git", rev = "8ea78996c96150d104c50c98617343dd004de178", features = [
+datasketches = { git = "https://github.com/apache/datasketches-rust.git", rev = "5143a1bff920fb59e1c6e59534560c33e4d5ea91", features = [
     "frequencies",
     "kll",
 ] }

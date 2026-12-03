@@ -2903,7 +2903,7 @@ dependencies = [
  "common-base",
  "common-error",
  "common-macro",
- "datasketches 0.7.0",
+ "datasketches 0.7.1",
  "hyperloglogplus",
  "ref-cast",
  "snafu 0.8.6",
@@ -4614,8 +4614,8 @@ checksum = "c286de4e81ea2590afc24d754e0f83810c566f50a1388fa75ebd57928c0d9745"
 
 [[package]]
 name = "datasketches"
-version = "0.7.0"
-source = "git+https://github.com/apache/datasketches-rust.git?rev=8ea78996c96150d104c50c98617343dd004de178#8ea78996c96150d104c50c98617343dd004de178"
+version = "0.7.1"
+source = "git+https://github.com/apache/datasketches-rust.git?rev=5143a1bff920fb59e1c6e59534560c33e4d5ea91#5143a1bff920fb59e1c6e59534560c33e4d5ea91"
 
 [[package]]
 name = "datatypes"
