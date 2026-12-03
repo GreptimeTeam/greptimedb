@@ -18,6 +18,7 @@ use std::collections::HashMap;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use common_base::file_key::StorageFileKey;
 use common_error::ext::BoxedError;
 use common_time::Timestamp;
 use common_time::range::TimestampRange;
@@ -42,6 +43,8 @@ pub struct SnapshotFile {
 pub struct IndexBlobMetadata {
     /// Stored length, before decompression.
     pub stored_length: i64,
+    /// Whether reading the payload requires decompression.
+    pub is_compressed: bool,
     pub properties: HashMap<String, String>,
 }
 
@@ -57,6 +60,10 @@ pub trait RegionIndexSnapshot: Send + Sync {
         range: TimestampRange,
         max_level: Option<u8>,
     ) -> Box<dyn Iterator<Item = Result<SnapshotFile, BoxedError>> + Send + '_>;
+
+    /// Returns the scoped, versioned cache identity without reading the index.
+    /// Equal keys from different snapshots refer to the same immutable index.
+    fn index_file_key(&self, file: &FileRef) -> Result<StorageFileKey<FileRef>, BoxedError>;
 
     /// Looks up a unique directory entry without reading its payload.
     async fn blob_metadata(
