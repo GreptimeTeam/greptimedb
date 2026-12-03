@@ -28,6 +28,7 @@ use common_base::readable_size::ReadableSize;
 use common_error::ext::{BoxedError, ErrorExt};
 use common_error::status_code::StatusCode;
 use common_recordbatch::RecordBatches;
+use common_test_util::temp_dir::create_temp_dir;
 use common_wal::config::object_store::FIXED_DIRECTORY_GENERATION;
 use common_wal::options::{ObjectStoreWalOptions, WAL_OPTIONS_KEY, WalOptions};
 use datatypes::arrow::array::Array;
@@ -58,6 +59,7 @@ use store_api::storage::{RegionId, ScanRequest};
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
+use crate::cache::file_cache::{FileType, IndexKey};
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
 use crate::engine::flush_test::MockRegionHook;
@@ -77,6 +79,7 @@ use crate::manifest::action::{
 };
 use crate::manifest::storage::delta_file;
 use crate::region::catchup::TakeoverPrepared;
+use crate::region::opener::RegionLoadCacheTask;
 use crate::region::version::VersionRef;
 use crate::region::{MitoRegion, RegionLeaderState, RegionRoleState};
 use crate::request::{BackgroundNotify, WorkerRequest};
@@ -89,6 +92,7 @@ use crate::test_util::{
 };
 use crate::time_provider::StdTimeProvider;
 use crate::wal::{EntryId, Wal};
+use crate::worker::WorkerListener;
 
 /// The node the engine's object store WAL runs as.
 const NODE_ID: u64 = 0;
@@ -283,7 +287,8 @@ impl TestRegion {
     /// Creates a region on the object store WAL of node [NODE_ID], with leases when
     /// `leased`, and writes rows `[0, 3)` and `[3, 6)` in two WAL entries.
     async fn new(prefix: &str, leased: bool, mock_layer: Option<MockLayer>) -> Self {
-        Self::build(prefix, leased, mock_layer, None, MitoConfig::default()).await
+        let config = MitoConfig::default();
+        Self::build(prefix, leased, mock_layer, None, config, Some(NODE_ID)).await
     }
 
     /// As [Self::new], with `wal_layer` over the WAL storage of every node.
@@ -293,12 +298,13 @@ impl TestRegion {
         mock_layer: Option<MockLayer>,
         wal_layer: Option<MockLayer>,
     ) -> Self {
-        Self::build(prefix, leased, mock_layer, wal_layer, MitoConfig::default()).await
+        let config = MitoConfig::default();
+        Self::build(prefix, leased, mock_layer, wal_layer, config, Some(NODE_ID)).await
     }
 
     /// As [Self::new] without leases, with an engine of `config`.
     async fn with_config(prefix: &str, mock_layer: Option<MockLayer>, config: MitoConfig) -> Self {
-        Self::build(prefix, false, mock_layer, None, config).await
+        Self::build(prefix, false, mock_layer, None, config, Some(NODE_ID)).await
     }
 
     async fn build(
@@ -307,8 +313,12 @@ impl TestRegion {
         mock_layer: Option<MockLayer>,
         wal_layer: Option<MockLayer>,
         config: MitoConfig,
+        node_id: Option<u64>,
     ) -> Self {
-        let mut env = TestEnv::with_prefix(prefix).await.with_node_id(NODE_ID);
+        let mut env = TestEnv::with_prefix(prefix).await;
+        if let Some(node_id) = node_id {
+            env = env.with_node_id(node_id);
+        }
         if let Some(mock_layer) = mock_layer {
             env = env.with_mock_layer(mock_layer);
         }
@@ -898,7 +908,15 @@ async fn test_tail_commit_awaiting_leader_lease_starts_no_checkpoint() {
         manifest_checkpoint_distance: 1,
         ..Default::default()
     };
-    let region = TestRegion::build("tail-replay-no-checkpoint", true, None, None, config).await;
+    let region = TestRegion::build(
+        "tail-replay-no-checkpoint",
+        true,
+        None,
+        None,
+        config,
+        Some(NODE_ID),
+    )
+    .await;
     let last = region.write_remote_rows(region.region_id, 6, 9).await;
     region
         .reopen_with_tails(vec![remote_tail(0, last, UptoKind::Reported)])
@@ -2002,6 +2020,7 @@ async fn test_replayed_ssts_build_index_as_flushed(
         None,
         None,
         async_build_mode_config(create_on_flush),
+        Some(NODE_ID),
     )
     .await;
     if leased {
@@ -2113,6 +2132,7 @@ async fn test_missing_index_pass_stopped_by_role_change_stays_due(#[case] at_adm
         None,
         None,
         async_build_mode_config(true),
+        Some(NODE_ID),
     )
     .await;
     region
@@ -3174,6 +3194,62 @@ impl TestRegion {
         let region = self.engine.get_region(self.region_id).unwrap();
         region.manifest_ctx.manifest().await
     }
+
+    /// Publishes the next manifest version as another node that took the region over does,
+    /// recording this node's rows `[0, 6)` as its listed tail, without the region installing it.
+    async fn publish_own_tail(&self) {
+        let tail = own_tail(0, self.entries[1], UptoKind::Listed);
+        let edit = pending_tails_edit(vec![tail]);
+        self.publish_edit(self.region_id, edit).await;
+    }
+
+    /// Publishes `edit` as the version after the one `region_id` installed, in the table of the
+    /// region, as another writer does, without the region installing it. The storage must hold
+    /// no later version, or the edit overwrites it.
+    async fn publish_edit(&self, region_id: RegionId, edit: RegionEdit) {
+        let mito_region = self.engine.get_region(region_id).unwrap();
+        let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit));
+        publish_delta(
+            &self.env.get_object_store().unwrap(),
+            &region_dir_from_table_dir(&self.table_dir, region_id, PathType::Bare),
+            next_manifest_version(&mito_region).await,
+            encode_delta(action_list).await,
+        )
+        .await;
+    }
+
+    /// Asserts that a scan reads this node's rows `[0, 6)` and the remote rows `[6, 9)`, each
+    /// with its own value.
+    async fn assert_reads_handed_over_rows(&self) {
+        let stream = self
+            .engine
+            .scan_to_stream(self.region_id, ScanRequest::default())
+            .await
+            .unwrap();
+        let batches = RecordBatches::try_collect(stream).await.unwrap();
+        let expected = "\
++-------+---------+---------------------+
+| tag_0 | field_0 | ts                  |
++-------+---------+---------------------+
+| 0     | 0.0     | 1970-01-01T00:00:00 |
+| 1     | 1.0     | 1970-01-01T00:00:01 |
+| 2     | 2.0     | 1970-01-01T00:00:02 |
+| 3     | 3.0     | 1970-01-01T00:00:03 |
+| 4     | 4.0     | 1970-01-01T00:00:04 |
+| 5     | 5.0     | 1970-01-01T00:00:05 |
+| 6     | 6.0     | 1970-01-01T00:00:06 |
+| 7     | 7.0     | 1970-01-01T00:00:07 |
+| 8     | 8.0     | 1970-01-01T00:00:08 |
++-------+---------+---------------------+";
+        // A scan does not order its output, so the lines are compared as a multiset.
+        let sorted_lines = |table: &str| {
+            let mut lines = table.lines().map(str::to_string).collect::<Vec<_>>();
+            lines.sort_unstable();
+            lines
+        };
+        let scanned = batches.pretty_print().unwrap();
+        assert_eq!(sorted_lines(expected), sorted_lines(&scanned));
+    }
 }
 
 /// A migration's catchup hands the region over from its source without replaying any WAL: it
@@ -3262,18 +3338,22 @@ enum MemtableRows {
     Mutable,
     ImmutableOnly,
     WithoutWal,
+    /// Written without the WAL, which the Follower then enabled.
+    WithoutWalBeforeWalEnabled,
 }
 
 /// A region with rows in its memtable (mutable, only immutable, or written without the WAL) is
-/// not handed over: the handoff floor would skip their entries, and a reopen would drop them,
-/// which for rows written without the WAL is their only copy. The refused catchup ends and keeps
-/// the rows and this node's entries, so a Leader lease makes the region writable again. Without
+/// not handed over when the latest manifest does not cover their entries, which the handoff floor
+/// would skip, or when they were written without the WAL, so that the memtable holds their only
+/// copy, even if the manifest covers their entries. The refused catchup ends and keeps the rows
+/// and this node's entries, so a Leader lease makes the region writable again. Without
 /// conditional manifest publication the catchup reopens the region and replays the rows, as
 /// before.
 #[rstest]
 #[case::mutable(true, MemtableRows::Mutable)]
 #[case::immutable_only(true, MemtableRows::ImmutableOnly)]
 #[case::without_wal(true, MemtableRows::WithoutWal)]
+#[case::without_wal_before_wal_enabled(true, MemtableRows::WithoutWalBeforeWalEnabled)]
 #[case::reopen(false, MemtableRows::Mutable)]
 #[tokio::test]
 async fn test_catchup_of_region_with_rows_in_memtable(
@@ -3282,13 +3362,17 @@ async fn test_catchup_of_region_with_rows_in_memtable(
 ) {
     let region = TestRegion::new("handover-memtable-rows", leased, None).await;
     let mito_region = region.engine.get_region(region.region_id).unwrap();
+    let without_wal = matches!(
+        rows,
+        MemtableRows::WithoutWal | MemtableRows::WithoutWalBeforeWalEnabled
+    );
     match rows {
         MemtableRows::Mutable => {}
         MemtableRows::ImmutableOnly => {
             mito_region.version_control.freeze_mutable().unwrap();
             assert!(mito_region.version().memtables.mutable.is_empty());
         }
-        MemtableRows::WithoutWal => {
+        MemtableRows::WithoutWal | MemtableRows::WithoutWalBeforeWalEnabled => {
             flush_region(&region.engine, region.region_id, None).await;
             region
                 .engine
@@ -3303,6 +3387,10 @@ async fn test_catchup_of_region_with_rows_in_memtable(
         .engine
         .set_region_role(region.region_id, RegionRole::Follower)
         .unwrap();
+    if rows == MemtableRows::WithoutWalBeforeWalEnabled {
+        region.set_skip_wal(false).await;
+        assert!(!mito_region.skip_wal());
+    }
     let version = next_manifest_version(&mito_region).await;
 
     let result = region
@@ -3316,7 +3404,7 @@ async fn test_catchup_of_region_with_rows_in_memtable(
         assert!(!is_replaced(&region.engine, &mito_region));
         assert!(mito_region.is_follower());
         assert_eq!(version, next_manifest_version(&mito_region).await);
-        if rows != MemtableRows::WithoutWal {
+        if !without_wal {
             assert_eq!(
                 region.entries.to_vec(),
                 stored_entry_ids(&region.log_store, region.region_id).await
@@ -3335,12 +3423,249 @@ async fn test_catchup_of_region_with_rows_in_memtable(
                 .is_writable()
         );
     }
-    let expected = if rows == MemtableRows::WithoutWal {
-        9
-    } else {
-        6
-    };
+    let expected = if without_wal { 9 } else { 6 };
     assert_eq!(expected, count_rows(&region.engine, region.region_id).await);
+}
+
+/// A Follower that still holds the rows it wrote as a leader after another node took the region
+/// over and flushed its own entries past them, as a missed close leaves it, is reopened from the
+/// latest manifest, whose replay start for this node is then past the Follower's last entry, and
+/// handed back. If that node recorded the rows as this node's tail, the tail replays them, so
+/// every row is read once; otherwise they are dropped, as a restart of this node would skip them.
+#[rstest]
+#[case::own_tail(true)]
+#[case::flushed_only(false)]
+#[tokio::test]
+async fn test_handover_reopens_follower_whose_rows_manifest_covers(#[case] own_tail_kept: bool) {
+    let region = TestRegion::new("handover-covered-rows", true, None).await;
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+    region
+        .engine
+        .set_region_role(region.region_id, RegionRole::Follower)
+        .unwrap();
+    let flushed = region.entries[1] + 1;
+    let tails = if own_tail_kept {
+        vec![own_tail(0, region.entries[1], UptoKind::Listed)]
+    } else {
+        vec![]
+    };
+    let edit = RegionEdit {
+        flushed_entry_id: Some(flushed),
+        ..pending_tails_edit(tails)
+    };
+    region.publish_edit(region.region_id, edit).await;
+    let last = region.write_remote_rows_above(flushed).await;
+
+    region
+        .catchup_from(last, Some(REMOTE_NODE_ID))
+        .await
+        .unwrap();
+
+    assert!(is_replaced(&region.engine, &mito_region));
+    region.promote_with_lease();
+    region.wait_until_replayed().await;
+    if own_tail_kept {
+        region.assert_reads_handed_over_rows().await;
+    } else {
+        assert_eq!(3, count_rows(&region.engine, region.region_id).await);
+    }
+}
+
+/// A handover of a Follower whose rows the latest manifest covers is refused while a flush of
+/// the region, which would report to a reopened instance, is in flight, and is handed over once
+/// the flush has reported.
+#[tokio::test]
+async fn test_handover_refused_while_flush_runs() {
+    let region = TestRegion::new("handover-during-flush", true, None).await;
+    let (engine, region_id) = (region.engine.clone(), region.region_id);
+    let mito_region = engine.get_region(region_id).unwrap();
+    region.listener.park_flush.arm();
+    let flush = tokio::spawn(async move {
+        let request = RegionRequest::Flush(RegionFlushRequest::default());
+        engine.handle_request(region_id, request).await
+    });
+    region.listener.park_flush.wait_entered().await;
+    region
+        .engine
+        .set_region_role(region_id, RegionRole::Follower)
+        .unwrap();
+    region.publish_own_tail().await;
+    let last = region.write_handed_over_remote_rows().await;
+
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        region.catchup_from(last, Some(REMOTE_NODE_ID)),
+    )
+    .await
+    .expect("the handover waited for the running flush")
+    .unwrap_err();
+
+    assert_eq!(StatusCode::RegionBusy, error.status_code(), "{error:?}");
+    assert!(!is_replaced(&region.engine, &mito_region));
+    assert_eq!(6, count_rows(&region.engine, region_id).await);
+    region.listener.park_flush.release();
+    // The Follower cannot commit the flush.
+    flush.await.unwrap().unwrap_err();
+    region
+        .catchup_from(last, Some(REMOTE_NODE_ID))
+        .await
+        .unwrap();
+    assert!(is_replaced(&region.engine, &mito_region));
+}
+
+/// A handover that refuses the instance it reopened preloads no cache for it, and one that keeps
+/// the reopened instance preloads its index cache.
+#[tokio::test]
+async fn test_handover_preloads_caches_of_kept_reopen_only() {
+    let cache_dir = create_temp_dir("handover-preload-caches");
+    let cache_path = cache_dir.path().to_string_lossy().into_owned();
+    let config = MitoConfig::default().enable_write_cache(cache_path, ReadableSize::mb(64), None);
+    let prefix = "handover-preload-caches";
+    let region = TestRegion::build(prefix, true, None, None, config, Some(NODE_ID)).await;
+    let (engine, region_id) = (&region.engine, RegionId::new(1, 2));
+    let request = CreateRequestBuilder::new()
+        .insert_option(WAL_OPTIONS_KEY, &wal_options()[WAL_OPTIONS_KEY])
+        .build_with_index();
+    let schema = rows_schema(&request);
+    let create = RegionRequest::Create(request);
+    engine.handle_request(region_id, create).await.unwrap();
+    let now = Instant::now();
+    let deadline = now + Duration::from_secs(10);
+    engine
+        .set_region_role_with_lease(region_id, RegionRole::Leader, now, deadline, None)
+        .unwrap();
+    put_range(engine, region_id, &schema, 0, 3).await;
+    flush_region(engine, region_id, None).await;
+    put_range(engine, region_id, &schema, 3, 6).await;
+    engine
+        .set_region_role(region_id, RegionRole::Follower)
+        .unwrap();
+    let old = engine.get_region(region_id).unwrap();
+    let current = old.version_control.current();
+    let file = current.version.ssts.levels()[0]
+        .files
+        .values()
+        .next()
+        .unwrap();
+    let file = file.meta_ref();
+    assert!(file.has_downloadable_index());
+    let key = IndexKey::new(
+        region_id,
+        file.file_id,
+        FileType::Puffin(file.index_version),
+    );
+    let file_cache = engine.cache_manager().write_cache().unwrap().file_cache();
+    // The cache recovers its files before it runs queued tasks, so none comes back after this.
+    wait_for_queued_cache_tasks(engine, &old).await;
+    file_cache.remove(key).await;
+    let last = region
+        .write_remote_rows_after(region_id, 6, 9, Some(current.last_entry_id))
+        .await;
+    let catchup = || {
+        RegionRequest::Catchup(RegionCatchupRequest {
+            set_writable: true,
+            entry_id: Some(last),
+            source_node_id: Some(REMOTE_NODE_ID),
+            candidate_lease_id: Some(CANDIDATE_LEASE_ID),
+            ..Default::default()
+        })
+    };
+    engine.renew_node_lease(Instant::now() + Duration::from_secs(10));
+
+    let error = engine
+        .handle_request(region_id, catchup())
+        .await
+        .unwrap_err();
+
+    assert_eq!(StatusCode::RegionBusy, error.status_code(), "{error:?}");
+    wait_for_queued_cache_tasks(engine, &old).await;
+    assert!(!file_cache.contains_key(&key));
+    let flushed = current.version.flushed_entry_id;
+    let tail = own_tail(flushed, current.last_entry_id, UptoKind::Listed);
+    let edit = pending_tails_edit(vec![tail]);
+    region.publish_edit(region_id, edit).await;
+    engine.handle_request(region_id, catchup()).await.unwrap();
+    assert!(is_replaced(engine, &old));
+    wait_for_queued_cache_tasks(engine, &old).await;
+    assert!(file_cache.contains_key(&key));
+}
+
+/// Waits until the write cache of `engine` has run the region cache tasks queued so far, which it
+/// runs one at a time in order, by queueing one that `region` holds no file of.
+async fn wait_for_queued_cache_tasks(engine: &MitoEngine, region: &MitoRegion) {
+    let queued = Arc::new(Semaphore::new(1));
+    let task = RegionLoadCacheTask::NarthexEdit {
+        permit: queued.clone().acquire_owned().await.unwrap(),
+        layer: region.access_layer.clone(),
+        files: vec![],
+        listener: WorkerListener::default(),
+    };
+    let write_cache = engine.cache_manager().write_cache().unwrap().clone();
+    write_cache.load_region_cache(task);
+    let ran = tokio::time::timeout(Duration::from_secs(10), queued.acquire());
+    drop(ran.await.unwrap().unwrap());
+}
+
+/// Why a handover candidate keeps rows that the latest manifest covers.
+#[derive(Clone, Copy, PartialEq)]
+enum CoveredRowsKept {
+    /// The candidate is a leader in a transitional state, which keeps committing.
+    DowngradingLeader,
+    /// The Follower skips the WAL, enabled after its rows were written.
+    SkipWal,
+    /// The node has no id.
+    NoNodeId,
+}
+
+/// A handover is refused, and the candidate keeps its role and rows, even when the latest manifest
+/// covers them: in a transitional leader state, while the Follower skips the WAL, or on a node
+/// without an id, whose replay start is the flushed entry id.
+#[rstest]
+#[case::downgrading_leader(CoveredRowsKept::DowngradingLeader)]
+#[case::skip_wal(CoveredRowsKept::SkipWal)]
+#[case::no_node_id(CoveredRowsKept::NoNodeId)]
+#[tokio::test]
+async fn test_handover_keeps_covered_rows(#[case] kept: CoveredRowsKept) {
+    let node_id = (kept != CoveredRowsKept::NoNodeId).then_some(NODE_ID);
+    let config = MitoConfig::default();
+    let prefix = "handover-keeps-covered-rows";
+    let region = TestRegion::build(prefix, true, None, None, config, node_id).await;
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+    let role = match kept {
+        CoveredRowsKept::DowngradingLeader => RegionRole::DowngradingLeader,
+        CoveredRowsKept::SkipWal | CoveredRowsKept::NoNodeId => RegionRole::Follower,
+    };
+    region
+        .engine
+        .set_region_role(region.region_id, role)
+        .unwrap();
+    match kept {
+        CoveredRowsKept::DowngradingLeader => region.publish_own_tail().await,
+        CoveredRowsKept::SkipWal => {
+            region.publish_own_tail().await;
+            region.set_skip_wal(true).await;
+            assert!(!mito_region.version().memtables.has_skip_wal_writes());
+        }
+        CoveredRowsKept::NoNodeId => {
+            let edit = RegionEdit {
+                flushed_entry_id: Some(region.entries[1]),
+                ..Default::default()
+            };
+            region.publish_edit(region.region_id, edit).await;
+        }
+    }
+    let state = mito_region.state();
+    let last = region.write_handed_over_remote_rows().await;
+
+    let error = region
+        .catchup_from(last, Some(REMOTE_NODE_ID))
+        .await
+        .unwrap_err();
+
+    assert_eq!(StatusCode::RegionBusy, error.status_code(), "{error:?}");
+    assert!(!is_replaced(&region.engine, &mito_region));
+    assert_eq!(state, mito_region.state());
+    assert_eq!(6, count_rows(&region.engine, region.region_id).await);
 }
 
 /// Downgrades the region as a migration does and returns the last entry id it reports.
@@ -4493,6 +4818,101 @@ async fn test_takeover_reopens_region_behind_its_version() {
 
     assert!(is_replaced(&region.engine, &mito_region));
     assert_eq!(version + 1, region.manifest().await.manifest_version);
+}
+
+/// What the latest manifest holds when a takeover reaches a Follower with rows.
+#[derive(Clone, Copy, PartialEq)]
+enum TakeoverManifest {
+    /// The installed version, which the takeover began from, covers none of the rows.
+    Installed,
+    /// A later version, which the takeover began from, covers none of the rows, though it
+    /// records another node's tail reaching this node's last entry.
+    Behind,
+    /// The latest stored version is past the installed one the takeover began from, and covers
+    /// the rows.
+    PastCovering,
+}
+
+/// A takeover of a Follower with rows is refused and keeps them, publishing nothing, when the
+/// latest manifest replays this node's WAL from before them, as a restart would, whether the
+/// region is at the version the takeover began from or behind it, and when the latest manifest
+/// covers them but is past that version.
+#[rstest]
+#[case::uncovered_at_version(TakeoverManifest::Installed)]
+#[case::uncovered_behind_version(TakeoverManifest::Behind)]
+#[case::covered_past_version(TakeoverManifest::PastCovering)]
+#[tokio::test]
+async fn test_takeover_of_follower_keeping_rows_is_busy(#[case] latest: TakeoverManifest) {
+    let region = TestRegion::new("takeover-keeping-rows", true, None).await;
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+    region
+        .engine
+        .set_region_role(region.region_id, RegionRole::Follower)
+        .unwrap();
+    let installed = mito_region.manifest_ctx.manifest_version().await;
+    let version = match latest {
+        TakeoverManifest::Installed => installed,
+        TakeoverManifest::Behind => {
+            let tail = remote_tail(0, region.entries[1], UptoKind::Listed);
+            let edit = pending_tails_edit(vec![tail]);
+            region.publish_edit(region.region_id, edit).await;
+            installed + 1
+        }
+        TakeoverManifest::PastCovering => {
+            region.publish_own_tail().await;
+            installed
+        }
+    };
+    let stored = mito_region
+        .manifest_ctx
+        .latest_stored_version()
+        .await
+        .unwrap();
+
+    let error = region
+        .take_over_prepared(takeover_prepared(version, region.entries[1]))
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, Error::RegionBusy { .. }), "{error:?}");
+    assert!(!is_replaced(&region.engine, &mito_region));
+    assert!(mito_region.is_follower());
+    assert_eq!(6, count_rows(&region.engine, region.region_id).await);
+    let manifest_ctx = &mito_region.manifest_ctx;
+    assert_eq!(stored, manifest_ctx.latest_stored_version().await.unwrap());
+}
+
+/// A takeover of a Follower whose rows the version it began from covers as this node's tail
+/// reopens the region without them and hands it over, whether the region installed that version
+/// or only the storage holds it; the tail replays them.
+#[rstest]
+#[case::installed(true)]
+#[case::stored_only(false)]
+#[tokio::test]
+async fn test_takeover_reopens_follower_whose_rows_manifest_covers(#[case] installed: bool) {
+    let region = TestRegion::new("takeover-covered-rows", true, None).await;
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+    if installed {
+        let tail = own_tail(0, region.entries[1], UptoKind::Listed);
+        set_pending_tails(&region.engine, region.region_id, vec![tail]).await;
+    } else {
+        region.publish_own_tail().await;
+    }
+    region
+        .engine
+        .set_region_role(region.region_id, RegionRole::Follower)
+        .unwrap();
+    region.write_handed_over_remote_rows().await;
+    let stored = mito_region.manifest_ctx.latest_stored_version().await;
+
+    region.take_over_granting(CANDIDATE_LEASE_ID).await.unwrap();
+
+    assert!(is_replaced(&region.engine, &mito_region));
+    let committed = region.manifest().await.manifest_version;
+    assert_eq!(stored.unwrap() + 1, committed);
+    region.promote_with_lease();
+    region.wait_until_replayed().await;
+    region.assert_reads_handed_over_rows().await;
 }
 
 /// A takeover fails retryably, committing nothing, when the lease that arrives after it began is
