@@ -598,7 +598,7 @@ impl StatementExecutor {
             "DATESTYLE" => set_datestyle(set_var.value, query_ctx)?,
             "INTERVALSTYLE" => set_intervalstyle(set_var.value, query_ctx)?,
 
-            // Opt into the cost heuristic of the distributed broadcast join.
+            // Opt into the cost heuristic of the materialized broadcast join rewrite.
             "EXPERIMENTAL_DIST_JOIN" => set_experimental_dist_join(set_var.value, query_ctx)?,
 
             "CLIENT_ENCODING" => validate_client_encoding(set_var)?,
