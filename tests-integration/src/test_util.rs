@@ -897,7 +897,6 @@ pub fn build_test_prom_server(
             frontend_ref.inserter().write_dispatcher().clone(),
             frontend_ref.catalog_manager().clone(),
             frontend_ref.table_flownode_set_cache().clone(),
-            true,
             frontend_ref.clone(),
             common_time::timestamp::TimeUnit::Millisecond,
             Duration::from_millis(50),
