@@ -168,7 +168,9 @@ ORDER BY p.p_val, p.p_id, b.b_val, b.b_id;
 |_|_|_SortExec: expr=[p_val@2 ASC NULLS LAST, p_id@0 ASC NULLS LAST, b_val@5 ASC NULLS LAST, b_id@3 ASC NULLS LAST], preserve_partitioning=[true] REDACTED
 |_|_|_ProjectionExec: expr=[p_id@0 as p_id, p_key@1 as p_key, p_val@2 as p_val, b_id@5 as b_id, b_key@6 as b_key, b_val@7 as b_val] REDACTED
 |_|_|_MergeScanExec: REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
 |_|_|_MaterializeExec REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
 |_|_|_MergeScanExec: REDACTED
 |_|_|_|
 | 1_| 0_|_REDACTED

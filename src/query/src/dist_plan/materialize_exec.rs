@@ -396,6 +396,84 @@ pub(crate) mod test_support {
             )))
         }
     }
+
+    /// Emits the number of the execution as its only row, so a test can tell the rounds of a
+    /// re-execution apart.
+    #[derive(Debug)]
+    pub(crate) struct IncrementingBuild {
+        schema: SchemaRef,
+        properties: Arc<PlanProperties>,
+        executions: Arc<AtomicUsize>,
+    }
+
+    impl IncrementingBuild {
+        pub(crate) fn new(schema: SchemaRef) -> (Arc<Self>, Arc<AtomicUsize>) {
+            let executions = Arc::new(AtomicUsize::new(0));
+            let build = Arc::new(Self {
+                properties: Arc::new(PlanProperties::new(
+                    EquivalenceProperties::new(schema.clone()),
+                    Partitioning::UnknownPartitioning(1),
+                    EmissionType::Final,
+                    Boundedness::Bounded,
+                )),
+                schema,
+                executions: executions.clone(),
+            });
+            (build, executions)
+        }
+    }
+
+    impl DisplayAs for IncrementingBuild {
+        fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            write!(f, "IncrementingBuild")
+        }
+    }
+
+    impl ExecutionPlan for IncrementingBuild {
+        fn name(&self) -> &str {
+            "IncrementingBuild"
+        }
+
+        fn properties(&self) -> &Arc<PlanProperties> {
+            &self.properties
+        }
+
+        fn schema(&self) -> SchemaRef {
+            self.schema.clone()
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+            vec![]
+        }
+
+        fn apply_expressions(
+            &self,
+            _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+        ) -> Result<TreeNodeRecursion> {
+            Ok(TreeNodeRecursion::Continue)
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            _children: Vec<Arc<dyn ExecutionPlan>>,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            Ok(self)
+        }
+
+        fn execute(
+            &self,
+            _partition: usize,
+            _context: Arc<TaskContext>,
+        ) -> Result<SendableRecordBatchStream> {
+            let execution = self.executions.fetch_add(1, Ordering::SeqCst) + 1;
+            let values = arrow::array::Int64Array::from(vec![execution as i64]);
+            let batch = RecordBatch::try_new(self.schema.clone(), vec![Arc::new(values)])?;
+            Ok(Box::pin(RecordBatchStreamAdapter::new(
+                self.schema.clone(),
+                futures::stream::iter(vec![Ok(batch)]),
+            )))
+        }
+    }
 }
 
 #[cfg(test)]

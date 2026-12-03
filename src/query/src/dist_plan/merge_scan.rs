@@ -38,6 +38,7 @@ use datafusion::physical_plan::filter_pushdown::{
 use datafusion::physical_plan::metrics::{
     Count, ExecutionPlanMetricsSet, Gauge, MetricBuilder, MetricsSet, Time,
 };
+use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning,
@@ -526,6 +527,20 @@ impl MergeScanLogicalPlan {
 /// The local build side of a broadcast merge stage.
 ///
 /// A physical `MergeScanExec` normally reads every region itself, so it has no children.
+/// The materialize stage of `child`, when `child` is the stage itself or a repartition of it.
+fn materialize_under_repartition(child: &Arc<dyn ExecutionPlan>) -> Option<Arc<MaterializeExec>> {
+    if let Some(stage) = child.downcast_ref::<MaterializeExec>() {
+        return Some(Arc::new(stage.clone()));
+    }
+    let repartition = child.downcast_ref::<RepartitionExec>()?;
+    let inner = repartition.children();
+    let [inner] = inner.as_slice() else {
+        return None;
+    };
+    let stage = inner.downcast_ref::<MaterializeExec>()?;
+    Some(Arc::new(stage.clone()))
+}
+
 /// The broadcast variant additionally owns the [`MaterializeExec`] that evaluates the build
 /// side on the frontend, and the shared payload of the bound remote join. Both are computed
 /// once and reused by every output partition.
@@ -1280,9 +1295,9 @@ impl ExecutionPlan for MergeScanExec {
     ) -> Result<Arc<dyn ExecutionPlan>> {
         // DataFusion will swap children unconditionally, but a plain merge scan is a leaf,
         // so there is nothing to rebuild.
-        let Some(broadcast) = self.broadcast.clone() else {
+        if self.broadcast.is_none() {
             return Ok(self);
-        };
+        }
         if children.len() != 1 {
             return Err(DataFusionError::Internal(format!(
                 "MergeScanExec with a materialized build side expects exactly one child, got {}",
@@ -1290,16 +1305,21 @@ impl ExecutionPlan for MergeScanExec {
             )));
         }
         let child = children.swap_remove(0);
-        // Physical optimizers may wrap the materialize stage (for example with a
-        // `RepartitionExec`). The shared evaluation cell and the encoded payload must stay
-        // the ones prepared at planning time, so keep the original stage and only require
-        // that the dependency is still part of the rewritten child tree.
-        if !MaterializeExec::is_in_plan(&child) {
-            return Err(DataFusionError::Internal(format!(
+        // The rewritten child is the authoritative stage: a reset recursive term hands over a
+        // fresh stage whose evaluation cell is empty, so the old one must not be kept. The
+        // physical optimizer wraps the stage in a repartition; that keeps the row set, and the
+        // stage consumes every partition of its input, so the wrapper is transparent here. Any
+        // other wrapper could change the rows and is rejected rather than bypassed.
+        let materialize = materialize_under_repartition(&child).ok_or_else(|| {
+            DataFusionError::Internal(format!(
                 "MergeScanExec with a materialized build side expects a MaterializeExec child, got {}",
                 child.name()
-            )));
-        }
+            ))
+        })?;
+        // The batches and the encoded payload are two caches of one evaluation: binding the
+        // new stage must drop the payload of the previous one.
+        let mut broadcast = MergeScanBroadcast::new(materialize);
+        broadcast.materialize_plan = child;
 
         let mut rebuilt = (*self).clone();
         rebuilt.broadcast = Some(broadcast);
@@ -1909,6 +1929,242 @@ mod tests {
         );
     }
 
+    /// The recursive executor resets the plan of the recursive term before every iteration, so a
+    /// broadcast stage inside the term has to adopt the reset build side. Keeping the stage the
+    /// plan was built with rebroadcasts the batches and the encoded payload of the first
+    /// iteration.
+    #[tokio::test]
+    async fn merge_scan_broadcast_rebinds_the_build_side_of_every_recursive_iteration() {
+        use datafusion::physical_plan::collect;
+        use datafusion::physical_plan::filter::FilterExec;
+        use datafusion::physical_plan::joins::CrossJoinExec;
+        use datafusion::physical_plan::projection::ProjectionExec;
+        use datafusion::physical_plan::recursive_query::RecursiveQueryExec;
+        use datafusion::physical_plan::work_table::WorkTableExec;
+        use datafusion_common::ScalarValue;
+        use datafusion_expr::Operator;
+        use datafusion_physical_expr::expressions::BinaryExpr;
+
+        use crate::dist_plan::materialize_exec::test_support::IncrementingBuild;
+
+        // `WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT t.n + 1 FROM t, probe WHERE t.n < 3)`.
+        let cte_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "n",
+            ArrowDataType::Int64,
+            false,
+        )]));
+        let slot_schema = int64_schema(&["slot"]);
+        let seed = DfRecordBatch::try_new(
+            cte_schema.clone(),
+            vec![Arc::new(Int64Array::from(vec![1]))],
+        )
+        .unwrap();
+        let (seed_exec, _seed_executions) = CountingBuild::new(vec![seed], cte_schema.clone());
+        let static_term: Arc<dyn ExecutionPlan> = seed_exec;
+
+        // The build side of the broadcast is the probe column, so every iteration reads a
+        // different value: the number of the execution of the build side.
+        let (build, build_executions) = IncrementingBuild::new(slot_schema.arrow_schema().clone());
+        let handler = Arc::new(SlotEchoRegionQueryHandler::default());
+        let merge_scan = MergeScanExec::new(
+            &SessionStateBuilder::new().build(),
+            TableName::new("catalog", "schema", "table"),
+            vec![RegionId::new(1024, 1)],
+            MaterializedInput::new(
+                Arc::new(DFSchema::try_from(slot_schema.arrow_schema().as_ref().clone()).unwrap()),
+                Vec::new(),
+            )
+            .into_logical_plan(),
+            slot_schema.arrow_schema().as_ref(),
+            handler.clone(),
+            QueryContext::arc(),
+            1,
+            None,
+            false,
+        )
+        .unwrap()
+        .with_broadcast(MergeScanBroadcast::new(Arc::new(MaterializeExec::new(
+            build,
+        ))));
+
+        let work_table: Arc<dyn ExecutionPlan> =
+            Arc::new(WorkTableExec::new("t".to_string(), cte_schema.clone(), None).unwrap());
+        let join: Arc<dyn ExecutionPlan> =
+            Arc::new(CrossJoinExec::new(work_table, Arc::new(merge_scan)));
+        let stop: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("n", 0)),
+            Operator::Lt,
+            physical_lit(ScalarValue::Int64(Some(3))),
+        ));
+        let filtered: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(stop, join).unwrap());
+        let next: Arc<dyn ExecutionPlan> = Arc::new(
+            ProjectionExec::try_new(
+                vec![(
+                    Arc::new(BinaryExpr::new(
+                        Arc::new(Column::new("n", 0)),
+                        Operator::Plus,
+                        physical_lit(ScalarValue::Int64(Some(1))),
+                    )) as Arc<dyn PhysicalExpr>,
+                    "n".to_string(),
+                )],
+                filtered,
+            )
+            .unwrap(),
+        );
+
+        let exec = Arc::new(
+            RecursiveQueryExec::try_new(
+                "t".to_string(),
+                cte_schema.clone(),
+                static_term,
+                next,
+                false,
+            )
+            .unwrap(),
+        );
+        let batches = collect(exec, Arc::new(TaskContext::default()))
+            .await
+            .unwrap();
+        assert_eq!(
+            vec![1, 2, 3],
+            int64_column_values(&batches),
+            "the recursive term counts up to the stop predicate"
+        );
+        assert_eq!(
+            3,
+            build_executions.load(Ordering::SeqCst),
+            "every iteration evaluates the build side again"
+        );
+
+        let requests = handler.requests.lock().unwrap();
+        assert_eq!(3, requests.len(), "one probe request per iteration");
+        for (iteration, request) in requests.iter().enumerate().take(2) {
+            let expected = vec![iteration as i64 + 1];
+            assert_eq!(
+                expected,
+                slot_values(&request.plan),
+                "iteration {iteration} ships the batches it materialized"
+            );
+            assert_eq!(
+                expected,
+                encoded_slot_values(
+                    request
+                        .prepared_plan
+                        .as_ref()
+                        .expect("a broadcast stage ships the encoded join")
+                ),
+                "iteration {iteration} encodes the batches it materialized"
+            );
+        }
+    }
+
+    /// The values of the data slot of a plan.
+    fn slot_values(plan: &LogicalPlan) -> Vec<i64> {
+        let slot = find_slot(plan).expect("the plan carries the data slot");
+        int64_column_values(slot.batches())
+    }
+
+    /// The values of the first column of arrow batches.
+    fn int64_column_values(batches: &[DfRecordBatch]) -> Vec<i64> {
+        batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("the batches of these tests hold one int64 column")
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect()
+    }
+
+    /// The values of the data slot of an encoded remote plan, as the region server reads them.
+    fn encoded_slot_values(prepared: &Bytes) -> Vec<i64> {
+        use prost::Message;
+        use substrait::substrait_proto_df::proto::plan_rel;
+        use substrait::substrait_proto_df::proto::rel::RelType;
+        use substrait::substrait_proto_df::proto::{Plan, RelRoot};
+
+        let plan = Plan::decode(prepared.as_ref()).expect("the payload is an encoded plan");
+        let relation = plan
+            .relations
+            .into_iter()
+            .next()
+            .expect("an encoded plan has a root relation");
+        let root = match relation.rel_type.expect("a relation kind") {
+            plan_rel::RelType::Root(root) => root,
+            plan_rel::RelType::Rel(rel) => RelRoot {
+                input: Some(rel),
+                names: Vec::new(),
+            },
+        };
+        let rel = root.input.expect("the root relation has an input");
+        let Some(RelType::ExtensionLeaf(leaf)) = rel.rel_type else {
+            panic!("the probe plan of these tests is a single data slot");
+        };
+        let detail = leaf.detail.expect("the data slot carries its batches");
+        assert_eq!(MaterializedInput::NAME, detail.type_url);
+        let batches = MaterializedInput::decode_batches(detail.value.as_ref()).unwrap();
+        int64_column_values(&batches)
+    }
+
+    /// Echoes the first value of the data slot the frontend shipped and records every request.
+    #[derive(Default)]
+    struct SlotEchoRegionQueryHandler {
+        requests: Mutex<Vec<common_query::request::QueryRequest>>,
+    }
+
+    #[async_trait]
+    impl RegionQueryHandler for SlotEchoRegionQueryHandler {
+        async fn select_target(
+            &self,
+            _read_preference: ReadPreference,
+            _region_id: RegionId,
+        ) -> crate::error::Result<crate::region_query::RegionQueryTarget> {
+            Ok(test_target(1))
+        }
+
+        async fn do_get(
+            &self,
+            _target: &crate::region_query::RegionQueryTarget,
+            request: common_query::request::QueryRequest,
+        ) -> crate::error::Result<common_recordbatch::SendableRecordBatchStream> {
+            let echoed = slot_values(&request.plan);
+            self.requests.lock().unwrap().push(request);
+
+            let schema = int64_schema(&["slot"]);
+            let batch = record_batch(
+                schema.clone(),
+                vec![Arc::new(Int64Vector::from_slice(echoed)) as _],
+            );
+            Ok(Box::pin(TestRecordBatchStream {
+                schema,
+                batches: vec![Ok(batch)],
+            }))
+        }
+
+        async fn handle_remote_dyn_filter_update(
+            &self,
+            _target: &crate::region_query::RegionQueryTarget,
+            _query_id: String,
+            _update: api::v1::region::RemoteDynFilterUpdate,
+        ) -> crate::error::Result<()> {
+            unimplemented!("test only")
+        }
+
+        async fn handle_remote_dyn_filter_unregister(
+            &self,
+            _target: &crate::region_query::RegionQueryTarget,
+            _query_id: String,
+            _unregister: api::v1::region::RemoteDynFilterUnregister,
+        ) -> crate::error::Result<()> {
+            unimplemented!("test only")
+        }
+    }
+
     #[test]
     fn merge_scan_reports_only_deterministic_plan_bounds() {
         use datafusion::functions_aggregate::expr_fn::count;
@@ -2381,21 +2637,6 @@ mod tests {
         assert_eq!(registry_manager.registry_count(), 1);
 
         drop(second);
-        assert_eq!(registry_manager.registry_count(), 0);
-    }
-
-    #[test]
-    fn remote_dyn_filter_registry_cleanup_shares_query_scope_across_independent_leases() {
-        let registry_manager = Arc::new(DynFilterRegistryManager::default());
-        let query_id = test_query_id(1);
-
-        let first_exec_like_lease = registry_manager.acquire_lease(query_id);
-        let second_exec_like_lease = registry_manager.acquire_lease(query_id);
-
-        drop(first_exec_like_lease);
-        assert_eq!(registry_manager.registry_count(), 1);
-
-        drop(second_exec_like_lease);
         assert_eq!(registry_manager.registry_count(), 0);
     }
 
