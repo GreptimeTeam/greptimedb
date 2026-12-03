@@ -90,51 +90,6 @@ pub(super) fn input_columns(
     Ok((samples, key))
 }
 
-fn override_sequences(
-    samples: &RecordBatch,
-    times: &[i64],
-    keys_in_page: &[(&[u8], u16)],
-    mut previous: Option<(i64, u64)>,
-    maximum: u64,
-) -> Result<(RecordBatch, (i64, u64))> {
-    let sequence_index = samples
-        .schema_ref()
-        .index_of(super::SEQUENCE)
-        .map_err(failure)?;
-    let sequences = samples
-        .column(sequence_index)
-        .as_any()
-        .downcast_ref::<UInt64Array>()
-        .ok_or_else(|| invalid("invalid sample sequence type"))?;
-    require(sequences.null_count() == 0, "null sample sequence")?;
-    let mut start = 0;
-    for &(_, end) in keys_in_page {
-        let end = usize::from(end);
-        for row in start..end {
-            let time = times[row];
-            let sequence = sequences.value(row);
-            require(
-                sequence <= maximum,
-                "sample sequence exceeds the requested maximum",
-            )?;
-            require(
-                previous.is_none_or(|(last_time, last_sequence)| {
-                    time > last_time || (time == last_time && sequence <= last_sequence)
-                }),
-                "sample input is not sorted",
-            )?;
-            previous = Some((time, sequence));
-        }
-        start = end;
-        previous = None;
-    }
-    let mut columns = samples.columns().to_vec();
-    columns[sequence_index] = Arc::new(UInt64Array::from_value(maximum, samples.num_rows()));
-    let last = samples.num_rows() - 1;
-    let batch = RecordBatch::try_new(samples.schema(), columns).map_err(failure)?;
-    Ok((batch, (times[last], sequences.value(last))))
-}
-
 struct Run {
     id: MetricSeriesId,
     end: u16,
@@ -157,7 +112,6 @@ pub(super) struct Encoder {
     stored: Vec<u8>,
     key_area: Vec<u8>,
     previous_key: Vec<u8>,
-    previous_sample: Option<(i64, u64)>,
     #[cfg(test)]
     pub(crate) sample_bytes_limit: usize,
 }
@@ -181,7 +135,6 @@ impl Encoder {
             stored: Vec::new(),
             key_area: Vec::new(),
             previous_key: Vec::new(),
-            previous_sample: None,
             #[cfg(test)]
             sample_bytes_limit: MAX_SAMPLE_BYTES,
         })
@@ -202,7 +155,6 @@ impl Encoder {
         keys: &dyn Array,
         first: usize,
         start: u64,
-        sequence_override: Option<u64>,
     ) -> Result<Option<EncodedPage>> {
         let dictionary = keys.as_any().downcast_ref::<DictionaryArray<UInt32Type>>();
         let binary = if let Some(dictionary) = dictionary {
@@ -240,20 +192,6 @@ impl Encoder {
             self.previous_key.as_slice() <= keys_in_page[0].0,
             "unsorted IPC page boundary",
         )?;
-        let (time, _) = datatypes::timestamp::timestamp_array_to_primitive(samples.column(0))
-            .ok_or_else(|| invalid("IPC page lacks timestamp"))?;
-        let overridden;
-        let (samples, last_sample) = if let Some(maximum) = sequence_override {
-            let previous = self
-                .previous_sample
-                .filter(|_| self.previous_key.as_slice() == keys_in_page[0].0);
-            let (batch, last) =
-                override_sequences(samples, time.values(), &keys_in_page, previous, maximum)?;
-            overridden = batch;
-            (&overridden, Some(last))
-        } else {
-            (samples, None)
-        };
         let (dictionaries, data) = IpcDataGenerator::default()
             .encode(
                 samples,
@@ -337,6 +275,8 @@ impl Encoder {
             &mut self.stored,
             key_end,
         )?;
+        let (time, _) = datatypes::timestamp::timestamp_array_to_primitive(samples.column(0))
+            .ok_or_else(|| invalid("IPC page lacks timestamp"))?;
         let min = time
             .values()
             .iter()
@@ -350,7 +290,6 @@ impl Encoder {
             min,
             max,
         };
-        self.previous_sample = last_sample;
         self.previous_key.clear();
         self.previous_key
             .extend_from_slice(keys_in_page.last().unwrap().0);

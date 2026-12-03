@@ -46,6 +46,7 @@ use crate::sst::file::{
 };
 use crate::sst::location;
 use crate::sst::parquet::SstInfo;
+use crate::sst::parquet::flat_format::replace_sequence_column;
 use crate::sst::parquet::writer::SstWriteGuard;
 
 /// Counts changes in a sorted key stream, including across independent Arrow dictionaries.
@@ -177,7 +178,6 @@ pub(crate) async fn write_samples(
         id,
         id,
     )?);
-    writer.set_sequence_override(override_sequence);
     if let Some(cache) = cache {
         writer.set_upload(NarthexUpload::new(
             cache,
@@ -228,6 +228,10 @@ pub(crate) async fn write_samples(
             upper = upper.max(max(&values).unwrap_or(upper));
             series += count_series(sample_primary_keys(&batch)?, &mut previous_key)?;
             rows += batch.num_rows();
+            let batch = match override_sequence {
+                Some(sequence) => replace_sequence_column(&batch, sequence)?,
+                None => batch,
+            };
             writer.write(&batch).await?;
         }
         Ok(())

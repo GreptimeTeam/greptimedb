@@ -229,7 +229,6 @@ enum FieldInput<'a> {
 pub(crate) struct SamplesWriter {
     ipc_encoder: Option<ipc_pages::Encoder>,
     options: ColumnarSamplesFormat,
-    sequence_override: Option<u64>,
     manifest: Manifest,
     prefix: String,
     outputs: Destination,
@@ -257,11 +256,6 @@ pub(crate) struct SamplesWriter {
     failed: bool,
 }
 impl SamplesWriter {
-    /// Sets the uniform sequence to encode for this SST.
-    pub(crate) fn set_sequence_override(&mut self, sequence: Option<u64>) {
-        self.sequence_override = sequence;
-    }
-
     pub(crate) fn set_upload(&mut self, upload: crate::cache::write_cache::NarthexUpload) {
         if let Destination::Store { outputs, .. } = &mut self.outputs {
             outputs.upload = Some(upload);
@@ -352,7 +346,6 @@ impl SamplesWriter {
         Ok(Self {
             ipc_encoder,
             options,
-            sequence_override: None,
             manifest,
             prefix: prefix.to_owned(),
             outputs,
@@ -454,13 +447,9 @@ impl SamplesWriter {
             let encoder = self.ipc_encoder.as_mut().unwrap();
             let page = loop {
                 let input = samples.slice(offset, rows);
-                if let Some(page) = encoder.encode(
-                    &input,
-                    batch.column(key).as_ref(),
-                    offset,
-                    self.position,
-                    self.sequence_override,
-                )? {
+                if let Some(page) =
+                    encoder.encode(&input, batch.column(key).as_ref(), offset, self.position)?
+                {
                     break page;
                 }
                 require(rows > 1, "single IPC sample exceeds page byte limit")?;
@@ -568,10 +557,6 @@ impl SamplesWriter {
             };
             let time = times.value(i);
             let seq = sequence.value(i);
-            require(
-                self.sequence_override.is_none_or(|max| seq <= max),
-                "sample sequence exceeds the requested maximum",
-            )?;
             let op = operations.value(i);
             require(op <= 1, "unknown sample operation")?;
             // Identity is the exact sparse key, not `(table_id, tsid)`: two distinct
@@ -630,7 +615,7 @@ impl SamplesWriter {
             self.rows.push(Row {
                 id,
                 time,
-                sequence: self.sequence_override.unwrap_or(seq),
+                sequence: seq,
                 operation: op,
             });
             for (pending, input) in self.fields.iter_mut().zip(&fields) {
