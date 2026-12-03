@@ -354,21 +354,27 @@ pub fn column_schema(
                 .context(ColumnNotFoundSnafu {
                     msg: format!("unable to find column {column_name} in table schema"),
                 })?;
-
-            let (datatype, datatype_extension) =
-                ColumnDataTypeWrapper::try_from(column_schema.data_type.clone())
-                    .context(ColumnDataTypeSnafu)?
-                    .to_parts();
-
-            Ok(ColumnSchema {
-                column_name: column_name.clone(),
-                datatype: datatype as i32,
-                semantic_type: semantic_type(table_info, column_name)?.into(),
-                datatype_extension,
-                options: options_from_column_schema(column_schema),
-            })
+            grpc_column_schema(table_info, column_schema)
         })
         .collect::<Result<Vec<_>>>()
+}
+
+fn grpc_column_schema(
+    table_info: &TableInfo,
+    column_schema: &datatypes::schema::ColumnSchema,
+) -> Result<ColumnSchema> {
+    let (datatype, datatype_extension) =
+        ColumnDataTypeWrapper::try_from(column_schema.data_type.clone())
+            .context(ColumnDataTypeSnafu)?
+            .to_parts();
+
+    Ok(ColumnSchema {
+        column_name: column_schema.name.clone(),
+        datatype: datatype as i32,
+        semantic_type: semantic_type(table_info, &column_schema.name)?.into(),
+        datatype_extension,
+        options: options_from_column_schema(column_schema),
+    })
 }
 
 fn semantic_type(table_info: &TableInfo, column: &str) -> Result<SemanticType> {

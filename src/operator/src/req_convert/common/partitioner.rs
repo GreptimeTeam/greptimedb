@@ -79,13 +79,14 @@ impl<'a> Partitioner<'a> {
     pub async fn partition_insert_requests(
         &self,
         table_info: &TableInfo,
-        rows: Rows,
+        mut rows: Rows,
         skip_wal: bool,
     ) -> Result<Vec<InsertRequest>> {
-        TablePartitioner::try_new(self.partition_manager, table_info)
+        let partitioner = TablePartitioner::try_new(self.partition_manager, table_info)
             .await
-            .context(SplitInsertSnafu)?
-            .partition_insert_requests(rows, skip_wal)
+            .context(SplitInsertSnafu)?;
+        fill_partition_defaults(table_info, partitioner.rule.partition_columns(), &mut rows)?;
+        partitioner.partition_insert_requests(rows, skip_wal)
     }
 
     /// Routes delete rows using the current table partitions.
@@ -606,6 +607,38 @@ impl TablePartitioner {
     fn version(&self, region: RegionNumber) -> Option<PartitionExprVersion> {
         self.versions.get(&region).copied().flatten()
     }
+}
+
+/// Appends omitted partition columns that declare a default, so rows are routed by
+/// the value the datanode would otherwise fill in after routing them as `NULL`.
+/// Impure defaults are evaluated here once; the later impure-default filler and the
+/// datanode keep the value because the column is now present.
+fn fill_partition_defaults(
+    table_info: &TableInfo,
+    partition_columns: &[String],
+    rows: &mut Rows,
+) -> Result<()> {
+    for name in partition_columns {
+        if rows.schema.iter().any(|column| &column.column_name == name) {
+            continue;
+        }
+        let Some(column) = table_info.meta.schema.column_schema_by_name(name) else {
+            continue;
+        };
+        let Some(constraint) = column.default_constraint() else {
+            continue;
+        };
+        let value = constraint
+            .create_default(&column.data_type, column.is_nullable())
+            .context(error::ColumnDefaultValueSnafu { column: name })?;
+        let value = api::helper::to_grpc_value(value);
+        rows.schema
+            .push(super::grpc_column_schema(table_info, column)?);
+        for row in &mut rows.rows {
+            row.values.push(value.clone());
+        }
+    }
+    Ok(())
 }
 
 fn resolve_sparse_partition_columns(
@@ -2633,5 +2666,51 @@ mod tests {
             })
             .sum();
         assert_eq!(total_rows, 5);
+    }
+
+    #[tokio::test]
+    async fn test_omitted_partition_column_routes_by_default() {
+        // table_1 routes `a >= 50` to region 1 and `a < 10` (including NULL) to region 3.
+        let manager =
+            test_util::create_partition_rule_manager(test_util::prepare_mocked_backend().await)
+                .await;
+        let mut table_info = test_util::new_test_table_info(1, "table_1", [1, 2, 3].into_iter());
+        let mut columns = table_info.meta.schema.column_schemas().to_vec();
+        columns[0] = columns[0]
+            .clone()
+            .with_default_constraint(Some(schema::ColumnDefaultConstraint::Value(
+                DataValue::Int32(60),
+            )))
+            .unwrap();
+        table_info.meta.schema = Arc::new(
+            schema::SchemaBuilder::try_from(columns)
+                .unwrap()
+                .build()
+                .unwrap(),
+        );
+        let rows = Rows {
+            schema: vec![api::v1::helper::field_column_schema(
+                "b",
+                ColumnDataType::Int32,
+            )],
+            rows: vec![Row {
+                values: vec![ValueData::I32Value(1).into()],
+            }],
+        };
+
+        let inserts = Partitioner::new(&manager)
+            .partition_insert_requests(&table_info, rows, false)
+            .await
+            .unwrap();
+
+        assert_eq!(inserts.len(), 1);
+        assert_eq!(inserts[0].region_id, RegionId::new(1, 1).as_u64());
+        let rows = inserts[0].rows.as_ref().unwrap();
+        let a = rows
+            .schema
+            .iter()
+            .position(|column| column.column_name == "a")
+            .unwrap();
+        assert_eq!(rows.rows[0].values[a], ValueData::I32Value(60).into());
     }
 }

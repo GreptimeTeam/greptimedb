@@ -1,0 +1,52 @@
+CREATE TABLE part_default (
+  host STRING DEFAULT 'z',
+  val DOUBLE,
+  ts TIMESTAMP TIME INDEX,
+  PRIMARY KEY (host)
+)
+PARTITION ON COLUMNS (host) (
+  host < 'm',
+  host >= 'm'
+);
+
+Affected Rows: 0
+
+INSERT INTO part_default (val, ts) VALUES (1, 1);
+
+Affected Rows: 1
+
+INSERT INTO part_default (host, val, ts) VALUES ('z', 2, 2), ('a', 3, 3);
+
+Affected Rows: 2
+
+SELECT * FROM part_default ORDER BY ts;
+
++------+-----+-------------------------+
+| host | val | ts                      |
++------+-----+-------------------------+
+| z    | 1.0 | 1970-01-01T00:00:00.001 |
+| z    | 2.0 | 1970-01-01T00:00:00.002 |
+| a    | 3.0 | 1970-01-01T00:00:00.003 |
++------+-----+-------------------------+
+
+SELECT * FROM part_default WHERE host = 'z' ORDER BY ts;
+
++------+-----+-------------------------+
+| host | val | ts                      |
++------+-----+-------------------------+
+| z    | 1.0 | 1970-01-01T00:00:00.001 |
+| z    | 2.0 | 1970-01-01T00:00:00.002 |
++------+-----+-------------------------+
+
+SELECT * FROM part_default WHERE host < 'm' ORDER BY ts;
+
++------+-----+-------------------------+
+| host | val | ts                      |
++------+-----+-------------------------+
+| a    | 3.0 | 1970-01-01T00:00:00.003 |
++------+-----+-------------------------+
+
+DROP TABLE part_default;
+
+Affected Rows: 0
+
