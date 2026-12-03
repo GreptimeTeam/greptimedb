@@ -921,6 +921,86 @@ async fn test_metadata_aggr_falls_back_after_legacy_checkpoint_rewrite() {
     engine.stop().await.unwrap();
 }
 
+#[tokio::test]
+async fn test_filtered_append_count_checks_imported_row_count() {
+    use store_api::storage::FileId;
+
+    use crate::manifest::action::RegionEdit;
+    use crate::sst::file::FileMeta;
+
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            experimental_metadata_aggr: true,
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let create = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .build();
+    let schema = test_util::rows_schema(&create);
+    let table_dir = create.table_dir.clone();
+    let path_type = create.path_type;
+    engine
+        .handle_request(region_id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    put_and_flush(&engine, region_id, &schema, 1..4).await;
+
+    let request = ScanRequest {
+        filters: vec![col("ts").gt_eq(lit(ScalarValue::TimestampMillisecond(Some(1000), None)))],
+        metadata_aggr_hint: true,
+        ..Default::default()
+    };
+    let scan = engine
+        .handle_query(region_id, request.clone())
+        .await
+        .unwrap();
+    assert_eq!(scan.properties().exact_num_rows(), Some(3));
+    drop(scan);
+
+    // The imported file has the same rows and time bounds, but its manifest overcounts.
+    let (_, mut files) = engine.find_memtable_and_sst_stats(region_id).unwrap();
+    let original = files.pop().unwrap();
+    let imported = FileMeta {
+        file_id: FileId::random(),
+        num_rows: 4,
+        ..original.clone()
+    };
+    let region = engine.get_region(region_id).unwrap();
+    region
+        .access_layer
+        .object_store()
+        .copy(
+            &original.file_path(&table_dir, path_type),
+            &imported.file_path(&table_dir, path_type),
+        )
+        .await
+        .unwrap();
+    engine
+        .edit_region(
+            region_id,
+            RegionEdit {
+                files_to_add: vec![imported],
+                files_to_remove: vec![original],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let scan = engine
+        .handle_query(region_id, request.clone())
+        .await
+        .unwrap();
+    assert_eq!(scan.properties().exact_num_rows(), None);
+    let plan = Arc::new(RegionScanExec::new(scan, request, None).unwrap());
+    assert_eq!(count_rows(plan).await, 3);
+    engine.stop().await.unwrap();
+}
+
 #[rstest::rstest]
 #[case::non_append_key_filter(false, false, "b", 1)]
 #[case::append_time_filter(true, false, "a", 2)]
