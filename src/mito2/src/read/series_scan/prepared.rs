@@ -461,9 +461,9 @@ impl ColumnarPreparedSource {
                     })
                     .collect::<Result<Vec<_>>>()?;
                 // Identity is the exact canonical sparse key. `tsid` is a hash, so rows
-                // that differ only in labels are different series and must both survive:
-                // re-encoding the artifact's own tags reproduces the SST key byte for byte.
-                let codec = SparsePrimaryKeyCodec::schemaless().for_existing_keys();
+                // that differ only in labels are different series and must both survive.
+                // Re-encoding the stored tags reconstructs keys within the sparse key limit.
+                let codec = SparsePrimaryKeyCodec::schemaless();
                 let mut offsets = mito_codec::row_converter::SparseOffsetsCache::new();
                 let mut identity = Vec::new();
                 let mut previous: Option<Vec<u8>> = None;

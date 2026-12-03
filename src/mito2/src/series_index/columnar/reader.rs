@@ -305,7 +305,7 @@ impl ColumnarReader {
                 .map(|tag| (tag.name.as_str(), tag.column_id))
                 .collect();
             let mut metrics = ColumnarReadMetrics::default();
-            let codec = SparsePrimaryKeyCodec::schemaless().for_existing_keys();
+            let codec = SparsePrimaryKeyCodec::schemaless();
             let mut offsets = SparseOffsetsCache::new();
             let mut encoded = Vec::new();
             while let Some((area, page)) = pages.try_next().await? {
