@@ -66,8 +66,8 @@ use crate::metrics::{
 
 /// Confirmed auxiliary writes, shared across requests and instance clones.
 ///
-/// Entries are never invalidated: the auxiliary tables are ingestion-managed,
-/// so external mutations take effect only after serving frontends restart.
+/// External mutations do not invalidate cached keys, so ingestion can skip
+/// recreating a deleted row until the key is evicted or the frontend restarts.
 #[derive(Clone)]
 pub(crate) struct TraceAuxCache {
     entries: Cache<TraceAuxCacheKey, ()>,
