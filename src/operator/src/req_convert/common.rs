@@ -111,8 +111,11 @@ fn prepare_rows(rows: &mut Option<Rows>) -> Result<()> {
 
         for idx in &indexes {
             for row in &mut rows.rows {
-                if let Some(value_data) = row.values[*idx].value_data.take() {
-                    row.values[*idx].value_data = Some(encode_string_to_jsonb_binary(value_data)?);
+                // Short rows are reported by the column count check that runs after this.
+                if let Some(value) = row.values.get_mut(*idx)
+                    && let Some(value_data) = value.value_data.take()
+                {
+                    value.value_data = Some(encode_string_to_jsonb_binary(value_data)?);
                 }
             }
         }
@@ -137,8 +140,11 @@ fn validate_rows(rows: &Option<Rows>) -> Result<()> {
         };
 
         for row in &rows.rows {
-            let value = &row.values[col_idx].value_data;
-            if let Some(data) = value {
+            // Short rows are reported by the column count check that runs after this.
+            if let Some(Value {
+                value_data: Some(data),
+            }) = row.values.get(col_idx)
+            {
                 validate_vector_col(data, d.dim)?;
             }
         }
