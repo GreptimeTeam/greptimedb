@@ -1411,6 +1411,70 @@ mod test {
     }
 
     #[tokio::test]
+    async fn test_reopen_loads_logical_regions_created_elsewhere() {
+        let env = TestEnv::new().await;
+        env.init_metric_region().await;
+        let engine = env.metric();
+        let physical_region_id = env.default_physical_region_id();
+        let open = || {
+            RegionRequest::Open(RegionOpenRequest {
+                engine: METRIC_ENGINE_NAME.to_string(),
+                table_dir: TestEnv::default_table_dir(),
+                path_type: PathType::Bare,
+                options: [(PHYSICAL_TABLE_METADATA_KEY.to_string(), String::new())]
+                    .into_iter()
+                    .collect(),
+                skip_wal_replay: false,
+                checkpoint: None,
+                requirements: Default::default(),
+            })
+        };
+        let close = || RegionRequest::Close(RegionCloseRequest::default());
+        // Fills the metadata cache, which outlives the close.
+        engine
+            .get_metadata(env.default_logical_region_id())
+            .await
+            .unwrap();
+        engine
+            .handle_request(physical_region_id, close())
+            .await
+            .unwrap();
+
+        // Another node takes over the region and creates a logical region.
+        let other = MetricEngine::try_new(env.mito(), Default::default()).unwrap();
+        other
+            .handle_request(physical_region_id, open())
+            .await
+            .unwrap();
+        other
+            .set_region_role(physical_region_id, RegionRole::Leader)
+            .unwrap();
+        let new_logical = RegionId::new(4, 2);
+        other
+            .handle_request(
+                new_logical,
+                RegionRequest::Create(create_logical_region_request(
+                    &["job"],
+                    physical_region_id,
+                    "test/4",
+                )),
+            )
+            .await
+            .unwrap();
+        other
+            .handle_request(physical_region_id, close())
+            .await
+            .unwrap();
+
+        engine
+            .handle_request(physical_region_id, open())
+            .await
+            .unwrap();
+        let metadata = engine.get_metadata(new_logical).await.unwrap();
+        assert!(metadata.column_by_name("job").is_some());
+    }
+
+    #[tokio::test]
     async fn test_role() {
         let env = TestEnv::new().await;
         env.init_metric_region().await;
