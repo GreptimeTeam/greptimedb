@@ -1675,9 +1675,12 @@ async fn test_abandoned_downgrade_is_dropped_under_the_manifest_lock(
 #[tokio::test]
 async fn test_abandoned_downgrade_is_checked_under_the_manifest_lock() {
     let (_env, engine, region, _) = create_leader_region("abandoned-downgrade-checked").await;
-    // The worker fenced writes when it picked the change up.
-    let (region_id, before_pickup) = (region.region_id, Instant::now());
+    // The worker fenced writes when it picked the change up; a lease sent after that, by a
+    // rollback, may arrive only after the change is dropped.
+    let region_id = region.region_id;
+    let before_pickup = Instant::now() - Duration::from_millis(1);
     region.manifest_ctx.begin_downgrade(region_id);
+    let after_pickup = Instant::now();
     let mut under_lock = None;
     let abandoned = || {
         under_lock = Some(region.manifest_ctx.manifest_manager.try_read().is_err());
@@ -1688,9 +1691,9 @@ async fn test_abandoned_downgrade_is_checked_under_the_manifest_lock() {
     assert!(!applied.await.unwrap());
     let downgrading = RegionRoleState::Leader(RegionLeaderState::Downgrading);
     assert_eq!((Some(true), downgrading), (under_lock, region.state()));
-    // The dropped change keeps the pickup's fence: only a later Leader lease lifts it.
+    // The dropped change keeps the pickup's fence, which a lease sent after the pickup lifts.
     assert!(!apply_leader_lease(&engine, region_id, before_pickup));
-    assert!(apply_leader_lease(&engine, region_id, Instant::now()));
+    assert!(apply_leader_lease(&engine, region_id, after_pickup));
     assert_eq!(WRITABLE, region.state());
 }
 
