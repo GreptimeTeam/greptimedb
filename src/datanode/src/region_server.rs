@@ -550,7 +550,7 @@ impl RegionServer {
     }
 
     /// See [`RegionEngine::has_skip_wal_writes`](store_api::region_engine::RegionEngine::has_skip_wal_writes).
-    pub fn has_skip_wal_writes(&self, region_id: RegionId) -> bool {
+    pub(crate) fn has_skip_wal_writes(&self, region_id: RegionId) -> bool {
         self.inner
             .region_map
             .get(&region_id)

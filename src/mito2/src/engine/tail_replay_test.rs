@@ -3511,8 +3511,15 @@ async fn test_migration_replays_pre_alter_skip_wal_rows(
         .await;
     let id = RegionId::new(1, 1);
     let (table_dir, schema, _) = create_leased_region_on(&source, id).await;
+    let mut flushed_last = 0;
     if flushed_rows > 0 {
         put_range(&source, id, &schema, 0, flushed_rows).await;
+        flushed_last = source
+            .get_region(id)
+            .unwrap()
+            .version_control
+            .current()
+            .last_entry_id;
         flush_region(&source, id, None).await;
     }
     if rows > flushed_rows {
@@ -3525,6 +3532,8 @@ async fn test_migration_replays_pre_alter_skip_wal_rows(
     let source_region = source.get_region(id).unwrap();
     let last = source_region.version_control.current().last_entry_id;
     let flushed_entry_id = source_region.version().flushed_entry_id;
+    assert_eq!(flushed_last, flushed_entry_id);
+    assert!(flushed_rows == 0 || (0 < flushed_entry_id && flushed_entry_id < last));
     let store = env.get_object_store().unwrap();
     let region_dir = region_dir_from_table_dir(&table_dir, id, PathType::Bare);
     let ssts = count_ssts(&store, &region_dir).await;

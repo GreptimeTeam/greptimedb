@@ -1934,28 +1934,17 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     .set_role_state_gracefully(region_role_state, drain)
                     .await
                     .map(|()| region.version_control.current().last_entry_id);
-                match &result {
-                    // Only a writable leader reclaims what a writer that died
-                    // before it renamed its temporary file left behind.
-                    #[cfg(feature = "hdfs-object-store")]
-                    Ok(_) if region_role_state == SettableRegionRoleState::Leader => {
-                        temp_file_sweeper::spawn_region_sweep(
-                            region.access_layer(),
-                            region_id,
-                            sweep_older_than,
-                            sweep_limiter,
-                        );
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        error!(e; "Failed to set region {} role state to {:?}", region_id, region_role_state);
-                    }
+                if let Err(e) = &result {
+                    error!(e; "Failed to set region {} role state to {:?}", region_id, region_role_state);
                 }
                 // A Follower reports its last entry id, read after writes are fenced, only once it
                 // is durable; any other outcome is replied to at once.
                 let (last_entry_id, barrier) = match (result, durability_barrier) {
                     (Ok(last_entry_id), Some(barrier)) => (last_entry_id, barrier),
                     (result, _) => {
+                        #[cfg(feature = "hdfs-object-store")]
+                        let is_leader =
+                            result.is_ok() && region_role_state == SettableRegionRoleState::Leader;
                         let _ = sender.send(match result {
                             Ok(last_entry_id) => SetRegionRoleStateResponse::success(
                                 SetRegionRoleStateSuccess::mito(last_entry_id),
@@ -1964,6 +1953,17 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                                 SetRegionRoleStateResponse::invalid_transition(BoxedError::new(e))
                             }
                         });
+                        // Only a writable leader reclaims what a writer that died
+                        // before it renamed its temporary file left behind.
+                        #[cfg(feature = "hdfs-object-store")]
+                        if is_leader {
+                            temp_file_sweeper::spawn_region_sweep(
+                                region.access_layer(),
+                                region_id,
+                                sweep_older_than,
+                                sweep_limiter,
+                            );
+                        }
                         // The call commits outside the worker when it ends staging or backfills
                         // metadata.
                         handle_reload::notify_if_fenced(&request_sender, &region).await;
