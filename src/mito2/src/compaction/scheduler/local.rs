@@ -25,6 +25,7 @@ use store_api::compaction_task::{self, CompactionTaskEntry};
 use store_api::storage::RegionId;
 
 use crate::compaction::compactor::{CompactionContext, CompactionRegion};
+use crate::compaction::scheduler::remote::RemoteUnitScheduler;
 use crate::compaction::scheduler::state::{CompactingFiles, CompactionExecution, CompactionPhase};
 use crate::compaction::scheduler::{
     CompactionCoordinator, CompactionScheduler, CompactionTransition, ReadyUnit,
@@ -37,6 +38,7 @@ use crate::region::ManifestContextRef;
 use crate::request::{
     BackgroundNotify, CompactionUnitNotification, WorkerRequest, WorkerRequestWithTime,
 };
+use crate::schedule::scheduler::Job;
 use crate::schedule::{CancellableTaskState, RequestCancelResult};
 use crate::sst::file::UncommittedSsts;
 
@@ -44,6 +46,8 @@ use crate::sst::file::UncommittedSsts;
 #[derive(Debug)]
 struct UnitExecution {
     state: CancellableTaskState,
+    /// Cleared before a rejected remote submission enters local admission.
+    remote: AtomicBool,
     /// Observation flags only; they do not publish other fields or form an atomic snapshot.
     /// The owning worker is their sole writer.
     finished: AtomicBool,
@@ -52,13 +56,13 @@ struct UnitExecution {
 
 /// Balances the inflight charge for a polled job on completion, unwind or drop.
 /// An unpolled job never acquires a charge.
-struct InflightCompaction(IntGauge);
+pub(super) struct InflightCompaction(IntGauge);
 
 impl InflightCompaction {
     /// Runs the job inside the same accounting scope on every exit path.
-    async fn run(job: impl Future<Output = ()>, gauge: IntGauge) {
+    pub(super) async fn run<T>(job: impl Future<Output = T>, gauge: IntGauge) -> T {
         let _inflight = Self::start(gauge);
-        job.await;
+        job.await
     }
 
     fn start(gauge: IntGauge) -> Self {
@@ -73,45 +77,54 @@ impl Drop for InflightCompaction {
     }
 }
 
-/// A request's local units. All transitions run on the owning region worker.
+/// Independently publishable units from one pick. Only the owning worker advances the batch.
 #[derive(Debug)]
-pub(crate) struct LocalCompaction {
+pub(crate) struct CompactionBatch {
     coordinator: Arc<CompactionCoordinator>,
+    remote: Option<Arc<RemoteUnitScheduler>>,
     region_id: RegionId,
     /// All pending and submitted units, retained until task exit. Tasks own their input leases.
     /// Keyed by each unit's execution plan ID, allocated from the scheduler's `next_plan_id`;
     /// it equals `CompactionExecution::plan_id()` and the `plan_id` in unit notifications.
     units: HashMap<u64, Arc<UnitExecution>>,
-    /// Built once after admission. No units are added after this set is published.
+    /// Replaced when another cohort is admitted.
     /// Shared handles retain execution flags only, never tasks or SST leases.
     unit_states: Arc<[Arc<UnitExecution>]>,
     #[cfg(test)]
     publication_count: Arc<AtomicUsize>,
     pending: VecDeque<CompactionTask>,
     parallelism: usize,
+    pub(crate) refill_pick: Option<u64>,
+    last_empty_refill: Option<std::time::Instant>,
+    refill_requested: bool,
+    /// Stop refilling once the original cohort has exited so regular planning gets a turn.
+    initial_last_id: Option<u64>,
+    retired_units: u64,
     error: Option<Arc<Error>>,
     made_progress: bool,
     /// Retains accepted cancellation while non-cancellable siblings finish committing.
     cancellation_requested: bool,
 }
 
-/// Query-visible local progress with shared background execution flags.
+/// Query-visible progress with shared background execution flags.
 #[derive(Debug, Clone)]
-pub(crate) struct LocalCompactionState {
+pub(crate) struct CompactionBatchState {
+    retired_units: u64,
     units: Arc<[Arc<UnitExecution>]>,
     cancellation_requested: bool,
 }
 
-impl LocalCompactionState {
+impl CompactionBatchState {
     /// Aggregates live units: cancellation takes precedence over running and queued states;
     /// committing takes precedence over executing and waiting phases. A cancelling cycle
     /// can still be committing while non-cancellable siblings finish.
     pub(crate) fn inspect(&self, entry: &mut CompactionTaskEntry) {
-        entry.total_units = Some(self.units.len() as u64);
-        let mut completed = 0;
+        entry.total_units = Some(self.retired_units + self.units.len() as u64);
+        let mut completed = self.retired_units;
         let mut cancelling = self.cancellation_requested;
         let mut committing = false;
         let mut running = false;
+        let mut remote = false;
         for unit in self.units.iter() {
             completed += u64::from(unit.finished.load(Ordering::Relaxed));
             if unit.released.load(Ordering::Relaxed) {
@@ -119,7 +132,9 @@ impl LocalCompactionState {
             }
             cancelling |= unit.state.is_cancelled();
             committing |= unit.state.commit_started();
-            running |= unit.state.started();
+            let started = unit.state.started();
+            running |= started;
+            remote |= started && unit.remote.load(Ordering::Relaxed);
         }
         entry.completed_units = Some(completed);
         running |= committing;
@@ -133,6 +148,8 @@ impl LocalCompactionState {
         .into();
         entry.phase = if committing {
             compaction_task::PHASE_COMMITTING
+        } else if remote {
+            compaction_task::PHASE_REMOTE
         } else if running {
             compaction_task::PHASE_EXECUTING
         } else {
@@ -142,12 +159,72 @@ impl LocalCompactionState {
     }
 }
 
-impl LocalCompaction {
+impl CompactionBatch {
+    pub(crate) fn refill_slots(&self) -> usize {
+        if self.remote.is_none()
+            || self.units.is_empty()
+            || !self.pending.is_empty()
+            || self.error.is_some()
+            || self.cancellation_requested
+        {
+            return 0;
+        }
+        if self
+            .initial_last_id
+            .is_some_and(|last| self.units.keys().all(|id| *id > last))
+        {
+            return 0;
+        }
+        self.parallelism.saturating_sub(self.units.len())
+    }
+
+    pub(crate) fn finish_refill(&mut self, empty: bool) -> bool {
+        self.refill_pick = None;
+        self.last_empty_refill = empty.then(std::time::Instant::now);
+        std::mem::take(&mut self.refill_requested)
+    }
+
+    pub(crate) fn start_refill(&mut self, id: u64) -> bool {
+        if self.refill_pick.is_some() {
+            self.refill_requested = true;
+            return false;
+        }
+        if self.refill_slots() == 0
+            || self
+                .last_empty_refill
+                .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(1))
+        {
+            return false;
+        }
+        self.refill_pick = Some(id);
+        true
+    }
+
+    pub(crate) fn absorb_refill(&mut self, mut cohort: CompactionBatch) {
+        debug_assert!(self.pending.is_empty());
+        self.remote = cohort.remote.take();
+        if self.initial_last_id.is_none() {
+            self.initial_last_id = self.units.keys().max().copied();
+        }
+        self.retired_units += (self.unit_states.len() - self.units.len()) as u64;
+        self.units.extend(cohort.units.drain());
+        self.unit_states = self.units.values().cloned().collect();
+        self.pending.append(&mut cohort.pending);
+    }
+
+    pub(crate) fn has_remote_jobs(&self) -> bool {
+        self.remote.is_some()
+            && self.units.values().any(|unit| {
+                unit.remote.load(Ordering::Relaxed) && !unit.finished.load(Ordering::Relaxed)
+            })
+    }
+
     /// Clones progress and live task handles without retaining tasks or their SST leases.
-    pub(crate) fn current_state(&self) -> LocalCompactionState {
+    pub(crate) fn current_state(&self) -> CompactionBatchState {
         #[cfg(test)]
         self.publication_count.fetch_add(1, Ordering::Relaxed);
-        LocalCompactionState {
+        CompactionBatchState {
+            retired_units: self.retired_units,
             units: self.unit_states.clone(),
             cancellation_requested: self.cancellation_requested,
         }
@@ -246,23 +323,25 @@ impl LocalCompaction {
     }
 }
 
-impl Drop for LocalCompaction {
+impl Drop for CompactionBatch {
     /// Stops cancellable work when its region or compaction cycle is removed.
     fn drop(&mut self) {
-        self.request_cancel();
+        if !self.units.is_empty() {
+            self.request_cancel();
+        }
     }
 }
 
 impl CompactionScheduler {
     /// Builds unit tasks with fresh execution IDs and shares their already-reserved inputs.
-    pub(crate) fn prepare_local_units(
+    pub(super) fn prepare_units(
         &mut self,
         region: CompactionRegion,
         units: Vec<CompactionUnit>,
         reserved: CompactingFiles,
+        remote: Option<Arc<RemoteUnitScheduler>>,
     ) -> Result<CompactionPhase> {
-        // Memory admission may have removed oversized units from the picker output.
-        // Report only the inputs that this local cycle will actually execute.
+        // Local memory admission may have removed units; report only scheduled inputs.
         if let Some(info) = self
             .region_status
             .get_mut(&region.region_id)
@@ -273,8 +352,9 @@ impl CompactionScheduler {
                 units.iter().flat_map(|unit| &unit.outputs),
             );
         }
-        let mut local = LocalCompaction {
+        let mut local = CompactionBatch {
             coordinator: self.coordinator.clone(),
+            remote,
             region_id: region.region_id,
             units: HashMap::new(),
             unit_states: Arc::from([]),
@@ -285,6 +365,11 @@ impl CompactionScheduler {
             error: None,
             made_progress: false,
             cancellation_requested: false,
+            refill_pick: None,
+            last_empty_refill: None,
+            refill_requested: false,
+            initial_last_id: None,
+            retired_units: 0,
         };
         let context = CompactionContext::try_from(&region)?;
         let estimated_memory: Vec<_> = units
@@ -301,6 +386,7 @@ impl CompactionScheduler {
             local.units.insert(
                 id,
                 Arc::new(UnitExecution {
+                    remote: AtomicBool::new(local.remote.is_some()),
                     state: state.clone(),
                     finished: AtomicBool::new(false),
                     released: AtomicBool::new(false),
@@ -327,8 +413,8 @@ impl CompactionScheduler {
         Ok(CompactionPhase::Units(local))
     }
 
-    /// Returns local unit state only while the region is in a local execution phase.
-    fn local_units_mut(&mut self, region_id: RegionId) -> Option<&mut LocalCompaction> {
+    /// Returns the current batch, if the region is executing independent units.
+    fn batch_mut(&mut self, region_id: RegionId) -> Option<&mut CompactionBatch> {
         match &mut self.region_status.get_mut(&region_id)?.active.phase {
             CompactionPhase::Units(local) => Some(local),
             _ => None,
@@ -336,27 +422,29 @@ impl CompactionScheduler {
     }
 
     /// Submits pending units up to the request limit and arranges task-exit notifications.
-    pub(crate) fn dispatch_local_units(&mut self, region_id: RegionId) {
-        self.submit_local_units(region_id);
+    pub(super) fn dispatch_units(&mut self, region_id: RegionId) {
+        self.submit_units(region_id);
         if let Some(status) = self.region_status.get(&region_id) {
             status.publish_state();
         }
     }
 
-    fn submit_local_units(&mut self, region_id: RegionId) {
+    fn submit_units(&mut self, region_id: RegionId) {
         loop {
-            let Some(local) = self.local_units_mut(region_id) else {
+            let Some(local) = self.batch_mut(region_id) else {
                 return;
             };
             if local.num_running() >= local.parallelism {
                 return;
             }
-            let Some(mut task) = local.pending.pop_front() else {
+            let Some(task) = local.pending.pop_front() else {
                 return;
             };
             let id = task.execution.plan_id();
-            let state = task.state.clone();
-            let input_bytes = task.unit.estimated_input_bytes();
+            let remote = local
+                .remote
+                .as_ref()
+                .map(|scheduler| (scheduler.clone(), local.units[&id].clone()));
             let sender = self.request_sender.clone();
             let completion = Box::pin(async move {
                 let _ = sender
@@ -368,17 +456,19 @@ impl CompactionScheduler {
                     }))
                     .await;
             });
-            let job = Box::pin(InflightCompaction::run(
-                async move {
-                    task.run().await;
-                    drop(task);
-                },
-                INFLIGHT_COMPACTION_COUNT.clone(),
-            ));
-            if let Err(err) = self.coordinator.schedule(
-                region_id,
-                ReadyUnit::new(state, input_bytes, job, completion),
-            ) && let Some(local) = self.local_units_mut(region_id)
+            if let Some((remote, unit)) = remote {
+                let coordinator = self.coordinator.clone();
+                remote.submit(
+                    task,
+                    move |task, completion| {
+                        unit.state.mark_requeued();
+                        unit.remote.store(false, Ordering::Relaxed);
+                        submit_local_task(task, &coordinator, completion)
+                    },
+                    completion,
+                );
+            } else if let Err(err) = submit_local_task(task, &self.coordinator, completion)
+                && let Some(local) = self.batch_mut(region_id)
             {
                 local.finish(id, Err(Arc::new(err)));
                 local.release_unit(id);
@@ -401,7 +491,7 @@ impl CompactionScheduler {
         id: u64,
         result: std::result::Result<bool, Arc<Error>>,
     ) {
-        if let Some(local) = self.local_units_mut(region_id) {
+        if let Some(local) = self.batch_mut(region_id) {
             local.finish(id, result);
         }
         if let Some(status) = self.region_status.get(&region_id) {
@@ -417,7 +507,7 @@ impl CompactionScheduler {
         manifest: &ManifestContextRef,
         schemas: SchemaMetadataManagerRef,
     ) -> CompactionTransition {
-        let Some(local) = self.local_units_mut(region_id) else {
+        let Some(local) = self.batch_mut(region_id) else {
             return CompactionTransition::NoAction;
         };
         if !local.units.contains_key(&id) {
@@ -433,26 +523,34 @@ impl CompactionScheduler {
         };
         local.finish(id, Err(Arc::new(missing_result)));
         local.release_unit(id);
-        self.dispatch_local_units(region_id);
-        self.finish_local_units(region_id, manifest, schemas).await
+        self.dispatch_units(region_id);
+        self.schedule_l0_refill(region_id, manifest, schemas.clone());
+        self.finish_units(region_id, manifest, schemas).await
     }
 
     /// Completes the request only after all units exit, using the existing terminal paths.
-    pub(crate) async fn finish_local_units(
+    pub(super) async fn finish_units(
         &mut self,
         region_id: RegionId,
         manifest: &ManifestContextRef,
         schemas: SchemaMetadataManagerRef,
     ) -> CompactionTransition {
-        let Some(local) = self.local_units_mut(region_id) else {
+        let Some(local) = self.batch_mut(region_id) else {
             return CompactionTransition::NoAction;
         };
-        if !local.units.is_empty() {
+        if !local.units.is_empty() || local.refill_pick.is_some() {
             return CompactionTransition::NoAction;
         }
         if let Some(err) = local.error.take() {
             if matches!(err.as_ref(), Error::CompactionCancelled { .. }) {
                 return self.finish_cancelled_compaction(region_id, manifest, schemas);
+            }
+            if local.remote.is_some() {
+                // Successful siblings have already been applied. Fail this request only;
+                // queued DDL and independent requests may now proceed.
+                return self
+                    .finish_compaction_planning(region_id, Some(err), manifest, schemas)
+                    .await;
             }
             self.on_compaction_failed(region_id, err);
             return CompactionTransition::NoAction;
@@ -468,6 +566,26 @@ impl CompactionScheduler {
     }
 }
 
+/// Local execution, including a single unit whose remote submission was rejected,
+/// goes through the same engine-wide concurrency and memory budgets.
+fn submit_local_task(
+    mut task: CompactionTask,
+    coordinator: &Arc<CompactionCoordinator>,
+    completion: Job,
+) -> Result<()> {
+    let region_id = task.compaction_context.region_id;
+    let state = task.state.clone();
+    let input_bytes = task.unit.estimated_input_bytes();
+    let job = Box::pin(InflightCompaction::run(
+        async move { task.run().await },
+        INFLIGHT_COMPACTION_COUNT.clone(),
+    ));
+    coordinator.schedule(
+        region_id,
+        ReadyUnit::new(state, input_bytes, job, completion),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use futures::FutureExt;
@@ -475,7 +593,7 @@ mod tests {
 
     use super::*;
 
-    fn local_compaction() -> LocalCompaction {
+    fn local_compaction() -> CompactionBatch {
         let units: HashMap<_, _> = [1, 2]
             .into_iter()
             .map(|id| {
@@ -483,13 +601,20 @@ mod tests {
                     id,
                     Arc::new(UnitExecution {
                         state: CancellableTaskState::new(),
+                        remote: AtomicBool::new(false),
                         finished: AtomicBool::new(false),
                         released: AtomicBool::new(false),
                     }),
                 )
             })
             .collect();
-        LocalCompaction {
+        CompactionBatch {
+            refill_pick: None,
+            last_empty_refill: None,
+            refill_requested: false,
+            initial_last_id: None,
+            retired_units: 0,
+            remote: None,
             coordinator: Arc::new(CompactionCoordinator::new(
                 Arc::new(crate::test_util::scheduler_util::VecScheduler::default()),
                 2,
