@@ -71,7 +71,7 @@ use crate::memtable::time_series::{ValueBuilder, Values};
 use crate::memtable::{BoxedRecordBatchIterator, EncodedData, MemScanMetrics, MemtableStats};
 use crate::region::options::MergeMode;
 use crate::sst::SeriesEstimator;
-use crate::sst::file::{FileFormat, NarthexPartMeta, NarthexSamplesMeta};
+use crate::sst::file::{FileFormat, NarthexSamplePartMeta, NarthexSamplesMeta};
 use crate::sst::index::IndexOutput;
 use crate::sst::parquet::flat_format::primary_key_column_index;
 use crate::sst::parquet::format::{PrimaryKeyArray, PrimaryKeyArrayBuilder};
@@ -1365,26 +1365,22 @@ impl EncodedBulkPart {
     pub(crate) fn to_sst_info(&self, file_id: FileId) -> Option<SstInfo> {
         if let EncodedBulkPayload::Narthex(part) = &self.payload {
             let unit = self.metadata.region_metadata.time_index_type().unit();
-            let manifest_size = part.manifest().len() as u64;
+            let parts = part
+                .parts()
+                .iter()
+                .map(NarthexSamplePartMeta::from)
+                .collect::<smallvec::SmallVec<[_; 1]>>();
+
             return Some(SstInfo {
                 file_id: part.file_id(),
                 time_range: (
                     Timestamp::new(self.metadata.min_timestamp, unit),
                     Timestamp::new(self.metadata.max_timestamp, unit),
                 ),
-                file_size: manifest_size + part.parts().iter().map(|p| p.len() as u64).sum::<u64>(),
+                file_size: parts.iter().map(|part| part.file_size).sum(),
                 num_rows: self.metadata.num_rows,
                 num_series: self.metadata.num_series,
-                format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
-                    manifest_size,
-                    parts: part
-                        .parts()
-                        .iter()
-                        .map(|p| NarthexPartMeta {
-                            file_size: p.len() as u64,
-                        })
-                        .collect(),
-                })),
+                format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta { parts })),
                 ..Default::default()
             });
         }

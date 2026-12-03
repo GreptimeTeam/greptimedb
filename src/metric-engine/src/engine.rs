@@ -562,6 +562,13 @@ impl RegionEngine for MetricEngine {
         Some(metadata && data)
     }
 
+    fn has_skip_wal_writes(&self, region_id: RegionId) -> bool {
+        let mito = &self.inner.mito;
+        self.inner.is_physical_region(region_id)
+            && (mito.has_skip_wal_writes(utils::to_metadata_region_id(region_id))
+                || mito.has_skip_wal_writes(utils::to_data_region_id(region_id)))
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }

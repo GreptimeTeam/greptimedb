@@ -522,9 +522,7 @@ pub(crate) fn make_stream(
                         if next_index >= values.len() || !values.is_valid(next_index) {
                             yield Err(invalid("invalid primary-key dictionary value")); return;
                         }
-                        if super::primary_key_at(primary_key, values, end)
-                            == super::primary_key_at(primary_key, values, start)
-                        {
+                        if next_index == index || values.value(next_index) == values.value(index) {
                             end += 1;
                         } else {
                             break;
