@@ -59,7 +59,7 @@ impl MemtableVersion {
     /// Returns whether current memtables may contain skip-WAL writes.
     pub(crate) fn has_skip_wal_writes(&self) -> bool {
         // A write marks the mutable memtables before it installs rows, so one that installed none
-        // leaves them marked but empty.
+        // into an empty memtable leaves it marked but empty.
         (self.mutable.has_skip_wal_writes() && !self.mutable.is_empty())
             || self.immutable_has_skip_wal_writes
     }

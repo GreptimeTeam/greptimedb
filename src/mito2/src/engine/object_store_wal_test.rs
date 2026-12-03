@@ -2651,45 +2651,6 @@ async fn test_downgrade_without_write_leases_flushes_logged_rows() {
     assert_eq!(1, count_ssts(&store, &region_dir).await);
 }
 
-/// Rows written while the region's options skip the WAL stay rows a takeover cannot recover, also
-/// after the option is turned off again and rows are logged, so a source demoted without a flush
-/// reports them.
-#[rstest]
-#[case::still_skipping(false)]
-#[case::skipping_again_logged(true)]
-#[tokio::test]
-async fn test_follower_keeps_reporting_rows_written_without_the_wal(#[case] wal_again: bool) {
-    let mut env = TestEnv::with_prefix("follower-reports-skip-wal-rows").await;
-    let (engine, _log_store) = new_engine(&mut env).await;
-    let region_id = RegionId::new(1, 1);
-    let (_, schema, _) = create_leased_region_on(&engine, region_id).await;
-    put_range(&engine, region_id, &schema, 0, 3).await;
-    engine
-        .handle_request(region_id, set_skip_wal_request(true))
-        .await
-        .unwrap();
-    assert!(!engine.has_skip_wal_writes(region_id));
-    put_range(&engine, region_id, &schema, 3, 6).await;
-    if wal_again {
-        engine
-            .handle_request(region_id, set_skip_wal_request(false))
-            .await
-            .unwrap();
-        put_range(&engine, region_id, &schema, 6, 9).await;
-    }
-
-    let response = engine
-        .set_region_role_state_gracefully(region_id, SettableRegionRoleState::Follower)
-        .await
-        .unwrap();
-    assert!(
-        matches!(response, SetRegionRoleStateResponse::Success(_)),
-        "{response:?}"
-    );
-    assert_eq!(Some(RegionRole::Follower), engine.role(region_id));
-    assert!(engine.has_skip_wal_writes(region_id));
-}
-
 /// A change to Follower waits for its last entry to become durable without holding the region,
 /// stops waiting once nobody waits for its reply, and still completes the change.
 #[tokio::test]

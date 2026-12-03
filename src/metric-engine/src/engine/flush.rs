@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use snafu::ResultExt;
-use store_api::region_engine::RegionEngine;
+use store_api::region_engine::{RegionEngine, RegionRole};
 use store_api::region_request::{
     AffectedRows, RegionFlushReason, RegionFlushRequest, RegionRequest,
 };
@@ -40,17 +40,21 @@ impl MetricEngineInner {
         // Flushes the metadata region as well. Its catchup names no source, so a handover takes
         // no tail of this node's WAL for it (see `mito_catchup_requests`), and a downgrade flushes
         // it in full, as a downgrading region flushes a request without a reason.
-        let metadata_req = RegionFlushRequest {
-            reason: req
-                .reason
-                .filter(|reason| *reason != RegionFlushReason::Downgrading),
-            ..req.clone()
-        };
-        self.mito
-            .handle_request(metadata_region_id, RegionRequest::Flush(metadata_req))
-            .await
-            .context(MitoFlushOperationSnafu)
-            .map(|response| response.affected_rows)?;
+        // A downgrade retried after an earlier attempt made only the metadata region a Follower
+        // skips it: a Follower is not flushable, and a handover of it fails while it holds
+        // entries its manifest does not cover.
+        let downgrading = req.reason == Some(RegionFlushReason::Downgrading);
+        if !(downgrading && self.mito.role(metadata_region_id) == Some(RegionRole::Follower)) {
+            let metadata_req = RegionFlushRequest {
+                reason: req.reason.filter(|_| !downgrading),
+                ..req.clone()
+            };
+            self.mito
+                .handle_request(metadata_region_id, RegionRequest::Flush(metadata_req))
+                .await
+                .context(MitoFlushOperationSnafu)
+                .map(|response| response.affected_rows)?;
+        }
 
         let data_region_id = utils::to_data_region_id(region_id);
         self.mito
@@ -280,7 +284,7 @@ StorageSstEntry { file_path: "test_metric_region/22_0000000042/metadata/<file_id
             ..Default::default()
         };
         engine
-            .handle_request(region_id, RegionRequest::Flush(flush))
+            .handle_request(region_id, RegionRequest::Flush(flush.clone()))
             .await
             .unwrap();
         assert_eq!(0, memtable_size(metadata_region_id));
@@ -289,6 +293,28 @@ StorageSstEntry { file_path: "test_metric_region/22_0000000042/metadata/<file_id
             memtable_size(utils::to_data_region_id(region_id)) == 0
         );
         assert!(!engine.has_skip_wal_writes(region_id));
+
+        // An attempt that timed out after making only the metadata region a Follower is retried.
+        let response = mito
+            .set_region_role_state_gracefully(metadata_region_id, SettableRegionRoleState::Follower)
+            .await
+            .unwrap();
+        assert!(
+            matches!(response, SetRegionRoleStateResponse::Success(_)),
+            "{response:?}"
+        );
+        engine
+            .handle_request(region_id, RegionRequest::Flush(flush))
+            .await
+            .unwrap();
+        let response = engine
+            .set_region_role_state_gracefully(region_id, SettableRegionRoleState::Follower)
+            .await
+            .unwrap();
+        assert!(
+            matches!(response, SetRegionRoleStateResponse::Success(_)),
+            "{response:?}"
+        );
     }
 
     /// On the Noop WAL the metadata region's rows are outside the WAL, so the physical region
