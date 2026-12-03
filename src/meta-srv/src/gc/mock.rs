@@ -444,6 +444,7 @@ fn mock_region_stat(
         wcus: 0,
         engine: MITO_ENGINE.to_string(),
         num_rows: 0,
+        has_complete_row_count: false,
         memtable_size: 0,
         manifest_size: 0,
         sst_size: 0,

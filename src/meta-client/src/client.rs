@@ -37,7 +37,7 @@ use common_grpc::channel_manager::{ChannelConfig, ChannelManager};
 use common_meta::cluster::{
     ClusterInfo, MetasrvStatus, NodeInfo, NodeInfoKey, NodeStatus, Role as ClusterRole,
 };
-use common_meta::datanode::{DatanodeStatKey, DatanodeStatValue, RegionStat};
+use common_meta::datanode::{DatanodeStatKey, DatanodeStatValue, RegionStat, Stat};
 use common_meta::distributed_time_constants::default_distributed_time_constants;
 use common_meta::error::{
     self as meta_error, ExternalSnafu, Result as MetaResult, UnsupportedSnafu,
@@ -583,24 +583,12 @@ impl ClusterInfo for MetaClient {
     }
 
     async fn list_region_stats(&self) -> Result<Vec<RegionStat>> {
-        let cluster_kv_backend = Arc::new(self.cluster_client()?);
-        let range_prefix = DatanodeStatKey::prefix_key();
-        let req = RangeRequest::new().with_prefix(range_prefix);
-        let stream =
-            PaginationStream::new(cluster_kv_backend, req, 256, decode_stats).into_stream();
-        let mut datanode_stats = stream
-            .try_collect::<Vec<_>>()
-            .await
-            .context(ConvertMetaResponseSnafu)?;
-        let region_stats = datanode_stats
-            .iter_mut()
-            .flat_map(|datanode_stat| {
-                let last = datanode_stat.stats.pop();
-                last.map(|stat| stat.region_stats).unwrap_or_default()
-            })
-            .collect::<Vec<_>>();
-
-        Ok(region_stats)
+        Ok(self
+            .list_latest_datanode_stats()
+            .await?
+            .into_iter()
+            .flat_map(|stat| stat.region_stats)
+            .collect())
     }
 
     async fn list_flow_stats(&self) -> Result<Option<FlowStat>> {
@@ -674,6 +662,18 @@ fn decode_stats(kv: KeyValue) -> MetaResult<DatanodeStatValue> {
 }
 
 impl MetaClient {
+    /// Lists the latest heartbeat sample for each datanode, retaining source and sample time.
+    pub async fn list_latest_datanode_stats(&self) -> Result<Vec<Stat>> {
+        let backend = Arc::new(self.cluster_client()?);
+        let req = RangeRequest::new().with_prefix(DatanodeStatKey::prefix_key());
+        let stream = PaginationStream::new(backend, req, 256, decode_stats).into_stream();
+        stream
+            .try_filter_map(|mut value| async move { Ok(value.stats.pop()) })
+            .try_collect()
+            .await
+            .context(ConvertMetaResponseSnafu)
+    }
+
     pub async fn start<U, A>(&mut self, urls: A) -> Result<()>
     where
         U: AsRef<str>,

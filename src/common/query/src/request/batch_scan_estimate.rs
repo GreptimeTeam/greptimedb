@@ -13,20 +13,22 @@
 // limitations under the License.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use api::v1::region::RegionRequestHeader;
-use datafusion_expr::LogicalPlan;
+use datafusion_common::tree_node::{Transformed, TreeNode};
+use datafusion_expr::{LogicalPlan, LogicalPlanBuilder};
 use datatypes::arrow::datatypes::{Schema as ArrowSchema, SchemaRef as ArrowSchemaRef};
 use datatypes::arrow::ipc::{convert, writer};
 use prost::Message;
 use serde::{Deserialize, Serialize};
+use store_api::region_engine::ScanColumnBinding;
 use store_api::storage::{RegionId, TableId};
 
 use crate::request::base64_serde;
 
 /// Current wire version for Flight `GetFlightInfo` batch scan estimation payloads.
-pub const BATCH_SCAN_ESTIMATE_WIRE_VERSION: u32 = 1;
+pub const BATCH_SCAN_ESTIMATE_WIRE_VERSION: u32 = 2;
 
 /// In-memory request to estimate expected output rows for a batch of regions of one table
 /// sharing the same remote scan subplan.
@@ -38,29 +40,50 @@ pub struct BatchScanEstimateRequest {
     pub table_id: TableId,
     /// Captured Arrow schema of the table observed by the frontend planner.
     pub table_schema: ArrowSchemaRef,
+    /// Stable column bindings in `table_schema` field order.
+    pub column_bindings: Arc<[ScanColumnBinding]>,
     /// Target regions on this datanode to estimate.
     pub region_ids: Vec<RegionId>,
     /// Shared remote scan logical subplan (`MergeScanLogicalPlan::input()`).
     pub plan: Arc<LogicalPlan>,
-    /// Remaining planning budget timeout for this batch.
-    pub timeout: Duration,
+    /// Absolute planning deadline on the current process's monotonic clock.
+    pub deadline: Instant,
     /// Optional maximum metadata work units (SSTs / row groups) for this batch.
     pub max_work_units: Option<usize>,
 }
 
 impl BatchScanEstimateRequest {
+    /// Preserves scan fetches as explicit limits since Substrait reads omit `TableScan.fetch`.
+    pub fn plan_for_flight(&self) -> datafusion_common::Result<LogicalPlan> {
+        self.plan
+            .as_ref()
+            .clone()
+            .transform_up(|node| match node {
+                LogicalPlan::TableScan(mut scan) if scan.fetch.is_some() => {
+                    let fetch = scan.fetch.take();
+                    let plan = LogicalPlanBuilder::from(LogicalPlan::TableScan(scan))
+                        .limit(0, fetch)?
+                        .build()?;
+                    Ok(Transformed::yes(plan))
+                }
+                other => Ok(Transformed::no(other)),
+            })
+            .map(|plan| plan.data)
+    }
+
     /// Builds a minimal empty-plan request for transport and forwarding tests.
     pub fn empty_for_test(table_id: TableId, region_ids: Vec<RegionId>, timeout: Duration) -> Self {
         Self {
             header: None,
             table_id,
             table_schema: Arc::new(ArrowSchema::empty()),
+            column_bindings: Arc::default(),
             region_ids,
             plan: Arc::new(LogicalPlan::EmptyRelation(datafusion_expr::EmptyRelation {
                 produce_one_row: false,
                 schema: Arc::new(datafusion_common::DFSchema::empty()),
             })),
-            timeout,
+            deadline: Instant::now() + timeout,
             max_work_units: Some(128),
         }
     }
@@ -79,6 +102,9 @@ pub struct BatchScanEstimateWireRequest {
     /// Arrow IPC flatbuffer schema message bytes.
     #[serde(with = "base64_serde::bytes")]
     pub schema_ipc_bytes: Vec<u8>,
+    /// Stable column bindings in the captured Arrow schema's field order.
+    #[serde(default)]
+    pub column_bindings: Vec<ScanColumnBinding>,
     /// Target region ids encoded as `u64`.
     pub region_ids: Vec<u64>,
     /// Shared Substrait-encoded logical plan bytes.
@@ -104,14 +130,18 @@ impl BatchScanEstimateWireRequest {
             )
         });
         let schema_ipc_bytes = encode_arrow_schema_ipc(request.table_schema.as_ref())?;
-        let timeout_micros = u64::try_from(request.timeout.as_micros()).unwrap_or(u64::MAX);
+        let region_ids = request.region_ids.iter().map(|id| id.as_u64()).collect();
+        let column_bindings = request.column_bindings.to_vec();
+        let remaining = request.deadline.saturating_duration_since(Instant::now());
+        let timeout_micros = u64::try_from(remaining.as_micros()).unwrap_or(u64::MAX);
 
         Ok(Self {
             version: BATCH_SCAN_ESTIMATE_WIRE_VERSION,
             header_bytes,
             table_id: request.table_id,
             schema_ipc_bytes,
-            region_ids: request.region_ids.iter().map(|id| id.as_u64()).collect(),
+            column_bindings,
+            region_ids,
             substrait_plan,
             timeout_micros,
             max_work_units: request.max_work_units,
@@ -229,7 +259,7 @@ fn decode_arrow_schema_ipc(bytes: &[u8]) -> Result<ArrowSchema, String> {
 mod tests {
     use std::collections::HashMap;
 
-    use datafusion_expr::LogicalPlanBuilder;
+    use api::v1::SemanticType;
     use datatypes::arrow::datatypes::{DataType, Field, TimeUnit};
 
     use super::*;
@@ -261,9 +291,22 @@ mod tests {
             header: Some(header.clone()),
             table_id: 1024,
             table_schema: schema.clone(),
+            column_bindings: [
+                SemanticType::Tag,
+                SemanticType::Tag,
+                SemanticType::Field,
+                SemanticType::Timestamp,
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(index, semantic_type)| ScanColumnBinding {
+                column_id: index as u32 + 10,
+                semantic_type,
+            })
+            .collect(),
             region_ids: vec![RegionId::new(1024, 0), RegionId::new(1024, 2)],
             plan: Arc::new(LogicalPlanBuilder::empty(false).build().unwrap()),
-            timeout: Duration::from_millis(25),
+            deadline: Instant::now() + Duration::from_secs(2),
             max_work_units: Some(4096),
         };
 
@@ -277,7 +320,12 @@ mod tests {
             vec![RegionId::new(1024, 0), RegionId::new(1024, 2)]
         );
         assert_eq!(decoded.substrait_plan, b"substrait-bytes");
-        assert_eq!(decoded.timeout(), Duration::from_millis(25));
+        assert_eq!(
+            decoded.column_bindings.as_slice(),
+            req.column_bindings.as_ref()
+        );
+        assert_eq!(decoded.timeout(), wire.timeout());
+        assert!(decoded.timeout() <= Duration::from_secs(2));
         assert_eq!(decoded.max_work_units, Some(4096));
         assert_eq!(decoded.decode_header().unwrap(), Some(header));
         assert_eq!(
@@ -299,10 +347,28 @@ mod tests {
 
     #[test]
     fn wire_rejects_unknown_version() {
-        let bad = br#"{"version":2,"table_id":1,"schema_ipc_bytes":"","region_ids":[],"substrait_plan":"","timeout_micros":1000}"#;
+        let bad = br#"{"version":99,"table_id":1,"schema_ipc_bytes":"","region_ids":[],"substrait_plan":"","timeout_micros":1000}"#;
         assert!(BatchScanEstimateWireRequest::from_slice(bad).is_err());
 
         let bad_resp = br#"{"version":99,"estimates":[]}"#;
         assert!(BatchScanEstimateWireResponse::decode_estimates(bad_resp).is_err());
+    }
+
+    #[test]
+    fn wire_declines_legacy_estimates_without_column_bindings() {
+        let request = include_bytes!(
+            "../../../../../tests/compatibility/wire/join_scan_estimate/legacy_request.json"
+        );
+        assert_eq!(
+            BatchScanEstimateWireRequest::from_slice(request).unwrap_err(),
+            "Unsupported batch scan estimate wire version: 1"
+        );
+        let response = include_bytes!(
+            "../../../../../tests/compatibility/wire/join_scan_estimate/legacy_response.json"
+        );
+        assert_eq!(
+            BatchScanEstimateWireResponse::decode_estimates(response).unwrap_err(),
+            "Unsupported batch scan estimate response wire version: 1"
+        );
     }
 }

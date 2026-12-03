@@ -2127,6 +2127,7 @@ dependencies = [
  "substrait 1.4.0-alpha.0",
  "tokio",
  "tokio-stream",
+ "tokio-util",
  "tonic 0.14.2",
  "tonic-prost",
 ]
@@ -5712,6 +5713,7 @@ dependencies = [
  "common-memory-manager",
  "common-meta",
  "common-options",
+ "common-procedure",
  "common-query",
  "common-recordbatch",
  "common-runtime",

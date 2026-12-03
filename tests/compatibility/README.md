@@ -57,6 +57,14 @@ region statistic without pending tails decodes and encodes as before the flag ex
 cargo nextest run -p common-meta -E 'test(test_has_pending_tails_wire)'
 ```
 
+The [join scan estimate fixtures](wire/join_scan_estimate/) verify that peers
+using the v1 prototype wire format degrade to unknown estimates. The v2 format
+requires stable column bindings.
+
+```shell
+cargo nextest run -p common-query -E 'test(wire_declines_legacy_estimates_without_column_bindings)'
+```
+
 ## Object store WAL fixtures
 
 Frozen objects of the object store WAL are checked byte for byte by the format tests of

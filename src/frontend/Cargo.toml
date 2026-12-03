@@ -78,7 +78,7 @@ sqlparser.workspace = true
 store-api.workspace = true
 table.workspace = true
 tokio.workspace = true
-tokio-util.workspace = true
+tokio-util = { workspace = true, features = ["rt"] }
 toml.workspace = true
 tonic.workspace = true
 tracing.workspace = true
@@ -87,6 +87,7 @@ tracing.workspace = true
 arrow-flight.workspace = true
 auth = { workspace = true, features = ["testing"] }
 catalog = { workspace = true, features = ["testing"] }
+common-procedure.workspace = true
 common-test-util.workspace = true
 datatypes.workspace = true
 futures.workspace = true

@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use common_catalog::consts::MITO_ENGINE;
+use common_catalog::consts::{MITO_ENGINE, MITO2_ENGINE};
 use common_meta::datanode::{RegionStat, Stat};
 use common_time::Timestamp;
 use datafusion::execution::context::SessionState;
@@ -33,7 +33,7 @@ use datatypes::arrow::datatypes::DataType as ArrowDataType;
 use datatypes::data_type::DataType;
 use session::context::QueryContext;
 use store_api::mito_engine_options::APPEND_MODE_KEY;
-use store_api::region_engine::RegionStatistic;
+use store_api::region_engine::{RegionRole, RegionStatistic};
 use store_api::storage::RegionId;
 use table::metadata::TableInfo;
 use tokio::sync::Semaphore;
@@ -49,6 +49,8 @@ pub struct RegionStatSnapshotEntry {
     pub engine: String,
     /// Total rows in owned SSTs + memtables reported by the region.
     pub num_rows: u64,
+    /// Whether the count covers all visible data.
+    pub has_complete_row_count: bool,
     /// Earliest timestamp reported by the region, if non-empty.
     pub min_timestamp: Option<Timestamp>,
     /// Latest timestamp reported by the region, if non-empty.
@@ -65,6 +67,7 @@ impl RegionStatSnapshotEntry {
         Self {
             engine: stat.engine.clone(),
             num_rows: stat.num_rows,
+            has_complete_row_count: stat.has_complete_row_count,
             min_timestamp: stat.min_timestamp,
             max_timestamp: stat.max_timestamp,
             has_pending_tails: stat.has_pending_tails,
@@ -81,6 +84,7 @@ impl RegionStatSnapshotEntry {
         Self {
             engine: engine.into(),
             num_rows: stat.num_rows,
+            has_complete_row_count: stat.has_complete_row_count,
             min_timestamp: stat.min_timestamp,
             max_timestamp: stat.max_timestamp,
             has_pending_tails: stat.has_pending_tails,
@@ -123,6 +127,30 @@ impl RegionStatSnapshotCache {
                 RegionStatSnapshotEntry::from_region_stat(stat.timestamp_millis, region_stat),
             );
         }
+    }
+
+    /// Replaces the cache with the latest steady-state leader samples.
+    pub fn replace_datanode_stats(&self, stats: &[Stat]) {
+        let mut entries = stats
+            .iter()
+            .flat_map(|stat| {
+                stat.region_stats
+                    .iter()
+                    .filter(|region| {
+                        region.role == RegionRole::Leader && region.engine == MITO_ENGINE
+                    })
+                    .map(move |region| {
+                        (
+                            (stat.id, region.id),
+                            RegionStatSnapshotEntry::from_region_stat(
+                                stat.timestamp_millis,
+                                region,
+                            ),
+                        )
+                    })
+            })
+            .collect();
+        std::mem::swap(&mut *self.entries.write().unwrap(), &mut entries);
     }
 
     /// Upserts a single [`RegionStatistic`] sample for `(peer_id, region_id)`.
@@ -244,17 +272,17 @@ pub(crate) fn build_join_estimate_query_scope(
     {
         return None;
     }
-    if let Some(query_ctx) = session_state.config().get_extension::<QueryContext>()
-        && query_context_has_sequence_or_flow_fences(&query_ctx)
+    let target_partitions = session_state.config().target_partitions();
+    // DataFusion uses CollectLeft directly when joins cannot be repartitioned. In Auto mode
+    // estimates can still affect partition mode with reordering disabled.
+    let can_repartition = target_partitions > 1 && config.optimizer.repartition_joins;
+    if (can_repartition && !config.optimizer.prefer_hash_join)
+        || (!can_repartition && !config.optimizer.join_reordering)
     {
         return None;
     }
-
-    let target_partitions = session_state.config().target_partitions();
-    // Skip when DataFusion's physical planner will choose `SortMergeJoinExec` instead of `HashJoinExec`.
-    if target_partitions > 1
-        && config.optimizer.repartition_joins
-        && !config.optimizer.prefer_hash_join
+    if let Some(query_ctx) = session_state.config().get_extension::<QueryContext>()
+        && query_context_has_sequence_or_flow_fences(&query_ctx)
     {
         return None;
     }
@@ -482,6 +510,18 @@ fn expr_has_disallowed_nodes(expr: &Expr) -> bool {
     disallowed
 }
 
+/// Whether the table can supply scan estimates to the frontend.
+pub(crate) fn is_append_only_mito_table(table_info: &TableInfo) -> bool {
+    matches!(table_info.meta.engine.as_str(), MITO_ENGINE | MITO2_ENGINE)
+        && table_info
+            .meta
+            .options
+            .extra_options
+            .get(APPEND_MODE_KEY)
+            .map(|v| v.trim())
+            .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1")
+}
+
 /// Estimates expected rows for one region under `HeartbeatUniform` using only cached
 /// [`RegionStatSnapshotEntry`] metadata and uniform discrete-tick interpolation.
 pub fn estimate_heartbeat_uniform_rows(
@@ -491,17 +531,11 @@ pub fn estimate_heartbeat_uniform_rows(
     table_info: &TableInfo,
     plan: &LogicalPlan,
 ) -> Option<u64> {
-    if entry.engine != MITO_ENGINE || entry.has_pending_tails {
-        return None;
-    }
-
-    let append_mode = table_info
-        .meta
-        .options
-        .extra_options
-        .get(APPEND_MODE_KEY)
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"));
-    if !append_mode {
+    if entry.engine != MITO_ENGINE
+        || !entry.has_complete_row_count
+        || entry.has_pending_tails
+        || !is_append_only_mito_table(table_info)
+    {
         return None;
     }
 
@@ -551,8 +585,7 @@ pub fn estimate_heartbeat_uniform_rows(
     }
 
     let mut rows = if entry.num_rows == 0 {
-        // When `num_rows == 0` but timestamps exist, the region references shared SSTs
-        // whose rows are excluded from `RegionStatistic::num_rows`.
+        // A complete empty sample cannot have data bounds.
         if entry.min_timestamp.is_some() || entry.max_timestamp.is_some() {
             return None;
         }
@@ -879,6 +912,7 @@ mod tests {
         let stat = RegionStatSnapshotEntry {
             engine: MITO_ENGINE.to_string(),
             num_rows: 10_000,
+            has_complete_row_count: true,
             min_timestamp: Some(Timestamp::new_millisecond(0)),
             max_timestamp: Some(Timestamp::new_millisecond(9_999)),
             has_pending_tails: false,
@@ -906,20 +940,49 @@ mod tests {
             ),
             None
         );
-        // Shared SST region (`num_rows == 0` with timestamps) -> None
-        let shared_only = RegionStatSnapshotEntry {
-            num_rows: 0,
+        // Mixed owned and shared SSTs can report nonzero rows with only partial coverage.
+        let incomplete = RegionStatSnapshotEntry {
+            has_complete_row_count: false,
             ..stat.clone()
         };
         assert_eq!(
             estimate_heartbeat_uniform_rows(
-                &shared_only,
+                &incomplete,
                 2_000,
                 Duration::from_secs(60),
                 &info,
                 &narrow_plan
             ),
             None
+        );
+        let missing = RegionStat::from(&api::v1::meta::RegionStat {
+            engine: MITO_ENGINE.to_string(),
+            ..Default::default()
+        });
+        let missing = RegionStatSnapshotEntry::from_region_stat(1_000, &missing);
+        assert_eq!(
+            estimate_heartbeat_uniform_rows(
+                &missing,
+                2_000,
+                Duration::from_secs(60),
+                &info,
+                &narrow_plan
+            ),
+            None
+        );
+        let empty = RegionStatSnapshotEntry {
+            has_complete_row_count: true,
+            ..missing
+        };
+        assert_eq!(
+            estimate_heartbeat_uniform_rows(
+                &empty,
+                2_000,
+                Duration::from_secs(60),
+                &info,
+                &narrow_plan
+            ),
+            Some(0)
         );
         // Nullable `IS NOT NULL` cannot be proven from RegionStat -> None
         let nullable_pred_plan = LogicalPlanBuilder::scan("events", source, None)

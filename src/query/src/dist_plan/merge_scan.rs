@@ -90,9 +90,21 @@ fn query_engine_state_from_task_context(context: &TaskContext) -> Option<Arc<Que
 /// Only explicit caps and row-non-increasing wrappers are followed. Nodes that
 /// may multiply rows fail open, so the result remains a sound upper bound.
 pub fn remote_plan_row_bound(plan: &LogicalPlan) -> Option<usize> {
+    plan_row_cap(plan, false)
+}
+
+/// Caps a per-region scan estimate, including the scan fetch modeled by the estimator.
+pub fn remote_scan_estimate_cap(plan: &LogicalPlan) -> Option<usize> {
+    plan_row_cap(plan, true)
+}
+
+fn plan_row_cap(plan: &LogicalPlan, include_scan_fetch: bool) -> Option<usize> {
+    let input_cap = |input: &LogicalPlan| plan_row_cap(input, include_scan_fetch);
     match plan {
+        // Table providers can emit more rows than a pushed-down fetch.
+        LogicalPlan::TableScan(scan) if include_scan_fetch => scan.fetch,
         LogicalPlan::Limit(limit) => {
-            let input_bound = remote_plan_row_bound(&limit.input);
+            let input_bound = input_cap(&limit.input);
             match limit.get_fetch_type() {
                 Ok(FetchType::Literal(Some(fetch))) => {
                     Some(input_bound.map_or(fetch, |bound| bound.min(fetch)))
@@ -101,17 +113,17 @@ pub fn remote_plan_row_bound(plan: &LogicalPlan) -> Option<usize> {
             }
         }
         LogicalPlan::Sort(sort) => {
-            let input_bound = remote_plan_row_bound(&sort.input);
+            let input_bound = input_cap(&sort.input);
             sort.fetch
                 .map(|fetch| input_bound.map_or(fetch, |bound| bound.min(fetch)))
                 .or(input_bound)
         }
-        LogicalPlan::Projection(projection) => remote_plan_row_bound(&projection.input),
-        LogicalPlan::Filter(filter) => remote_plan_row_bound(&filter.input),
-        LogicalPlan::SubqueryAlias(alias) => remote_plan_row_bound(&alias.input),
-        LogicalPlan::Window(window) => remote_plan_row_bound(&window.input),
-        LogicalPlan::Repartition(repartition) => remote_plan_row_bound(&repartition.input),
-        LogicalPlan::Distinct(distinct) => remote_plan_row_bound(distinct.input()),
+        LogicalPlan::Projection(projection) => input_cap(&projection.input),
+        LogicalPlan::Filter(filter) => input_cap(&filter.input),
+        LogicalPlan::SubqueryAlias(alias) => input_cap(&alias.input),
+        LogicalPlan::Window(window) => input_cap(&window.input),
+        LogicalPlan::Repartition(repartition) => input_cap(&repartition.input),
+        LogicalPlan::Distinct(distinct) => input_cap(distinct.input()),
         LogicalPlan::Aggregate(aggregate) => {
             if aggregate
                 .group_expr
@@ -122,7 +134,7 @@ pub fn remote_plan_row_bound(plan: &LogicalPlan) -> Option<usize> {
             } else if aggregate.group_expr.is_empty() {
                 Some(1)
             } else {
-                remote_plan_row_bound(&aggregate.input)
+                input_cap(&aggregate.input)
             }
         }
         _ => None,

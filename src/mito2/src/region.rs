@@ -961,7 +961,10 @@ impl MitoRegion {
 
         let wal_usage = self.estimated_wal_usage(memtables.decoded_bytes() as u64);
         let manifest_usage = self.manifest_size();
-        let num_rows = version.ssts.owned_num_rows(self.region_id) + version.memtables.num_rows();
+        let (sst_rows, has_complete_row_count) = version
+            .ssts
+            .owned_num_rows(self.region_id, version.metadata.partition_expr.as_deref());
+        let num_rows = sst_rows + memtables.num_rows();
         let num_files = version.ssts.owned_num_files(self.region_id);
         let manifest_version = self.stats.manifest_version();
         let file_removed_cnt = self.stats.file_removed_cnt();
@@ -983,6 +986,7 @@ impl MitoRegion {
 
         RegionStatistic {
             num_rows,
+            has_complete_row_count,
             memtable_size: memtable_usage,
             wal_size: wal_usage,
             manifest_size: manifest_usage,

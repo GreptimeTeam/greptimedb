@@ -21,6 +21,7 @@ use common_time::{TimeToLive, Timestamp};
 use store_api::metadata::RegionMetadataRef;
 use store_api::storage::{FileId, RegionId};
 
+use crate::region::parse_partition_expr;
 use crate::sst::file::{self, FileHandle, FileMeta, FileMetaRef, FileTimeRange, Level};
 use crate::sst::file_purger::FilePurgerRef;
 use crate::sst::primary_key::PrimaryKeyRangeMapper;
@@ -195,26 +196,31 @@ impl SstVersion {
         }
     }
 
-    /// Returns the number of rows in SST files owned by `region_id`.
+    /// Returns the owned row count and whether it covers every visible SST.
     ///
     /// Rows from SST files referenced from other regions, for example after
-    /// repartition, are not counted.
-    /// For historical reasons, the result is not precise for old SST files.
-    pub(crate) fn owned_num_rows(&self, region_id: RegionId) -> u64 {
-        self.levels
-            .iter()
-            .map(|level_meta| {
-                level_meta
-                    .files
-                    .values()
-                    .filter(|file_handle| file_handle.region_id() == region_id)
-                    .map(|file_handle| {
-                        let meta = file_handle.meta_ref();
-                        meta.num_rows
-                    })
-                    .sum::<u64>()
-            })
-            .sum()
+    /// repartition, are excluded from the count. Legacy files can also lack row counts.
+    /// An owned file can still require filtering when repartition reuses the region ID.
+    pub(crate) fn owned_num_rows(
+        &self,
+        region_id: RegionId,
+        region_partition_expr: Option<&str>,
+    ) -> (u64, bool) {
+        let region_partition_expr = parse_partition_expr(region_partition_expr);
+        let mut rows = 0u64;
+        let mut complete = region_partition_expr.is_ok();
+        let region_partition_expr = region_partition_expr.ok().flatten();
+        for file in self.levels.iter().flat_map(|level| level.files.values()) {
+            if file.region_id() == region_id {
+                let meta = file.meta_ref();
+                complete &=
+                    meta.num_rows > 0 && meta.rows_match_partition(region_partition_expr.as_ref());
+                rows += meta.num_rows;
+            } else {
+                complete = false;
+            }
+        }
+        (rows, complete)
     }
 
     /// Returns the number of SST files owned by `region_id`.
@@ -571,15 +577,30 @@ mod tests {
         ];
 
         let mut version = SstVersion::new(crate::test_util::memtable_util::metadata_for_test());
-        version.add_files(purger, files.iter().cloned());
+        assert_eq!((0, true), version.owned_num_rows(region_id, None));
+        version.add_files(purger.clone(), files[..2].iter().cloned());
+        assert_eq!((3, true), version.owned_num_rows(region_id, None));
+        version.add_files(purger.clone(), files[2..].iter().cloned());
 
-        assert_eq!(3, version.owned_num_rows(region_id));
+        assert_eq!((3, false), version.owned_num_rows(region_id, None));
         assert_eq!(2, version.owned_num_files(region_id));
         assert_eq!(300, version.owned_sst_usage(region_id));
         assert_eq!(30, version.owned_index_usage(region_id));
-        assert_eq!(3, version.owned_num_rows(other_region_id));
+        assert_eq!((3, false), version.owned_num_rows(other_region_id, None));
         assert_eq!(1, version.owned_num_files(other_region_id));
         assert_eq!(300, version.owned_sst_usage(other_region_id));
         assert_eq!(30, version.owned_index_usage(other_region_id));
+
+        let mut legacy = SstVersion::new(crate::test_util::memtable_util::metadata_for_test());
+        legacy.add_files(
+            purger,
+            [FileMeta {
+                region_id,
+                file_id: FileId::random(),
+                ..Default::default()
+            }]
+            .into_iter(),
+        );
+        assert_eq!((0, false), legacy.owned_num_rows(region_id, None));
     }
 }

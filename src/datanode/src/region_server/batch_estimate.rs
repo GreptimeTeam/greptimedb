@@ -39,7 +39,7 @@ use query::dist_plan::query_context_has_sequence_or_flow_fences;
 use servers::error::SuspendedSnafu;
 use session::context::{QueryContext, QueryContextRef};
 use snafu::ensure;
-use store_api::region_engine::{ExpectedScanColumn, RegionScanEstimateRequest};
+use store_api::region_engine::{ExpectedScanColumn, RegionScanEstimateRequest, ScanColumnBinding};
 use store_api::storage::RegionId;
 use tonic::{Response, Result as TonicResult, Status as TonicStatus};
 
@@ -140,7 +140,9 @@ impl RegionServer {
         &self,
         request: BatchScanEstimateRequest,
     ) -> Vec<(RegionId, Option<u64>)> {
-        let deadline = Instant::now() + request.timeout;
+        if Instant::now() >= request.deadline {
+            return unknown_estimates(&request.region_ids);
+        }
         let query_ctx = match request
             .header
             .as_ref()
@@ -157,8 +159,7 @@ impl RegionServer {
                 return unknown_estimates(&request.region_ids);
             }
         };
-        self.handle_batch_estimate_with_deadline(request, query_ctx, deadline)
-            .await
+        self.estimate_batch_regions(request, query_ctx).await
     }
 
     pub(crate) async fn handle_flight_batch_estimate(
@@ -173,13 +174,15 @@ impl RegionServer {
             ));
         }
 
+        let received_at = Instant::now();
         let wire_request = BatchScanEstimateWireRequest::from_slice(descriptor.cmd.as_ref())
             .map_err(TonicStatus::invalid_argument)?;
-        let timeout = wire_request.timeout();
-        let deadline = Instant::now() + timeout;
+        let deadline = received_at
+            .checked_add(wire_request.timeout())
+            .ok_or_else(|| TonicStatus::invalid_argument("Invalid batch scan estimate timeout"))?;
         let region_ids = wire_request.decoded_region_ids();
 
-        if region_ids.is_empty() || timeout.is_zero() || Instant::now() >= deadline {
+        if region_ids.is_empty() || Instant::now() >= deadline {
             return encode_flight_estimate_response(&unknown_estimates(&region_ids));
         }
 
@@ -229,45 +232,47 @@ impl RegionServer {
 
         // Decode the shared Substrait plan exactly once against a pure in-memory schema source.
         let catalog_list = Arc::new(SchemaOnlyCatalogList::new(table_schema.clone()));
-        let plan = match decoder
-            .decode(
+        let plan = match tokio::time::timeout_at(
+            deadline.into(),
+            decoder.decode(
                 Bytes::from(wire_request.substrait_plan),
                 catalog_list,
                 false,
-            )
-            .await
+            ),
+        )
+        .await
         {
-            Ok(plan) => plan,
-            Err(err) => {
+            Ok(Ok(plan)) => plan,
+            Ok(Err(err)) => {
                 debug!(
                     "Flight batch scan estimate degraded on Substrait plan decode: {}",
                     err
                 );
                 return encode_flight_estimate_response(&unknown_estimates(&region_ids));
             }
+            Err(_) => return encode_flight_estimate_response(&unknown_estimates(&region_ids)),
         };
 
         let request = BatchScanEstimateRequest {
             header,
             table_id: wire_request.table_id,
             table_schema,
+            column_bindings: wire_request.column_bindings.into(),
             region_ids,
             plan: Arc::new(plan),
-            timeout,
+            deadline,
             max_work_units: wire_request.max_work_units,
         };
-        let estimates = self
-            .handle_batch_estimate_with_deadline(request, query_ctx, deadline)
-            .await;
+        let estimates = self.estimate_batch_regions(request, query_ctx).await;
         encode_flight_estimate_response(&estimates)
     }
 
-    async fn handle_batch_estimate_with_deadline(
+    async fn estimate_batch_regions(
         &self,
         request: BatchScanEstimateRequest,
         query_ctx: QueryContextRef,
-        deadline: Instant,
     ) -> Vec<(RegionId, Option<u64>)> {
+        let deadline = request.deadline;
         if self.is_suspended()
             || request.region_ids.is_empty()
             || Instant::now() >= deadline
@@ -276,9 +281,11 @@ impl RegionServer {
             return unknown_estimates(&request.region_ids);
         }
 
-        let Some(extracted) =
-            extract_estimable_scan_plan(request.plan.as_ref(), request.table_schema.as_ref())
-        else {
+        let Some(extracted) = extract_estimable_scan_plan(
+            &request.plan,
+            &request.table_schema,
+            &request.column_bindings,
+        ) else {
             return unknown_estimates(&request.region_ids);
         };
 
@@ -288,10 +295,10 @@ impl RegionServer {
         let mut out = Vec::with_capacity(request.region_ids.len());
 
         for &region_id in &request.region_ids {
-            if region_id.table_id() != table_id
-                || Instant::now() >= deadline
-                || remaining_work_units == Some(0)
-            {
+            if Instant::now() >= deadline {
+                return unknown_estimates(&request.region_ids);
+            }
+            if region_id.table_id() != table_id || remaining_work_units == Some(0) {
                 out.push((region_id, None));
                 continue;
             }
@@ -343,7 +350,11 @@ impl RegionServer {
             }
         }
 
-        out
+        if Instant::now() < deadline {
+            out
+        } else {
+            unknown_estimates(&request.region_ids)
+        }
     }
 }
 
@@ -424,7 +435,11 @@ fn unqualify_expr_columns(expr: Expr) -> DfResult<Expr> {
 fn extract_estimable_scan_plan(
     plan: &LogicalPlan,
     table_schema: &ArrowSchema,
+    column_bindings: &[ScanColumnBinding],
 ) -> Option<ExtractedScanPlan> {
+    if column_bindings.len() != table_schema.fields().len() {
+        return None;
+    }
     let mut seen_filter = false;
     let mut per_region_limit: Option<usize> = None;
     let mut raw_filters: Vec<Expr> = Vec::new();
@@ -544,9 +559,10 @@ fn extract_estimable_scan_plan(
 
                 let mut expected_columns = Vec::with_capacity(referenced_columns.len());
                 for col_name in referenced_columns {
-                    let field = table_schema.field_with_name(&col_name).ok()?;
+                    let (index, field) = table_schema.column_with_name(&col_name)?;
                     expected_columns.push(ExpectedScanColumn {
                         name: field.name().clone(),
+                        binding: column_bindings[index],
                         data_type: field.data_type().clone(),
                         is_nullable: field.is_nullable(),
                     });
@@ -575,6 +591,8 @@ mod tests {
     use client::region::RegionRequester;
     use common_grpc::channel_manager::ChannelManager;
     use common_meta::node_manager::Datanode;
+    use common_query::request::QueryRequest;
+    use common_recordbatch::util::collect_batches;
     use common_runtime::runtime::BuilderBuild;
     use datafusion::functions_aggregate::count::count;
     use datafusion_common::ScalarValue;
@@ -591,12 +609,29 @@ mod tests {
     use servers::grpc::flight::{FlightCraft, FlightCraftRef, FlightCraftWrapper};
     use store_api::metadata::ColumnMetadata;
     use store_api::region_engine::RegionEngine;
-    use store_api::region_request::{PathType, RegionCreateRequest, RegionRequest};
+    use store_api::region_request::{
+        AddColumn, AlterKind, PathType, RegionAlterRequest, RegionCreateRequest, RegionRequest,
+    };
     use tokio::net::TcpListener;
 
     use super::*;
     use crate::event_listener::NoopRegionServerEventListener;
     use crate::region_server::DummyTableProviderFactory;
+
+    const EVENTS_BINDINGS: [ScanColumnBinding; 3] = [
+        ScanColumnBinding {
+            column_id: 0,
+            semantic_type: SemanticType::Tag,
+        },
+        ScanColumnBinding {
+            column_id: 1,
+            semantic_type: SemanticType::Field,
+        },
+        ScanColumnBinding {
+            column_id: 2,
+            semantic_type: SemanticType::Timestamp,
+        },
+    ];
 
     fn events_arrow_schema() -> ArrowSchemaRef {
         Arc::new(ArrowSchema::new(vec![
@@ -661,6 +696,8 @@ mod tests {
     fn subplan_whitelist_accepts_valid_shapes_and_rejects_disallowed_plans() {
         let schema = events_arrow_schema();
         let source = Arc::new(LogicalTableSource::new(schema.clone()));
+        let extract =
+            |plan: &LogicalPlan| extract_estimable_scan_plan(plan, &schema, &EVENTS_BINDINGS);
 
         // Valid: Limit(0, 50) -> Projection -> SubqueryAlias -> Filter -> TableScan(with duplicate filter)
         let pred = col("ts")
@@ -685,11 +722,12 @@ mod tests {
         .build()
         .unwrap();
 
-        let extracted = extract_estimable_scan_plan(&valid, schema.as_ref()).expect("valid scan");
+        let extracted = extract(&valid).expect("valid scan");
         assert_eq!(extracted.limit, Some(50));
         // `device_id IS NOT NULL` appeared in both TableScan.filters and outer Filter; must deduplicate to 3 conjuncts!
         assert_eq!(extracted.filters.len(), 3);
         assert_eq!(extracted.expected_columns.len(), 3);
+        assert!(extract_estimable_scan_plan(&valid, &schema, &[]).is_none());
 
         // Reject: skip > 0
         let skip_plan = LogicalPlanBuilder::scan("events", source.clone(), None)
@@ -698,7 +736,7 @@ mod tests {
             .unwrap()
             .build()
             .unwrap();
-        assert!(extract_estimable_scan_plan(&skip_plan, schema.as_ref()).is_none());
+        assert!(extract(&skip_plan).is_none());
 
         // Reject: Filter above Limit
         let filter_over_limit = LogicalPlanBuilder::scan("events", source.clone(), None)
@@ -709,7 +747,7 @@ mod tests {
             .unwrap()
             .build()
             .unwrap();
-        assert!(extract_estimable_scan_plan(&filter_over_limit, schema.as_ref()).is_none());
+        assert!(extract(&filter_over_limit).is_none());
 
         // Reject: Aggregate
         let agg_plan = LogicalPlanBuilder::scan("events", source.clone(), None)
@@ -720,7 +758,7 @@ mod tests {
             .unwrap()
             .build()
             .unwrap();
-        assert!(extract_estimable_scan_plan(&agg_plan, schema.as_ref()).is_none());
+        assert!(extract(&agg_plan).is_none());
 
         // Reject: Distinct
         let distinct_plan = LogicalPlanBuilder::scan("events", source.clone(), None)
@@ -729,7 +767,7 @@ mod tests {
             .unwrap()
             .build()
             .unwrap();
-        assert!(extract_estimable_scan_plan(&distinct_plan, schema.as_ref()).is_none());
+        assert!(extract(&distinct_plan).is_none());
 
         // Reject: non-column Projection expression
         let computed_proj = LogicalPlanBuilder::scan("events", source.clone(), None)
@@ -738,7 +776,7 @@ mod tests {
             .unwrap()
             .build()
             .unwrap();
-        assert!(extract_estimable_scan_plan(&computed_proj, schema.as_ref()).is_none());
+        assert!(extract(&computed_proj).is_none());
 
         // Reject: reserved internal inspection table
         let inspect_plan = LogicalPlanBuilder::scan(
@@ -749,7 +787,7 @@ mod tests {
         .unwrap()
         .build()
         .unwrap();
-        assert!(extract_estimable_scan_plan(&inspect_plan, schema.as_ref()).is_none());
+        assert!(extract(&inspect_plan).is_none());
     }
 
     #[tokio::test]
@@ -816,8 +854,8 @@ mod tests {
         let engine_ref: store_api::region_engine::RegionEngineRef = Arc::new(engine);
         region_server.register_engine(engine_ref.clone());
         region_server.register_test_region(r0, engine_ref.clone());
-        region_server.register_test_region(r1, engine_ref);
-        let _held_permit = region_server
+        region_server.register_test_region(r1, engine_ref.clone());
+        let held_permit = region_server
             .inner
             .parallelism
             .as_ref()
@@ -828,7 +866,7 @@ mod tests {
 
         // Serve through `FlightCraftRef` (`Arc<dyn FlightCraft>`) + `FlightCraftWrapper`
         // to exercise all three `FlightCraft` forwarding layers over real TCP gRPC!
-        let craft_ref: FlightCraftRef = Arc::new(region_server);
+        let craft_ref: FlightCraftRef = Arc::new(region_server.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let server_handle = tokio::spawn(async move {
@@ -853,7 +891,7 @@ mod tests {
 
         let schema = events_arrow_schema();
         let source = Arc::new(LogicalTableSource::new(schema.clone()));
-        let scan_plan = LogicalPlanBuilder::scan("events", source, Some(vec![0, 1, 2]))
+        let scan_plan = LogicalPlanBuilder::scan("events", source.clone(), Some(vec![0, 1, 2]))
             .unwrap()
             .filter(col("ts").gt_eq(ts_ms(0)).and(col("ts").lt(ts_ms(10_000))))
             .unwrap()
@@ -863,17 +901,19 @@ mod tests {
             .unwrap()
             .build()
             .unwrap();
+        let request = |region_ids, plan| BatchScanEstimateRequest {
+            header: None,
+            table_id: 200,
+            table_schema: schema.clone(),
+            column_bindings: Arc::from(EVENTS_BINDINGS.as_slice()),
+            region_ids,
+            plan: Arc::new(plan),
+            deadline: Instant::now() + Duration::from_secs(2),
+            max_work_units: Some(4096),
+        };
 
         let estimates = requester
-            .handle_batch_estimate(BatchScanEstimateRequest {
-                header: None,
-                table_id: 200,
-                table_schema: schema.clone(),
-                region_ids: vec![r0, r1, wrong_table_region],
-                plan: Arc::new(scan_plan.clone()),
-                timeout: Duration::from_secs(2),
-                max_work_units: Some(4096),
-            })
+            .handle_batch_estimate(request(vec![r0, r1, wrong_table_region], scan_plan.clone()))
             .await
             .unwrap();
 
@@ -889,18 +929,37 @@ mod tests {
             .build()
             .unwrap();
         let capped = requester
-            .handle_batch_estimate(BatchScanEstimateRequest {
-                header: None,
-                table_id: 200,
-                table_schema: schema.clone(),
-                region_ids: vec![r0, r1],
-                plan: Arc::new(limited_plan),
-                timeout: Duration::from_secs(2),
-                max_work_units: Some(4096),
-            })
+            .handle_batch_estimate(request(vec![r0, r1], limited_plan))
             .await
             .unwrap();
         assert_eq!(capped, vec![(r0, Some(250)), (r1, Some(250))]);
+
+        // A scan fetch without an outer Limit has the same estimate in-process and over Flight.
+        let mut fetch_plan = LogicalPlanBuilder::scan("events", source.clone(), None)
+            .unwrap()
+            .build()
+            .unwrap();
+        let LogicalPlan::TableScan(scan) = &mut fetch_plan else {
+            panic!("expected TableScan");
+        };
+        scan.fetch = Some(3);
+        assert_eq!(query::dist_plan::remote_plan_row_bound(&fetch_plan), None);
+        assert_eq!(
+            query::dist_plan::remote_scan_estimate_cap(&fetch_plan),
+            Some(3)
+        );
+        let fetch_request = request(vec![r0, r1], fetch_plan.clone());
+        let local = region_server
+            .handle_batch_estimate(fetch_request.clone())
+            .await;
+        assert_eq!(local, vec![(r0, Some(3)), (r1, Some(3))]);
+        assert_eq!(
+            requester
+                .handle_batch_estimate(fetch_request)
+                .await
+                .unwrap(),
+            local
+        );
 
         // [P1-1] Nullability mismatch (`label` claimed NOT NULL in caller schema while nullable in region) -> None!
         let mismatched_nullability_schema = Arc::new(ArrowSchema::new(vec![
@@ -914,13 +973,8 @@ mod tests {
         ]));
         let null_mismatch = requester
             .handle_batch_estimate(BatchScanEstimateRequest {
-                header: None,
-                table_id: 200,
                 table_schema: mismatched_nullability_schema,
-                region_ids: vec![r0, r1],
-                plan: Arc::new(scan_plan.clone()),
-                timeout: Duration::from_secs(2),
-                max_work_units: Some(4096),
+                ..request(vec![r0, r1], scan_plan.clone())
             })
             .await
             .unwrap();
@@ -936,12 +990,7 @@ mod tests {
         let fenced_resp = requester
             .handle_batch_estimate(BatchScanEstimateRequest {
                 header: fenced_header,
-                table_id: 200,
-                table_schema: schema.clone(),
-                region_ids: vec![r0, r1],
-                plan: Arc::new(scan_plan.clone()),
-                timeout: Duration::from_secs(2),
-                max_work_units: Some(4096),
+                ..request(vec![r0, r1], scan_plan.clone())
             })
             .await
             .unwrap();
@@ -951,17 +1000,76 @@ mod tests {
         // With `max_work_units = Some(3)`, `r0` consumes 2 units (`Some(400)`) leaving 1 unit, so `r1` degrades to `None`!
         let shared_budget = requester
             .handle_batch_estimate(BatchScanEstimateRequest {
-                header: None,
-                table_id: 200,
-                table_schema: schema.clone(),
-                region_ids: vec![r0, r1],
-                plan: Arc::new(scan_plan),
-                timeout: Duration::from_secs(2),
                 max_work_units: Some(3),
+                ..request(vec![r0, r1], scan_plan)
             })
             .await
             .unwrap();
         assert_eq!(shared_budget, vec![(r0, Some(400)), (r1, None)]);
+
+        // The same plan's real DoGet can emit every row. Its fetch is an estimator cap only.
+        drop(held_permit);
+        let stream = requester
+            .handle_query(QueryRequest {
+                header: None,
+                region_id: r0,
+                plan: fetch_plan,
+            })
+            .await
+            .unwrap();
+        let batches = collect_batches(stream).await.unwrap();
+        assert_eq!(
+            batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+            400
+        );
+
+        let label_filter = LogicalPlanBuilder::scan("events", source, None)
+            .unwrap()
+            .filter(col("label").is_not_null())
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut captured = request(vec![r0], label_filter);
+        assert_eq!(
+            requester
+                .handle_batch_estimate(captured.clone())
+                .await
+                .unwrap(),
+            vec![(r0, Some(400))]
+        );
+        let mut replacement_label = build_events_create("unused").column_metadatas.remove(1);
+        replacement_label.column_id = 3;
+        for kind in [
+            AlterKind::DropColumns {
+                names: vec!["label".to_string()],
+            },
+            AlterKind::AddColumns {
+                columns: vec![AddColumn {
+                    column_metadata: replacement_label,
+                    location: None,
+                }],
+            },
+        ] {
+            engine_ref
+                .handle_request(r0, RegionRequest::Alter(RegionAlterRequest { kind }))
+                .await
+                .unwrap();
+        }
+        captured.deadline = Instant::now() + Duration::from_secs(2);
+        assert_eq!(
+            requester
+                .handle_batch_estimate(captured.clone())
+                .await
+                .unwrap(),
+            vec![(r0, None)]
+        );
+        let mut rebound = EVENTS_BINDINGS;
+        rebound[1].column_id = 3;
+        captured.column_bindings = Arc::from(rebound.as_slice());
+        assert_eq!(
+            requester.handle_batch_estimate(captured).await.unwrap(),
+            vec![(r0, Some(0))]
+        );
 
         server_handle.abort();
 
@@ -1000,13 +1108,8 @@ mod tests {
         let legacy_requester = RegionRequester::new(legacy_client, false, false);
         let degraded = legacy_requester
             .handle_batch_estimate(BatchScanEstimateRequest {
-                header: None,
-                table_id: 200,
-                table_schema: schema,
-                region_ids: vec![r0],
-                plan: Arc::new(LogicalPlanBuilder::empty(false).build().unwrap()),
-                timeout: Duration::from_secs(1),
                 max_work_units: None,
+                ..request(vec![r0], LogicalPlanBuilder::empty(false).build().unwrap())
             })
             .await
             .unwrap();

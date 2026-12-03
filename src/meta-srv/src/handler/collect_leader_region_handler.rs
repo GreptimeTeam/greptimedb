@@ -82,6 +82,7 @@ mod tests {
             engine: "mito".to_string(),
             role,
             num_rows: 0,
+            has_complete_row_count: false,
             memtable_size: 0,
             manifest_size: 0,
             sst_size: 0,

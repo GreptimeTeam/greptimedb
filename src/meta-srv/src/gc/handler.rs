@@ -484,6 +484,7 @@ fn dropped_region_stat(region_id: RegionId) -> RegionStat {
         engine: MITO_ENGINE.to_string(),
         role: RegionRole::Leader,
         num_rows: 0,
+        has_complete_row_count: false,
         memtable_size: 0,
         manifest_size: 0,
         sst_size: 0,

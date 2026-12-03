@@ -16,7 +16,7 @@ mod codec;
 
 use std::borrow::Borrow;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use api::region::{BatchRegionResponse, RegionResponse};
 use api::v1::ResponseHeader;
@@ -50,6 +50,7 @@ use snafu::{OptionExt, ResultExt, location};
 use store_api::storage::RegionId;
 use substrait::{DFLogicalSubstraitConvertor, SubstraitPlan};
 use tokio_stream::StreamExt;
+use tokio_util::task::AbortOnDropHandle;
 use tonic::codec::CompressionEncoding;
 
 use crate::error::{
@@ -61,6 +62,30 @@ use crate::region::codec::RegionCodec;
 use crate::{Client, metrics};
 
 const FLIGHT_DO_GET_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn encode_batch_scan_estimate(
+    request: &BatchScanEstimateRequest,
+) -> std::result::Result<Option<Vec<u8>>, String> {
+    let expired = || Instant::now() >= request.deadline;
+    if expired() {
+        return Ok(None);
+    }
+    let plan = request.plan_for_flight().map_err(|err| err.to_string())?;
+    if expired() {
+        return Ok(None);
+    }
+    let substrait_plan = DFLogicalSubstraitConvertor
+        .encode(&plan, DefaultSerializer)
+        .map_err(|err| err.to_string())?;
+    if expired() {
+        return Ok(None);
+    }
+    let wire = BatchScanEstimateWireRequest::try_new(request, substrait_plan.to_vec())?;
+    if expired() {
+        return Ok(None);
+    }
+    wire.to_bytes().map(Some)
+}
 
 /// Sends region operations through a configured gRPC client.
 #[derive(Debug)]
@@ -118,34 +143,29 @@ impl RegionRequester {
         &self,
         request: BatchScanEstimateRequest,
     ) -> Vec<(RegionId, Option<u64>)> {
-        if request.region_ids.is_empty() || request.timeout.is_zero() {
+        let deadline = request.deadline;
+        if request.region_ids.is_empty() || Instant::now() >= deadline {
             return Vec::new();
         }
 
-        let substrait_plan =
-            match DFLogicalSubstraitConvertor.encode(request.plan.as_ref(), DefaultSerializer) {
-                Ok(plan) => plan.to_vec(),
-                Err(err) => {
-                    debug!(
-                        "Skipping batch scan estimate because Substrait encoding failed: {}",
-                        err
-                    );
-                    return Vec::new();
-                }
-            };
-
-        let wire_request = match BatchScanEstimateWireRequest::try_new(&request, substrait_plan)
-            .and_then(|wire| wire.to_bytes())
-        {
-            Ok(bytes) => bytes,
-            Err(err) => {
+        // Dropping the request cancels queued encodes. Running encodes check the deadline between
+        // synchronous codec calls.
+        let encode = AbortOnDropHandle::new(common_runtime::spawn_blocking_query(move || {
+            encode_batch_scan_estimate(&request).unwrap_or_else(|err| {
                 debug!(
-                    "Skipping batch scan estimate because wire encoding failed: {}",
+                    "Skipping batch scan estimate because encoding failed: {}",
                     err
                 );
-                return Vec::new();
-            }
+                None
+            })
+        }));
+        let Ok(Ok(Some(wire_request))) = tokio::time::timeout_at(deadline.into(), encode).await
+        else {
+            return Vec::new();
         };
+        if Instant::now() >= deadline {
+            return Vec::new();
+        }
 
         let mut flight_client = match self
             .client
@@ -164,10 +184,14 @@ impl RegionRequester {
         let addr = flight_client.addr().to_string();
         let descriptor = FlightDescriptor::new_cmd(wire_request);
         let mut tonic_request = tonic::Request::new(descriptor);
-        tonic_request.set_timeout(request.timeout);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Vec::new();
+        }
+        tonic_request.set_timeout(remaining);
 
-        let response = match tokio::time::timeout(
-            request.timeout,
+        let response = match tokio::time::timeout_at(
+            deadline.into(),
             flight_client.mut_inner().get_flight_info(tonic_request),
         )
         .await
@@ -184,15 +208,16 @@ impl RegionRequester {
             }
             Err(_) => {
                 debug!(
-                    "Batch scan estimate GetFlightInfo timed out after {:?} on {}",
-                    request.timeout, addr
+                    "Batch scan estimate GetFlightInfo reached its planning deadline on {}",
+                    addr
                 );
                 return Vec::new();
             }
         };
 
         match BatchScanEstimateWireResponse::decode_estimates(response.app_metadata.as_ref()) {
-            Ok(estimates) => estimates,
+            Ok(estimates) if Instant::now() < deadline => estimates,
+            Ok(_) => Vec::new(),
             Err(err) => {
                 debug!(
                     "Batch scan estimate response decoding degraded on {}: {}",

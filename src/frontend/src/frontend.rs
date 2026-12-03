@@ -208,10 +208,16 @@ impl Frontend {
             }
             return Err(source).context(error::StartServerSnafu);
         }
+        if let Some(task) = &self.instance.region_stat_refresh {
+            task.start();
+        }
         Ok(())
     }
 
     pub async fn shutdown(&mut self) -> Result<()> {
+        if let Some(task) = &self.instance.region_stat_refresh {
+            task.stop().await;
+        }
         if let Some(t) = &self.heartbeat_task {
             t.shutdown().await;
         }

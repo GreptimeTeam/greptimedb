@@ -17,7 +17,7 @@ use std::sync::Arc;
 use api::v1::meta::ProcedureStatus;
 use common_error::ext::BoxedError;
 use common_meta::cluster::{ClusterInfo, NodeInfo, Role};
-use common_meta::datanode::RegionStat;
+use common_meta::datanode::{RegionStat, Stat};
 use common_meta::key::flow::flow_state::FlowStat;
 use common_meta::node_manager::DatanodeManagerRef;
 use common_meta::procedure_executor::{ExecutorContext, ProcedureExecutor};
@@ -385,6 +385,14 @@ impl InformationExtension for DistributedInformationExtension {
     async fn region_stats(&self) -> std::result::Result<Vec<RegionStat>, Self::Error> {
         self.meta_client
             .list_region_stats()
+            .await
+            .map_err(BoxedError::new)
+            .context(error::ListRegionStatsSnafu)
+    }
+
+    async fn latest_datanode_stats(&self) -> std::result::Result<Vec<Stat>, Self::Error> {
+        self.meta_client
+            .list_latest_datanode_stats()
             .await
             .map_err(BoxedError::new)
             .context(error::ListRegionStatsSnafu)

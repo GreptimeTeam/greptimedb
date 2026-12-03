@@ -52,6 +52,7 @@ use partition::manager::PartitionRuleManager;
 use pipeline::pipeline_operator::PipelineOperator;
 use query::QueryEngineFactory;
 use query::dist_plan::{RegionStatSnapshotCache, RegionStatSnapshotCacheRef};
+use query::options::{JoinEstimateMode, JoinEstimateRuntimeOverride};
 use query::region_query::RegionQueryHandlerFactoryRef;
 use servers::batcher::table::TablePendingRowsBatcher;
 use servers::batcher::{BatchingProtocol, pending_rows_batch_sync_enabled};
@@ -64,7 +65,7 @@ use crate::frontend::FrontendOptions;
 use crate::instance::Instance;
 use crate::instance::entity_graph::EntityGraphProviderImpl;
 use crate::instance::otlp::TraceAuxCache;
-use crate::instance::region_query::FrontendRegionQueryHandler;
+use crate::instance::region_query::{FrontendRegionQueryHandler, RegionStatRefresh};
 use crate::service_config::BatcherOptions;
 
 /// The frontend [`Instance`] builder.
@@ -240,6 +241,24 @@ impl FrontendBuilder {
                 plugins.insert::<RegionStatSnapshotCacheRef>(cache.clone());
                 cache
             });
+        let estimate_mode = self.options.query.join_estimate.mode;
+        let runtime_override = plugins.get::<JoinEstimateRuntimeOverride>();
+        let region_stat_refresh =
+            if estimate_mode == JoinEstimateMode::HeartbeatUniform || runtime_override.is_some() {
+                self.catalog_manager
+                    .as_any()
+                    .downcast_ref::<KvBackendCatalogManager>()
+                    .map(|catalog| {
+                        Arc::new(RegionStatRefresh::new(
+                            catalog.information_extension(),
+                            region_stat_cache.clone(),
+                            estimate_mode,
+                            runtime_override,
+                        ))
+                    })
+            } else {
+                None
+            };
         let region_query_handler =
             if let Some(factory) = plugins.get::<RegionQueryHandlerFactoryRef>() {
                 factory.build(partition_manager.clone(), node_manager.clone())
@@ -447,6 +466,7 @@ impl FrontendBuilder {
 
         Ok(Instance {
             server_memory_limiter,
+            region_stat_refresh,
             logical_batcher: Default::default(),
             frontend_peer_addr,
             catalog_manager: self.catalog_manager,

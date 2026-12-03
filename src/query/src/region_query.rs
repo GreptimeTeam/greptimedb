@@ -96,7 +96,7 @@ pub struct RegionScanEstimateContext<'a> {
     pub read_preference: ReadPreference,
     /// Physical table route already resolved for `MergeScan` pruning.
     pub physical_table_route: &'a PhysicalTableRouteValue,
-    /// Logical/physical table metadata for schema and append-mode verification.
+    /// Table metadata captured by the original scan, including stable column IDs.
     pub table_info: &'a TableInfo,
     /// Exact post-pruning regions selected for this `MergeScanExec`.
     pub regions: &'a [RegionId],
@@ -139,6 +139,9 @@ pub trait RegionQueryHandler: Send + Sync {
     ) -> Result<()>;
 
     /// Estimates total expected output rows across all selected `regions` for a `MergeScan`.
+    ///
+    /// Planning consumers receive a row estimate for this scan occurrence. A byte-based
+    /// broadcast admission check still needs its own size information.
     ///
     /// Custom handlers (e.g. follower routing plugins) inherit the default `None` fallback.
     async fn estimate_region_scan_rows(

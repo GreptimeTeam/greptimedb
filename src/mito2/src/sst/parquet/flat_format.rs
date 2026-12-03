@@ -689,23 +689,28 @@ impl ParquetFlat {
 /// It only supports SSTs with raw primary key columns.
 pub(crate) fn sst_column_id_indices(metadata: &RegionMetadata) -> HashMap<ColumnId, usize> {
     let mut id_to_index = HashMap::with_capacity(metadata.column_metadatas.len());
-    let mut column_index = 0;
-    // keys
-    for pk_id in &metadata.primary_key {
-        id_to_index.insert(*pk_id, column_index);
-        column_index += 1;
-    }
-    // fields
-    for column in &metadata.column_metadatas {
-        if column.semantic_type == SemanticType::Field {
-            id_to_index.insert(column.column_id, column_index);
-            column_index += 1;
-        }
-    }
-    // time index
-    id_to_index.insert(metadata.time_index_column().column_id, column_index);
-
+    id_to_index.extend(
+        sst_column_ids(metadata, true)
+            .enumerate()
+            .map(|(index, id)| (id, index)),
+    );
     id_to_index
+}
+
+/// Iterates user columns in physical SST root order. Only the flat layout has raw key columns.
+pub(crate) fn sst_column_ids(
+    metadata: &RegionMetadata,
+    raw_primary_keys: bool,
+) -> impl Iterator<Item = ColumnId> + '_ {
+    let keys = if raw_primary_keys {
+        metadata.primary_key.as_slice()
+    } else {
+        &[]
+    };
+    keys.iter()
+        .copied()
+        .chain(metadata.field_columns().map(|column| column.column_id))
+        .chain(std::iter::once(metadata.time_index_column().column_id))
 }
 
 /// Decodes primary keys from a batch and returns decoded primary key information.

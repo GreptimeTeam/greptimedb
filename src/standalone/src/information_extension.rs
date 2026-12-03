@@ -19,7 +19,7 @@ use client::SendableRecordBatchStream;
 use client::api::v1::meta::RegionRole;
 use common_error::ext::BoxedError;
 use common_meta::cluster::{NodeInfo, NodeStatus};
-use common_meta::datanode::RegionStat;
+use common_meta::datanode::{RegionStat, Stat};
 use common_meta::key::flow::flow_state::FlowStat;
 use common_meta::peer::Peer;
 use common_procedure::{ProcedureInfo, ProcedureManagerRef};
@@ -129,6 +129,7 @@ impl InformationExtension for StandaloneInformationExtension {
                     engine: stat.engine,
                     role: RegionRole::from(stat.role).into(),
                     num_rows: region_stat.num_rows,
+                    has_complete_row_count: region_stat.has_complete_row_count,
                     memtable_size: region_stat.memtable_size,
                     manifest_size: region_stat.manifest_size,
                     sst_size: region_stat.sst_size,
@@ -148,6 +149,15 @@ impl InformationExtension for StandaloneInformationExtension {
             })
             .collect::<Vec<_>>();
         Ok(stats)
+    }
+
+    async fn latest_datanode_stats(&self) -> std::result::Result<Vec<Stat>, Self::Error> {
+        Ok(vec![Stat {
+            id: 0,
+            timestamp_millis: common_time::util::current_time_millis(),
+            region_stats: self.region_stats().await?,
+            ..Default::default()
+        }])
     }
 
     async fn flow_stats(&self) -> std::result::Result<Option<FlowStat>, Self::Error> {

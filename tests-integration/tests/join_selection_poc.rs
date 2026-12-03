@@ -609,6 +609,9 @@ async fn test_join_selection_poc_two_datanodes_real_flight_grpc() {
     let runtime_override = JoinEstimateRuntimeOverride::new();
     let fe_plugins = Plugins::new();
     fe_plugins.insert(runtime_override.clone());
+    let mut query_options = poc_query_options();
+    query_options.join_estimate =
+        JoinEstimateOptions::with_mode(JoinEstimateMode::HeartbeatUniform);
 
     let cluster = GreptimeDbClusterBuilder::new("join_selection_poc_2dn")
         .await
@@ -616,7 +619,7 @@ async fn test_join_selection_poc_two_datanodes_real_flight_grpc() {
         .with_real_datanode_grpc_addr(true)
         .with_frontend_real_datanode_grpc(true)
         .with_meta_selector(Arc::new(TwoOnePeerSelector))
-        .with_query_options(poc_query_options())
+        .with_query_options(query_options)
         .with_mito_config(poc_mito_config())
         .with_frontend_plugins(fe_plugins)
         .build(false)
@@ -630,10 +633,6 @@ async fn test_join_selection_poc_two_datanodes_real_flight_grpc() {
 
     setup_poc_tables(fe).await;
 
-    let dn1 = cluster.datanode_instances.get(&1).expect("datanode 1");
-    let dn2 = cluster.datanode_instances.get(&2).expect("datanode 2");
-    sync_region_stat_cache(fe, &stat_cache, &[dn1, dn2]).await;
-
     let stats1 = cluster.datanode_rpc_stats(1).expect("rpc stats dn1");
     let stats2 = cluster.datanode_rpc_stats(2).expect("rpc stats dn2");
     let clear_rpc_records = || {
@@ -644,6 +643,47 @@ async fn test_join_selection_poc_two_datanodes_real_flight_grpc() {
     let events_table_id = lookup_table_id(fe, "events").await;
     let devices_table_id = lookup_table_id(fe, "devices").await;
     let skewed_table_id = lookup_table_id(fe, "events_skewed").await;
+
+    // Observe the production cache refresh after both datanodes report the flushed rows.
+    let mut heartbeat_regions = Vec::new();
+    for (table_id, expected_rows) in [
+        (events_table_id, vec![4_000, 3_000, 3_000]),
+        (devices_table_id, vec![1_000]),
+        (skewed_table_id, vec![4_000, 3_000, 3_000]),
+    ] {
+        let route = fe
+            .partition_manager()
+            .find_physical_table_route(table_id)
+            .await
+            .unwrap();
+        assert_eq!(route.region_routes.len(), expected_rows.len());
+        for region in &route.region_routes {
+            heartbeat_regions.push((
+                region.leader_peer.as_ref().unwrap().id,
+                region.region.id,
+                expected_rows[region.region.id.region_number() as usize],
+            ));
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !heartbeat_regions.iter().all(|&(peer, region, rows)| {
+            stat_cache
+                .get(peer, region)
+                .is_some_and(|stat| stat.has_complete_row_count && stat.num_rows == rows)
+        }) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("frontend must refresh region counts from real datanode heartbeats");
+    let hb_skewed =
+        run_and_inspect_hash_join(fe, SKEWED_NARROW_JOIN_SQL, QueryContext::arc()).await;
+    assert_eq!(stats1.get_flight_info_requests(), 0);
+    assert_eq!(stats2.get_flight_info_requests(), 0);
+    assert_eq!(hb_skewed.build.table_name, "events_skewed");
+    assert_eq!(hb_skewed.build.expected_num_rows, Some(10));
+    assert_eq!(hb_skewed.probe.expected_num_rows, Some(1_000));
+    assert_eq!(hb_skewed.executed_rows, 9_000);
 
     // Baseline under `Off` mode + capture wire `DoGet` QueryContext extensions.
     clear_rpc_records();
@@ -706,6 +746,47 @@ async fn test_join_selection_poc_two_datanodes_real_flight_grpc() {
     assert_eq!(cte.mode, PartitionMode::CollectLeft);
     assert_eq!(cte.join_type, JoinType::RightSemi);
     assert_eq!(cte.executed_rows, 3);
+    assert_eq!(stats1.get_flight_info_requests(), 0);
+    assert_eq!(stats2.get_flight_info_requests(), 0);
+
+    clear_rpc_records();
+    let fixed_join_ctx = Arc::new(
+        QueryContextBuilder::default()
+            .set_extension("query.parallelism".to_string(), "1".to_string())
+            .set_extension(
+                "datafusion.optimizer.join_reordering".to_string(),
+                "false".to_string(),
+            )
+            .build(),
+    );
+    let fixed_join = run_and_inspect_hash_join(fe, NARROW_JOIN_SQL, fixed_join_ctx).await;
+    assert_eq!(fixed_join.mode, PartitionMode::CollectLeft);
+    assert_eq!(fixed_join.executed_rows, 10);
+    assert_eq!(stats1.get_flight_info_requests(), 0);
+    assert_eq!(stats2.get_flight_info_requests(), 0);
+
+    for table in ["updates_a", "updates_b"] {
+        exec_sql(
+            fe,
+            &format!("CREATE TABLE {table} (id BIGINT, ts TIMESTAMP TIME INDEX, PRIMARY KEY (id))"),
+        )
+        .await;
+        exec_sql(
+            fe,
+            &format!("INSERT INTO {table} VALUES (1, '1970-01-01T00:00:00Z')"),
+        )
+        .await;
+    }
+    clear_rpc_records();
+    let update_join = run_and_inspect_hash_join(
+        fe,
+        "SELECT a.ts, b.ts FROM updates_a a JOIN updates_b b ON a.id = b.id",
+        QueryContext::arc(),
+    )
+    .await;
+    assert_eq!(update_join.executed_rows, 1);
+    assert_eq!(update_join.build.expected_num_rows, None);
+    assert_eq!(update_join.probe.expected_num_rows, None);
     assert_eq!(stats1.get_flight_info_requests(), 0);
     assert_eq!(stats2.get_flight_info_requests(), 0);
 
@@ -929,19 +1010,7 @@ async fn test_join_selection_poc_two_datanodes_real_flight_grpc() {
     assert_eq!(nf_narrow.probe.join_input_bytes, Precision::Absent);
     assert_eq!(nf_narrow.executed_rows, 10);
 
-    // 4. Skewed dual-SST comparison (`HeartbeatUniform` 0 RPCs vs `BatchedRpc` per-SST bounds).
-    clear_rpc_records();
-    runtime_override.set(JoinEstimateOptions::with_mode(
-        JoinEstimateMode::HeartbeatUniform,
-    ));
-    let hb_skewed =
-        run_and_inspect_hash_join(fe, SKEWED_NARROW_JOIN_SQL, QueryContext::arc()).await;
-    assert_eq!(stats1.get_flight_info_requests(), 0);
-    assert_eq!(stats2.get_flight_info_requests(), 0);
-    assert_eq!(hb_skewed.build.table_name, "events_skewed");
-    assert_eq!(hb_skewed.build.expected_num_rows, Some(10));
-    assert_eq!(hb_skewed.executed_rows, 9_000);
-
+    // 4. Skewed dual-SST comparison using `BatchedRpc` per-SST bounds.
     clear_rpc_records();
     runtime_override.set(JoinEstimateOptions::with_mode(JoinEstimateMode::BatchedRpc));
     let rpc_skewed =

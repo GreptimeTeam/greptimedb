@@ -587,6 +587,11 @@ fn is_zero(version: &u8) -> bool {
 }
 
 impl FileMeta {
+    /// Whether the file's rows can be counted without applying the region's partition predicate.
+    pub(crate) fn rows_match_partition(&self, region_expr: Option<&PartitionExpr>) -> bool {
+        region_expr.is_none_or(|expr| self.partition_expr.as_deref() == Some(expr))
+    }
+
     pub(crate) fn series_window(&self) -> Option<WindowSequence> {
         match &self.format {
             FileFormat::NarthexSeriesIndex(meta) => Some(meta.window),

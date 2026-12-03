@@ -46,7 +46,7 @@ use std::sync::{Arc, Weak};
 use common_catalog::consts::{self, DEFAULT_CATALOG_NAME, INFORMATION_SCHEMA_NAME};
 use common_error::ext::ErrorExt;
 use common_meta::cluster::NodeInfo;
-use common_meta::datanode::RegionStat;
+use common_meta::datanode::{RegionStat, Stat};
 use common_meta::key::flow::FlowMetadataManager;
 use common_meta::key::flow::flow_state::FlowStat;
 use common_meta::kv_backend::KvBackendRef;
@@ -464,6 +464,11 @@ pub trait InformationExtension {
 
     /// Gets the region statistics.
     async fn region_stats(&self) -> std::result::Result<Vec<RegionStat>, Self::Error>;
+
+    /// Gets the latest region statistic samples grouped by their source datanode.
+    async fn latest_datanode_stats(&self) -> std::result::Result<Vec<Stat>, Self::Error> {
+        Ok(Vec::new())
+    }
 
     /// Get the flow statistics. If no flownode is available, return `None`.
     async fn flow_stats(&self) -> std::result::Result<Option<FlowStat>, Self::Error>;

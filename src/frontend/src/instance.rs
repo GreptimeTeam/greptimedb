@@ -136,6 +136,7 @@ fn deduplicate_permission_targets(targets: PermissionTableTargets) -> Permission
 #[derive(Clone)]
 pub struct Instance {
     server_memory_limiter: ServerMemoryLimiter,
+    pub(crate) region_stat_refresh: Option<Arc<region_query::RegionStatRefresh>>,
     frontend_peer_addr: String,
     catalog_manager: CatalogManagerRef,
     pipeline_operator: Arc<PipelineOperator>,

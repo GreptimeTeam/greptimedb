@@ -35,7 +35,9 @@ pub use join_estimate::{
     estimate_heartbeat_uniform_rows, merge_all_or_nothing_region_estimates,
     query_context_has_sequence_or_flow_fences,
 };
-pub use merge_scan::{MergeScanExec, MergeScanLogicalPlan, remote_plan_row_bound};
+pub use merge_scan::{
+    MergeScanExec, MergeScanLogicalPlan, remote_plan_row_bound, remote_scan_estimate_cap,
+};
 pub(crate) use merge_sort::{MergeSortExec, MergeSortLogicalPlan};
 pub use planner::{DistExtensionPlanner, MergeSortExtensionPlanner};
 pub use predicate_extractor::PredicateExtractor;

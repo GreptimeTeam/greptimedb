@@ -93,6 +93,7 @@ mod tests {
             engine: default_engine().to_string(),
             role: RegionRole::Follower,
             num_rows: 0,
+            has_complete_row_count: false,
             memtable_size: 0,
             manifest_size: 0,
             sst_size: 0,

@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use api::v1::helper::row;
 use api::v1::value::ValueData;
-use api::v1::{Row, Rows};
+use api::v1::{Row, Rows, SemanticType};
 use async_trait::async_trait;
 use common_base::readable_size::ReadableSize;
 use datafusion::catalog::Session;
@@ -42,6 +42,7 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use partition::expr::col as partition_col;
 use store_api::region_engine::{
     ExpectedScanColumn, RegionEngine, RegionScanEstimateRequest, RemapManifestsRequest,
+    ScanColumnBinding,
 };
 use store_api::region_request::{
     ApplyStagingManifestRequest, EnterStagingRequest, PathType, RegionRequest,
@@ -369,6 +370,10 @@ async fn test_scan_estimate_guards_memtable_partition_and_zero_io() {
         expected_columns: vec![
             ExpectedScanColumn {
                 name: "tag_0".to_string(),
+                binding: ScanColumnBinding {
+                    column_id: 0,
+                    semantic_type: SemanticType::Tag,
+                },
                 data_type: ArrowDataType::Dictionary(
                     Box::new(ArrowDataType::UInt32),
                     Box::new(ArrowDataType::Utf8),
@@ -377,6 +382,10 @@ async fn test_scan_estimate_guards_memtable_partition_and_zero_io() {
             },
             ExpectedScanColumn {
                 name: "ts".to_string(),
+                binding: ScanColumnBinding {
+                    column_id: 2,
+                    semantic_type: SemanticType::Timestamp,
+                },
                 data_type: ArrowDataType::Timestamp(ArrowTimeUnit::Millisecond, None),
                 is_nullable: false,
             },
@@ -406,9 +415,8 @@ async fn test_scan_estimate_guards_memtable_partition_and_zero_io() {
                 region_id,
                 RegionScanEstimateRequest {
                     expected_columns: vec![ExpectedScanColumn {
-                        name: "tag_0".to_string(),
                         data_type: ArrowDataType::Int64,
-                        is_nullable: true,
+                        ..est_req.expected_columns[0].clone()
                     }],
                     ..est_req.clone()
                 },
@@ -517,7 +525,10 @@ async fn test_scan_estimate_guards_memtable_partition_and_zero_io() {
 
     flush_region(&engine, region_id, None).await;
 
-    // 3. Shared SST `partition_expr` mismatch guard after repartition staging manifest apply.
+    let original_stats = engine.get_region_statistic(region_id).unwrap();
+    assert!(original_stats.has_complete_row_count);
+
+    // 3. Repartition reuses the source ID and its SSTs under a narrower predicate.
     let narrower_part_expr = partition_col("field_0")
         .gt_eq(Value::Float64(5.0.into()))
         .and(partition_col("field_0").lt(Value::Float64(100.0.into())))
@@ -557,6 +568,10 @@ async fn test_scan_estimate_guards_memtable_partition_and_zero_io() {
         )
         .await
         .unwrap();
+
+    let remapped_stats = engine.get_region_statistic(region_id).unwrap();
+    assert!(remapped_stats.num_rows > 0);
+    assert!(!remapped_stats.has_complete_row_count);
 
     let mismatch_scanner = engine
         .handle_query(
