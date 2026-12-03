@@ -3909,15 +3909,18 @@ fn a_compiled_sum_by_groups_its_members_and_sums_each_group() {
     .unwrap();
     let schema = raw_schema();
     let all = agg_timestamps_0_to_100();
+    let metric_a = agg_metric("x", &[("job", "api"), ("instance", "a")]);
     let chunks = vec![
-        // The whole grid, holding one.
-        agg_raw_chunk(
+        // The whole grid, holding one, in two chunks.
+        agg_raw_chunk_with_last(
             &schema,
             b"a",
-            agg_metric("x", &[("job", "api"), ("instance", "a")]),
-            &all,
-            &[1.0; 21],
+            metric_a.clone(),
+            &all[..10],
+            &[1.0; 10],
+            false,
         ),
+        agg_raw_chunk_with_last(&schema, b"a", metric_a, &all[10..], &[1.0; 11], true),
         // One sample halfway between grid points 0 and 1, so only grid point 1 selects it.
         agg_raw_chunk(
             &schema,

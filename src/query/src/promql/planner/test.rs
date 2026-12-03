@@ -5736,11 +5736,12 @@ async fn native_fused_composes_independent_histogram_binary_frames() {
         } else {
             ArrowDataType::Float64
         };
-        assert_eq!(
-            &expected,
-            native_value_field(fused, query).data_type(),
-            "{query}: {display}"
-        );
+        let expression = parser::parse(query).unwrap().to_string();
+        let field = plan
+            .schema()
+            .field_with_unqualified_name(&expression)
+            .unwrap_or_else(|_| panic!("`{query}` names its value after the statement: {display}"));
+        assert_eq!(&expected, field.data_type(), "{query}: {display}");
         assert_eq!(
             expected_native_column_names(query, &["tag_0", "__name__"]),
             sorted_column_names(&plan),
