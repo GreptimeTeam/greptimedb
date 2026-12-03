@@ -42,7 +42,6 @@ use crate::compaction::test_util::new_file_handle;
 use crate::compaction::twcs::PickClass;
 use crate::compaction::{CompactionOutput, find_dynamic_options};
 use crate::config::MitoConfig;
-use crate::engine::pending_tail_test::{pending_tails_edit, tail};
 use crate::error::InvalidSchedulerStateSnafu;
 use crate::manifest::manager::{RegionManifestManager, RegionManifestOptions};
 use crate::metrics::COMPACTION_MEMORY_REJECTED;
@@ -56,6 +55,7 @@ use crate::sst::file::FileHandle;
 use crate::test_util::scheduler_util::{SchedulerEnv, VecScheduler};
 use crate::test_util::version_util::{VersionControlBuilder, apply_edit};
 use crate::test_util::{mock_schema_metadata_manager, new_noop_file_purger};
+use crate::test_util::{pending_tails_edit, tail};
 
 struct FailingScheduler;
 
@@ -3896,7 +3896,7 @@ async fn test_finishing_compaction_of_blocked_region_starts_nothing(
         .task_id
         .clone();
     if awaiting_leader_lease {
-        manifest_ctx.start_leader_lease_wait_for_test(region_id);
+        manifest_ctx.start_leader_lease_wait_for_test(region_id, None);
     } else {
         version_control.apply_edit(
             Some(pending_tails_edit(vec![tail(1, 0, 1)])),

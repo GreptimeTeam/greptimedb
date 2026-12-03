@@ -48,8 +48,8 @@ use crate::error::{
 use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
 use crate::memtable::bulk::ENCODE_ROW_THRESHOLD;
 use crate::memtable::{
-    BoxedRecordBatchIterator, EncodedRange, MemtableRange, MemtableRanges, RangesOptions,
-    group_by_sequence,
+    BoxedRecordBatchIterator, EncodedData, EncodedRange, MemtableRange, MemtableRanges,
+    RangesOptions, group_by_sequence,
 };
 use crate::metrics::{
     FLUSH_BYTES_TOTAL, FLUSH_ELAPSED, FLUSH_FAILURE_TOTAL, FLUSH_FILE_TOTAL, FLUSH_REQUESTS_TOTAL,
@@ -67,7 +67,7 @@ use crate::request::{
 };
 use crate::schedule::CancellableTaskState;
 use crate::schedule::scheduler::{Job, SchedulerRef};
-use crate::sst::file::{FileMeta, UncommittedSsts};
+use crate::sst::file::{FileMeta, RowSequenceProvenance, UncommittedSsts};
 use crate::sst::parquet::metadata::{extract_primary_key_range, has_deduped_sst_marker};
 use crate::sst::parquet::{
     DEFAULT_READ_BATCH_SIZE, DEFAULT_ROW_GROUP_SIZE, SstInfo, WriteOptions, flat_format,
@@ -447,7 +447,7 @@ impl RegionFlushTask {
                     .memtables
                     .immutables()
                     .iter()
-                    .map(|m| m.id())
+                    .map(|(mem, _)| mem.id())
                     .collect();
                 let flush_finished = FlushFinished {
                     region_id: self.region_id,
@@ -773,7 +773,7 @@ impl MemtableSstWriter {
         let mut flush_metrics = Metrics::new(self.kind.write_type());
         let partition_expr = parse_partition_expr(self.partition_expr.as_deref())?;
         let mut all_sst_infos = Vec::new();
-        for mem in memtables {
+        for (mem, _) in memtables {
             if mem.is_empty() {
                 // Skip empty memtables.
                 continue;
@@ -823,7 +823,7 @@ impl MemtableSstWriter {
                 .await?;
             encoded_part_count += num_encoded;
             for (source_idx, result) in results.into_iter().enumerate() {
-                let (max_sequence, ssts_written, metrics) = result?;
+                let (max_sequence, ssts_written, metrics, original_row_sequences) = result?;
                 if ssts_written.is_empty() {
                     // No data written.
                     continue;
@@ -857,9 +857,9 @@ impl MemtableSstWriter {
                         sst_info,
                         partition_expr.clone(),
                         pk_range,
-                        version.options.preserve_row_sequence
-                            || version.options.sst_format == Some(FormatType::Narthex),
+                        version.options.preserve_row_sequence,
                         dedup_marker_trusted,
+                        original_row_sequences.then_some(RowSequenceProvenance::Original),
                     )?);
                 }
                 if self.hook.is_some() {
@@ -920,6 +920,10 @@ impl MemtableSstWriter {
         for (source, max_sequence) in flat_sources.sources {
             let write_request =
                 self.new_write_request(version, max_sequence, source.with_dedup_mode(dedup_mode));
+            // Flush sources are this region's own memtable rows, so their `__sequence`
+            // values are the numbers its allocator assigned. The writer keeps them only
+            // when it does not stamp a uniform sequence.
+            let original_row_sequences = write_request.keeps_source_row_sequences();
             let access_layer = self.access_layer.clone();
             let write_opts = write_opts.clone();
             let semaphore = self.write_semaphore.clone();
@@ -933,7 +937,7 @@ impl MemtableSstWriter {
                     .await?;
                 uncommitted.track(&ssts);
                 file_total.inc_by(ssts.len() as u64);
-                Ok((max_sequence, ssts, metrics))
+                Ok((max_sequence, ssts, metrics, original_row_sequences))
             });
             tasks.push(task);
         }
@@ -953,26 +957,51 @@ impl MemtableSstWriter {
                 fulltext_index_config: self.engine_config.fulltext_index.clone(),
                 bloom_filter_index_config: self.engine_config.bloom_filter_index.clone(),
             });
+            // A Parquet part is uploaded byte-for-byte, so it keeps the numbers the memtable's
+            // encoder wrote. A Narthex part folds rows into sample blocks and has no such column.
+            let original_row_sequences = matches!(&encoded.data, EncodedData::Parquet(_));
             // Index creation runs after the SST is uploaded, so cancellation can land after the
             // upload. Own the files before uploading them.
-            uncommitted.track_before_upload(encoded.sst_info.file_id, index_build_params.is_some());
+            match &encoded.data {
+                EncodedData::Parquet(_) => uncommitted
+                    .track_before_upload(encoded.sst_info.file_id, index_build_params.is_some()),
+                EncodedData::Narthex(..) => {
+                    uncommitted.track(std::slice::from_ref(&encoded.sst_info))
+                }
+            }
             let task = common_runtime::spawn_global(async move {
                 let _permit = semaphore.acquire().await.unwrap();
                 let mut metrics = Metrics::new(write_type);
-                access_layer
-                    .put_sst(
-                        &encoded.data,
-                        region_id,
-                        &mut encoded.sst_info,
-                        &cache_manager,
-                        write_buffer_size,
-                        index_build_params,
-                        &mut metrics,
-                    )
-                    .await?;
+                match &encoded.data {
+                    EncodedData::Narthex(part) => {
+                        let start = Instant::now();
+                        access_layer
+                            .put_narthex_part(region_id, part, &cache_manager)
+                            .await?;
+                        metrics.write_batch = start.elapsed();
+                    }
+                    EncodedData::Parquet(data) => {
+                        access_layer
+                            .put_sst(
+                                data,
+                                region_id,
+                                &mut encoded.sst_info,
+                                &cache_manager,
+                                write_buffer_size,
+                                index_build_params,
+                                &mut metrics,
+                            )
+                            .await?
+                    }
+                }
                 uncommitted.track(std::slice::from_ref(&encoded.sst_info));
                 file_total.inc();
-                Ok((max_sequence, smallvec![encoded.sst_info], metrics))
+                Ok((
+                    max_sequence,
+                    smallvec![encoded.sst_info],
+                    metrics,
+                    original_row_sequences,
+                ))
             });
             tasks.push(task);
         }
@@ -1010,6 +1039,7 @@ impl MemtableSstWriter {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_file_meta(
         region_id: RegionId,
         max_sequence: u64,
@@ -1018,6 +1048,7 @@ impl MemtableSstWriter {
         primary_key_range: Option<(Bytes, Bytes)>,
         preserve_row_sequence: bool,
         dedup_marker_trusted: bool,
+        row_sequence_provenance: Option<RowSequenceProvenance>,
     ) -> Result<FileMeta> {
         let (primary_key_min, primary_key_max) = match primary_key_range {
             Some((min, max)) => (Some(min), Some(max)),
@@ -1044,6 +1075,7 @@ impl MemtableSstWriter {
             primary_key_max,
             preserve_row_sequence,
             dedup_marker_trusted,
+            row_sequence_provenance,
             format: sst_info.format.clone(),
         })
     }
@@ -1115,7 +1147,9 @@ impl MemtableSstWriter {
 struct FlushFlatMemResult {
     num_encoded: usize,
     num_sources: usize,
-    results: Vec<Result<(SequenceNumber, SstInfoArray, Metrics)>>,
+    /// Maximum input sequence, outputs, metrics, and whether the outputs keep the
+    /// source rows' own sequence numbers.
+    results: Vec<Result<(SequenceNumber, SstInfoArray, Metrics, bool)>>,
 }
 
 struct DoFlushMemtablesResult {
@@ -1151,25 +1185,31 @@ fn memtable_flat_sources(
         sources: SmallVec::new(),
         encoded: SmallVec::new(),
     };
+    let components: Vec<_> = components
+        .into_iter()
+        .map(|component| {
+            let direct = match component.as_slice() {
+                [range] => range.encoded().filter(|encoded| match &encoded.data {
+                    EncodedData::Parquet(_) => options.sst_format != Some(FormatType::Narthex),
+                    // Schema-changing ALTER flushes before replacing the memtables. Tail
+                    // replay builds and flushes each chunk with one metadata snapshot.
+                    EncodedData::Narthex(_) => options.sst_format == Some(FormatType::Narthex),
+                }),
+                _ => None,
+            };
+            (component, direct)
+        })
+        .collect();
     let mut rows_remaining = components
         .iter()
-        .filter(|component| {
-            options.sst_format == Some(FormatType::Narthex)
-                || component.len() != 1
-                || component[0].encoded().is_none()
-        })
-        .flatten()
+        .filter(|(_, direct)| direct.is_none())
+        .flat_map(|(component, _)| component.iter())
         .map(MemtableRange::num_rows)
         .sum::<usize>();
     let mut pending = Vec::new();
     let mut pending_rows = 0;
-    for component in components {
-        // A standalone encoded component is an ordering barrier. Do not merge
-        // raw ranges on either side while uploading the intervening rows as-is.
-        if options.sst_format != Some(FormatType::Narthex)
-            && component.len() == 1
-            && let Some(encoded) = component[0].encoded()
-        {
+    for (component, direct) in components {
+        if let Some(encoded) = direct {
             if !pending.is_empty() {
                 flat_sources.sources.push(build_flush_source(
                     &schema,
@@ -2468,7 +2508,7 @@ mod tests {
         assert_eq!(1, job_scheduler.num_jobs());
         // Check the new version.
         let version_data = version_control.current();
-        assert_eq!(0, version_data.version.memtables.immutables()[0].id());
+        assert_eq!(0, version_data.version.memtables.immutables()[0].0.id());
         // Schedule remaining tasks.
         let output_rxs: Vec<_> = tasks
             .into_iter()
@@ -2729,7 +2769,7 @@ mod tests {
 
             fn encoded_range(&self) -> Option<EncodedRange> {
                 self.batch.is_none().then(|| EncodedRange {
-                    data: Bytes::new(),
+                    data: EncodedData::Parquet(Bytes::new()),
                     sst_info: SstInfo::default(),
                     _charges: Vec::new(),
                 })
@@ -2950,7 +2990,7 @@ mod tests {
 
         // Check the new version.
         let version_data = version_control.current();
-        assert_eq!(0, version_data.version.memtables.immutables()[0].id());
+        assert_eq!(0, version_data.version.memtables.immutables()[0].0.id());
         // Assumes the flush job is finished.
         version_control.apply_edit(
             Some(RegionEdit {

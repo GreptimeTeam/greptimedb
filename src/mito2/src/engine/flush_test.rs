@@ -24,11 +24,14 @@ use api::v1::Rows;
 use async_trait::async_trait;
 use common_base::Plugins;
 use common_base::readable_size::ReadableSize;
-use common_error::ext::{ErrorExt, RetryHint};
+use common_error::ext::{ErrorExt, RetryHint, WhateverResult};
 use common_recordbatch::RecordBatches;
 use common_time::util::current_time_millis;
 use common_wal::options::{KafkaWalOptions, WAL_OPTIONS_KEY, WalOptions};
 use datafusion_expr::{col, lit};
+use datatypes::arrow::array::AsArray;
+use datatypes::arrow::datatypes::UInt64Type;
+use futures::TryStreamExt;
 use parquet::basic::{Encoding, Type as PhysicalType};
 use rstest::rstest;
 use rstest_reuse::{self, apply};
@@ -41,27 +44,214 @@ use store_api::region_request::{
     RegionFlushRequest, RegionOpenRequest, RegionPutRequest, RegionRequest, ReplayCheckpoint,
     SetRegionOption, UnsetRegionOption,
 };
-use store_api::storage::{RegionId, ScanRequest};
+use store_api::storage::{RegionId, ScanRequest, consts};
 use tokio::sync::Notify;
 
 use crate::access_layer::AccessLayerRef;
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
+use crate::engine::compaction_test::ManifestWriteFailure;
 use crate::engine::listener::{EventListener, FlushListener, StallListener};
 use crate::engine::region_hook::{RegionGcInfo, RegionHook, RegionHookRef, SstFileInfo};
 use crate::error::Error;
 use crate::manifest::action::RegionMetaActionList;
 use crate::memtable::RangesOptions;
+use crate::series_index::format::{SamplesFormatReader, SamplesReadRequest};
+use crate::series_index::samples::reader::SamplesReader;
+use crate::test_util::sst_util::new_sparse_primary_key;
 use crate::test_util::{
     CreateRequestBuilder, LogStoreFactory, MockWriteBufferManager, TestEnv,
     build_delete_rows_for_key, build_rows, build_rows_for_key, build_rows_with_fields, delete_rows,
     delete_rows_schema, flush_region, kafka_log_store_factory, multiple_log_store_factories,
     prepare_test_for_kafka_log_store, put_rows, raft_engine_log_store_factory, reopen_region,
-    rows_schema, single_kafka_log_store_factory,
+    rows_schema, single_kafka_log_store_factory, sparse_metric_create_request, sparse_metric_put,
 };
 use crate::time_provider::TimeProvider;
 use crate::time_provider::mock::MockTimeProvider;
 use crate::worker::MAX_INITIAL_CHECK_DELAY_SECS;
+
+#[rstest]
+#[case::ipc_override(&[], &[2, 2], false)]
+#[case::columnar_override(&[], &[9; 9], false)]
+#[case::preserve_sequence(
+    &[("append_mode", "true"), ("preserve_row_sequence", "true")], &[1, 2], true,
+)]
+#[case::last_non_null(&[("merge_mode", "last_non_null")], &[1, 2], false)]
+#[tokio::test]
+async fn narthex_flush_sequence_override(
+    #[case] options: &[(&str, &str)],
+    #[case] expected_sequences: &[u64],
+    #[case] expected_trust: bool,
+) -> WhateverResult<()> {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let id = RegionId::new(1024, 0);
+    let mut request = sparse_metric_create_request("narthex");
+    // Keep these rows below the thresholds for direct upload.
+    for (key, value) in [
+        ("memtable.bulk.encode_row_threshold", "1000"),
+        ("memtable.bulk.encode_bytes_threshold", "1000000"),
+    ]
+    .into_iter()
+    .chain(options.iter().copied())
+    {
+        request.options.insert(key.into(), value.into());
+    }
+    engine
+        .handle_request(id, RegionRequest::Create(request))
+        .await?;
+    let region = engine.get_region(id).unwrap();
+    let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
+    // A single series with more than eight points selects the columnar layout.
+    let rows = expected_sequences.len();
+    for time in 1..=rows as i64 {
+        engine
+            .handle_request(id, sparse_metric_put(key.clone(), time, Some(1.0)))
+            .await?;
+    }
+    flush_region(&engine, id, None).await;
+    let version = region.version();
+    let files = &version.ssts.levels()[0].files;
+    assert_eq!(files.len(), 1);
+    let file = files.values().next().unwrap();
+    assert_eq!(file.meta_ref().sequence.unwrap().get(), rows as u64);
+    assert_eq!(file.meta_ref().preserve_row_sequence, expected_trust);
+
+    let reader = SamplesReader::open(
+        region.access_layer.object_store().clone(),
+        file.clone(),
+        &region.access_layer.build_region_dir(id),
+    )
+    .await?;
+    let mut stream = reader.read(SamplesReadRequest {
+        projection: vec![consts::SEQUENCE_COLUMN_NAME.into()],
+        ..Default::default()
+    })?;
+    let mut sequences = Vec::new();
+    while let Some(batch) = stream.try_next().await? {
+        sequences.extend_from_slice(batch.column(0).as_primitive::<UInt64Type>().values());
+    }
+    assert_eq!(sequences, expected_sequences);
+    engine.stop().await?;
+    Ok(())
+}
+
+#[rstest]
+#[case::rejected(ManifestWriteFailure::BeforeWrite)]
+#[case::lost_reply(ManifestWriteFailure::AfterWrite)]
+#[tokio::test]
+async fn direct_narthex_flush_manifest_failure(#[case] failure: ManifestWriteFailure) {
+    let armed = Arc::new(AtomicBool::new(false));
+    let inject = armed.clone();
+    let layer = object_store::layers::mock::MockLayerBuilder::default()
+        .writer_factory(Arc::new(move |path, _, inner| {
+            if path.contains("/manifest/")
+                && path.contains(".json")
+                && inject.swap(false, Ordering::SeqCst)
+            {
+                failure.writer(inner)
+            } else {
+                inner
+            }
+        }))
+        .build()
+        .unwrap();
+    let mut env = TestEnv::new().await.with_mock_layer(layer);
+    let cache_dir = env.data_home().join("write-cache");
+    let engine = env
+        .create_engine(
+            MitoConfig {
+                enable_refill_cache_on_read: false,
+                ..Default::default()
+            }
+            .enable_write_cache(
+                cache_dir.to_string_lossy().into_owned(),
+                ReadableSize::mb(64),
+                None,
+            ),
+        )
+        .await;
+    let id = RegionId::new(1024, 0);
+    let request = sparse_metric_create_request("narthex");
+    let dir = request.table_dir.clone();
+    engine
+        .handle_request(id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    let region = engine.get_region(id).unwrap();
+    let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
+    for time in [1000, 2000] {
+        engine
+            .handle_request(id, sparse_metric_put(key.clone(), time, Some(1.0)))
+            .await
+            .unwrap();
+    }
+    let mem = region
+        .version()
+        .memtables
+        .list_memtables()
+        .into_iter()
+        .next()
+        .unwrap();
+    mem.compact(false).unwrap();
+    let ranges = mem.ranges(None, RangesOptions::default()).unwrap();
+    let encoded = ranges.ranges.values().next().unwrap().encoded().unwrap();
+    let file_id = encoded.sst_info.file_id;
+    let prefix =
+        crate::sst::location::narthex_file_dir(&region.access_layer.build_region_dir(id), file_id);
+    armed.store(true, Ordering::SeqCst);
+    engine
+        .handle_request(id, RegionRequest::Flush(RegionFlushRequest::default()))
+        .await
+        .unwrap_err();
+    assert!(!armed.load(Ordering::SeqCst));
+    let landed = matches!(failure, ManifestWriteFailure::AfterWrite);
+    let store = region.access_layer.object_store();
+    assert_eq!(
+        landed,
+        store
+            .exists(&format!("{prefix}part-0.samples"))
+            .await
+            .unwrap()
+    );
+    let disk = engine.cache_manager().write_cache().unwrap().file_cache();
+    let key = crate::cache::file_cache::IndexKey::new(
+        id,
+        file_id,
+        crate::cache::file_cache::FileType::Samples(Some(0)),
+    );
+    assert_eq!(disk.get(key).await.is_some(), landed);
+    assert_eq!(
+        disk.local_store()
+            .exists(&disk.cache_file_path(key))
+            .await
+            .unwrap(),
+        landed
+    );
+    if !landed {
+        flush_region(&engine, id, None).await;
+        assert!(
+            region.version().ssts.levels()[0]
+                .files
+                .contains_key(&file_id)
+        );
+        assert!(disk.get(key).await.is_some());
+    }
+    reopen_region(&engine, id, dir, true, HashMap::new()).await;
+    let region = engine.get_region(id).unwrap();
+    assert!(
+        !region.version().ssts.levels()[0].files[&file_id]
+            .meta_ref()
+            .preserve_row_sequence
+    );
+    let stream = engine
+        .scan_to_stream(id, ScanRequest::default())
+        .await
+        .unwrap();
+    let batches = RecordBatches::try_collect(stream).await.unwrap();
+    assert_eq!(2, batches.iter().map(|b| b.num_rows()).sum::<usize>());
+    engine.stop().await.unwrap();
+}
 
 async fn set_write_buffer_size_to_current_usage(engine: &MitoEngine, region_id: RegionId) {
     let version = engine.get_region(region_id).unwrap().version();
@@ -2058,6 +2248,129 @@ async fn test_bulk_flush_keeps_newer_version(#[values(false, true)] delete_newer
     )
     .await;
     assert_eq!(expected, scan_bulk_test_keys(&engine, region_id).await);
+}
+
+/// A preserving bulk memtable that flush uploads as one pre-encoded part proves the numbers its
+/// rows were assigned: the encoded part holds the memtable's own numbers, and the file the flush
+/// publishes states that its bytes carry them, before and after a reopen.
+#[tokio::test]
+async fn test_bulk_encoded_flush_proves_row_sequences() {
+    use crate::sst::file::RowSequenceProvenance;
+
+    let mut env = TestEnv::new().await;
+    let config = MitoConfig {
+        default_flat_format: true,
+        min_compaction_interval: Duration::from_secs(3600),
+        ..Default::default()
+    };
+    let engine = env.create_engine(config.clone()).await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .insert_option("preserve_row_sequence", "true")
+        .insert_option("sst_format", "flat")
+        .insert_option("memtable.type", "bulk")
+        .insert_option("memtable.bulk.merge_threshold", "2")
+        .insert_option("memtable.bulk.encode_row_threshold", "1")
+        .insert_option("compaction.type", "twcs")
+        .insert_option("compaction.twcs.time_window", "1h")
+        .build();
+    let schema = rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request.clone()))
+        .await
+        .unwrap();
+    // Each write is larger than the unordered-part threshold, so both parts merge into one
+    // pre-encoded part instead of staying in the unsorted tail.
+    for start in [0, 1024] {
+        put_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema: schema.clone(),
+                rows: build_rows_for_key("a", start, start + 1024, 0),
+            },
+        )
+        .await;
+    }
+    compact_bulk_memtables(&engine, region_id);
+
+    let encoded = {
+        let version = engine.get_region(region_id).unwrap().version();
+        let mut ranges = Vec::new();
+        for memtable in version.memtables.list_memtables() {
+            ranges.extend(
+                memtable
+                    .ranges(None, RangesOptions::for_flush())
+                    .unwrap()
+                    .ranges
+                    .into_values(),
+            );
+        }
+        assert_eq!(1, ranges.len(), "the two parts must merge into one");
+        ranges[0]
+            .encoded()
+            .expect("the merged part must be encoded, so flush uploads it byte-for-byte")
+    };
+
+    flush_region(&engine, region_id, None).await;
+
+    let region = engine.get_region(region_id).unwrap();
+    let file = {
+        let version = region.version();
+        let files: Vec<_> = version.ssts.levels()[0].files().collect();
+        assert_eq!(1, files.len());
+        files[0].meta_ref().clone()
+    };
+    // The option alone marks the file. Only the proof below says its bytes agree.
+    assert!(file.preserve_row_sequence);
+    assert!(
+        file.has_original_row_sequences(),
+        "the uploaded part keeps the allocator's numbers, so the file must state them: {:?}",
+        file.row_sequence_provenance
+    );
+    assert_eq!(
+        Some(RowSequenceProvenance::Original),
+        file.row_sequence_provenance
+    );
+    let uploaded = region
+        .access_layer
+        .object_store()
+        .read(&file.file_path(region.table_dir(), region.path_type()))
+        .await
+        .unwrap()
+        .to_bytes();
+    // The test writes a parquet table, so the encoded part is parquet bytes. `EncodedData`
+    // gained a Narthex variant that is neither `PartialEq` nor `Debug`, so the comparison
+    // names the parquet bytes instead of comparing the enum.
+    let crate::memtable::EncodedData::Parquet(encoded_bytes) = encoded.data else {
+        panic!("a parquet table must flush a parquet part, not a Narthex one");
+    };
+    assert_eq!(
+        encoded_bytes, uploaded,
+        "the flush must upload the encoded part byte-for-byte"
+    );
+
+    let engine = env.reopen_engine(engine, config).await;
+    reopen_region(
+        &engine,
+        region_id,
+        request.table_dir,
+        false,
+        request.options,
+    )
+    .await;
+    let manifest = engine
+        .get_region(region_id)
+        .unwrap()
+        .manifest_ctx
+        .manifest()
+        .await;
+    assert_eq!(
+        Some(RowSequenceProvenance::Original),
+        manifest.files[&file.file_id].row_sequence_provenance,
+        "the proof is persisted, so a reopen rebuilds it"
+    );
 }
 
 #[rstest]

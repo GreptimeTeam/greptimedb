@@ -98,7 +98,7 @@ fn default_timeout() -> Duration {
     DEFAULT_DRAIN_TIMEOUT
 }
 
-/// Submits an asynchronous leader-region drain.
+/// Submits an asynchronous datanode drain.
 /// Rejects requests for a datanode already being drained.
 #[axum_macros::debug_handler]
 pub(crate) async fn drain(

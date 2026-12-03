@@ -29,6 +29,7 @@ mod opentsdb;
 mod otlp;
 pub mod prom_store;
 mod promql;
+mod promql_rollup_cache;
 mod region_query;
 mod schema_selection;
 
@@ -47,6 +48,7 @@ use auth::{
 use catalog::CatalogManagerRef;
 use catalog::process_manager::{
     ProcessManagerRef, QueryStatement as CatalogQueryStatement, SlowQueryRecorder, SlowQueryTimer,
+    Ticket,
 };
 use client::OutputData;
 use common_base::Plugins;
@@ -59,12 +61,11 @@ use common_meta::cache_invalidator::CacheInvalidatorRef;
 use common_meta::key::TableMetadataManagerRef;
 use common_meta::node_manager::NodeManagerRef;
 use common_meta::procedure_executor::ProcedureExecutorRef;
-use common_query::Output;
-use common_recordbatch::RecordBatchStreamWrapper;
+use common_query::{Output, OutputMeta};
 use common_recordbatch::error::StreamTimeoutSnafu;
+use common_recordbatch::{RecordBatchStreamWrapper, SendableRecordBatchStream};
 use common_telemetry::logging::SlowQueryOptions;
 use common_telemetry::{debug, error, tracing};
-use common_time::timestamp::TimeUnit;
 use datafusion::dataframe::DataFrame;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion_expr::LogicalPlan;
@@ -76,6 +77,7 @@ use operator::statement::{StatementExecutor, StatementExecutorRef};
 use partition::manager::PartitionRuleManagerRef;
 use pipeline::pipeline_operator::PipelineOperator;
 use prometheus::HistogramTimer;
+// The absolute path names the `promql` crate, not this module's `promql` submodule.
 use promql_parser::label::{METRIC_NAME, MatchOp, Matcher};
 use promql_parser::util::{ExprVisitor, walk_expr};
 use query::QueryEngineRef;
@@ -84,7 +86,7 @@ use query::parser::{PromQuery, QueryStatement};
 use query::query_engine::DescribeResult;
 use query::query_engine::options::{QueryOptions, validate_catalog_and_schema};
 use servers::batcher::logical_table::LogicalTablePendingRowsBatcher;
-use servers::error::{self as server_error, AuthSnafu, ExecuteQuerySnafu, UnexpectedResultSnafu};
+use servers::error::{self as server_error, AuthSnafu, ExecuteQuerySnafu};
 use servers::interceptor::{
     PromQueryInterceptor, PromQueryInterceptorRef, SqlQueryInterceptor, SqlQueryInterceptorRef,
 };
@@ -116,6 +118,7 @@ use crate::error::{
     ExternalSnafu, InvalidSqlSnafu, ParseSqlSnafu, PermissionSnafu, PlanStatementSnafu, Result,
     SqlExecInterceptedSnafu, StatementTimeoutSnafu, TableOperationSnafu,
 };
+use crate::promql_query_cache::PromqlRollupCache;
 use crate::service_config::InfluxdbMergeMode;
 use crate::stream_wrapper::CancellableStreamWrapper;
 
@@ -151,14 +154,18 @@ pub struct Instance {
     process_manager: ProcessManagerRef,
     slow_query_options: SlowQueryOptions,
     influxdb_default_merge_mode: InfluxdbMergeMode,
-    /// Time index unit for physical metric tables created by auto table creation
-    /// through the frontend instance (e.g., batched logical-table flushes).
-    auto_create_physical_table_timestamp_unit: TimeUnit,
     trace_ingest_chunk_size: usize,
     trace_aux_cache: otlp::TraceAuxCache,
     trace_aux_limiter: Option<RequestLimiter>,
     otlp_resource_info: bool,
     suspend: Arc<AtomicBool>,
+    /// The frontend-local rollup cache of PromQL range queries, when one is
+    /// installed.
+    ///
+    /// Disabled by default. [`crate::frontend::FrontendOptions::promql_rollup_cache`]
+    /// installs it; a request that misses fills it itself, so nothing else has to run
+    /// for it to serve.
+    promql_rollup_cache: Option<Arc<PromqlRollupCache>>,
 }
 
 impl Instance {
@@ -237,6 +244,22 @@ impl Instance {
         self.statement_executor.procedure_executor()
     }
 
+    /// The rollup cache a range query may be served from, when one is installed.
+    pub fn promql_rollup_cache(&self) -> Option<&Arc<PromqlRollupCache>> {
+        self.promql_rollup_cache.as_ref()
+    }
+
+    /// Empties this frontend's local rollup cache.
+    ///
+    /// The cache is process-local. This does not affect other frontends, source
+    /// data, or in-flight queries; those either finish with their own plan or
+    /// refill the cache on their next read.
+    pub fn clear_promql_rollup_cache(&self) {
+        if let Some(cache) = self.promql_rollup_cache.as_ref() {
+            cache.clear();
+        }
+    }
+
     pub fn suspend_state(&self) -> Arc<AtomicBool> {
         self.suspend.clone()
     }
@@ -289,24 +312,38 @@ fn validate_analyze_stream_statement(stmt: &mut Statement) -> Result<()> {
 }
 
 impl Instance {
-    fn statement_slow_query_timer(
+    fn slow_query_timer(
         &self,
-        stmt: &Statement,
-        stmt_text: &str,
-        schema_name: String,
+        statement: impl FnOnce() -> CatalogQueryStatement,
+        query_ctx: &QueryContextRef,
     ) -> Option<SlowQueryTimer> {
-        if !should_track_statement_process(stmt) || !self.slow_query_options.enable {
-            return None;
-        }
+        self.slow_query_options.enable.then(|| {
+            SlowQueryTimer::new(
+                statement(),
+                query_ctx.current_schema(),
+                self.slow_query_options.threshold,
+                self.slow_query_options.sample_ratio,
+                self.slow_query_options.record_type,
+                self.slow_query_recorder.clone(),
+            )
+        })
+    }
 
-        Some(SlowQueryTimer::new(
-            CatalogQueryStatement::Text(stmt_text.to_string()),
-            schema_name,
-            self.slow_query_options.threshold,
-            self.slow_query_options.sample_ratio,
-            self.slow_query_options.record_type,
-            self.slow_query_recorder.clone(),
-        ))
+    fn register_query(
+        &self,
+        query_ctx: &QueryContextRef,
+        schemas: Vec<String>,
+        query: String,
+        slow_query_timer: Option<SlowQueryTimer>,
+    ) -> Ticket {
+        self.process_manager.register_query(
+            query_ctx.current_catalog().to_string(),
+            schemas,
+            query,
+            query_ctx.conn_info().to_string(),
+            Some(query_ctx.process_id()),
+            slow_query_timer,
+        )
     }
 
     /// Registers the statement in the process list if `stmt_for_log`, which
@@ -337,76 +374,28 @@ impl Instance {
         let query_interceptor = self.plugins.get::<SqlQueryInterceptorRef<Error>>();
         let query_interceptor = query_interceptor.as_ref();
 
+        let timeout = derive_timeout(stmt.is_readonly(), &query_ctx);
         if let Some(stmt_text) = stmt_for_log.tracked_text() {
-            let catalog_name = query_ctx.current_catalog().to_string();
-            let schema_name = query_ctx.current_schema();
-            let slow_query_timer =
-                self.statement_slow_query_timer(&stmt, stmt_text, schema_name.clone());
+            let slow_query_timer = self.slow_query_timer(
+                || CatalogQueryStatement::Text(stmt_text.to_string()),
+                &query_ctx,
+            );
             let timeout_recorder = is_explain_analyze_verbose(&stmt)
                 .then(|| slow_query_timer.as_ref().map(SlowQueryTimer::recorder))
                 .flatten();
-
-            let ticket = self.process_manager.register_query(
-                catalog_name,
-                vec![schema_name],
+            let ticket = self.register_query(
+                &query_ctx,
+                vec![query_ctx.current_schema()],
                 stmt_text.to_string(),
-                query_ctx.conn_info().to_string(),
-                Some(query_ctx.process_id()),
                 slow_query_timer,
             );
 
-            let query_fut = self.exec_statement_with_timeout(
-                stmt,
-                query_ctx.clone(),
-                query_interceptor,
-                timeout_recorder,
-            );
-
-            let result = CancellableFuture::new(query_fut, ticket.cancellation_handle.clone())
-                .await
-                .map_err(|_| error::CancelledSnafu.build())?;
-            result.map(|output| {
-                let Output { meta, data } = output;
-                let data = match data {
-                    OutputData::Stream(stream) => {
-                        OutputData::Stream(Box::pin(CancellableStreamWrapper::new(stream, ticket)))
-                    }
-                    other => other,
-                };
-                Output { data, meta }
-            })
+            let exec = Box::pin(self.exec_statement(stmt, query_ctx, query_interceptor));
+            let query_fut = exec_with_timeout(timeout, exec, timeout_recorder);
+            exec_tracked(ticket, query_fut, CancellableStreamWrapper::new).await
         } else {
-            self.exec_statement_with_timeout(stmt, query_ctx, query_interceptor, None)
-                .await
-        }
-    }
-
-    async fn exec_statement_with_timeout(
-        &self,
-        stmt: Statement,
-        query_ctx: QueryContextRef,
-        query_interceptor: Option<&SqlQueryInterceptorRef<Error>>,
-        timeout_recorder: Option<SlowQueryRecorder>,
-    ) -> Result<Output> {
-        let timeout = derive_timeout(&stmt, &query_ctx);
-        match timeout {
-            Some(timeout) => {
-                let start = tokio::time::Instant::now();
-                let output = tokio::time::timeout(
-                    timeout,
-                    self.exec_statement(stmt, query_ctx, query_interceptor),
-                )
-                .await
-                .map_err(|_| StatementTimeoutSnafu.build())??;
-                let output = map_query_output(output)?;
-                // compute remaining timeout
-                let remaining_timeout = timeout.checked_sub(start.elapsed()).unwrap_or_default();
-                attach_timeout(output, remaining_timeout, timeout_recorder)
-            }
-            None => self
-                .exec_statement(stmt, query_ctx, query_interceptor)
-                .await
-                .and_then(map_query_output),
+            let exec = Box::pin(self.exec_statement(stmt, query_ctx, query_interceptor));
+            exec_with_timeout(timeout, exec, None).await
         }
     }
 
@@ -538,29 +527,55 @@ impl Instance {
 
 /// If the relevant variables are set, the timeout is enforced for all PostgreSQL statements.
 /// For MySQL, it applies only to read-only statements.
-fn derive_timeout(stmt: &Statement, query_ctx: &QueryContextRef) -> Option<Duration> {
+fn derive_timeout(readonly: bool, query_ctx: &QueryContextRef) -> Option<Duration> {
     let query_timeout = query_ctx.query_timeout()?;
     if query_timeout.is_zero() {
         return None;
     }
     match query_ctx.channel() {
-        Channel::Mysql if stmt.is_readonly() => Some(query_timeout),
+        Channel::Mysql if readonly => Some(query_timeout),
         Channel::Postgres => Some(query_timeout),
         _ => None,
     }
 }
 
-/// Derives timeout for plan execution.
-fn derive_timeout_for_plan(plan: &LogicalPlan, query_ctx: &QueryContextRef) -> Option<Duration> {
-    let query_timeout = query_ctx.query_timeout()?;
-    if query_timeout.is_zero() {
-        return None;
-    }
-    match query_ctx.channel() {
-        Channel::Mysql if is_readonly_plan(plan) => Some(query_timeout),
-        Channel::Postgres => Some(query_timeout),
-        _ => None,
-    }
+/// Runs `exec` within `timeout`, which also bounds reading a stream output.
+///
+/// `exec` is boxed because an async fn keeps its future argument and the awaited copy
+/// side by side, and the statement futures are large enough to overflow the stack in
+/// debug builds.
+async fn exec_with_timeout(
+    timeout: Option<Duration>,
+    exec: Pin<Box<impl Future<Output = Result<Output>>>>,
+    timeout_recorder: Option<SlowQueryRecorder>,
+) -> Result<Output> {
+    let Some(timeout) = timeout else {
+        return exec.await.and_then(map_query_output);
+    };
+    let start = tokio::time::Instant::now();
+    let output = tokio::time::timeout(timeout, exec)
+        .await
+        .map_err(|_| StatementTimeoutSnafu.build())??;
+    let output = map_query_output(output)?;
+    let remaining_timeout = timeout.checked_sub(start.elapsed()).unwrap_or_default();
+    attach_timeout(output, remaining_timeout, timeout_recorder)
+}
+
+/// Runs a query registered under `ticket` so that killing it cancels the run. A
+/// stream output takes the ticket, keeping the query listed until the stream is dropped.
+async fn exec_tracked(
+    ticket: Ticket,
+    query: impl Future<Output = Result<Output>>,
+    wrap_stream: fn(SendableRecordBatchStream, Ticket) -> CancellableStreamWrapper,
+) -> Result<Output> {
+    let Output { meta, data } = CancellableFuture::new(query, ticket.cancellation_handle.clone())
+        .await
+        .map_err(|_| error::CancelledSnafu.build())??;
+    let data = match data {
+        OutputData::Stream(stream) => OutputData::Stream(Box::pin(wrap_stream(stream, ticket))),
+        other => other,
+    };
+    Ok(Output { data, meta })
 }
 
 fn record_explain_analyze_timeout(
@@ -814,32 +829,33 @@ impl Instance {
 
         let query_ctx = self.check_sql_permission(&stmt, &query_ctx).await?;
         check_permission(self.plugins.clone(), &stmt, &query_ctx)?;
-        let catalog_name = query_ctx.current_catalog().to_string();
-        let schema_name = query_ctx.current_schema();
         let stmt_text = stmt.to_string();
-        let slow_query_timer =
-            self.statement_slow_query_timer(&stmt, &stmt_text, schema_name.clone());
-        let ticket = self.process_manager.register_query(
-            catalog_name,
-            vec![schema_name],
+        let slow_query_timer = should_track_statement_process(&stmt)
+            .then(|| {
+                self.slow_query_timer(
+                    || CatalogQueryStatement::Text(stmt_text.clone()),
+                    &query_ctx,
+                )
+            })
+            .flatten();
+        let ticket = self.register_query(
+            &query_ctx,
+            vec![query_ctx.current_schema()],
             stmt_text,
-            query_ctx.conn_info().to_string(),
-            Some(query_ctx.process_id()),
             slow_query_timer,
         );
-        let query_fut =
-            self.exec_statement_with_timeout(stmt, query_ctx.clone(), query_interceptor, None);
-        let output = CancellableFuture::new(query_fut, ticket.cancellation_handle.clone())
-            .await
-            .map_err(|_| error::CancelledSnafu.build())??;
-        let Output { meta, data } = output;
-        let data = match data {
-            OutputData::Stream(stream) => OutputData::Stream(Box::pin(
-                CancellableStreamWrapper::new_cancel_on_drop(stream, ticket),
-            )),
-            other => other,
-        };
-        query_interceptor.post_execute(Output { data, meta }, query_ctx)
+        let query_fut = exec_with_timeout(
+            derive_timeout(stmt.is_readonly(), &query_ctx),
+            Box::pin(self.exec_statement(stmt, query_ctx.clone(), query_interceptor)),
+            None,
+        );
+        let output = exec_tracked(
+            ticket,
+            query_fut,
+            CancellableStreamWrapper::new_cancel_on_drop,
+        )
+        .await?;
+        query_interceptor.post_execute(output, query_ctx)
     }
 
     async fn batch_create_logical_tables(
@@ -1007,30 +1023,6 @@ impl Instance {
             .context(ExecLogicalPlanSnafu)
     }
 
-    async fn exec_plan_with_timeout(
-        &self,
-        plan: LogicalPlan,
-        query_ctx: QueryContextRef,
-        timeout_recorder: Option<SlowQueryRecorder>,
-    ) -> Result<Output> {
-        let timeout = derive_timeout_for_plan(&plan, &query_ctx);
-        match timeout {
-            Some(timeout) => {
-                let start = tokio::time::Instant::now();
-                let output = tokio::time::timeout(timeout, self.exec_plan(plan, query_ctx))
-                    .await
-                    .map_err(|_| StatementTimeoutSnafu.build())??;
-                let output = map_query_output(output)?;
-                let remaining_timeout = timeout.checked_sub(start.elapsed()).unwrap_or_default();
-                attach_timeout(output, remaining_timeout, timeout_recorder)
-            }
-            None => self
-                .exec_plan(plan, query_ctx)
-                .await
-                .and_then(map_query_output),
-        }
-    }
-
     async fn do_exec_plan_inner(
         &self,
         plan: LogicalPlan,
@@ -1074,52 +1066,28 @@ impl Instance {
             .map(|s| s.to_string())
             .unwrap_or_else(|| plan.display_indent().to_string());
 
+        let timeout = derive_timeout(is_readonly_plan(&plan), &query_ctx);
         let result = if should_track_plan_process(stmt.as_ref(), &plan) {
-            let catalog_name = query_ctx.current_catalog().to_string();
-            let schema_name = query_ctx.current_schema();
-            let slow_query_timer = self.slow_query_options.enable.then(|| {
-                SlowQueryTimer::new(
-                    CatalogQueryStatement::Text(query.clone()),
-                    schema_name.clone(),
-                    self.slow_query_options.threshold,
-                    self.slow_query_options.sample_ratio,
-                    self.slow_query_options.record_type,
-                    self.slow_query_recorder.clone(),
-                )
-            });
-
+            let slow_query_timer =
+                self.slow_query_timer(|| CatalogQueryStatement::Text(query.clone()), &query_ctx);
             let timeout_recorder = stmt
                 .as_ref()
                 .is_some_and(is_explain_analyze_verbose)
                 .then(|| slow_query_timer.as_ref().map(SlowQueryTimer::recorder))
                 .flatten();
-            let ticket = self.process_manager.register_query(
-                catalog_name,
-                vec![schema_name],
+            let ticket = self.register_query(
+                &query_ctx,
+                vec![query_ctx.current_schema()],
                 query,
-                query_ctx.conn_info().to_string(),
-                Some(query_ctx.process_id()),
                 slow_query_timer,
             );
 
-            let query_fut = self.exec_plan_with_timeout(plan, query_ctx.clone(), timeout_recorder);
-
-            let result = CancellableFuture::new(query_fut, ticket.cancellation_handle.clone())
-                .await
-                .map_err(|_| error::CancelledSnafu.build())?;
-            result.map(|output| {
-                let Output { meta, data } = output;
-                let data = match data {
-                    OutputData::Stream(stream) => {
-                        OutputData::Stream(Box::pin(CancellableStreamWrapper::new(stream, ticket)))
-                    }
-                    other => other,
-                };
-                Output { data, meta }
-            })
+            let exec = Box::pin(self.exec_plan(plan, query_ctx.clone()));
+            let query_fut = exec_with_timeout(timeout, exec, timeout_recorder);
+            exec_tracked(ticket, query_fut, CancellableStreamWrapper::new).await
         } else {
-            self.exec_plan_with_timeout(plan, query_ctx.clone(), None)
-                .await
+            let exec = Box::pin(self.exec_plan(plan, query_ctx.clone()));
+            exec_with_timeout(timeout, exec, None).await
         };
 
         result.and_then(|output| query_interceptor.post_execute(output, query_ctx))
@@ -1190,6 +1158,10 @@ impl Instance {
                 }
                 Statement::ShowProcesslist(show) => {
                     query::sql::show_processlist_dataframe(show, engine, catalog_manager, ctx).await
+                }
+                #[cfg(feature = "enterprise")]
+                Statement::ShowTriggers(show) => {
+                    query::sql::show_triggers_dataframe(show, engine, catalog_manager, ctx).await
                 }
                 _ => return None,
             };
@@ -2008,9 +1980,10 @@ impl PrometheusHandler for Instance {
         let requires_output_ordering = query.requires_output_ordering();
         let (query, stmt) = query.into_parts();
 
-        let QueryStatement::Promql(eval_stmt, _) = &stmt else {
+        let QueryStatement::Promql(eval_stmt, alias) = &stmt else {
             unreachable!("query is parsed from promql");
         };
+        let cached_alias = alias.clone();
 
         let plan = self
             .statement_executor
@@ -2027,48 +2000,56 @@ impl PrometheusHandler for Instance {
 
         interceptor.pre_execute(&query, &eval_stmt.expr, Some(&plan), query_ctx.clone())?;
 
-        // Take the EvalStmt from the original QueryStatement and use it to create the CatalogQueryStatement.
-        let query_statement = if let QueryStatement::Promql(eval_stmt, alias) = stmt {
-            CatalogQueryStatement::Promql(eval_stmt, alias)
-        } else {
-            // It should not happen since the query is already parsed successfully.
-            return UnexpectedResultSnafu {
-                reason: "The query should always be promql.".to_string(),
-            }
-            .fail();
-        };
+        // Take the EvalStmt from the original QueryStatement and use it to create the
+        // CatalogQueryStatement. It is copied rather than moved, because the statement
+        // passed the `let else` above and the range path may still read it below.
+        let query_statement = CatalogQueryStatement::Promql(eval_stmt.clone(), alias.clone());
         let raw_query = query_statement.to_string();
 
-        let slow_query_timer = self.slow_query_options.enable.then(|| {
-            SlowQueryTimer::new(
-                query_statement,
-                query_ctx.current_schema(),
-                self.slow_query_options.threshold,
-                self.slow_query_options.sample_ratio,
-                self.slow_query_options.record_type,
-                self.slow_query_recorder.clone(),
-            )
-        });
-
-        let ticket = self.process_manager.register_query(
-            query_ctx.current_catalog().to_string(),
+        let slow_query_timer = self.slow_query_timer(|| query_statement, &query_ctx);
+        let ticket = self.register_query(
+            &query_ctx,
             vec![query_ctx.current_schema()],
             raw_query,
-            query_ctx.conn_info().to_string(),
-            Some(query_ctx.process_id()),
             slow_query_timer,
         );
 
-        let query_fut = self.statement_executor.exec_plan(plan, query_ctx.clone());
+        // A range query over a whole evaluation grid is the one shape the rollup cache
+        // serves. It is consulted after authorization, after `pre_execute`, and under the
+        // same process-list ticket, so a cached answer passes exactly the checks an
+        // executed one does; anything the cache declines keeps the original plan below.
+        let cached = self
+            .cached_range_output(
+                &query,
+                eval_stmt,
+                cached_alias,
+                requires_output_ordering,
+                &plan,
+                &query_ctx,
+                ticket.cancellation_handle.clone(),
+            )
+            .await?;
 
-        let output = CancellableFuture::new(query_fut, ticket.cancellation_handle.clone())
-            .await
-            .map_err(|_| servers::error::CancelledSnafu.build())?
-            .map_err(BoxedError::new)
-            .context(ExecuteQuerySnafu)?;
-        let output = map_query_output(output)
-            .map_err(BoxedError::new)
-            .context(ExecuteQuerySnafu)?;
+        let output = match cached {
+            Some(rows) => Output {
+                data: OutputData::RecordBatches(rows),
+                // Every row was read into memory above, so the merged answer carries no
+                // stretches of one plan to point at.
+                meta: OutputMeta::default(),
+            },
+            None => {
+                let query_fut = self.statement_executor.exec_plan(plan, query_ctx.clone());
+
+                let output = CancellableFuture::new(query_fut, ticket.cancellation_handle.clone())
+                    .await
+                    .map_err(|_| servers::error::CancelledSnafu.build())?
+                    .map_err(BoxedError::new)
+                    .context(ExecuteQuerySnafu)?;
+                map_query_output(output)
+                    .map_err(BoxedError::new)
+                    .context(ExecuteQuerySnafu)?
+            }
+        };
         let Output { meta, data } = output;
         let data = match data {
             OutputData::Stream(stream) => {
@@ -2555,6 +2536,7 @@ mod tests {
     };
     use catalog::process_manager::{ProcessManager, QueryStatement, SlowQueryTimer};
     use common_base::Plugins;
+    use common_base::cancellation::CancellationHandle;
     use common_catalog::consts::DEFAULT_PRIVATE_SCHEMA_NAME;
     use common_error::ext::{BoxedError, ErrorExt, PlainError};
     use common_error::status_code::StatusCode;
@@ -2571,7 +2553,7 @@ mod tests {
     use common_query::prelude::greptime_value;
     use common_query::{Output, OutputMeta};
     use common_recordbatch::{
-        OrderOption, RecordBatch, RecordBatchStream, SendableRecordBatchStream,
+        OrderOption, RecordBatch, RecordBatchStream, RecordBatches, SendableRecordBatchStream,
     };
     use common_telemetry::logging::SlowQueriesRecordType;
     use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -2585,6 +2567,7 @@ mod tests {
         VectorRef,
     };
     use log_query::LogQuery;
+    use promql_parser::parser::EvalStmt;
     use prost::Message;
     use query::query_engine::options::QueryOptions;
     use servers::query_handler::{
@@ -2601,7 +2584,7 @@ mod tests {
     use store_api::storage::ScanRequest;
     use strfmt::Format;
     use table::metadata::{
-        FilterPushDownType, TableInfo, TableInfoBuilder, TableMetaBuilder, TableType,
+        FilterPushDownType, TableId, TableInfo, TableInfoBuilder, TableMetaBuilder, TableType,
     };
     use table::table_name::TableName;
     use table::test_util::{EmptyTable, MemTable};
@@ -2612,6 +2595,9 @@ mod tests {
     use crate::frontend::FrontendOptions;
     use crate::instance::builder::FrontendBuilder;
     use crate::instance::*;
+
+    /// The id the `cpu` metric table of [`metric_instance`] is registered under.
+    const CPU_TABLE_ID: TableId = 1024;
 
     fn parse_test_sql(sql: &str) -> Vec<Statement> {
         parse_stmt(sql, &GreptimeDbDialect {}).unwrap()
@@ -3460,6 +3446,504 @@ mod tests {
         Ok(EmptyTable::from_table_info(&table_info))
     }
 
+    /// A metric table of one series whose rows are exactly `rows`.
+    ///
+    /// A PromQL range query reads a table through its time index and its value
+    /// columns, which a table's metadata names, so the fixture states both: the
+    /// `ts` column is the time index and `cpu` is the single value column. Every
+    /// scan sees the same rows, which is what makes a cached answer and an executed
+    /// one comparable.
+    fn test_metric_table_with_rows(rows: Vec<(i64, f64)>) -> TableRef {
+        let schema = Arc::new(GtSchema::new(vec![
+            ColumnSchema::new(
+                "ts",
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            )
+            .with_time_index(true),
+            ColumnSchema::new("cpu", ConcreteDataType::float64_datatype(), false),
+        ]));
+        let (timestamps, values): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+        let recordbatch = RecordBatch::new(
+            schema.clone(),
+            vec![
+                Arc::new(TimestampMillisecondVector::from_vec(timestamps)) as VectorRef,
+                Arc::new(Float64Vector::from_vec(values)) as VectorRef,
+            ],
+        )
+        .unwrap();
+        let table_meta = TableMetaBuilder::empty()
+            .schema(schema)
+            // No tag columns: the fixture is one series.
+            .primary_key_indices(vec![])
+            .value_indices(vec![1])
+            .next_column_id(1024)
+            .build()
+            .unwrap();
+        let table_info = TableInfoBuilder::new("cpu", table_meta)
+            .table_id(1024)
+            .catalog_name("greptime")
+            .schema_name("public")
+            .build()
+            .unwrap();
+        Arc::new(Table::new(
+            Arc::new(table_info),
+            FilterPushDownType::Unsupported,
+            Arc::new(StaticRowsDataSource { recordbatch }),
+        ))
+    }
+
+    /// A data source that answers every scan with the same rows.
+    struct StaticRowsDataSource {
+        recordbatch: RecordBatch,
+    }
+
+    impl StaticRowsDataSource {
+        /// The fixture has no storage error of its own, so a failure to lay its one
+        /// batch out is reported as the test bug it is.
+        fn boxed(error: impl std::fmt::Display) -> BoxedError {
+            BoxedError::new(PlainError::new(error.to_string(), StatusCode::Unexpected))
+        }
+    }
+
+    impl DataSource for StaticRowsDataSource {
+        fn get_stream(
+            &self,
+            request: ScanRequest,
+        ) -> std::result::Result<SendableRecordBatchStream, BoxedError> {
+            let projected = match request.projection.as_deref() {
+                Some(indices) => self
+                    .recordbatch
+                    .df_record_batch()
+                    .project(indices)
+                    .map_err(Self::boxed)?,
+                None => self.recordbatch.df_record_batch().clone(),
+            };
+            let schema = Arc::new(GtSchema::try_from(projected.schema()).map_err(Self::boxed)?);
+            let recordbatch = RecordBatch::from_df_record_batch(schema.clone(), projected);
+            Ok(RecordBatches::try_new(schema, vec![recordbatch])
+                .map_err(Self::boxed)?
+                .as_stream())
+        }
+    }
+
+    /// Runs one PromQL request and returns the rows it answered with, in order.
+    async fn promql_rows(
+        instance: &Instance,
+        query: &PromQuery,
+        ctx: QueryContextRef,
+    ) -> TestResult<RecordBatches> {
+        let output = PrometheusHandler::do_query(instance, query, ctx)
+            .await
+            .with_context(|_| ExecutePromqlSnafu {
+                query: query.query.clone(),
+            })
+            .with_context(|_| ExecuteSqlSnafu {
+                sql: query.query.clone(),
+            })?;
+        match output.data {
+            OutputData::RecordBatches(rows) => Ok(rows),
+            OutputData::Stream(stream) => RecordBatches::try_collect(stream)
+                .await
+                .context(CollectRecordbatchSnafu)
+                .with_context(|_| ExecuteSqlSnafu {
+                    sql: query.query.clone(),
+                }),
+            OutputData::AffectedRows(_) => unreachable!("a PromQL query returns rows"),
+        }
+    }
+
+    /// The rows of a result, in order, as one printed table.
+    ///
+    /// The spans of a chunked request read into several batches while a request that
+    /// executed its whole plan reads into one, so comparing batch by batch would
+    /// compare layouts rather than rows; one table prints the rows either way.
+    fn printed(rows: &RecordBatches) -> String {
+        rows.pretty_print().unwrap()
+    }
+
+    /// How many rows a result holds.
+    ///
+    /// A test that compares two answers states with it that the answer they agree on is
+    /// not empty, which two empty answers would satisfy vacuously.
+    fn row_count(rows: &RecordBatches) -> usize {
+        rows.iter().map(|batch| batch.num_rows()).sum()
+    }
+
+    /// A range cache configured with a five-minute chunk target, with no tail, so a
+    /// request over whole chunks is cacheable in a test that runs at wall-clock time.
+    ///
+    /// The target is below the twenty-step floor of a one-minute query, so the chunk
+    /// these tests plan with is twenty minutes wide, not five.
+    fn test_promql_rollup_cache() -> Arc<crate::promql_query_cache::PromqlRollupCache> {
+        let config = crate::promql_query_cache::PromqlRollupCacheConfig::new(
+            1 << 20,
+            Duration::ZERO,
+            Duration::from_secs(300),
+            Duration::from_secs(3_600),
+        )
+        .unwrap();
+        Arc::new(crate::promql_query_cache::PromqlRollupCache::new(config))
+    }
+
+    /// One-minute steps from 10:00, with a gap between minutes 12 and 19: a
+    /// lookback of one minute leaves the points inside the gap without a sample.
+    fn metric_rows() -> Vec<(i64, f64)> {
+        const HEAD_MS: i64 = 36_000_000;
+        (0..60i64)
+            .filter(|minute| !(13..19).contains(minute))
+            .map(|minute| (HEAD_MS + minute * 60_000, minute as f64))
+            .collect()
+    }
+
+    /// The range query `expr` asks for: 10:00 to 10:59, one-minute steps, a
+    /// one-minute lookback.
+    fn metric_range_query(expr: &str) -> PromQuery {
+        PromQuery {
+            query: expr.to_string(),
+            start: "36000".to_string(),
+            end: "39540".to_string(),
+            step: "60".to_string(),
+            lookback: "60".to_string(),
+            alias: None,
+        }
+    }
+
+    /// An instance over [`test_metric_table_with_rows`], with `cache` installed
+    /// when one is given.
+    async fn metric_instance(
+        promql_rollup_cache: Option<Arc<crate::promql_query_cache::PromqlRollupCache>>,
+    ) -> TestResult<Instance> {
+        let catalog_manager = catalog::memory::MemoryCatalogManager::new_with_table(
+            test_metric_table_with_rows(metric_rows()),
+        );
+        test_instance_with_catalog_manager_and_cache(
+            catalog_manager,
+            test_table(1025, "target")?,
+            Plugins::default(),
+            None,
+            Arc::new(NoopProcedureExecutor),
+            promql_rollup_cache,
+        )
+        .await
+    }
+
+    #[test]
+    fn range_query_identity_uses_source_from_the_statement_across_sliding_windows() {
+        let mut query = metric_range_query("sum(rate(cpu[5m]))");
+        let stmt = EvalStmt {
+            expr: promql_parser::parser::parse(&query.query).unwrap(),
+            start: std::time::UNIX_EPOCH + Duration::from_secs(36_000),
+            end: std::time::UNIX_EPOCH + Duration::from_secs(37_740),
+            interval: Duration::from_secs(60),
+            lookback_delta: Duration::from_secs(60),
+        };
+        let context = test_query_ctx(1);
+        let plan = LogicalPlanBuilder::empty(false).build().unwrap();
+        let first =
+            Instance::range_query_identity(&query, &stmt, None, &plan, &context, CPU_TABLE_ID)
+                .expect("the expression names one admitted table");
+        assert_eq!(first.source_table, "cpu");
+        assert_eq!(first.table_id, CPU_TABLE_ID);
+
+        query.start = "36300".to_string();
+        query.end = "38040".to_string();
+        let mut sliding = stmt.clone();
+        sliding.start += Duration::from_secs(300);
+        sliding.end += Duration::from_secs(300);
+        let second =
+            Instance::range_query_identity(&query, &sliding, None, &plan, &context, CPU_TABLE_ID)
+                .expect("the sliding expression names the same table");
+        assert_eq!(first, second);
+        assert_eq!(second.source_table, "cpu");
+
+        // The statement expression, not the original query text, is authoritative.
+        sliding.expr = promql_parser::parser::parse("sum(rate(memory[5m]))").unwrap();
+        let other =
+            Instance::range_query_identity(&query, &sliding, None, &plan, &context, CPU_TABLE_ID)
+                .expect("the statement names a table");
+        assert_eq!(other.source_table, "memory");
+        assert_ne!(first, other);
+    }
+
+    #[test]
+    fn range_query_identity_bypasses_when_the_source_is_unknown() {
+        let context = test_query_ctx(1);
+        let plan = LogicalPlanBuilder::empty(false).build().unwrap();
+        for text in ["cpu + memory", "avg(cpu)", "{host=\"a\"}"] {
+            let query = metric_range_query(text);
+            let stmt = EvalStmt {
+                expr: promql_parser::parser::parse(text).unwrap(),
+                start: std::time::UNIX_EPOCH,
+                end: std::time::UNIX_EPOCH + Duration::from_secs(300),
+                interval: Duration::from_secs(60),
+                lookback_delta: Duration::from_secs(60),
+            };
+            assert!(
+                Instance::range_query_identity(&query, &stmt, None, &plan, &context, CPU_TABLE_ID)
+                    .is_none(),
+                "{text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn promql_rollup_cache_is_disabled_by_default() -> TestResult<()> {
+        let instance = metric_instance(None).await?;
+
+        assert!(instance.promql_rollup_cache().is_none());
+
+        Ok(())
+    }
+
+    /// Runs the cached range path of `instance` the way a Prometheus range request
+    /// reaches it: the statement is planned exactly as the original path plans it, and
+    /// that plan is what the cache is consulted with.
+    ///
+    /// Answers the rows the cache served, or `None` when it declined and the original
+    /// plan has to run. The ordering flag is the one the HTTP and gRPC Prometheus
+    /// handlers mark: a request that demands execution order keeps its own plan.
+    async fn run_cached_range(
+        instance: &Instance,
+        query: &PromQuery,
+        ctx: QueryContextRef,
+        requires_output_ordering: bool,
+    ) -> TestResult<Option<RecordBatches>> {
+        let parsed = ParsedPromQuery::parse(query.clone(), &ctx)
+            .expect("the test query is a parsable PromQL statement");
+        let (query, statement) = parsed.into_parts();
+        let query::parser::QueryStatement::Promql(eval_stmt, alias) = &statement else {
+            unreachable!("a PromQL query parses into a PromQL statement");
+        };
+        let plan = instance
+            .statement_executor()
+            .plan(statement.clone(), ctx.clone())
+            .await
+            .expect("the test statement plans");
+        instance
+            .cached_range_output(
+                &query,
+                eval_stmt,
+                alias.clone(),
+                requires_output_ordering,
+                &plan,
+                &ctx,
+                Arc::new(CancellationHandle::default()),
+            )
+            .await
+            .context(ExecutePromqlSnafu {
+                query: query.query.clone(),
+            })
+            .with_context(|_| ExecuteSqlSnafu {
+                sql: query.query.clone(),
+            })
+    }
+
+    /// [`run_cached_range`] on a request the cache must serve.
+    async fn cached_rows(instance: &Instance, query: &PromQuery) -> TestResult<RecordBatches> {
+        Ok(run_cached_range(instance, query, test_query_ctx(1), false)
+            .await?
+            .expect("the cache served the request"))
+    }
+
+    #[tokio::test]
+    async fn a_range_query_fills_the_cache_and_the_next_one_is_served() -> TestResult<()> {
+        let cached = metric_instance(Some(test_promql_rollup_cache())).await?;
+        let cache = cached.promql_rollup_cache().unwrap().clone();
+        let plain = metric_instance(None).await?;
+        // A `rate` rather than a bare selector, which bypasses the cache before it is
+        // ever consulted.
+        let query = metric_range_query("rate(cpu[5m])");
+
+        let cold = cached_rows(&cached, &query).await?;
+        assert_eq!(
+            3,
+            cache.entry_count(),
+            "sixty one-minute points are three twenty-step chunks"
+        );
+        assert_eq!(0, cache.hit_count(), "the first request filled every chunk");
+        let warm = cached_rows(&cached, &query).await?;
+        let uncached = promql_rows(&plain, &query, test_query_ctx(3)).await?;
+
+        // The gap is in the answer: the points inside it have no pair of samples the
+        // `rate` can fold, so the range query holds fewer rows than the sixty grid
+        // points it evaluates, and more than none.
+        let rows = row_count(&cold);
+        assert!(
+            rows > 0 && rows < 60,
+            "the gap leaves points unanswered: {rows}"
+        );
+        assert_eq!(printed(&uncached), printed(&cold));
+        assert_eq!(printed(&uncached), printed(&warm));
+        assert_eq!(3, cache.hit_count(), "the warm request served every chunk");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn every_bypass_reason_keeps_the_original_plan() -> TestResult<()> {
+        let cached = metric_instance(Some(test_promql_rollup_cache())).await?;
+        let cache = cached.promql_rollup_cache().unwrap().clone();
+        let plain = metric_instance(None).await?;
+        let cacheable = metric_range_query("rate(cpu[5m])");
+
+        // One row per reason a range request keeps its own plan. `nocache` is the client's
+        // request and the rest are what the request carries, so each row states the flag
+        // and the context it needs and nothing else.
+        let nocache = QueryContextBuilder::default()
+            .set_extension(
+                session::hints::PROMQL_ROLLUP_CACHE_NOCACHE.to_string(),
+                "true".to_string(),
+            )
+            .build();
+        let mut instant = cacheable.clone();
+        instant.start = "36300".to_string();
+        instant.end = instant.start.clone();
+        let snapshot = QueryContext::with_db_name(None);
+        snapshot.set_snapshot(1, 42);
+        let sst_bounded = QueryContextBuilder::default()
+            .sst_min_sequences(Arc::new(std::sync::RwLock::new(HashMap::from([(1, 90)]))))
+            .build();
+        let flow = QueryContextBuilder::default()
+            .set_extension("flow.incremental_start".to_string(), "1".to_string())
+            .build();
+
+        for (reason, query, ctx, ordering) in [
+            ("nocache", &cacheable, Arc::new(nocache), false),
+            ("instant query", &instant, test_query_ctx(1), false),
+            ("output ordering", &cacheable, test_query_ctx(1), true),
+            ("snapshot", &cacheable, Arc::new(snapshot), false),
+            ("SST bound", &cacheable, Arc::new(sst_bounded), false),
+            ("flow bound", &cacheable, Arc::new(flow), false),
+        ] {
+            assert!(
+                run_cached_range(&cached, query, ctx.clone(), ordering)
+                    .await?
+                    .is_none(),
+                "{reason}: the cache must decline"
+            );
+            // The request still answers what the ordinary path answers, and it fills
+            // nothing on the way.
+            let answer = promql_rows(&cached, query, ctx.clone()).await?;
+            let uncached = promql_rows(&plain, query, ctx).await?;
+            assert!(
+                row_count(&answer) > 0,
+                "{reason}: the answers compared are not empty"
+            );
+            assert_eq!(printed(&uncached), printed(&answer), "{reason}");
+            assert_eq!(0, cache.entry_count(), "{reason}: nothing may be filled");
+            assert_eq!(0, cache.hit_count(), "{reason}: nothing may be served");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_schema_override_range_query_bypasses_the_promql_rollup_cache() -> TestResult<()> {
+        let cached = metric_instance(Some(test_promql_rollup_cache())).await?;
+        let cache = cached.promql_rollup_cache().unwrap().clone();
+        let plain = metric_instance(None).await?;
+
+        // `__schema__` makes the planner read another schema, and the cache key only
+        // names the current one. The expression is a `rate` around a named selector, so
+        // what bypasses is the override leaving the window allowlist rather than the
+        // bare-selector heuristic.
+        let overridden = metric_range_query(r#"rate(cpu{__schema__="public"}[5m])"#);
+        let answer = promql_rows(&cached, &overridden, test_query_ctx(1)).await?;
+        let uncached = promql_rows(&plain, &overridden, test_query_ctx(2)).await?;
+        assert!(row_count(&answer) > 0, "the answers compared are not empty");
+        assert_eq!(printed(&uncached), printed(&answer));
+        assert!(
+            run_cached_range(&cached, &overridden, test_query_ctx(3), false)
+                .await?
+                .is_none(),
+            "a schema override is never planned into chunks"
+        );
+        assert_eq!(0, cache.entry_count(), "schema override fills nothing");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_bare_selector_range_query_bypasses_the_promql_rollup_cache() -> TestResult<()> {
+        // A bare selector is scan- and serialize-dominated, so a chunk served from memory
+        // costs a copy and a merge of the cached payload (and the fill pays for both) on
+        // top of a read that was already cheap: the cached path measured ~23% slower in a
+        // local benchmark on a 2048-series selector. Such a request therefore keeps its
+        // original plan and fills nothing. Parentheses only group, so they do not make a
+        // selector cacheable again.
+        let cached = metric_instance(Some(test_promql_rollup_cache())).await?;
+        let cache = cached.promql_rollup_cache().unwrap().clone();
+        let plain = metric_instance(None).await?;
+
+        for expr in ["cpu", "((cpu))"] {
+            let query = metric_range_query(expr);
+            let cold = promql_rows(&cached, &query, test_query_ctx(1)).await?;
+            let repeated = promql_rows(&cached, &query, test_query_ctx(2)).await?;
+            let uncached = promql_rows(&plain, &query, test_query_ctx(3)).await?;
+
+            assert_eq!(printed(&uncached), printed(&cold), "{expr}");
+            assert_eq!(printed(&uncached), printed(&repeated), "{expr}");
+            assert!(
+                row_count(&cold) > 0,
+                "{expr}: the answers compared are not empty"
+            );
+            assert!(
+                run_cached_range(&cached, &query, test_query_ctx(4), false)
+                    .await?
+                    .is_none(),
+                "{expr}: a bare selector keeps its own plan"
+            );
+        }
+        assert_eq!(0, cache.entry_count(), "a bare selector fills nothing");
+        assert_eq!(0, cache.hit_count(), "a bare selector is never served");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_annotations_of_a_merged_answer_are_replayed_once() {
+        // The response path reads the collector the request opened, so everything the
+        // chunked execution recorded has to be replayed into it — once, however many
+        // spans recorded the same message.
+        let query_ctx = Arc::new(QueryContext::with("greptime", "public"));
+        let annotations = crate::promql_query_cache::CachedAnnotations::new(
+            vec![
+                "b-warning".to_string(),
+                "a-warning".to_string(),
+                "a-warning".to_string(),
+            ],
+            vec!["an-info".to_string()],
+        );
+
+        // The response path holds the collector across the call, which is what keeps
+        // the registry entry alive for the replay to write into.
+        let collector = common_query::promql_annotations::promql_annotation_collector(
+            query_ctx.remote_query_id().unwrap(),
+        );
+        Instance::record_annotations(&query_ctx, &annotations);
+        Instance::record_annotations(&query_ctx, &annotations);
+
+        let (mut warnings, mut infos) = (Vec::new(), Vec::new());
+        collector.append_to(&mut warnings, &mut infos);
+        assert_eq!(
+            vec!["a-warning".to_string(), "b-warning".to_string()],
+            warnings
+        );
+        assert_eq!(vec!["an-info".to_string()], infos);
+
+        // The replay is per request: another request's collector is untouched, and a
+        // request with nothing to report writes nothing.
+        let other = Arc::new(QueryContext::with("greptime", "public"));
+        let other_collector = common_query::promql_annotations::promql_annotation_collector(
+            other.remote_query_id().unwrap(),
+        );
+        Instance::record_annotations(
+            &other,
+            &crate::promql_query_cache::CachedAnnotations::default(),
+        );
+        let (mut other_warnings, mut other_infos) = (Vec::new(), Vec::new());
+        other_collector.append_to(&mut other_warnings, &mut other_infos);
+        assert!(other_warnings.is_empty() && other_infos.is_empty());
+    }
+
     fn test_metric_names_table() -> TableRef {
         let schema = Arc::new(GtSchema::new(vec![
             ColumnSchema::new("table_catalog", ConcreteDataType::string_datatype(), false),
@@ -3799,6 +4283,27 @@ mod tests {
         metric_names_table: Option<TableRef>,
         procedure_executor: ProcedureExecutorRef,
     ) -> TestResult<Instance> {
+        test_instance_with_catalog_manager_and_cache(
+            catalog_manager,
+            target_table,
+            plugins,
+            metric_names_table,
+            procedure_executor,
+            None,
+        )
+        .await
+    }
+
+    /// [`test_instance_with_catalog_manager`] with the rollup cache the PromQL range
+    /// path serves from, when a test installs one.
+    async fn test_instance_with_catalog_manager_and_cache(
+        catalog_manager: Arc<catalog::memory::MemoryCatalogManager>,
+        target_table: TableRef,
+        plugins: Plugins,
+        metric_names_table: Option<TableRef>,
+        procedure_executor: ProcedureExecutorRef,
+        promql_rollup_cache: Option<Arc<crate::promql_query_cache::PromqlRollupCache>>,
+    ) -> TestResult<Instance> {
         let kv_backend = Arc::new(MemoryKvBackend::new());
         let process_manager = Arc::new(ProcessManager::new("test-frontend".to_string(), None));
         let target_table_name = "target";
@@ -3835,7 +4340,7 @@ mod tests {
 
         let cache_registry = test_cache_registry(kv_backend.clone())?;
 
-        FrontendBuilder::new(
+        let builder = FrontendBuilder::new(
             FrontendOptions::default(),
             kv_backend,
             cache_registry,
@@ -3844,10 +4349,33 @@ mod tests {
             procedure_executor,
             process_manager,
         )
-        .with_plugin(plugins)
-        .try_build()
-        .await
-        .context(BuildFrontendSnafu)
+        .with_plugin(plugins);
+        let builder = match promql_rollup_cache {
+            Some(cache) => builder.with_promql_rollup_cache(cache),
+            None => builder,
+        };
+        builder.try_build().await.context(BuildFrontendSnafu)
+    }
+
+    async fn execute_sql_maybe_prepared(
+        instance: &Instance,
+        sql: &str,
+        query_ctx: QueryContextRef,
+        prepared: bool,
+    ) -> TestResult<Output> {
+        if !prepared {
+            return execute_one_sql(instance, sql, query_ctx).await;
+        }
+        let stmt = parse_one_sql(sql);
+        let described = instance
+            .do_describe_inner(stmt.clone(), query_ctx.clone())
+            .await
+            .context(ExecuteSqlSnafu { sql })?
+            .unwrap();
+        instance
+            .do_exec_plan_inner(described.logical_plan, Some(stmt), query_ctx)
+            .await
+            .context(ExecuteSqlSnafu { sql })
     }
 
     async fn execute_one_sql(
@@ -5494,21 +6022,9 @@ mod tests {
             ] {
                 instance.slow_query_options.enable = enabled;
                 instance.slow_query_options.threshold = threshold;
-                let query_ctx = test_query_ctx(42);
-                let output = if prepared {
-                    let stmt = parse_one_sql(sql);
-                    let described = instance
-                        .do_describe_inner(stmt.clone(), query_ctx.clone())
-                        .await
-                        .unwrap()
-                        .unwrap();
-                    instance
-                        .do_exec_plan_inner(described.logical_plan, Some(stmt), query_ctx)
-                        .await
-                        .unwrap()
-                } else {
-                    execute_one_sql(&instance, sql, query_ctx).await?
-                };
+                let output =
+                    execute_sql_maybe_prepared(&instance, sql, test_query_ctx(42), prepared)
+                        .await?;
                 assert!(matches!(output.data, OutputData::AffectedRows(0)));
 
                 let queries = std::mem::take(&mut *recorder.queries.lock().unwrap());
@@ -5749,6 +6265,74 @@ mod tests {
             !process_list.contains(insert_sql),
             "process list still contains killed insert:\n{process_list}"
         );
+
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_insert_select_timeout_depends_on_channel() -> TestResult<()> {
+        let insert_sql = "INSERT INTO target SELECT * FROM source";
+        for prepared in [false, true] {
+            for channel in [Channel::Postgres, Channel::Mysql] {
+                let (source_polled_tx, source_polled_rx) = oneshot::channel();
+                let instance = Arc::new(
+                    test_instance_with_tables(
+                        pending_table(1024, "source", source_polled_tx)?,
+                        test_table(1025, "target")?,
+                    )
+                    .await?,
+                );
+                let query_ctx = Arc::new(
+                    QueryContextBuilder::default()
+                        .channel(channel)
+                        .conn_info(ConnInfo::new(None, channel))
+                        .process_id(4242)
+                        .build(),
+                );
+                query_ctx.set_query_timeout(Duration::from_millis(100));
+
+                let insert_task = tokio::spawn({
+                    let instance = instance.clone();
+                    async move {
+                        execute_sql_maybe_prepared(&instance, insert_sql, query_ctx, prepared).await
+                    }
+                });
+                // MySQL enforces the session timeout on read-only statements only. Postgres may time
+                // out before the source is polled, so only MySQL waits for the scan to start.
+                if channel == Channel::Mysql {
+                    tokio::time::timeout(Duration::from_secs(5), source_polled_rx)
+                        .await
+                        .context(SourcePollTimeoutSnafu)?
+                        .context(SourcePollChannelClosedSnafu)?;
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    assert!(!insert_task.is_finished(), "prepared={prepared}");
+                    let output =
+                        execute_one_sql(&instance, "KILL QUERY 4242", test_query_ctx(43)).await?;
+                    assert!(matches!(output.data, OutputData::AffectedRows(1)));
+                }
+
+                let insert_result = tokio::time::timeout(Duration::from_secs(5), insert_task)
+                    .await
+                    .context(InsertTaskTimeoutSnafu)?
+                    .context(InsertTaskPanicSnafu)?;
+                let Err(TestError::ExecuteSql { source: err, .. }) = insert_result else {
+                    return InsertSelectNotCancelledSnafu.fail();
+                };
+                assert!(
+                    matches!(
+                        (channel, &err),
+                        (Channel::Postgres, Error::StatementTimeout { .. })
+                            | (Channel::Mysql, Error::Cancelled { .. })
+                    ),
+                    "prepared={prepared}: {err:?}"
+                );
+
+                let output =
+                    execute_one_sql(&instance, "SHOW PROCESSLIST", test_query_ctx(43)).await?;
+                let process_list = output.data.pretty_print().await;
+                assert!(!process_list.contains(insert_sql), "{process_list}");
+            }
+        }
 
         Ok(())
     }

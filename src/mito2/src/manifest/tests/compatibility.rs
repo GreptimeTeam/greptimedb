@@ -120,6 +120,25 @@ fn test_file_meta_dedup_marker_trust_is_optional() {
     );
 }
 
+#[test]
+fn test_file_meta_row_sequence_provenance_is_optional() {
+    let actions = RegionMetaActionList::decode(EDIT.as_bytes()).unwrap();
+    let RegionMetaAction::Edit(edit) = &actions.actions[0] else {
+        panic!("expected edit");
+    };
+    // A manifest that predates the statement still decodes, and re-encoding
+    // does not invent the field.
+    let legacy = &edit.files_to_add[0];
+    assert!(legacy.row_sequence_provenance.is_none());
+    assert!(!legacy.has_original_row_sequences());
+    assert!(
+        serde_json::to_value(legacy)
+            .unwrap()
+            .get("row_sequence_provenance")
+            .is_none()
+    );
+}
+
 #[rstest::rstest]
 #[case("table_compaction")]
 #[case("extensions")]

@@ -18,7 +18,6 @@ use std::sync::Arc;
 use common_query::prometheus::is_prometheus_stale_nan;
 use datafusion::error::{DataFusionError, Result};
 use datatypes::series::SeriesLabels;
-use datatypes::series::raw::RawTimestamps;
 use datatypes::series::samples::{SampleRef, Series, SeriesFields, SeriesSchema};
 
 use crate::grid_series::{GridSeriesBuilder, label_set, render_label_set};
@@ -43,7 +42,7 @@ fn row_read() {
 ///
 /// `None` means the anchor selects nothing.
 pub fn select_instant_at(
-    time: &RawTimestamps,
+    time: &(impl AsRef<[i64]> + ?Sized),
     fields: &SeriesFields,
     at_ms: i64,
     lookback_ms: i64,
@@ -106,14 +105,16 @@ pub(crate) fn instant_candidate_span(
 
 /// Selects source rows for an aligned PromQL instant-evaluation range.
 ///
-/// Returns source row indices and evaluation timestamps from a complete source axis of strictly
-/// increasing milliseconds. Any provided field's stale marker suppresses selection; missing samples
-/// are not stale and remain selectable.
+/// Returns source row indices and evaluation timestamps from a complete source axis of
+/// non-decreasing milliseconds. Any provided field's stale marker suppresses selection; missing
+/// samples are not stale and remain selectable. Among rows sharing a millisecond, the last one is
+/// the candidate; a finer time index truncated to window times produces such rows
+/// ([`crate::raw_time`]).
 ///
 /// Allocates 16 bytes per point of the `instant_candidate_span` and reserves none of it; callers
 /// grow their memory reservation before calling.
 pub fn select_instants(
-    time: &RawTimestamps,
+    time: &(impl AsRef<[i64]> + ?Sized),
     fields: &SeriesFields,
     range: RangeInclusive<i64>,
     step_ms: i64,
@@ -137,7 +138,7 @@ pub fn select_instants(
             "InstantManipulate lookback must be non-negative".into(),
         ));
     }
-    let timestamps = time.as_buffer();
+    let timestamps = time.as_ref();
     if fields
         .as_slice()
         .iter()
@@ -158,9 +159,41 @@ pub fn select_instants(
         lookback_ms,
         offset_ms,
     );
+    let mut sample_iters: Vec<_> = fields.iter().map(|field| field.iter()).collect();
+    if lookback_ms == 0 {
+        // Without a lookback a point selects only a sample exactly at it, so the samples are walked
+        // instead of the points: a fine grid over a sparse series, such as the one-millisecond grid a
+        // range selector's samples are answered on, would otherwise cost a step per point.
+        let mut indices = Vec::new();
+        let mut evaluation_timestamps = Vec::new();
+        for (row, &timestamp) in timestamps.iter().enumerate() {
+            let mut stale = false;
+            for samples in &mut sample_iters {
+                stale |= match samples.next() {
+                    Some(SampleRef::Float(value)) => is_prometheus_stale_nan(value),
+                    Some(SampleRef::Histogram(histogram)) => is_prometheus_stale_nan(histogram.sum),
+                    Some(SampleRef::Missing) => false,
+                    None => {
+                        return Err(DataFusionError::Execution(
+                            "series sample iterator ended before the time axis".into(),
+                        ));
+                    }
+                };
+            }
+            row_read();
+            let point = timestamp as i128 + offset_ms as i128;
+            if !stale
+                && (span.start..=span.end).contains(&point)
+                && (point - span.start) % step_ms as i128 == 0
+            {
+                indices.push(row as u64);
+                evaluation_timestamps.push(point as i64);
+            }
+        }
+        return Ok((indices, evaluation_timestamps));
+    }
     let mut indices = Vec::with_capacity(span.count as usize);
     let mut evaluation_timestamps = Vec::with_capacity(span.count as usize);
-    let mut sample_iters: Vec<_> = fields.iter().map(|field| field.iter()).collect();
     let mut current_stale = false;
     let mut cursor = 0usize;
     for expected in (span.start..=span.end).step_by(step_ms as usize) {
@@ -206,12 +239,13 @@ pub fn select_instants(
 ///
 /// `indices` and `evaluation_timestamps` are a selection as [`select_instants`] returns one: grid
 /// positions increasing, rows not decreasing (an `@` selection repeats one row). `schema` holds the
-/// evaluation grid and one field per field of `fields`. The caller decides which sample the time
-/// modifiers select; this kernel reports the selected one.
+/// evaluation grid and either one field per field of `fields`, or one field that reads a row as one
+/// sample: its result holds the row's time where any field has a sample. The caller decides which
+/// sample the time modifiers select; this kernel reports the selected one.
 pub fn timestamp_of_selection(
     schema: &Arc<SeriesSchema>,
     metric: &SeriesLabels,
-    time: &RawTimestamps,
+    time: &(impl AsRef<[i64]> + ?Sized),
     fields: &SeriesFields,
     indices: &[u64],
     evaluation_timestamps: &[i64],
@@ -219,7 +253,7 @@ pub fn timestamp_of_selection(
     project_selection(
         schema,
         drop_metric_name(metric)?,
-        time,
+        time.as_ref(),
         fields,
         indices,
         evaluation_timestamps,
@@ -235,7 +269,7 @@ pub fn timestamp_of_selection(
 pub fn info_sample_times(
     schema: &Arc<SeriesSchema>,
     metric: &SeriesLabels,
-    time: &RawTimestamps,
+    time: &(impl AsRef<[i64]> + ?Sized),
     fields: &SeriesFields,
     indices: &[u64],
     evaluation_timestamps: &[i64],
@@ -243,7 +277,7 @@ pub fn info_sample_times(
     project_selection(
         schema,
         metric.clone(),
-        time,
+        time.as_ref(),
         fields,
         indices,
         evaluation_timestamps,
@@ -259,7 +293,8 @@ pub fn info_sample_times(
 
 /// `timestamp(v)` over an evaluated `v`, such as `timestamp(abs(x))`: the evaluation time in
 /// seconds at each point a field of `series` holds a value. The metric name, `__type__` and
-/// `__unit__` are dropped.
+/// `__unit__` are dropped. A `schema` of one field over a multi-field `series` holds the time where
+/// any field holds a value.
 pub fn timestamp_of_evaluated(
     schema: &Arc<SeriesSchema>,
     series: &Series,
@@ -268,7 +303,7 @@ pub fn timestamp_of_evaluated(
         DataFusionError::Execution("timestamp requires an evaluation grid".into())
     })?;
     if series.time.grid().map(|grid| grid.spec()) != Some(grid.spec())
-        || series.fields.len() != schema.fields.len()
+        || !answers_fields(schema, series.fields.len())
     {
         return Err(DataFusionError::Execution(
             "timestamp input does not match its schema".into(),
@@ -282,14 +317,29 @@ pub fn timestamp_of_evaluated(
         let seconds = timestamps[point] as f64 / 1000.0;
         row.clear();
         for cursor in &mut cursors {
-            let sample = cursor
-                .at(index)
-                .expect("the axis and the fields are aligned");
+            let sample = cursor.at(index);
             row.push((!matches!(sample, SampleRef::Missing)).then_some(seconds));
         }
-        builder.push(point, &row)?;
+        builder.push(point, collapsed(schema, &mut row))?;
     }
     builder.finish(drop_metric_name(&series.metric)?)
+}
+
+/// Whether `schema` answers an input of `fields` fields: one value per field, or one value for a
+/// multi-field row.
+fn answers_fields(schema: &SeriesSchema, fields: usize) -> bool {
+    schema.fields.len() == fields || (fields > 1 && schema.fields.len() == 1)
+}
+
+/// `row` as `schema` holds it. A one-field schema over a wider row takes the value any field holds:
+/// every field of a row reports the same time.
+fn collapsed<'a>(schema: &SeriesSchema, row: &'a mut Vec<Option<f64>>) -> &'a [Option<f64>] {
+    if schema.fields.len() == 1 && row.len() > 1 {
+        let value = row.iter().flatten().next().copied();
+        row.truncate(1);
+        row[0] = value;
+    }
+    row
 }
 
 /// One series over an instant selection, each field holding `value(sample, original time)` where
@@ -298,7 +348,7 @@ pub fn timestamp_of_evaluated(
 fn project_selection(
     schema: &Arc<SeriesSchema>,
     metric: SeriesLabels,
-    time: &RawTimestamps,
+    time: &[i64],
     fields: &SeriesFields,
     indices: &[u64],
     evaluation_timestamps: &[i64],
@@ -308,7 +358,7 @@ fn project_selection(
         DataFusionError::Execution("an instant selection requires an evaluation grid".into())
     })?;
     if indices.len() != evaluation_timestamps.len()
-        || fields.len() != schema.fields.len()
+        || !answers_fields(schema, fields.len())
         || fields.iter().any(|field| field.len() != time.len())
     {
         return Err(DataFusionError::Execution(
@@ -345,12 +395,10 @@ fn project_selection(
                 ));
             }
             _ => {
-                let time = time.timestamp(index).expect("checked against the axis");
+                let time = time[index];
                 row.clear();
                 for cursor in &mut cursors {
-                    let sample = cursor
-                        .at(index)
-                        .expect("rows increase and lie in fields as long as the axis");
+                    let sample = cursor.at(index);
                     row.push(match sample {
                         SampleRef::Missing => None,
                         sample => Some(value(sample, time)?),
@@ -359,7 +407,7 @@ fn project_selection(
             }
         }
         last = Some((position, index));
-        builder.push(position as usize, &row)?;
+        builder.push(position as usize, collapsed(schema, &mut row))?;
     }
     builder.finish(metric)
 }

@@ -42,6 +42,7 @@ use mito2::engine::MitoEngine;
 pub(crate) use options::IndexOptions;
 use snafu::{OptionExt, ResultExt};
 pub(crate) use state::MetricEngineState;
+use store_api::logstore::EntryId;
 use store_api::metadata::RegionMetadataRef;
 use store_api::metric_engine_consts::METRIC_ENGINE_NAME;
 use store_api::region_engine::{
@@ -480,6 +481,18 @@ impl RegionEngine for MetricEngine {
         }
     }
 
+    async fn wal_release_bound(
+        &self,
+        region_id: RegionId,
+        request: RegionOpenRequest,
+        entry_id: EntryId,
+    ) -> Result<Option<EntryId>, BoxedError> {
+        self.inner
+            .wal_release_bound(region_id, request, entry_id)
+            .await
+            .map_err(BoxedError::new)
+    }
+
     async fn set_region_role_state_gracefully(
         &self,
         region_id: RegionId,
@@ -547,6 +560,13 @@ impl RegionEngine for MetricEngine {
         let metadata = mito.is_confirmed_leader(utils::to_metadata_region_id(region_id))?;
         let data = mito.is_confirmed_leader(utils::to_data_region_id(region_id))?;
         Some(metadata && data)
+    }
+
+    fn has_skip_wal_writes(&self, region_id: RegionId) -> bool {
+        let mito = &self.inner.mito;
+        self.inner.is_physical_region(region_id)
+            && (mito.has_skip_wal_writes(utils::to_metadata_region_id(region_id))
+                || mito.has_skip_wal_writes(utils::to_data_region_id(region_id)))
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -1240,6 +1260,7 @@ mod test {
         }
         let catchup = RegionCatchupRequest {
             set_writable: true,
+            candidate_lease_id: Some(7),
             ..Default::default()
         };
         engine
@@ -1323,6 +1344,7 @@ mod test {
         // The data region's catchup sets its deadline to the node lease's.
         let catchup = RegionCatchupRequest {
             set_writable: true,
+            candidate_lease_id: Some(7),
             ..Default::default()
         };
         mito.handle_request(data_region_id, RegionRequest::Catchup(catchup))
@@ -1614,6 +1636,7 @@ mod test {
                     *region_id,
                     RegionCatchupRequest {
                         set_writable: true,
+                        candidate_lease_id: Some(7),
                         ..Default::default()
                     },
                 )

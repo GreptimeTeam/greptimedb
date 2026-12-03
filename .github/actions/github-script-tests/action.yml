@@ -25,6 +25,9 @@ runs:
     - name: Run enterprise license check tests
       shell: bash
       run: python3 scripts/check-enterprise-license-test.py
+    - name: Run snafu variant check tests
+      shell: bash
+      run: python3 scripts/check-snafu-test.py
     - name: Run fuzz orchestration script tests
       shell: bash
       run: .github/scripts/run-fuzz-targets-test.sh

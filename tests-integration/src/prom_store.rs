@@ -673,7 +673,6 @@ mod tests {
                 DEFAULT_CATALOG_NAME,
                 db,
                 &[("metric1", request_schema.as_slice())],
-                true,
                 ctx.clone(),
             )
             .await
@@ -707,6 +706,104 @@ mod tests {
                 data_type, "TimestampMicrosecond",
                 "unexpected time index type in {table}"
             );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_prom_batcher_respects_disabled_auto_create() {
+        use std::time::Duration;
+
+        use common_base::Plugins;
+        use frontend::server::Services;
+        use frontend::service_config::BatcherOptions;
+        use servers::batcher::BatchingProtocol;
+
+        let standalone = GreptimeDbStandaloneBuilder::new("prom_batcher_no_auto_create")
+            .with_auto_create_table(false)
+            .with_logical_batcher(BatcherOptions {
+                protocols: vec![BatchingProtocol::Prom],
+                pending_rows_flush_interval: Duration::from_millis(5),
+                ..Default::default()
+            })
+            .build()
+            .await;
+        let instance = standalone.fe_instance();
+        let options = standalone.opts.clone();
+        let services = Services::new(options.clone(), instance.clone(), Plugins::default());
+        let server = services
+            .http_server_builder(
+                &options.frontend_options(),
+                services.server_memory_limiter.clone(),
+            )
+            .build();
+        let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+        let body = prom_store::snappy_compress(
+            &WriteRequest {
+                timeseries: vec![TimeSeries {
+                    labels: vec![
+                        Label {
+                            name: "__name__".into(),
+                            value: "no_auto_create".into(),
+                        },
+                        Label {
+                            name: "job".into(),
+                            value: "a".into(),
+                        },
+                    ],
+                    samples: vec![Sample {
+                        value: 1.0,
+                        timestamp: 1000,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        )
+        .unwrap();
+        let count_tables = async || {
+            let output = instance
+                .do_query(
+                    "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' \
+                     AND table_name IN ('greptime_physical_table', 'no_auto_create')",
+                    QueryContext::arc(),
+                )
+                .await
+                .remove(0)
+                .unwrap();
+            let OutputData::Stream(stream) = output.data else {
+                unreachable!()
+            };
+            common_recordbatch::RecordBatches::try_collect(stream)
+                .await
+                .unwrap()
+                .iter()
+                .map(|batch| batch.num_rows())
+                .sum::<usize>()
+        };
+
+        // First the physical table is missing, then only the logical table.
+        for create_physical in [false, true] {
+            if create_physical {
+                instance
+                    .do_query(
+                        "CREATE TABLE greptime_physical_table (greptime_timestamp TIMESTAMP(3) TIME INDEX, \
+                         greptime_value DOUBLE) ENGINE=metric WITH ('physical_metric_table'='')",
+                        QueryContext::arc(),
+                    )
+                    .await
+                    .remove(0)
+                    .unwrap();
+            }
+            let response = client
+                .post("/v1/prometheus/write")
+                .header("content-type", "application/x-protobuf")
+                .header("content-encoding", "snappy")
+                .body(body.clone())
+                .send()
+                .await;
+            assert!(!response.status().is_success(), "{}", response.text().await);
+            assert_eq!(count_tables().await, usize::from(create_physical));
         }
     }
 

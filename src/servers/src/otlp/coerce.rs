@@ -20,39 +20,14 @@ pub enum TraceCoerceError {
     Unsupported,
 }
 
-// For now we support the following coercions:
-// - Int64 to Float64
-// - Int64 to String
-// - Float64 to String
-// - Boolean to String
-// The following coercions are supported with parse, which could fail:
-// If fails, we will return TraceCoerceError::Unsupported.
-// - String to Int64
-// - String to Float64
-// - String to Boolean
-// The empty string and "-" coerce to null instead of failing: instrumentations
-// fill numeric attributes from absent headers this way (PSR-7 `getHeaderLine`
-// returns ""), and rejecting the value would reject the whole span.
-//
-// Lossless signed-to-unsigned integer casts. These let the built-in data
-// models move from unsigned to signed integers while existing unsigned tables
-// keep accepting new signed ingest without an `ALTER TABLE`: an existing
-// UInt64/UInt32 column coerces an incoming Int64/Int32 request into the
-// existing type:
-// - Int64 to UInt64  (e.g. trace `duration_nano` on the v1 path): checked,
-//   so negative values are rejected rather than silently wrapping. Counts and
-//   durations are non-negative by construction; a negative request is a
-//   malformed value (e.g. a span whose end precedes its start).
-// - Int32 to UInt32  (e.g. log `trace_flags`): bit-preserving, because
-//   `trace_flags` is a bit field whose high bits may legitimately be set
-//   (e.g. the W3C sampled flag); bit patterns must round-trip exactly.
+// String -> numeric/boolean parses and may fail. The empty string and "-"
+// coerce to null instead: instrumentations fill numeric attributes from absent
+// headers this way (PSR-7 `getHeaderLine` returns ""), and rejecting the value
+// would reject the whole span.
 
-/// The signed→unsigned integer coercions that let the built-in data models
-/// move from unsigned to signed integers while existing unsigned tables keep
-/// accepting new signed ingest without an `ALTER TABLE` (see the pair
-/// descriptions in the module-level comment above). Kept as one predicate so
-/// the trace and log ingest paths share the same supported pair set and
-/// cannot drift.
+/// Signed -> unsigned pairs that let existing unsigned built-in columns accept
+/// the signed types new tables use, without an `ALTER TABLE`. Shared by the
+/// trace and log paths.
 pub fn is_supported_signed_to_unsigned_coercion(
     request_type: ColumnDataType,
     target_type: ColumnDataType,

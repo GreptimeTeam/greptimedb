@@ -109,12 +109,19 @@ impl FlatWriteFormat {
             return Ok(batch.clone());
         };
 
-        let mut columns = batch.columns().to_vec();
-        let sequence_array = Arc::new(UInt64Array::from(vec![override_sequence; batch.num_rows()]));
-        columns[sequence_column_index(batch.num_columns())] = sequence_array;
-
-        RecordBatch::try_new(batch.schema(), columns).context(NewRecordBatchSnafu)
+        replace_sequence_column(batch, override_sequence)
     }
+}
+
+/// Replaces the sequence column of a flat SST batch with a uniform value.
+pub(crate) fn replace_sequence_column(
+    batch: &RecordBatch,
+    sequence: SequenceNumber,
+) -> Result<RecordBatch> {
+    let mut columns = batch.columns().to_vec();
+    columns[sequence_column_index(batch.num_columns())] =
+        Arc::new(UInt64Array::from_value(sequence, batch.num_rows()));
+    RecordBatch::try_new(batch.schema(), columns).context(NewRecordBatchSnafu)
 }
 
 /// Returns the position of the sequence column.

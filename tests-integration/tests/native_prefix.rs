@@ -131,6 +131,7 @@ async fn native_prefix_multi_partition_single_position_chains() {
                     source_index: 0,
                     output: raw_type.clone(),
                     ordering: SeriesOrdering::KeyThenTime,
+                    time_unit: Default::default(),
                 }),
                 output: raw_type,
             }),
@@ -321,6 +322,7 @@ async fn native_prefix_multi_partition_multi_chunk_chains() {
                     source_index: 0,
                     output: raw_type.clone(),
                     ordering: SeriesOrdering::KeyThenTime,
+                    time_unit: Default::default(),
                 }),
                 output: raw_type,
             }),
@@ -504,6 +506,7 @@ async fn native_prefix_executes_over_real_mito_region() {
                     source_index: 0,
                     output: raw_type.clone(),
                     ordering: SeriesOrdering::KeyThenTime,
+                    time_unit: Default::default(),
                 }),
                 output: raw_type,
             }),
@@ -634,7 +637,7 @@ async fn native_prefix_executes_over_real_mito_region() {
         .try_into()
         .unwrap_or_else(|_| panic!("missing version bytes at {envelope_at}"));
     let version = u32::from_le_bytes(version_bytes);
-    assert_eq!(version, 1, "observed version bytes: {version_bytes:?}");
+    assert_eq!(version, 2, "observed version bytes: {version_bytes:?}");
     let length_bytes: [u8; 4] = tampered[envelope_at + 4..envelope_at + 8]
         .try_into()
         .unwrap_or_else(|_| panic!("missing length bytes at {}", envelope_at + 4));

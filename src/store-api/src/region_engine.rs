@@ -24,7 +24,8 @@ use std::time::Instant;
 use api::greptime_proto::v1::meta::{GrantedRegion as PbGrantedRegion, RegionRole as PbRegionRole};
 use api::region::RegionResponse;
 use async_trait::async_trait;
-use common_error::ext::BoxedError;
+use common_error::ext::{BoxedError, PlainError};
+use common_error::status_code::StatusCode;
 use common_recordbatch::adapter::RegionQueryStatCounters;
 use common_recordbatch::{EmptyRecordBatchStream, QueryMemoryTracker, SendableRecordBatchStream};
 use common_time::Timestamp;
@@ -510,6 +511,13 @@ pub struct PrepareRequest {
 }
 
 impl PrepareRequest {
+    /// Returns whether this request preserves all ranges of the given layout.
+    pub fn preserves_ranges(&self, current: &[Vec<PartitionRange>]) -> bool {
+        self.ranges
+            .as_ref()
+            .is_none_or(|replacement| same_partition_ranges(current, replacement))
+    }
+
     /// Sets the ranges.
     pub fn with_ranges(mut self, ranges: Vec<Vec<PartitionRange>>) -> Self {
         self.ranges = Some(ranges);
@@ -682,12 +690,33 @@ pub trait PreparedSeriesSource: Send + Sync {
     ) -> Result<SendableRawSeriesStream, BoxedError>;
 }
 
+/// A scan split into sources counted from metadata and a residual scan.
+///
+/// The two parts are source-disjoint: no row the residual scan yields is
+/// counted in `exact_rows`, so a scalar COUNT of the original scan is
+/// `exact_rows` plus the COUNT of the residual scan.
+#[derive(Debug)]
+pub struct StatisticsSplit {
+    /// Query-visible rows of the sources answered from metadata.
+    pub exact_rows: usize,
+    /// All remaining sources, merged and deduplicated together.
+    pub residual: RegionScannerRef,
+}
+
 /// A scanner that provides a way to scan the region concurrently.
 ///
 /// The scanner splits the region into partitions so that each partition can be scanned concurrently.
 /// You can use this trait to implement an [`ExecutionPlan`](datafusion_physical_plan::ExecutionPlan).
 pub trait RegionScanner: Debug + DisplayAs + Send {
     fn name(&self) -> &str;
+
+    /// Takes the source split an engine prepared for a scalar COUNT of a scan
+    /// hinted with `metadata_aggr_hint`. On success the caller must replace
+    /// this scanner with the residual scan and add the exact rows once.
+    /// Partition assignments must use the residual scanner's ranges.
+    fn take_statistics_split(&mut self) -> Option<StatisticsSplit> {
+        None
+    }
 
     /// Returns the properties of the scanner.
     fn properties(&self) -> &ScannerProperties;
@@ -1699,6 +1728,36 @@ pub trait RegionEngine: Send + Sync {
         request: RemapManifestsRequest,
     ) -> Result<RemapManifestsResponse, BoxedError>;
 
+    /// Returns the entry id through which this node may release the WAL of `region_id`:
+    /// `entry_id`, or less: the bound is below every entry of this node's WAL that the latest
+    /// persisted state of the region records as still needed. Returns `None` if no persisted
+    /// state exists where `request` locates it. `request` is the request that would open, on
+    /// this engine, the region whose WAL entries carry `region_id`; `region_id` need not be the
+    /// id `request` is opened under.
+    ///
+    /// The bound does not keep the entries this node would replay if it opened the region again.
+    /// The caller uses it only after this node has stopped writing the region and the caller knows
+    /// the new writer has recorded every entry still needed from this node in persisted state,
+    /// for example because its takeover completed. The caller bounds concurrency since each
+    /// call reads the persisted state.
+    ///
+    /// The implementor reads the latest persisted state rather than any opened or cached copy,
+    /// and changes no region state. The default reports that the engine has no such bound.
+    async fn wal_release_bound(
+        &self,
+        region_id: RegionId,
+        _request: RegionOpenRequest,
+        _entry_id: entry::Id,
+    ) -> Result<Option<entry::Id>, BoxedError> {
+        Err(BoxedError::new(PlainError::new(
+            format!(
+                "engine {} has no WAL release bound for region {region_id}",
+                self.name()
+            ),
+            StatusCode::Unsupported,
+        )))
+    }
+
     /// Sets region role state gracefully.
     ///
     /// After the call returns, the engine ensures no more write operations will succeed in the region.
@@ -1726,6 +1785,15 @@ pub trait RegionEngine: Send + Sync {
     fn is_confirmed_leader(&self, region_id: RegionId) -> Option<bool> {
         self.role(region_id)
             .map(|role| role != RegionRole::Follower)
+    }
+
+    /// Returns whether the region may hold rows that only a flush persists: rows written with
+    /// `skip_wal`, or any row of a region without a WAL. True may be conservative; false means
+    /// exactly that the region holds no such unflushed rows. Whether another node can recover the
+    /// region's logged rows from its WAL, and up to which entry, is a separate condition. The
+    /// default returns false, which suits an engine that keeps no such rows.
+    fn has_skip_wal_writes(&self, _region_id: RegionId) -> bool {
+        false
     }
 
     fn as_any(&self) -> &dyn Any;

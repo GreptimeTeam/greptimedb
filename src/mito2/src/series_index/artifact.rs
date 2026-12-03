@@ -17,6 +17,10 @@
 use serde::{Deserialize, Serialize};
 use store_api::storage::FileId;
 
+use crate::error::Error;
+use crate::series_index::columnar::invalid;
+use crate::sst::file::NarthexSamplePartMeta;
+
 /// Persisted artifact identifiers. Concrete codecs are added with their implementations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum ArtifactFormat {
@@ -31,6 +35,23 @@ pub(crate) enum ArtifactFormat {
 pub(crate) struct ArtifactObject {
     pub(crate) path: String,
     pub(crate) file_size: u64,
+    /// Encoded metadata at the end of a samples part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) tail_size: Option<u64>,
+}
+
+impl TryFrom<&ArtifactObject> for NarthexSamplePartMeta {
+    type Error = Error;
+
+    fn try_from(object: &ArtifactObject) -> Result<Self, Self::Error> {
+        let tail_size = object
+            .tail_size
+            .ok_or_else(|| invalid("missing sample part tail size"))?;
+        Ok(Self {
+            file_size: object.file_size,
+            tail_size,
+        })
+    }
 }
 
 /// Identifies the exact bytes produced by one backend build.

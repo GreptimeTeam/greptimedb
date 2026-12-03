@@ -115,10 +115,7 @@ pub fn topk_at(
                 let Some(row) = series[member].time.row_of(point) else {
                     continue;
                 };
-                if let SampleRef::Float(value) = cursors[slot]
-                    .at(row)
-                    .expect("the axis and the fields are aligned")
-                {
+                if let SampleRef::Float(value) = cursors[slot].at(row) {
                     candidates.push((member, row, value));
                 }
             }
@@ -179,10 +176,10 @@ pub fn topk_at(
 
 /// `limitk(k, ...)` with a constant `k`.
 ///
-/// At every point each group keeps the first `k` series in input order that hold a sample there,
-/// float or histogram. Prometheus uses storage order: label order across several queriers,
-/// creation order when the TSDB head alone answers. Callers pass series in label order to match
-/// Prometheus over persisted data.
+/// At every point each group keeps the `k` series that hold a sample there, float or histogram, and
+/// come first by the hash of their labels, ties broken by the label sets themselves. Prometheus
+/// leaves the choice to storage order; deriving it from the labels alone keeps the members the same
+/// however the input was gathered.
 pub fn limitk(
     k: f64,
     grouping: &Grouping,
@@ -194,10 +191,17 @@ pub fn limitk(
     let Some(k) = k_param(k, series.len())? else {
         return Ok(Vec::new());
     };
+    let hashes: Vec<u64> = series.iter().map(|item| label_hash(&item.metric)).collect();
+    let mut order: Vec<usize> = (0..series.len()).collect();
+    order.sort_unstable_by(|&a, &b| {
+        hashes[a]
+            .cmp(&hashes[b])
+            .then_with(|| compare_labels(&series[a].metric, &series[b].metric))
+    });
     let mut groups: HashMap<GroupKey, Vec<usize>> = HashMap::new();
-    for (index, item) in series.iter().enumerate() {
+    for &index in &order {
         groups
-            .entry(group_key(&item.metric, grouping))
+            .entry(group_key(&series[index].metric, grouping))
             .or_default()
             .push(index);
     }
@@ -216,12 +220,7 @@ pub fn limitk(
                 let Some(row) = series[member].time.row_of(point) else {
                     continue;
                 };
-                if !matches!(
-                    cursors[slot]
-                        .at(row)
-                        .expect("the axis and the fields are aligned"),
-                    SampleRef::Missing
-                ) {
+                if !matches!(cursors[slot].at(row), SampleRef::Missing) {
                     selected[member].push((point, row));
                     taken += 1;
                 }
@@ -231,14 +230,15 @@ pub fn limitk(
 
     let mut builder = GridSeriesBuilder::try_new(Arc::new(schema.clone()))?;
     let mut result = Vec::new();
-    for (index, points) in selected.into_iter().enumerate() {
+    for &index in &order {
+        let points = &selected[index];
         if points.is_empty() {
             continue;
         }
         builder.begin_series();
         let mut cursor = series[index].fields.as_slice()[0].cursor();
-        for (point, row) in points {
-            let sample = cursor.at(row).expect("the axis and the fields are aligned");
+        for &(point, row) in points {
+            let sample = cursor.at(row);
             builder.push_refs(point, &[sample])?;
         }
         result.extend(builder.finish(series[index].metric.clone())?);
@@ -278,11 +278,7 @@ pub fn limit_ratio(ratio: f64, schema: &SeriesSchema, series: &[Series]) -> Resu
         for (point, index) in item.time.positions() {
             row.clear();
             for cursor in &mut cursors {
-                row.push(
-                    cursor
-                        .at(index)
-                        .expect("the axis and the fields are aligned"),
-                );
+                row.push(cursor.at(index));
             }
             builder.push_refs(point, &row)?;
         }
@@ -291,9 +287,9 @@ pub fn limit_ratio(ratio: f64, schema: &SeriesSchema, series: &[Series]) -> Resu
     Ok(result)
 }
 
-/// Prometheus `HashRatioSampler.SampleOffset`: the xxHash64 of the labels as `stringlabels`
-/// encodes them, each name and value prefixed by its length, over `u64::MAX`.
-fn sample_offset(metric: &SeriesLabels) -> f64 {
+/// Prometheus `HashRatioSampler`: the xxHash64 of the labels as `stringlabels` encodes them, each
+/// name and value prefixed by its length. `limit_ratio` and `limitk` both select by it.
+fn label_hash(metric: &SeriesLabels) -> u64 {
     let mut data = Vec::new();
     for (name, value) in labels_with_name(metric) {
         // Prometheus label sets hold no empty value.
@@ -310,7 +306,12 @@ fn sample_offset(metric: &SeriesLabels) -> f64 {
             data.extend_from_slice(text.as_bytes());
         }
     }
-    twox_hash::XxHash64::oneshot(0, &data) as f64 / u64::MAX as f64
+    twox_hash::XxHash64::oneshot(0, &data)
+}
+
+/// Prometheus `HashRatioSampler.SampleOffset`: `label_hash` over `u64::MAX`.
+fn sample_offset(metric: &SeriesLabels) -> f64 {
+    label_hash(metric) as f64 / u64::MAX as f64
 }
 
 /// `scalar(v)`: the value of the only float sample present at each point, NaN otherwise.
@@ -327,7 +328,7 @@ pub fn scalar(schema: &SeriesSchema, series: &[Series]) -> Result<Series> {
     for item in series {
         let mut field = item.fields.as_slice()[0].cursor();
         for (point, row) in item.time.positions() {
-            match field.at(row).expect("the axis and the fields are aligned") {
+            match field.at(row) {
                 SampleRef::Float(value) => {
                     let count = &mut counts[point];
                     values[point] = if *count == 0 { value } else { GO_NAN };
@@ -364,10 +365,7 @@ pub fn absent(
         for (field, samples) in item.fields.iter().enumerate() {
             let mut cursor = samples.cursor();
             for (point, row) in item.time.positions() {
-                if !matches!(
-                    cursor.at(row).expect("the axis and the fields are aligned"),
-                    SampleRef::Missing
-                ) {
+                if !matches!(cursor.at(row), SampleRef::Missing) {
                     present[point * fields + field] = true;
                 }
             }
@@ -523,7 +521,7 @@ fn float_samples(schema: &SeriesSchema, series: Series) -> Result<Option<Series>
     let mut builder = GridSeriesBuilder::try_new(Arc::new(schema.clone()))?;
     let mut cursor = field.cursor();
     for (point, row) in series.time.positions() {
-        let value = match cursor.at(row).expect("the axis and the fields are aligned") {
+        let value = match cursor.at(row) {
             SampleRef::Float(value) => Some(value),
             SampleRef::Missing | SampleRef::Histogram(_) => None,
         };
@@ -741,7 +739,7 @@ fn into_value(sample: SampleRef<'_>) -> Result<Option<f64>> {
 
 /// The value a forward cursor reads at compact `row`; the rows asked for only increase.
 fn cursor_value(cursor: &mut RowCursor<'_>, row: usize) -> Result<Option<f64>> {
-    into_value(cursor.at(row).expect("the axis and the fields are aligned"))
+    into_value(cursor.at(row))
 }
 
 /// Per-thread counts of label lists built and candidates compared, so tests can bound `topk`'s work.

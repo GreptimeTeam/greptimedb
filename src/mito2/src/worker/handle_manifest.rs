@@ -40,7 +40,9 @@ use crate::manifest::action::{
 };
 use crate::memtable::MemtableBuilderProvider;
 use crate::metrics::WRITE_CACHE_INFLIGHT_DOWNLOAD;
-use crate::region::opener::{sanitize_region_options, version_builder_from_manifest};
+use crate::region::opener::{
+    RegionLoadCacheTask, sanitize_region_options, version_builder_from_manifest,
+};
 use crate::region::options::RegionOptions;
 use crate::region::version::VersionControlRef;
 use crate::region::{MitoRegionRef, RegionLeaderState, RegionRoleState};
@@ -519,6 +521,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     edit,
                     result,
                     // we always need to restore region state after region edit
+                    preload_sst_cache,
                     update_region_state: true,
                     is_staging,
                 }),
@@ -633,7 +636,20 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                         .version_control
                         .apply_edit(Some(edit), &[], region.file_purger.clone());
                 } else {
+                    let preload = edit_result.preload_sst_cache.then(|| {
+                        edit.files_to_add
+                            .iter()
+                            .chain(&edit.series_indexes_to_add)
+                            .filter(|file| !matches!(file.format, file::FileFormat::Parquet))
+                            .map(|file| (file.file_id(), file.level))
+                            .collect::<Vec<_>>()
+                    });
                     region.apply_published_edit(edit, &[]).await;
+                    if let Some(files) = preload
+                        && let Some(cache) = self.cache_manager.write_cache()
+                    {
+                        preload_narthex_files(&region, cache, &self.listener, files);
+                    }
                 }
             }
             if edit_result.update_region_state {
@@ -1039,7 +1055,7 @@ fn prepare_region_edit(
         edit.series_indexes_to_add.is_empty(),
         crate::error::InvalidRequestSnafu {
             region_id,
-            reason: "only a pinned native maintenance build can publish sequence coverage",
+            reason: "only a pinned Narthex maintenance build can publish sequence coverage",
         }
     );
     edit.validate_shared_reclassification(region_id)?;
@@ -1081,6 +1097,7 @@ fn prepare_region_edit(
             imported.sequence = existing.sequence;
             imported.preserve_row_sequence = false;
             imported.dedup_marker_trusted = existing.dedup_marker_trusted;
+            imported.row_sequence_provenance = existing.row_sequence_provenance;
             snafu::ensure!(
                 &imported == existing,
                 crate::error::InvalidRequestSnafu {
@@ -1123,6 +1140,20 @@ fn prepare_region_edit(
         let trusted = !external && file.dedup_marker_trusted;
         file.dedup_marker_trusted =
             existing_shared.map_or(trusted, |meta| meta.dedup_marker_trusted);
+        // The proof is a statement about the bytes, so a visible object keeps whatever it already
+        // states; an external caller proves nothing about an object this region has not seen.
+        let visible = current
+            .version
+            .ssts
+            .levels()
+            .iter()
+            .filter_map(|level| level.files.get(&file.file_id))
+            .find(|handle| handle.file_id() == file.file_id());
+        if let Some(visible) = visible {
+            file.row_sequence_provenance = visible.meta_ref().row_sequence_provenance;
+        } else if external {
+            file.row_sequence_provenance = None;
+        }
     }
     Ok(())
 }
@@ -1137,7 +1168,7 @@ async fn edit_region(
     preload_sst_cache: bool,
 ) -> Result<()> {
     let region_id = region.region_id;
-    // Editing fences new native publications. Read the manifest after taking
+    // Editing fences new Narthex publications. Read the manifest after taking
     // that fence so a retired input cannot silently acknowledge invalidation.
     if !edit.series_indexes_to_remove.is_empty() {
         let manifest = region.manifest_ctx.manifest().await;
@@ -1183,6 +1214,7 @@ async fn edit_region(
         && preload_sst_cache
         && !narthex_format
     {
+        // TODO: Schedule Parquet edit preloads on the region cache worker as well.
         for file_meta in &edit.files_to_add {
             let write_cache = write_cache.clone();
             let layer = region.access_layer.clone();
@@ -1211,6 +1243,7 @@ async fn edit_region(
                 WRITE_CACHE_INFLIGHT_DOWNLOAD.add(1);
 
                 let parquet_cached = write_cache
+                    .file_cache()
                     .download_if_absent(index_key, &remote_path, layer.object_store(), file_size)
                     .await;
 
@@ -1277,6 +1310,42 @@ async fn edit_region(
     result.map(|_| ())
 }
 
+fn preload_narthex_files(
+    region: &MitoRegionRef,
+    cache: &crate::cache::write_cache::WriteCacheRef,
+    listener: &WorkerListener,
+    files: Vec<(file::RegionFileId, file::Level)>,
+) {
+    let Some(permit) = cache.reserve_edit_preload() else {
+        return;
+    };
+    let version = region.version();
+    let files: Vec<_> = files
+        .into_iter()
+        .filter_map(|(id, level)| {
+            version
+                .ssts
+                .series_indexes()
+                .get(&id.file_id())
+                .or_else(|| {
+                    version.ssts.levels()[file::level_slot(level)?]
+                        .files
+                        .get(&id.file_id())
+                })
+                .filter(|handle| handle.file_id() == id)
+                .cloned()
+        })
+        .collect();
+    if !files.is_empty() {
+        cache.load_region_cache(RegionLoadCacheTask::NarthexEdit {
+            permit,
+            layer: region.access_layer.clone(),
+            files,
+            listener: listener.clone(),
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use store_api::region_engine::RegionEngine;
@@ -1334,6 +1403,103 @@ mod tests {
                 assert!(queue.is_empty());
             }
         }
+    }
+
+    /// A proof states whose allocator numbered a file's bytes, so admission keeps the proof of a
+    /// route that read it out of committed inventory and drops what an external caller states
+    /// about an object this region never saw.
+    #[tokio::test]
+    async fn test_region_edit_admission_of_row_sequence_proof() {
+        use crate::sst::file::RowSequenceProvenance;
+
+        let mut env = TestEnv::new().await;
+        let engine = env.create_engine(Default::default()).await;
+        let region_id = RegionId::new(1, 1);
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Create(CreateRequestBuilder::new().build()),
+            )
+            .await
+            .unwrap();
+        let region = engine.get_region(region_id).unwrap();
+        let file = || {
+            let file_id = FileId::random();
+            FileMeta {
+                region_id,
+                file_id,
+                row_sequence_provenance: Some(RowSequenceProvenance::Original),
+                ..Default::default()
+            }
+        };
+        let proved = |edit: &RegionEdit| edit.files_to_add[0].has_original_row_sequences();
+
+        let mut external = RegionEdit {
+            files_to_add: vec![file()],
+            ..Default::default()
+        };
+        prepare_region_edit(&region, &mut external, true).unwrap();
+        assert!(!proved(&external), "an external caller proves nothing");
+
+        let mut inventory = RegionEdit {
+            files_to_add: vec![file()],
+            ..Default::default()
+        };
+        prepare_region_edit(&region, &mut inventory, false).unwrap();
+        assert!(
+            proved(&inventory),
+            "a staging or copy route keeps the proof its inventory states"
+        );
+    }
+
+    /// A shared reference reclassifies a file this region already shows without moving its
+    /// bytes, so the reference keeps the proof the visible object states, not the caller's.
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn test_shared_reclassification_keeps_the_visible_row_sequence_proof() {
+        use crate::sst::file::RowSequenceProvenance;
+
+        let mut env = TestEnv::new().await;
+        let engine = env.create_engine(Default::default()).await;
+        let region_id = RegionId::new(1, 1);
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Create(CreateRequestBuilder::new().build()),
+            )
+            .await
+            .unwrap();
+        let region = engine.get_region(region_id).unwrap();
+        let file_id = FileId::random();
+        let produced = FileMeta {
+            region_id,
+            file_id,
+            row_sequence_provenance: Some(RowSequenceProvenance::Original),
+            ..Default::default()
+        };
+        region.version_control.apply_edit(
+            Some(RegionEdit {
+                files_to_add: vec![produced.clone()],
+                ..Default::default()
+            }),
+            &[],
+            region.file_purger.clone(),
+        );
+
+        let mut reclassified = RegionEdit {
+            files_to_add: vec![FileMeta {
+                level: LEVEL_SHARED,
+                row_sequence_provenance: None,
+                ..produced.clone()
+            }],
+            ..Default::default()
+        };
+        prepare_region_edit(&region, &mut reclassified, true).unwrap();
+        assert_eq!(
+            Some(RowSequenceProvenance::Original),
+            reclassified.files_to_add[0].row_sequence_provenance,
+            "the visible object keeps its proof; the caller states nothing"
+        );
     }
 
     #[rstest::rstest]

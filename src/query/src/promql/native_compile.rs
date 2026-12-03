@@ -249,7 +249,8 @@ fn data_free_value_field(stmt: &EvalStmt) -> Arc<str> {
 
 /// Compiles a statement that reads no data (a constant, `time()`, `vector(time())`, `hour()`) on
 /// the statement's grid. A statement with a selector is refused.
-pub fn compile_statement(stmt: &EvalStmt) -> Result<NativeTree> {
+#[cfg(test)]
+pub(crate) fn compile_statement(stmt: &EvalStmt) -> Result<NativeTree> {
     let output_field = data_free_value_field(stmt);
     let compiled = compile_selectors_with_value_field(
         stmt,
@@ -483,15 +484,6 @@ fn binary_operation(context: &Context, binary: &BinaryExpr) -> Result<NativeNode
         let right = compile_expr(context, &binary.rhs)?;
         return bind_vector_binary(binary, left, right, op);
     }
-    // One side is a scalar. Prometheus drops an empty `on()`/`ignoring()` here and rejects one with
-    // labels or a fill at parse time; this refuses all of them.
-    if refuses_modifier(binary.modifier.as_ref()) {
-        return Err(not_implemented(&format!(
-            "the vector matching in `{binary}`, which a constant operand has nothing to match: \
-             `on`, `ignoring`, `group_left` and `group_right` name labels of a vector, and a fill \
-             value fills in a match group that could miss"
-        )));
-    }
     // Prometheus refuses to parse a scalar–scalar comparison without `bool`. Two constants never
     // reach here: they fold.
     if binary.lhs.value_type() == ValueType::Scalar
@@ -504,12 +496,11 @@ fn binary_operation(context: &Context, binary: &BinaryExpr) -> Result<NativeNode
              comparison of two scalars is written with `bool` to say whether it holds"
         )));
     }
-    Ok(broadcast(
+    let (left, right) = (
         compile_expr(context, &binary.lhs)?,
         compile_expr(context, &binary.rhs)?,
-        op,
-        binary.return_bool(),
-    ))
+    );
+    bind_scalar_binary(binary, left, right, op)
 }
 
 /// Binds the same vector operation over compiled or already evaluated operands.
@@ -535,6 +526,26 @@ fn bind_vector_binary(
     })
 }
 
+/// Binds `op` between two operands, at least one of them a scalar, in written order.
+///
+/// Prometheus drops an empty `on()`/`ignoring()` here and rejects one with labels or a fill at parse
+/// time; this refuses all of them.
+fn bind_scalar_binary(
+    binary: &BinaryExpr,
+    left: NativeNode,
+    right: NativeNode,
+    op: BinaryOp,
+) -> Result<NativeNode> {
+    if refuses_modifier(binary.modifier.as_ref()) {
+        return Err(not_implemented(&format!(
+            "the vector matching in `{binary}`, which a constant operand has nothing to match: \
+             `on`, `ignoring`, `group_left` and `group_right` name labels of a vector, and a fill \
+             value fills in a match group that could miss"
+        )));
+    }
+    Ok(broadcast(left, right, op, binary.return_bool()))
+}
+
 /// Uses the ordinary binary binder for two evaluated frame inputs.
 pub(crate) fn bind_evaluated_binary(
     binary: &BinaryExpr,
@@ -548,6 +559,23 @@ pub(crate) fn bind_evaluated_binary(
         ))
     })?;
     NativeTree::try_new(bind_vector_binary(binary, left, right, op)?)
+}
+
+/// Uses the ordinary broadcast binder for one evaluated frame and one scalar operand: Prometheus
+/// broadcasts a scalar over the vector it meets rather than matching series, so such a pair carries
+/// no `on`, `ignoring`, `group_left`, `group_right` or fill value.
+pub(crate) fn bind_evaluated_broadcast(
+    binary: &BinaryExpr,
+    left: NativeNode,
+    right: NativeNode,
+) -> Result<NativeTree> {
+    let op = binary_op(&binary.op).ok_or_else(|| {
+        not_implemented(&format!(
+            "the binary operator `{}` in `{binary}`",
+            binary.op
+        ))
+    })?;
+    NativeTree::try_new(bind_scalar_binary(binary, left, right, op)?)
 }
 
 /// Compiles `and`, `or` or `unless` between two vectors, matched by the labels the query wrote.
@@ -914,18 +942,30 @@ fn timestamp_call(context: &Context, args: &[Box<PromExpr>]) -> Result<NativeNod
     let NativeType::Samples(schema) = &input.output else {
         return Err(not_implemented("timestamp argument is not a vector"));
     };
-    if schema.fields.len() != 1 {
-        return Err(not_implemented(
-            "timestamp() over a multi-value input is not supported natively",
-        ));
-    }
-    let output = input.output.clone();
+    let output = NativeType::Samples(Arc::new(SeriesSchema {
+        fields: timestamp_fields(context, &schema.fields),
+        eval_grid: schema.eval_grid.clone(),
+    }));
     Ok(NativeNode {
         expr: NativeExpr::Timestamp {
             input: Box::new(input),
         },
         output,
     })
+}
+
+/// The fields `timestamp` answers over `fields`.
+///
+/// A row of a multi-field table is one sample, so `timestamp` over one answers a single value, the
+/// row's time, as the existing planner does.
+fn timestamp_fields(context: &Context, fields: &Arc<[FieldSpec]>) -> Arc<[FieldSpec]> {
+    if fields.len() > 1 {
+        Arc::from([FieldSpec {
+            name: Arc::clone(&context.value_field),
+        }])
+    } else {
+        Arc::clone(fields)
+    }
 }
 
 /// Compiles `info(v[, {selector}])` as its base `v` and the instant selection of the info series it
@@ -1747,6 +1787,7 @@ fn window_selection(
                     output: raw.clone(),
                     source_index,
                     ordering: context.ordering,
+                    time_unit: Default::default(),
                 }),
                 output: raw,
             }),
@@ -1913,13 +1954,13 @@ fn instant_selection_of(
             timing: SelectorTiming::Instant { lookback_ms },
         },
     )?;
-    if value == InstantValue::Timestamp && schema.fields.len() != 1 {
-        return Err(not_implemented(
-            "timestamp() over a multi-value input is not supported natively",
-        ));
-    }
+    let fields = if value == InstantValue::Timestamp {
+        timestamp_fields(context, &schema.fields)
+    } else {
+        Arc::clone(&schema.fields)
+    };
     let output = NativeType::Samples(Arc::new(SeriesSchema {
-        fields: Arc::clone(&schema.fields),
+        fields,
         eval_grid: Some(Arc::clone(&output_grid)),
     }));
     let raw = NativeType::Samples(Arc::clone(&schema));
@@ -1930,6 +1971,7 @@ fn instant_selection_of(
                     output: raw.clone(),
                     source_index,
                     ordering: context.ordering,
+                    time_unit: Default::default(),
                 }),
                 output: raw,
             }),

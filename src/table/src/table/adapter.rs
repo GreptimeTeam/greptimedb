@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use common_catalog::consts::{METRIC_ENGINE, MITO_ENGINE, MITO2_ENGINE};
@@ -22,6 +23,7 @@ use datafusion::catalog::Session;
 use datafusion::datasource::{TableProvider, TableType as DfTableType};
 use datafusion::error::Result as DfResult;
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion_common::internal_datafusion_err;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_expr::TableProviderFilterPushDown as DfTableProviderFilterPushDown;
 use datafusion_expr::expr::Expr;
@@ -61,7 +63,18 @@ impl DfTableProviderAdapter {
         self.scan_req.lock().unwrap().output_ordering = Some(order_opts.to_vec());
     }
 
-    pub fn with_json_type_hint(&self, hint: std::collections::HashMap<String, JsonNativeType>) {
+    /// Copies existing scan hints into an independent request for this scan.
+    pub fn clone_for_scan(&self) -> DfResult<Self> {
+        let request = self.scan_req.lock().map_err(|_| {
+            internal_datafusion_err!("Cannot clone scan request: request lock is poisoned")
+        })?;
+        Ok(Self {
+            table: self.table.clone(),
+            scan_req: Arc::new(Mutex::new(request.clone())),
+        })
+    }
+
+    pub fn with_json_type_hint(&self, hint: HashMap<String, JsonNativeType>) {
         self.scan_req.lock().unwrap().json_type_hint = hint;
     }
 

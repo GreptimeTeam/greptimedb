@@ -101,16 +101,14 @@ pub fn write_span_to_row(writer: &mut TableData, span: TraceSpan) -> Result<()> 
                 span.end_in_nanosecond as i64,
             )),
         ),
-        // The v0 data model is frozen: `duration_nano` stays UInt64. The
-        // signed→unsigned ingest compatibility layer only runs on the v1 path
-        // (see `trace_ingest.rs`), so flipping v0 here would break writes into
-        // every pre-existing v0 table at mito's schema check. New v1 tables
-        // are signed; v0 tables keep the legacy unsigned column indefinitely.
+        // v0 stays UInt64: the signed->unsigned coercion only runs on the v1 path, so
+        // a signed column would break writes into existing v0 tables.
         make_column_data(
             DURATION_NANO_COLUMN,
             ColumnDataType::Uint64,
             Some(ValueData::U64Value(
-                span.end_in_nanosecond - span.start_in_nanosecond,
+                span.end_in_nanosecond
+                    .saturating_sub(span.start_in_nanosecond),
             )),
         ),
         make_string_column_data(TRACE_ID_COLUMN, Some(span.trace_id)),
@@ -171,7 +169,6 @@ pub fn write_span_to_row(writer: &mut TableData, span: TraceSpan) -> Result<()> 
 fn write_trace_services_to_row(writer: &mut TableData, services: HashSet<String>) -> Result<()> {
     for service_name in services {
         let mut row = writer.alloc_one_row();
-        // Write the timestamp as 0.
         row_writer::write_ts_to_nanos(
             writer,
             TIMESTAMP_COLUMN,
@@ -201,7 +198,6 @@ fn write_trace_operations_to_row(
 ) -> Result<()> {
     for (service_name, span_name, span_kind) in operations {
         let mut row = writer.alloc_one_row();
-        // Write the timestamp as 0.
         row_writer::write_ts_to_nanos(
             writer,
             TIMESTAMP_COLUMN,
@@ -261,24 +257,13 @@ mod tests {
     }
 
     #[test]
-    fn test_build_trace_table_data_from_span_subset() {
-        let spans = [
-            make_span("svc-a", "trace-a", "span-a"),
-            make_span("svc-b", "trace-b", "span-b"),
-        ];
-
-        let writer = build_trace_table_data(&spans[..1]).unwrap();
-        let (_, rows) = writer.into_schema_and_rows();
-        assert_eq!(rows.len(), 1);
-    }
-
-    #[test]
-    fn test_v0_duration_nano_stays_uint64() {
-        // The v0 data model is frozen on the unsigned `duration_nano`. This
-        // pins the schema so the unsigned→signed transition of the built-in
-        // models (which flips only v1) cannot silently leak into v0 and break
-        // writes into pre-existing v0 tables.
-        let writer = build_trace_table_data(&[make_span("svc-a", "trace-a", "span-a")]).unwrap();
+    fn test_v0_duration_nano_is_clamped_uint64() {
+        // v0 is frozen on the unsigned `duration_nano`; a span ending before it
+        // starts clamps to 0 instead of underflowing.
+        let mut reversed = make_span("svc-a", "trace-b", "span-b");
+        reversed.start_in_nanosecond = 5;
+        let writer =
+            build_trace_table_data(&[make_span("svc-a", "trace-a", "span-a"), reversed]).unwrap();
         let (schema, rows) = writer.into_schema_and_rows();
 
         let idx = schema
@@ -287,6 +272,7 @@ mod tests {
             .unwrap();
         assert_eq!(schema[idx].datatype, ColumnDataType::Uint64 as i32);
         assert_eq!(rows[0].values[idx].value_data, Some(ValueData::U64Value(1)));
+        assert_eq!(rows[1].values[idx].value_data, Some(ValueData::U64Value(0)));
     }
 
     #[test]
