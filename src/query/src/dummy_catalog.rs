@@ -452,13 +452,7 @@ fn decide_flow_scan(query_ctx: &QueryContext, region_id: RegionId) -> Result<Flo
     // A region's own memtables and files carry numbers this region allocated, but a region-level
     // bound cannot tell which piece a row belongs to, so it starts after the least advanced one.
     let memtable_min_sequence = if apply_incremental {
-        flow_extensions.region_cursor(region_id.as_u64()).or({
-            // A physical piece read decides every row by the cursor of the piece its number was
-            // allocated in, so a region the cursor has never seen holds nothing but creators'
-            // files and owes them nothing of its own: the scan still needs an exact `(min, max]`
-            // to be a physical read at all, so its own floor is the bottom of the sequence space.
-            read_row_sequence.then_some(0)
-        })
+        flow_extensions.region_cursor(region_id.as_u64())
     } else {
         None
     };
@@ -1193,8 +1187,7 @@ mod tests {
 
     /// A physical piece read of a region the payload never named is the normal state after a
     /// split: its rows belong to the creators that allocated them, so the read needs no floor of
-    /// its own — but it still needs the exact `(min, max]` a physical read is built from, so its
-    /// own floor is the bottom of the sequence space.
+    /// its own — the engine supplies the bottom of the sequence space itself.
     #[test]
     fn test_scan_request_from_sequence_range_names_an_unseen_region_from_the_bottom() {
         let region_id = test_region_id();
@@ -1210,7 +1203,7 @@ mod tests {
         let request = scan_request_from_query_context(region_id, &query_ctx).unwrap();
 
         assert!(request.read_row_sequence);
-        assert_eq!(request.memtable_min_sequence, Some(0));
+        assert_eq!(request.memtable_min_sequence, None);
         assert_eq!(request.memtable_max_sequence, Some(60));
         assert_eq!(
             shards_of(&request),
