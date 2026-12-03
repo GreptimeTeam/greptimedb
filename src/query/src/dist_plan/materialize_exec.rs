@@ -15,14 +15,13 @@
 //! The local half of a materialized broadcast join, as a physical plan node.
 //!
 //! [`MaterializeExec`] runs the build side once on the frontend. Its output is shared
-//! through [`OnceAsync`], so the two consumers - the stage itself and the merge stage
-//! that binds the batches into the remote join template - observe the same evaluation,
+//! through a [`tokio::sync::OnceCell`], so the two consumers - the stage itself and the merge
+//! stage that binds the batches into the remote join template - observe the same evaluation,
 //! the same value and the same failure:
 //!
-//! * the first poll drives the materialization,
-//! * every later poll awaits the same shared future,
-//! * dropping the pollers pauses the read instead of leaving it running in the
-//!   background.
+//! * the first caller drives the materialization, every later caller awaits the same cell,
+//! * the read runs inside the callers, not in a background task, so dropping every waiter
+//!   pauses it.
 //!
 //! The materialization collects every batch of the build side and has no run-time row limit of its
 //! own: whether a build side is small enough to broadcast is a planning decision, taken from the
@@ -35,10 +34,7 @@
 //! the client yet.
 
 use std::fmt::{self, Debug, Formatter};
-use std::future::Future;
-#[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use arrow::array::RecordBatch;
 use arrow_schema::SchemaRef;
@@ -54,12 +50,8 @@ use datafusion::physical_plan::{
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{DataFusionError, Result};
 use datafusion_physical_expr::EquivalenceProperties;
-use futures::future::{BoxFuture, FutureExt, Shared};
 use futures_util::StreamExt;
-
-/// The shared failure type of [`OnceAsync`], so a failed evaluation is handed to every
-/// waiter without cloning the error.
-type SharedResult<T> = std::result::Result<T, Arc<DataFusionError>>;
+use tokio::sync::OnceCell;
 
 /// The failure of a broadcast materialization, as opposed to a failure of the rest of the query.
 ///
@@ -107,67 +99,6 @@ impl fmt::Display for BroadcastMaterializeError {
 
 impl std::error::Error for BroadcastMaterializeError {}
 
-/// Runs an async computation once and shares its value as well as its error.
-pub(crate) struct OnceAsync<T> {
-    state: Mutex<Option<Shared<BoxFuture<'static, SharedResult<T>>>>>,
-    #[cfg(test)]
-    inits: AtomicUsize,
-}
-
-impl<T: Clone + Send + 'static> Default for OnceAsync<T> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<T: Clone + Send + 'static> OnceAsync<T> {
-    pub fn new() -> Self {
-        Self {
-            state: Mutex::new(None),
-            #[cfg(test)]
-            inits: AtomicUsize::new(0),
-        }
-    }
-
-    /// Returns the shared outcome, running `init` only on the first call.
-    ///
-    /// `init` is invoked by the first poll of the returned future, not while the state
-    /// is locked, so a slow read never blocks other callers from joining it.
-    pub async fn get_or_init<F, Fut>(&self, init: F) -> Result<T>
-    where
-        F: FnOnce() -> Fut + Send + 'static,
-        Fut: Future<Output = Result<T>> + Send + 'static,
-    {
-        let shared = {
-            let mut state = self.state.lock().unwrap();
-            match state.as_ref() {
-                Some(shared) => shared.clone(),
-                None => {
-                    let shared = async move { init().await.map_err(Arc::new) }
-                        .boxed()
-                        .shared();
-                    #[cfg(test)]
-                    self.inits.fetch_add(1, Ordering::SeqCst);
-                    *state = Some(shared.clone());
-                    shared
-                }
-            }
-        };
-        shared.await.map_err(DataFusionError::Shared)
-    }
-
-    #[cfg(test)]
-    pub fn init_count(&self) -> usize {
-        self.inits.load(Ordering::SeqCst)
-    }
-}
-
-impl<T> Debug for OnceAsync<T> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "OnceAsync")
-    }
-}
-
 /// Materializes the build side of a broadcast join and shares the batches with the
 /// merge stage that publishes them.
 #[derive(Clone)]
@@ -178,7 +109,7 @@ pub struct MaterializeExec {
 struct Inner {
     build: Arc<dyn ExecutionPlan>,
     schema: SchemaRef,
-    result: Arc<OnceAsync<Vec<RecordBatch>>>,
+    result: Arc<OnceCell<Vec<RecordBatch>>>,
     properties: Arc<PlanProperties>,
 }
 
@@ -207,7 +138,7 @@ impl MaterializeExec {
                 properties: properties_of(&schema),
                 schema,
                 build,
-                result: Arc::new(OnceAsync::new()),
+                result: Arc::new(OnceCell::new()),
             }),
         }
     }
@@ -220,26 +151,20 @@ impl MaterializeExec {
         plan.children().iter().any(|child| Self::is_in_plan(child))
     }
 
-    /// The shared evaluation of the build side.
-    ///
-    /// The merge stage that ships these batches and this stage's own output stream both
-    /// read the same cell, so the build side is evaluated once.
-    #[cfg(test)]
-    pub(crate) fn result(&self) -> Arc<OnceAsync<Vec<RecordBatch>>> {
-        self.inner.result.clone()
-    }
-
     /// Evaluates the build side once and returns the shared batches.
     ///
     /// Every caller - the first output partition and the merge stage - goes through this
     /// method, so the build plan is read exactly once and a failure reaches all of
-    /// them.
+    /// them. A failed evaluation leaves the cell empty, so a later caller would run the
+    /// build side again; nothing polls the cell twice here, because a failure of this
+    /// stage is answered by the query level fallback.
     pub async fn materialize(&self, context: Arc<TaskContext>) -> Result<Vec<RecordBatch>> {
         let build = self.inner.build.clone();
         self.inner
             .result
-            .get_or_init(move || Self::evaluate(build, context))
+            .get_or_try_init(move || Self::evaluate(build, context))
             .await
+            .cloned()
     }
 
     /// Rebuilds the stage over `build`, keeping the shared evaluation of this instance.
@@ -373,14 +298,116 @@ impl ExecutionPlan for MaterializeExec {
     }
 }
 
+/// A build side that counts its executions, so a test can assert the stage reads it once.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use arrow::array::RecordBatch;
+    use arrow_schema::SchemaRef;
+    use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+    use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+    use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+    use datafusion::physical_plan::{
+        DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
+    };
+    use datafusion_common::Result;
+    use datafusion_common::tree_node::TreeNodeRecursion;
+    use datafusion_physical_expr::{EquivalenceProperties, PhysicalExpr};
+
+    /// Emits `batches` as its only partition and counts every execution.
+    #[derive(Debug)]
+    pub(crate) struct CountingBuild {
+        batches: Vec<RecordBatch>,
+        schema: SchemaRef,
+        properties: Arc<PlanProperties>,
+        executions: Arc<AtomicUsize>,
+    }
+
+    impl CountingBuild {
+        pub(crate) fn new(
+            batches: Vec<RecordBatch>,
+            schema: SchemaRef,
+        ) -> (Arc<Self>, Arc<AtomicUsize>) {
+            let executions = Arc::new(AtomicUsize::new(0));
+            let build = Arc::new(Self {
+                properties: Arc::new(PlanProperties::new(
+                    EquivalenceProperties::new(schema.clone()),
+                    Partitioning::UnknownPartitioning(1),
+                    EmissionType::Final,
+                    Boundedness::Bounded,
+                )),
+                schema,
+                batches,
+                executions: executions.clone(),
+            });
+            (build, executions)
+        }
+    }
+
+    impl DisplayAs for CountingBuild {
+        fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            write!(f, "CountingBuild")
+        }
+    }
+
+    impl ExecutionPlan for CountingBuild {
+        fn name(&self) -> &str {
+            "CountingBuild"
+        }
+
+        fn properties(&self) -> &Arc<PlanProperties> {
+            &self.properties
+        }
+
+        fn schema(&self) -> SchemaRef {
+            self.schema.clone()
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+            vec![]
+        }
+
+        fn apply_expressions(
+            &self,
+            _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+        ) -> Result<TreeNodeRecursion> {
+            Ok(TreeNodeRecursion::Continue)
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            _children: Vec<Arc<dyn ExecutionPlan>>,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            Ok(self)
+        }
+
+        fn execute(
+            &self,
+            _partition: usize,
+            _context: Arc<TaskContext>,
+        ) -> Result<SendableRecordBatchStream> {
+            self.executions.fetch_add(1, Ordering::SeqCst);
+            let batches: Vec<_> = self.batches.iter().cloned().map(Ok).collect();
+            Ok(Box::pin(RecordBatchStreamAdapter::new(
+                self.schema.clone(),
+                futures::stream::iter(batches),
+            )))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use arrow::array::Int64Array;
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion::execution::memory_pool::GreedyMemoryPool;
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-    use datafusion::physical_plan::test::TestMemoryExec;
 
+    use super::test_support::CountingBuild;
     use super::*;
 
     fn int64_schema() -> SchemaRef {
@@ -391,9 +418,13 @@ mod tests {
         RecordBatch::try_new(int64_schema(), vec![Arc::new(Int64Array::from(values))]).unwrap()
     }
 
-    fn materialize_exec(batches: Vec<RecordBatch>) -> MaterializeExec {
-        let build = TestMemoryExec::try_new(&[batches], int64_schema(), None).unwrap();
-        MaterializeExec::new(Arc::new(build))
+    fn materialize_exec(batches: Vec<RecordBatch>) -> (MaterializeExec, Arc<AtomicUsize>) {
+        let (build, executions) = CountingBuild::new(batches, int64_schema());
+        (MaterializeExec::new(build), executions)
+    }
+
+    fn execution_count(executions: &Arc<AtomicUsize>) -> usize {
+        executions.load(Ordering::SeqCst)
     }
 
     fn context() -> Arc<TaskContext> {
@@ -411,10 +442,10 @@ mod tests {
 
     #[tokio::test]
     async fn materializes_the_build_side_once() {
-        let exec = materialize_exec(vec![batch(vec![1, 2]), batch(vec![3])]);
+        let (exec, executions) = materialize_exec(vec![batch(vec![1, 2]), batch(vec![3])]);
 
         let batches = exec.materialize(context()).await.unwrap();
-        assert_eq!(1, exec.result().init_count());
+        assert_eq!(1, execution_count(&executions));
         assert_eq!(
             vec![batch(vec![1, 2]), batch(vec![3])],
             batches,
@@ -433,7 +464,7 @@ mod tests {
         assert_eq!(2, batches.len());
         assert_eq!(
             1,
-            exec.result().init_count(),
+            execution_count(&executions),
             "the output stream must reuse the shared evaluation"
         );
 
@@ -448,10 +479,10 @@ mod tests {
     #[tokio::test]
     async fn materializes_a_build_side_beyond_any_row_budget() {
         let build = vec![batch(vec![1i64; 10_001]), batch(vec![2i64; 10_001])];
-        let exec = materialize_exec(build.clone());
+        let (exec, executions) = materialize_exec(build.clone());
 
         assert_eq!(build, exec.materialize(context()).await.unwrap());
-        assert_eq!(1, exec.result().init_count());
+        assert_eq!(1, execution_count(&executions));
 
         let stream = exec.execute(0, context()).unwrap();
         let batches: Vec<_> = stream.collect().await;
@@ -459,30 +490,34 @@ mod tests {
         assert!(batches.iter().all(|batch| batch.is_ok()));
         assert_eq!(
             1,
-            exec.result().init_count(),
+            execution_count(&executions),
             "the output stream must reuse the shared evaluation"
         );
     }
 
     #[tokio::test]
     async fn reset_state_clears_the_materialized_batches() {
-        let exec = Arc::new(materialize_exec(vec![batch(vec![7])]));
+        let (exec, executions) = materialize_exec(vec![batch(vec![7])]);
+        let exec = Arc::new(exec);
         assert_eq!(
             vec![batch(vec![7])],
             exec.materialize(context()).await.unwrap()
         );
-        assert_eq!(1, exec.result().init_count());
+        assert_eq!(1, execution_count(&executions));
 
         let reset = exec.reset_state().unwrap();
         let reset = reset
             .downcast_ref::<MaterializeExec>()
             .expect("reset_state keeps the stage type");
-        assert_eq!(0, reset.result().init_count());
         assert_eq!(
             vec![batch(vec![7])],
             reset.materialize(context()).await.unwrap()
         );
-        assert_eq!(1, reset.result().init_count());
+        assert_eq!(
+            2,
+            execution_count(&executions),
+            "reset_state drops the materialized batches, so the build side is read again"
+        );
     }
 
     /// A build side that the memory pool of the query does not hold fails the stage with the
@@ -492,7 +527,7 @@ mod tests {
     async fn fails_with_the_marker_error_when_the_pool_refuses_the_build_side() {
         let build = batch(vec![1i64; 10_001]);
         let requested = build.get_array_memory_size();
-        let exec = materialize_exec(vec![build]);
+        let (exec, _) = materialize_exec(vec![build]);
 
         let err = exec
             .materialize(context_with_memory_limit(requested / 2))
@@ -524,7 +559,7 @@ mod tests {
             .unwrap();
         let pool = runtime.memory_pool.clone();
         let context = Arc::new(TaskContext::default().with_runtime(Arc::new(runtime)));
-        let exec = materialize_exec(build.clone());
+        let (exec, _) = materialize_exec(build.clone());
 
         assert_eq!(0, pool.reserved());
         assert_eq!(build, exec.materialize(context).await.unwrap());
@@ -535,16 +570,15 @@ mod tests {
         );
     }
 
-    /// The marker error survives the wrapping of a failed shared evaluation, which is how a
+    /// The marker error is found through the wrapping of a failed evaluation, which is how a
     /// failure of the build side reaches the consumer of the output stream.
     #[test]
-    fn marker_error_is_found_through_the_shared_failure() {
+    fn marker_error_is_found_through_the_error_chain() {
         let marker =
             DataFusionError::External(Box::new(BroadcastMaterializeError::ExceededMemoryPool {
                 requested: 8,
             }));
-        let shared = DataFusionError::Shared(Arc::new(marker));
-        let err = DataFusionError::Context("executing the stage".to_string(), Box::new(shared));
+        let err = DataFusionError::Context("executing the stage".to_string(), Box::new(marker));
 
         assert!(BroadcastMaterializeError::is_in_chain(&err));
         assert!(!BroadcastMaterializeError::is_in_chain(

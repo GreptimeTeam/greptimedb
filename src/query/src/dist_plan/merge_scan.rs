@@ -64,6 +64,7 @@ use store_api::metrics::{REGION_QUERY_CPU_TIME, REGION_QUERY_SCANNED_BYTES};
 use store_api::storage::RegionId;
 use substrait::{DFLogicalSubstraitConvertor, SubstraitPlan};
 use table::table_name::TableName;
+use tokio::sync::OnceCell;
 use tokio::time;
 use tokio::time::Instant;
 use tracing::{Instrument, Span};
@@ -76,7 +77,7 @@ use crate::dist_plan::dyn_filter_bridge::{
     resolve_scalar_subquery_dyn_filters,
 };
 use crate::dist_plan::{
-    FilterId, MaterializeExec, MaterializedInput, OnceAsync, RemoteDynFilterProducerId,
+    FilterId, MaterializeExec, MaterializedInput, RemoteDynFilterProducerId,
     RemoteDynFilterRegistryLease, Subscriber,
 };
 use crate::metrics::{MERGE_SCAN_ERRORS_TOTAL, MERGE_SCAN_POLL_ELAPSED, MERGE_SCAN_REGIONS};
@@ -535,15 +536,15 @@ pub(crate) struct MergeScanBroadcast {
     /// The same stage as a plan node, so it can be exposed through `children()`.
     materialize_plan: Arc<dyn ExecutionPlan>,
     /// The encoded remote join with the data slot bound, shared by every region request.
-    prepared: Arc<OnceAsync<Bytes>>,
+    prepared: Arc<OnceCell<Bytes>>,
 }
 
 impl MergeScanBroadcast {
     pub(crate) fn new(materialize: Arc<MaterializeExec>) -> Self {
-        Self::with_prepared(materialize, Arc::new(OnceAsync::new()))
+        Self::with_prepared(materialize, Arc::new(OnceCell::new()))
     }
 
-    fn with_prepared(materialize: Arc<MaterializeExec>, prepared: Arc<OnceAsync<Bytes>>) -> Self {
+    fn with_prepared(materialize: Arc<MaterializeExec>, prepared: Arc<OnceCell<Bytes>>) -> Self {
         let materialize_plan: Arc<dyn ExecutionPlan> = materialize.clone();
         Self {
             materialize,
@@ -808,8 +809,9 @@ impl MergeScanExec {
                     let encode_input = bound_plan.clone();
                     let prepared = broadcast
                         .prepared
-                        .get_or_init(move || async move { Self::encode_plan(&encode_input) })
-                        .await?;
+                        .get_or_try_init(move || async move { Self::encode_plan(&encode_input) })
+                        .await
+                        .cloned()?;
                     (bound_plan, Some(prepared))
                 }
                 None => (plan, None),
@@ -1564,7 +1566,6 @@ mod tests {
     use datafusion::physical_plan::Partitioning;
     use datafusion::physical_plan::filter_pushdown::ChildFilterPushdownResult;
     use datafusion::physical_plan::repartition::RepartitionExec;
-    use datafusion::physical_plan::test::TestMemoryExec;
     use datafusion::physical_plan::{StatisticsArgs, StatisticsContext};
     use datafusion_common::DFSchema;
     use datafusion_expr::{LogicalPlanBuilder, col, lit};
@@ -1593,6 +1594,7 @@ mod tests {
 
     use super::*;
     use crate::dist_plan::DynFilterRegistryManager;
+    use crate::dist_plan::materialize_exec::test_support::CountingBuild;
     use crate::dist_plan::materialized_input::find_slot;
     use crate::options::QueryOptions;
     use crate::query_engine::{QueryEngineContext, QueryEngineState};
@@ -1812,13 +1814,11 @@ mod tests {
                 Arc::new(Int64Vector::from_slice([3, 4])) as _,
             ],
         );
-        let build = TestMemoryExec::try_new(
-            &[vec![build_batch.into_df_record_batch()]],
+        let (build, executions) = CountingBuild::new(
+            vec![build_batch.into_df_record_batch()],
             slot_schema.arrow_schema().clone(),
-            None,
-        )
-        .unwrap();
-        let materialize = Arc::new(MaterializeExec::new(Arc::new(build)));
+        );
+        let materialize = Arc::new(MaterializeExec::new(build));
 
         let regions = vec![RegionId::new(1024, 1), RegionId::new(1024, 2)];
         let handler = Arc::new(TestRegionQueryHandler::new(vec![
@@ -1856,8 +1856,7 @@ mod tests {
             false,
         )
         .unwrap()
-        .with_broadcast(MergeScanBroadcast::new(materialize.clone()));
-        let prepared = exec.broadcast.as_ref().unwrap().prepared.clone();
+        .with_broadcast(MergeScanBroadcast::new(materialize));
 
         // The merge stage owns the local build side, so plan traversal sees it.
         assert_eq!(1, exec.children().len());
@@ -1880,13 +1879,8 @@ mod tests {
         assert_int64_batch(&second[0], (20, 21));
         assert_eq!(
             1,
-            materialize.result().init_count(),
+            executions.load(Ordering::SeqCst),
             "two partitions must share one evaluation of the build side"
-        );
-        assert_eq!(
-            1,
-            prepared.init_count(),
-            "two partitions must share one encoding of the bound remote join"
         );
 
         let requests = handler.requests.lock().unwrap();
@@ -1908,8 +1902,10 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert!(
-            payloads.windows(2).all(|pair| pair[0] == pair[1]),
-            "the payload is encoded once"
+            payloads
+                .windows(2)
+                .all(|pair| std::ptr::eq::<[u8]>(pair[0].as_ref(), pair[1].as_ref())),
+            "both partitions ship the same encoded payload"
         );
     }
 
