@@ -24,7 +24,7 @@ use crate::cache::file_cache::{FileCacheRef, FileType, IndexKey};
 use crate::cache::write_cache::WriteCacheRef;
 use crate::cache::{
     CacheManagerRef, CacheStrategy, MetaValue, NarthexPrefilterBlock, PrefilterKey,
-    SstDecodedMetaKey,
+    SstDecodedMetaCache, SstDecodedMetaKey,
 };
 use crate::error::Result;
 use crate::metrics::{CACHE_HIT, CACHE_MISS};
@@ -458,61 +458,107 @@ where
     ) else {
         return loader().await.map(Arc::new);
     };
-    let reads_pages = matches!(
-        identity,
-        MetadataIdentity::SeriesColumn(..) | MetadataIdentity::SeriesBlock(..)
-    );
     let key = SstDecodedMetaKey::Narthex(identity);
-    if let Some(MetaValue::Narthex(hit)) = decoded.get(&key).await {
-        CACHE_HIT.with_label_values(&[COLUMNAR_META]).inc();
-        return Ok(T::extract(hit.value));
+    if let Some(hit) = lookup(decoded, &key).await {
+        return Ok(hit);
     }
-    CACHE_MISS.with_label_values(&[COLUMNAR_META]).inc();
-    let overhead = size_of::<SstDecodedMetaKey>() + size_of::<MetaValue>() + 2 * size_of::<usize>();
-    let cache = decoded.clone();
-    let worker_metrics = metrics.clone();
-    let worker_load = loader.clone();
-    let job = async move {
-        let result = cache
-            .try_get_with_unobserved(key, async {
-                let value = Arc::new(
-                    worker_metrics
-                        .loads
-                        .observe(worker_load())
-                        .await
-                        .map_err(|e| Uncached::Error(Arc::new(e)))?,
-                );
-                let retained = weight(&value).saturating_add(overhead);
-                if let Ok(weight) = u32::try_from(retained)
-                    && u64::from(weight) <= cache.capacity()
-                {
-                    Ok(MetaValue::Narthex(DecodedValue {
-                        value: T::wrap(value),
-                        weight,
-                    }))
-                } else {
-                    Err(Uncached::Value(value))
-                }
+    let job = {
+        let decoded = decoded.clone();
+        let metrics = metrics.clone();
+        let worker_load = loader.clone();
+        async move {
+            load_cached(&decoded, &metrics, key, weight, async move {
+                worker_load().await
             })
-            .await;
-        match result {
-            Ok(MetaValue::Narthex(entry)) => Ok(T::extract(entry.value)),
-            Ok(MetaValue::Parquet(_)) => unreachable!("Narthex key contains Parquet metadata"),
-            Err(result) => match result.as_ref() {
-                Uncached::Value(value) => Ok(value.clone()),
-                Uncached::Error(error) => {
-                    Err(crate::error::LoadSstMetaSnafu.into_error(error.clone()))
-                }
-            },
+            .await
         }
     };
-    // A decoded fill may submit a page load to this same pool.
-    if reads_pages {
-        return job.await;
-    }
     match manager.narthex_load_pool().run(job).await {
         Some(result) => result,
         None => metrics.loads.observe(loader()).await.map(Arc::new),
+    }
+}
+
+/// Loads a decoded column or block in the caller so it can borrow the scan's metrics.
+/// The initializer can request pages from the load pool.
+pub(crate) async fn load_inline<T>(
+    cache: &MetadataCache,
+    identity: MetadataIdentity,
+    weight: impl FnOnce(&T) -> usize + Send,
+    loader: impl Future<Output = Result<T>> + Send,
+) -> Result<Arc<T>>
+where
+    T: MetadataValue + Send + Sync + 'static,
+{
+    let Some(manager) = cache.memory.as_ref() else {
+        return loader.await.map(Arc::new);
+    };
+    let (Some(decoded), Some(metrics)) = (
+        &manager.sst_decoded_meta_cache,
+        &manager.columnar_load_metrics,
+    ) else {
+        return loader.await.map(Arc::new);
+    };
+    let key = SstDecodedMetaKey::Narthex(identity);
+    if let Some(hit) = lookup(decoded, &key).await {
+        return Ok(hit);
+    }
+    load_cached(decoded, metrics, key, weight, loader).await
+}
+
+async fn lookup<T: MetadataValue>(
+    cache: &SstDecodedMetaCache,
+    key: &SstDecodedMetaKey,
+) -> Option<Arc<T>> {
+    if let Some(MetaValue::Narthex(hit)) = cache.get(key).await {
+        CACHE_HIT.with_label_values(&[COLUMNAR_META]).inc();
+        Some(T::extract(hit.value))
+    } else {
+        CACHE_MISS.with_label_values(&[COLUMNAR_META]).inc();
+        None
+    }
+}
+
+async fn load_cached<T>(
+    cache: &SstDecodedMetaCache,
+    metrics: &common_cache::metrics::CacheMetrics,
+    key: SstDecodedMetaKey,
+    weight: impl FnOnce(&T) -> usize + Send,
+    loader: impl Future<Output = Result<T>> + Send,
+) -> Result<Arc<T>>
+where
+    T: MetadataValue + Send + Sync + 'static,
+{
+    let overhead = size_of::<SstDecodedMetaKey>() + size_of::<MetaValue>() + 2 * size_of::<usize>();
+    let result = cache
+        .try_get_with_unobserved(key, async {
+            let value = Arc::new(
+                metrics
+                    .loads
+                    .observe(loader)
+                    .await
+                    .map_err(|e| Uncached::Error(Arc::new(e)))?,
+            );
+            let retained = weight(&value).saturating_add(overhead);
+            if let Ok(weight) = u32::try_from(retained)
+                && u64::from(weight) <= cache.capacity()
+            {
+                Ok(MetaValue::Narthex(DecodedValue {
+                    value: T::wrap(value),
+                    weight,
+                }))
+            } else {
+                Err(Uncached::Value(value))
+            }
+        })
+        .await;
+    match result {
+        Ok(MetaValue::Narthex(entry)) => Ok(T::extract(entry.value)),
+        Ok(MetaValue::Parquet(_)) => unreachable!("Narthex key contains Parquet metadata"),
+        Err(result) => match result.as_ref() {
+            Uncached::Value(value) => Ok(value.clone()),
+            Uncached::Error(error) => Err(crate::error::LoadSstMetaSnafu.into_error(error.clone())),
+        },
     }
 }
 
@@ -540,21 +586,18 @@ mod tests {
         );
         let value = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            load(
-                Some(&cache),
+            load_inline(
+                &cache,
                 identity,
                 |_| size_of::<series::reader::Decoded>(),
-                move || {
-                    let manager = manager.clone();
-                    async move {
-                        Ok(series::reader::Decoded::Null(
-                            manager
-                                .narthex_load_pool()
-                                .run(async { 42_usize })
-                                .await
-                                .unwrap(),
-                        ))
-                    }
+                async move {
+                    Ok(series::reader::Decoded::Null(
+                        manager
+                            .narthex_load_pool()
+                            .run(async { 42_usize })
+                            .await
+                            .unwrap(),
+                    ))
                 },
             ),
         )

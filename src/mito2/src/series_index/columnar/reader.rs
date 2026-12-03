@@ -720,17 +720,12 @@ async fn get_query_column(
     if let Some(column) = block.columns.iter().find(|column| column.name == name)
         && let Some((cache, key)) = area.series_column(column.payload.offset)
     {
-        let area = area.clone();
-        let column = column.clone();
         let (rows, first, last) = (block.rows as usize, block.first, block.last);
-        return metadata_cache::load(
-            Some(cache),
+        return metadata_cache::load_inline(
+            cache,
             key,
             Decoded::retained_size,
-            move || async move {
-                let mut metrics = ColumnarReadMetrics::default();
-                decode_column_chunk(&area, &column, rows, first, last, &mut metrics).await
-            },
+            decode_column_chunk(area, column, rows, first, last, metrics),
         )
         .await;
     }
@@ -851,10 +846,11 @@ async fn cached_block_projection(
     block
         .columns
         .retain(|column| column.name != ROW_COUNT_COLUMN && column.name != TABLE_ID_COLUMN);
-    let loaded = metadata_cache::load(
-        Some(cache),
+    let loaded = metadata_cache::load_inline(
+        cache,
         identity,
         |columns: &DecodedProjection| {
+            // Charge shared columns because a block can outlive their column entries.
             let entries = columns.capacity() * size_of::<(String, Arc<Decoded>)>();
             entries
                 + columns
@@ -864,18 +860,17 @@ async fn cached_block_projection(
                     })
                     .sum::<usize>()
         },
-        move || async move {
+        async {
             let projection = block
                 .columns
                 .iter()
                 .map(|column| column.name.clone())
                 .collect::<Vec<_>>();
             let mut decoded = seed;
-            let mut metrics = ColumnarReadMetrics::default();
-            prefetch_projection(&area, &block, &projection, &mut decoded, &mut metrics).await?;
+            prefetch_projection(&area, &block, &projection, &mut decoded, metrics).await?;
             for column in &block.columns {
                 if !decoded.contains_key(&column.name) {
-                    let value = load_column_chunk(&area, column, &block, &mut metrics).await?;
+                    let value = load_column_chunk(&area, column, &block, metrics).await?;
                     decoded.insert(column.name.clone(), Arc::new(value));
                 }
             }
