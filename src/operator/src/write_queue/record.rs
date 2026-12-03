@@ -103,7 +103,8 @@ pub struct CompatibilitySidecar {
 
 /// A charge reserved by the ledger and possibly shared by several records.
 ///
-/// The charge is released when the last clone of the guard is dropped.
+/// A caller creating the guard must include its `Arc<ChargeGuard>` wrapper in
+/// the reservation; the last clone releases the charge.
 pub type SharedCharge = Arc<ChargeGuard>;
 
 /// The retained-charge estimate supplied when a record is constructed.
@@ -115,13 +116,16 @@ pub type SharedCharge = Arc<ChargeGuard>;
 pub enum RecordCharge {
     /// The caller can account for every retained allocation of this record.
     Estimated {
-        /// Conservative estimate of the retained bytes this record owns
-        /// exclusively; allocations shared with other records belong in
-        /// `shared` and must not be counted here. The fixed per-record overhead
-        /// separately covers the `Record` and its queue bookkeeping.
+        /// Conservative estimate of the dynamic bytes this record owns
+        /// exclusively, including its `RegionRequest`, sidecar, the backing
+        /// buffer of `shared`, and other retained exclusive allocations. The
+        /// `Vec` header is part of `Record` and covered by the fixed
+        /// per-record overhead; shared allocations belong in `shared`.
         exclusive_bytes: u64,
         /// Guards for allocations shared with other queue records. Every guard
-        /// must belong to the ledger used by the admitting `Admission`.
+        /// must belong to the admitting ledger. A shared allocation, including
+        /// its `Arc<ChargeGuard>` wrapper, is charged once by the reservation
+        /// that created the guard and not counted in `exclusive_bytes`.
         shared: Vec<SharedCharge>,
     },
     /// The caller cannot provide a safe estimate for the retained charge;
@@ -386,5 +390,59 @@ impl Record {
     /// Marks an unpublished record as cancelled.
     pub fn cancel_before_publication(&mut self) -> Result<(), RecordStateError> {
         self.transition(RecordState::CancelledBeforePublication)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record() -> Record {
+        let region_id = RegionId::new(1024, 1);
+        Record::new(RecordInit {
+            region_id,
+            first_peer: Peer {
+                id: 1,
+                addr: "127.0.0.1:4001".to_string(),
+            },
+            first_round_ordinal: 0,
+            peer_batch_slot: 0,
+            disposition: FirstRoundDisposition::FirstRoundNotSubmitted,
+            retry_hint: RetryHint::Retryable,
+            attribution: Default::default(),
+            request: Arc::new(RegionRequest::default()),
+            sidecar: CompatibilitySidecar {
+                table: TableIdent {
+                    table_id: 1024,
+                    version: 0,
+                },
+                route_version: 0,
+                partition_expr_version: 0,
+                columns: BTreeMap::new(),
+            },
+            planned_policy: ReplayPolicy {
+                engine: "mito".to_string(),
+                append_mode: false,
+                instant_ttl: false,
+                primary_key_encoding: PrimaryKeyEncoding::Dense,
+                flow_decision: FlowDecision::NonFlow,
+            },
+            retry_budget: Duration::from_secs(60),
+            charge: RecordCharge::Unmeasurable,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn test_start_admission_window_overflow_leaves_window_unchanged() {
+        let mut record = record();
+        record.retry_budget = Duration::MAX;
+        let before = record.retry_window();
+
+        assert_eq!(
+            record.start_admission_window(Instant::now()),
+            Err(RecordInitError::DeadlineOverflow)
+        );
+        assert_eq!(record.retry_window(), before);
     }
 }

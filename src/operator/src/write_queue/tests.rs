@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
+use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
 use std::task::{Context, Poll, Wake, Waker};
@@ -20,7 +21,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use api::v1::region::region_request::Body;
-use api::v1::region::{InsertRequest, InsertRequests, RegionRequest};
+use api::v1::region::{
+    BulkInsertRequest, DeleteRequest, DeleteRequests, InsertRequest, InsertRequests, RegionRequest,
+};
 use common_error::ext::RetryHint;
 use common_meta::peer::Peer;
 use store_api::codec::PrimaryKeyEncoding;
@@ -33,7 +36,7 @@ use super::*;
 /// Ledger overhead contract asserted by these tests. These values are kept
 /// independent from the production ledger constants so a change to either
 /// side fails the tests instead of moving the expectation with it.
-const TEST_RECORD_OVERHEAD: u64 = 256;
+const TEST_RECORD_OVERHEAD: u64 = 272;
 const TEST_COMPLETION_OVERHEAD: u64 = 144;
 const TEST_TABLE_ID: u32 = 1024;
 
@@ -86,6 +89,41 @@ fn insert_request(region_ids: &[RegionId]) -> Arc<RegionRequest> {
                 .collect(),
         })),
     })
+}
+
+fn delete_request(region_ids: &[RegionId]) -> Arc<RegionRequest> {
+    Arc::new(RegionRequest {
+        header: None,
+        body: Some(Body::Deletes(DeleteRequests {
+            requests: region_ids
+                .iter()
+                .map(|region_id| DeleteRequest {
+                    region_id: region_id.as_u64(),
+                    rows: None,
+                    partition_expr_version: None,
+                })
+                .collect(),
+        })),
+    })
+}
+
+fn bulk_insert_request(region_id: RegionId) -> Arc<RegionRequest> {
+    Arc::new(RegionRequest {
+        header: None,
+        body: Some(Body::BulkInsert(BulkInsertRequest {
+            region_id: region_id.as_u64(),
+            partition_expr_version: None,
+            aligned_schema_version: None,
+            skip_wal: false,
+            body: None,
+        })),
+    })
+}
+
+fn shared_guard_vec(shared: &SharedCharge) -> Vec<SharedCharge> {
+    let mut guards = Vec::with_capacity(1);
+    guards.push(Arc::clone(shared));
+    guards
 }
 
 fn record_init(charge: RecordCharge, retry_budget: Duration) -> RecordInit {
@@ -361,6 +399,61 @@ fn test_admission_rejects_closed_and_draining() {
 }
 
 #[test]
+fn test_publish_and_queue_transition_are_serialized() {
+    let ledger = MemoryLedger::new(10_000, 10);
+    let admission = Admission::new(ledger.clone());
+    let barrier = Arc::new(Barrier::new(2));
+
+    let publisher = {
+        let admission = admission.clone();
+        let barrier = Arc::clone(&barrier);
+        thread::spawn(move || {
+            barrier.wait();
+            admission.publish(record(10))
+        })
+    };
+    let transitioner = {
+        let admission = admission.clone();
+        let barrier = Arc::clone(&barrier);
+        thread::spawn(move || {
+            barrier.wait();
+            admission.transition(QueueState::Draining)
+        })
+    };
+
+    let publish_result = publisher.join().unwrap();
+    assert!(transitioner.join().unwrap().is_ok());
+    match publish_result {
+        Ok(admitted) => {
+            assert_eq!(ledger.retained_records(), 1);
+            drop(admitted);
+        }
+        Err(reason) => {
+            assert_eq!(reason, RejectReason::Unavailable);
+            assert_eq!(ledger.retained_bytes(), 0);
+            assert_eq!(ledger.retained_records(), 0);
+        }
+    }
+
+    // Draining was entered after a successful publish, or won the race; either
+    // way it rejects every later publication.
+    match admission.publish(record(10)) {
+        Err(reason) => assert_eq!(reason, RejectReason::Unavailable),
+        Ok(_) => panic!("expected Draining to reject admission"),
+    }
+    assert_eq!(ledger.retained_bytes(), 0);
+    assert_eq!(ledger.retained_records(), 0);
+
+    admission.transition(QueueState::Closed).unwrap();
+    match admission.publish(record(10)) {
+        Err(reason) => assert_eq!(reason, RejectReason::Closed),
+        Ok(_) => panic!("expected Closed to reject admission"),
+    }
+    assert_eq!(ledger.retained_bytes(), 0);
+    assert_eq!(ledger.retained_records(), 0);
+}
+
+#[test]
 fn test_cancel_before_publication_is_charge_neutral() {
     let ledger = MemoryLedger::new(10_000, 10);
     let admission = Admission::new(ledger.clone());
@@ -484,6 +577,67 @@ fn test_admission_accepts_single_region_request() {
     assert_eq!(ledger.retained_records(), 1);
 
     drop(admitted);
+    assert_eq!(ledger.retained_bytes(), 0);
+    assert_eq!(ledger.retained_records(), 0);
+}
+
+#[test]
+fn test_admission_accepts_single_delete_request() {
+    let ledger = MemoryLedger::new(u64::MAX, 10);
+    let admission = Admission::new(ledger.clone());
+
+    let mut candidate = record(10);
+    let target = candidate.region_id;
+    candidate.request = delete_request(&[target]);
+
+    let admitted = admission.publish(candidate).unwrap();
+    assert_eq!(
+        admitted.record().request_region_id(),
+        Some(admitted.record().region_id)
+    );
+    assert_eq!(admitted.record().state(), RecordState::Runnable);
+    assert_eq!(ledger.retained_records(), 1);
+
+    drop(admitted);
+    assert_eq!(ledger.retained_bytes(), 0);
+    assert_eq!(ledger.retained_records(), 0);
+}
+
+#[test]
+fn test_admission_accepts_bulk_insert_request() {
+    let ledger = MemoryLedger::new(u64::MAX, 10);
+    let admission = Admission::new(ledger.clone());
+
+    let mut candidate = record(10);
+    let target = candidate.region_id;
+    candidate.request = bulk_insert_request(target);
+
+    let admitted = admission.publish(candidate).unwrap();
+    assert_eq!(
+        admitted.record().request_region_id(),
+        Some(admitted.record().region_id)
+    );
+    assert_eq!(admitted.record().state(), RecordState::Runnable);
+    assert_eq!(ledger.retained_records(), 1);
+
+    drop(admitted);
+    assert_eq!(ledger.retained_bytes(), 0);
+    assert_eq!(ledger.retained_records(), 0);
+}
+
+#[test]
+fn test_admission_rejects_multi_region_delete_request_without_accounting_changes() {
+    let ledger = MemoryLedger::new(u64::MAX, 10);
+    let admission = Admission::new(ledger.clone());
+
+    let mut multi = record(10);
+    let target = multi.region_id;
+    multi.request = delete_request(&[target, RegionId::new(target.table_id(), 2)]);
+
+    match admission.publish(multi) {
+        Err(reason) => assert_eq!(reason, RejectReason::Unavailable),
+        Ok(_) => panic!("expected a multi-region delete request to be rejected"),
+    }
     assert_eq!(ledger.retained_bytes(), 0);
     assert_eq!(ledger.retained_records(), 0);
 }
@@ -736,6 +890,52 @@ fn test_admission_rejects_mixed_ledger_shared_charges_atomically() {
 
     drop(shared_b);
     assert_eq!(ledger_b.retained_bytes(), 0);
+}
+
+#[test]
+fn test_shared_charge_and_vec_buffer_are_accounted_once() {
+    let ledger = MemoryLedger::new(u64::MAX, 10);
+    let admission = Admission::new(ledger.clone());
+
+    // The shared reservation covers the shared data and the Arc<ChargeGuard>
+    // wrapper; the Vec backing buffer is exclusive to each record.
+    let wrapper = 2 * size_of::<usize>() + size_of::<ChargeGuard>();
+    let shared_bytes = 96 + wrapper as u64;
+    let shared = Arc::new(ledger.reserve(shared_bytes).unwrap());
+    assert_eq!(ledger.retained_bytes(), shared_bytes);
+
+    let first_guards = shared_guard_vec(&shared);
+    let first_buffer = first_guards.capacity() as u64 * size_of::<SharedCharge>() as u64;
+    let second_guards = shared_guard_vec(&shared);
+    let second_buffer = second_guards.capacity() as u64 * size_of::<SharedCharge>() as u64;
+
+    let first = admission
+        .publish(record_with_shared(10 + first_buffer, first_guards))
+        .unwrap();
+    let second = admission
+        .publish(record_with_shared(10 + second_buffer, second_guards))
+        .unwrap();
+
+    let first_total = expected_record_bytes(10 + first_buffer);
+    let second_total = expected_record_bytes(10 + second_buffer);
+    assert_eq!(
+        ledger.retained_bytes(),
+        shared_bytes + first_total + second_total
+    );
+    assert_eq!(ledger.retained_records(), 2);
+
+    drop(shared);
+    assert_eq!(
+        ledger.retained_bytes(),
+        shared_bytes + first_total + second_total,
+        "both records still hold the shared charge"
+    );
+
+    first.settle(FinalSettlement::Applied).unwrap();
+    assert_eq!(ledger.retained_bytes(), shared_bytes + second_total);
+    second.settle(FinalSettlement::Applied).unwrap();
+    assert_eq!(ledger.retained_bytes(), 0);
+    assert_eq!(ledger.retained_records(), 0);
 }
 
 #[test]
@@ -1000,6 +1200,22 @@ async fn test_wait_times_out_for_settlement_recorded_after_deadline() {
             FinalSettlement::Applied,
             deadline + Duration::from_millis(1),
         )
+        .unwrap();
+
+    assert_eq!(completion.wait(deadline).await, CompletionWait::Timeout);
+}
+
+#[tokio::test]
+async fn test_wait_uses_recorded_settlement_time_not_observation_time() {
+    let ledger = MemoryLedger::new(u64::MAX, 10);
+    let (entry, completion) = completion_entry_handle(&ledger);
+    let now = Instant::now();
+    let deadline = now + Duration::from_secs(1);
+
+    // The settlement is recorded after the deadline even though the waiter
+    // observes it before the deadline: the recorded instant decides.
+    entry
+        .settle_at(FinalSettlement::Applied, now + Duration::from_secs(2))
         .unwrap();
 
     assert_eq!(completion.wait(deadline).await, CompletionWait::Timeout);
