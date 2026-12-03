@@ -3784,13 +3784,25 @@ fn agg_raw_chunk(
     timestamps: &[i64],
     values: &[f64],
 ) -> RawSeriesChunk {
+    agg_raw_chunk_with_last(schema, key, metric, timestamps, values, true)
+}
+
+/// One raw chunk of `metric`, keyed by `key`, with an explicit series-ending flag.
+fn agg_raw_chunk_with_last(
+    schema: &SeriesSchema,
+    key: &[u8],
+    metric: SeriesLabels,
+    timestamps: &[i64],
+    values: &[f64],
+    is_last: bool,
+) -> RawSeriesChunk {
     RawSeriesChunk::try_new(
         schema,
         Buffer::from_slice_ref(key),
         Some(metric),
         RawTimestamps::try_new(ScalarBuffer::from(timestamps.to_vec())).unwrap(),
         SeriesFields::one(Samples::from_float(Float64Array::from(values.to_vec()))),
-        true,
+        is_last,
     )
     .unwrap()
 }
@@ -3854,7 +3866,8 @@ fn aggregate_results(output: &[EvaluatedChunk]) -> Vec<AggSeries> {
     results
 }
 
-/// Pushes `chunks` into the tree's only input, ends it, and collects what the root reports.
+/// Pushes `chunks` into the tree's only input, ends it, and collects what the root reports. The
+/// aggregate at the root must not answer before the input ends.
 fn run_aggregate_tree(tree: &NativeTree, chunks: Vec<RawSeriesChunk>) -> Vec<AggSeries> {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 26));
     let state = NativeExecutionState::try_new(tree, pool, None).unwrap();
@@ -3863,6 +3876,10 @@ fn run_aggregate_tree(tree: &NativeTree, chunks: Vec<RawSeriesChunk>) -> Vec<Agg
         execution
             .push_raw(InputId::new(0), chunk)
             .unwrap_or_else(|error| panic!("a source chunk was refused: {error}"));
+        assert!(
+            execution.next_chunk().unwrap().is_none(),
+            "the aggregate answered before its input ended"
+        );
     }
     let output = execution
         .finish()
@@ -4034,13 +4051,30 @@ fn a_compiled_sum_over_a_rate_groups_the_window_it_reads() {
     let schema = raw_schema();
     let timestamps: Vec<i64> = (0..=80).map(|index| index * 5_000).collect();
     let values: Vec<f64> = (0..=80).map(|index| f64::from(index) + 1.0).collect();
+    assert_eq!(
+        run_aggregate_tree(&tree, Vec::new()),
+        Vec::new(),
+        "empty input invented a group"
+    );
+    // Series `a` arrives in two chunks, so the window carries its state across the split before
+    // handing the series to the aggregate.
+    let metric_a = agg_metric("x", &[("job", "api"), ("instance", "a")]);
     let chunks = vec![
-        agg_raw_chunk(
+        agg_raw_chunk_with_last(
             &schema,
             b"a",
-            agg_metric("x", &[("job", "api"), ("instance", "a")]),
-            &timestamps,
-            &values,
+            metric_a.clone(),
+            &timestamps[..41],
+            &values[..41],
+            false,
+        ),
+        agg_raw_chunk_with_last(
+            &schema,
+            b"a",
+            metric_a,
+            &timestamps[41..],
+            &values[41..],
+            true,
         ),
         agg_raw_chunk(
             &schema,
