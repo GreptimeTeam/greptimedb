@@ -620,6 +620,7 @@ mod tests {
             generation: FileId::random(),
             part_id: 0,
         };
+        let mut metrics = crate::metrics::ColumnarReadMetrics::default();
         for (generation, rows) in [
             (part.generation, 3),
             (FileId::random(), 4),
@@ -632,21 +633,20 @@ mod tests {
                 },
                 32,
             );
-            let value = load(
-                Some(&cache),
-                identity,
-                |_| size_of::<Decoded>(),
-                move || async move { Ok(Decoded::Null(rows)) },
-            )
+            let value = load_inline(&cache, identity, |_| size_of::<Decoded>(), async {
+                *metrics.counts.entry("series_column_reads").or_default() += 1;
+                Ok(Decoded::Null(rows))
+            })
             .await
             .unwrap();
             assert!(matches!(*value, Decoded::Null(n) if n == rows));
         }
-        let block = load(
-            Some(&cache),
+        assert_eq!(metrics.counts["series_column_reads"], 2);
+        let block = load_inline(
+            &cache,
             MetadataIdentity::SeriesBlock(part, 32),
             |_| 256,
-            || async {
+            async {
                 Ok(DecodedProjection::from([(
                     "tag".to_owned(),
                     Arc::new(Decoded::Null(5)),
