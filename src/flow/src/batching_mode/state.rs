@@ -1310,6 +1310,19 @@ mod test {
                 ((Timestamp::new_second(8), Some(Timestamp::new_second(10))), (Timestamp::new_second(5), Some(Timestamp::new_second(10)))),
                 ((Timestamp::new_second(8), Some(Timestamp::new_second(9))), (Timestamp::new_second(5), Some(Timestamp::new_second(10)))),
             ],
+        },
+        // Month windows are 28-31 days wide, so they must not be aligned by a
+        // width probed from a single month (November, 30 days).
+        TestCase{
+            sql: "SELECT date_trunc('month', ts) AS time_window FROM numbers_with_ts GROUP BY time_window;".to_string(),
+            aligns: vec![
+                // 2024-01-01 -> 2024-01-01
+                ((Timestamp::new_second(1704067200), None), (Timestamp::new_second(1704067200), None)),
+                // [2023-12-15, 2024-01-01) -> [2023-12-01, 2024-01-01)
+                ((Timestamp::new_second(1702598400), Some(Timestamp::new_second(1704067200))), (Timestamp::new_second(1701388800), Some(Timestamp::new_second(1704067200)))),
+                // [2024-02-10, 2024-02-11) -> [2024-02-01, 2024-03-01)
+                ((Timestamp::new_second(1707523200), Some(Timestamp::new_second(1707609600))), (Timestamp::new_second(1706745600), Some(Timestamp::new_second(1709251200)))),
+            ],
         }];
 
         let query_engine = create_test_query_engine();
