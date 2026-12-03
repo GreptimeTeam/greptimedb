@@ -2327,6 +2327,7 @@ dependencies = [
  "strum 0.27.1",
  "tokio",
  "toml 0.8.23",
+ "uuid",
  "zeroize",
 ]
 

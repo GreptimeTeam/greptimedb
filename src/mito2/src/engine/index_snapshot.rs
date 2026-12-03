@@ -14,6 +14,7 @@
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use common_base::file_key::StorageFileKey;
 use common_base::range_read::RangeReader;
 use common_error::ext::BoxedError;
 use common_time::range::TimestampRange;
@@ -24,6 +25,7 @@ use store_api::metadata::RegionMetadataRef;
 use store_api::storage::FileRef;
 
 use crate::error::InvalidRequestSnafu;
+use crate::sst::file::FileHandle;
 use crate::sst::index::puffin_manager::{SstPuffinManager, SstPuffinReader};
 use crate::sst::version::SstVersionRef;
 
@@ -34,9 +36,8 @@ pub(crate) struct MitoIndexSnapshot {
 }
 
 impl MitoIndexSnapshot {
-    async fn reader(&self, file: &FileRef) -> Result<SstPuffinReader, BoxedError> {
-        let handle = self
-            .ssts
+    fn indexed_file(&self, file: &FileRef) -> Result<&FileHandle, BoxedError> {
+        self.ssts
             .levels()
             .iter()
             .filter_map(|level| level.files.get(&file.file_id))
@@ -49,7 +50,11 @@ impl MitoIndexSnapshot {
                 region_id: self.metadata.region_id,
                 reason: format!("Index {file:?} is absent from this snapshot"),
             })
-            .map_err(BoxedError::new)?;
+            .map_err(BoxedError::new)
+    }
+
+    async fn reader(&self, file: &FileRef) -> Result<SstPuffinReader, BoxedError> {
+        let handle = self.indexed_file(file)?;
         let size = handle.meta_ref().index_file_size;
         Ok(self
             .manager
@@ -102,6 +107,14 @@ impl RegionIndexSnapshot for MitoIndexSnapshot {
         )
     }
 
+    fn index_file_key(&self, file: &FileRef) -> Result<StorageFileKey<FileRef>, BoxedError> {
+        let handle = self.indexed_file(file)?;
+        Ok(self
+            .manager
+            .file_key(&handle.index_id())
+            .map_handle(|_| file.clone()))
+    }
+
     async fn blob_metadata(
         &self,
         file: &FileRef,
@@ -115,6 +128,7 @@ impl RegionIndexSnapshot for MitoIndexSnapshot {
             .map_err(BoxedError::new)?;
         Ok(metadata.map(|blob| IndexBlobMetadata {
             stored_length: blob.length,
+            is_compressed: blob.compression_codec.is_some(),
             properties: blob.properties,
         }))
     }

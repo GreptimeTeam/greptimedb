@@ -3126,6 +3126,18 @@ async fn test_async_compaction_builds_and_manual_rebuild_maintains_sketch() {
                 .is_empty()
         );
     }
+    let original_key = compact_snapshot.index_file_key(&compact_file).unwrap();
+    let other_snapshot = engine.index_snapshot(region_id).unwrap();
+    assert_eq!(
+        original_key,
+        other_snapshot.index_file_key(&compact_file).unwrap()
+    );
+    let blob = compact_snapshot
+        .blob_metadata(&compact_file, "test.sketch")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!blob.is_compressed);
     let before_inputs = provider.readable_inputs.lock().unwrap().len();
     let before_creates = provider.creates.load(Ordering::Relaxed);
     engine
@@ -3148,6 +3160,9 @@ async fn test_async_compaction_builds_and_manual_rebuild_maintains_sketch() {
         &4usize.to_le_bytes()
     );
     let rebuilt = engine.index_snapshot(region_id).unwrap();
+    let rebuilt_file = rebuilt.files(all, None).next().unwrap().unwrap().file;
+    assert_ne!(original_key, rebuilt.index_file_key(&rebuilt_file).unwrap());
+    assert!(rebuilt.index_file_key(&compact_file).is_err());
     assert!(
         rebuilt
             .read_blob(&compact_file, "test.sketch")
