@@ -759,6 +759,16 @@ impl SstWriteRequest {
             self.max_sequence
         }
     }
+
+    /// Whether this write keeps the source rows' own `__sequence` values.
+    ///
+    /// A Narthex write bypasses the Parquet writer, and [`Self::sequence_override`]
+    /// replaces the source numbers, so neither keeps them. This states only what the
+    /// encoder does to the column; a caller that states `RowSequenceProvenance::Original`
+    /// must also prove the source numbers themselves.
+    pub(crate) fn keeps_source_row_sequences(&self) -> bool {
+        self.sst_write_format != FormatType::Narthex && self.sequence_override().is_none()
+    }
 }
 
 /// Index inputs for SST bytes that were encoded outside [ParquetWriter].
