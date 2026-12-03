@@ -32,6 +32,7 @@ use super::{
     AXIS_ROWS_READ, InstantCandidateSpan, info_sample_times, instant_candidate_span,
     select_instants, timestamp_of_evaluated, timestamp_of_selection,
 };
+use crate::golden::blocks;
 use crate::grid_series::GridSeriesBuilder;
 use crate::grid_series::reference::{Labels, labels_of, metric_of};
 
@@ -348,48 +349,26 @@ fn values_by_position(series: &Series) -> Vec<(usize, Vec<Option<u64>>)> {
 fn timestamp_matches_prometheus() {
     const LOOKBACK_MS: i64 = 25_000;
     let mut checked = 0;
-    for case in include_str!("timestamp_cases.txt")
-        .split("end\n")
-        .filter(|case| case.contains("case "))
-    {
-        let lines: Vec<&str> = case.lines().filter(|line| !line.starts_with('#')).collect();
-        let spec: Vec<&str> = lines[0].split_whitespace().skip(1).collect();
+    for case in blocks(include_str!("timestamp_cases.txt")) {
+        assert!(case.error.is_none(), "{}: expects no errors", case.header);
+        let spec: Vec<&str> = case.header.split_whitespace().collect();
         let offset: i64 = spec[1].parse().unwrap();
-        let grid: Vec<i64> = lines[2]
-            .split_whitespace()
-            .skip(1)
-            .map(|value| value.parse().unwrap())
-            .collect();
-        let (start, step, points) = (grid[0], grid[1], grid[2] as u64);
+        let (start, step, points) = (case.grid.start_ms, case.grid.step_ms, case.grid.len);
         let schema = grid_schema(1, start, step, points);
         let end = start + (points as i64 - 1) * step;
         let mut actual = BTreeMap::new();
         let mut expected = BTreeMap::new();
-        for line in &lines[3..] {
-            let (kind, rest) = line.split_once(' ').unwrap();
-            let (labels, values) = rest.split_once(" ;").unwrap();
-            let labels: Labels = labels
-                .split(',')
-                .filter(|pair| *pair != "-")
-                .map(|pair| {
-                    let (name, value) = pair.split_once('=').unwrap();
-                    (name.to_string(), value.to_string())
-                })
-                .collect();
-            let points: Vec<(i64, u64)> = values
-                .split_whitespace()
-                .map(|point| {
-                    let (at, bits) = point.split_once(':').unwrap();
-                    (at.parse().unwrap(), u64::from_str_radix(bits, 16).unwrap())
-                })
-                .collect();
-            match kind {
+        for line in &case.lines {
+            let labels = line.labels(',');
+            match line.kind {
                 "raw" => {
-                    let times: Vec<i64> = points.iter().map(|(at, _)| *at).collect();
+                    let times: Vec<i64> = line.points.iter().map(|&(at, _)| at).collect();
                     let fields = SeriesFields::one(Samples::from_float(Float64Array::from(
-                        points
+                        line.points
                             .iter()
-                            .map(|(_, bits)| f64::from_bits(*bits))
+                            .map(|&(_, bits)| {
+                                f64::from_bits(u64::from_str_radix(bits, 16).unwrap())
+                            })
                             .collect::<Vec<_>>(),
                     )));
                     let time = axis(&times);
@@ -425,19 +404,20 @@ fn timestamp_matches_prometheus() {
                     }
                 }
                 "result" => {
-                    let values = points
+                    let values = line
+                        .float_points()
                         .into_iter()
-                        .map(|(position, bits)| (position as usize, vec![Some(bits)]))
+                        .map(|(position, bits)| (position, vec![Some(bits)]))
                         .collect::<Vec<_>>();
                     expected.insert(labels, values);
                 }
                 other => panic!("unexpected line {other}"),
             }
         }
-        assert_eq!(actual, expected, "{case}");
+        assert_eq!(actual, expected, "{}", case.expr.unwrap());
         checked += 1;
     }
-    assert!(checked > 40, "{checked}");
+    assert_eq!(checked, 44);
 }
 
 /// The series `info()` reads holds the original time in milliseconds, keeps its labels, and

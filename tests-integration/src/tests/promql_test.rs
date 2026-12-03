@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -40,6 +41,7 @@ use query::options::QueryOptions;
 use query::parser::{PromQuery, QueryLanguageParser, QueryStatement};
 use query::physical_wrapper::{PhysicalPlanWrapper, PhysicalPlanWrapperRef};
 use query::promql::planner::NATIVE_PROMQL_EXTENSION_KEY;
+use query::promql::window::windowed_eval_stmt;
 use rstest::rstest;
 use rstest_reuse::apply;
 use servers::query_handler::sql::SqlQueryHandler;
@@ -2750,6 +2752,194 @@ async fn native_tql_discovers_metrics_like_the_prometheus_handler() {
     assert_eq!(2, rows);
 }
 
+/// A selector's `or` alternatives narrow the one scan below the node.
+///
+/// The groups are row filters over one table, so a series both groups keep is read once. The existing
+/// plan pushes none of them down: promql-parser moves the matchers before the first `or` into that
+/// `or`'s own group, and `matchers_to_expr` reads only `matchers.matchers`, so for this query it
+/// applies no matcher at all and answers every series of the table - hence `native_or_pair`'s third
+/// series, which the fixture states rather than hides.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_or_matchers_narrow_the_scan() {
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_or_matchers",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    execute_all(
+        &instance,
+        "CREATE TABLE native_or_phy (ts TIMESTAMP TIME INDEX, v DOUBLE) \
+             ENGINE=metric WITH (\"physical_metric_table\" = \"\"); \
+         CREATE TABLE native_or_pair (host STRING NULL, ts TIMESTAMP NOT NULL, v DOUBLE NULL, \
+             TIME INDEX (ts), PRIMARY KEY (host)) \
+             ENGINE=metric WITH (on_physical_table = 'native_or_phy'); \
+         CREATE TABLE native_or_overlap (host STRING NULL, ts TIMESTAMP NOT NULL, v DOUBLE NULL, \
+             TIME INDEX (ts), PRIMARY KEY (host)) \
+             ENGINE=metric WITH (on_physical_table = 'native_or_phy'); \
+         INSERT INTO native_or_pair (host, ts, v) VALUES ('a', 0, 2), ('b', 0, 4), ('c', 0, 8); \
+         INSERT INTO native_or_overlap (host, ts, v) VALUES ('a', 0, 6)",
+        QueryContext::arc(),
+    )
+    .await;
+
+    // A repeated alternative is one filter, not a second reading of the same rows.
+    for (query, expected) in [
+        (
+            r#"native_or_pair{host="a" or host="b"}"#,
+            vec![(0, "a".to_string(), 2.0), (0, "b".to_string(), 4.0)],
+        ),
+        (
+            r#"native_or_pair{host="a" or host="b" or host="a"}"#,
+            vec![(0, "a".to_string(), 2.0), (0, "b".to_string(), 4.0)],
+        ),
+    ] {
+        let sql = format!("TQL EVAL (0, 0, '1s') {query}");
+        observer.clear();
+        let native = native_result_rows(native_tql_output(&instance, &sql, true).await).await;
+        assert_native_rows_plan(&observer);
+        assert_eq!(expected, native, "{query}");
+        observer.clear();
+        // Only the route is pinned here: the existing plan applies no alternative, so its rows are
+        // not an expectation this test states.
+        let _ = native_result_rows(native_tql_output(&instance, &sql, false).await).await;
+        assert!(
+            observer.fused().is_none(),
+            "{query} must keep the existing plan when the native route is off"
+        );
+    }
+
+    // The one series both alternatives keep is read once, not once per alternative.
+    let query = r#"native_or_overlap{host=~"a" or host="a"}"#;
+    let sql = format!("TQL EVAL (0, 0, '1s') {query}");
+    observer.clear();
+    let native = native_result_rows(native_tql_output(&instance, &sql, true).await).await;
+    assert_native_rows_plan(&observer);
+    assert_eq!(vec![(0, "a".to_string(), 6.0)], native, "{query}");
+    observer.clear();
+    let legacy = native_result_rows(native_tql_output(&instance, &sql, false).await).await;
+    assert_eq!(native, legacy, "{query}");
+
+    // A `__field__` alternative names a column rather than a row, so the groups' selections are one
+    // selection and the scan reads the field it names.
+    let query = r#"native_or_pair{__field__="v" or __field__="v"}"#;
+    let sql = format!("TQL EVAL (0, 0, '1s') {query}");
+    observer.clear();
+    let native = native_result_rows(native_tql_output(&instance, &sql, true).await).await;
+    assert_native_rows_plan(&observer);
+    assert_eq!(
+        vec![
+            (0, "a".to_string(), 2.0),
+            (0, "b".to_string(), 4.0),
+            (0, "c".to_string(), 8.0),
+        ],
+        native,
+        "{query}: a selection of the field column keeps every series reading it"
+    );
+}
+
+/// Every sample a statement answers, as the host and the value of its one value column.
+///
+/// A statement that publishes one value column names it after the query rather than after the field,
+/// so the sample's field is the one the statement selected, not the column's name.
+async fn native_host_value_rows(output: Output) -> Vec<(String, f64)> {
+    let batches = match output.data {
+        OutputData::Stream(stream) => collect_batches(stream).await.unwrap(),
+        OutputData::RecordBatches(batches) => batches,
+        _ => unreachable!("TQL EVAL returns record batches"),
+    };
+    let mut rows = Vec::new();
+    for batch in batches.iter() {
+        let values = batch
+            .columns()
+            .iter()
+            .filter(|column| column.data_type() == &DataType::Float64)
+            .collect::<Vec<_>>();
+        assert_eq!(1, values.len(), "expected one value column");
+        let values = values[0]
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("a value column is a float");
+        let hosts = cast(
+            batch.column_by_name("host").unwrap().as_ref(),
+            &DataType::Utf8,
+        )
+        .unwrap();
+        let hosts = hosts.as_any().downcast_ref::<StringArray>().unwrap();
+        for row in 0..batch.num_rows() {
+            if !values.is_null(row) {
+                rows.push((hosts.value(row).to_string(), values.value(row)));
+            }
+        }
+    }
+    rows.sort_by(|left, right| left.0.cmp(&right.0));
+    rows
+}
+
+/// Alternatives that read their own field or name their own table are refused by the native route:
+/// a single scan carries one field list, and reads one table, for all of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_or_alternatives_with_their_own_field_or_table_are_refused() {
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_or_field_alternatives",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    execute_all(
+        &instance,
+        "CREATE TABLE native_or_field (host STRING NULL, ts TIMESTAMP NOT NULL, v DOUBLE NULL, \
+             w DOUBLE NULL, PRIMARY KEY (host), TIME INDEX (ts)); \
+         INSERT INTO native_or_field (host, ts, v, w) VALUES ('a', 0, 2, 6), ('c', 0, 4, 8)",
+        QueryContext::arc(),
+    )
+    .await;
+
+    for (query, refusal) in [
+        (
+            r#"native_or_field{__field__="v", host="a" or __field__="w", host="c"}"#,
+            "or_alternatives_select_different_fields",
+        ),
+        (
+            r#"native_or_field{__field__="v", host="a" or __field__="w"}"#,
+            "or_alternatives_select_different_fields",
+        ),
+        // A schema named by one alternative is that alternative's own: one scan would read it for
+        // the other, which never asked for it.
+        (
+            r#"native_or_field{__schema__="public", host="a" or host="b"}"#,
+            "or_alternatives_name_a_table",
+        ),
+    ] {
+        let sql = format!("TQL EVAL (0, 0, '1s') {query}");
+        observer.clear();
+        assert_native_decline(&instance, &sql, refusal, query).await;
+        assert!(
+            observer.fused().is_none(),
+            "{query}: one scan cannot answer these alternatives as they are written"
+        );
+    }
+
+    // One alternative on its own reads its own field of its own rows: the row of `host="a"` carries
+    // `v=2` and `w=6`, and the selection answers `2` only.
+    for (query, expected) in [
+        (
+            r#"native_or_field{__field__="v", host="a"}"#,
+            vec![("a".to_string(), 2.0)],
+        ),
+        (
+            r#"native_or_field{__field__="w", host="c"}"#,
+            vec![("c".to_string(), 8.0)],
+        ),
+    ] {
+        let sql = format!("TQL EVAL (0, 0, '1s') {query}");
+        observer.clear();
+        let native = native_host_value_rows(native_tql_output(&instance, &sql, true).await).await;
+        assert_native_rows_plan(&observer);
+        assert_eq!(expected, native, "{query}");
+    }
+}
+
 /// A native rows result names each row after the metric it came from.
 ///
 /// The name is part of what the statement answers, not of how a result is displayed: `sum by
@@ -3650,6 +3840,28 @@ async fn native_promql_otlp_delta_histogram_rates_match_legacy() {
         }
     }
 
+    let starts = |text: &str| {
+        let mut starts = text
+            .lines()
+            .filter_map(|line| {
+                // The time column precedes or follows the histogram, depending on the root.
+                let (before, histogram) = line.split_once('{')?;
+                let (histogram, after) = histogram.split_once('}')?;
+                let start = histogram
+                    .split_once("start_timestamp: ")?
+                    .1
+                    .split(',')
+                    .next()?;
+                let time = before
+                    .split(" | ")
+                    .chain(after.split(" | "))
+                    .find(|column| column.starts_with("1970-"))?;
+                Some((time.to_string(), start.to_string()))
+            })
+            .collect::<Vec<_>>();
+        starts.sort();
+        starts
+    };
     // A range selector reports its samples at their stored times, also under `offset` and `@`, so
     // each keeps its stored start: 60s before the sample. The existing plan shifts the start by the
     // effective offset.
@@ -3661,17 +3873,8 @@ async fn native_promql_otlp_delta_histogram_rates_match_legacy() {
         let output = collected(native_tql_output(&instance, sql, true).await).await;
         assert!(observer.fused().is_some(), "{sql}");
         let native = eval_text_rows(output, ReportedName::Metric("otlp_delta_h"));
-        let mut starts = native
-            .lines()
-            .filter_map(|line| {
-                let (time, rest) = line.split_once(" | ")?;
-                let start = rest.split_once("start_timestamp: ")?.1.split(',').next()?;
-                Some((time.to_string(), start.to_string()))
-            })
-            .collect::<Vec<_>>();
-        starts.sort();
         assert_eq!(
-            starts,
+            starts(&native),
             [
                 ("1970-01-01T00:02:00", "1970-01-01T00:01:00"),
                 ("1970-01-01T00:03:00", "1970-01-01T00:02:00"),
@@ -3680,6 +3883,64 @@ async fn native_promql_otlp_delta_histogram_rates_match_legacy() {
             "{sql}: {native}"
         );
     }
+
+    // An instant selector reports its sample at the evaluation time, so the start moves with it and
+    // the reported point still covers 60s. The existing plan moves it by the offset only, which is
+    // the same when the selected sample sits exactly `offset` before the evaluation time.
+    for (sql, expected, like_legacy) in [
+        (
+            "TQL EVAL (240, 240, '1m') otlp_delta_h offset 1m",
+            [("04:00", "03:00")].as_slice(),
+            true,
+        ),
+        (
+            "TQL EVAL (240, 240, '1m') otlp_delta_h @ 180",
+            [("04:00", "03:00")].as_slice(),
+            true,
+        ),
+        (
+            "TQL EVAL (180, 240, '1m') otlp_delta_h @ 180",
+            [("03:00", "02:00"), ("04:00", "03:00")].as_slice(),
+            false,
+        ),
+        // The sample at 240s, looked back to from 270s.
+        (
+            "TQL EVAL (270, 270, '1m') otlp_delta_h",
+            [("04:30", "03:30")].as_slice(),
+            false,
+        ),
+    ] {
+        observer.clear();
+        let output = collected(native_tql_output(&instance, sql, true).await).await;
+        assert!(observer.fused().is_some(), "{sql}");
+        let native = eval_text_rows(output, ReportedName::Metric("otlp_delta_h"));
+        assert_eq!(
+            starts(&native),
+            expected
+                .iter()
+                .map(|(time, start)| (
+                    format!("1970-01-01T00:{time}"),
+                    format!("1970-01-01T00:{start}")
+                ))
+                .collect::<Vec<_>>(),
+            "{sql}: {native}"
+        );
+        if like_legacy {
+            let legacy = eval_text(collected(native_tql_output(&instance, sql, false).await).await);
+            assert_eq!(starts(&legacy), starts(&native), "{sql}: {legacy}");
+        }
+    }
+
+    // Inside an expression the selection keeps the stored start: at 300s the subquery repeats the
+    // sample at 240s, which is no counter reset.
+    let sql = "TQL EVAL (300, 300, '1m') resets(otlp_delta_h[2m:1m])";
+    observer.clear();
+    let output = collected(native_tql_output(&instance, sql, true).await).await;
+    assert!(observer.fused().is_some(), "{sql}");
+    let native = eval_text_rows(output, ReportedName::Nothing);
+    let legacy = eval_text(collected(native_tql_output(&instance, sql, false).await).await);
+    assert_eq!(legacy, native, "{sql}");
+    assert_eq!(values(&native), [0.0], "{sql}: {native}");
 }
 
 /// An instant query of a range selector answers the samples of its window with their own
@@ -3765,6 +4026,9 @@ async fn native_promql_range_selector_root_answers_like_legacy() {
 /// A time index in seconds, microseconds or nanoseconds is read natively with the existing route's
 /// semantics: windows and lookbacks are decided on the stored ticks, a kernel reads the time
 /// truncated to milliseconds, and samples less than a millisecond apart stay distinct samples.
+///
+/// A native histogram column over a microsecond time index is read natively too as long as no
+/// window retains a sample at the time it was read: `avg` merges the series at every step.
 #[tokio::test(flavor = "multi_thread")]
 async fn native_promql_non_millisecond_time_index_answers_like_legacy() {
     let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
@@ -3877,6 +4141,139 @@ async fn native_promql_non_millisecond_time_index_answers_like_legacy() {
             assert_text_rows_close(&legacy, &native, &format!("flushed={flushed}: {sql}"));
         }
     }
+
+    // A histogram sample read without a window keeps its own time, so `avg` over a microsecond
+    // histogram column runs natively. The physical table is created up front: remote write creates
+    // one with a float value field.
+    use api::greptime_proto::io::prometheus::write::v2::histogram::Count;
+    use api::greptime_proto::io::prometheus::write::v2::{BucketSpan, Histogram};
+    use api::helper::ColumnDataTypeWrapper;
+    use api::v1::ddl_request::Expr as DdlExpr;
+    use api::v1::greptime_request::Request as GrpcRequest;
+    use api::v1::{ColumnDef, CreateTableExpr, DdlRequest};
+    use axum::body::{Body, to_bytes};
+    use common_query::native_histogram::native_histogram_value_type;
+    use common_query::prelude::{greptime_native_histogram, greptime_timestamp};
+    use http::Request as HttpRequest;
+    use prost::Message;
+    use servers::prom_remote_write::v2::test_util as remote_write_v2;
+    use servers::prom_store::snappy_compress;
+    use servers::query_handler::grpc::GrpcQueryHandler;
+    use tower::ServiceExt;
+
+    let (data_type, datatype_extension) =
+        ColumnDataTypeWrapper::try_from(native_histogram_value_type().clone())
+            .unwrap()
+            .into_parts();
+    GrpcQueryHandler::do_query(
+        instance.as_ref(),
+        GrpcRequest::Ddl(DdlRequest {
+            expr: Some(DdlExpr::CreateTable(CreateTableExpr {
+                catalog_name: DEFAULT_CATALOG_NAME.to_string(),
+                schema_name: DEFAULT_SCHEMA_NAME.to_string(),
+                table_name: "native_hist_us_phy".to_string(),
+                column_defs: vec![
+                    ColumnDef {
+                        name: greptime_timestamp().to_string(),
+                        data_type: ColumnDataType::TimestampMicrosecond as i32,
+                        semantic_type: SemanticType::Timestamp as i32,
+                        ..Default::default()
+                    },
+                    ColumnDef {
+                        name: greptime_native_histogram().to_string(),
+                        data_type: data_type as i32,
+                        is_nullable: true,
+                        semantic_type: SemanticType::Field as i32,
+                        datatype_extension,
+                        ..Default::default()
+                    },
+                ],
+                time_index: greptime_timestamp().to_string(),
+                table_options: [("physical_metric_table".to_string(), "true".to_string())].into(),
+                engine: "metric".to_string(),
+                ..Default::default()
+            })),
+        }),
+        QueryContext::arc(),
+    )
+    .await
+    .unwrap();
+    // `b` counts and sums twice what `a` does at both steps, and each sample splits its count
+    // evenly over the schema-0 buckets `(0.5, 1]` and `(1, 2]`.
+    let server = crate::test_util::build_test_prom_server(instance.clone(), false, None).build();
+    let router = server.build(server.make_app()).unwrap();
+    for (job, steps) in [
+        ("a", [(4_u64, 8.0), (6_u64, 12.0)]),
+        ("b", [(8_u64, 16.0), (10_u64, 20.0)]),
+    ] {
+        let request = remote_write_v2::request_with_labels_and_histograms(
+            vec![
+                ("__name__", "native_hist_us"),
+                ("job", job),
+                ("__physical_table__", "native_hist_us_phy"),
+            ],
+            steps
+                .iter()
+                .enumerate()
+                .map(|(step, &(count, sum))| Histogram {
+                    timestamp: (step as i64 + 1) * 1_000,
+                    count: Some(Count::CountInt(count)),
+                    sum,
+                    schema: 0,
+                    positive_spans: vec![BucketSpan {
+                        offset: 0,
+                        length: 2,
+                    }],
+                    positive_deltas: vec![(count / 2) as i64, 0],
+                    ..Default::default()
+                })
+                .collect(),
+        );
+        let response = router
+            .clone()
+            .oneshot(
+                HttpRequest::post("/v1/prometheus/write")
+                    .header("Content-Encoding", "snappy")
+                    .header(
+                        "Content-Type",
+                        "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+                    )
+                    .body(Body::from(
+                        snappy_compress(&request.encode_to_vec()).unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            204,
+            "{:?}",
+            to_bytes(response.into_body(), usize::MAX).await.unwrap()
+        );
+    }
+    // `avg` sums the series and divides by the two of them: (4 + 8) / 2 = 6 observations and
+    // (8 + 16) / 2 = 12 at the first step, (6 + 10) / 2 = 8 and (12 + 20) / 2 = 16 at the second.
+    let sql = "TQL EVAL (1, 2, '1s') avg(native_hist_us)";
+    let expected = vec![
+        (1_000, Vec::new(), 6.0, 12.0),
+        (2_000, Vec::new(), 8.0, 16.0),
+    ];
+    observer.clear();
+    let native = histogram_label_rows(native_tql_output(&instance, sql, true).await).await;
+    assert!(
+        observer.fused().is_some(),
+        "{sql} was answered without a fused node: {}",
+        display_plan_tree(&observer.root_plan())
+    );
+    assert_eq!(native, expected, "{sql}");
+    observer.clear();
+    let legacy = histogram_label_rows(native_tql_output(&instance, sql, false).await).await;
+    assert!(
+        observer.fused().is_none(),
+        "{sql} must keep the existing plan when the native route is off"
+    );
+    assert_eq!(legacy, expected, "{sql}");
 }
 
 /// Discovery across physical tables whose time indexes differ in unit is deliberately unsupported:
@@ -5636,6 +6033,227 @@ async fn native_promql_kind_rules_match_legacy() {
         native_rows,
         "{comparison} must answer the existing plan's rows"
     );
+}
+
+/// A scalar operand broadcasts over the vector it meets on both routes, row for row.
+///
+/// `(scalar_hist * on(job) scalar_float) * 2` composes because its selectors carry different field
+/// kinds, and its scalar right side broadcasts over the vector it meets: a histogram times a float
+/// stays a histogram, and the existing plan's rows say so. Prometheus also defines a per-point scale
+/// of a histogram, but the dynamic-scalar kernel errors on a non-float sample instead of scaling it
+/// (`#10812`), so the same pair under `time()` is refused and only the existing plan answers it.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_composed_scalar_operand_matches_legacy() {
+    use api::greptime_proto::io::prometheus::write::v2::histogram::{Count, ZeroCount};
+    use api::greptime_proto::io::prometheus::write::v2::{Histogram, Sample};
+    use axum::body::{Body, to_bytes};
+    use http::Request;
+    use prost::Message;
+    use servers::prom_remote_write::v2::test_util as remote_write_v2;
+    use servers::prom_store::snappy_compress;
+    use tower::ServiceExt;
+
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_composed_scalar",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    let server = crate::test_util::build_test_prom_server(instance.clone(), false, None).build();
+    let router = server.build(server.make_app()).unwrap();
+    // One histogram metric and one float metric, written through the remote-write endpoint so both
+    // tables carry one layout: a difference in the answers is then not a difference in the fixture.
+    for request in [
+        remote_write_v2::request_with_labels_and_histograms(
+            vec![("__name__", "scalar_hist"), ("job", "api"), ("host", "a")],
+            [600_000, 1_200_000]
+                .into_iter()
+                .map(|timestamp| Histogram {
+                    timestamp,
+                    count: Some(Count::CountInt(4)),
+                    zero_count: Some(ZeroCount::ZeroCountInt(4)),
+                    sum: 8.0,
+                    ..Default::default()
+                })
+                .collect(),
+        ),
+        remote_write_v2::request_with_labels_and_samples(
+            vec![("__name__", "scalar_float"), ("job", "api"), ("host", "a")],
+            [(600_000, 2.0), (1_200_000, 3.0)]
+                .into_iter()
+                .map(|(timestamp, value)| Sample {
+                    timestamp,
+                    value,
+                    ..Default::default()
+                })
+                .collect(),
+        ),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::post("/v1/prometheus/write")
+                    .header("Content-Encoding", "snappy")
+                    .header(
+                        "Content-Type",
+                        "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+                    )
+                    .body(Body::from(
+                        snappy_compress(&request.encode_to_vec()).unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            204,
+            "{:?}",
+            to_bytes(response.into_body(), usize::MAX).await.unwrap()
+        );
+    }
+
+    // The histogram side is `count = 4, sum = 8` and the float side `2` then `3`, so the match answers
+    // `8/16` then `12/24`, labelled by `job` alone. A constant scalar scales the histogram it is
+    // broadcast over, so the pair runs natively and the existing plan answers it row for row.
+    let expression = "(scalar_hist * on(job) scalar_float) * 2";
+    let expected = vec![
+        (600_000, vec!["job=api".to_string()], 16.0, 32.0),
+        (1_200_000, vec!["job=api".to_string()], 24.0, 48.0),
+    ];
+    let sql = format!("TQL EVAL (600, 1200, '600s') {expression}");
+    observer.clear();
+    let native = native_tql_output(&instance, &sql, true).await;
+    assert!(
+        observer.fused().is_some(),
+        "{expression} did not run natively: {:#?}",
+        observer.root_plan()
+    );
+    let native_rows = histogram_label_rows(native).await;
+    assert_eq!(expected, native_rows, "{expression}");
+    observer.clear();
+    let legacy = native_tql_output(&instance, &sql, false).await;
+    assert!(
+        observer.fused().is_none(),
+        "{expression} must keep the existing plan when the native route is off"
+    );
+    assert_eq!(
+        histogram_label_rows(legacy).await,
+        native_rows,
+        "{expression} must answer the existing plan's rows row for row"
+    );
+
+    // `time()` is the step in seconds - `600` and `1200` here - so the divisor meets the histogram's
+    // samples one point at a time. That per-point scale is what Prometheus defines, but the
+    // dynamic-scalar kernel errors on a non-float sample instead of scaling it (`#10812`), so the
+    // native route refuses the pair and the rows read through `native = false` are the expectations
+    // below.
+    let expression = "(scalar_hist * on(job) scalar_float) / time()";
+    let expected = vec![
+        (
+            600_000,
+            vec!["job=api".to_string()],
+            8.0 / 600.0,
+            16.0 / 600.0,
+        ),
+        (
+            1_200_000,
+            vec!["job=api".to_string()],
+            12.0 / 1200.0,
+            24.0 / 1200.0,
+        ),
+    ];
+    let sql = format!("TQL EVAL (600, 1200, '600s') {expression}");
+    assert_native_decline(
+        &instance,
+        &sql,
+        "histogram_over_a_dynamic_scalar",
+        expression,
+    )
+    .await;
+    observer.clear();
+    let rows = histogram_label_rows(native_tql_output(&instance, &sql, false).await).await;
+    assert_eq!(expected, rows, "{expression}");
+    assert!(
+        observer.fused().is_none(),
+        "{expression} must keep the existing plan when the native route is off"
+    );
+
+    // A scalar over a float metric still runs natively, and a composed operand of one keeps its node.
+    let float_expression = "(scalar_float * 2) * 2";
+    let sql = format!("TQL EVAL (600, 1200, '600s') {float_expression}");
+    observer.clear();
+    let native = native_tql_output(&instance, &sql, true).await;
+    assert!(
+        observer.fused().is_some(),
+        "{float_expression} did not run natively: {:#?}",
+        observer.root_plan()
+    );
+    let native_rows = native_rows_value(native).await;
+    observer.clear();
+    let legacy = native_tql_output(&instance, &sql, false).await;
+    assert!(
+        observer.fused().is_none(),
+        "{float_expression} must keep the existing plan when the native route is off"
+    );
+    assert_eq!(
+        vec![
+            (600_000, "api".to_string(), 8.0),
+            (1_200_000, "api".to_string(), 12.0)
+        ],
+        native_rows,
+        "{float_expression}"
+    );
+    assert_eq!(
+        native_rows_value(legacy).await,
+        native_rows,
+        "{float_expression} must answer the existing plan's rows row for row"
+    );
+}
+
+/// The `(time, job, value)` rows of a labelled float answer, matched by values rather than names.
+async fn native_rows_value(output: Output) -> Vec<(i64, String, f64)> {
+    let batches = match output.data {
+        OutputData::Stream(stream) => collect_batches(stream).await.unwrap(),
+        OutputData::RecordBatches(batches) => batches,
+        _ => unreachable!("TQL EVAL returns record batches"),
+    };
+    let mut rows = Vec::new();
+    for batch in batches.iter() {
+        let time = batch
+            .columns()
+            .iter()
+            .find(|column| {
+                matches!(
+                    column.data_type(),
+                    DataType::Timestamp(TimeUnit::Millisecond, _)
+                )
+            })
+            .expect("a PromQL result carries its time index");
+        let time = cast(time.as_ref(), &DataType::Int64).unwrap();
+        let time = time.as_any().downcast_ref::<Int64Array>().unwrap();
+        let job = batch
+            .column_by_name("job")
+            .expect("the answer carries the label it matched on");
+        let job = cast(job.as_ref(), &DataType::Utf8).unwrap();
+        let job = job.as_any().downcast_ref::<StringArray>().unwrap();
+        let values = batch
+            .columns()
+            .iter()
+            .filter(|column| column.data_type() == &DataType::Float64)
+            .collect::<Vec<_>>();
+        assert_eq!(values.len(), 1, "expected one Float64 value column");
+        let values = values[0].as_any().downcast_ref::<Float64Array>().unwrap();
+        for row in 0..batch.num_rows() {
+            rows.push((
+                time.value(row),
+                job.value(row).to_string(),
+                values.value(row),
+            ));
+        }
+    }
+    rows.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+    rows
 }
 
 /// A float function above a split `sum` over native histograms runs natively and answers what the
@@ -14505,6 +15123,35 @@ async fn native_promql_answers_numeric_fields_as_float64() {
         );
     }
 
+    // A `__field__` matcher narrows what the scan reads: the selection is the scan's projection, so
+    // the statement publishes one value column.
+    for (query, fused) in [
+        (format!(r#"{TABLE}{{__field__="f"}}"#), true),
+        // Every numeric field is answered as a `Float64`, the integer one included.
+        (format!(r#"{TABLE}{{__field__="i"}}"#), true),
+    ] {
+        let sql = format!("TQL EVAL (2, 2, '1s') {query}");
+        observer.clear();
+        let native = native_answer(native_tql_output(&instance, &sql, true).await).await;
+        assert_eq!(
+            fused,
+            observer.fused().is_some(),
+            "`{query}`: {}",
+            observer.answering_node().unwrap_or_default()
+        );
+        assert_eq!(
+            vec![DataType::Float64],
+            native.value_types,
+            "`{query}`: only the selected field is a value column"
+        );
+        let legacy = native_answer(native_tql_output(&instance, &sql, false).await).await;
+        assert_eq!(
+            numeric_rows(&native),
+            numeric_rows(&legacy),
+            "`{query}`: the selected field's rows"
+        );
+    }
+
     // A field the raw series preflight refuses has no float to publish, whatever the shape is. These
     // keep the existing plan, which is where their answer comes from - for some of them an error
     // (`sum` of a string has no fold), and that error is the answer the route must not replace.
@@ -14522,34 +15169,52 @@ async fn native_promql_answers_numeric_fields_as_float64() {
     for query in [
         TEXT_TABLE.to_string(),
         format!("sum({TEXT_TABLE})"),
-        format!("{TEXT_TABLE} * 2"),
         format!("rate({TEXT_TABLE}[2s])"),
     ] {
         let sql = format!("TQL EVAL (2, 2, '1s') {query}");
         observer.clear();
-        native_run_ignoring_the_answer(&instance, &sql, true).await;
+        assert_native_decline(&instance, &sql, "text_field_is_not_a_table_key", &query).await;
         assert!(
             observer.fused().is_none(),
             "`{query}`: a string field has no raw representation"
         );
     }
-}
 
-/// Runs a TQL statement and drops whatever it answered.
-///
-/// A statement the existing planner refuses is answered by that refusal - `sum` of a string has no
-/// fold - and the route must not replace it with an answer of its own, so a test that only means to
-/// hold the route to the existing plan must not unwrap the answer.
-async fn native_run_ignoring_the_answer(instance: &Arc<Instance>, sql: &str, enabled: bool) {
-    let Ok(output) = instance
-        .do_query(sql, native_query_context(enabled, 4))
-        .await
-        .remove(0)
-    else {
-        return;
-    };
-    if let OutputData::Stream(stream) = output.data {
-        let _ = collect_batches(stream).await;
+    // A text column beside a numeric one is the same answer: no frame carries a text value.
+    const MIXED_TABLE: &str = "native_numeric_shape_mixed";
+    execute_all(
+        &instance,
+        &format!(
+            "CREATE TABLE {MIXED_TABLE} (host STRING, ts TIMESTAMP(3) TIME INDEX, l STRING, v DOUBLE, PRIMARY KEY (host)); \
+             INSERT INTO {MIXED_TABLE} (host, ts, l, v) VALUES ('a', 0, 'x', 1), ('a', 1000, 'y', 2); \
+             ADMIN FLUSH_TABLE('{MIXED_TABLE}');"
+        ),
+        QueryContext::arc(),
+    )
+    .await;
+    for (query, refusal) in [
+        (MIXED_TABLE.to_string(), "text_field_is_not_a_table_key"),
+        (
+            format!("sum({MIXED_TABLE})"),
+            "text_field_is_not_a_table_key",
+        ),
+        (
+            format!("rate({MIXED_TABLE}[2s])"),
+            "text_field_is_not_a_table_key",
+        ),
+        (
+            format!(r#"{MIXED_TABLE}{{__field__="l"}}"#),
+            "field_selector_names_a_text_column",
+        ),
+    ] {
+        let sql = format!("TQL EVAL (2, 2, '1s') {query}");
+        observer.clear();
+        assert_native_decline(&instance, &sql, refusal, &query).await;
+        assert!(
+            observer.fused().is_none(),
+            "`{query}`: a text column is a value column of the existing plan, and no raw frame \
+             carries one"
+        );
     }
 }
 
@@ -20316,5 +20981,404 @@ async fn narthex_native_histograms_match_parquet() {
             .collect::<Vec<_>>();
         series.sort_by(|a, b| a.0.cmp(&b.0));
         series
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Windowed evaluation.
+//
+// `query::promql::window::windowed_eval_stmt` splits the output grid of one parsed statement into
+// smaller statements. The test below pins what that split has to preserve when the statements are
+// executed for real: the grid phase, the endpoints, the points a series is missing at, and - the
+// part a count cannot show - the history before a window that its first points still read.
+// ---------------------------------------------------------------------------------------------
+
+/// The evaluation grid of the windowed differential test.
+///
+/// The start is deliberately not a multiple of the step (`1_700_000_000_000 % 7_000 == 6_000`) and
+/// the step is odd, so a window that rounded its bounds to a wall-clock bucket would move every
+/// timestamp instead of agreeing by luck.
+const DIFFERENTIAL_TABLE: &str = "window_diff";
+const DIFFERENTIAL_START_MS: i64 = 1_700_000_000_000;
+const DIFFERENTIAL_STEP_MS: i64 = 7_000;
+/// Grid indices `0..DIFFERENTIAL_POINTS`, so the statement spans `40 * 7s = 280s`.
+const DIFFERENTIAL_POINTS: usize = 41;
+/// A non-trivial split: neither the middle of the grid nor aligned to anything the fixture repeats.
+const DIFFERENTIAL_SPLIT: usize = 17;
+const DIFFERENTIAL_LOOKBACK_MS: i64 = 30_000;
+const DIFFERENTIAL_RANGE: &str = "60s";
+const DIFFERENTIAL_RANGE_MS: i64 = 60_000;
+
+const DIFFERENTIAL_CREATE: &str = "CREATE TABLE window_diff_phy (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH ('physical_metric_table' = 'true'); \
+     CREATE TABLE window_diff (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY(host)) ENGINE=metric WITH ('on_physical_table' = 'window_diff_phy')";
+
+fn differential_timestamp(index: usize) -> i64 {
+    DIFFERENTIAL_START_MS + index as i64 * DIFFERENTIAL_STEP_MS
+}
+
+/// The grid index of `timestamp`, which the caller first checks in on the grid.
+fn differential_index(timestamp: i64) -> i64 {
+    (timestamp - DIFFERENTIAL_START_MS) / DIFFERENTIAL_STEP_MS
+}
+
+/// The samples of the one metric table: three series over the whole grid, none at the epoch.
+///
+/// - `a` steps a counter by 7 on every grid point and resets at exactly the split index, so the
+///   first point of the second window reads history the window itself does not contain. It also
+///   has no samples at indices `20..=25`: its instant value is missing at 24 and 25 (35s and 42s
+///   after the last sample, past the 30s lookback) while `rate` still answers there from its range.
+/// - `b` samples every other index and carries a pair of samples one millisecond apart around the
+///   open left edge of `rate(...[60s])` at the split index: `t17 - 60s` is outside the range and
+///   `t17 - 60s + 1ms` is inside it.
+/// - `c` samples twice, 140s apart: present at the head of the grid, absent through the middle,
+///   present again from index 20, and absent for the tail.
+fn differential_samples() -> Vec<(&'static str, i64, f64)> {
+    let mut samples = Vec::new();
+    for index in 0..DIFFERENTIAL_POINTS {
+        let timestamp = differential_timestamp(index);
+        if !(20..=25).contains(&index) {
+            let value = if index < DIFFERENTIAL_SPLIT {
+                100.0 + 7.0 * index as f64
+            } else {
+                3.0 + 7.0 * (index - DIFFERENTIAL_SPLIT) as f64
+            };
+            samples.push(("a", timestamp, value));
+        }
+        if index % 2 == 0 {
+            samples.push(("b", timestamp, 2000.0 * index as f64));
+        }
+    }
+    let range_edge = differential_timestamp(DIFFERENTIAL_SPLIT) - DIFFERENTIAL_RANGE_MS;
+    samples.push(("b", range_edge, 17_000.0));
+    samples.push(("b", range_edge + 1, 17_000.5));
+    samples.push(("c", differential_timestamp(0), 5.0));
+    samples.push(("c", differential_timestamp(20), 9.0));
+    samples.sort_by_key(|(_, timestamp, _)| *timestamp);
+    samples
+}
+
+fn differential_insert() -> String {
+    let rows = differential_samples()
+        .into_iter()
+        .map(|(host, timestamp, value)| format!("('{host}', {timestamp}, {value})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("INSERT INTO {DIFFERENTIAL_TABLE} (host, ts, val) VALUES {rows}")
+}
+
+/// The statement `query` builds over the whole differential grid, as a query builds it.
+///
+/// This is the baseline the windows are compared with, and it never passes through
+/// `windowed_eval_stmt`: a helper that moved every span the same way would otherwise agree with
+/// itself instead of with the statement the query really asks for.
+fn differential_full(query: &str) -> QueryStatement {
+    let prom = PromQuery {
+        query: query.to_string(),
+        ..PromQuery::default()
+    };
+    let QueryStatement::Promql(mut statement, _) =
+        QueryLanguageParser::parse_promql(&prom, &QueryContext::arc()).unwrap()
+    else {
+        unreachable!()
+    };
+    statement.start = UNIX_EPOCH + Duration::from_millis(DIFFERENTIAL_START_MS as u64);
+    statement.end =
+        UNIX_EPOCH + Duration::from_millis(differential_timestamp(DIFFERENTIAL_POINTS - 1) as u64);
+    statement.interval = Duration::from_millis(DIFFERENTIAL_STEP_MS as u64);
+    statement.lookback_delta = Duration::from_millis(DIFFERENTIAL_LOOKBACK_MS as u64);
+    QueryStatement::Promql(statement, None)
+}
+
+/// The statement for `query` over the grid indices `[first, last)`, on the differential grid.
+///
+/// Only the span differs from [`differential_full`], and the window is cut by
+/// `windowed_eval_stmt` rather than by the test.
+fn differential_window(query: &str, first: usize, last: usize) -> QueryStatement {
+    let QueryStatement::Promql(statement, _) = differential_full(query) else {
+        unreachable!()
+    };
+    let window = windowed_eval_stmt(&statement, first, last).expect("the span is on the grid");
+    QueryStatement::Promql(window, None)
+}
+
+/// A shape the window allowlist admits, and what a row of its answer is named by.
+#[derive(Clone, Copy, Debug)]
+enum DifferentialShape {
+    /// The bare selector `window_diff`.
+    Selector,
+    /// `rate(window_diff[60s])`.
+    Rate,
+    /// `sum(rate(window_diff[60s]))`, the aggregate over the range function.
+    SumRate,
+    /// `sum(window_diff)`, the aggregate over a bare selector.
+    SumSelector,
+}
+
+impl DifferentialShape {
+    /// What names a row of this shape's answer, in the sense of [`native_rows`].
+    ///
+    /// The first two shapes keep their hosts, so a row is its `host`. The aggregate without a
+    /// grouping clause folds every host away, so there is no `host` label to read and a row is
+    /// whatever label columns the route leaves - all of them, `None` says - and not a name this
+    /// test gets to assume.
+    fn row_label(self) -> Option<&'static str> {
+        match self {
+            Self::Selector | Self::Rate => Some("host"),
+            Self::SumSelector | Self::SumRate => None,
+        }
+    }
+}
+
+/// The name column of an answer, keyed by the payload row each name belongs to.
+type DifferentialNames = BTreeMap<(i64, String), Option<String>>;
+
+/// The rows of one statement on the requested route through the frontend statement executor,
+/// plus the declared name column's value of every row.
+///
+/// The names are keyed by the `(timestamp, label)` that names their row rather than zipped with
+/// the rows by position: a merge reorders the two windows' answers, so a positional comparison
+/// would compare the names of different rows, and a route that lost a name while keeping its rows
+/// would compare equal.
+async fn differential_rows_and_names(
+    instance: &Arc<Instance>,
+    statement: QueryStatement,
+    native: bool,
+    label: Option<&str>,
+) -> (Vec<(i64, String, f64)>, Option<DifferentialNames>) {
+    let output = instance
+        .statement_executor()
+        .execute_stmt(statement, native_query_context(native, 4))
+        .await
+        .unwrap();
+    let (rows, names) = native_rows_and_names(output, label).await;
+    let names = names.map(|names| {
+        rows.iter()
+            .zip(names)
+            .map(|((timestamp, label, _), name)| ((*timestamp, label.clone()), name))
+            .collect()
+    });
+    (rows, names)
+}
+
+/// The rows of both windows, in the order the comparison expects, refusing an overlap.
+fn differential_merge(
+    first: Vec<(i64, String, f64)>,
+    second: Vec<(i64, String, f64)>,
+) -> Vec<(i64, String, f64)> {
+    let mut merged = first;
+    merged.extend(second);
+    // Both routes answer in this order already; sorting keeps the comparison independent of it.
+    merged.sort_by(|left, right| (left.0, &left.1).cmp(&(right.0, &right.1)));
+    for pair in merged.windows(2) {
+        assert!(
+            pair[0].0 != pair[1].0 || pair[0].1 != pair[1].1,
+            "the two windows answered the same point twice: {} at {}",
+            pair[0].1,
+            pair[0].0
+        );
+    }
+    merged
+}
+
+/// Both windows' name columns, keyed by row, refusing a route that declared the column in one
+/// window and not in the other.
+fn differential_merge_names(
+    first: Option<DifferentialNames>,
+    second: Option<DifferentialNames>,
+) -> Option<DifferentialNames> {
+    match (first, second) {
+        (None, None) => None,
+        (Some(mut first), Some(second)) => {
+            first.extend(second);
+            Some(first)
+        }
+        _ => panic!("the two windows disagree on whether the answer declares a name column"),
+    }
+}
+
+/// Asserts every row sits on the original grid and returns the grid indices they cover.
+fn differential_indices(rows: &[(i64, String, f64)], what: &str) -> Vec<i64> {
+    rows.iter()
+        .map(|(timestamp, host, _)| {
+            assert_eq!(
+                0,
+                (timestamp - DIFFERENTIAL_START_MS) % DIFFERENTIAL_STEP_MS,
+                "{what}: {host} at {timestamp} left the {}ms grid started at {DIFFERENTIAL_START_MS}",
+                DIFFERENTIAL_STEP_MS
+            );
+            let index = differential_index(*timestamp);
+            assert!(
+                (0..DIFFERENTIAL_POINTS as i64).contains(&index),
+                "{what}: {host} at {timestamp} is outside the statement's grid (index {index})"
+            );
+            index
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn windowed_promql_evaluation_matches_full_range_evaluation() {
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "windowed_promql_differential",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    execute_all(
+        &instance,
+        &format!("{DIFFERENTIAL_CREATE}; {}", differential_insert()),
+        QueryContext::arc(),
+    )
+    .await;
+
+    // A bare selector, a range function, and the `sum` of each: the four shapes the v1 allowlist
+    // admits. Each runs on both routes, and each route is checked against itself only - the
+    // comparison is full range versus the windows of the same route, never one route against the
+    // other.
+    let range_function = format!("rate({DIFFERENTIAL_TABLE}[{DIFFERENTIAL_RANGE}])");
+    let sum_of_range_function = format!("sum({range_function})");
+    for (query, shape) in [
+        (DIFFERENTIAL_TABLE.to_string(), DifferentialShape::Selector),
+        (range_function.clone(), DifferentialShape::Rate),
+        (sum_of_range_function, DifferentialShape::SumRate),
+        (
+            format!("sum({DIFFERENTIAL_TABLE})"),
+            DifferentialShape::SumSelector,
+        ),
+    ] {
+        for native in [false, true] {
+            let route = if native { "native" } else { "legacy" };
+            let what = |span: &str| format!("{query} on the {route} route, {span}");
+            let label = shape.row_label();
+
+            observer.clear();
+            let (full, full_names) =
+                differential_rows_and_names(&instance, differential_full(&query), native, label)
+                    .await;
+            assert_eq!(
+                native,
+                observer.fused().is_some(),
+                "{}",
+                what("the route did not run what it was asked for")
+            );
+            assert!(!full.is_empty(), "{}", what("answered no rows"));
+
+            observer.clear();
+            let (first, first_names) = differential_rows_and_names(
+                &instance,
+                differential_window(&query, 0, DIFFERENTIAL_SPLIT),
+                native,
+                label,
+            )
+            .await;
+            assert_eq!(
+                native,
+                observer.fused().is_some(),
+                "{}",
+                what("the first window did not run the route it was asked for")
+            );
+            observer.clear();
+            let (second, second_names) = differential_rows_and_names(
+                &instance,
+                differential_window(&query, DIFFERENTIAL_SPLIT, DIFFERENTIAL_POINTS),
+                native,
+                label,
+            )
+            .await;
+            assert_eq!(
+                native,
+                observer.fused().is_some(),
+                "{}",
+                what("the second window did not run the route it was asked for")
+            );
+
+            let first_indices = differential_indices(&first, &what("the first window"));
+            let second_indices = differential_indices(&second, &what("the second window"));
+            let merged = differential_merge(first, second);
+            let merged_names = differential_merge_names(first_names, second_names);
+
+            // The windows are the halves of the grid and neither reaches past its own end.
+            assert!(
+                first_indices
+                    .iter()
+                    .all(|index| *index < DIFFERENTIAL_SPLIT as i64),
+                "{}",
+                what("the first window answered past its end")
+            );
+            assert!(
+                second_indices
+                    .iter()
+                    .all(|index| *index >= DIFFERENTIAL_SPLIT as i64),
+                "{}",
+                what("the second window answered before its start")
+            );
+
+            // The whole point: the split changes what each statement reads, not what it answers.
+            assert_eq!(
+                full,
+                merged,
+                "{}",
+                what("the windows do not answer what the full statement answers")
+            );
+
+            // The name column is part of the answer too: whether the statement declares one at all,
+            // and what each row carries in it, has to survive the split. The names are read row by
+            // row, keyed by the row they belong to, so a window that lost a name while keeping its
+            // rows is caught rather than compared against another row's name.
+            assert_eq!(
+                full_names,
+                merged_names,
+                "{}",
+                what("the windows do not name the rows the way the full statement names them")
+            );
+
+            match shape {
+                DifferentialShape::Selector => {
+                    // A selector that reads one sample per point keeps the fixture's holes: `a` has
+                    // nothing inside the lookback at indices 24 and 25, and answers on both sides.
+                    for (index, present) in [(23, true), (24, false), (25, false), (26, true)] {
+                        assert_eq!(
+                            present,
+                            full.iter().any(|(timestamp, host, _)| host == "a"
+                                && differential_index(*timestamp) == index),
+                            "{}",
+                            what(&format!("host a at index {index}"))
+                        );
+                    }
+                    // `c` is the series that is missing for most of the grid.
+                    for (index, present) in [(0, true), (10, false), (20, true), (40, false)] {
+                        assert_eq!(
+                            present,
+                            full.iter().any(|(timestamp, host, _)| host == "c"
+                                && differential_index(*timestamp) == index),
+                            "{}",
+                            what(&format!("host c at index {index}"))
+                        );
+                    }
+                }
+                DifferentialShape::Rate => {
+                    // `rate` answers at the split index even though the window starts there: the reset
+                    // sample and the increments before it are history the second window has to read.
+                    assert!(
+                        full.iter().any(|(timestamp, host, _)| host == "a"
+                            && differential_index(*timestamp) == DIFFERENTIAL_SPLIT as i64),
+                        "{}",
+                        what("rate did not answer at the split index")
+                    );
+                    // Its range still answers through the lookback holes of the selector.
+                    for index in [24, 25] {
+                        assert!(
+                            full.iter().any(|(timestamp, host, _)| host == "a"
+                                && differential_index(*timestamp) == index),
+                            "{}",
+                            what(&format!("rate at index {index}"))
+                        );
+                    }
+                }
+                // Compared by `full == merged` above: the split does not split a point's vector,
+                // and an aggregate folds to at most one row per point either way.
+                DifferentialShape::SumRate | DifferentialShape::SumSelector => {}
+            }
+        }
     }
 }

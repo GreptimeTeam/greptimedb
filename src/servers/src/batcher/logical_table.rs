@@ -106,7 +106,6 @@ pub struct LogicalTablePendingRowsBatcher {
     flush_limiter: FlushLimiter,
     request_limiter: RequestLimiter,
     worker_channel_capacity: usize,
-    prom_store_with_metric_engine: bool,
     schema_alterer: PendingRowsSchemaAltererRef,
     /// Time index unit the schema alterer uses when auto-creating a missing
     /// physical metric table; keeps the batcher's logical-create alignment
@@ -125,7 +124,6 @@ impl LogicalTablePendingRowsBatcher {
         write_dispatcher: WriteDispatcherRef,
         catalog_manager: CatalogManagerRef,
         table_flownode_set_cache: TableFlownodeSetCacheRef,
-        prom_store_with_metric_engine: bool,
         schema_alterer: PendingRowsSchemaAltererRef,
         auto_create_physical_table_timestamp_unit: TimeUnit,
         flush_interval: Duration,
@@ -166,7 +164,6 @@ impl LogicalTablePendingRowsBatcher {
             write_dispatcher,
             catalog_manager,
             flow_notification_tx,
-            prom_store_with_metric_engine,
             schema_alterer,
             auto_create_physical_table_timestamp_unit,
             flush_limiter,
@@ -234,6 +231,9 @@ impl LogicalTablePendingRowsBatcher {
         // selection and flush its rows through the other's regions.
         let mut missing_selections: HashMap<(String, String), String> = HashMap::new();
         for (ctx, requests) in batches {
+            if !self.schema_alterer.auto_create_enabled(ctx) {
+                return false;
+            }
             let physical_table = batch_key_from_ctx(ctx).physical_table;
             let schema = ctx.current_schema();
             for request in &requests.inserts {

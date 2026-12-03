@@ -14,6 +14,10 @@
 
 //! Lossless, bounded sample column encodings. Nulls never become NaNs.
 
+use std::sync::LazyLock;
+
+use datatypes::arrow::array::UInt8Array;
+
 use crate::error::Result;
 pub(super) use crate::series_index::columnar::codec::{
     Cursor, PayloadDecoder, decompress, put_u32, put_u64, put_varint,
@@ -270,22 +274,35 @@ pub(super) fn append_operations(values: &[u8], out: &mut Vec<u8>) -> u16 {
         7
     }
 }
-pub(super) fn decode_operations(bytes: &[u8], encoding: u16, rows: usize) -> Result<Vec<u8>> {
+/// Decodes operations, sharing immutable buffers for uniform Put and Delete blocks.
+pub(crate) fn decode_operations(bytes: &[u8], encoding: u16, rows: usize) -> Result<UInt8Array> {
     require(
         (1..=MAX_ROWS).contains(&rows),
         "invalid samples operation count",
     )?;
-    let values = match encoding {
+    match encoding {
         6 => {
             require(bytes.len() == 1, "invalid constant sample operation")?;
-            vec![bytes[0]; rows]
+            let operation = usize::from(bytes[0]);
+            require(operation <= 1, "unknown sample operation")?;
+
+            // Bucket sizes keep the shared buffer capacity proportional to the block size.
+            const BUCKETS: usize = MAX_ROWS.ilog2() as usize + 1;
+            static CONSTANT: LazyLock<[[UInt8Array; BUCKETS]; 2]> = LazyLock::new(|| {
+                std::array::from_fn(|operation| {
+                    std::array::from_fn(|bucket| {
+                        UInt8Array::from_value(operation as u8, 1 << bucket)
+                    })
+                })
+            });
+            let bucket = rows.next_power_of_two().trailing_zeros() as usize;
+            Ok(CONSTANT[operation][bucket].slice(0, rows))
         }
         7 => {
             require(bytes.len() == rows, "invalid sample operation length")?;
-            bytes.to_vec()
+            require(bytes.iter().all(|&v| v <= 1), "unknown sample operation")?;
+            Ok(UInt8Array::from(bytes.to_vec()))
         }
-        _ => return Err(unsupported("samples operation encoding")),
-    };
-    require(values.iter().all(|v| *v <= 1), "unknown sample operation")?;
-    Ok(values)
+        _ => Err(unsupported("samples operation encoding")),
+    }
 }

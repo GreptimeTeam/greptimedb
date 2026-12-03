@@ -809,11 +809,7 @@ mod tests {
             .build();
         let query_start = input.query_start.unwrap_or_else(Instant::now);
         let ranges = RangeMeta::unordered_scan_ranges(&input).await;
-        let stream_ctx = Arc::new(StreamContext::unordered_scan_ctx(
-            input,
-            ranges,
-            query_start,
-        ));
+        let stream_ctx = Arc::new(StreamContext::with_ranges(input, ranges, query_start));
         let pruner = Arc::new(Pruner::new(stream_ctx, 1));
         (env, pruner)
     }
@@ -867,11 +863,7 @@ mod tests {
             .build();
         let query_start = input.query_start.unwrap_or_else(Instant::now);
         let ranges = RangeMeta::unordered_scan_ranges(&input).await;
-        let stream_ctx = Arc::new(StreamContext::unordered_scan_ctx(
-            input,
-            ranges,
-            query_start,
-        ));
+        let stream_ctx = Arc::new(StreamContext::with_ranges(input, ranges, query_start));
         let pruner = Arc::new(Pruner::new(stream_ctx, 1));
         (env, pruner)
     }

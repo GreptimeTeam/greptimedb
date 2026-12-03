@@ -20,7 +20,6 @@ use axum::http::StatusCode as HttpStatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, http};
 use base64::DecodeError;
-use common_base::readable_size::ReadableSize;
 use common_error::define_into_tonic_status;
 use common_error::ext::{BoxedError, ErrorExt, RetryHint};
 use common_error::status_code::StatusCode;
@@ -93,12 +92,6 @@ pub enum Error {
         #[snafu(implicit)]
         location: Location,
         source: common_recordbatch::error::Error,
-    },
-
-    #[snafu(display("Failed to start HTTP server"))]
-    StartHttp {
-        #[snafu(source)]
-        error: hyper::Error,
     },
 
     #[snafu(display("Failed to start gRPC server"))]
@@ -186,18 +179,6 @@ pub enum Error {
 
     #[snafu(display("Invalid OTLP metric input: {}", reason))]
     InvalidOtlpMetricInput { reason: String },
-
-    #[snafu(display(
-        "Too many concurrent large requests, limit: {}, request size: {}",
-        ReadableSize(*limit as u64),
-        ReadableSize(*request_size as u64)
-    ))]
-    TooManyConcurrentRequests {
-        limit: usize,
-        request_size: usize,
-        #[snafu(implicit)]
-        location: Location,
-    },
 
     #[snafu(display("Unsupported operation: {}", operation))]
     UnsupportedOperation { operation: String },
@@ -404,14 +385,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Invalid utf-8 value"))]
-    InvalidUtf8Value {
-        #[snafu(source)]
-        error: FromUtf8Error,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[snafu(display("Invalid http header value"))]
     InvalidHeaderValue {
         #[snafu(source)]
@@ -612,21 +585,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Invalid table name"))]
-    InvalidTableName {
-        #[snafu(source)]
-        error: tonic::metadata::errors::ToStrError,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("Failed to initialize a watcher for file {}", path))]
-    FileWatch {
-        path: String,
-        #[snafu(source)]
-        error: notify::Error,
-    },
-
     #[snafu(display("Timestamp overflow: {}", error))]
     TimestampOverflow {
         error: String,
@@ -746,12 +704,10 @@ impl ErrorExt for Error {
             | BatcherChannelClosed
             | InternalIo { .. }
             | TokioIo { .. }
-            | StartHttp { .. }
             | StartGrpc { .. }
             | TcpBind { .. }
             | BuildHttpResponse { .. }
-            | Arrow { .. }
-            | FileWatch { .. } => StatusCode::Internal,
+            | Arrow { .. } => StatusCode::Internal,
 
             AddressBind { .. }
             | AlreadyStarted { .. }
@@ -804,7 +760,6 @@ impl ErrorExt for Error {
             | UnsupportedContentType { .. }
             | TimestampOverflow { .. }
             | UnsupportedJsonDataTypeForTag { .. }
-            | InvalidTableName { .. }
             | PrepareStatementNotFound { .. }
             | FailedToParseQuery { .. }
             | InvalidElasticsearchInput { .. }
@@ -832,9 +787,7 @@ impl ErrorExt for Error {
             #[cfg(feature = "mem-prof")]
             DumpProfileData { source, .. } => source.status_code(),
 
-            InvalidUtf8Value { .. } | InvalidHeaderValue { .. } => StatusCode::InvalidArguments,
-
-            TooManyConcurrentRequests { .. } => StatusCode::RuntimeResourcesExhausted,
+            InvalidHeaderValue { .. } => StatusCode::InvalidArguments,
 
             ParsePromQL { source, .. } => source.status_code(),
             Other { source, .. } => source.status_code(),
@@ -910,7 +863,7 @@ impl ErrorExt for Error {
             MemoryLimitExceeded { source, .. } => source.retry_hint(),
             CollectRecordbatch { source, .. } => source.retry_hint(),
 
-            TooManyConcurrentRequests { .. } | WriteRejected { .. } => RetryHint::Retryable,
+            WriteRejected { .. } => RetryHint::Retryable,
 
             _ => RetryHint::NonRetryable,
         }

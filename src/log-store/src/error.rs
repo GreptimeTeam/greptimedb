@@ -182,16 +182,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Failed to produce records to Kafka, topic: {}, size: {}", topic, size))]
-    ProduceRecord {
-        topic: String,
-        size: usize,
-        #[snafu(implicit)]
-        location: Location,
-        #[snafu(source)]
-        error: rskafka::client::producer::Error,
-    },
-
     #[snafu(display("Failed to produce batch records to Kafka"))]
     BatchProduce {
         #[snafu(implicit)]
@@ -216,12 +206,6 @@ pub enum Error {
         location: Location,
         #[snafu(source)]
         error: rskafka::client::error::Error,
-    },
-
-    #[snafu(display("Failed to do a cast"))]
-    Cast {
-        #[snafu(implicit)]
-        location: Location,
     },
 
     #[snafu(display("Failed to encode object into json"))]
@@ -552,7 +536,6 @@ impl ErrorExt for Error {
             | Join { .. }
             | IllegalState { .. }
             | NoMaxValue { .. }
-            | Cast { .. }
             | EncodeJson { .. }
             | DecodeJson { .. }
             | IllegalSequence { .. }
@@ -587,14 +570,6 @@ impl ErrorExt for Error {
                 StatusCode::StorageUnavailable
             }
             // Kafka producer related errors
-            ProduceRecord { error, .. } => match error {
-                rskafka::client::producer::Error::Client(error) => {
-                    rskafka_client_error_to_status_code(error)
-                }
-                rskafka::client::producer::Error::Aggregator(_)
-                | rskafka::client::producer::Error::FlushError(_)
-                | rskafka::client::producer::Error::TooLarge => StatusCode::Internal,
-            },
             BuildClient { error, .. }
             | BuildPartitionClient { error, .. }
             | BatchProduce { error, .. }
@@ -618,14 +593,6 @@ impl ErrorExt for Error {
             | UnconfirmedWalEpochStart { .. }
             | ObjectStoreWalFailing { .. } => RetryHint::Retryable,
             ObjectStoreWalLeaseExpired { .. } => RetryHint::RetryAfterRouteRefresh,
-            ProduceRecord { error, .. } => match error {
-                rskafka::client::producer::Error::Client(error) => {
-                    rskafka_client_error_to_retry_hint(error)
-                }
-                rskafka::client::producer::Error::Aggregator(_)
-                | rskafka::client::producer::Error::FlushError(_)
-                | rskafka::client::producer::Error::TooLarge => RetryHint::NonRetryable,
-            },
             BuildClient { error, .. }
             | BuildPartitionClient { error, .. }
             | BatchProduce { error, .. }

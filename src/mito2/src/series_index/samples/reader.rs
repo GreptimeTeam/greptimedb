@@ -15,14 +15,14 @@
 //! Lazy, selective sample reads with independent traversal and pinned lifetimes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datatypes::arrow::array::{
     ArrayRef, BinaryArray, DictionaryArray, Float64Array, Int64Array, TimestampMicrosecondArray,
-    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt8Array,
-    UInt32Array, UInt64Array, new_null_array,
+    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt32Array,
+    UInt64Array, new_null_array,
 };
 use datatypes::arrow::compute::{cast, take};
 use datatypes::arrow::datatypes::{DataType, SchemaRef, UInt32Type};
@@ -46,15 +46,25 @@ use crate::series_index::samples::metadata::{
     self, Areas, Block, BlockOrder, Bounds, Column, Page, PageReference,
 };
 use crate::series_index::samples::{
-    FLOAT64_ENCODING, MANIFEST_LIMIT, Manifest, MetricSeriesId, SHUFFLED_FLOAT64_ENCODING,
-    TimestampUnit, VERSION, codec, histogram, invalid, require, unsupported,
+    FLOAT64_ENCODING, Manifest, MetricSeriesId, SHUFFLED_FLOAT64_ENCODING, TimestampUnit, codec,
+    histogram, invalid, require, unsupported,
 };
-use crate::sst::file::{FileFormat, FileHandle};
+use crate::series_index::samples::{SamplesLayout, ipc_pages};
+use crate::sst::file::{FileFormat, FileHandle, NarthexSamplePartMeta, NarthexSamplesMeta};
 use crate::sst::location;
 
 pub(crate) struct SamplesDescriptor {
+    inventory: NarthexSamplesMeta,
+    tail_groups: Arc<Vec<metadata::PartTailIndex>>,
     manifest: Arc<Manifest>,
     schema: SchemaRef,
+}
+
+fn samples_meta(handle: &FileHandle) -> Result<&NarthexSamplesMeta> {
+    let FileFormat::NarthexSamples(meta) = &handle.meta_ref().format else {
+        return Err(invalid("expected Narthex samples file"));
+    };
+    Ok(meta)
 }
 
 fn decode_float_column(
@@ -125,7 +135,7 @@ impl NarthexBulkPart {
                     };
                     let payload = col.payload;
                     let bytes = payload.unpack(
-                        &part.0.parts[*i][payload.offset as usize..payload.end()? as usize],
+                        &part.0.parts[*i].bytes[payload.offset as usize..payload.end()? as usize],
                     )?;
                     match role {
                         1 => {
@@ -140,11 +150,11 @@ impl NarthexBulkPart {
                             payload.encoding,
                             rows,
                         )?))),
-                        3 => Ok(Arc::new(UInt8Array::from(codec::decode_operations(
+                        3 => Ok(Arc::new(codec::decode_operations(
                             &bytes,
                             payload.encoding,
                             rows,
-                        )?))),
+                        )?)),
                         _ if *ty == DataType::Float64 => {
                             decode_float_column(&bytes, payload.encoding, rows, col.nulls, 0..rows)
                         }
@@ -157,13 +167,17 @@ impl NarthexBulkPart {
     }
 }
 
+type PartReaders = Arc<Vec<OnceCell<ObjectReader>>>;
+
 pub(crate) struct SamplesReader {
+    tail_groups: Arc<Vec<metadata::PartTailIndex>>,
     store: ObjectStore,
     manifest: Arc<Manifest>,
     schema: SchemaRef,
     cache: Option<MetadataCache>,
     handle: FileHandle,
-    parts: Arc<Vec<OnceCell<ObjectReader>>>,
+    parts: PartReaders,
+    prefix: Arc<str>,
 }
 impl SamplesReader {
     pub(crate) async fn open_cached(
@@ -173,18 +187,17 @@ impl SamplesReader {
         cache: Option<MetadataCache>,
     ) -> Result<Self> {
         let file = handle.meta_ref();
-        let FileFormat::NarthexSamples(samples) = &file.format else {
-            return Err(invalid("expected Narthex samples file"));
-        };
-        let identity = MetadataIdentity::SamplesManifest(
-            handle.file_id(),
-            region_dir.into(),
-            samples.manifest_size,
-        );
+        require(file.valid_inventory(), "invalid sample tail inventory")?;
+        let samples = samples_meta(&handle)?;
+        let identity = MetadataIdentity::SamplesTails(handle.file_id());
+        let prefix: Arc<str> = location::narthex_file_dir(region_dir, file.file_id).into();
+        // Object readers stay scan-local. The shared cache keeps only metadata.
+        let opened_parts = Arc::new(OnceLock::new());
+        let loader_parts = opened_parts.clone();
         let loader_store = store.clone();
         let loader_handle = handle.clone();
         let loader_cache = cache.clone();
-        let region_dir = region_dir.to_owned();
+        let loader_prefix = prefix.clone();
         let descriptor = metadata_cache::load(
             cache.as_ref(),
             identity,
@@ -192,7 +205,20 @@ impl SamplesReader {
                 let SamplesDescriptor {
                     manifest, schema, ..
                 } = descriptor;
+                let inventory = &descriptor.inventory.parts;
+                let inventory_heap_size = if inventory.spilled() {
+                    inventory.capacity() * std::mem::size_of::<NarthexSamplePartMeta>()
+                } else {
+                    0
+                };
                 manifest.retained_size()
+                    + std::mem::size_of::<NarthexSamplesMeta>()
+                    + inventory_heap_size
+                    + descriptor
+                        .tail_groups
+                        .iter()
+                        .map(metadata::PartTailIndex::retained_size)
+                        .sum::<usize>()
                     + 8 * std::mem::size_of::<usize>()
                     + std::mem::size_of::<datatypes::arrow::datatypes::Schema>()
                     + schema
@@ -202,45 +228,34 @@ impl SamplesReader {
                         .sum::<usize>()
             },
             move || async move {
-                Self::open_descriptor(
+                let (descriptor, readers) = Self::open_tail_descriptor(
                     loader_store,
                     loader_handle,
-                    &region_dir,
+                    &loader_prefix,
                     loader_cache.as_ref(),
                 )
-                .await
+                .await?;
+                let _ = loader_parts.set(readers);
+                Ok(descriptor)
             },
         )
         .await?;
-        require(
-            descriptor.manifest.files.len() == samples.parts.len()
-                && descriptor
-                    .manifest
-                    .files
-                    .iter()
-                    .zip(&samples.parts)
-                    .all(|(part, entry)| part.file_size == entry.file_size),
-            "sample part inventory mismatch",
-        )?;
-        require(
-            descriptor
-                .manifest
-                .files
-                .iter()
-                .try_fold(samples.manifest_size, |total, part| {
-                    total.checked_add(part.file_size)
-                })
-                == Some(file.file_size),
-            "sample artifact size mismatch",
-        )?;
+        let parts = if let Some(readers) = opened_parts.get() {
+            readers.clone()
+        } else {
+            // A cache hit must agree with the part inventory on the current handle.
+            require(
+                descriptor.inventory == *samples,
+                "sample tail part inventory mismatch",
+            )?;
+            Arc::new((0..samples.parts.len()).map(|_| OnceCell::new()).collect())
+        };
         Ok(Self {
             store,
             handle,
-            parts: Arc::new(
-                (0..descriptor.manifest.files.len())
-                    .map(|_| OnceCell::new())
-                    .collect(),
-            ),
+            parts,
+            prefix,
+            tail_groups: descriptor.tail_groups.clone(),
             manifest: descriptor.manifest.clone(),
             schema: descriptor.schema.clone(),
             cache,
@@ -256,86 +271,117 @@ impl SamplesReader {
         Self::open_cached(store, handle, region_dir, None).await
     }
 
-    async fn open_descriptor(
+    async fn open_tail_descriptor(
         store: ObjectStore,
         handle: FileHandle,
-        region_dir: &str,
+        prefix: &str,
         cache: Option<&MetadataCache>,
-    ) -> Result<SamplesDescriptor> {
+    ) -> Result<(SamplesDescriptor, PartReaders)> {
         let file = handle.meta_ref();
-        let FileFormat::NarthexSamples(samples) = &file.format else {
-            return Err(invalid("expected Narthex samples file"));
-        };
-        let prefix = location::narthex_file_dir(region_dir, file.file_id);
-        let path = location::narthex_manifest_path(&prefix);
-        let length = samples.manifest_size;
-        require(
-            length > 0 && length <= MANIFEST_LIMIT as u64,
-            "samples manifest exceeds limit",
-        )?;
-        let object = ObjectReader::open(
-            cache,
-            Some(&handle),
-            crate::cache::file_cache::FileType::Samples(None),
-            &store,
-            &path,
-            length,
-        )
-        .await?;
-        let bytes = object.read(0..length).await.context(OpenDalSnafu)?;
-        // A manifest that the current format cannot read predates exact identity or is
-        // corrupt; either way it must never be reused.
-        let mut manifest: Manifest = serde_json::from_slice(&bytes).map_err(|error| {
-            invalid(format!(
-                "samples manifest is not readable; rebuild the artifact: {error}"
-            ))
-        })?;
-        manifest.prefix = prefix;
-        if manifest.version != VERSION {
-            return Err(unsupported("samples manifest version"));
-        }
-        // Old artifacts can be structurally valid and perfectly ordered, so identity
-        // encoding is the only thing that keeps their lost labels out of reads.
-        if manifest.identity_encoding != IdentityEncoding::CURRENT_SAMPLES {
-            return Err(unsupported(
-                "samples manifest identity encoding; rebuild the samples artifact",
-            ));
-        }
-        require(
-            manifest.format == ArtifactFormat::ColumnarSamples
-                && manifest.region_id == file.region_id.as_u64()
-                && manifest.source_file_id == file.file_id
-                && manifest.generation == file.file_id,
-            "samples manifest identity mismatch",
-        )?;
-        manifest.validate_schema()?;
-        let mut previous = None;
-        for (index, part) in manifest.files.iter().enumerate() {
+        let samples = samples_meta(&handle)?;
+        let mut manifest: Option<Manifest> = None;
+        let mut directories = Vec::with_capacity(samples.parts.len());
+        let mut readers = Vec::with_capacity(samples.parts.len());
+        let mut metrics = ColumnarReadMetrics::default();
+        for (index, part) in samples.parts.iter().enumerate() {
+            let tail_size = part.tail_size;
+            let part_id = u32::try_from(index).map_err(|_| invalid("too many sample parts"))?;
+            let start = part
+                .file_size
+                .checked_sub(tail_size)
+                .filter(|&start| start >= metadata::HEADER_SIZE)
+                .ok_or_else(|| invalid("sample metadata tail outside part"))?;
             require(
-                index as u64 == u64::from(part.part_id)
-                    && part.num_rows > 0
-                    && part.num_blocks > 0
-                    && part.num_blocks <= part.num_rows
-                    && part.first <= part.last
-                    && part.min_timestamp <= part.max_timestamp
-                    && part.file_size
-                        >= metadata::HEADER_SIZE
-                            + metadata::FOOTER_SIZE
-                            + metadata::GROUP_BYTES as u64,
-                "invalid sample part descriptor",
+                tail_size
+                    <= (super::MANIFEST_LIMIT
+                        + metadata::MAX_GROUPS * metadata::GROUP_BYTES
+                        + metadata::TAIL_TRAILER_SIZE) as u64,
+                "sample metadata tail exceeds limit",
             )?;
-            if let Some(last) = previous {
-                require(last <= part.first, "unordered sample parts")?;
+            let path = location::narthex_part_path(prefix, index, "samples");
+            let started = Instant::now();
+            let reader = ObjectReader::open(
+                cache,
+                Some(&handle),
+                crate::cache::file_cache::FileType::Samples(Some(part_id)),
+                &store,
+                &path,
+                part.file_size,
+            )
+            .await?;
+            metrics.add_elapsed("samples_part_reader", started.elapsed());
+            let started = Instant::now();
+            let tail = reader
+                .read(start..part.file_size)
+                .await
+                .context(OpenDalSnafu)?;
+            metrics.add_elapsed("samples_part_footer_read", started.elapsed());
+            require(
+                tail.len() as u64 == tail_size,
+                "truncated sample metadata tail",
+            )?;
+            let started = Instant::now();
+            let (directory, descriptor) = metadata::decode_part_tail(&tail)?;
+            let directory_len = directory.len();
+            let mut descriptor: Manifest = serde_json::from_slice(descriptor)
+                .map_err(|error| invalid(format!("invalid sample tail descriptor: {error}")))?;
+            // Copies retain the immutable file ID and may change the owning region.
+            require(
+                descriptor.format == ArtifactFormat::ColumnarSamples
+                    && descriptor.identity_encoding == IdentityEncoding::CURRENT_SAMPLES
+                    && descriptor.source_file_id == file.file_id
+                    && descriptor.generation == file.file_id,
+                "sample tail descriptor identity mismatch",
+            )?;
+            require(
+                descriptor.files.len() == 1
+                    && descriptor.files[0].part_id == part_id
+                    && descriptor.files[0].num_rows >= descriptor.files[0].num_blocks
+                    && descriptor.files[0].num_blocks > 0
+                    && descriptor.files[0].min_timestamp <= descriptor.files[0].max_timestamp,
+                "sample tail part inventory mismatch",
+            )?;
+            let expected = &descriptor.files[0];
+            let directory =
+                metadata::PartTailIndex::new(tail.slice(..directory_len), start, expected)?;
+            let first = expected.first;
+            if let Some(manifest) = &mut manifest {
+                require(
+                    manifest.layout == descriptor.layout
+                        && manifest.timestamp == descriptor.timestamp
+                        && manifest.fields == descriptor.fields
+                        && manifest
+                            .files
+                            .last()
+                            .is_some_and(|previous| previous.last <= first),
+                    "inconsistent sample part tails",
+                )?;
+                manifest.files.append(&mut descriptor.files);
+            } else {
+                descriptor.validate_schema()?;
+                manifest = Some(descriptor);
             }
-            previous = Some(part.last);
+            directories.push(directory);
+            readers.push(OnceCell::new_with(Some(reader)));
+            metrics.add_elapsed("samples_part_index_decode", started.elapsed());
         }
-        Ok(SamplesDescriptor {
-            schema: manifest.schema(),
-            manifest: Arc::new(manifest),
-        })
+        let manifest = manifest.ok_or_else(|| invalid("missing sample part tail"))?;
+        Ok((
+            SamplesDescriptor {
+                inventory: samples.clone(),
+                schema: manifest.schema(),
+                manifest: Arc::new(manifest),
+                tail_groups: Arc::new(directories),
+            },
+            Arc::new(readers),
+        ))
     }
 }
 impl SamplesFormatReader for SamplesReader {
+    fn supports_page_batches(&self) -> bool {
+        self.manifest.layout == SamplesLayout::ArrowIpc
+    }
+
     fn schema(&self) -> SchemaRef {
         self.schema.clone()
     }
@@ -365,18 +411,16 @@ impl SamplesFormatReader for SamplesReader {
                 .is_none_or(|(start, end)| start <= end),
             "reversed sample time range",
         )?;
-        let empty = request.keys.as_ref().is_some_and(|keys| keys.is_empty())
-            || request.start.zip(request.end).is_some_and(|(a, b)| a == b);
-        let complete = request.keys.is_none()
-            && request.table_id.is_none()
-            && request.start.is_none()
-            && request.end.is_none();
-        // Coarse pruning bounds come from the exact selection itself, so a reader can never
-        // prune away a part or page that owns one of the selected series.
-        let ids: Option<BTreeSet<MetricSeriesId>> = request
+        let ids: Option<BTreeSet<_>> = request
             .keys
             .as_ref()
             .map(|keys| keys.iter().map(ExactSeriesKey::id).collect());
+        let empty = ids.as_ref().is_some_and(BTreeSet::is_empty)
+            || request.start.zip(request.end).is_some_and(|(a, b)| a == b);
+        let complete = ids.is_none()
+            && request.table_id.is_none()
+            && request.start.is_none()
+            && request.end.is_none();
         let projected = Arc::new(
             schema
                 .project(&projection)
@@ -392,13 +436,111 @@ impl SamplesFormatReader for SamplesReader {
             .collect();
         let cache = self.cache.clone();
         let manifest = self.manifest.clone();
-        let location: Arc<str> = manifest.prefix.as_str().into();
+        let prefix = self.prefix.clone();
         let store = self.store.clone();
         let handle = self.handle.clone();
         let parts = self.parts.clone();
+        let tail_groups = self.tail_groups.clone();
+        if manifest.layout == SamplesLayout::ArrowIpc {
+            let disk_schema = ipc_pages::disk_schema(&schema);
+            let page_schema = request
+                .page_batches
+                .then(|| ipc_pages::flat_page_schema(&projected));
+            return Ok(Box::pin(async_stream::try_stream! {
+                if empty { return; }
+                let samples = samples_meta(&handle)?;
+                let mut decoder = ipc_pages::Decoder::default();
+                let consumer = |name| {
+                    request.memory_pool.as_ref().map(|pool| MemoryConsumer::new(name).register(pool))
+                };
+                let mut metrics = ColumnarReadMetrics::default();
+                for part in &manifest.files {
+                    let bounds = Bounds { first: part.first, last: part.last, min: part.min_timestamp, max: part.max_timestamp };
+                    if !matches(bounds, &request, ids.as_ref()) { continue; }
+                    let path = location::narthex_part_path(&prefix, part.part_id as usize, "samples");
+                    let reader = parts[part.part_id as usize].get_or_try_init(|| async {
+                        let part_open_started = Instant::now();
+                        let result =
+                        ObjectReader::open(cache.as_ref(), Some(&handle), crate::cache::file_cache::FileType::Samples(Some(part.part_id)), &store, &path, samples.parts[part.part_id as usize].file_size).await;
+                        metrics.add_elapsed("samples_part_reader", part_open_started.elapsed());
+                        result
+                    }).await?;
+                    let reader = reader.clone().with_refill();
+                    let object = MetadataPart { samples_location: Some((handle.region_id(), prefix.clone())), generation: manifest.generation, part_id: part.part_id };
+                    let descriptor = part.clone();
+                    let point = ids.as_ref().filter(|ids| ids.len() == 1).and_then(|ids| ids.first()).copied();
+                    let groups = if let Some(id) = point {
+                        Arc::new(tail_groups[part.part_id as usize].point(id)?)
+                    } else {
+                        let tail_groups = tail_groups.clone();
+                        metadata_cache::load(
+                            cache.as_ref(), MetadataIdentity::SamplesDirectory(object),
+                            |groups: &Vec<metadata::Group>| groups.capacity() * std::mem::size_of::<metadata::Group>(),
+                            move || async move { tail_groups[descriptor.part_id as usize].all(&descriptor) },
+                        ).await?
+                    };
+                    // A full sample scan can stream adjacent groups with one bounded read.
+                    // Keys-only discovery leaves samples on disk and uses group-local ranges.
+                    let read_ahead = complete
+                        && projection.iter().any(|&column| column >= 2);
+                    let mut window = None;
+                    let window_reservation = consumer("Narthex IPC read-ahead");
+                    let mut window_offset = 0;
+                    let mut window_limit = 0;
+                    // Adjacent groups can share an exact-key boundary. Keep both
+                    // ends inclusive so we retain every fragment of a selected series.
+                    for (index, group) in groups.iter().enumerate() {
+                        if !matches(group.root.bounds, &request, ids.as_ref()) { continue; }
+                        if index >= window_limit {
+                            window = None;
+                            if let Some(reservation) = &window_reservation {
+                                reservation.free();
+                            }
+                            if read_ahead {
+                                let start = group.start;
+                                let cap = start.saturating_add(ipc_pages::MAX_COALESCED_GROUP);
+                                let mut limit = index;
+                                let mut end = start;
+                                for next in &groups[index..] {
+                                    let next_end = next.root.payload.end()?;
+                                    if next_end > cap { break; }
+                                    limit += 1;
+                                    end = next_end;
+                                }
+                                if limit > index + 1
+                                    && reserve_scan(window_reservation.as_ref(), (end - start) as usize).is_ok()
+                                {
+                                    let started = Instant::now();
+                                    let bytes = reader.read(start..end).await.context(OpenDalSnafu)?;
+                                    require(bytes.len() as u64 == end - start, "truncated IPC group window")?;
+                                    ipc_pages::record_group_io(&mut metrics, bytes.len(), started);
+                                    *metrics.counts.entry("payload_reads").or_default() += 1;
+                                    window = Some(bytes);
+                                    window_offset = start;
+                                    window_limit = limit;
+                                }
+                            }
+                        }
+                        // The reservation follows the group through every yield.
+                        let reservation = consumer("Narthex IPC group");
+                        let prefetched = match &window {
+                            Some(bytes) => Some(bytes.slice(
+                                (group.start - window_offset) as usize
+                                    ..(group.root.payload.end()? - window_offset) as usize,
+                            )),
+                            None => None,
+                        };
+                        for batch in decoder.read_group(&reader, group, prefetched, &request, ids.as_ref(), &projection, projected.clone(), disk_schema.clone(), page_schema.as_ref(), &mut metrics, reservation.as_ref()).await? {
+                            yield batch;
+                        }
+                    }
+                }
+            }));
+        }
         Ok(Box::pin(async_stream::try_stream! {
             let mut metrics = ColumnarReadMetrics::default();
             if empty { return; }
+            let samples = samples_meta(&handle)?;
             // One decoder and one scratch per stream, reused by every block. The decoder holds
             // the only zstd context this stream builds, and the scratch keeps its containers
             // instead of rebuilding them per block. Neither is shared with another stream.
@@ -435,19 +577,19 @@ impl SamplesFormatReader for SamplesReader {
             for part in &manifest.files {
                 let bounds = Bounds { first: part.first, last: part.last, min: part.min_timestamp, max: part.max_timestamp };
                 if !matches(bounds, &request, ids.as_ref()) { adjacent = false; continue; }
-                let path = manifest.part_path(part.part_id);
+                let path = location::narthex_part_path(&prefix, part.part_id as usize, "samples");
                 // One lazy reader per accessed part, shared across this query's streams.
                 let reader = parts[part.part_id as usize].get_or_try_init(|| async {
-                    ObjectReader::open(cache.as_ref(), Some(&handle), crate::cache::file_cache::FileType::Samples(Some(part.part_id)), &store, &path, part.file_size).await
+                    ObjectReader::open(cache.as_ref(), Some(&handle), crate::cache::file_cache::FileType::Samples(Some(part.part_id)), &store, &path, samples.parts[part.part_id as usize].file_size).await
                 }).await?;
-                let object = MetadataPart { samples_location: Some((handle.region_id(), location.clone())), generation: manifest.generation, part_id: part.part_id };
+                let object = MetadataPart { samples_location: Some((handle.region_id(), prefix.clone())), generation: manifest.generation, part_id: part.part_id };
                 let metadata_started = Instant::now();
-                let framing = reader.clone();
+                let directories = tail_groups.clone();
                 let descriptor = part.clone();
                 let groups = metadata_cache::load(
                     cache.as_ref(), MetadataIdentity::SamplesDirectory(object.clone()),
                     |groups: &Vec<metadata::Group>| groups.capacity() * std::mem::size_of::<metadata::Group>(),
-                    move || async move { load_groups(&framing, &descriptor).await },
+                    move || async move { directories[descriptor.part_id as usize].all(&descriptor) },
                 ).await?;
                 metrics.add_elapsed("columnar_metadata_wall", metadata_started.elapsed());
                 for (index, group) in groups.iter().enumerate() {
@@ -585,7 +727,7 @@ impl SamplesFormatReader for SamplesReader {
                                 *metrics.counts.entry("batches").or_default() += 1;
                                 *metrics.counts.entry("output_rows").or_default() += batch.num_rows() as u64;
                                 // The block's key is emitted once, not once per row.
-                                yield SamplesBatch { batch, key };
+                                yield SamplesBatch::Series { batch, key };
                             }
                             previous = Some(order); adjacent = true;
                         }
@@ -613,45 +755,6 @@ impl SamplesFormatReader for SamplesReader {
         }))
     }
 }
-/// Read one part directory. Authenticate its ranges and reconcile the aggregate
-/// bounds and counts with the manifest before pruning individual groups.
-async fn load_groups(reader: &ObjectReader, part: &super::Part) -> Result<Vec<metadata::Group>> {
-    metadata::validate_header(
-        &reader
-            .read(0..metadata::HEADER_SIZE)
-            .await
-            .context(OpenDalSnafu)?,
-    )?;
-    let length = part.directory_bytes;
-    require(
-        length > 0
-            && length.is_multiple_of(metadata::GROUP_BYTES as u64)
-            && length <= (metadata::MAX_GROUPS * metadata::GROUP_BYTES) as u64,
-        "invalid sample directory length",
-    )?;
-    let start = part
-        .file_size
-        .checked_sub(metadata::FOOTER_SIZE + length)
-        .filter(|&n| n >= metadata::HEADER_SIZE)
-        .ok_or_else(|| invalid("sample directory offset outside part"))?;
-    let tail = reader
-        .read(start..part.file_size)
-        .await
-        .context(OpenDalSnafu)?;
-    require(
-        tail.len() as u64 == part.file_size - start,
-        "sample range length mismatch",
-    )?;
-    let (entries, footer) = tail.split_at(length as usize);
-    let footer = metadata::DirectoryFooter::decode(footer)?;
-    let groups = footer.groups(entries, start)?;
-    require(
-        &super::Part::from_groups(part.part_id, part.file_size, &groups)? == part,
-        "sample directory/part inventory mismatch",
-    )?;
-    Ok(groups)
-}
-
 /// Every block records the exact series key that owns its rows. A coarse identifier
 /// match is not ownership: a colliding partner shares the identifier.
 fn owns(key: &[u8], request: &SamplesReadRequest) -> bool {
@@ -697,14 +800,14 @@ fn retain_boundary_key(
         if let Some(pool) = group_pool {
             pool.shrink(bytes);
         }
-        reserve_keys(reservation, bytes)?;
+        reserve_scan(reservation, bytes)?;
         *slot = Some(key.clone());
         *charged = bytes;
     }
     Ok(())
 }
 
-fn reserve_keys(reservation: Option<&MemoryReservation>, bytes: usize) -> Result<()> {
+pub(crate) fn reserve_scan(reservation: Option<&MemoryReservation>, bytes: usize) -> Result<()> {
     if let Some(reservation) = reservation {
         reservation
             .try_grow(bytes)
@@ -733,7 +836,7 @@ impl GroupKeyReader {
             .checked_mul(4)
             .filter(|n| *n <= 8 * 1024 * 1024 && *n < group.key_end - group.payload_end)
             .ok_or_else(|| invalid("invalid key frame directory size"))?;
-        reserve_keys(pool, (count as usize + 1) * 8 + bytes as usize)?;
+        reserve_scan(pool, (count as usize + 1) * 8 + bytes as usize)?;
         let range = group.payload_end..group.payload_end + bytes;
         let directory = fetch_ranges(reader, std::slice::from_ref(&range), pool, metrics)
             .await?
@@ -765,7 +868,7 @@ impl GroupKeyReader {
         let assembly_bytes = if spans_frames { length } else { 0 };
         let charge = retained_key_bytes(block.key.length) + assembly_bytes;
         if carried.is_none() {
-            reserve_keys(pool, charge)?;
+            reserve_scan(pool, charge)?;
         }
         if self.offsets.is_empty() {
             self.load_directory(reader, group, pool, metrics).await?;
@@ -787,7 +890,7 @@ impl GroupKeyReader {
                     (group.logical_key_end - group.payload_end - index as u64 * PAGE_BYTES as u64)
                         .min(PAGE_BYTES as u64) as usize;
                 let stored = (range.end - range.start) as usize;
-                reserve_keys(
+                reserve_scan(
                     pool,
                     if stored == decoded {
                         stored
@@ -821,7 +924,7 @@ impl GroupKeyReader {
             if let Some(prior) = matching
                 && prior.bytes()[consumed..consumed + take] != *slice
             {
-                reserve_keys(pool, charge)?;
+                reserve_scan(pool, charge)?;
                 assembled.reserve_exact(assembly_bytes);
                 assembled.extend_from_slice(&prior.bytes()[..consumed]);
                 matching = None;
@@ -1207,9 +1310,8 @@ async fn read_block(
                         column.payload.encoding,
                         block.rows as usize,
                     )?;
-                    Arc::new(UInt8Array::from_iter_values(
-                        selected.iter().map(|&i| values[i]),
-                    ))
+                    // Sorted timestamps and half-open time clipping leave a contiguous slice.
+                    Arc::new(values.slice(selected[0], selected.len()))
                 }
                 field => {
                     let field = manifest
