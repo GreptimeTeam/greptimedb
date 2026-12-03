@@ -730,6 +730,20 @@ impl ScanRegion {
             expr.collect_column_names(&mut extra_col_names);
         }
 
+        // A reference's `owned_range` filters rows of the SST too, so its columns must
+        // be read even when the projection does not select them.
+        for file in self
+            .version
+            .ssts
+            .levels()
+            .iter()
+            .flat_map(|level| level.files.values())
+        {
+            if let Some(owned_range) = file.meta_ref().owned_range.as_deref() {
+                owned_range.collect_column_names(&mut extra_col_names);
+            }
+        }
+
         if !extra_col_names.is_empty() {
             for col in &metadata.column_metadatas {
                 if extra_col_names.remove(&col.column_schema.name) && !seen.contains(&col.column_id)
@@ -1576,14 +1590,18 @@ impl ScanInput {
         }
     }
 
+    /// Whether the region predicate is redundant because the region's expression
+    /// *is* the file's creator expression.
+    ///
+    /// Compared by [`PartitionExpr::same_exact`], the exact serialized identity the
+    /// reader (`is_same_region_partition`) and the remap use, so the three agree:
+    /// when this says the file is not scoped by its creator, the reader applies the
+    /// region predicate and the remap keeps the source term as a restriction.
     fn should_skip_region_partition(&self, file: &FileHandle) -> bool {
-        match (
+        PartitionExpr::same_exact(
             self.region_partition_expr.as_ref(),
-            file.meta_ref().partition_expr.as_ref(),
-        ) {
-            (Some(region_expr), Some(file_expr)) => region_expr == file_expr.as_ref(),
-            _ => false,
-        }
+            file.meta_ref().partition_expr.as_deref(),
+        )
     }
 
     /// Tries to build file-level pruning statistics from the [FileHandle]'s time range and
@@ -1888,6 +1906,17 @@ impl ScanInput {
 
     /// Whether this read path preserves the ordinary row visibility semantics.
     pub(crate) fn allows_exact_row_count(&self) -> bool {
+        // A reference's `owned_range` can hide physical rows of the file from this
+        // region, so the physical row counts no longer equal the rows visible here.
+        // A range that is exactly the region's own domain hides nothing: every row
+        // outside it is excluded from this region already.
+        if self.files.iter().any(|file| {
+            file.meta_ref().owned_range.as_deref().is_some_and(|range| {
+                !PartitionExpr::same_exact(self.region_partition_expr.as_ref(), Some(range))
+            })
+        }) {
+            return false;
+        }
         #[cfg(feature = "enterprise")]
         if !self.extension_ranges.is_empty() {
             return false;
@@ -2725,6 +2754,57 @@ mod tests {
             .with_files(vec![file])
     }
 
+    /// The region predicate is skipped only when the file's creator expression *is*
+    /// the region's expression, compared by exact serialized identity. The Parquet
+    /// reader decides the same question the same way, and the remap relies on exactly
+    /// that agreement to drop the source term from a published reference: two
+    /// expressions that merely compare equal as Rust values (`TIME 1 second` and
+    /// `TIME 1000 milliseconds`) are different physical filters, so the planner must
+    /// keep the region predicate instead of trusting a filter the reader did not skip.
+    #[tokio::test]
+    async fn test_should_skip_region_partition_compares_exact_identity() {
+        let seconds = partition_col("ts").gt_eq(Value::Timestamp(Timestamp::new_second(1)));
+        let millis = partition_col("ts").gt_eq(Value::Timestamp(Timestamp::new_millisecond(1000)));
+        assert_eq!(seconds, millis, "the two spellings agree as expressions");
+
+        let mut metadata = metadata_with_primary_key(vec![0, 1], false);
+        metadata.set_partition_expr(Some(seconds.as_json_str().unwrap()));
+        let metadata = Arc::new(metadata);
+        let env = SchedulerEnv::new().await;
+        let mapper = FlatProjectionMapper::new(&metadata, [0, 2, 3]).unwrap();
+        let predicate = PredicateGroup::new(metadata.as_ref(), &[]).unwrap();
+        let file = |partition_expr: Option<PartitionExpr>| {
+            FileHandle::new(
+                FileMeta {
+                    partition_expr: partition_expr.map(Into::into),
+                    ..Default::default()
+                },
+                Arc::new(crate::sst::file_purger::NoopFilePurger),
+            )
+        };
+        let input = ScanInput::builder(env.access_layer.clone(), mapper)
+            .with_predicate(predicate)
+            .with_files(vec![
+                file(Some(seconds.clone())),
+                file(Some(millis.clone())),
+                file(None),
+            ])
+            .build();
+
+        assert!(
+            input.should_skip_region_partition(&file(Some(seconds.clone()))),
+            "the creator's own expression is redundant"
+        );
+        assert!(
+            !input.should_skip_region_partition(&file(Some(millis))),
+            "a respelled expression is not the creator's own expression"
+        );
+        assert!(
+            !input.should_skip_region_partition(&file(None)),
+            "an unscoped file keeps the region predicate"
+        );
+    }
+
     #[test]
     fn test_partition_time_filter_after_unit_widening() {
         use datatypes::arrow::array::TimestampMicrosecondArray;
@@ -2836,6 +2916,37 @@ mod tests {
             let properties = input.scanner_properties();
             assert_eq!(properties.total_rows(), expected_rows);
             assert_eq!(properties.total_rows_is_exact(), exact);
+        }
+    }
+
+    /// A reference narrowed by a repartition authorizes fewer rows than its object
+    /// holds, so the physical row counts no longer describe what this region reads.
+    #[tokio::test]
+    async fn test_total_rows_is_exact_with_owned_range() {
+        let metadata = Arc::new(metadata_with_primary_key(vec![0, 1], false));
+        let range = partition::expr::col("k0").gt_eq(datatypes::value::Value::String("foo".into()));
+        for (owned_range, exact) in [(None, true), (Some(range.clone()), false)] {
+            let file = FileHandle::new(
+                FileMeta {
+                    num_rows: 10,
+                    owned_range: owned_range.clone().map(Into::into),
+                    ..Default::default()
+                },
+                Arc::new(crate::sst::file_purger::NoopFilePurger),
+            );
+            let input = new_scan_input(metadata.clone(), vec![])
+                .await
+                .with_append_mode(true)
+                .with_files(vec![file])
+                .build();
+            let properties = input.scanner_properties();
+            assert_eq!(properties.total_rows(), 10);
+            assert_eq!(
+                properties.total_rows_is_exact(),
+                exact,
+                "owned_range {:?} must make the physical count inexact",
+                owned_range
+            );
         }
     }
 

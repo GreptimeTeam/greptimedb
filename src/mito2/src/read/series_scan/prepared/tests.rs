@@ -405,6 +405,137 @@ async fn parquet_raw_scan_preserves_key_then_time_order() {
     engine.stop().await.unwrap();
 }
 
+/// A repartition narrows a reference's `owned_range` without rewriting the SST, so a
+/// local file keeps full columnar coverage while authorizing fewer rows than it holds.
+/// The prepared path reads the samples of the whole object, so the reference's range has
+/// to filter them per file: reading the sidecar as it is would expose rows the reference
+/// does not own.
+#[tokio::test]
+async fn narrowed_reference_returns_only_its_own_rows() {
+    use common_time::Timestamp;
+
+    use crate::manifest::action::RegionEdit;
+    use crate::sst::file::PartitionExprRef;
+
+    let (_env, engine, region) = fixture().await;
+    let request = ScanRequest {
+        distribution: Some(TimeSeriesDistribution::PerSeries),
+        ..Default::default()
+    };
+    let ctx = QueryScanContext::default();
+    let metrics = ExecutionPlanMetricsSet::new();
+    build(&engine, &region).await;
+
+    // An un-narrowed reference reads every row its object holds.
+    let raw_scanner = engine
+        .handle_query(region.region_id, request.clone())
+        .await
+        .unwrap();
+    let binding = labels(raw_scanner.metadata());
+    let prepared = raw_scanner
+        .prepare_series(&ctx, &metrics, &binding)
+        .await
+        .unwrap()
+        .expect("complete columnar coverage prepares");
+    let chunks = prepared
+        .read_series(0..prepared.num_series())
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(
+        vec![(1000, 1.0), (2000, 1.0)],
+        samples(&chunks),
+        "a file-wide reference reads both rows"
+    );
+
+    // Narrow every local reference: the rows before 1500ms belong to a sibling
+    // reference now, and the SSTs themselves are untouched.
+    let narrowed = partition::expr::col("ts").gt_eq(datatypes::value::Value::Timestamp(
+        Timestamp::new_millisecond(1500),
+    ));
+    let files = engine
+        .get_region(region.region_id)
+        .unwrap()
+        .version()
+        .ssts
+        .levels()
+        .iter()
+        .flat_map(|level| level.files())
+        .map(|file| {
+            let mut meta = (*file.meta_ref()).clone();
+            meta.owned_range = Some(PartitionExprRef::from(narrowed.clone()));
+            meta
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(3, files.len(), "the fixture flushed three SSTs");
+    // Only the staging apply of a remap may re-authorize a visible reference, and that
+    // is the path a repartition takes.
+    let live = engine.get_region(region.region_id).unwrap();
+    let edit = || RegionEdit {
+        files_to_add: files.clone(),
+        ..Default::default()
+    };
+    live.manifest_ctx
+        .update_manifest(
+            crate::region::RegionLeaderState::Writable,
+            crate::manifest::action::RegionMetaActionList::with_action(
+                crate::manifest::action::RegionMetaAction::Edit(edit()),
+            ),
+            true,
+        )
+        .await
+        .unwrap();
+    {
+        let mut manager = live.manifest_ctx.manifest_manager.write().await;
+        let (pending, _) = live
+            .manifest_ctx
+            .commit_staged_locked(&mut manager)
+            .await
+            .unwrap();
+        drop(manager);
+        pending.fire().await;
+    }
+    live.version_control
+        .apply_edit(Some(edit()), &[], live.file_purger.clone());
+
+    let raw_scanner = engine
+        .handle_query(region.region_id, request)
+        .await
+        .unwrap();
+    let binding = labels(raw_scanner.metadata());
+    let prepared = raw_scanner
+        .prepare_series(&ctx, &metrics, &binding)
+        .await
+        .unwrap()
+        .expect("a narrowed reference still prepares");
+    let chunks = prepared
+        .read_series(0..prepared.num_series())
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(
+        vec![(2000, 1.0)],
+        samples(&chunks),
+        "the prepared path must drop the row the reference no longer owns"
+    );
+    // The ordinary reader applies the range per file too, so both paths agree.
+    assert_eq!(
+        vec![(2000, 1.0)],
+        all_raw_samples(
+            raw_scanner.as_ref(),
+            &ctx,
+            &metrics,
+            &binding,
+            SeriesOrdering::KeyThenTime
+        )
+        .await,
+        "the ordinary scan and the prepared path must expose the same rows"
+    );
+    engine.stop().await.unwrap();
+}
+
 struct SamplesReadRecorder {
     inner: Arc<dyn SamplesFormatReader>,
     requests: Arc<Mutex<Vec<SamplesReadRequest>>>,

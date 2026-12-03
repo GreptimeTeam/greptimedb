@@ -16,14 +16,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use common_base::readable_size::ReadableSize;
 use common_time::Timestamp;
+use datafusion::physical_plan::PhysicalExpr;
 use datatypes::arrow::array::{
-    Array, ArrayRef, BinaryArray, GenericByteArray, GenericByteDictionaryBuilder, UInt64Array,
+    Array, ArrayRef, BinaryArray, BooleanArray, GenericByteArray, GenericByteDictionaryBuilder,
+    UInt64Array,
 };
-use datatypes::arrow::compute::{cast, concat_batches, take_record_batch};
+use datatypes::arrow::compute::{cast, concat_batches, filter_record_batch, take_record_batch};
 use datatypes::arrow::datatypes::{
     BinaryType, ByteArrayType, DataType, Field, Schema, SchemaRef, UInt32Type, Utf8Type,
 };
 use datatypes::arrow::record_batch::RecordBatch;
+use datatypes::data_type::DataType as _;
 use parquet::file::metadata::PageIndexPolicy;
 use partition::PartitionRuleRef;
 use snafu::{OptionExt, ResultExt, ensure};
@@ -98,8 +101,144 @@ impl RoutedBatch {
     }
 }
 
+/// One reference's `owned_range`, compiled against exactly the columns it references.
+///
+/// The reader projects through the mapper, which under sparse primary-key encoding keeps
+/// the individual tag columns out of the batch. The expression is therefore compiled
+/// against a schema of its own dependencies and evaluated on a batch projected to them,
+/// decoding a missing tag from the key, so the reader's column positions stay untouched.
+struct OwnedRangeFilter {
+    schema: SchemaRef,
+    columns: Vec<OwnedRangeColumn>,
+    expr: Arc<dyn PhysicalExpr>,
+}
+
+struct OwnedRangeColumn {
+    name: String,
+    data_type: datatypes::prelude::ConcreteDataType,
+    /// A tag column may be absent from the batch and decoded from the key instead.
+    decode_id: Option<store_api::storage::ColumnId>,
+}
+
+impl OwnedRangeFilter {
+    fn try_new(
+        range: &partition::expr::PartitionExpr,
+        metadata: &RegionMetadataRef,
+    ) -> Result<Self> {
+        let mut names = std::collections::HashSet::new();
+        range.collect_column_names(&mut names);
+        let mut names = names.into_iter().collect::<Vec<_>>();
+        names.sort_unstable();
+        let mut columns = Vec::with_capacity(names.len());
+        let mut fields = Vec::with_capacity(names.len());
+        for name in names {
+            let column =
+                metadata
+                    .column_by_name(&name)
+                    .context(InvalidMultiRegionCompactionSnafu {
+                        reason: "An owned range names a column the region does not have",
+                    })?;
+            fields.push(Field::new(
+                name.as_str(),
+                column.column_schema.data_type.as_arrow_type(),
+                true,
+            ));
+            columns.push(OwnedRangeColumn {
+                name,
+                data_type: column.column_schema.data_type.clone(),
+                decode_id: (column.semantic_type == api::v1::SemanticType::Tag)
+                    .then_some(column.column_id),
+            });
+        }
+        let schema = Arc::new(Schema::new(fields));
+        let expr = range.try_as_physical_expr(&schema).map_err(|err| {
+            InvalidMultiRegionCompactionSnafu {
+                reason: format!("Failed to compile an owned range: {err}"),
+            }
+            .build()
+        })?;
+        Ok(Self {
+            schema,
+            columns,
+            expr,
+        })
+    }
+
+    /// Evaluates the range over `batch`, yielding one admission flag per row.
+    fn mask(
+        &self,
+        batch: &RecordBatch,
+        codec: &dyn mito_codec::row_converter::PrimaryKeyCodec,
+        decoded: &mut Option<crate::sst::parquet::flat_format::DecodedPrimaryKeys>,
+    ) -> Result<BooleanArray> {
+        let rows = batch.num_rows();
+        let mut arrays = Vec::with_capacity(self.columns.len());
+        for (field, column) in self.schema.fields().iter().zip(&self.columns) {
+            let array = match batch.column_by_name(&column.name) {
+                Some(array) => array.clone(),
+                None => {
+                    let column_id =
+                        column
+                            .decode_id
+                            .context(InvalidMultiRegionCompactionSnafu {
+                                reason: "The reader batch lacks a column an owned range names",
+                            })?;
+                    if decoded.is_none() {
+                        *decoded = Some(crate::sst::parquet::flat_format::decode_primary_keys(
+                            codec, batch,
+                        )?);
+                    }
+                    decoded
+                        .as_mut()
+                        .context(InvalidMultiRegionCompactionSnafu {
+                            reason: "Missing decoded ownership key",
+                        })?
+                        .get_tag_column(column_id, None, &column.data_type)?
+                }
+            };
+            arrays.push(if array.data_type() == field.data_type() {
+                array
+            } else {
+                cast(&array, field.data_type()).context(ComputeArrowSnafu)?
+            });
+        }
+        let projected = RecordBatch::try_new_with_options(
+            self.schema.clone(),
+            arrays,
+            &datatypes::arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(rows)),
+        )
+        .context(NewRecordBatchSnafu)?;
+        let value = self.expr.evaluate(&projected).map_err(|err| {
+            InvalidMultiRegionCompactionSnafu {
+                reason: format!("Failed to evaluate an owned range: {err}"),
+            }
+            .build()
+        })?;
+        let array = value.into_array(rows).map_err(|err| {
+            InvalidMultiRegionCompactionSnafu {
+                reason: format!("Failed to materialize an owned range: {err}"),
+            }
+            .build()
+        })?;
+        Ok(array
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .context(InvalidMultiRegionCompactionSnafu {
+                reason: "An owned range did not evaluate to a boolean",
+            })?
+            .clone())
+    }
+}
+
 pub(crate) struct SharedSource {
     sources: Vec<FileMeta>,
+    /// Per source, the physical row filter of each holding target's *own*
+    /// reference; `None` means that reference authorizes every physical row.
+    ///
+    /// The scan reads the complete SST, so this is where ownership is enforced.
+    /// Keeping the unrestricted holders too is what lets `authorize` prove that a
+    /// dropped row is invisible through *every* departing reference.
+    authorizations: Vec<BTreeMap<RegionId, Option<OwnedRangeFilter>>>,
     legacy_overrides: Vec<bool>,
     expected_rows: Vec<i64>,
     targets: BTreeMap<RegionId, MultiRegionTarget>,
@@ -240,6 +379,28 @@ impl SharedSource {
                 Arc::make_mut(work).omit_extensions_for_budget(*region_id);
             }
         }
+        // Each target authorizes its rows through its own reference. The source
+        // scan reads one physical file for all holders, so a reference's
+        // `owned_range` cannot be pushed into the scan: it would hide rows that
+        // another holder of the same file must still receive.
+        let mut authorizations = Vec::with_capacity(plan.sources.len());
+        for file in &plan.sources {
+            let id = file.file_id();
+            let mut per_target = BTreeMap::new();
+            for (region_id, target) in &plan.targets {
+                let Some(input) = target.inputs.get(&id) else {
+                    continue;
+                };
+                // `None` is the whole file, not "no opinion": it must stay visible
+                // here so a row is never dropped while a holder still reads it.
+                let filter = match input.owned_range.as_deref() {
+                    Some(owned_range) => Some(OwnedRangeFilter::try_new(owned_range, &metadata)?),
+                    None => None,
+                };
+                per_target.insert(*region_id, filter);
+            }
+            authorizations.push(per_target);
+        }
         // Compute routing/version annotations on bounded reader batches, but
         // keep physical __sequence as the merge key. The annotations are not
         // persisted and fixed-position time/PK/sequence/op columns stay last.
@@ -251,6 +412,7 @@ impl SharedSource {
         let merge_schema = Arc::new(Schema::new(fields));
         Ok(Arc::new(Self {
             sources: plan.sources.clone(),
+            authorizations,
             legacy_overrides,
             expected_rows,
             targets: plan.targets.clone(),
@@ -344,6 +506,13 @@ impl SharedSource {
             let mut raw_meta = file.clone();
             raw_meta.sequence = None;
             raw_meta.preserve_row_sequence = true;
+            // A source is one physical file for every holder, and a reference's
+            // `owned_range` authorizes rows for that holder only. This scan carries no
+            // range and its expected metadata carries no partition expression, so the
+            // reader builds no row filter at all: every physical row is visited exactly
+            // once and keeps its physical position. `authorize` applies each target's
+            // own reference afterwards.
+            raw_meta.owned_range = None;
             let handle = FileHandle::new(raw_meta, Arc::new(NoopFilePurger));
             let input = self.scan_input.prune_file(
                 &handle, PreFilterMode::All, &mut ReaderMetrics::default(),
@@ -351,7 +520,7 @@ impl SharedSource {
             let mut ranges = smallvec::SmallVec::new();
             input.build_ranges(-1, &mut ranges);
             let fetch_metrics = ParquetFetchMetrics::default();
-            let mut rows = 0u64;
+            let mut read_rows = 0u64;
             let mut last_key = None;
             for range in ranges {
                 let Some(mut reader) = range.flat_reader(None, Some(&fetch_metrics)).await? else {
@@ -362,9 +531,10 @@ impl SharedSource {
                 ).await? {
                     self.check_cancelled()?;
                     let preparing = self.clone();
-                    let (batch, previous) = common_runtime::spawn_blocking_compact(move || {
+                    let (batch, previous, read) = common_runtime::spawn_blocking_compact(move || {
                         preparing.check_cancelled()?;
                         let batch = compact_dictionaries(batch)?;
+                        let read = batch.num_rows() as u64;
                         let batch_bytes = batch.get_array_memory_size();
                         ensure!(
                             batch_bytes <= preparing.limits.arrow_batch_bytes,
@@ -378,22 +548,31 @@ impl SharedSource {
                         );
                         preparing.validate_batch(&batch, &mut last_key)?;
                         let batch = preparing.annotate(batch, index)?;
-                        Ok::<_, crate::error::Error>((batch, last_key))
+                        Ok::<_, crate::error::Error>((batch, last_key, read))
                     }).await.context(crate::error::JoinSnafu)??;
                     last_key = previous;
-                    rows += batch.num_rows() as u64;
+                    read_rows += read;
                     self.counters.rows.fetch_add(batch.num_rows() as u64, Ordering::Relaxed);
                     yield batch;
                 }
             }
+            // Rows this scan read before any owner's reference drops a row. The footer
+            // bounds what the object holds, so this is the counter that must match; an
+            // admitted-row counter that equals the output would hide a silently
+            // dropped row.
+            self.counters
+                .physical_rows
+                .fetch_add(read_rows, Ordering::Relaxed);
             let store_bytes = fetch_metrics.data.lock()
                 .map(|metrics| metrics.page_size_to_fetch_store)
                 .map_err(|_| crate::error::UnexpectedSnafu {
                     reason: "Source fetch metrics lock poisoned",
                 }.build())?;
             self.counters.store_page_bytes.fetch_add(store_bytes, Ordering::Relaxed);
+            // The scan is physical, so it must cover the footer even when the
+            // holders authorize only part of it; ownership is applied per target.
             let expected = self.expected_rows[index];
-            if expected < 0 || rows != expected as u64 {
+            if expected < 0 || read_rows != expected as u64 {
                 Err(InvalidMultiRegionCompactionSnafu {
                     reason: "Shared source scan did not cover its complete footer row count",
                 }
@@ -462,6 +641,7 @@ impl SharedSource {
         // Evaluate masks before adding private columns, avoiding name collisions
         // and N-target masks over a potentially much larger equal-key group.
         let owners = self.row_owners(&batch)?;
+        let (batch, owners) = self.authorize(batch, index, owners)?;
         let physical = batch
             .column(sequence_column_index(batch.num_columns()))
             .as_any()
@@ -470,19 +650,27 @@ impl SharedSource {
                 reason: "Invalid sequence column",
             })?;
         let source = &self.sources[index];
-        let sequences = owners.iter().enumerate().map(|(row, region)| {
-            let input = &self.targets[region].inputs[&source.file_id()];
-            if input.region_id != *region
-                || (!input.preserve_row_sequence && self.legacy_overrides[index])
-            {
-                input
-                    .sequence
-                    .map(|value| value.get())
-                    .unwrap_or_else(|| physical.value(row))
-            } else {
-                physical.value(row)
-            }
-        });
+        let mut sequences = Vec::with_capacity(owners.len());
+        for (row, region) in owners.iter().enumerate() {
+            // A routed row is only meaningful for a target that holds this source.
+            let input = self.targets[region].inputs.get(&source.file_id()).context(
+                InvalidMultiRegionCompactionSnafu {
+                    reason: "A routed row belongs to a target that does not hold its source",
+                },
+            )?;
+            sequences.push(
+                if input.region_id != *region
+                    || (!input.preserve_row_sequence && self.legacy_overrides[index])
+                {
+                    input
+                        .sequence
+                        .map(|value| value.get())
+                        .unwrap_or_else(|| physical.value(row))
+                } else {
+                    physical.value(row)
+                },
+            );
+        }
         let columns = [
             Arc::new(UInt64Array::from_iter_values(
                 owners.iter().map(RegionId::as_u64),
@@ -629,6 +817,87 @@ impl SharedSource {
                 )
             })
             .collect()
+    }
+
+    /// Drops the rows the owning target does not authorize.
+    ///
+    /// The scan reads the complete physical SST, so a row routed to a target may
+    /// still be outside that target's own reference. Dropping it is only sound if
+    /// it is invisible through *every* departing reference of the file: otherwise
+    /// the compaction would retire a row that another holder - or the region this
+    /// one replaces - can still read. Each dropped row is therefore checked against
+    /// every holder, and a readable one fails the compaction instead of vanishing.
+    fn authorize(
+        &self,
+        batch: RecordBatch,
+        index: usize,
+        owners: Vec<RegionId>,
+    ) -> Result<(RecordBatch, Vec<RegionId>)> {
+        let authorizations = &self.authorizations[index];
+        if authorizations.is_empty() {
+            return Ok((batch, owners));
+        }
+        let rows = batch.num_rows();
+        // `None` records a reference that authorizes every physical row.
+        let mut masks = Vec::with_capacity(authorizations.len());
+        // Decoded once per batch and shared by every holder that needs it.
+        let mut decoded = None;
+        for (region, filter) in authorizations {
+            let mask = match filter {
+                None => None,
+                Some(filter) => {
+                    Some(filter.mask(&batch, self.routing_codec.as_ref(), &mut decoded)?)
+                }
+            };
+            masks.push((*region, mask));
+        }
+        let mut keep = vec![true; rows];
+        let mut dropped = false;
+        for (row, owner) in owners.iter().enumerate() {
+            let mask = masks
+                .iter()
+                .find(|(region, _)| region == owner)
+                .map(|(_, mask)| mask)
+                .context(InvalidMultiRegionCompactionSnafu {
+                    reason: "A routed row's target does not describe the source file",
+                })?;
+            // A null comparison admits nothing, exactly like a region filter.
+            if mask
+                .as_ref()
+                .is_none_or(|mask| mask.is_valid(row) && mask.value(row))
+            {
+                continue;
+            }
+            for (holder, other) in &masks {
+                if holder == owner {
+                    continue;
+                }
+                let visible = other
+                    .as_ref()
+                    .is_none_or(|other| other.is_valid(row) && other.value(row));
+                ensure!(
+                    !visible,
+                    InvalidMultiRegionCompactionSnafu {
+                        reason: format!(
+                            "Row routed to region {owner} is outside its own reference but still readable through the departing reference of region {holder}"
+                        ),
+                    }
+                );
+            }
+            keep[row] = false;
+            dropped = true;
+        }
+        if !dropped {
+            return Ok((batch, owners));
+        }
+        let owners = owners
+            .into_iter()
+            .zip(&keep)
+            .filter_map(|(owner, keep)| keep.then_some(owner))
+            .collect();
+        let batch =
+            filter_record_batch(&batch, &BooleanArray::from(keep)).context(ComputeArrowSnafu)?;
+        Ok((batch, owners))
     }
 
     fn resolve_unassigned(

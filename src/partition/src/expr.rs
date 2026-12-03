@@ -409,6 +409,97 @@ impl PartitionExpr {
         }
     }
 
+    /// Exact, persistable identity of this predicate.
+    ///
+    /// [Self]'s own equality compares literals as Rust values, so two coercible
+    /// literals (`TIME 1 second` and `TIME 1000 milliseconds`) compare equal
+    /// although they are different physical predicates. Every decision that asks
+    /// whether a predicate *changed* - a reference's row authorization, or whether a
+    /// reader may skip its own region predicate - must compare this key instead: it
+    /// is the serialized form, which keeps each literal's physical type, and it is
+    /// what storage persists, so a predicate built in memory compares equal to the
+    /// same predicate decoded. Canonicalizing first matches the decoder, which
+    /// canonicalizes on read.
+    ///
+    /// [Self] holds only column names, operators and values, so serialization does
+    /// not fail in practice; a predicate that somehow would is keyed by its
+    /// [Display] form rather than compared equal to everything.
+    pub fn exact_key(&self) -> String {
+        self.clone()
+            .canonicalize()
+            .as_json_str()
+            .unwrap_or_else(|_| self.to_string())
+    }
+
+    /// Compares two optional predicates by [Self::exact_key].
+    ///
+    /// `None` means "no predicate" and only equals another `None`, so callers can use
+    /// this wherever two partition expressions may be absent.
+    pub fn same_exact(left: Option<&Self>, right: Option<&Self>) -> bool {
+        match (left, right) {
+            (None, None) => true,
+            (Some(left), Some(right)) => left.exact_key() == right.exact_key(),
+            _ => false,
+        }
+    }
+
+    /// Upper bound on the nodes either side may hold for a structural containment
+    /// proof: the proof walks two trees instead of expanding them, so this only keeps a
+    /// pathological request from doing unbounded work. A shape past the bound is not
+    /// proven, and the caller decides what an unproven shape means.
+    const STRUCTURAL_IMPLICATION_MAX_NODES: usize = 4096;
+
+    /// Whether `self` provably admits no row that `broader` excludes, without
+    /// expanding either side.
+    ///
+    /// Both sides are read as disjuncts of conjuncts: every `OR` arm of `self` has to
+    /// conjoin all of `broader`'s own conjuncts. A remap builds each range by
+    /// conjoining the target expression, so this proves exactly the shapes it
+    /// publishes, at the cost of walking the two trees rather than of expanding a
+    /// union whose disjunct count would exceed any install budget.
+    ///
+    /// A conjunction is exact here: `self` might also be implied by a `broader` it does
+    /// not mention structurally, so `false` means "not proven this way", never "wider".
+    pub fn structurally_implies(&self, broader: &Self) -> bool {
+        let mut budget = Self::STRUCTURAL_IMPLICATION_MAX_NODES;
+        let Some(wider) = broader.conjunct_keys(&mut budget) else {
+            return false;
+        };
+        let Some(arms) = self.disjuncts(&mut budget) else {
+            return false;
+        };
+        arms.iter().all(|arm| {
+            arm.conjunct_keys(&mut budget)
+                .is_some_and(|narrower| wider.iter().all(|key| narrower.contains(key)))
+        })
+    }
+
+    /// Splits `self` into the conjuncts of one disjunct, by [Self::exact_key].
+    fn conjunct_keys(&self, budget: &mut usize) -> Option<Vec<String>> {
+        *budget = budget.checked_sub(1)?;
+        match (self.op(), self.lhs(), self.rhs()) {
+            (RestrictedOp::And, Operand::Expr(lhs), Operand::Expr(rhs)) => {
+                let mut keys = lhs.conjunct_keys(budget)?;
+                keys.extend(rhs.conjunct_keys(budget)?);
+                Some(keys)
+            }
+            _ => Some(vec![self.exact_key()]),
+        }
+    }
+
+    /// Splits `self` into its `OR` arms, each a conjunction of conjuncts.
+    fn disjuncts<'a>(&'a self, budget: &mut usize) -> Option<Vec<&'a Self>> {
+        *budget = budget.checked_sub(1)?;
+        match (self.op(), self.lhs(), self.rhs()) {
+            (RestrictedOp::Or, Operand::Expr(lhs), Operand::Expr(rhs)) => {
+                let mut arms = lhs.disjuncts(budget)?;
+                arms.extend(rhs.disjuncts(budget)?);
+                Some(arms)
+            }
+            _ => Some(vec![self]),
+        }
+    }
+
     /// Converts [Self] to [Partition].
     pub fn as_pb_partition(&self) -> error::Result<Partition> {
         Ok(Partition {
@@ -507,6 +598,29 @@ mod tests {
             assert_eq!(expr, decoded);
             assert_eq!(hasher.hash_one(&expr), hasher.hash_one(&decoded));
         }
+    }
+
+    /// Two literals of different physical types are one predicate to `==` but two
+    /// predicates to every decision that asks whether a filter changed.
+    #[test]
+    fn test_exact_key_tells_coercible_literals_apart() {
+        use common_time::Timestamp;
+
+        let seconds = col("ts").gt(Value::Timestamp(Timestamp::new_second(1)));
+        let millis = col("ts").gt(Value::Timestamp(Timestamp::new_millisecond(1000)));
+        assert_eq!(seconds, millis, "`==` cannot tell the two apart");
+        assert_ne!(seconds.exact_key(), millis.exact_key());
+        assert!(!PartitionExpr::same_exact(Some(&seconds), Some(&millis)));
+        // The key is the persisted form, so a decoded predicate keys identically.
+        let decoded = PartitionExpr::from_json_str(&seconds.exact_key())
+            .unwrap()
+            .unwrap();
+        assert_eq!(seconds.exact_key(), decoded.exact_key());
+        assert!(PartitionExpr::same_exact(Some(&seconds), Some(&decoded)));
+
+        assert!(PartitionExpr::same_exact(None, None));
+        assert!(!PartitionExpr::same_exact(Some(&seconds), None));
+        assert!(!PartitionExpr::same_exact(None, Some(&seconds)));
     }
 
     #[test]
