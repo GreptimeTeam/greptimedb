@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod batch_estimate;
 mod catalog;
 mod registrations;
 mod remote_dyn_filter;
@@ -33,7 +34,7 @@ use api::v1::region::{
     RegionResponse as RegionResponseV1, SyncRequest, region_request,
 };
 use api::v1::{ResponseHeader, Status};
-use arrow_flight::{FlightData, Ticket};
+use arrow_flight::{FlightData, FlightDescriptor, FlightInfo, Ticket};
 use async_trait::async_trait;
 use bytes::Bytes;
 use common_error::ext::{BoxedError, ErrorExt};
@@ -1314,6 +1315,14 @@ impl FlightCraft for RegionServer {
             query_ctx,
         ));
         Ok(Response::new(stream))
+    }
+
+    async fn get_flight_info(
+        &self,
+        request: Request<FlightDescriptor>,
+    ) -> TonicResult<Response<FlightInfo>> {
+        self.handle_flight_batch_estimate(request.into_inner())
+            .await
     }
 }
 

@@ -18,8 +18,9 @@ use api::region::RegionResponse;
 use api::v1::flow::{DirtyWindowRequests, FlowRequest, FlowResponse};
 use api::v1::region::{InsertRequests, RegionRequest};
 pub use common_base::AffectedRows;
-use common_query::request::QueryRequest;
+use common_query::request::{BatchScanEstimateRequest, QueryRequest};
 use common_recordbatch::SendableRecordBatchStream;
+use store_api::storage::RegionId;
 
 use crate::error::Result;
 use crate::peer::Peer;
@@ -32,6 +33,17 @@ pub trait Datanode: Send + Sync {
 
     /// Handles query requests
     async fn handle_query(&self, request: QueryRequest) -> Result<SendableRecordBatchStream>;
+
+    /// Estimates expected output rows for a batch of regions sharing a scan subplan.
+    ///
+    /// Implementations that do not support memory-only scan estimation return an empty vector,
+    /// which callers treat as unknown.
+    async fn handle_batch_estimate(
+        &self,
+        _request: BatchScanEstimateRequest,
+    ) -> Result<Vec<(RegionId, Option<u64>)>> {
+        Ok(Vec::new())
+    }
 }
 
 impl dyn Datanode + '_ {

@@ -24,13 +24,14 @@ use common_meta::node_manager::{
     Datanode, DatanodeManager, DatanodeRef, FlownodeManager, FlownodeRef,
 };
 use common_meta::peer::Peer;
-use common_query::request::QueryRequest;
+use common_query::request::{BatchScanEstimateRequest, QueryRequest};
 use common_recordbatch::SendableRecordBatchStream;
 use common_telemetry::tracing;
 use common_telemetry::tracing_context::{FutureExt, TracingContext};
 use datanode::region_server::RegionServer;
 use servers::grpc::region_server::RegionServerHandler;
 use snafu::ResultExt;
+use store_api::storage::RegionId;
 
 use crate::error::{InvalidRegionRequestSnafu, InvokeRegionServerSnafu, Result};
 
@@ -117,6 +118,27 @@ impl Datanode for RegionInvoker {
             .map_err(BoxedError::new)
             .context(meta_error::ExternalSnafu)
     }
+
+    async fn handle_batch_estimate(
+        &self,
+        request: BatchScanEstimateRequest,
+    ) -> MetaResult<Vec<(RegionId, Option<u64>)>> {
+        let span = request
+            .header
+            .as_ref()
+            .map(|h| TracingContext::from_w3c(&h.tracing_context))
+            .unwrap_or_default()
+            .attach(tracing::debug_span!(
+                "RegionInvoker::handle_batch_estimate",
+                table_id = request.table_id,
+                num_regions = request.region_ids.len()
+            ));
+        Ok(self
+            .region_server
+            .handle_batch_estimate(request)
+            .trace(span)
+            .await)
+    }
 }
 
 #[cfg(test)]
@@ -178,5 +200,31 @@ mod tests {
             assert_eq!(MockError::new(code).retry_hint(), error.retry_hint());
             assert!(!matches!(error, meta_error::Error::PartialRegion { .. }));
         }
+    }
+
+    #[tokio::test]
+    async fn test_region_invoker_batch_estimate_forwards_in_process() {
+        let mut server = mock_region_server();
+        let (engine, _receiver) =
+            MockRegionEngine::with_mock_fn(MITO_ENGINE_NAME, Box::new(|_, _| Ok(0)));
+        server.register_engine(engine);
+        let region_id = RegionId::new(1, 0);
+        server
+            .handle_request(
+                region_id,
+                StoreRegionRequest::Create(CreateRequestBuilder::new().build()),
+            )
+            .await
+            .unwrap();
+        let datanode: DatanodeRef = RegionInvoker::arc(server);
+        let estimates = datanode
+            .handle_batch_estimate(BatchScanEstimateRequest::empty_for_test(
+                1,
+                vec![region_id],
+                std::time::Duration::from_millis(50),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(estimates, vec![(region_id, None)]);
     }
 }

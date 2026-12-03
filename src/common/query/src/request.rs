@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod base64_serde;
+mod batch_scan_estimate;
 mod initial_remote_dyn_filter_reg;
 #[cfg(any(test, feature = "testing"))]
 pub mod remote_membership_test_support;
@@ -45,6 +46,10 @@ use serde::{Deserialize, Serialize};
 use snafu::ensure;
 use store_api::storage::RegionId;
 
+pub use self::batch_scan_estimate::{
+    BATCH_SCAN_ESTIMATE_WIRE_VERSION, BatchScanEstimateRequest, BatchScanEstimateWireRequest,
+    BatchScanEstimateWireResponse,
+};
 /// Current wire-format version for remote dynamic filter payload updates.
 pub use self::initial_remote_dyn_filter_reg::{
     INITIAL_REMOTE_DYN_FILTER_REGISTRATIONS_EXTENSION_KEY, InitialDynFilterReg,

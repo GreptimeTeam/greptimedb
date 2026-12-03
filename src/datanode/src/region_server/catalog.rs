@@ -44,7 +44,7 @@ use crate::region_server::catalog::inspect::{
 /// These are recognized by reserved table names and mapped to providers.
 #[allow(clippy::enum_variant_names)]
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Copy)]
-enum InternalTableKind {
+pub(crate) enum InternalTableKind {
     InspectCompactionTasks,
     InspectSstManifest,
     InspectSstStorage,
@@ -82,6 +82,11 @@ impl InternalTableKind {
             Self::InspectSstIndexMeta => server.inspect_sst_index_meta_provider().await,
             Self::InspectRegionInfo => server.inspect_region_info_provider().await,
         }
+    }
+
+    /// Returns true when `name` matches any reserved internal inspection table.
+    pub(crate) fn is_reserved_name(name: &str) -> bool {
+        Self::from_table_name(name).is_some()
     }
 }
 

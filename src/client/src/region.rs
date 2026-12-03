@@ -26,7 +26,7 @@ use api::v1::region::{
     RemoteDynFilterUpdate, region_request, remote_dyn_filter_request,
 };
 use arc_swap::ArcSwapOption;
-use arrow_flight::Ticket;
+use arrow_flight::{FlightDescriptor, Ticket};
 use async_stream::stream;
 use async_trait::async_trait;
 use common_error::ext::{BoxedError, ErrorExt};
@@ -34,16 +34,20 @@ use common_error::status_code::StatusCode;
 use common_grpc::flight::{FlightDecoder, FlightMessage};
 use common_meta::error::{self as meta_error, Result as MetaResult};
 use common_meta::node_manager::Datanode;
-use common_query::request::QueryRequest;
+use common_query::request::{
+    BatchScanEstimateRequest, BatchScanEstimateWireRequest, BatchScanEstimateWireResponse,
+    QueryRequest,
+};
 use common_recordbatch::error::ExternalSnafu;
 use common_recordbatch::{RecordBatch, RecordBatchStreamWrapper, SendableRecordBatchStream};
-use common_telemetry::error;
 use common_telemetry::tracing::Span;
 use common_telemetry::tracing_context::TracingContext;
+use common_telemetry::{debug, error};
 use futures_util::Stream;
 use prost::Message;
 use query::query_engine::DefaultSerializer;
 use snafu::{OptionExt, ResultExt, location};
+use store_api::storage::RegionId;
 use substrait::{DFLogicalSubstraitConvertor, SubstraitPlan};
 use tokio_stream::StreamExt;
 use tonic::codec::CompressionEncoding;
@@ -92,6 +96,13 @@ impl Datanode for RegionRequester {
             .map_err(BoxedError::new)
             .context(meta_error::ExternalSnafu)
     }
+
+    async fn handle_batch_estimate(
+        &self,
+        request: BatchScanEstimateRequest,
+    ) -> MetaResult<Vec<(RegionId, Option<u64>)>> {
+        Ok(self.get_flight_info_batch_estimate(request).await)
+    }
 }
 
 impl RegionRequester {
@@ -100,6 +111,95 @@ impl RegionRequester {
             client,
             send_compression,
             accept_compression,
+        }
+    }
+
+    async fn get_flight_info_batch_estimate(
+        &self,
+        request: BatchScanEstimateRequest,
+    ) -> Vec<(RegionId, Option<u64>)> {
+        if request.region_ids.is_empty() || request.timeout.is_zero() {
+            return Vec::new();
+        }
+
+        let substrait_plan =
+            match DFLogicalSubstraitConvertor.encode(request.plan.as_ref(), DefaultSerializer) {
+                Ok(plan) => plan.to_vec(),
+                Err(err) => {
+                    debug!(
+                        "Skipping batch scan estimate because Substrait encoding failed: {}",
+                        err
+                    );
+                    return Vec::new();
+                }
+            };
+
+        let wire_request = match BatchScanEstimateWireRequest::try_new(&request, substrait_plan)
+            .and_then(|wire| wire.to_bytes())
+        {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                debug!(
+                    "Skipping batch scan estimate because wire encoding failed: {}",
+                    err
+                );
+                return Vec::new();
+            }
+        };
+
+        let mut flight_client = match self
+            .client
+            .make_flight_client(self.send_compression, self.accept_compression)
+        {
+            Ok(client) => client,
+            Err(err) => {
+                debug!(
+                    "Skipping batch scan estimate because Flight client creation failed: {}",
+                    err
+                );
+                return Vec::new();
+            }
+        };
+
+        let addr = flight_client.addr().to_string();
+        let descriptor = FlightDescriptor::new_cmd(wire_request);
+        let mut tonic_request = tonic::Request::new(descriptor);
+        tonic_request.set_timeout(request.timeout);
+
+        let response = match tokio::time::timeout(
+            request.timeout,
+            flight_client.mut_inner().get_flight_info(tonic_request),
+        )
+        .await
+        {
+            Ok(Ok(response)) => response.into_inner(),
+            Ok(Err(status)) => {
+                debug!(
+                    "Batch scan estimate GetFlightInfo degraded on {}, code: {}, message: {}",
+                    addr,
+                    status.code(),
+                    status.message()
+                );
+                return Vec::new();
+            }
+            Err(_) => {
+                debug!(
+                    "Batch scan estimate GetFlightInfo timed out after {:?} on {}",
+                    request.timeout, addr
+                );
+                return Vec::new();
+            }
+        };
+
+        match BatchScanEstimateWireResponse::decode_estimates(response.app_metadata.as_ref()) {
+            Ok(estimates) => estimates,
+            Err(err) => {
+                debug!(
+                    "Batch scan estimate response decoding degraded on {}: {}",
+                    addr, err
+                );
+                Vec::new()
+            }
         }
     }
 
