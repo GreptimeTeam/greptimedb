@@ -67,10 +67,11 @@ pub fn windowed_eval_stmt(
     WindowGrid::of(original)?.window(original, first, last)
 }
 
-/// Whether `expr` is in the deliberately small v1 allowlist:
+/// Whether `expr` is in the deliberately small allowlist:
 /// - a named instant vector selector with no `@`, no `offset`, and no `__name__`,
 ///   `__schema__`, or `__database__` matcher;
-/// - `rate(<named matrix selector>)` with no `@` and no `offset`;
+/// - one of [`MATRIX_FUNCTIONS`] over a named matrix selector with no `@` and no
+///   `offset`, whose only other arguments are number literals;
 /// - `sum(<admitted expr>)`, with or without a `by (...)`/`without (...)` grouping
 ///   clause.
 ///
@@ -83,8 +84,8 @@ pub fn is_windowable(expr: &PromExpr) -> bool {
 
 /// The named source table of an expression admitted by the window allowlist.
 ///
-/// Selectors name the table directly; `rate` uses its matrix selector's name,
-/// `sum` uses its child's name, and parentheses are transparent. Multi-input,
+/// Selectors name the table directly; a matrix function uses its matrix selector's
+/// name, `sum` uses its child's name, and parentheses are transparent. Multi-input,
 /// unnamed, and other expressions outside the allowlist fail closed, and so does a
 /// selector that qualifies its table with a `__name__`, `__schema__`, or
 /// `__database__` matcher: only the table name comes back, and a window tracking a
@@ -96,7 +97,7 @@ pub fn windowed_source_table(expr: &PromExpr) -> Result<&str, WindowError> {
         .ok_or(WindowError::NotEligible)
 }
 
-/// The range of an admitted `rate`'s matrix selector in milliseconds, or zero for a selector.
+/// The range of an admitted matrix function's selector in milliseconds, or zero for a selector.
 ///
 /// [`WindowGrid::of`] runs this to refuse what planning refuses; the frontend's sequence-probe
 /// cache also reads the value to bound the input a chunk depends on.
@@ -108,11 +109,39 @@ pub fn max_input_range_ms(expr: &PromExpr) -> Result<i64, WindowError> {
     }
 }
 
-/// What the v1 allowlist admits, beyond the expression being windowable at all.
+/// The functions a window may fold a matrix selector with, sorted: the value of each
+/// at `t` is a pure function of the samples in `(t - range, t]`.
+///
+/// Planning keeps the range and the lookback across a window, so the samples every point
+/// of a subgrid reads are the ones it reads on the whole grid. `quantile_over_time` states
+/// its quantile as a leading number literal, which [`folded_matrix`] admits like any other
+/// literal parameter.
+const MATRIX_FUNCTIONS: &[&str] = &[
+    "avg_over_time",
+    "changes",
+    "count_over_time",
+    "delta",
+    "deriv",
+    "idelta",
+    "increase",
+    "irate",
+    "last_over_time",
+    "max_over_time",
+    "min_over_time",
+    "present_over_time",
+    "quantile_over_time",
+    "rate",
+    "resets",
+    "stddev_over_time",
+    "stdvar_over_time",
+    "sum_over_time",
+];
+
+/// What the allowlist admits, beyond the expression being windowable at all.
 struct Admitted<'a> {
     /// The named selector's source table.
     source_table: &'a str,
-    /// The range of an admitted `rate`'s matrix selector, which planning narrows
+    /// The range of an admitted matrix function's selector, which planning narrows
     /// to milliseconds before it folds a window of them.
     matrix: Option<&'a MatrixSelector>,
 }
@@ -125,14 +154,12 @@ fn admit(expr: &PromExpr) -> Option<Admitted<'_>> {
             source_table: named_selector(selector)?,
             matrix: None,
         }),
-        PromExpr::Call(Call { func, args }) if func.name == "rate" && args.args.len() == 1 => {
-            match unparen(&args.args[0]) {
-                PromExpr::MatrixSelector(selector) => Some(Admitted {
-                    source_table: named_selector(&selector.vs)?,
-                    matrix: Some(selector),
-                }),
-                _ => None,
-            }
+        PromExpr::Call(Call { func, args }) if MATRIX_FUNCTIONS.contains(&func.name) => {
+            let matrix = folded_matrix(&args.args)?;
+            Some(Admitted {
+                source_table: named_selector(&matrix.vs)?,
+                matrix: Some(matrix),
+            })
         }
         PromExpr::Aggregate(AggregateExpr {
             op,
@@ -149,6 +176,24 @@ fn unparen(mut expr: &PromExpr) -> &PromExpr {
         expr = inner;
     }
     expr
+}
+
+/// Whether `expr` is a number literal, however it is parenthesised.
+fn is_number_literal(expr: &PromExpr) -> bool {
+    matches!(unparen(expr), PromExpr::NumberLiteral(_))
+}
+
+/// The matrix selector a function folds: its last argument, with every argument before
+/// it a number literal the function reads as a parameter.
+fn folded_matrix(args: &[Box<PromExpr>]) -> Option<&MatrixSelector> {
+    let (matrix, params) = args.split_last()?;
+    if params.iter().any(|param| !is_number_literal(param)) {
+        return None;
+    }
+    match unparen(matrix) {
+        PromExpr::MatrixSelector(selector) => Some(selector),
+        _ => None,
+    }
 }
 
 /// The table `selector` names, or `None` for `@`/`offset`, `or` matchers, or a
@@ -599,6 +644,69 @@ mod tests {
         }
     }
 
+    /// Every [`MATRIX_FUNCTIONS`] name is admitted over one named matrix selector, and the
+    /// range it folds comes back with it.
+    ///
+    /// `quantile_over_time` is the one fold that states a parameter, and it states it as a
+    /// leading number literal.
+    #[test]
+    fn admits_every_matrix_function() {
+        for name in MATRIX_FUNCTIONS {
+            let query = if *name == "quantile_over_time" {
+                format!("{name}(0.9, cpu[5m])")
+            } else {
+                format!("{name}(cpu[5m])")
+            };
+            assert!(is_windowable(&stmt(&query).expr), "{query} is windowable");
+            for wrapped in [
+                query.clone(),
+                format!("(({query}))"),
+                format!("sum({query})"),
+                format!("sum by (host) ({query})"),
+            ] {
+                assert_eq!(
+                    windowed_source_table(&stmt(&wrapped).expr),
+                    Ok("cpu"),
+                    "{wrapped}"
+                );
+                assert_eq!(
+                    max_input_range_ms(&stmt(&wrapped).expr),
+                    Ok(300_000),
+                    "{wrapped}"
+                );
+            }
+        }
+    }
+
+    /// A fold's parameter has to be a literal: a fold that reads a scalar expression of its
+    /// own is outside the allowlist, because its value would depend on more than its samples.
+    #[test]
+    fn matrix_functions_admit_only_literal_parameters() {
+        for query in [
+            "quantile_over_time(scalar(x), cpu[5m])",
+            "quantile_over_time((0.9 + 0.1), cpu[5m])",
+            "quantile_over_time(0.9 + 0.1, cpu[5m])",
+        ] {
+            assert_eq!(
+                windowed_source_table(&stmt(query).expr),
+                Err(WindowError::NotEligible),
+                "{query}"
+            );
+        }
+
+        // The only literal form is admitted, however it is parenthesised.
+        for query in [
+            "quantile_over_time(0.9, cpu[5m])",
+            "quantile_over_time(((0.9)), (cpu[5m]))",
+        ] {
+            assert_eq!(
+                windowed_source_table(&stmt(query).expr),
+                Ok("cpu"),
+                "{query}"
+            );
+        }
+    }
+
     /// Everything the allowlist fails closed on: modifiers, other aggregates, binaries,
     /// subqueries, other functions, dynamic metric discovery, and a selector that qualifies
     /// the table it reads (`__name__` names it, `__schema__`/`__database__` move it, so the
@@ -617,6 +725,15 @@ mod tests {
             "sum(rate(x[5m] @ end()))",
             "sum(rate(x[5m] offset 1m))",
             "rate(x[5m:30s])",
+            "irate(x[5m:30s])",
+            "avg_over_time(x[5m:1m])",
+            "irate(x[5m] offset 1m)",
+            "avg_over_time((x[5m] @ end()))",
+            "sum(irate(x[5m] offset 1m))",
+            "rate(x{a=\"a\" or b=\"b\"}[5m])",
+            "absent_over_time(x[5m])",
+            "predict_linear(x[5m], 60)",
+            "rate(x[5m]) / rate(memory[5m])",
             "avg(rate(x[5m]))",
             "min(rate(x[5m]))",
             "max(rate(x[5m]))",
