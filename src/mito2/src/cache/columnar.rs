@@ -43,7 +43,7 @@ pub(crate) struct MetadataPart {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum MetadataIdentity {
     SeriesManifest(FileId),
-    SamplesManifest(crate::sst::file::RegionFileId, Arc<str>, u64),
+    SamplesTails(crate::sst::file::RegionFileId),
     SeriesTrailer(MetadataPart),
     SamplesDirectory(MetadataPart),
     SeriesPage {
@@ -63,7 +63,7 @@ pub(crate) const COLUMNAR_META: &str = "columnar_metadata";
 #[derive(Clone)]
 pub(crate) enum NarthexMetadata {
     SeriesManifest(Arc<(Arc<series::Manifest>, SchemaRef)>),
-    SamplesManifest(Arc<samples::reader::SamplesDescriptor>),
+    SamplesTails(Arc<samples::reader::SamplesDescriptor>),
     SeriesTrailer(Arc<series::Trailer>),
     SamplesDirectory(Arc<Vec<samples::Group>>),
     SeriesPage(Arc<series::Page>),
@@ -91,7 +91,7 @@ macro_rules! metadata_value {
     };
 }
 metadata_value!((Arc<series::Manifest>, SchemaRef), SeriesManifest);
-metadata_value!(samples::reader::SamplesDescriptor, SamplesManifest);
+metadata_value!(samples::reader::SamplesDescriptor, SamplesTails);
 metadata_value!(series::Trailer, SeriesTrailer);
 metadata_value!(Vec<samples::Group>, SamplesDirectory);
 metadata_value!(series::Page, SeriesPage);
@@ -210,6 +210,12 @@ impl ObjectReader {
         })
     }
 
+    /// Enables refill on a miss for payload reads.
+    pub(crate) fn with_refill(mut self) -> Self {
+        self.refill_on_read = true;
+        self
+    }
+
     fn queue_refill(&self) {
         if let (Some(refill), Some((disk, key))) = (&self.refill, &self.local)
             && !refill
@@ -271,14 +277,13 @@ pub(crate) struct PartArea {
 
 impl PartArea {
     pub(crate) fn new(
-        mut reader: ObjectReader,
+        reader: ObjectReader,
         cache: Option<MetadataCache>,
         part: MetadataPart,
         bounds: std::ops::Range<u64>,
     ) -> Self {
-        reader.refill_on_read = true;
         Self {
-            reader,
+            reader: reader.with_refill(),
             cache,
             part,
             bounds,
