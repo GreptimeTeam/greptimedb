@@ -10095,6 +10095,55 @@ pub async fn test_prometheus_remote_write_with_pipeline(store_type: StorageType)
     )
     .await;
 
+    let write_request = WriteRequest {
+        timeseries: vec![TimeSeries {
+            labels: vec![
+                Label {
+                    name: "__name__".to_string(),
+                    value: "nan_pipeline_metric".to_string(),
+                },
+                Label {
+                    name: "host".to_string(),
+                    value: "host1".to_string(),
+                },
+            ],
+            samples: vec![
+                Sample {
+                    value: 1.0,
+                    timestamp: 1000,
+                },
+                Sample {
+                    value: f64::NAN,
+                    timestamp: 2000,
+                },
+                Sample {
+                    value: f64::from_bits(0x7ff0_0000_0000_0002),
+                    timestamp: 3000,
+                },
+            ],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let compressed_request = prom_store::snappy_compress(&write_request.encode_to_vec())
+        .expect("failed to encode snappy");
+    let res = client
+        .post("/v1/prometheus/write")
+        .header("Content-Encoding", "snappy")
+        .header(GREPTIME_PIPELINE_NAME_HEADER_NAME, "greptime_identity")
+        .body(compressed_request)
+        .send()
+        .await;
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+
+    validate_data(
+        "prometheus_remote_write_pipeline_nan",
+        &client,
+        "select isnan(greptime_value) from nan_pipeline_metric order by greptime_timestamp",
+        "[[false],[true],[true]]",
+    )
+    .await;
+
     guard.remove_all().await;
 }
 
