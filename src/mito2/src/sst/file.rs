@@ -790,7 +790,6 @@ impl FileMeta {
     /// carries a different index view is a replacement to validate, never an
     /// ownership-only change. Callers must additionally require that the change
     /// cannot widen the reference (see `prepare_region_edit`).
-    #[allow(dead_code)]
     pub(crate) fn reauthorizes_owned_range(&self, updated: &FileMeta) -> bool {
         // The range is compared exactly: two literals that only compare equal as
         // Rust `Value`s still authorize different rows, so moving between them is
