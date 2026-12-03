@@ -89,14 +89,6 @@ pub enum Error {
         #[snafu(implicit)]
         location: Location,
     },
-
-    #[snafu(display("Invalid decimal precision {} or scale {}", precision, scale))]
-    InvalidDecimalType {
-        precision: i32,
-        scale: i32,
-        #[snafu(implicit)]
-        location: Location,
-    },
 }
 
 impl ErrorExt for Error {
@@ -104,8 +96,7 @@ impl ErrorExt for Error {
         match self {
             Error::UnknownColumnDataType { .. }
             | Error::InvalidTimeUnit { .. }
-            | Error::InconsistentTimeUnit { .. }
-            | Error::InvalidDecimalType { .. } => StatusCode::InvalidArguments,
+            | Error::InconsistentTimeUnit { .. } => StatusCode::InvalidArguments,
             Error::IntoColumnDataType { .. } | Error::SerializeJson { .. } => {
                 StatusCode::Unexpected
             }

@@ -24,8 +24,7 @@ use datatypes::json::value::{JsonNumber, JsonValue, JsonValueRef, JsonVariant, J
 use datatypes::prelude::{ConcreteDataType, ValueRef};
 use datatypes::types::json_type::JsonNativeType;
 use datatypes::types::{
-    Decimal128Type, IntervalType, JsonFormat, JsonType, StructField, StructType, TimeType,
-    TimestampType,
+    IntervalType, JsonFormat, JsonType, StructField, StructType, TimeType, TimestampType,
 };
 use datatypes::value::{ListValueRef, OrderedF32, OrderedF64, StructValueRef, Value};
 use datatypes::vectors::VectorRef;
@@ -59,7 +58,6 @@ impl ColumnDataTypeWrapper {
     pub fn try_new(datatype: i32, datatype_ext: Option<ColumnDataTypeExtension>) -> Result<Self> {
         let datatype = ColumnDataType::try_from(datatype)
             .context(error::UnknownColumnDataTypeSnafu { datatype })?;
-        ensure_valid_decimal(datatype, datatype_ext.as_ref())?;
         Ok(Self {
             datatype,
             datatype_ext,
@@ -87,43 +85,6 @@ impl ColumnDataTypeWrapper {
     pub fn into_parts(self) -> (ColumnDataType, Option<ColumnDataTypeExtension>) {
         (self.datatype, self.datatype_ext)
     }
-}
-
-/// Rejects an out-of-range decimal precision or scale anywhere in the column type, because
-/// converting the wrapper into a [`ConcreteDataType`] asserts the range.
-fn ensure_valid_decimal(
-    datatype: ColumnDataType,
-    datatype_ext: Option<&ColumnDataTypeExtension>,
-) -> Result<()> {
-    let Some(type_ext) = datatype_ext.and_then(|ext| ext.type_ext.as_ref()) else {
-        return Ok(());
-    };
-    match (datatype, type_ext) {
-        (ColumnDataType::Decimal128, TypeExt::DecimalType(d)) => ensure!(
-            Decimal128Type::try_new(d.precision, d.scale).is_some(),
-            error::InvalidDecimalTypeSnafu {
-                precision: d.precision,
-                scale: d.scale,
-            }
-        ),
-        (ColumnDataType::List, TypeExt::ListType(d)) => {
-            ensure_valid_decimal(d.datatype(), d.datatype_extension.as_deref())?
-        }
-        (ColumnDataType::Struct, TypeExt::StructType(d)) => {
-            for field in &d.fields {
-                ensure_valid_decimal(field.datatype(), field.datatype_extension.as_ref())?;
-            }
-        }
-        (ColumnDataType::Dictionary, TypeExt::DictionaryType(d)) => {
-            ensure_valid_decimal(d.key_datatype(), d.key_datatype_extension.as_deref())?;
-            ensure_valid_decimal(d.value_datatype(), d.value_datatype_extension.as_deref())?;
-        }
-        (ColumnDataType::Json, TypeExt::JsonNativeType(d)) => {
-            ensure_valid_decimal(d.datatype(), d.datatype_extension.as_deref())?
-        }
-        _ => {}
-    }
-    Ok(())
 }
 
 /// Returns the time unit if `datatype` is a timestamp type.
@@ -1594,58 +1555,6 @@ mod tests {
             )
             .into()
         )
-    }
-
-    #[test]
-    fn test_try_new_decimal_column_datatype() {
-        let decimal_ext = |precision, scale| {
-            ColumnDataTypeWrapper::decimal128_datatype(precision, scale).datatype_ext
-        };
-        let wrapper =
-            ColumnDataTypeWrapper::try_new(ColumnDataType::Decimal128 as i32, decimal_ext(10, 2))
-                .unwrap();
-        assert_eq!(
-            ConcreteDataType::decimal128_datatype(10, 2),
-            ConcreteDataType::from(wrapper)
-        );
-        for (precision, scale) in [(0, 0), (39, 0), (65, 30), (266, 2), (5, -1), (5, 6)] {
-            assert!(
-                ColumnDataTypeWrapper::try_new(
-                    ColumnDataType::Decimal128 as i32,
-                    decimal_ext(precision, scale)
-                )
-                .is_err(),
-                "Decimal({precision}, {scale}) should be rejected"
-            );
-        }
-        let invalid_decimal = || ColumnDataTypeWrapper::decimal128_datatype(65, 30);
-        let json_native = ColumnDataTypeWrapper::new(
-            ColumnDataType::Json,
-            Some(ColumnDataTypeExtension {
-                type_ext: Some(TypeExt::JsonNativeType(Box::new(JsonNativeTypeExtension {
-                    datatype: ColumnDataType::Decimal128 as i32,
-                    datatype_extension: invalid_decimal().datatype_ext.map(Box::new),
-                }))),
-            }),
-        );
-        for nested in [
-            ColumnDataTypeWrapper::list_datatype(invalid_decimal()),
-            ColumnDataTypeWrapper::struct_datatype(vec![("a".to_string(), invalid_decimal())]),
-            ColumnDataTypeWrapper::dictionary_datatype(
-                ColumnDataTypeWrapper::int32_datatype(),
-                invalid_decimal(),
-            ),
-            json_native,
-        ] {
-            assert!(
-                ColumnDataTypeWrapper::try_new(
-                    nested.datatype() as i32,
-                    nested.datatype_ext.clone()
-                )
-                .is_err(),
-                "{nested:?} should be rejected"
-            );
-        }
     }
 
     #[test]

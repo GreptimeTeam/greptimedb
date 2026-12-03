@@ -223,12 +223,9 @@ pub fn alter_expr_to_request(
             let modify_column_type_requests = modify_column_types
                 .into_iter()
                 .map(|cct| {
-                    let target_type = ColumnDataTypeWrapper::try_new(
-                        cct.target_type,
-                        cct.target_type_extension,
-                    )
-                    .context(error::ColumnDataTypeSnafu)?
-                    .into();
+                    let target_type =
+                        ColumnDataTypeWrapper::new(cct.target_type(), cct.target_type_extension)
+                            .into();
 
                     Ok(ModifyColumnTypeRequest {
                         column_name: cct.column_name,
@@ -692,26 +689,6 @@ mod tests {
             ConcreteDataType::string_datatype(),
             modify_column_type.target_type
         );
-    }
-
-    #[test]
-    fn test_modify_column_type_invalid_decimal_expr() {
-        let (_, decimal_extension) = ColumnDataTypeWrapper::decimal128_datatype(65, 30).to_parts();
-        let expr = AlterTableExpr {
-            catalog_name: "test_catalog".to_string(),
-            schema_name: "test_schema".to_string(),
-            table_name: "monitor".to_string(),
-
-            kind: Some(Kind::ModifyColumnTypes(ModifyColumnTypes {
-                modify_column_types: vec![ModifyColumnType {
-                    column_name: "mem_usage".to_string(),
-                    target_type: ColumnDataType::Decimal128 as i32,
-                    target_type_extension: decimal_extension,
-                }],
-            })),
-        };
-
-        assert!(alter_expr_to_request(1, expr, None).is_err());
     }
 
     #[test]
