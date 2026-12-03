@@ -223,6 +223,7 @@ impl UnorderedScan {
 
         let metrics = self.partition_metrics(ctx.explain_verbose, partition, metrics_set);
         let input = &self.stream_ctx.input;
+        input.register_piece_watermarks(metrics_set);
 
         let batch_stream = self.scan_flat_batch_in_partition(partition, metrics.clone())?;
 

@@ -443,10 +443,22 @@ fn decide_flow_scan(query_ctx: &QueryContext, region_id: RegionId) -> Result<Flo
 
     let apply_incremental = flow_extensions.validate_for_scan(region_id)?;
 
+    // Only an exact incremental delta can act on a piece cursor: a memtable-only read never
+    // carries row sequences, so it must not opt into a physical-sequence read.
+    let read_row_sequence = apply_incremental
+        && flow_extensions.read_row_sequence
+        && flow_extensions.incremental_mode == Some(FlowIncrementalMode::SequenceRange);
+
     // A region's own memtables and files carry numbers this region allocated, but a region-level
     // bound cannot tell which piece a row belongs to, so it starts after the least advanced one.
     let memtable_min_sequence = if apply_incremental {
-        flow_extensions.region_cursor(region_id.as_u64())
+        flow_extensions.region_cursor(region_id.as_u64()).or({
+            // A physical piece read decides every row by the cursor of the piece its number was
+            // allocated in, so a region the cursor has never seen holds nothing but creators'
+            // files and owes them nothing of its own: the scan still needs an exact `(min, max]`
+            // to be a physical read at all, so its own floor is the bottom of the sequence space.
+            read_row_sequence.then_some(0)
+        })
     } else {
         None
     };
@@ -463,12 +475,6 @@ fn decide_flow_scan(query_ctx: &QueryContext, region_id: RegionId) -> Result<Flo
     let skip_sst_files = apply_incremental
         && memtable_min_sequence.is_some()
         && flow_extensions.incremental_mode == Some(FlowIncrementalMode::MemtableOnly);
-
-    // Only an exact incremental delta can act on a piece cursor: a memtable-only read never
-    // carries row sequences, so it must not opt into a physical-sequence read.
-    let read_row_sequence = apply_incremental
-        && flow_extensions.read_row_sequence
-        && flow_extensions.incremental_mode == Some(FlowIncrementalMode::SequenceRange);
 
     // A payload that states its cursors piece by piece states expressions and upper bounds a
     // request built from region-level numbers cannot carry. Refuse it rather than read it
@@ -1183,6 +1189,37 @@ mod tests {
         let err = scan_request_from_query_context(region_id, &query_ctx).unwrap_err();
         assert!(matches!(err, Error::InvalidQueryContextExtension { .. }));
         assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+    }
+
+    /// A physical piece read of a region the payload never named is the normal state after a
+    /// split: its rows belong to the creators that allocated them, so the read needs no floor of
+    /// its own — but it still needs the exact `(min, max]` a physical read is built from, so its
+    /// own floor is the bottom of the sequence space.
+    #[test]
+    fn test_scan_request_from_sequence_range_names_an_unseen_region_from_the_bottom() {
+        let region_id = test_region_id();
+        let creator_region_id = RegionId::new(region_id.table_id(), 2);
+        let query_ctx = opted_in_sequence_range_context(
+            format!(
+                r#"{{"{}":{{"version":2,"shards":[{{"expr":null,"seq":10,"until":20}}]}}}}"#,
+                creator_region_id.as_u64()
+            ),
+            &[(region_id, 60)],
+        );
+
+        let request = scan_request_from_query_context(region_id, &query_ctx).unwrap();
+
+        assert!(request.read_row_sequence);
+        assert_eq!(request.memtable_min_sequence, Some(0));
+        assert_eq!(request.memtable_max_sequence, Some(60));
+        assert_eq!(
+            shards_of(&request),
+            BTreeMap::from([(
+                creator_region_id.as_u64(),
+                vec![CursorShard::whole_domain(10).with_until(20)]
+            )]),
+            "the creator's pieces are carried as stated"
+        );
     }
 
     #[test]

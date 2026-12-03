@@ -45,7 +45,7 @@ use common_grpc::flight::{
     FLOW_EXTENSIONS_METADATA_KEY, FlightDecoder, FlightMessage, SNAPSHOT_SEQS_METADATA_KEY,
 };
 use common_query::Output;
-use common_recordbatch::adapter::RecordBatchMetrics;
+use common_recordbatch::adapter::{PieceWatermark, RecordBatchMetrics};
 use common_recordbatch::error::ExternalSnafu;
 use common_recordbatch::{OrderOption, RecordBatch, RecordBatchStream, RecordBatchStreamWrapper};
 use common_telemetry::tracing::Span;
@@ -179,29 +179,37 @@ impl OutputMetrics {
         self.inner.metrics.read().unwrap().clone()
     }
 
-    /// Returns proved per-region watermarks.
+    /// Returns what each scanned region delivered, piece by piece.
     ///
-    /// Entries whose watermark is `None` are intentionally omitted because they
-    /// represent participating regions whose terminal sequence bound was not
-    /// provable.
-    pub fn region_watermark_map(&self) -> Option<std::collections::HashMap<u64, u64>> {
-        Some(
-            self.get()?
-                .region_watermarks
-                .into_iter()
-                .filter_map(|entry| entry.watermark.map(|seq| (entry.region_id, seq)))
-                .collect::<std::collections::HashMap<_, _>>(),
-        )
+    /// An entry's `creator` is the region that allocated the delivered rows' sequences, which
+    /// differs from `scanned_region` after a split or merge moved a file.
+    pub fn piece_watermarks(&self) -> Option<Vec<PieceWatermark>> {
+        Some(self.get()?.piece_watermarks)
     }
 
-    /// Returns all regions that participated in terminal metric collection,
-    /// including entries whose watermark is `None`.
+    /// Returns the terminal sequence bound of each scanned region.
+    ///
+    /// A holder's bound is the least `seq_h` of its pieces: every piece it delivered is bounded
+    /// by the least advanced of them, and a region that read its own numbers reports one
+    /// whole-domain piece, which is exactly that bound.
+    pub fn holder_watermark_map(&self) -> Option<std::collections::HashMap<u64, u64>> {
+        let mut watermarks = std::collections::HashMap::new();
+        for piece in self.get()?.piece_watermarks {
+            watermarks
+                .entry(piece.scanned_region)
+                .and_modify(|seq_h: &mut u64| *seq_h = (*seq_h).min(piece.seq_h))
+                .or_insert(piece.seq_h);
+        }
+        Some(watermarks)
+    }
+
+    /// Returns all regions that participated in terminal metric collection.
     pub fn participating_regions(&self) -> Option<std::collections::BTreeSet<u64>> {
         Some(
             self.get()?
-                .region_watermarks
+                .piece_watermarks
                 .into_iter()
-                .map(|entry| entry.region_id)
+                .map(|piece| piece.scanned_region)
                 .collect::<std::collections::BTreeSet<_>>(),
         )
     }
@@ -233,9 +241,14 @@ impl OutputWithMetrics {
         }
     }
 
-    /// Returns proved per-region watermarks from the terminal metrics.
-    pub fn region_watermark_map(&self) -> Option<std::collections::HashMap<u64, u64>> {
-        self.metrics.region_watermark_map()
+    /// Returns what each scanned region delivered, piece by piece, from the terminal metrics.
+    pub fn piece_watermarks(&self) -> Option<Vec<PieceWatermark>> {
+        self.metrics.piece_watermarks()
+    }
+
+    /// Returns the terminal sequence bound of each scanned region from the terminal metrics.
+    pub fn holder_watermark_map(&self) -> Option<std::collections::HashMap<u64, u64>> {
+        self.metrics.holder_watermark_map()
     }
 
     /// Returns all regions participating in terminal metric collection.
@@ -1134,9 +1147,11 @@ mod tests {
 
     fn terminal_metrics_json_with_seq(seq: u64) -> String {
         serde_json::to_string(&RecordBatchMetrics {
-            region_watermarks: vec![common_recordbatch::adapter::RegionWatermarkEntry {
-                region_id: 7,
-                watermark: Some(seq),
+            piece_watermarks: vec![PieceWatermark {
+                scanned_region: 7,
+                creator: 7,
+                partition_expr: None,
+                seq_h: seq,
             }],
             ..Default::default()
         })
@@ -1365,9 +1380,11 @@ mod tests {
             schema,
             batch: Some(batch),
             metrics: RecordBatchMetrics {
-                region_watermarks: vec![common_recordbatch::adapter::RegionWatermarkEntry {
-                    region_id: 7,
-                    watermark: Some(42),
+                piece_watermarks: vec![PieceWatermark {
+                    scanned_region: 7,
+                    creator: 7,
+                    partition_expr: None,
+                    seq_h: 42,
                 }],
                 ..Default::default()
             },
@@ -1390,7 +1407,7 @@ mod tests {
             Some(std::collections::BTreeSet::from([7_u64]))
         );
         assert_eq!(
-            terminal_metrics.region_watermark_map(),
+            terminal_metrics.holder_watermark_map(),
             Some(std::collections::HashMap::from([(7_u64, 42_u64)]))
         );
     }
@@ -1410,7 +1427,7 @@ mod tests {
         assert!(matches!(output.output.data, OutputData::AffectedRows(3)));
         assert!(output.metrics.is_ready());
         assert_eq!(
-            output.metrics.region_watermark_map(),
+            output.metrics.holder_watermark_map(),
             Some(std::collections::HashMap::from([(7, 42)]))
         );
     }
@@ -1433,7 +1450,7 @@ mod tests {
 
         assert!(output.metrics.is_ready());
         assert_eq!(
-            output.metrics.region_watermark_map(),
+            output.metrics.holder_watermark_map(),
             Some(std::collections::HashMap::from([(7, 42)]))
         );
     }
@@ -1464,7 +1481,7 @@ mod tests {
             .expect("terminal metrics must become ready once the trailer arrives");
         assert!(output.metrics.completion_error().is_none());
         assert_eq!(
-            output.metrics.region_watermark_map(),
+            output.metrics.holder_watermark_map(),
             Some(std::collections::HashMap::from([(7, 42)]))
         );
     }
@@ -1693,13 +1710,48 @@ mod tests {
 
         assert!(terminal_metrics.is_ready());
         assert_eq!(
-            terminal_metrics.region_watermark_map(),
+            terminal_metrics.holder_watermark_map(),
             Some(std::collections::HashMap::from([(7, 2)]))
         );
     }
 
+    /// A holder that delivered two pieces is bounded by the least advanced one, and its pieces
+    /// stay readable one by one for a consumer that has to tell creators apart.
     #[test]
-    fn test_output_metrics_distinguishes_empty_region_watermarks_from_absence() {
+    fn test_output_metrics_bounds_a_holder_by_its_least_delivered_piece() {
+        let metrics = OutputMetrics::default();
+        let pieces = vec![
+            PieceWatermark {
+                scanned_region: 1,
+                creator: 0,
+                partition_expr: None,
+                seq_h: 9,
+            },
+            PieceWatermark {
+                scanned_region: 1,
+                creator: 1,
+                partition_expr: None,
+                seq_h: 4,
+            },
+        ];
+        metrics.update(Some(RecordBatchMetrics {
+            piece_watermarks: pieces.clone(),
+            ..Default::default()
+        }));
+
+        assert_eq!(
+            metrics.participating_regions(),
+            Some(std::collections::BTreeSet::from([1_u64]))
+        );
+        assert_eq!(
+            metrics.holder_watermark_map(),
+            Some(std::collections::HashMap::from([(1_u64, 4_u64)]))
+        );
+        assert_eq!(metrics.piece_watermarks(), Some(pieces));
+    }
+
+    #[test]
+    fn test_output_metrics_distinguishes_empty_piece_watermarks_from_absence() {
         let metrics = OutputMetrics::default();
         metrics.update(Some(RecordBatchMetrics::default()));
 
@@ -1708,7 +1760,7 @@ mod tests {
             Some(std::collections::BTreeSet::new())
         );
         assert_eq!(
-            metrics.region_watermark_map(),
+            metrics.holder_watermark_map(),
             Some(std::collections::HashMap::new())
         );
     }

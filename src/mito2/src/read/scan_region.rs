@@ -27,7 +27,7 @@ use std::time::Instant;
 
 use api::v1::SemanticType;
 use common_error::ext::BoxedError;
-use common_recordbatch::adapter::RegionQueryStatCounters;
+use common_recordbatch::adapter::{PieceWatermarkAccumulator, RegionQueryStatCounters};
 use common_recordbatch::filter::SimpleFilterEvaluator;
 use common_recordbatch::{QueryMemoryTracker, SendableRecordBatchStream};
 use common_telemetry::tracing::Instrument;
@@ -36,6 +36,7 @@ use common_time::range::TimestampRange;
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::physical_plan::DisplayFormatType;
 use datafusion::physical_plan::expressions::DynamicFilterPhysicalExpr;
+use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion_common::pruning::PruningStatistics;
 use datafusion_common::{Column, ScalarValue, ToDFSchema};
 use datafusion_expr::Expr;
@@ -98,6 +99,7 @@ use crate::sst::index::inverted_index::applier::InvertedIndexApplierRef;
 use crate::sst::index::inverted_index::applier::builder::InvertedIndexApplierBuilder;
 use crate::sst::parquet::Json2RewriteTargets;
 use crate::sst::parquet::file_range::PreFilterMode;
+use crate::sst::parquet::flat_format::sequence_column_index;
 use crate::sst::parquet::reader::ReaderMetrics;
 use crate::sst::primary_key::PrimaryKeyRangeMapper;
 
@@ -791,6 +793,13 @@ impl ScanRegion {
         };
         let mut input = input.build();
         input.row_preserving_request = request_preserves_rows(&self.request);
+        // A read that keeps no per-row sequence states one bound for its whole domain rather than
+        // a delivery per piece: every row it read is bounded by the sequence it opened at.
+        if !self.request.read_row_sequence
+            && let Some(terminal) = self.request.memtable_max_sequence
+        {
+            input.piece_watermarks.name_whole_domain(terminal);
+        }
         if self.experimental_metadata_aggr
             && self.request.metadata_aggr_hint
             && !(input.append_mode
@@ -1206,6 +1215,13 @@ pub struct ScanInput {
     json2_rewrite_targets: Json2RewriteTargets,
     /// Counters that should receive query-load metrics.
     pub(crate) query_stat_counters: Option<RegionQueryStatCounters>,
+    /// What this scan delivered, piece by piece: the region that ran it collects the greatest
+    /// sequence it handed out of each `(creator, expression)` piece, and a read that keeps the
+    /// region's own numbers collects one terminal bound for its whole domain instead.
+    ///
+    /// It is registered as one of the scan's plan metrics ([`Self::register_piece_watermarks`]),
+    /// so a consumer reads it once the scan ran without the report entering any figure.
+    pub(crate) piece_watermarks: Arc<PieceWatermarkAccumulator>,
     #[cfg(feature = "enterprise")]
     extension_ranges: Vec<BoxedExtensionRange>,
 }
@@ -1291,6 +1307,7 @@ impl ScanInput {
         access_layer: AccessLayerRef,
         mapper: FlatProjectionMapper,
     ) -> ScanInputBuilder {
+        let scanned_region = mapper.metadata().region_id.as_u64();
         ScanInputBuilder {
             input: ScanInput {
                 exact_num_rows: None,
@@ -1327,6 +1344,7 @@ impl ScanInput {
                 sequence_range: None,
                 read_row_sequence: false,
                 creator_slice_cursors: None,
+                piece_watermarks: Arc::new(PieceWatermarkAccumulator::new(scanned_region)),
                 compaction: false,
                 compaction_read_parallelism: 1,
                 json2_rewrite_targets: Arc::default(),
@@ -2173,6 +2191,38 @@ impl ScanInput {
         self.mapper.metadata()
     }
 
+    /// Registers what this scan delivers, piece by piece, as one of `metrics_set`'s metrics.
+    ///
+    /// A scan that neither reads rows' physical sequences nor bound a terminal sequence states
+    /// nothing about its deliveries, so it registers no report at all.
+    pub(crate) fn register_piece_watermarks(&self, metrics_set: &ExecutionPlanMetricsSet) {
+        if !self.read_row_sequence && self.piece_watermarks.whole_domain_sequence().is_none() {
+            return;
+        }
+        self.piece_watermarks.register(metrics_set);
+    }
+
+    /// Records that `batch`, read from `file`, was delivered: the sequences it carries belong to
+    /// the region that allocated the file's rows and to the expression that region created the
+    /// file under.
+    pub(crate) fn record_delivered_piece(&self, file: &FileHandle, batch: &RecordBatch) {
+        if !self.read_row_sequence {
+            return;
+        }
+        let Some(seq) = delivered_sequence(batch) else {
+            return;
+        };
+        let meta = file.meta_ref();
+        self.piece_watermarks.record(
+            meta.region_id.as_u64(),
+            meta.partition_expr
+                .as_ref()
+                .and_then(|expr| expr.as_json_str().ok())
+                .as_deref(),
+            seq,
+        );
+    }
+
     /// Whether `file` was created by another region, i.e. its rows carry a number this region
     /// never allocated.
     pub(crate) fn is_foreign_file(&self, file: &FileHandle) -> bool {
@@ -2315,6 +2365,21 @@ impl ScanInput {
 
         pre_filter_mode(self.append_mode, self.merge_mode)
     }
+}
+
+/// The greatest `__sequence` a flat batch carries, if it carries the column.
+///
+/// The internal columns trail the flat format, so the sequence column is the second to last one.
+pub(crate) fn delivered_sequence(batch: &RecordBatch) -> Option<u64> {
+    let num_columns = batch.num_columns();
+    if num_columns < 2 {
+        return None;
+    }
+    let column = batch.column(sequence_column_index(num_columns));
+    column
+        .as_any()
+        .downcast_ref::<UInt64Array>()
+        .and_then(|sequences| sequences.values().iter().copied().max())
 }
 
 #[cfg(feature = "enterprise")]

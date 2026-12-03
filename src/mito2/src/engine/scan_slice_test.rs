@@ -17,11 +17,15 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use api::v1::{ColumnSchema, Row, Rows};
+use common_recordbatch::adapter::{
+    PIECE_WATERMARK_METRIC, PieceWatermark, PieceWatermarkAccumulator,
+};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricValue};
 use datatypes::arrow::array::UInt64Array;
 use datatypes::value::Value;
 use futures::TryStreamExt;
 use partition::expr::{Operand, PartitionExpr, col as partition_col};
-use store_api::region_engine::RegionEngine;
+use store_api::region_engine::{QueryScanContext, RegionEngine};
 use store_api::region_request::RegionRequest;
 use store_api::storage::{CursorShard, RegionId, ScanRequest};
 
@@ -166,6 +170,42 @@ pub(crate) async fn scan_error(
             Err(err) => return err,
         }
     }
+}
+
+/// Drains a scan the way a plan node runs one, and returns the piece watermarks it reported.
+pub(crate) async fn scan_piece_watermarks(
+    engine: &MitoEngine,
+    region: RegionId,
+    request: ScanRequest,
+) -> Vec<PieceWatermark> {
+    let scanner = engine.handle_query(region, request).await.unwrap();
+    let metrics_set = ExecutionPlanMetricsSet::new();
+    let mut stream = scanner
+        .scan_partition(&QueryScanContext::default(), &metrics_set, 0)
+        .unwrap();
+    while stream.try_next().await.unwrap().is_some() {}
+    piece_watermarks_of(&metrics_set)
+}
+
+/// The report the scan registered among `metrics_set`, read the way a consumer of the plan's
+/// metrics reads it.
+fn piece_watermarks_of(metrics_set: &ExecutionPlanMetricsSet) -> Vec<PieceWatermark> {
+    metrics_set
+        .clone_inner()
+        .aggregate_by_name()
+        .iter()
+        .filter_map(|metric| match metric.value() {
+            MetricValue::Custom { name, value } if name.as_ref() == PIECE_WATERMARK_METRIC => Some(
+                value
+                    .as_any()
+                    .downcast_ref::<PieceWatermarkAccumulator>()
+                    .map(PieceWatermarkAccumulator::report)
+                    .unwrap_or_default(),
+            ),
+            _ => None,
+        })
+        .flatten()
+        .collect()
 }
 
 /// A region's own file holding rows of two pieces is split by the expression each row satisfies:
@@ -375,6 +415,169 @@ async fn test_piece_scan_keeps_a_row_matching_two_overlapping_expressions() {
         "a row two overlapping pieces select is delivered once while either still owes it, and \
          omitted once both ranges exclude it"
     );
+}
+
+/// The sequences a physical read delivered are the creator's own numbers, so the report states the
+/// greatest one it handed out rather than the bound the read opened at: the rows at or below the
+/// cursor are not delivered again, and the bound the read was given is not what it delivered.
+#[tokio::test]
+async fn test_piece_scan_reports_the_greatest_sequence_it_delivered() {
+    let mut env = TestEnv::with_prefix("test_piece_scan_reports_delivered").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region = RegionId::new(1, 1);
+
+    let schema = create_region(&engine, region, "primary_key").await;
+    test_util::put_rows(
+        &engine,
+        region,
+        Rows {
+            schema,
+            // Rows numbered 1..=7, timestamped 0..=6000.
+            rows: test_util::build_rows_for_key("1", 0, 7, 0),
+        },
+    )
+    .await;
+    test_util::flush_region(&engine, region, None).await;
+
+    // Consumed up to 3, read up to 20: the rows 4..=7 are delivered and 7 is the greatest.
+    let report = scan_piece_watermarks(
+        &engine,
+        region,
+        piece_scan(region, vec![CursorShard::whole_domain(3)], 0, 20),
+    )
+    .await;
+
+    assert_eq!(
+        vec![PieceWatermark {
+            scanned_region: region.as_u64(),
+            creator: region.as_u64(),
+            partition_expr: None,
+            seq_h: 7,
+        }],
+        report,
+        "a physical read of its own file reports the greatest sequence it delivered in its own \
+         clock, not the bound it opened at"
+    );
+}
+
+/// A file a repartition moved keeps the numbers its creator allocated, so the region holding it
+/// reports them in the creator's clock while its own file stays in its own: a consumer tells the
+/// two apart by `creator`, which is how it notices the split.
+#[tokio::test]
+async fn test_piece_scan_reports_an_adopted_file_in_its_creators_clock() {
+    let mut env = TestEnv::with_prefix("test_piece_scan_adopted_file_clock").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region = RegionId::new(1, 1);
+    let creator = RegionId::new(1, 0);
+
+    let schema = create_region(&engine, region, "primary_key").await;
+    // Two rows this region allocated, numbered 1 and 2.
+    test_util::put_rows(
+        &engine,
+        region,
+        Rows {
+            schema: schema.clone(),
+            rows: test_util::build_rows_for_key("1", 0, 2, 0),
+        },
+    )
+    .await;
+    test_util::flush_region(&engine, region, None).await;
+
+    // Nine rows the creator allocated, numbered 1..=9 and left where it wrote them.
+    create_region(&engine, creator, "primary_key").await;
+    test_util::put_rows(
+        &engine,
+        creator,
+        Rows {
+            schema,
+            rows: test_util::build_rows_for_key("1", 0, 9, 0),
+        },
+    )
+    .await;
+    test_util::flush_region(&engine, creator, None).await;
+    adopt_file(&engine, region, only_file(&engine, creator));
+
+    // The creator consumed up to 5, so 6..=9 is what its file delivered. This region states no
+    // cursor of its own, so its own file is bounded by the read's `(0, 20]` alone.
+    let report = scan_piece_watermarks(
+        &engine,
+        region,
+        piece_scan(creator, vec![CursorShard::whole_domain(5)], 0, 20),
+    )
+    .await;
+
+    assert_eq!(
+        vec![
+            PieceWatermark {
+                scanned_region: region.as_u64(),
+                creator: creator.as_u64(),
+                partition_expr: None,
+                seq_h: 9,
+            },
+            PieceWatermark {
+                scanned_region: region.as_u64(),
+                creator: region.as_u64(),
+                partition_expr: None,
+                seq_h: 2,
+            },
+        ],
+        report,
+        "an adopted file reports the greatest sequence its creator allocated, and the holder's own \
+         file its own"
+    );
+}
+
+/// A read that keeps no per-row sequence says nothing about a piece: it read everything the region
+/// had up to the sequence it opened at, which is one bound for its whole domain.
+#[tokio::test]
+async fn test_legacy_scan_reports_one_whole_domain_bound() {
+    let mut env = TestEnv::with_prefix("test_legacy_scan_reports_whole_domain").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region = RegionId::new(1, 1);
+
+    let schema = create_region(&engine, region, "primary_key").await;
+    put_two_pieces(&engine, region, &schema).await;
+    test_util::flush_region(&engine, region, None).await;
+
+    let report = scan_piece_watermarks(&engine, region, legacy_scan(1, 20)).await;
+    assert_eq!(
+        vec![PieceWatermark {
+            scanned_region: region.as_u64(),
+            creator: region.as_u64(),
+            partition_expr: None,
+            seq_h: 20,
+        }],
+        report,
+        "a read without the physical-sequence opt-in reports its holder's terminal bound"
+    );
+
+    // The same holds when the scan delivers nothing at all.
+    let empty = RegionId::new(1, 2);
+    create_region(&engine, empty, "primary_key").await;
+    let report = scan_piece_watermarks(&engine, empty, legacy_scan(0, 11)).await;
+    assert_eq!(
+        vec![PieceWatermark {
+            scanned_region: empty.as_u64(),
+            creator: empty.as_u64(),
+            partition_expr: None,
+            seq_h: 11,
+        }],
+        report,
+        "an empty scan still reports its holder's terminal bound"
+    );
+}
+
+/// Adopts `file` of another region into `region`'s version, the way a repartition move leaves it:
+/// the bytes stay where their creator wrote them and the holder references them.
+fn adopt_file(engine: &MitoEngine, region: RegionId, file: FileMeta) {
+    let region_handle = engine.get_region(region).unwrap();
+    let version = region_handle.version_control.current().version;
+    let version = VersionBuilder::from_version(version)
+        .add_files(Arc::new(NoopFilePurger), std::iter::once(file))
+        .build();
+    region_handle
+        .version_control
+        .overwrite_current(Arc::new(version));
 }
 
 /// Rewrites the metadata of every file of `region`, leaving the bytes the reader decodes those of

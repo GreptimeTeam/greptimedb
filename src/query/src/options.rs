@@ -329,6 +329,14 @@ impl FlowQueryExtensions {
         }))
     }
 
+    /// Validates the payload for a scan of `source_region_id`, returning whether the scan is
+    /// incremental.
+    ///
+    /// A region-keyed cursor payload must state the region: a read that cannot tell which rows it
+    /// already consumed cannot be narrowed. A payload that states cursors piece by piece does not
+    /// have to: the pieces are the **creators'** domains, the rows of a piece belong to the region
+    /// that allocated them, and a region the cursor has never seen holds nothing but creators'
+    /// files, so it is a normal state after a split rather than a missing statement.
     pub fn validate_for_scan(&self, source_region_id: RegionId) -> Result<bool> {
         if self.sink_table_id.is_some() && self.sink_table_id == Some(source_region_id.table_id()) {
             return Ok(false);
@@ -350,7 +358,7 @@ impl FlowQueryExtensions {
                 )));
             }
 
-            if !self.states_cursor_for(source_region_id.as_u64()) {
+            if !self.read_row_sequence && !self.states_cursor_for(source_region_id.as_u64()) {
                 return Err(invalid_query_context_extension(format!(
                     "Missing region {} in {} when {}={}.",
                     source_region_id, FLOW_INCREMENTAL_AFTER_SEQS, FLOW_INCREMENTAL_MODE, mode
@@ -1577,6 +1585,49 @@ mod flow_extension_tests {
         assert!(parsed.validate_for_scan(source_region_id).unwrap());
 
         let err = parsed.validate_for_scan(RegionId::new(100, 2)).unwrap_err();
+        assert!(format!("{err}").contains("Missing region"));
+    }
+
+    /// A piece cursor names **creators**, not the regions a scan touches: after a split the
+    /// scanned region has never been seen by the payload, and its rows are decided per file by the
+    /// creator that allocated them. Only a read that cannot do that has to be told the region.
+    #[test]
+    fn test_validate_for_scan_lets_a_physical_read_scan_an_unseen_region() {
+        let source_region_id = RegionId::new(100, 2);
+        let creator_region_id = RegionId::new(100, 1);
+        let exts = |read_row_sequence: bool| {
+            let mut exts = HashMap::from([
+                (
+                    FLOW_INCREMENTAL_MODE.to_string(),
+                    FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE.to_string(),
+                ),
+                (
+                    FLOW_INCREMENTAL_AFTER_SEQS.to_string(),
+                    format!(
+                        r#"{{"{}":{{"version":2,"shards":[{{"expr":null,"seq":10}}]}}}}"#,
+                        creator_region_id.as_u64()
+                    ),
+                ),
+            ]);
+            if read_row_sequence {
+                exts.insert(FLOW_READ_ROW_SEQUENCE.to_string(), "true".to_string());
+            }
+            exts
+        };
+
+        let physical = FlowQueryExtensions::parse_flow_extensions(&exts(true))
+            .unwrap()
+            .unwrap();
+        assert!(physical.read_row_sequence);
+        assert!(physical.validate_for_scan(source_region_id).unwrap());
+
+        let bounding = FlowQueryExtensions::parse_flow_extensions(&exts(false))
+            .unwrap()
+            .unwrap();
+        assert!(!bounding.read_row_sequence);
+        let err = bounding
+            .validate_for_scan(source_region_id)
+            .expect_err("a read that bounds the region itself must be told the region");
         assert!(format!("{err}").contains("Missing region"));
     }
 
