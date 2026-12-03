@@ -1617,6 +1617,11 @@ async fn submit_abandoned(
     workers.submit_to_worker(region_id, request).await.unwrap();
 }
 
+/// Waits until the monotonic clock is past `instant`.
+fn tick_past(instant: Instant) {
+    while Instant::now() <= instant {}
+}
+
 fn apply_leader_lease(engine: &MitoEngine, region_id: RegionId, sent_at: Instant) -> bool {
     let (leader, deadline) = (RegionRole::Leader, sent_at + Duration::from_secs(10));
     let applied = engine.set_region_role_with_lease(region_id, leader, sent_at, deadline, None);
@@ -1653,20 +1658,20 @@ async fn test_abandoned_downgrade_is_dropped_under_the_manifest_lock(
     #[case] state: SettableRegionRoleState,
 ) {
     let (_env, engine, region, rows) = create_leader_region("abandoned-downgrade-lock").await;
-    let region_id = region.region_id;
-    // The step holds the region until it ends; the region map and this test hold it otherwise.
-    let settled = || Arc::strong_count(&region) == 2;
-    object_store_wal_test::wait_until(settled).await;
-    let manifest_guard = region.manifest_ctx.manifest_manager.write().await;
+    let (region_id, manifest) = (region.region_id, &region.manifest_ctx.manifest_manager);
+    let read_guard = manifest.read().await;
     let role_change = submit_role_change(&engine, region_id, state).await;
-    // The worker fenced writes when it picked the change up; its step waits for the lock.
+    // The worker fenced writes when it picked the change up; its step queues for the lock, so
+    // the fair lock takes no more readers.
     let put = submit_request(&engine, region_id, put_request(rows.clone())).await;
-    let error = put.await.unwrap().unwrap_err();
+    let error = write_result(None, put).await.unwrap_err();
     assert_eq!(StatusCode::RegionNotReady, error.status_code());
+    object_store_wal_test::wait_until(|| manifest.try_read().is_err()).await;
     drop(role_change);
     assert!(apply_leader_lease(&engine, region_id, Instant::now()));
-    drop(manifest_guard);
-    object_store_wal_test::wait_until(settled).await;
+    drop(read_guard);
+    // Taken behind the queued step, once it has left its locked section.
+    drop(manifest.write().await);
     assert_eq!(WRITABLE, region.state());
     put_rows(&engine, region_id, rows).await;
 }
@@ -1677,10 +1682,11 @@ async fn test_abandoned_downgrade_is_checked_under_the_manifest_lock() {
     let (_env, engine, region, _) = create_leader_region("abandoned-downgrade-checked").await;
     // The worker fenced writes when it picked the change up; a lease sent after that, by a
     // rollback, may arrive only after the change is dropped.
-    let region_id = region.region_id;
-    let before_pickup = Instant::now() - Duration::from_millis(1);
+    let (region_id, before_pickup) = (region.region_id, Instant::now());
+    tick_past(before_pickup);
     region.manifest_ctx.begin_downgrade(region_id);
     let after_pickup = Instant::now();
+    tick_past(after_pickup);
     let mut under_lock = None;
     let abandoned = || {
         under_lock = Some(region.manifest_ctx.manifest_manager.try_read().is_err());
