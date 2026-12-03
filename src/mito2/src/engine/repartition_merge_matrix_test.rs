@@ -569,9 +569,9 @@ impl FanOut {
 
     fn token(self) -> &'static str {
         match self {
-            FanOut::Two => "fo2",
-            FanOut::Three => "fo3",
-            FanOut::Four => "fo4",
+            FanOut::Two => "fanout2",
+            FanOut::Three => "fanout3",
+            FanOut::Four => "fanout4",
         }
     }
 }
@@ -678,7 +678,7 @@ impl Order {
     fn token(self) -> &'static str {
         match self {
             Order::Forward => "ordAB",
-            Order::Reverse => "ordBA",
+            Order::Reverse => "ordRev",
         }
     }
 
@@ -776,9 +776,9 @@ impl Scenario {
     /// The cell name: every axis is encoded, so a failure names its own repro.
     fn name(&self) -> String {
         format!(
-            "g{gen}-{fo}-{fi}-{plc}-{id}-{rel}-{ord}-{rows}-{il}",
+            "g{gen}-{fanout}-{fi}-{plc}-{id}-{rel}-{ord}-{rows}-{il}",
             gen = self.generations,
-            fo = self.fan_out.token(),
+            fanout = self.fan_out.token(),
             fi = self.fan_in.token(),
             plc = self.placement.token(),
             id = self.identity.token(),
