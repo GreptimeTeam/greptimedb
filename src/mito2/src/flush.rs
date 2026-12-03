@@ -857,8 +857,7 @@ impl MemtableSstWriter {
                         sst_info,
                         partition_expr.clone(),
                         pk_range,
-                        version.options.preserve_row_sequence
-                            || version.options.sst_format == Some(FormatType::Narthex),
+                        version.options.preserve_row_sequence,
                         dedup_marker_trusted,
                     )?);
                 }
