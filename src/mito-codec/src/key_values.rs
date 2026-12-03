@@ -148,10 +148,7 @@ impl KeyValue<'_> {
         self.helper.indices[..self.helper.num_primary_key_column]
             .iter()
             .map(|idx| match idx {
-                Some(i) => api::helper::pb_value_to_value_ref(
-                    &self.row.values[*i],
-                    self.schema[*i].datatype_extension.as_ref(),
-                ),
+                Some(i) => decode_validated_value(&self.row.values[*i], &self.schema[*i]),
                 None => ValueRef::Null,
             })
     }
@@ -161,10 +158,7 @@ impl KeyValue<'_> {
         self.helper.indices[self.helper.num_primary_key_column + 1..]
             .iter()
             .map(|idx| match idx {
-                Some(i) => api::helper::pb_value_to_value_ref(
-                    &self.row.values[*i],
-                    self.schema[*i].datatype_extension.as_ref(),
-                ),
+                Some(i) => decode_validated_value(&self.row.values[*i], &self.schema[*i]),
                 None => ValueRef::Null,
             })
     }
@@ -173,10 +167,7 @@ impl KeyValue<'_> {
     pub fn timestamp(&self) -> ValueRef<'_> {
         // Timestamp is primitive, we clone it.
         let index = self.helper.indices[self.helper.num_primary_key_column].unwrap();
-        api::helper::pb_value_to_value_ref(
-            &self.row.values[index],
-            self.schema[index].datatype_extension.as_ref(),
-        )
+        decode_validated_value(&self.row.values[index], &self.schema[index])
     }
 
     /// Get number of primary key columns.
@@ -198,6 +189,14 @@ impl KeyValue<'_> {
     pub fn op_type(&self) -> OpType {
         self.op_type
     }
+}
+
+/// Decodes a value of rows that mito2 already validated: `WriteRequest::new` decodes every list
+/// and struct value once, and `WriteRequest::check_schema` converts every column type with
+/// `is_column_type_value_eq`.
+fn decode_validated_value<'a>(value: &'a api::v1::Value, column: &'a ColumnSchema) -> ValueRef<'a> {
+    api::helper::pb_value_to_value_ref(value, column.datatype_extension.as_ref())
+        .expect("values are validated by WriteRequest::new and WriteRequest::check_schema")
 }
 
 /// Helper to read rows in key, value order for sparse data.

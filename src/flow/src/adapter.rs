@@ -1231,14 +1231,16 @@ impl StreamingEngine {
         let rows = rows_proto
             .into_iter()
             .map(|row| {
-                let row = Row::from(row);
+                let row = Row::try_from(row)
+                    .map_err(BoxedError::new)
+                    .context(ExternalSnafu)?;
                 let row = fetch_order
                     .iter()
                     .map(|item| item.fetch(&row))
                     .collect_vec();
-                (Row::new(row), now, 1)
+                Ok((Row::new(row), now, 1))
             })
-            .collect_vec();
+            .collect::<Result<Vec<_>, Error>>()?;
         Ok((rows, table_types, source_schema_version))
     }
 }

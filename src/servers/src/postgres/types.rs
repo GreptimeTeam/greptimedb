@@ -1614,10 +1614,10 @@ mod test {
                 value_data: Some(value_data),
             };
             let column_schema = native_histogram_column_schema().unwrap();
-            Value::from(pb_value_to_value_ref(
-                &pb_value,
-                column_schema.datatype_extension.as_ref(),
-            ))
+            Value::from(
+                pb_value_to_value_ref(&pb_value, column_schema.datatype_extension.as_ref())
+                    .unwrap(),
+            )
         }
 
         // One integer-count histogram and one float-count histogram, mirroring

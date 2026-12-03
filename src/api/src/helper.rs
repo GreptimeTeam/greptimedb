@@ -776,19 +776,16 @@ pub fn convert_to_pb_decimal128(v: Decimal128) -> v1::Decimal128 {
 
 /// Converts a gRPC value into a [`ValueRef`] of the column type described by `datatype_ext`.
 ///
-/// # Panics
-/// Panics if a list or struct value has no matching type extension, or if its nested type
-/// cannot be converted into a [`ConcreteDataType`]. Callers must convert the column type
-/// with [`ConcreteDataType::try_from`] before decoding its values.
+/// Returns an error if a decimal, list or struct value has an invalid or missing type extension.
 pub fn pb_value_to_value_ref<'a>(
     value: &'a v1::Value,
     datatype_ext: Option<&'a ColumnDataTypeExtension>,
-) -> ValueRef<'a> {
+) -> Result<ValueRef<'a>> {
     let Some(value) = &value.value_data else {
-        return ValueRef::Null;
+        return Ok(ValueRef::Null);
     };
 
-    match value {
+    Ok(match value {
         ValueData::I8Value(v) => ValueRef::Int8(*v as i8),
         ValueData::I16Value(v) => ValueRef::Int16(*v as i16),
         ValueData::I32Value(v) => ValueRef::Int32(*v),
@@ -833,11 +830,17 @@ pub fn pb_value_to_value_ref<'a>(
                 .as_ref()
                 .and_then(|column_ext| column_ext.type_ext.as_ref())
             {
+                let decimal = Decimal128Type::try_new(d.precision, d.scale).context(
+                    error::InvalidDecimalTypeSnafu {
+                        precision: d.precision,
+                        scale: d.scale,
+                    },
+                )?;
                 ValueRef::Decimal128(Decimal128::from_value_precision_scale(
                     v.hi,
                     v.lo,
-                    d.precision as u8,
-                    d.scale as i8,
+                    decimal.precision(),
+                    decimal.scale(),
                 ))
             } else {
                 // If the precision and scale are not set, use the default value.
@@ -859,26 +862,25 @@ pub fn pb_value_to_value_ref<'a>(
                         None
                     }
                 })
-                .expect("list must contain datatype ext");
+                .context(error::MissingTypeExtensionSnafu { value_type: "list" })?;
             let item_type = ConcreteDataType::try_from(ColumnDataTypeWrapper::new(
                 list_datatype_ext.datatype(),
                 list_datatype_ext
                     .datatype_extension
                     .as_ref()
                     .map(|ext| *ext.clone()),
-            ))
-            .expect("list item type must be validated with the column type");
+            ))?;
             let items = list
                 .items
                 .iter()
                 .map(|item| {
                     pb_value_to_value_ref(item, list_datatype_ext.datatype_extension.as_deref())
                 })
-                .collect::<Vec<_>>();
+                .collect::<Result<Vec<_>>>()?;
 
             let list_value = ListValueRef::RefList {
                 val: items,
-                item_datatype: Arc::new(item_type.clone()),
+                item_datatype: Arc::new(item_type),
             };
             ValueRef::List(list_value)
         }
@@ -893,7 +895,9 @@ pub fn pb_value_to_value_ref<'a>(
                         None
                     }
                 })
-                .expect("struct must contain datatype ext");
+                .context(error::MissingTypeExtensionSnafu {
+                    value_type: "struct",
+                })?;
 
             let struct_fields = struct_datatype_ext
                 .fields
@@ -902,19 +906,17 @@ pub fn pb_value_to_value_ref<'a>(
                     let field_type = ConcreteDataType::try_from(ColumnDataTypeWrapper::new(
                         field.datatype(),
                         field.datatype_extension.clone(),
-                    ))
-                    .expect("struct field type must be validated with the column type");
-                    let field_name = field.name.clone();
-                    StructField::new(field_name, field_type, true)
+                    ))?;
+                    Ok(StructField::new(field.name.clone(), field_type, true))
                 })
-                .collect::<Vec<_>>();
+                .collect::<Result<Vec<_>>>()?;
 
             let items = struct_value
                 .items
                 .iter()
                 .zip(struct_datatype_ext.fields.iter())
                 .map(|(item, field)| pb_value_to_value_ref(item, field.datatype_extension.as_ref()))
-                .collect::<Vec<ValueRef>>();
+                .collect::<Result<Vec<_>>>()?;
 
             let struct_value_ref = StructValueRef::RefList {
                 val: items,
@@ -927,7 +929,7 @@ pub fn pb_value_to_value_ref<'a>(
             let value = decode_json_value(inner_value);
             ValueRef::Json(Box::new(value))
         }
-    }
+    })
 }
 
 /// Returns true if the pb semantic type is valid.
@@ -1392,6 +1394,43 @@ mod tests {
                 datatype
             );
         }
+    }
+
+    #[test]
+    fn test_pb_value_with_invalid_decimal_type() {
+        let decimal_value = || v1::Value {
+            value_data: Some(ValueData::Decimal128Value(v1::Decimal128 { hi: 0, lo: 1 })),
+        };
+        let invalid_decimal = || ColumnDataTypeWrapper::decimal128_datatype(65, 30);
+
+        let (_, valid_list_ext) =
+            ColumnDataTypeWrapper::list_datatype(ColumnDataTypeWrapper::decimal128_datatype(10, 2))
+                .to_parts();
+        let list_value = v1::Value {
+            value_data: Some(ValueData::ListValue(v1::ListValue {
+                items: vec![decimal_value()],
+            })),
+        };
+        assert!(pb_value_to_value_ref(&list_value, valid_list_ext.as_ref()).is_ok());
+
+        let (_, decimal_ext) = invalid_decimal().to_parts();
+        assert!(pb_value_to_value_ref(&decimal_value(), decimal_ext.as_ref()).is_err());
+
+        let (_, list_ext) = ColumnDataTypeWrapper::list_datatype(invalid_decimal()).to_parts();
+        assert!(pb_value_to_value_ref(&list_value, list_ext.as_ref()).is_err());
+
+        let (_, struct_ext) =
+            ColumnDataTypeWrapper::struct_datatype(vec![("a".to_string(), invalid_decimal())])
+                .to_parts();
+        let struct_value = v1::Value {
+            value_data: Some(ValueData::StructValue(v1::StructValue {
+                items: vec![decimal_value()],
+            })),
+        };
+        assert!(pb_value_to_value_ref(&struct_value, struct_ext.as_ref()).is_err());
+
+        // A list value in a column without a list type extension.
+        assert!(pb_value_to_value_ref(&list_value, None).is_err());
     }
 
     #[test]

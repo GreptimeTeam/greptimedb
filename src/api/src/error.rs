@@ -97,6 +97,13 @@ pub enum Error {
         #[snafu(implicit)]
         location: Location,
     },
+
+    #[snafu(display("Missing type extension for {} value", value_type))]
+    MissingTypeExtension {
+        value_type: &'static str,
+        #[snafu(implicit)]
+        location: Location,
+    },
 }
 
 impl ErrorExt for Error {
@@ -105,7 +112,8 @@ impl ErrorExt for Error {
             Error::UnknownColumnDataType { .. }
             | Error::InvalidTimeUnit { .. }
             | Error::InconsistentTimeUnit { .. }
-            | Error::InvalidDecimalType { .. } => StatusCode::InvalidArguments,
+            | Error::InvalidDecimalType { .. }
+            | Error::MissingTypeExtension { .. } => StatusCode::InvalidArguments,
             Error::IntoColumnDataType { .. } | Error::SerializeJson { .. } => {
                 StatusCode::Unexpected
             }

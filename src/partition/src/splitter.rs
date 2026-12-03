@@ -21,7 +21,7 @@ use datatypes::arrow::array::ArrayRef;
 use datatypes::arrow::datatypes::{Field, Schema};
 use datatypes::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datatypes::data_type::{ConcreteDataType, DataType};
-use datatypes::value::Value;
+use datatypes::value::{Value, ValueRef};
 use snafu::{OptionExt, ResultExt};
 use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
 use store_api::storage::RegionNumber;
@@ -129,6 +129,7 @@ impl<'a> SplitReadRowHelper<'a> {
     fn split_rows_from_payload(&self) -> Result<HashMap<RegionNumber, Vec<usize>>> {
         let mut regions_row_indexes: HashMap<RegionNumber, Vec<usize>> = HashMap::new();
         for (row_idx, values) in self.iter_partition_values().enumerate() {
+            let values = values?;
             let region_number = self.partition_rule.find_region(&values)?;
             regions_row_indexes
                 .entry(region_number)
@@ -205,31 +206,36 @@ impl<'a> SplitReadRowHelper<'a> {
                         ),
                     })?;
             builder
-                .try_push_value_ref(&helper::pb_value_to_value_ref(
-                    value,
-                    column.datatype_extension.as_ref(),
-                ))
+                .try_push_value_ref(&decode_partition_value(value, column)?)
                 .context(error::ConvertToVectorSnafu)?;
         }
         Ok(builder.to_vector().to_arrow_array())
     }
 
-    fn iter_partition_values(&'a self) -> impl Iterator<Item = Vec<Value>> + 'a {
+    fn iter_partition_values(&'a self) -> impl Iterator<Item = Result<Vec<Value>>> + 'a {
         self.rows.iter().map(|row| {
             self.partition_cols_indexes
                 .iter()
-                .map(|idx| {
-                    idx.as_ref().map_or(Value::Null, |idx| {
-                        helper::pb_value_to_value_ref(
-                            &row.values[*idx],
-                            self.schema[*idx].datatype_extension.as_ref(),
-                        )
-                        .into()
-                    })
+                .map(|idx| match idx {
+                    Some(idx) => decode_partition_value(&row.values[*idx], &self.schema[*idx])
+                        .map(Value::from),
+                    None => Ok(Value::Null),
                 })
                 .collect()
         })
     }
+}
+
+fn decode_partition_value<'a>(
+    value: &'a api::v1::Value,
+    column: &'a ColumnSchema,
+) -> Result<ValueRef<'a>> {
+    helper::pb_value_to_value_ref(value, column.datatype_extension.as_ref()).map_err(|err| {
+        error::InvalidPartitionInputSnafu {
+            reason: err.to_string(),
+        }
+        .build()
+    })
 }
 
 #[cfg(test)]

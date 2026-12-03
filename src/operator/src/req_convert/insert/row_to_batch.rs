@@ -149,11 +149,12 @@ fn build_column_vector(
                     reason: format!("Value datatype differs for column {}", column.name),
                 }
             );
+            let value =
+                pb_value_to_value_ref(value, rows.schema[index].datatype_extension.as_ref())
+                    .map_err(BoxedError::new)
+                    .context(error::ExternalSnafu)?;
             builder
-                .try_push_value_ref(&pb_value_to_value_ref(
-                    value,
-                    rows.schema[index].datatype_extension.as_ref(),
-                ))
+                .try_push_value_ref(&value)
                 .map_err(BoxedError::new)
                 .context(error::ExternalSnafu)?;
         }
@@ -352,10 +353,11 @@ pub fn sparse_rows_to_record_batch(rows: &Rows, table_info: &TableInfo) -> Resul
                         }
                     );
                     if value.value_data.is_some() {
-                        row_refs.push((
-                            *column_id,
-                            pb_value_to_value_ref(value, source.datatype_extension.as_ref()),
-                        ));
+                        let value =
+                            pb_value_to_value_ref(value, source.datatype_extension.as_ref())
+                                .map_err(BoxedError::new)
+                                .context(error::ExternalSnafu)?;
+                        row_refs.push((*column_id, value));
                     }
                 }
                 PkColumnInput::Default { column_id, value } => {

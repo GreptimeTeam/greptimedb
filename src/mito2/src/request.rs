@@ -19,8 +19,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use api::helper::{
-    ColumnDataTypeWrapper, is_column_type_value_eq, is_semantic_type_eq, proto_value_type,
-    proto_value_type_match,
+    ColumnDataTypeWrapper, is_column_type_value_eq, is_semantic_type_eq, pb_value_to_value_ref,
+    proto_value_type, proto_value_type_match,
 };
 use api::v1::column_def::options_from_column_schema;
 use api::v1::value::ValueData;
@@ -719,6 +719,24 @@ pub(crate) fn validate_proto_value(
                 ),
             }
         );
+    }
+
+    // List and struct values carry nested type extensions; decoding them here
+    // lets `KeyValues` decode the stored rows without failing later.
+    if matches!(
+        value.value_data,
+        Some(ValueData::ListValue(_) | ValueData::StructValue(_))
+    ) {
+        pb_value_to_value_ref(value, column_schema.datatype_extension.as_ref()).map_err(|err| {
+            InvalidRequestSnafu {
+                region_id,
+                reason: format!(
+                    "invalid value for column {}: {err}",
+                    column_schema.column_name
+                ),
+            }
+            .build()
+        })?;
     }
 
     Ok(())

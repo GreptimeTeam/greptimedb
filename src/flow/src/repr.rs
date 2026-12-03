@@ -189,13 +189,16 @@ impl From<Vec<Value>> for Row {
     }
 }
 
-impl From<ProtoRow> for Row {
-    fn from(row: ProtoRow) -> Self {
-        Row::pack(
-            row.values
-                .iter()
-                .map(|pb_val| -> Value { pb_value_to_value_ref(pb_val, None).into() }),
-        )
+impl TryFrom<ProtoRow> for Row {
+    type Error = api::error::Error;
+
+    fn try_from(row: ProtoRow) -> Result<Self, Self::Error> {
+        let values = row
+            .values
+            .iter()
+            .map(|pb_val| pb_value_to_value_ref(pb_val, None).map(Value::from))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Row::new(values))
     }
 }
 
