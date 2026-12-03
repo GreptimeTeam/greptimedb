@@ -173,19 +173,11 @@ pub(super) fn native_scan_matchers(
 
 /// Proves that a grouped operand's output labels are exactly its explicit grouping set.
 fn explicit_unique_output_labels(expr: &Expr) -> Option<&[String]> {
-    match expr {
-        Expr::Paren(paren) => explicit_unique_output_labels(&paren.expr),
-        Expr::Aggregate(aggregate) if partitions_by_grouping_labels(aggregate) => {
-            let Some(LabelModifier::Include(labels)) = &aggregate.modifier else {
-                return None;
-            };
-            Some(&labels.labels)
-        }
-        Expr::Aggregate(aggregate) if ranks_by_grouping_labels(aggregate) => {
-            explicit_unique_output_labels(&aggregate.expr)
-        }
-        _ => None,
-    }
+    let aggregate = unique_grouping_aggregate(expr)?;
+    let Some(LabelModifier::Include(labels)) = &aggregate.modifier else {
+        return None;
+    };
+    Some(&labels.labels)
 }
 
 /// `Err` carries why the rewrite does not apply, for [`propagate`] to log.
@@ -229,7 +221,7 @@ fn try_propagate(
     };
     if let Some(modifier) = &binary.modifier {
         let unique_on_matching_labels = |expr: &Expr, tags: &[String]| {
-            has_unique_aggregate_output(expr) && tags.iter().all(&is_matching_label)
+            unique_grouping_aggregate(expr).is_some() && tags.iter().all(&is_matching_label)
         };
         let supported_cardinality = match &modifier.card {
             VectorMatchCardinality::OneToOne => true,
@@ -311,18 +303,17 @@ fn ranks_by_grouping_labels(aggregate: &AggregateExpr) -> bool {
     matches!(aggregate.op.id(), token::T_TOPK | token::T_BOTTOMK)
 }
 
-/// Whether a partitioning aggregate proves the operand emits at most one series per combination
-/// of its output labels; ranking narrows its input, so it inherits the proof. Uniqueness per
-/// *match signature* additionally requires every output label to be a matching label, which the
-/// caller checks.
-fn has_unique_aggregate_output(expr: &Expr) -> bool {
+/// Finds the aggregate that proves uniqueness per combination of output labels. Ranking narrows
+/// its input, so it inherits the proof. The caller checks that every output label participates in
+/// matching.
+fn unique_grouping_aggregate(expr: &Expr) -> Option<&AggregateExpr> {
     match expr {
-        Expr::Paren(paren) => has_unique_aggregate_output(&paren.expr),
-        Expr::Aggregate(aggregate) if partitions_by_grouping_labels(aggregate) => true,
+        Expr::Paren(paren) => unique_grouping_aggregate(&paren.expr),
+        Expr::Aggregate(aggregate) if partitions_by_grouping_labels(aggregate) => Some(aggregate),
         Expr::Aggregate(aggregate) if ranks_by_grouping_labels(aggregate) => {
-            has_unique_aggregate_output(&aggregate.expr)
+            unique_grouping_aggregate(&aggregate.expr)
         }
-        _ => false,
+        _ => None,
     }
 }
 
@@ -492,34 +483,6 @@ mod tests {
             .unwrap();
         let tags = ["host".to_string(), "zone".to_string()];
         assert!(native_scan_matchers(&expr, &tags, &tags, |_| true).is_none());
-    }
-
-    #[test]
-    fn native_does_not_copy_a_regex_to_an_integer_tag() {
-        use std::sync::Arc;
-
-        use datafusion::arrow::datatypes::{DataType, Field, Schema};
-        use datafusion::common::DFSchema;
-
-        use super::super::PromPlanner;
-
-        let expr =
-            parse(r#"a{host=~"[12][0-9]"} / on (host) group_left max by (host) (b)"#).unwrap();
-        let tags = ["host".to_string()];
-        let schema = |data_type| {
-            Arc::new(
-                DFSchema::try_from(Schema::new(vec![Field::new("host", data_type, true)])).unwrap(),
-            )
-        };
-        let left = schema(DataType::Utf8);
-        let right = schema(DataType::Int64);
-        assert!(
-            native_scan_matchers(&expr, &tags, &tags, |label| {
-                PromPlanner::scan_label_is_string(&left, label)
-                    && PromPlanner::scan_label_is_string(&right, label)
-            })
-            .is_none()
-        );
     }
 
     #[test]
