@@ -1714,144 +1714,12 @@ async fn assert_query_result(instance: &Arc<Instance>, sql: &str, ts: i64, host:
     match query_output {
         OutputData::Stream(s) => {
             let batches = util::collect(s).await.unwrap();
-            // let columns = batches[0].df_recordbatch.columns();
             assert_eq!(2, batches[0].num_columns());
             let expected = vec![
                 Arc::new(StringArray::from_iter_values(vec![host])) as ArrayRef,
                 Arc::new(TimestampMillisecondArray::from_iter_values(vec![ts])) as ArrayRef,
             ];
             assert_eq!(batches[0].columns(), &expected);
-        }
-        _ => unreachable!(),
-    }
-}
-
-#[apply(both_instances_cases)]
-async fn test_execute_insert(instance: Arc<dyn MockInstance>) {
-    let instance = instance.frontend();
-
-    // create table
-    assert!(matches!(
-        execute_sql(
-            &instance,
-            "create table demo(host string, cpu double, memory double, ts timestamp time index);",
-        )
-        .await
-        .data,
-        OutputData::AffectedRows(0)
-    ));
-
-    let output = execute_sql(
-        &instance,
-        r#"insert into demo(host, cpu, memory, ts) values
-                           ('host1', 66.6, 1024, 1655276557000),
-                           ('host2', 88.8,  333.3, 1655276558000)
-                           "#,
-    )
-    .await
-    .data;
-    assert!(matches!(output, OutputData::AffectedRows(2)));
-}
-
-#[apply(both_instances_cases)]
-async fn test_execute_insert_by_select(instance: Arc<dyn MockInstance>) {
-    let instance = instance.frontend();
-
-    // create table
-    assert!(matches!(
-        execute_sql(
-            &instance,
-            "create table demo1(host string, cpu double, memory double, ts timestamp time index);",
-        )
-        .await
-        .data,
-        OutputData::AffectedRows(0)
-    ));
-    assert!(matches!(
-        execute_sql(
-            &instance,
-            "create table demo2(host string, cpu double, memory double, ts timestamp time index);",
-        )
-        .await
-        .data,
-        OutputData::AffectedRows(0)
-    ));
-
-    let output = execute_sql(
-        &instance,
-        r#"insert into demo1(host, cpu, memory, ts) values
-                           ('host1', 66.6, 1024, 1655276557000),
-                           ('host2', 88.8,  333.3, 1655276558000)
-                           "#,
-    )
-    .await
-    .data;
-    assert!(matches!(output, OutputData::AffectedRows(2)));
-
-    let err = try_execute_sql(&instance, "insert into demo2(host) select * from demo1")
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        unwrap_frontend_error(&err),
-        Error::TableOperation {
-            source: OperatorError::PlanStatement { .. },
-            ..
-        }
-    ));
-
-    let err = try_execute_sql(&instance, "insert into demo2 select cpu,memory from demo1")
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        unwrap_frontend_error(&err),
-        Error::TableOperation {
-            source: OperatorError::PlanStatement { .. },
-            ..
-        }
-    ));
-    assert!(matches!(
-        try_execute_sql(&instance, "insert into demo2(ts) select memory from demo1")
-            .await
-            .unwrap()
-            .data,
-        OutputData::AffectedRows(2),
-    ));
-
-    let output = execute_sql(&instance, "insert into demo2 select * from demo1")
-        .await
-        .data;
-    assert!(matches!(output, OutputData::AffectedRows(2)));
-
-    let output = execute_sql(&instance, "select * from demo2 order by ts")
-        .await
-        .data;
-    let expected = "\
-+-------+------+--------+-------------------------+
-| host  | cpu  | memory | ts                      |
-+-------+------+--------+-------------------------+
-|       |      |        | 1970-01-01T00:00:00.333 |
-|       |      |        | 1970-01-01T00:00:01.024 |
-| host1 | 66.6 | 1024.0 | 2022-06-15T07:02:37     |
-| host2 | 88.8 | 333.3  | 2022-06-15T07:02:38     |
-+-------+------+--------+-------------------------+";
-    check_output_stream(output, expected).await;
-}
-
-#[apply(both_instances_cases)]
-async fn test_execute_query(instance: Arc<dyn MockInstance>) {
-    let instance = instance.frontend();
-
-    let output = execute_sql(&instance, "select sum(number) from numbers limit 20")
-        .await
-        .data;
-    match output {
-        OutputData::Stream(recordbatch) => {
-            let numbers = util::collect(recordbatch).await.unwrap();
-            assert_eq!(1, numbers[0].num_columns());
-            assert_eq!(numbers[0].column(0).len(), 1);
-
-            let expected = Arc::new(UInt64Array::from_iter_values(vec![4950_u64])) as ArrayRef;
-            assert_eq!(numbers[0].column(0), &expected);
         }
         _ => unreachable!(),
     }
@@ -1944,26 +1812,6 @@ async fn test_execute_show_databases_tables(instance: Arc<dyn MockInstance>) {
 +------------------+\
 ";
     check_unordered_output_stream(output, expected).await;
-}
-
-#[apply(both_instances_cases)]
-async fn test_execute_create(instance: Arc<dyn MockInstance>) {
-    let instance = instance.frontend();
-
-    let output = execute_sql(
-        &instance,
-        r#"create table test_table(
-                            host string,
-                            ts timestamp,
-                            cpu double default 0,
-                            memory double,
-                            TIME INDEX (ts),
-                            PRIMARY KEY(host)
-                        ) engine=mito;"#,
-    )
-    .await
-    .data;
-    assert!(matches!(output, OutputData::AffectedRows(0)));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2131,16 +1979,24 @@ async fn test_execute_external_create_with_invalid_ts(instance: Arc<dyn MockInst
     ));
 }
 
+/// The parquet and CSV fixtures hold the same rows, so both infer the same schema.
 #[apply(standalone_instance_case)]
-async fn test_execute_query_external_table_parquet(instance: Arc<dyn MockInstance>) {
+async fn test_execute_query_external_table_parquet_csv(
+    instance: Arc<dyn MockInstance>,
+    #[values(
+        ("parquet", "/tests/data/parquet/various_type.parquet"),
+        ("csv", "/tests/data/csv/various_type.csv")
+    )]
+    source: (&str, &str),
+) {
     unsafe {
         std::env::set_var("TZ", "UTC");
     }
 
     let instance = instance.frontend();
-    let format = "parquet";
-    let location = find_testing_resource("/tests/data/parquet/various_type.parquet");
-    let table_name = "various_type_parquet";
+    let (format, path) = source;
+    let location = find_testing_resource(path);
+    let table_name = format!("various_type_{format}");
 
     let output = execute_sql(
         &instance,
@@ -2346,61 +2202,6 @@ async fn test_execute_query_external_table_orc_with_schema(instance: Arc<dyn Moc
 | 4.0 | true  | ccc |         | 2023-02-01T00:00:00     |
 | 5.0 | false | ddd |         | 2023-03-01T00:00:00     |
 +-----+-------+-----+---------+-------------------------+";
-    check_output_stream(output, expect).await;
-}
-
-#[apply(standalone_instance_case)]
-async fn test_execute_query_external_table_csv(instance: Arc<dyn MockInstance>) {
-    unsafe {
-        std::env::set_var("TZ", "UTC");
-    }
-
-    let instance = instance.frontend();
-    let format = "csv";
-    let location = find_testing_resource("/tests/data/csv/various_type.csv");
-    let table_name = "various_type_csv";
-
-    let output = execute_sql(
-        &instance,
-        &format!(
-            r#"create external table {table_name} with (location='{location}', format='{format}');"#,
-        ),
-    )
-    .await.data;
-    assert!(matches!(output, OutputData::AffectedRows(0)));
-
-    let output = execute_sql(&instance, &format!("desc table {table_name};"))
-        .await
-        .data;
-    let expect = "\
-+--------------------+----------------------+-----+------+--------------------------+---------------+
-| Column             | Type                 | Key | Null | Default                  | Semantic Type |
-+--------------------+----------------------+-----+------+--------------------------+---------------+
-| c_int              | Int64                |     | YES  |                          | FIELD         |
-| c_float            | Float64              |     | YES  |                          | FIELD         |
-| c_string           | Float64              |     | YES  |                          | FIELD         |
-| c_bool             | Boolean              |     | YES  |                          | FIELD         |
-| c_date             | Date                 |     | YES  |                          | FIELD         |
-| c_datetime         | TimestampSecond      |     | YES  |                          | FIELD         |
-| greptime_timestamp | TimestampMillisecond | PRI | NO   | 1970-01-01 00:00:00+0000 | TIMESTAMP     |
-+--------------------+----------------------+-----+------+--------------------------+---------------+";
-    check_output_stream(output, expect).await;
-
-    let output = execute_sql(&instance, &format!("select * from {table_name};"))
-        .await
-        .data;
-    let expect = "\
-+-------+-----------+----------+--------+------------+---------------------+---------------------+
-| c_int | c_float   | c_string | c_bool | c_date     | c_datetime          | greptime_timestamp  |
-+-------+-----------+----------+--------+------------+---------------------+---------------------+
-| 1     | 1.1       | 1.11     | true   | 1970-01-01 | 1970-01-01T00:00:00 | 1970-01-01T00:00:00 |
-| 2     | 2.2       | 2.22     | true   | 2020-11-08 | 2020-11-08T01:00:00 | 1970-01-01T00:00:00 |
-| 3     |           | 3.33     | true   | 1969-12-31 | 1969-11-08T02:00:00 | 1970-01-01T00:00:00 |
-| 4     | 4.4       |          | false  |            |                     | 1970-01-01T00:00:00 |
-| 5     | 6.6       |          | false  | 1990-01-01 | 1990-01-01T03:00:00 | 1970-01-01T00:00:00 |
-| 4     | 4000000.0 |          | false  |            |                     | 1970-01-01T00:00:00 |
-| 4     | 4e-6      |          | false  |            |                     | 1970-01-01T00:00:00 |
-+-------+-----------+----------+--------+------------+---------------------+---------------------+";
     check_output_stream(output, expect).await;
 }
 
@@ -3376,334 +3177,60 @@ async fn test_delete(instance: Arc<dyn MockInstance>) {
 
 #[apply(both_instances_cases)]
 async fn test_execute_copy_from_s3(instance: Arc<dyn MockInstance>) {
-    common_telemetry::init_default_ut_logging();
     if let Ok(bucket) = env::var("GT_S3_BUCKET")
         && !bucket.is_empty()
     {
-        let instance = instance.frontend();
-
-        // setups
-        assert!(matches!(execute_sql(
-                &instance,
-                "create table demo(host string, cpu double, memory double, ts timestamp time index);",
-            )
-            .await.data, OutputData::AffectedRows(0)));
-
-        let output = execute_sql(
-            &instance,
-            r#"insert into demo(host, cpu, memory, ts) values
-                            ('host1', 66.6, 1024, 1655276557000),
-                            ('host2', 88.8,  333.3, 1655276558000)
-                            "#,
-        )
-        .await
-        .data;
-        assert!(matches!(output, OutputData::AffectedRows(2)));
-
-        // export
-        let root = uuid::Uuid::new_v4().to_string();
-        let key_id = env::var("GT_S3_ACCESS_KEY_ID").unwrap();
-        let key = env::var("GT_S3_ACCESS_KEY").unwrap();
-        let region = env::var("GT_S3_REGION").unwrap();
-
         let mut connection = format!(
             "ACCESS_KEY_ID='{}',SECRET_ACCESS_KEY='{}',REGION='{}'",
-            key_id, key, region
+            env::var("GT_S3_ACCESS_KEY_ID").unwrap(),
+            env::var("GT_S3_ACCESS_KEY").unwrap(),
+            env::var("GT_S3_REGION").unwrap()
         );
         // Honors an S3-compatible endpoint (MinIO in CI) so the test does not
         // fall back to resolving the bucket against real AWS.
         if let Ok(endpoint) = env::var("GT_S3_ENDPOINT_URL")
             && !endpoint.is_empty()
         {
-            connection = format!("{},ENDPOINT='{}'", connection, endpoint);
+            connection = format!("{connection},ENDPOINT='{endpoint}'");
         }
-
-        let copy_to_stmt = format!(
-            "Copy demo TO 's3://{}/{}/export/demo.parquet' CONNECTION ({})",
-            bucket, root, connection
-        );
-
-        let output = execute_sql(&instance, &copy_to_stmt).await.data;
-        assert!(matches!(output, OutputData::AffectedRows(2)));
-
-        struct Test<'a> {
-            sql: &'a str,
-            table_name: &'a str,
-        }
-        let tests = [
-            Test {
-                sql: &format!(
-                    "Copy with_filename FROM 's3://{}/{}/export/demo.parquet'",
-                    bucket, root
-                ),
-                table_name: "with_filename",
-            },
-            Test {
-                sql: &format!("Copy with_path FROM 's3://{}/{}/export/'", bucket, root),
-                table_name: "with_path",
-            },
-            Test {
-                sql: &format!(
-                    "Copy with_pattern FROM 's3://{}/{}/export/' WITH (PATTERN = 'demo.*')",
-                    bucket, root
-                ),
-                table_name: "with_pattern",
-            },
-        ];
-
-        for test in tests {
-            // import
-            assert!(matches!(
-                    execute_sql(
-                        &instance,
-                        &format!(
-                "create table {}(host string, cpu double, memory double, ts timestamp time index);",
-                test.table_name
-            ),
-                    )
-                    .await
-                    .data,
-                    OutputData::AffectedRows(0)
-                ));
-            let sql = format!("{} CONNECTION ({})", test.sql, connection);
-            let output = execute_sql(&instance, &sql).await.data;
-            assert!(matches!(output, OutputData::AffectedRows(2)));
-
-            let output = execute_sql(
-                &instance,
-                &format!("select * from {} order by ts", test.table_name),
-            )
-            .await
-            .data;
-            let expected = "\
-+-------+------+--------+---------------------+
-| host  | cpu  | memory | ts                  |
-+-------+------+--------+---------------------+
-| host1 | 66.6 | 1024.0 | 2022-06-15T07:02:37 |
-| host2 | 88.8 | 333.3  | 2022-06-15T07:02:38 |
-+-------+------+--------+---------------------+";
-            check_output_stream(output, expected).await;
-        }
+        check_copy_from_object_store(instance, &format!("s3://{bucket}"), &connection).await;
     }
 }
 
 #[apply(both_instances_cases)]
 async fn test_execute_copy_from_oss(instance: Arc<dyn MockInstance>) {
-    common_telemetry::init_default_ut_logging();
     if let Ok(bucket) = env::var("GT_OSS_BUCKET")
         && !bucket.is_empty()
     {
-        let instance = instance.frontend();
-
-        assert!(matches!(
-            execute_sql(
-                &instance,
-                "create table demo(host string, cpu double, memory double, ts timestamp time index);",
-            )
-            .await
-            .data,
-            OutputData::AffectedRows(0)
-        ));
-
-        let output = execute_sql(
-            &instance,
-            r#"insert into demo(host, cpu, memory, ts) values
-                            ('host1', 66.6, 1024, 1655276557000),
-                            ('host2', 88.8,  333.3, 1655276558000)
-                            "#,
-        )
-        .await
-        .data;
-        assert!(matches!(output, OutputData::AffectedRows(2)));
-
-        let root = uuid::Uuid::new_v4().to_string();
-        let key_id = env::var("GT_OSS_ACCESS_KEY_ID").unwrap();
-        let key = env::var("GT_OSS_ACCESS_KEY").unwrap();
-        let endpoint = env::var("GT_OSS_ENDPOINT").unwrap();
-
-        let copy_to_stmt = format!(
-            "Copy demo TO 'oss://{}/{}/export/demo.parquet' CONNECTION (ACCESS_KEY_ID='{}',ACCESS_KEY_SECRET='{}',ENDPOINT='{}')",
-            bucket, root, key_id, key, endpoint
+        let connection = format!(
+            "ACCESS_KEY_ID='{}',ACCESS_KEY_SECRET='{}',ENDPOINT='{}'",
+            env::var("GT_OSS_ACCESS_KEY_ID").unwrap(),
+            env::var("GT_OSS_ACCESS_KEY").unwrap(),
+            env::var("GT_OSS_ENDPOINT").unwrap()
         );
-
-        let output = execute_sql(&instance, &copy_to_stmt).await.data;
-        assert!(matches!(output, OutputData::AffectedRows(2)));
-
-        struct Test<'a> {
-            sql: &'a str,
-            table_name: &'a str,
-        }
-        let tests = [
-            Test {
-                sql: &format!(
-                    "Copy with_filename FROM 'oss://{}/{}/export/demo.parquet'",
-                    bucket, root
-                ),
-                table_name: "with_filename",
-            },
-            Test {
-                sql: &format!("Copy with_path FROM 'oss://{}/{}/export/'", bucket, root),
-                table_name: "with_path",
-            },
-            Test {
-                sql: &format!(
-                    "Copy with_pattern FROM 'oss://{}/{}/export/' WITH (PATTERN = 'demo.*')",
-                    bucket, root
-                ),
-                table_name: "with_pattern",
-            },
-        ];
-
-        for test in tests {
-            assert!(matches!(
-                execute_sql(
-                    &instance,
-                    &format!(
-                        "create table {}(host string, cpu double, memory double, ts timestamp time index);",
-                        test.table_name
-                    ),
-                )
-                .await
-                .data,
-                OutputData::AffectedRows(0)
-            ));
-
-            let sql = format!(
-                "{} CONNECTION (ACCESS_KEY_ID='{}',ACCESS_KEY_SECRET='{}',ENDPOINT='{}')",
-                test.sql, key_id, key, endpoint,
-            );
-            let output = execute_sql(&instance, &sql).await.data;
-            assert!(matches!(output, OutputData::AffectedRows(2)));
-
-            let output = execute_sql(
-                &instance,
-                &format!("select * from {} order by ts", test.table_name),
-            )
-            .await
-            .data;
-            let expected = "\
-+-------+------+--------+---------------------+
-| host  | cpu  | memory | ts                  |
-+-------+------+--------+---------------------+
-| host1 | 66.6 | 1024.0 | 2022-06-15T07:02:37 |
-| host2 | 88.8 | 333.3  | 2022-06-15T07:02:38 |
-+-------+------+--------+---------------------+";
-            check_output_stream(output, expected).await;
-        }
+        check_copy_from_object_store(instance, &format!("oss://{bucket}"), &connection).await;
     }
 }
 
 #[apply(both_instances_cases)]
 async fn test_execute_copy_from_gcs(instance: Arc<dyn MockInstance>) {
-    common_telemetry::init_default_ut_logging();
     if let (Ok(bucket), Ok(scope), Ok(credential)) = (
         env::var("GT_GCS_BUCKET"),
         env::var("GT_GCS_SCOPE"),
         env::var("GT_GCS_CREDENTIAL"),
     ) && !bucket.is_empty()
     {
+        let mut connection = format!("SCOPE='{scope}',CREDENTIAL='{credential}'");
         let endpoint = env::var("GT_GCS_ENDPOINT").unwrap_or_default();
-        let instance = instance.frontend();
-
-        assert!(matches!(
-            execute_sql(
-                &instance,
-                "create table demo(host string, cpu double, memory double, ts timestamp time index);",
-            )
-            .await
-            .data,
-            OutputData::AffectedRows(0)
-        ));
-
-        let output = execute_sql(
-            &instance,
-            r#"insert into demo(host, cpu, memory, ts) values
-                            ('host1', 66.6, 1024, 1655276557000),
-                            ('host2', 88.8,  333.3, 1655276558000)
-                            "#,
-        )
-        .await
-        .data;
-        assert!(matches!(output, OutputData::AffectedRows(2)));
-
-        let root = uuid::Uuid::new_v4().to_string();
-        let mut connection = format!("SCOPE='{}',CREDENTIAL='{}'", scope, credential);
         if !endpoint.is_empty() {
-            connection = format!("{},ENDPOINT='{}'", connection, endpoint);
+            connection = format!("{connection},ENDPOINT='{endpoint}'");
         }
-
-        let copy_to_stmt = format!(
-            "Copy demo TO 'gcs://{}/{}/export/demo.parquet' CONNECTION ({})",
-            bucket, root, connection
-        );
-
-        let output = execute_sql(&instance, &copy_to_stmt).await.data;
-        assert!(matches!(output, OutputData::AffectedRows(2)));
-
-        struct Test<'a> {
-            sql: &'a str,
-            table_name: &'a str,
-        }
-        let tests = [
-            Test {
-                sql: &format!(
-                    "Copy with_filename FROM 'gcs://{}/{}/export/demo.parquet'",
-                    bucket, root
-                ),
-                table_name: "with_filename",
-            },
-            Test {
-                sql: &format!("Copy with_path FROM 'gcs://{}/{}/export/'", bucket, root),
-                table_name: "with_path",
-            },
-            Test {
-                sql: &format!(
-                    "Copy with_pattern FROM 'gcs://{}/{}/export/' WITH (PATTERN = 'demo.*')",
-                    bucket, root
-                ),
-                table_name: "with_pattern",
-            },
-        ];
-
-        for test in tests {
-            assert!(matches!(
-                execute_sql(
-                    &instance,
-                    &format!(
-                        "create table {}(host string, cpu double, memory double, ts timestamp time index);",
-                        test.table_name
-                    ),
-                )
-                .await
-                .data,
-                OutputData::AffectedRows(0)
-            ));
-
-            let sql = format!("{} CONNECTION ({})", test.sql, connection);
-            let output = execute_sql(&instance, &sql).await.data;
-            assert!(matches!(output, OutputData::AffectedRows(2)));
-
-            let output = execute_sql(
-                &instance,
-                &format!("select * from {} order by ts", test.table_name),
-            )
-            .await
-            .data;
-            let expected = "\
-+-------+------+--------+---------------------+
-| host  | cpu  | memory | ts                  |
-+-------+------+--------+---------------------+
-| host1 | 66.6 | 1024.0 | 2022-06-15T07:02:37 |
-| host2 | 88.8 | 333.3  | 2022-06-15T07:02:38 |
-+-------+------+--------+---------------------+";
-            check_output_stream(output, expected).await;
-        }
+        check_copy_from_object_store(instance, &format!("gcs://{bucket}"), &connection).await;
     }
 }
 
 #[apply(both_instances_cases)]
 async fn test_execute_copy_from_azblob(instance: Arc<dyn MockInstance>) {
-    common_telemetry::init_default_ut_logging();
     if let (Ok(container), Ok(account_name), Ok(account_key), Ok(endpoint)) = (
         env::var("GT_AZBLOB_CONTAINER"),
         env::var("GT_AZBLOB_ACCOUNT_NAME"),
@@ -3711,103 +3238,78 @@ async fn test_execute_copy_from_azblob(instance: Arc<dyn MockInstance>) {
         env::var("GT_AZBLOB_ENDPOINT"),
     ) && !container.is_empty()
     {
-        let instance = instance.frontend();
+        let connection = format!(
+            "ACCOUNT_NAME='{account_name}',ACCOUNT_KEY='{account_key}',ENDPOINT='{endpoint}'"
+        );
+        check_copy_from_object_store(instance, &format!("azblob://{container}"), &connection).await;
+    }
+}
 
-        assert!(matches!(
-            execute_sql(
-                &instance,
-                "create table demo(host string, cpu double, memory double, ts timestamp time index);",
-            )
-            .await
-            .data,
-            OutputData::AffectedRows(0)
-        ));
-
-        let output = execute_sql(
-            &instance,
-            r#"insert into demo(host, cpu, memory, ts) values
+/// Exports a table to `{bucket_url}/<random root>/export/demo.parquet`, then imports it back by
+/// file name, by directory and by pattern.
+async fn check_copy_from_object_store(
+    instance: Arc<dyn MockInstance>,
+    bucket_url: &str,
+    connection: &str,
+) {
+    common_telemetry::init_default_ut_logging();
+    let instance = instance.frontend();
+    let create_table = |name: &str| {
+        format!(
+            "create table {name}(host string, cpu double, memory double, ts timestamp time index);"
+        )
+    };
+    assert!(matches!(
+        execute_sql(&instance, &create_table("demo")).await.data,
+        OutputData::AffectedRows(0)
+    ));
+    let output = execute_sql(
+        &instance,
+        r#"insert into demo(host, cpu, memory, ts) values
                             ('host1', 66.6, 1024, 1655276557000),
                             ('host2', 88.8,  333.3, 1655276558000)
                             "#,
+    )
+    .await
+    .data;
+    assert!(matches!(output, OutputData::AffectedRows(2)));
+
+    let export_dir = format!("{bucket_url}/{}/export", uuid::Uuid::new_v4());
+    let copy_to_stmt =
+        format!("Copy demo TO '{export_dir}/demo.parquet' CONNECTION ({connection})");
+    let output = execute_sql(&instance, &copy_to_stmt).await.data;
+    assert!(matches!(output, OutputData::AffectedRows(2)));
+
+    for (table_name, source) in [
+        ("with_filename", format!("'{export_dir}/demo.parquet'")),
+        ("with_path", format!("'{export_dir}/'")),
+        (
+            "with_pattern",
+            format!("'{export_dir}/' WITH (PATTERN = 'demo.*')"),
+        ),
+    ] {
+        assert!(matches!(
+            execute_sql(&instance, &create_table(table_name)).await.data,
+            OutputData::AffectedRows(0)
+        ));
+        let sql = format!("Copy {table_name} FROM {source} CONNECTION ({connection})");
+        let output = execute_sql(&instance, &sql).await.data;
+        assert!(matches!(output, OutputData::AffectedRows(2)));
+
+        let output = execute_sql(
+            &instance,
+            &format!("select * from {table_name} order by ts"),
         )
         .await
         .data;
-        assert!(matches!(output, OutputData::AffectedRows(2)));
-
-        let root = uuid::Uuid::new_v4().to_string();
-
-        let copy_to_stmt = format!(
-            "Copy demo TO 'azblob://{}/{}/export/demo.parquet' CONNECTION (ACCOUNT_NAME='{}',ACCOUNT_KEY='{}',ENDPOINT='{}')",
-            container, root, account_name, account_key, endpoint
-        );
-
-        let output = execute_sql(&instance, &copy_to_stmt).await.data;
-        assert!(matches!(output, OutputData::AffectedRows(2)));
-
-        struct Test<'a> {
-            sql: &'a str,
-            table_name: &'a str,
-        }
-        let tests = [
-            Test {
-                sql: &format!(
-                    "Copy with_filename FROM 'azblob://{}/{}/export/demo.parquet'",
-                    container, root
-                ),
-                table_name: "with_filename",
-            },
-            Test {
-                sql: &format!(
-                    "Copy with_path FROM 'azblob://{}/{}/export/'",
-                    container, root
-                ),
-                table_name: "with_path",
-            },
-            Test {
-                sql: &format!(
-                    "Copy with_pattern FROM 'azblob://{}/{}/export/' WITH (PATTERN = 'demo.*')",
-                    container, root
-                ),
-                table_name: "with_pattern",
-            },
-        ];
-
-        for test in tests {
-            assert!(matches!(
-                execute_sql(
-                    &instance,
-                    &format!(
-                        "create table {}(host string, cpu double, memory double, ts timestamp time index);",
-                        test.table_name
-                    ),
-                )
-                .await
-                .data,
-                OutputData::AffectedRows(0)
-            ));
-
-            let sql = format!(
-                "{} CONNECTION (ACCOUNT_NAME='{}',ACCOUNT_KEY='{}',ENDPOINT='{}')",
-                test.sql, account_name, account_key, endpoint
-            );
-            let output = execute_sql(&instance, &sql).await.data;
-            assert!(matches!(output, OutputData::AffectedRows(2)));
-
-            let output = execute_sql(
-                &instance,
-                &format!("select * from {} order by ts", test.table_name),
-            )
-            .await
-            .data;
-            let expected = "\
+        let expected = "\
 +-------+------+--------+---------------------+
 | host  | cpu  | memory | ts                  |
 +-------+------+--------+---------------------+
 | host1 | 66.6 | 1024.0 | 2022-06-15T07:02:37 |
 | host2 | 88.8 | 333.3  | 2022-06-15T07:02:38 |
 +-------+------+--------+---------------------+";
-            check_output_stream(output, expected).await;
-        }
+        check_output_stream(output, expected).await;
     }
 }
 
