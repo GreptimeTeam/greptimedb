@@ -31,22 +31,6 @@ use snafu::{Location, Snafu};
 #[snafu(visibility(pub))]
 #[stack_trace_debug]
 pub enum EvalError {
-    #[snafu(display("Type mismatch: expected {expected}, actual {actual}"))]
-    TypeMismatch {
-        expected: ConcreteDataType,
-        actual: ConcreteDataType,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    /// can't nest datatypes error because EvalError need to be store in map and serialization
-    #[snafu(display("Fail to unpack from value to given type: {msg}"))]
-    TryFromValue {
-        msg: String,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[snafu(display("Fail to cast value of type {from} to given type {to}"))]
     CastValue {
         from: ConcreteDataType,
@@ -74,12 +58,6 @@ pub enum EvalError {
     #[snafu(display("Internal error: {reason}"))]
     Internal {
         reason: String,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("Overflowed during evaluation"))]
-    Overflow {
         #[snafu(implicit)]
         location: Location,
     },
@@ -114,10 +92,7 @@ impl ErrorExt for EvalError {
     fn status_code(&self) -> StatusCode {
         use EvalError::*;
         match self {
-            TypeMismatch { .. }
-            | TryFromValue { .. }
-            | InvalidArgument { .. }
-            | Overflow { .. } => StatusCode::InvalidArguments,
+            InvalidArgument { .. } => StatusCode::InvalidArguments,
 
             CastValue { source, .. } | DataType { source, .. } => source.status_code(),
 

@@ -55,7 +55,7 @@ use crate::selector::round_robin::RoundRobinSelector;
 use crate::selector::weight_compute::RegionNumsBasedWeightCompute;
 use crate::selector::{Selector, SelectorType};
 use crate::service::admin;
-use crate::service::admin::admin_axum_router;
+use crate::service::admin::builtin_admin_router;
 use crate::utils::etcd::create_etcd_client_with_tls;
 use crate::{Result, error};
 
@@ -83,13 +83,20 @@ impl MetasrvInstance {
         let plugins = metasrv.plugins().clone();
         let metasrv = Arc::new(metasrv);
 
-        // Wire up the admin_axum_router as an extra router
-        let extra_routers = admin_axum_router(metasrv.clone());
+        let extra_routers = builtin_admin_router(metasrv.clone());
 
         let mut builder = HttpServerBuilder::new(opts.http.clone())
             .with_metrics_handler(MetricsHandler)
             .with_greptime_config_options(opts.to_toml().context(error::TomlFormatSnafu)?);
         builder = builder.with_extra_router(extra_routers);
+        if let Some(provider) = plugins.get::<auth::UserProviderRef>() {
+            let checker = plugins
+                .get::<auth::PermissionCheckerRef>()
+                .unwrap_or_else(auth::DefaultPermissionChecker::arc);
+            builder = builder
+                .with_user_provider(provider)
+                .with_admin_checker(checker);
+        }
 
         // put metasrv into plugins for later use
         plugins.insert::<Arc<Metasrv>>(metasrv.clone());

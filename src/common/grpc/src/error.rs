@@ -27,9 +27,6 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[snafu(visibility(pub))]
 #[stack_trace_debug]
 pub enum Error {
-    #[snafu(display("Invalid client tls config, {}", msg))]
-    InvalidTlsConfig { msg: String },
-
     #[snafu(display("Invalid config file path"))]
     InvalidConfigFilePath {
         #[snafu(source)]
@@ -42,20 +39,6 @@ pub enum Error {
     FileWatch {
         #[snafu(source)]
         source: common_config::error::Error,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display(
-        "Write type mismatch, column name: {}, expected: {}, actual: {}",
-        column_name,
-        expected,
-        actual
-    ))]
-    TypeMismatch {
-        column_name: String,
-        expected: String,
-        actual: String,
         #[snafu(implicit)]
         location: Location,
     },
@@ -114,10 +97,8 @@ pub enum Error {
 impl ErrorExt for Error {
     fn status_code(&self) -> StatusCode {
         match self {
-            Error::InvalidTlsConfig { .. }
-            | Error::InvalidConfigFilePath { .. }
+            Error::InvalidConfigFilePath { .. }
             | Error::FileWatch { .. }
-            | Error::TypeMismatch { .. }
             | Error::InvalidFlightData { .. }
             | Error::NotSupported { .. } => StatusCode::InvalidArguments,
 

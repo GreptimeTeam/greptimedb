@@ -74,8 +74,6 @@ fn collect_merge_scan_remote_dyn_filter_producer_ids(
     producer_ids.extend(producer_id_list);
 }
 
-/// The analyzer an engine that plans distributed statements builds: every plan a region receives
-/// from it has to be encodable.
 fn analyzer() -> DistPlannerAnalyzer {
     DistPlannerAnalyzer::default()
 }
@@ -1969,25 +1967,35 @@ fn test_simplify_select_now_expression() {
         .build()
         .unwrap();
 
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan.clone(), &config).unwrap();
+    // A `ScheduledTimeExtension` without a scheduled time falls back to the wall clock.
+    let mut scheduled_none = ConfigOptions::default();
+    scheduled_none.extensions.insert(ScheduledTimeExtension {
+        scheduled_time: None,
+    });
 
-    common_telemetry::info!("Analyzed plan: {}", result);
-
-    let result_str = result.to_string();
     // Normalize timestamp values to make test deterministic
     let re = Regex::new(r"TimestampNanosecond\(\d+,").unwrap();
-    let normalized = re.replace_all(&result_str, "TimestampNanosecond(<TIME>,");
+    for (name, config) in [
+        ("default", ConfigOptions::default()),
+        ("scheduled_none", scheduled_none),
+    ] {
+        let result = analyzer().analyze(plan.clone(), &config).unwrap();
 
-    let expected = [
-        "Projection: now()",
-        "  MergeScan [is_placeholder=false, remote_input=[",
-        r#"Projection: TimestampNanosecond(<TIME>, None) AS now()"#,
-        "  TableScan: t",
-        "]]",
-    ]
-    .join("\n");
-    assert_eq!(expected, normalized);
+        common_telemetry::info!("Analyzed plan: {}", result);
+
+        let result_str = result.to_string();
+        let normalized = re.replace_all(&result_str, "TimestampNanosecond(<TIME>,");
+
+        let expected = [
+            "Projection: now()",
+            "  MergeScan [is_placeholder=false, remote_input=[",
+            r#"Projection: TimestampNanosecond(<TIME>, None) AS now()"#,
+            "  TableScan: t",
+            "]]",
+        ]
+        .join("\n");
+        assert_eq!(expected, normalized, "{name}");
+    }
 }
 
 #[test]
@@ -2532,39 +2540,6 @@ fn expand_part_col_aggr_limit() {
         "  Aggregate: groupBy=[[t.pk1, t.pk2]], aggr=[[min(t.number)]]",
         "    TableScan: t",
         "]]",
-    ]
-    .join("\n");
-    assert_eq!(expected, result.to_string());
-}
-
-#[ignore = "Projection is disabled for https://github.com/apache/arrow-datafusion/issues/6489"]
-#[test]
-fn transform_simple_projection_filter() {
-    let numbers_table = NumbersTable::table(0);
-    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-        DfTableProviderAdapter::new(numbers_table),
-    )));
-
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
-        .unwrap()
-        .filter(col("number").lt(lit(10)))
-        .unwrap()
-        .project(vec![col("number")])
-        .unwrap()
-        .distinct()
-        .unwrap()
-        .build()
-        .unwrap();
-
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan, &config).unwrap();
-    let expected = [
-        "Distinct:",
-        "  MergeScan [is_placeholder=false]",
-        "    Distinct:",
-        "      Projection: t.number",
-        "        Filter: t.number < Int32(10)",
-        "          TableScan: t",
     ]
     .join("\n");
     assert_eq!(expected, result.to_string());
@@ -3462,49 +3437,6 @@ fn scheduled_current_timestamp_filter_folds_before_remote_pushdown() {
     assert!(
         !remote_section.contains("current_timestamp") && !remote_section.contains("now()"),
         "Remote filter should be folded before pushdown, got:\n{result_str}"
-    );
-}
-
-/// When `ScheduledTimeExtension.scheduled_time` is `None`, the analyzer
-/// must fall back to wall-clock behavior (same as no extension at all).
-#[test]
-fn scheduled_none_falls_back_to_wall_clock() {
-    init_default_ut_logging();
-
-    let test_table = TestTable::table_with_name(0, "t".to_string());
-    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-        DfTableProviderAdapter::new(test_table),
-    )));
-
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
-        .unwrap()
-        .project(vec![now()])
-        .unwrap()
-        .build()
-        .unwrap();
-
-    let mut config = ConfigOptions::default();
-    config.extensions.insert(ScheduledTimeExtension {
-        scheduled_time: None,
-    });
-
-    let result = analyzer().analyze(plan, &config).unwrap();
-    let result_str = result.to_string();
-
-    // Must still simplify now() — remotely a literal, top is now().
-    assert!(
-        result_str.contains("Projection: now()"),
-        "Top-level projection: {result_str}"
-    );
-    let remote_section = if let Some(idx) = result_str.find("remote_input=[") {
-        &result_str[idx..]
-    } else {
-        ""
-    };
-    // The literal must be TimestampNanosecond (since fallback uses wall clock).
-    assert!(
-        remote_section.contains("TimestampNanosecond("),
-        "Remote should contain TimestampNanosecond:\n{result_str}"
     );
 }
 

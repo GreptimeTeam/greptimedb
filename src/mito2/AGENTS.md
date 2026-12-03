@@ -94,7 +94,10 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
   checks. Shared SSTs require Enterprise capability. Compatibility fixtures:
   `tests/compatibility/manifest/table_compaction/` and
   `tests/compatibility/manifest/pending_tails/`.
-- **SST/Parquet layout** (`sst/`): readers must stay compatible with existing files.
+- **SST layout** (`sst/`): readers must stay compatible with existing files.
+  [Narthex samples](../../docs/formats/mito-samples.md) use series blocks or
+  Arrow IPC with a shared part tail. The region manifest records each part and
+  tail size for reads, cache, copy, and cleanup.
   Metadata COUNT (`read/scan_region/aggr.rs`) uses the footer for both file-local
   uniqueness and all-Put evidence. Only writers that fold versions may add
   `greptimedb.deduped`. LastNonNull can retain delete barriers, so it requires
@@ -187,10 +190,11 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   before any region state changes. Full-listing GC skips a region that has pending
   tails or whose manifest `has_update()` reports newer, or fails to check.
 - A catchup with `set_writable` and the source's last entry, of a region whose manifest is
-  published conditionally and that does not await its Leader lease, hands the region over
+  published conditionally and that does not await the Leader lease of a promotion by a catchup
+  with the same candidate lease id (`AwaitedPromotion` from `begin_catchup`), hands the region over
   without replaying: see `hand_over` and `HANDOVER_SEQUENCE_GAP` in `region/catchup.rs`. It
-  refuses a region with rows in its memtable or a tail replay of the same instance that has not
-  reported its end;
+  refuses an awaiting region that is still a leader after `begin_catchup`, a region with rows
+  in its memtable, or an instance whose tail replay has not reported its end;
   the worker applies the committed edit (`handle_handed_over`). A manifest sync and a
   follower's skip-WAL change are refused while the instance is in a catchup, or is fenced while
   the worker holds a catchup or reload registration for the region (`is_catching_up_or_reloading`);
@@ -272,16 +276,21 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   (`handle_leader_lease_wait_ended`) to schedule the flushes the wait deferred and, only if the
   region is then a writable leader, start a compaction. The missing indexes, the refused index
   build retries and the backfilled metadata wait in `deferred_lease_work`, which the worker
-  sweeps after each batch (`sweep_deferred_lease_work`). A catchup of a waiting
-  region catches it up again into an unregistered replacement while the region stays registered,
-  demoted unless it is in a transient leader state. The replacement replaces it only if the
-  replay succeeds, the region took no write and made no commit meanwhile and, for a catchup that
-  makes it writable, the replacement's catchup commit succeeds; otherwise the region keeps its
-  memtable for the next Leader lease (`catch_up_again`, `handle_caught_up_again`); the datanode
-  upgrade handler sends that catchup unless `RegionEngine::is_confirmed_leader` is true, so an
-  engine wrapping mito must implement that method from mito's answers (the metric engine requires
-  both regions of the pair). A Follower lease that carries a `candidate_lease_id` leaves a waiting
-  region alone (`ManifestContext::demote_candidate`); other Follower leases demote it.
+  sweeps after each batch (`sweep_deferred_lease_work`). A catchup of a waiting region with the
+  candidate lease id of the catchup that promoted it catches it up again into an unregistered
+  replacement while the region stays registered, demoted unless it is in a transient leader state.
+  The replacement replaces it only if the replay succeeds, the region took no write and made no
+  commit meanwhile and, for a catchup that makes it writable, the replacement's catchup commit
+  succeeds; otherwise the region keeps its memtable for the next Leader lease (`catch_up_again`,
+  `handle_caught_up_again`); the datanode upgrade handler sends that catchup unless
+  `RegionEngine::is_confirmed_leader` is true, so an engine wrapping mito must implement that
+  method from mito's answers (the metric engine requires both regions of the pair).
+  A non-promoting catchup of a waiting region takes `catch_up_again` regardless of candidate id.
+  After any takeover check, a catchup with `set_writable` and a different or missing id
+  returns `RegionBusy` if the region is still a leader (e.g. Editing or Downgrading).
+  On a Follower it asks the tail replay to end and proceeds as for a region with no pending
+  promotion. A Follower lease carrying a `candidate_lease_id` leaves a waiting region alone
+  (`ManifestContext::demote_candidate`); other Follower leases demote it.
 - The latest lease each region received (`GrantedLeases` in `lease.rs`) lives outside the
   region instance, so a reopen during catchup keeps it. Every path that removes a region from
   a worker's region map must also remove its record and its deferred lease work:

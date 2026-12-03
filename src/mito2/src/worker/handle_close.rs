@@ -58,7 +58,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         }
 
         // The refusal and the flush decision use one snapshot of the state, so a concurrent role
-        // change cannot skip both.
+        // change cannot skip both. A catchup that began on a writable or staging region demoted it,
+        // so after a refused one it is a Follower: if it holds rows to flush, a close with
+        // `flush_on_close` is refused, and any other close drops its rows written without the WAL.
+        // A region in a transient leader state keeps that state, as a catchup again leaves it.
         let needs_flush = close_needs_flush(&region, &request);
         let state = region.state();
         if request.flush_on_close && needs_flush && !state.is_flushable() {

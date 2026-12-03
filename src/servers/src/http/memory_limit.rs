@@ -67,7 +67,9 @@ pub async fn memory_limit_middleware(
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0);
 
-    let guard = match limiter.acquire(content_length).await {
+    // A fresh request must not claim partial FIFO permits that an active
+    // request (including PostgreSQL COPY) needs to finish.
+    let guard = match limiter.admit_stream(content_length).await {
         Ok(guard) => guard,
         Err(e) => {
             return (
@@ -276,42 +278,42 @@ impl AccountedBody {
     /// byte count (under-reserving memory relative to what is marked charged).
     fn charge(&mut self, bytes: u64, cx: &mut Context<'_>) -> ChargeOutcome {
         debug_assert!(bytes > 0);
-        if let Some(fut) = self.pending_acquire.as_mut() {
-            return match fut.as_mut().poll(cx) {
-                Poll::Ready(Ok(guard)) => {
+        let fut = match &mut self.pending_acquire {
+            Some(fut) => fut,
+            None => {
+                if let Some(guard) = self.limiter.probe(bytes) {
                     self.accounting.hold(guard);
-                    self.pending_acquire = None;
                     self.incrementally_charged += bytes;
-                    ChargeOutcome::Charged
+                    return ChargeOutcome::Charged;
                 }
-                Poll::Ready(Err(_)) => {
-                    self.pending_acquire = None;
-                    ChargeOutcome::Failed
-                }
-                Poll::Pending => ChargeOutcome::Pending,
-            };
-        }
-        // Fast path: the permit is immediately available.
-        if let Some(guard) = self.limiter.try_acquire(bytes) {
-            self.accounting.hold(guard);
-            self.incrementally_charged += bytes;
-            return ChargeOutcome::Charged;
-        }
-        let limiter = self.limiter.clone();
-        let mut fut = Box::pin(async move { limiter.acquire(bytes).await });
+                // Without Content-Length, the first data frame is the initial
+                // admission. Consult the shared ledger: a decoded body can
+                // already hold permits from its wire representation.
+                let initial = self.accounting.reserved_bytes() == 0;
+                let limiter = self.limiter.clone();
+                self.pending_acquire.insert(Box::pin(async move {
+                    if initial {
+                        limiter.admit_stream(bytes).await
+                    } else {
+                        limiter.acquire(bytes).await
+                    }
+                }))
+            }
+        };
         // Poll immediately so a ready result is not missed (returning
         // `Pending` without registering progress would park the task forever).
         match fut.as_mut().poll(cx) {
             Poll::Ready(Ok(guard)) => {
                 self.accounting.hold(guard);
+                self.pending_acquire = None;
                 self.incrementally_charged += bytes;
                 ChargeOutcome::Charged
             }
-            Poll::Ready(Err(_)) => ChargeOutcome::Failed,
-            Poll::Pending => {
-                self.pending_acquire = Some(fut);
-                ChargeOutcome::Pending
+            Poll::Ready(Err(_)) => {
+                self.pending_acquire = None;
+                ChargeOutcome::Failed
             }
+            Poll::Pending => ChargeOutcome::Pending,
         }
     }
 
