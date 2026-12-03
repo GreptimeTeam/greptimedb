@@ -603,14 +603,6 @@ async fn check_sparse_upsert_after_adding_nullable_tag(format: &str) -> Whatever
             encoded.file_id(),
         );
         let store = layer.object_store();
-        assert_eq!(
-            &store
-                .read(&crate::sst::location::narthex_manifest_path(&prefix))
-                .await
-                .unwrap()
-                .to_bytes(),
-            encoded.manifest()
-        );
         for (i, part) in encoded.parts().iter().enumerate() {
             assert_eq!(
                 &store
@@ -618,7 +610,7 @@ async fn check_sparse_upsert_after_adding_nullable_tag(format: &str) -> Whatever
                     .await
                     .unwrap()
                     .to_bytes(),
-                part
+                &part.bytes
             );
         }
     }
@@ -752,7 +744,7 @@ async fn test_narthex_index_counts_rows_across_flushes() -> WhateverResult<()> {
                 .await
                 .expect("Narthex write-through");
             if key.file_id == encoded.file_id() {
-                let bytes = encoded.parts().get(i).unwrap_or_else(|| encoded.manifest());
+                let bytes = &encoded.parts()[i].bytes;
                 assert_eq!(&cached[0], bytes);
             }
             assert_eq!(
