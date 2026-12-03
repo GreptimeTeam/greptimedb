@@ -32,11 +32,12 @@ mod promql;
 mod promql_rollup_cache;
 mod region_query;
 mod schema_selection;
+mod sequence_range;
 
 use std::collections::HashSet;
 use std::pin::Pin;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, OnceLock, atomic};
+use std::sync::{Arc, Mutex, OnceLock, atomic};
 use std::time::{Duration, SystemTime};
 
 use async_stream::stream;
@@ -64,6 +65,7 @@ use common_meta::procedure_executor::ProcedureExecutorRef;
 use common_query::{Output, OutputMeta};
 use common_recordbatch::error::StreamTimeoutSnafu;
 use common_recordbatch::{RecordBatchStreamWrapper, SendableRecordBatchStream};
+use common_runtime::RepeatedTask;
 use common_telemetry::logging::SlowQueryOptions;
 use common_telemetry::{debug, error, tracing};
 use common_time::timestamp::TimeUnit;
@@ -170,6 +172,11 @@ pub struct Instance {
     /// installs it; a request that misses fills it itself, so nothing else has to run
     /// for it to serve.
     promql_rollup_cache: Option<Arc<PromqlRollupCache>>,
+    /// The background refresher that proves the rollup cache's source tables.
+    ///
+    /// Empty until [`Instance::start_promql_rollup_cache_refresher`] runs, and empty again
+    /// once [`Instance::stop_promql_rollup_cache_refresher`] has.
+    promql_rollup_cache_refresher: Arc<Mutex<Option<Arc<RepeatedTask<Error>>>>>,
 }
 
 impl Instance {
@@ -251,6 +258,13 @@ impl Instance {
     /// The rollup cache a range query may be served from, when one is installed.
     pub fn promql_rollup_cache(&self) -> Option<&Arc<PromqlRollupCache>> {
         self.promql_rollup_cache.as_ref()
+    }
+
+    /// The background refresher slot of the rollup cache.
+    pub(crate) fn promql_rollup_cache_refresher(
+        &self,
+    ) -> &Arc<Mutex<Option<Arc<RepeatedTask<Error>>>>> {
+        &self.promql_rollup_cache_refresher
     }
 
     /// Empties this frontend's local rollup cache.
@@ -3531,6 +3545,7 @@ mod tests {
             1 << 20,
             Duration::ZERO,
             Duration::from_secs(300),
+            Duration::from_secs(1),
             Duration::from_secs(3_600),
         )
         .unwrap();
@@ -3697,8 +3712,14 @@ mod tests {
             .expect("the cache served the request"))
     }
 
+    /// The cached path serves a chunk only when the read that filled it reported the source
+    /// sequence it reached, so a table whose plans report none — this fixture is a plain data
+    /// source — never publishes anything, however many rounds prove it.
+    ///
+    /// A fill and its later hit are covered against real storage, where a read does report
+    /// them: `tests_integration`'s `test_rollup_cache_end_to_end_overwrites`.
     #[tokio::test]
-    async fn a_range_query_fills_the_cache_and_the_next_one_is_served() -> TestResult<()> {
+    async fn a_range_query_never_publishes_a_read_without_a_source_sequence() -> TestResult<()> {
         let cached = metric_instance(Some(test_promql_rollup_cache())).await?;
         let cache = cached.promql_rollup_cache().unwrap().clone();
         let plain = metric_instance(None).await?;
@@ -3706,13 +3727,24 @@ mod tests {
         // ever consulted.
         let query = metric_range_query("rate(cpu[5m])");
 
+        // The first request registers its source table and publishes nothing: no round has
+        // proved the table yet.
         let cold = cached_rows(&cached, &query).await?;
         assert_eq!(
-            3,
+            0,
             cache.entry_count(),
-            "sixty one-minute points are three twenty-step chunks"
+            "a table no round has proved publishes nothing"
         );
-        assert_eq!(0, cache.hit_count(), "the first request filled every chunk");
+        // A round proves the table, its baseline, and the request after it still publishes
+        // nothing: its read could not report the sequence it opened at, so nothing can order
+        // that payload against a later round.
+        cached.refresh_rollup_cache_once_for_test().await;
+        let filled = cached_rows(&cached, &query).await?;
+        assert_eq!(
+            0,
+            cache.entry_count(),
+            "a read that reports no source sequence is never published"
+        );
         let warm = cached_rows(&cached, &query).await?;
         let uncached = promql_rows(&plain, &query, test_query_ctx(3)).await?;
 
@@ -3725,8 +3757,13 @@ mod tests {
             "the gap leaves points unanswered: {rows}"
         );
         assert_eq!(printed(&uncached), printed(&cold));
+        assert_eq!(printed(&uncached), printed(&filled));
         assert_eq!(printed(&uncached), printed(&warm));
-        assert_eq!(3, cache.hit_count(), "the warm request served every chunk");
+        assert_eq!(
+            0,
+            cache.hit_count(),
+            "nothing was ever published for a request to be served from"
+        );
         Ok(())
     }
 
