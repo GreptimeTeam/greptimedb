@@ -1573,6 +1573,102 @@ mod remote_units {
             "unexpected resubmission"
         );
     }
+
+    struct RejectingRemoteScheduler;
+
+    #[async_trait::async_trait]
+    impl RemoteJobScheduler for RejectingRemoteScheduler {
+        async fn schedule(
+            &self,
+            job: RemoteJob,
+            _notifier: Box<dyn Notifier>,
+        ) -> Result<JobId, RemoteJobSchedulerError> {
+            let RemoteJob::CompactionJob(job) = job;
+            Err(RemoteJobSchedulerError {
+                reason: "rejected remote job".into(),
+                location: snafu::location!(),
+                waiters: job.waiters,
+            })
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::no_fallback(false)]
+    #[case::fallback(true)]
+    #[tokio::test]
+    async fn test_strict_window_remote_submission_failure_keeps_whole_plan_paths(
+        #[case] fallback: bool,
+    ) {
+        let (local_tx, mut local) = mpsc::unbounded_channel();
+        let env = SchedulerEnv::new()
+            .await
+            .scheduler(Arc::new(QueuedLocalScheduler(local_tx)));
+        let (tx, mut worker) = mpsc::channel(8);
+        let mut scheduler = env.mock_compaction_scheduler(tx);
+        scheduler
+            .plugins
+            .insert::<RemoteJobSchedulerRef>(Arc::new(RejectingRemoteScheduler));
+
+        let mut builder = VersionControlBuilder::new();
+        for _ in 0..4 {
+            builder.push_l0_file(0, 60_000);
+        }
+        let version = Arc::new(builder.build());
+        let id = version.region_id();
+        let manifest = env
+            .mock_manifest_context(version.current().version.metadata.clone())
+            .await;
+        let (schemas, _kv) = mock_schema_metadata_manager();
+        scheduler.register_region(&version, &env.access_layer, &Default::default());
+        let (reply, mut waiter) = oneshot::channel();
+        scheduler
+            .schedule_manual_compaction(
+                Options::StrictWindow(StrictWindow { window_seconds: 60 }),
+                &version,
+                &env.access_layer,
+                OptionOutputTx::from(reply),
+                &manifest,
+                schemas.clone(),
+                2,
+                None,
+            )
+            .unwrap();
+        let mut finished = recv_compaction_pick_finished(&mut worker).await;
+        let CompactionPlanningResult::Prepared(plan) = &mut finished.result else {
+            panic!("expected a strict-window plan");
+        };
+        let CompactionOptions::Twcs(twcs) = &mut plan.compaction_region.region_options.compaction;
+        twcs.remote_compaction = true;
+        twcs.fallback_to_local = fallback;
+        scheduler
+            .handle_compaction_pick_finished(finished, &manifest, schemas)
+            .await;
+
+        if fallback {
+            assert!(matches!(
+                scheduler.region_status[&id].active.phase,
+                CompactionPhase::Units(_)
+            ));
+            let _job = recv(local.recv()).await;
+            assert_matches!(waiter.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        } else {
+            assert!(
+                !matches!(
+                    scheduler.region_status[&id].active.phase,
+                    CompactionPhase::Units(_)
+                ),
+                "strict-window submission fell back unexpectedly"
+            );
+            let response = tokio::time::timeout(Duration::from_secs(10), waiter)
+                .await
+                .expect("strict-window failure did not notify the waiter")
+                .unwrap();
+            assert!(response.is_err());
+            assert!(!scheduler.is_compacting(id));
+            assert!(local.try_recv().is_err());
+        }
+    }
+
 }
 
 #[tokio::test]
