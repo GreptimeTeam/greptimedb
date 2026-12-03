@@ -68,7 +68,9 @@ const LABEL_PRESERVING_RANGE_FUNCTIONS: [&str; 20] = [
 /// labels: filtering them before sample selection could replace the latest sample with an
 /// older one (#9242).
 ///
-/// Whether a matcher reaches a scan is decided per receiving operand ([`preserves_filter`]), so
+/// `is_string_tag` checks the column type on both scans.
+///
+/// Whether a matcher reaches a scan is decided per receiving operand ([`preserves_label`]), so
 /// propagation is one-way when only one of the two can take the filter.
 pub(super) fn propagate(
     binary: &BinaryExpr,
@@ -76,6 +78,7 @@ pub(super) fn propagate(
     right_tags: &[String],
     left_field_labels: &[String],
     right_field_labels: &[String],
+    is_string_tag: impl Fn(&str) -> bool,
 ) -> Option<BinaryExpr> {
     match try_propagate(
         binary,
@@ -83,6 +86,7 @@ pub(super) fn propagate(
         right_tags,
         left_field_labels,
         right_field_labels,
+        is_string_tag,
     ) {
         Ok(rewritten) => Some(rewritten),
         Err(reason) => {
@@ -98,15 +102,26 @@ pub(super) fn native_scan_matchers(
     expr: &Expr,
     left_source_tags: &[String],
     right_source_tags: &[String],
+    is_string_tag: impl Fn(&str) -> bool,
 ) -> Option<[Vec<Matcher>; 2]> {
     let binary = match expr {
         Expr::Paren(paren) => {
-            return native_scan_matchers(&paren.expr, left_source_tags, right_source_tags);
+            return native_scan_matchers(
+                &paren.expr,
+                left_source_tags,
+                right_source_tags,
+                is_string_tag,
+            );
         }
         Expr::Aggregate(aggregate)
             if partitions_by_grouping_labels(aggregate) || ranks_by_grouping_labels(aggregate) =>
         {
-            return native_scan_matchers(&aggregate.expr, left_source_tags, right_source_tags);
+            return native_scan_matchers(
+                &aggregate.expr,
+                left_source_tags,
+                right_source_tags,
+                is_string_tag,
+            );
         }
         Expr::Binary(binary) => binary,
         _ => return None,
@@ -133,7 +148,11 @@ pub(super) fn native_scan_matchers(
         _ => (left_source_tags, one_tags),
     };
     let mut original = binary.clone();
-    let mut rewritten = propagate(binary, left_tags, right_tags, &[], &[])?;
+    let mut rewritten = propagate(binary, left_tags, right_tags, &[], &[], |label| {
+        preserves_label(&binary.lhs, label, false)
+            && preserves_label(&binary.rhs, label, false)
+            && is_string_tag(label)
+    })?;
     let additions = |before: &mut Expr, after: &mut Expr| {
         let before = selector_matchers(before)?;
         let after = selector_matchers(after)?;
@@ -176,6 +195,7 @@ fn try_propagate(
     right_tags: &[String],
     left_field_labels: &[String],
     right_field_labels: &[String],
+    is_string_tag: impl Fn(&str) -> bool,
 ) -> Result<BinaryExpr, &'static str> {
     if !matches!(
         binary.op.id(),
@@ -236,7 +256,11 @@ fn try_propagate(
         .matchers
         .iter()
         .chain(&right.matchers)
-        .filter(|matcher| is_matching_label(&matcher.name) && !matches_every_value(matcher))
+        .filter(|matcher| {
+            is_matching_label(&matcher.name)
+                && !matches_every_value(matcher)
+                && is_string_tag(&matcher.name)
+        })
         .cloned()
         .collect::<Vec<_>>();
 
@@ -246,7 +270,7 @@ fn try_propagate(
             (&mut left.matchers, &binary.lhs),
             (&mut right.matchers, &binary.rhs),
         ] {
-            if !target.contains(&matcher) && preserves_filter(operand, &matcher.name) {
+            if !target.contains(&matcher) && preserves_label(operand, &matcher.name, true) {
                 target.push(matcher.clone());
                 changed = true;
             }
@@ -319,25 +343,29 @@ fn vector_operand_is_lhs(binary: &BinaryExpr) -> Option<bool> {
     }
 }
 
-/// Whether adding a matcher on `label` to the scan [`selector_matchers`] finds leaves the
-/// operand's output equal to the subset of its unfiltered output that satisfies the matcher.
-/// A filter may cross an aggregate only when it removes whole groups: in particular, a label
-/// retained by topk is not necessarily one of its partitioning labels.
-fn preserves_filter(expr: &Expr, label: &str) -> bool {
+/// Whether the selector's label reaches the join. When pushing a filter down through a
+/// receiving operand, ranking must also partition by the label to keep the same candidates
+/// within every surviving group.
+fn preserves_label(expr: &Expr, label: &str, pushing_filter: bool) -> bool {
     match expr {
         Expr::VectorSelector(_) => true,
-        Expr::Paren(paren) => preserves_filter(&paren.expr, label),
+        Expr::Paren(paren) => preserves_label(&paren.expr, label, pushing_filter),
         Expr::Aggregate(aggregate) => {
-            let partition_label = match &aggregate.modifier {
-                Some(LabelModifier::Include(labels)) => labels.labels.iter().any(|x| x == label),
-                Some(LabelModifier::Exclude(labels)) => labels.labels.iter().all(|x| x != label),
-                None => false,
-            };
-            partition_label && preserves_filter(&aggregate.expr, label)
+            let preserves = (ranks_by_grouping_labels(aggregate) && !pushing_filter)
+                || match &aggregate.modifier {
+                    Some(LabelModifier::Include(labels)) => {
+                        labels.labels.iter().any(|x| x == label)
+                    }
+                    Some(LabelModifier::Exclude(labels)) => {
+                        labels.labels.iter().all(|x| x != label)
+                    }
+                    None => false,
+                };
+            preserves && preserves_label(&aggregate.expr, label, pushing_filter)
         }
         Expr::Binary(binary) => match vector_operand_is_lhs(binary) {
-            Some(true) => preserves_filter(&binary.lhs, label),
-            Some(false) => preserves_filter(&binary.rhs, label),
+            Some(true) => preserves_label(&binary.lhs, label, pushing_filter),
+            Some(false) => preserves_label(&binary.rhs, label, pushing_filter),
             None => false,
         },
         // A rollup emits at most one output series per input series and carries its labels.
@@ -417,6 +445,7 @@ mod tests {
             &owned(right_tags),
             &owned(left_field_labels),
             &owned(right_field_labels),
+            |_| true,
         )
         .map(Expr::Binary)
     }
@@ -441,7 +470,8 @@ mod tests {
         let names = |tags: &[&str]| tags.iter().map(|tag| tag.to_string()).collect::<Vec<_>>();
         let left = names(&["cluster", "namespace", "pod", "container"]);
         let right = names(&["cluster", "namespace", "pod", "host_network"]);
-        let [left_extra, right_extra] = native_scan_matchers(&expr, &left, &right).unwrap();
+        let [left_extra, right_extra] =
+            native_scan_matchers(&expr, &left, &right, |_| true).unwrap();
         assert!(left_extra.is_empty());
         assert_eq!(
             vec!["cluster", "namespace"],
@@ -450,7 +480,46 @@ mod tests {
                 .map(|matcher| matcher.name.as_str())
                 .collect::<Vec<_>>(),
         );
-        assert!(native_scan_matchers(&expr, &left, &names(&["cluster", "namespace"])).is_none());
+        assert!(
+            native_scan_matchers(&expr, &left, &names(&["cluster", "namespace"]), |_| true)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn native_does_not_copy_a_matcher_on_a_dropped_label() {
+        let expr = parse(r#"sum by (zone) (a{host="x"}) / on (host) group_left max by (host) (b)"#)
+            .unwrap();
+        let tags = ["host".to_string(), "zone".to_string()];
+        assert!(native_scan_matchers(&expr, &tags, &tags, |_| true).is_none());
+    }
+
+    #[test]
+    fn native_does_not_copy_a_regex_to_an_integer_tag() {
+        use std::sync::Arc;
+
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::common::DFSchema;
+
+        use super::super::PromPlanner;
+
+        let expr =
+            parse(r#"a{host=~"[12][0-9]"} / on (host) group_left max by (host) (b)"#).unwrap();
+        let tags = ["host".to_string()];
+        let schema = |data_type| {
+            Arc::new(
+                DFSchema::try_from(Schema::new(vec![Field::new("host", data_type, true)])).unwrap(),
+            )
+        };
+        let left = schema(DataType::Utf8);
+        let right = schema(DataType::Int64);
+        assert!(
+            native_scan_matchers(&expr, &tags, &tags, |label| {
+                PromPlanner::scan_label_is_string(&left, label)
+                    && PromPlanner::scan_label_is_string(&right, label)
+            })
+            .is_none()
+        );
     }
 
     #[test]

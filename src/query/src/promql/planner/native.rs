@@ -1304,6 +1304,11 @@ impl PromPlanner {
                 effective_expr,
                 &prepared[0].4,
                 &prepared[1].4,
+                |label| {
+                    prepared
+                        .iter()
+                        .all(|(scan, ..)| Self::scan_label_is_string(scan.schema(), label))
+                },
             )
         {
             for ((scan, ..), matchers) in prepared.iter_mut().zip(matchers) {
