@@ -3426,8 +3426,10 @@ async fn test_catchup_of_region_with_rows_in_memtable(
 }
 
 /// A Follower that still holds the rows it wrote as a leader after another node took the region
-/// over and recorded those rows as this node's tail, as a missed close leaves it, is reopened from
-/// the latest manifest and handed back. Its own tail replays the rows, so every row is read once.
+/// over, recorded those rows as this node's tail and flushed its own entries past them, as a
+/// missed close leaves it, is reopened from the latest manifest, whose replay start for this node
+/// is then past the Follower's last entry, and handed back. Its own tail replays the rows, so
+/// every row is read once.
 #[tokio::test]
 async fn test_handover_reopens_follower_whose_rows_manifest_covers() {
     let region = TestRegion::new("handover-covered-rows", true, None).await;
@@ -3436,8 +3438,14 @@ async fn test_handover_reopens_follower_whose_rows_manifest_covers() {
         .engine
         .set_region_role(region.region_id, RegionRole::Follower)
         .unwrap();
-    region.publish_own_tail().await;
-    let last = region.write_handed_over_remote_rows().await;
+    let flushed = region.entries[1] + 1;
+    let tail = own_tail(0, region.entries[1], UptoKind::Listed);
+    let edit = RegionEdit {
+        flushed_entry_id: Some(flushed),
+        ..pending_tails_edit(vec![tail])
+    };
+    region.publish_edit(region.region_id, edit).await;
+    let last = region.write_remote_rows_above(flushed).await;
 
     region
         .catchup_from(last, Some(REMOTE_NODE_ID))
@@ -4802,7 +4810,7 @@ enum TakeoverManifest {
     /// The installed version, which the takeover began from, covers none of the rows.
     Installed,
     /// A later version, which the takeover began from, covers none of the rows, though it
-    /// records another node's tail above them.
+    /// records another node's tail reaching this node's last entry.
     Behind,
     /// A version past the installed one, which the takeover began from, covers the rows.
     PastCovering,

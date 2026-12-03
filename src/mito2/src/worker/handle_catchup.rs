@@ -702,9 +702,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
     /// Reopens the region for its takeover if its installed manifest is behind `version`, the
     /// version the takeover began from, or its memtable has rows (see [Self::reopen_region]);
-    /// fails if it is past it, or if the reopened region does not hold that version either. A
-    /// reopened region without rows is registered before that version check, which then ends its
-    /// catchup.
+    /// fails if it is past it, or if the reopened region does not hold that version either. If the
+    /// old region had no rows and the reopened version differs, the reopened region stays
+    /// registered and its catchup ends with RegionBusy.
     async fn reopen_region_for_takeover(
         &mut self,
         region: Arc<MitoRegion>,
