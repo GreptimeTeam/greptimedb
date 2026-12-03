@@ -1036,6 +1036,7 @@ mod tests {
                 ArtifactObject {
                     path,
                     file_size: 16,
+                    tail_size: None,
                 },
             ));
         }
