@@ -189,15 +189,21 @@ impl OutputMetrics {
 
     /// Returns the terminal sequence bound of each scanned region.
     ///
-    /// A holder's bound is the least `seq_h` of its pieces: every piece it delivered is bounded
-    /// by the least advanced of them, and a region that read its own numbers reports one
-    /// whole-domain piece, which is exactly that bound.
+    /// A holder's bound is the one its own entry states — `creator == scanned_region`, whatever
+    /// `partition_expr` the holder is held in — never a piece of another creator: a foreign
+    /// `seq_h` is in the numbering of the region that allocated it, and folding it in would drag
+    /// the holder's bound down. Two own entries state delivery of the same numbering up to each
+    /// bound, so the greater is what the holder is known to have read. Foreign pieces stay
+    /// readable through [`Self::piece_watermarks`].
     pub fn holder_watermark_map(&self) -> Option<std::collections::HashMap<u64, u64>> {
         let mut watermarks = std::collections::HashMap::new();
         for piece in self.get()?.piece_watermarks {
+            if piece.creator != piece.scanned_region {
+                continue;
+            }
             watermarks
                 .entry(piece.scanned_region)
-                .and_modify(|seq_h: &mut u64| *seq_h = (*seq_h).min(piece.seq_h))
+                .and_modify(|seq_h: &mut u64| *seq_h = (*seq_h).max(piece.seq_h))
                 .or_insert(piece.seq_h);
         }
         Some(watermarks)
@@ -1715,23 +1721,24 @@ mod tests {
         );
     }
 
-    /// A holder that delivered two pieces is bounded by the least advanced one, and its pieces
-    /// stay readable one by one for a consumer that has to tell creators apart.
+    /// A foreign piece's `seq_h` counts in the numbering of the region that allocated its rows,
+    /// so it never moves the holder's bound; the pieces still stay readable one by one for a
+    /// consumer that has to tell creators apart.
     #[test]
-    fn test_output_metrics_bounds_a_holder_by_its_least_delivered_piece() {
+    fn test_output_metrics_keeps_a_foreign_piece_out_of_the_holder_bound() {
         let metrics = OutputMetrics::default();
         let pieces = vec![
             PieceWatermark {
                 scanned_region: 1,
                 creator: 0,
                 partition_expr: None,
-                seq_h: 9,
+                seq_h: 3,
             },
             PieceWatermark {
                 scanned_region: 1,
                 creator: 1,
                 partition_expr: None,
-                seq_h: 4,
+                seq_h: 20,
             },
         ];
         metrics.update(Some(RecordBatchMetrics {
@@ -1745,9 +1752,60 @@ mod tests {
         );
         assert_eq!(
             metrics.holder_watermark_map(),
-            Some(std::collections::HashMap::from([(1_u64, 4_u64)]))
+            Some(std::collections::HashMap::from([(1_u64, 20_u64)])),
+            "the foreign piece at 3 does not drag the holder's own bound down"
         );
         assert_eq!(metrics.piece_watermarks(), Some(pieces));
+    }
+
+    /// A holder's own entry is told apart by its creator alone: the holder reads the same numbers
+    /// whatever domain it is held in, so its entry counts with or without a partition expression.
+    #[test]
+    fn test_output_metrics_reads_a_holders_own_entry_in_any_domain() {
+        let metrics = OutputMetrics::default();
+        metrics.update(Some(RecordBatchMetrics {
+            piece_watermarks: vec![PieceWatermark {
+                scanned_region: 1,
+                creator: 1,
+                partition_expr: Some("piece".to_string()),
+                seq_h: 20,
+            }],
+            ..Default::default()
+        }));
+
+        assert_eq!(
+            metrics.holder_watermark_map(),
+            Some(std::collections::HashMap::from([(1_u64, 20_u64)]))
+        );
+    }
+
+    /// Two own entries of one holder state delivery of the same numbering up to each bound, so
+    /// the greater is what the holder is known to have read.
+    #[test]
+    fn test_output_metrics_takes_the_greater_of_a_holders_own_entries() {
+        let metrics = OutputMetrics::default();
+        metrics.update(Some(RecordBatchMetrics {
+            piece_watermarks: vec![
+                PieceWatermark {
+                    scanned_region: 1,
+                    creator: 1,
+                    partition_expr: None,
+                    seq_h: 7,
+                },
+                PieceWatermark {
+                    scanned_region: 1,
+                    creator: 1,
+                    partition_expr: None,
+                    seq_h: 20,
+                },
+            ],
+            ..Default::default()
+        }));
+
+        assert_eq!(
+            metrics.holder_watermark_map(),
+            Some(std::collections::HashMap::from([(1_u64, 20_u64)]))
+        );
     }
 
     #[test]

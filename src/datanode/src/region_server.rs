@@ -1108,11 +1108,16 @@ impl RegionWatermarkStream {
         }
     }
 
-    /// Keeps the pieces the scan itself reported, and falls back to the whole domain of this
-    /// region when it reported none: this region read its own numbers up to the sequence it
-    /// opened at, which is what a read without per-piece delivery states.
+    /// Keeps the pieces the scan itself reported, and adds this region's whole domain when the
+    /// scan stated no bound for it: a region read its own numbers up to the sequence it opened
+    /// at, which is what a read without per-piece delivery states. A scan that delivered nothing
+    /// still has that bound to advance to.
     fn merged_metrics(&self, mut metrics: RecordBatchMetrics) -> RecordBatchMetrics {
-        if metrics.piece_watermarks.is_empty() {
+        let states_own_bound = metrics
+            .piece_watermarks
+            .iter()
+            .any(|piece| piece.creator == self.region_id);
+        if !states_own_bound {
             metrics.piece_watermarks.push(PieceWatermark {
                 scanned_region: self.region_id,
                 creator: self.region_id,
@@ -2687,8 +2692,10 @@ mod tests {
         );
     }
 
+    /// The scan's pieces do not stand in for the holder's own bound: a scan that names only other
+    /// creators still has a bound of its own, and the region states it.
     #[test]
-    fn test_region_watermark_stream_keeps_the_pieces_the_scan_reported() {
+    fn test_region_watermark_stream_keeps_the_pieces_and_adds_the_own_bound() {
         let schema = Arc::new(Schema::new(vec![ColumnSchema::new(
             "v",
             ConcreteDataType::int32_datatype(),
@@ -2714,8 +2721,51 @@ mod tests {
         });
 
         assert_eq!(
+            merged.piece_watermarks,
+            vec![
+                reported[0].clone(),
+                PieceWatermark {
+                    scanned_region: region_id.as_u64(),
+                    creator: region_id.as_u64(),
+                    partition_expr: None,
+                    seq_h: 99,
+                },
+            ],
+            "a piece of another creator does not state the holder's own bound"
+        );
+    }
+
+    /// A scan that states its own bound keeps it, in whatever domain the region is held: the
+    /// region must not replace a delivered bound with the snapshot it opened at.
+    #[test]
+    fn test_region_watermark_stream_keeps_a_reported_own_bound() {
+        let schema = Arc::new(Schema::new(vec![ColumnSchema::new(
+            "v",
+            ConcreteDataType::int32_datatype(),
+            false,
+        )]));
+        let values: VectorRef = Arc::new(Int32Vector::from_slice([1]));
+        let batch = RecordBatch::new(schema.clone(), vec![values]).unwrap();
+        let stream = RecordBatches::try_new(schema, vec![batch])
+            .unwrap()
+            .as_stream();
+
+        let region_id = RegionId::new(42, 7);
+        let wrapped = RegionWatermarkStream::new(stream, region_id, 99);
+        let reported = vec![PieceWatermark {
+            scanned_region: region_id.as_u64(),
+            creator: region_id.as_u64(),
+            partition_expr: Some("piece".to_string()),
+            seq_h: 12,
+        }];
+        let merged = wrapped.merged_metrics(RecordBatchMetrics {
+            piece_watermarks: reported.clone(),
+            ..Default::default()
+        });
+
+        assert_eq!(
             merged.piece_watermarks, reported,
-            "a scan that named its pieces is not replaced by the region's whole domain"
+            "the scan stated its own bound, so the region does not add one"
         );
     }
 

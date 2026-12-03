@@ -1655,7 +1655,9 @@ pub fn build_flat_file_range_scan_stream(
             while let Some(batch) = next_aligned_file_batch(
                 &range, &mut reader, file_sequence_range, file_sequence_trusted,
             ).await? {
-                stream_ctx.input.record_delivered_piece(range.file_handle(), &batch);
+                stream_ctx
+                    .input
+                    .record_delivered_piece(range.file_handle(), &batch)?;
                 yield batch;
             }
 

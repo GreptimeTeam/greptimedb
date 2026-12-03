@@ -802,12 +802,13 @@ impl ScanRegion {
         };
         let mut input = input.build();
         input.row_preserving_request = request_preserves_rows(&self.request);
-        // A read that keeps no per-row sequence states one bound for its whole domain rather than
-        // a delivery per piece: every row it read is bounded by the sequence it opened at.
-        if !self.request.read_row_sequence
-            && let Some(terminal) = self.request.memtable_max_sequence
-        {
-            input.piece_watermarks.name_whole_domain(terminal);
+        // The sequence the read closed at bounds its whole domain, whether the rows carry their
+        // own numbers or not: a read that delivers nothing still advanced to it.
+        if let Some(terminal) = self.request.memtable_max_sequence {
+            let partition_expr = input.holder_partition_identity()?;
+            input
+                .piece_watermarks
+                .name_whole_domain(terminal, partition_expr);
         }
         if self.experimental_metadata_aggr
             && self.request.metadata_aggr_hint
@@ -1225,8 +1226,8 @@ pub struct ScanInput {
     /// Counters that should receive query-load metrics.
     pub(crate) query_stat_counters: Option<RegionQueryStatCounters>,
     /// What this scan delivered, piece by piece: the region that ran it collects the greatest
-    /// sequence it handed out of each `(creator, expression)` piece, and a read that keeps the
-    /// region's own numbers collects one terminal bound for its whole domain instead.
+    /// sequence it handed out of each `(creator, expression)` piece, plus the terminal sequence it
+    /// bound for its own whole domain.
     ///
     /// It is registered as one of the scan's plan metrics ([`Self::register_piece_watermarks`]),
     /// so a consumer reads it once the scan ran without the report entering any figure.
@@ -2212,24 +2213,43 @@ impl ScanInput {
     }
 
     /// Records that `batch`, read from `file`, was delivered: the sequences it carries belong to
-    /// the region that allocated the file's rows and to the expression that region created the
-    /// file under.
-    pub(crate) fn record_delivered_piece(&self, file: &FileHandle, batch: &RecordBatch) {
+    /// the region that allocated the file's rows, and they were delivered under this region's own
+    /// partition expression — the domain the file is held in now, not the one it was written
+    /// under before a split moved it.
+    pub(crate) fn record_delivered_piece(
+        &self,
+        file: &FileHandle,
+        batch: &RecordBatch,
+    ) -> Result<()> {
         if !self.read_row_sequence {
-            return;
+            return Ok(());
         }
         let Some(seq) = delivered_sequence(batch) else {
-            return;
+            return Ok(());
         };
-        let meta = file.meta_ref();
+        let partition_expr = self.holder_partition_identity()?;
         self.piece_watermarks.record(
-            meta.region_id.as_u64(),
-            meta.partition_expr
-                .as_ref()
-                .and_then(|expr| expr.as_json_str().ok())
-                .as_deref(),
+            file.meta_ref().region_id.as_u64(),
+            partition_expr.as_deref(),
             seq,
         );
+        Ok(())
+    }
+
+    /// This region's partition expression, in the identity form the report and the cursor shards
+    /// name it: the domain the region is held in, `None` for a whole domain.
+    ///
+    /// An expression this build cannot write back is an error rather than an absent domain: a
+    /// delivered piece must never be reported as if the holder were not partitioned.
+    fn holder_partition_identity(&self) -> Result<Option<String>> {
+        self.region_partition_expr
+            .as_ref()
+            .map(|expr| {
+                expr.as_json_str().context(InvalidPartitionExprSnafu {
+                    expr: expr.to_string(),
+                })
+            })
+            .transpose()
     }
 
     /// Whether `file` was created by another region, i.e. its rows carry a number this region

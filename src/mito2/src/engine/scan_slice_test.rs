@@ -108,6 +108,26 @@ pub(crate) async fn create_region(
     schema
 }
 
+/// Creates the same region, held in `domain` as its partition expression.
+pub(crate) async fn create_region_in_domain(
+    engine: &MitoEngine,
+    region: RegionId,
+    domain: &PartitionExpr,
+) -> Vec<ColumnSchema> {
+    let request = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .insert_option("preserve_row_sequence", "true")
+        .insert_option("sst_format", "primary_key")
+        .partition_expr_json(Some(domain.as_json_str().unwrap()))
+        .build();
+    let schema = test_util::rows_schema(&request);
+    engine
+        .handle_request(region, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    schema
+}
+
 /// Writes five rows of the series `1` (the piece `[0, 5)`) and one row of the series `6` (the
 /// piece `[5, 9)`), so the numbers 1..5 belong to the left piece and 6 to the right one.
 pub(crate) async fn put_two_pieces(engine: &MitoEngine, region: RegionId, schema: &[ColumnSchema]) {
@@ -529,6 +549,73 @@ async fn test_piece_scan_reports_an_adopted_file_in_its_creators_clock() {
         report,
         "an adopted file reports the greatest sequence its creator allocated, and the holder's own \
          file its own"
+    );
+}
+
+/// A file a split moved is held in the domain its holder is kept in now, so every entry of the
+/// report names that holder expression — not the one the file was written under before the move.
+#[tokio::test]
+async fn test_piece_scan_reports_the_holder_domain_not_the_files() {
+    let mut env = TestEnv::with_prefix("test_piece_scan_holder_domain").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region = RegionId::new(1, 1);
+    let creator = RegionId::new(1, 0);
+    let holder_domain = piece("0", "9");
+
+    // Two rows this region allocated, held under `[0, 9)`.
+    let schema = create_region_in_domain(&engine, region, &holder_domain).await;
+    test_util::put_rows(
+        &engine,
+        region,
+        Rows {
+            schema: schema.clone(),
+            rows: test_util::build_rows_for_key("1", 0, 2, 0),
+        },
+    )
+    .await;
+    test_util::flush_region(&engine, region, None).await;
+
+    // Nine rows the creator allocated and wrote under `[0, 5)`, left where it wrote them.
+    create_region_in_domain(&engine, creator, &piece("0", "5")).await;
+    test_util::put_rows(
+        &engine,
+        creator,
+        Rows {
+            schema,
+            rows: test_util::build_rows_for_key("1", 0, 9, 0),
+        },
+    )
+    .await;
+    test_util::flush_region(&engine, creator, None).await;
+    adopt_file(&engine, region, only_file(&engine, creator));
+
+    // The creator consumed up to 5, so 6..=9 is what its file delivered.
+    let report = scan_piece_watermarks(
+        &engine,
+        region,
+        piece_scan(creator, vec![CursorShard::whole_domain(5)], 0, 20),
+    )
+    .await;
+
+    let holder_domain = holder_domain.as_json_str().unwrap();
+    assert_eq!(
+        vec![
+            PieceWatermark {
+                scanned_region: region.as_u64(),
+                creator: creator.as_u64(),
+                partition_expr: Some(holder_domain.clone()),
+                seq_h: 9,
+            },
+            PieceWatermark {
+                scanned_region: region.as_u64(),
+                creator: region.as_u64(),
+                partition_expr: Some(holder_domain),
+                seq_h: 2,
+            },
+        ],
+        report,
+        "an adopted file reports its creator's numbers under the holder's domain, not the domain \
+         its creator wrote it in"
     );
 }
 

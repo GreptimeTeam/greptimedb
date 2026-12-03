@@ -28,7 +28,7 @@ use common_error::mock::MockError;
 use common_error::status_code::StatusCode;
 use common_query::Output;
 use common_recordbatch::RecordBatch;
-use common_recordbatch::adapter::{RecordBatchMetrics, PieceWatermark};
+use common_recordbatch::adapter::{PieceWatermark, RecordBatchMetrics};
 use common_time::{TimeToLive, Timestamp};
 use datatypes::data_type::ConcreteDataType as CDT;
 use datatypes::schema::{ColumnSchema, Schema};

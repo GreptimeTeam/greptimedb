@@ -715,8 +715,12 @@ pub struct RecordBatchMetrics {
 /// `scanned_region` is the holder that ran the scan; `creator` is the region that
 /// allocated the delivered rows' sequences; `seq_h` is the greatest sequence **delivered**
 /// in the creator's own clock (0 when the piece delivered nothing but was named);
-/// `partition_expr` is the creator-side expression the delivered rows belong to, `None`
-/// for the creator's whole domain.
+/// `partition_expr` is the holder's own partition expression — the domain the rows were held
+/// in at scan time, `None` for the holder's whole domain.
+///
+/// A holder that delivered no own row states its own whole domain with the terminal sequence
+/// it closed at, which is what a round that saw nothing new advances to. That entry is the
+/// only one of its key: a scan that delivered own rows states what it delivered instead.
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct PieceWatermark {
     pub scanned_region: u64,
@@ -744,11 +748,12 @@ pub struct PieceWatermarkAccumulator {
 
 #[derive(Debug, Default)]
 struct PieceWatermarkState {
-    /// The terminal sequence a scan that does not read rows' physical sequences states for its
-    /// own whole domain, when it bound one.
-    whole_domain_seq: Option<u64>,
+    /// The terminal sequence the scan bound for its own whole domain and the expression that
+    /// domain is held in, when it bound one. It is reported only when the scan delivered no row
+    /// of its own.
+    whole_domain: Option<(u64, Option<String>)>,
     /// The greatest delivered sequence of each piece, keyed by the region that allocated it and
-    /// the expression the delivered rows belong to.
+    /// the holder-side expression the delivered rows were held in.
     pieces: BTreeMap<(u64, Option<String>), u64>,
 }
 
@@ -761,19 +766,22 @@ impl PieceWatermarkAccumulator {
         }
     }
 
-    /// Names this scan's whole domain as delivered up to `seq`: a read that keeps the region's own
-    /// numbers states one bound for every row it read instead of a piece at a time.
-    pub fn name_whole_domain(&self, seq: u64) {
-        self.lock().whole_domain_seq = Some(seq);
+    /// States the terminal sequence this scan bound for its own whole domain, held in
+    /// `partition_expr`.
+    ///
+    /// The bound is the holder's own entry only when the scan delivers no row of its own: a scan
+    /// that delivered rows of itself reports what it delivered instead.
+    pub fn name_whole_domain(&self, seq: u64, partition_expr: Option<String>) {
+        self.lock().whole_domain = Some((seq, partition_expr));
     }
 
     /// The terminal sequence this scan stated for its whole domain, if it did.
     pub fn whole_domain_sequence(&self) -> Option<u64> {
-        self.lock().whole_domain_seq
+        self.lock().whole_domain.as_ref().map(|(seq_h, _)| *seq_h)
     }
 
-    /// Records that a reader of `creator`'s `partition_expr` piece delivered rows numbered up to
-    /// `seq`.
+    /// Records that a reader of `creator`'s rows delivered a batch numbered up to `seq`, held in
+    /// the holder-side expression `partition_expr`.
     pub fn record(&self, creator: u64, partition_expr: Option<&str>, seq: u64) {
         let mut state = self.lock();
         let delivered = state
@@ -783,32 +791,40 @@ impl PieceWatermarkAccumulator {
         *delivered = (*delivered).max(seq);
     }
 
-    /// The report this scan states, in creator order.
+    /// The report this scan states: every piece it delivered, in creator order, and — only when
+    /// it delivered nothing of its own — the bound it closed at.
+    ///
+    /// The holder's own whole domain has one entry: what it delivered, or, when it delivered no
+    /// own row, the terminal sequence it advanced to. The two never share a key in one report.
     pub fn report(&self) -> Vec<PieceWatermark> {
         let state = self.lock();
-        if state.pieces.is_empty() {
-            return state
-                .whole_domain_seq
-                .map(|seq_h| {
-                    vec![PieceWatermark {
-                        scanned_region: self.scanned_region,
-                        creator: self.scanned_region,
-                        partition_expr: None,
-                        seq_h,
-                    }]
-                })
-                .unwrap_or_default();
-        }
-        state
+        let mut report = Vec::with_capacity(state.pieces.len() + 1);
+        report.extend(
+            state
+                .pieces
+                .iter()
+                .map(|((creator, partition_expr), seq_h)| PieceWatermark {
+                    scanned_region: self.scanned_region,
+                    creator: *creator,
+                    partition_expr: partition_expr.clone(),
+                    seq_h: *seq_h,
+                }),
+        );
+        let delivered_own = state
             .pieces
-            .iter()
-            .map(|((creator, partition_expr), seq_h)| PieceWatermark {
+            .keys()
+            .any(|(creator, _)| *creator == self.scanned_region);
+        if let Some((seq_h, partition_expr)) = &state.whole_domain
+            && !delivered_own
+        {
+            report.push(PieceWatermark {
                 scanned_region: self.scanned_region,
-                creator: *creator,
+                creator: self.scanned_region,
                 partition_expr: partition_expr.clone(),
                 seq_h: *seq_h,
-            })
-            .collect()
+            });
+        }
+        report
     }
 
     /// Registers this scan's report as one of `metrics_set`'s metrics.
@@ -847,13 +863,15 @@ impl CustomMetricValue for PieceWatermarkAccumulator {
             return;
         }
         // Read the other side first so the two sides are never locked at once.
-        let (whole_domain_seq, pieces) = {
+        let (whole_domain, pieces) = {
             let other = other.lock();
-            (other.whole_domain_seq, other.pieces.clone())
+            (other.whole_domain.clone(), other.pieces.clone())
         };
         let mut state = self.lock();
-        state.whole_domain_seq = match (state.whole_domain_seq, whole_domain_seq) {
-            (Some(existing), Some(other)) => Some(existing.max(other)),
+        state.whole_domain = match (state.whole_domain.take(), whole_domain) {
+            (Some((seq_h, partition_expr)), Some((other_seq_h, other_expr))) => {
+                Some((seq_h.max(other_seq_h), partition_expr.or(other_expr)))
+            }
             (existing, other) => existing.or(other),
         };
         for (piece, seq) in pieces {
@@ -2208,7 +2226,7 @@ mod test {
 
         // A scan that kept no per-row sequence states one bound for its whole domain.
         let whole_domain = Arc::new(PieceWatermarkAccumulator::new(3));
-        whole_domain.name_whole_domain(12);
+        whole_domain.name_whole_domain(12, None);
         let whole_domain_plan = TestMetricsExec::new(Schema::new(vec![]).arrow_schema().clone());
         whole_domain.register(&whole_domain_plan.metrics);
         assert_eq!(
@@ -2219,6 +2237,45 @@ mod test {
                 partition_expr: None,
                 seq_h: 12,
             }]
+        );
+    }
+
+    /// The bound a scan closed at is the holder's own entry only when it delivered no own row: a
+    /// scan that delivered rows of its own reports what it delivered instead of the bound.
+    #[test]
+    fn a_piece_watermark_metric_states_the_bound_only_without_an_own_delivery() {
+        let plan = TestMetricsExec::new(
+            Schema::new(vec![ColumnSchema::new(
+                "a",
+                ConcreteDataType::int32_datatype(),
+                false,
+            )])
+            .arrow_schema()
+            .clone(),
+        );
+        let pieces = Arc::new(PieceWatermarkAccumulator::new(3));
+        pieces.record(1, None, 7);
+        pieces.name_whole_domain(20, Some("piece".to_string()));
+        pieces.register(&plan.metrics);
+
+        assert_eq!(
+            collect_full_metrics(&plan, false, None).piece_watermarks,
+            vec![
+                PieceWatermark {
+                    scanned_region: 3,
+                    creator: 1,
+                    partition_expr: None,
+                    seq_h: 7,
+                },
+                PieceWatermark {
+                    scanned_region: 3,
+                    creator: 3,
+                    partition_expr: Some("piece".to_string()),
+                    seq_h: 20,
+                },
+            ],
+            "a scan that delivered nothing of its own still states its bound, in the domain it is \
+             held in"
         );
     }
 
