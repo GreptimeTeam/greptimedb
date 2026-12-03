@@ -20,11 +20,11 @@ use crate::write_queue::lock;
 /// Estimated fixed overhead charged for the record and its queue bookkeeping.
 const PER_RECORD_OVERHEAD: u64 = 256;
 
-/// Estimated fixed overhead charged for the completion state that can outlive
-/// a settled record: the `Arc<CompletionEntry>` allocation, which holds the
-/// completion charge, and the shared `Arc<ChargeGuard>` record slot, each with
-/// its `Arc` header. The record-slot allocation is charged here because the
-/// per-record charge is released at settlement. A test pins the layout.
+/// Estimated fixed overhead charged for completion state that can outlive a
+/// settled record. It covers the `Arc<CompletionEntry>` allocation and the
+/// shared `Arc<ChargeGuard>` record-slot allocation, including both `Arc`
+/// headers. A caller-held completion handle keeps both allocations alive
+/// after settlement releases the payload charge. A test pins the layout.
 const PER_COMPLETION_OVERHEAD: u64 = 144;
 
 /// Why a candidate record was not admitted.
@@ -250,9 +250,8 @@ impl std::error::Error for RejectReason {}
 mod tests {
     use std::mem::size_of;
 
+    use super::*;
     use crate::write_queue::completion::CompletionEntry;
-
-    use super::{ChargeGuard, PER_COMPLETION_OVERHEAD};
 
     #[test]
     fn test_completion_overhead_covers_completion_only_allocations() {
