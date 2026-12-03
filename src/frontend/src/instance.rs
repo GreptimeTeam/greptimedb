@@ -1147,6 +1147,10 @@ impl Instance {
                 Statement::ShowProcesslist(show) => {
                     query::sql::show_processlist_dataframe(show, engine, catalog_manager, ctx).await
                 }
+                #[cfg(feature = "enterprise")]
+                Statement::ShowTriggers(show) => {
+                    query::sql::show_triggers_dataframe(show, engine, catalog_manager, ctx).await
+                }
                 _ => return None,
             };
             Some(dataframe)
