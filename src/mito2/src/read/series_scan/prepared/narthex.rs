@@ -477,3 +477,107 @@ impl SamplesFormatReader for NarthexMemtableReader {
         }))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use api::v1::value::ValueData;
+    use datatypes::arrow::array::AsArray;
+    use datatypes::arrow::datatypes::UInt64Type;
+    use store_api::region_request::RegionRequest;
+    use store_api::storage::RegionId;
+    use store_api::storage::consts::OP_TYPE_COLUMN_NAME;
+
+    use super::*;
+    use crate::config::MitoConfig;
+    use crate::test_util::sst_util::new_sparse_primary_key;
+    use crate::test_util::{
+        TestEnv, flush_region, sparse_metric_create_request, sparse_metric_put,
+    };
+
+    #[tokio::test]
+    async fn narthex_prepared_raw_reader_applies_admission_sequence_to_both_output_forms() {
+        let mut env = TestEnv::new().await;
+        let engine = env.create_engine(MitoConfig::default()).await;
+        let region_id = RegionId::new(10835, 0);
+        let mut create = sparse_metric_create_request("narthex");
+        create
+            .options
+            .insert("memtable.bulk.encode_row_threshold".into(), "1000".into());
+        create.options.insert(
+            "memtable.bulk.encode_bytes_threshold".into(),
+            "1000000".into(),
+        );
+        engine
+            .handle_request(region_id, RegionRequest::Create(create))
+            .await
+            .unwrap();
+        let region = engine.get_region(region_id).unwrap();
+        let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
+        let RegionRequest::Put(mut put) = sparse_metric_put(key, 0, Some(-0.0)) else {
+            unreachable!();
+        };
+        let template = put.rows.rows.pop().unwrap();
+        put.rows.rows.extend((0..32).map(|millis| {
+            let mut row = template.clone();
+            row.values[1].value_data = Some(ValueData::TimestampMillisecondValue(millis));
+            row
+        }));
+        engine
+            .handle_request(region_id, RegionRequest::Put(put))
+            .await
+            .unwrap();
+        flush_region(&engine, region_id, None).await;
+
+        let version = region.version();
+        let file = version.ssts.levels()[0].files().next().unwrap().clone();
+        let reader = SamplesReader::open(
+            region.access_layer.object_store().clone(),
+            file,
+            &region.access_layer.build_region_dir(region_id),
+        )
+        .await
+        .unwrap();
+        let reader = NarthexSamplesReader {
+            reader,
+            sequence: Some(200),
+        };
+        let request = SamplesReadRequest {
+            projection: vec![
+                "ts".to_string(),
+                SEQUENCE_COLUMN_NAME.to_string(),
+                OP_TYPE_COLUMN_NAME.to_string(),
+                "field_0".to_string(),
+            ],
+            start: Some(3),
+            end: Some(28),
+            ..Default::default()
+        };
+
+        let mut scalar = reader.read_for_merge(request.clone(), true).unwrap();
+        let Some(MergeSamples::ScalarPut { block, .. }) = scalar.try_next().await.unwrap() else {
+            panic!("expected a scalar Put block from the dense SST");
+        };
+        assert_eq!(block.sequence, 200);
+        assert_eq!(block.time.as_ref(), &(3..28).collect::<Vec<_>>());
+        assert!(
+            block
+                .values
+                .iter()
+                .all(|value| value.to_bits() == (-0.0_f64).to_bits())
+        );
+        assert!(scalar.try_next().await.unwrap().is_none());
+
+        let mut generic = reader.read(request).unwrap();
+        let batch = generic.try_next().await.unwrap().unwrap();
+        assert_eq!(
+            batch
+                .column(1)
+                .as_primitive::<UInt64Type>()
+                .values()
+                .as_ref(),
+            &[200; 25]
+        );
+        assert!(generic.try_next().await.unwrap().is_none());
+        engine.stop().await.unwrap();
+    }
+}
