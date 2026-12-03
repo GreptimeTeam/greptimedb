@@ -14,7 +14,6 @@
 
 //! Lazy, selective sample reads with independent traversal and pinned lifetimes.
 
-use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
@@ -1467,13 +1466,13 @@ fn release_read_ahead(prefetched: &mut PrefetchedBlocks, buffers: &mut HashMap<u
 struct PrefetchedBlocks {
     end: usize,
     buffers: Vec<(u64, bytes::Bytes)>,
-    next: Cell<usize>,
+    next: usize,
     _reservation: Option<MemoryReservation>,
 }
 
 impl PrefetchedBlocks {
-    fn get(&self, offset: u64) -> Option<&bytes::Bytes> {
-        let next = self.next.get();
+    fn get(&mut self, offset: u64) -> Option<&bytes::Bytes> {
+        let next = self.next;
         let index = if self
             .buffers
             .get(next)
@@ -1485,7 +1484,7 @@ impl PrefetchedBlocks {
                 .binary_search_by_key(&offset, |entry| entry.0)
                 .ok()?
         };
-        self.next.set(index + 1);
+        self.next = index + 1;
         Some(&self.buffers[index].1)
     }
 }
@@ -1594,7 +1593,7 @@ async fn prefetch_blocks(
     Ok(PrefetchedBlocks {
         end,
         buffers,
-        next: Cell::new(0),
+        next: 0,
         _reservation: reservation,
     })
 }
