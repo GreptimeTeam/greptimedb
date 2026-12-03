@@ -97,7 +97,9 @@ ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
 WHERE p.p_id < 200
 ORDER BY p.p_val, p.p_id, b.b_val, b.b_id;
 
--- With the opt-in the build side is materialized and broadcast to the probe regions.
+-- With the opt-in the build side is materialized on the frontend and broadcast to the probe
+-- regions. Only an `EXPLAIN ANALYZE` runs the rewritten plan, so only it shows the materialized
+-- build side; a plain `EXPLAIN` of the same query prints the plain distributed plan.
 -- SQLNESS PROTOCOL MYSQL
 SET experimental_dist_join = true;
 
@@ -107,7 +109,9 @@ SET experimental_dist_join = true;
 -- SQLNESS REPLACE (RoundRobinBatch.*) REDACTED
 -- SQLNESS REPLACE (Hash.*) REDACTED
 -- SQLNESS REPLACE (peers.*) REDACTED
-EXPLAIN SELECT p.p_id, p.p_key, p.p_val, b.b_id, b.b_key, b.b_val
+-- SQLNESS REPLACE (SeqScan:.*) SeqScan
+-- SQLNESS REPLACE (metrics=.*) REDACTED
+EXPLAIN ANALYZE VERBOSE SELECT p.p_id, p.p_key, p.p_val, b.b_id, b.b_key, b.b_val
 FROM dist_join_probe p INNER JOIN dist_join_build b
 ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
 WHERE p.p_id < 200

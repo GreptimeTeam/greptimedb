@@ -139,7 +139,9 @@ ORDER BY p.p_val, p.p_id, b.b_val, b.b_id;
 |_|_|
 +-+-+
 
--- With the opt-in the build side is materialized and broadcast to the probe regions.
+-- With the opt-in the build side is materialized on the frontend and broadcast to the probe
+-- regions. Only an `EXPLAIN ANALYZE` runs the rewritten plan, so only it shows the materialized
+-- build side; a plain `EXPLAIN` of the same query prints the plain distributed plan.
 -- SQLNESS PROTOCOL MYSQL
 SET experimental_dist_join = true;
 
@@ -151,38 +153,55 @@ affected_rows: 0
 -- SQLNESS REPLACE (RoundRobinBatch.*) REDACTED
 -- SQLNESS REPLACE (Hash.*) REDACTED
 -- SQLNESS REPLACE (peers.*) REDACTED
-EXPLAIN SELECT p.p_id, p.p_key, p.p_val, b.b_id, b.b_key, b.b_val
+-- SQLNESS REPLACE (SeqScan:.*) SeqScan
+-- SQLNESS REPLACE (metrics=.*) REDACTED
+EXPLAIN ANALYZE VERBOSE SELECT p.p_id, p.p_key, p.p_val, b.b_id, b.b_key, b.b_val
 FROM dist_join_probe p INNER JOIN dist_join_build b
 ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
 WHERE p.p_id < 200
 ORDER BY p.p_val, p.p_id, b.b_val, b.b_id;
 
-+-+-+
-| plan_type_| plan_|
-+-+-+
-| logical_plan_| Sort: p.p_val ASC NULLS LAST, p.p_id ASC NULLS LAST, b.b_val ASC NULLS LAST, b.b_id ASC NULLS LAST_|
-|_|_Inner Join: p.p_key = b.b_key Filter: p.p_val + b.b_val > Int32(105)_|
-|_|_MergeScan [is_placeholder=false, remote_input=[_|
-|_| Projection: p.p_id, p.p_key, p.p_val_|
-|_|_SubqueryAlias: p_|
-|_|_Filter: dist_join_probe.p_key IS NOT NULL AND dist_join_probe.p_id < Int32(200)_|
-|_|_TableScan: dist_join_probe, partial_filters=[dist_join_probe.p_key IS NOT NULL, dist_join_probe.p_id < Int32(200)]_|
-|_| ]]_|
-|_|_MergeScan [is_placeholder=false, remote_input=[_|
-|_| Projection: b.b_id, b.b_key, b.b_val_|
-|_|_SubqueryAlias: b_|
-|_|_Filter: dist_join_build.b_key IS NOT NULL_|
-|_|_TableScan: dist_join_build, partial_filters=[dist_join_build.b_key IS NOT NULL]_|
-|_| ]]_|
-| physical_plan | SortPreservingMergeExec: [p_val@2 ASC NULLS LAST, p_id@0 ASC NULLS LAST, b_val@5 ASC NULLS LAST, b_id@3 ASC NULLS LAST]_|
-|_|_SortExec: expr=[p_val@2 ASC NULLS LAST, p_id@0 ASC NULLS LAST, b_val@5 ASC NULLS LAST, b_id@3 ASC NULLS LAST], preserve_partitioning=[true] |
-|_|_REDACTED
-|_|_RepartitionExec: partitioning=REDACTED
-|_|_MergeScanExec: REDACTED
-|_|_RepartitionExec: partitioning=REDACTED
-|_|_MergeScanExec: REDACTED
-|_|_|
-+-+-+
++-+-+-+
+| stage | node | plan_|
++-+-+-+
+| 0_| 0_|_SortPreservingMergeExec: [p_val@2 ASC NULLS LAST, p_id@0 ASC NULLS LAST, b_val@5 ASC NULLS LAST, b_id@3 ASC NULLS LAST] REDACTED
+|_|_|_SortExec: expr=[p_val@2 ASC NULLS LAST, p_id@0 ASC NULLS LAST, b_val@5 ASC NULLS LAST, b_id@3 ASC NULLS LAST], preserve_partitioning=[true] REDACTED
+|_|_|_ProjectionExec: expr=[p_id@0 as p_id, p_key@1 as p_key, p_val@2 as p_val, b_id@5 as b_id, b_key@6 as b_key, b_val@7 as b_val] REDACTED
+|_|_|_MergeScanExec: REDACTED
+|_|_|_MaterializeExec REDACTED
+|_|_|_MergeScanExec: REDACTED
+|_|_|_|
+| 1_| 0_|_REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_LazyMemoryExec: partitions=1, batch_generators=[VecBatchGenerator] REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_FilterExec: p_key@1 IS NOT NULL REDACTED
+|_|_|_SeqScan
+|_|_|_|
+| 1_| 1_|_REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_LazyMemoryExec: partitions=1, batch_generators=[VecBatchGenerator] REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_FilterExec: p_key@1 IS NOT NULL REDACTED
+|_|_|_SeqScan
+|_|_|_|
+| 1_| 2_|_REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_LazyMemoryExec: partitions=1, batch_generators=[VecBatchGenerator] REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_FilterExec: p_key@1 IS NOT NULL REDACTED
+|_|_|_SeqScan
+|_|_|_|
+| 1_| 0_|_FilterExec: b_key@1 IS NOT NULL REDACTED
+|_|_|_CooperativeExec REDACTED
+|_|_|_SeqScan
+|_|_|_|
+| 1_| 1_|_FilterExec: b_key@1 IS NOT NULL REDACTED
+|_|_|_CooperativeExec REDACTED
+|_|_|_SeqScan
+|_|_|_|
+|_|_| Total rows: 5_|
++-+-+-+
 
 -- The rewritten plan returns the same rows as the plain one.
 -- SQLNESS PROTOCOL MYSQL
