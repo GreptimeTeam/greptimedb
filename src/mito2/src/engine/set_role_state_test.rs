@@ -1641,7 +1641,7 @@ async fn test_abandoned_downgrade_is_dropped_at_pickup(#[case] state: SettableRe
     submit_abandoned(&engine, region_id, state).await;
     // The worker handles the put after the abandoned change.
     let put = submit_request(&engine, region_id, put_request(rows)).await;
-    put.await.unwrap().unwrap();
+    write_result(None, put).await.unwrap();
     // A lease the pickup did not fence out promotes a demoted region.
     let follower = RegionRole::Follower;
     engine.set_region_role(region_id, follower).unwrap();
@@ -1671,12 +1671,12 @@ async fn test_abandoned_downgrade_is_dropped_under_the_manifest_lock(
     assert!(apply_leader_lease(&engine, region_id, Instant::now()));
     drop(read_guard);
     // Taken behind the queued step, once it has left its locked section.
-    drop(manifest.write().await);
+    let lock = tokio::time::timeout(WAIT, manifest.write()).await;
+    drop(lock.expect("the abandoned downgrade kept the manifest lock"));
     assert_eq!(WRITABLE, region.state());
     put_rows(&engine, region_id, rows).await;
 }
 
-/// The step asks whether its caller gave up only while it holds the manifest lock.
 #[tokio::test]
 async fn test_abandoned_downgrade_is_checked_under_the_manifest_lock() {
     let (_env, engine, region, _) = create_leader_region("abandoned-downgrade-checked").await;
