@@ -34,7 +34,8 @@ use crate::read::scan_region::StreamContext;
 use crate::read::series_scan::prepared::{SeriesDiscovery, invalid};
 use crate::series_index::ROW_COUNT_COLUMN;
 use crate::series_index::format::{
-    FormatReader, SamplesBatch, SamplesFormatReader, SamplesReadRequest, SeriesReadRequest,
+    FormatReader, MergeSamples, SamplesBatch, SamplesFormatReader, SamplesReadRequest,
+    SeriesReadRequest,
 };
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::samples::reader::SamplesReader;
@@ -237,20 +238,39 @@ impl SamplesFormatReader for NarthexSamplesReader {
         &self,
         request: SamplesReadRequest,
     ) -> Result<BoxStream<'static, Result<SamplesBatch>>> {
-        let mut stream = self.reader.read(request)?;
-        let sequence = self.sequence;
-        Ok(Box::pin(async_stream::try_stream! {
-            while let Some(mut samples) = stream.try_next().await? {
-                if let Some(sequence) = sequence
-                    && let Ok(index) = samples.schema().index_of(SEQUENCE_COLUMN_NAME)
-                {
-                    let mut columns = samples.columns().to_vec();
-                    columns[index] = Arc::new(UInt64Array::from(vec![sequence; samples.num_rows()]));
-                    *samples.batch_mut() = RecordBatch::try_new(samples.schema(), columns).context(NewRecordBatchSnafu)?;
-                }
-                yield samples;
+        let stream = self.read_for_merge(request, false)?;
+        Ok(Box::pin(stream.and_then(|samples| async move {
+            match samples {
+                MergeSamples::Batch(batch) => Ok(batch),
+                MergeSamples::ScalarPut { .. } => Err(invalid("unexpected scalar samples")),
             }
-        }))
+        })))
+    }
+
+    fn read_for_merge(
+        &self,
+        request: SamplesReadRequest,
+        allow_scalar_put: bool,
+    ) -> Result<BoxStream<'static, Result<MergeSamples>>> {
+        let stream = self.reader.read_for_merge(request, allow_scalar_put)?;
+        let Some(sequence) = self.sequence else {
+            return Ok(stream);
+        };
+        Ok(Box::pin(stream.and_then(move |mut samples| async move {
+            match &mut samples {
+                MergeSamples::Batch(batch) => {
+                    if let Ok(index) = batch.schema().index_of(SEQUENCE_COLUMN_NAME) {
+                        let mut columns = batch.columns().to_vec();
+                        columns[index] =
+                            Arc::new(UInt64Array::from(vec![sequence; batch.num_rows()]));
+                        *batch.batch_mut() = RecordBatch::try_new(batch.schema(), columns)
+                            .context(NewRecordBatchSnafu)?;
+                    }
+                }
+                MergeSamples::ScalarPut { block, .. } => block.sequence = sequence,
+            }
+            Ok(samples)
+        })))
     }
 }
 

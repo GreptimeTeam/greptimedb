@@ -28,6 +28,7 @@ use datatypes::arrow::buffer::ScalarBuffer;
 use datatypes::arrow::compute::{cast, take};
 use datatypes::arrow::datatypes::{DataType, SchemaRef, UInt32Type};
 use datatypes::arrow::record_batch::{RecordBatch, RecordBatchOptions};
+use futures::TryStreamExt;
 use futures::stream::BoxStream;
 use object_store::ObjectStore;
 use snafu::ResultExt;
@@ -392,7 +393,6 @@ impl SamplesFormatReader for SamplesReader {
         &self,
         request: SamplesReadRequest,
     ) -> Result<BoxStream<'static, Result<SamplesBatch>>> {
-        use futures::TryStreamExt;
         Ok(Box::pin(self.read_for_merge(request, false)?.and_then(
             |output| async move {
                 match output {
@@ -1306,10 +1306,15 @@ async fn read_block(
             .iter()
             .find(|field| field_ids.contains(&field.column_id))
         && !field.is_histogram()
-        && let Some(value) = block
-            .columns
-            .iter()
-            .find(|c| c.role == 4 && c.id == field.column_id && c.nulls == 0)
+        && let Some(value) = block.columns.iter().find(|c| {
+            c.role == 4
+                && c.id == field.column_id
+                && c.nulls == 0
+                && matches!(
+                    c.payload.encoding,
+                    FLOAT64_ENCODING | SHUFFLED_FLOAT64_ENCODING
+                )
+        })
     {
         let operation = load_column_chunk(&scratch.buffers, &block.columns[2], decoder)?;
         require(
@@ -1326,8 +1331,7 @@ async fn read_block(
             let time = times
                 .as_ref()
                 .ok_or_else(|| invalid("missing decoded sample time"))?;
-            let value = load_column_chunk(&scratch.buffers, value, decoder)?;
-            let values = codec::decode_nonnull_float(value, block.rows as usize)?;
+            let payload = load_column_chunk(&scratch.buffers, value, decoder)?;
             let start = scratch.selected[0];
             let len = scratch.selected.len();
             let time = ScalarBuffer::from(
@@ -1336,7 +1340,16 @@ async fn read_block(
                     .map(|&t| t as i64)
                     .collect::<Vec<_>>(),
             );
-            let values = ScalarBuffer::from(values).slice(start, len);
+            let rows = block.rows as usize;
+            let values = if value.payload.encoding == SHUFFLED_FLOAT64_ENCODING {
+                ScalarBuffer::from(codec::decode_shuffled_float(
+                    payload,
+                    rows,
+                    start..start + len,
+                )?)
+            } else {
+                ScalarBuffer::from(codec::decode_nonnull_float(payload, rows)?).slice(start, len)
+            };
             metrics.add_elapsed("columnar_decode", decode_started.elapsed());
             return Ok(Some((
                 DecodedBlock::ScalarPut(ScalarPutBlock {

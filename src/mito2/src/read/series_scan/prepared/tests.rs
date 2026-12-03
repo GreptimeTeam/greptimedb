@@ -2558,10 +2558,25 @@ async fn narthex_prepared_raw_closes_each_series_at_its_last_chunk() {
     write(&engine, &region, 7, 1000, Some(1.0)).await;
     write(&engine, &region, 7, 2000, Some(2.0)).await;
     flush_region(&engine, region.region_id, None).await;
-    // One series is written twice, so the merge emits it as more than one chunk: the first part
-    // holds its head, this part holds its tail. The second series lives here entirely.
-    write(&engine, &region, 7, 3000, Some(3.0)).await;
-    write(&engine, &region, 7, 4000, Some(4.0)).await;
+    // Force a chunk boundary even when the raw merge coalesces the two SSTs.
+    let key = new_sparse_primary_key(&["a", "x"], &region.metadata(), 10, 7);
+    let RegionRequest::Put(mut put) = crate::test_util::sparse_metric_put(key, 3000, Some(3.0))
+    else {
+        unreachable!();
+    };
+    let template = put.rows.rows.pop().unwrap();
+    put.rows.rows.extend(
+        (0..crate::sst::parquet::DEFAULT_READ_BATCH_SIZE).map(|index| {
+            let mut row = template.clone();
+            row.values[1].value_data =
+                Some(ValueData::TimestampMillisecondValue(3000 + index as i64));
+            row
+        }),
+    );
+    engine
+        .handle_request(region.region_id, RegionRequest::Put(put))
+        .await
+        .unwrap();
     write_with_tags(&engine, &region, 8, 2500, Some(5.0), &["b", "x"]).await;
     write_with_tags(&engine, &region, 8, 3500, Some(6.0), &["b", "x"]).await;
     flush_region(&engine, region.region_id, None).await;

@@ -2977,7 +2977,7 @@ impl FusedSeriesExec {
             let chunks = match series_execution_plan(input.as_ref()) {
                 Some(plan) => Some(plan.execute_series(partition, Arc::clone(&context))?),
                 None if matches!(kind, FusedInputKind::Raw) => {
-                    super::raw_series_source::typed_scan_chunks(
+                    crate::extension_plan::raw_series_source::typed_scan_chunks(
                         input.as_ref(),
                         partition,
                         &context,

@@ -34,7 +34,7 @@ use datatypes::arrow::array::{
 };
 use datatypes::arrow::buffer::{Buffer, OffsetBuffer};
 use datatypes::arrow::compute::{cast, filter_record_batch, max, min, take_record_batch};
-use datatypes::arrow::datatypes::{Schema, SchemaRef, UInt32Type};
+use datatypes::arrow::datatypes::{DataType, Schema, SchemaRef, TimeUnit, UInt32Type};
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::series::raw::RawSeriesChunk;
 use datatypes::series::{SeriesLabelBatch, SeriesLabels, SeriesOrdering};
@@ -679,8 +679,6 @@ impl ColumnarPreparedSource {
     }
 
     fn direct_raw_output(&self) -> bool {
-        use datatypes::arrow::datatypes::{DataType, TimeUnit};
-
         let input = &self.context.input;
         !matches!(self.labels, RawLabelSource::Explicit)
             && self.sample_partition.is_none()
@@ -927,7 +925,7 @@ impl ColumnarPreparedSource {
                 }));
             }
             if direct_raw {
-                let mut merged = merge_raw_float(sources, context.input.batch_size(), scan_pool.clone());
+                let mut merged = merge_raw_float(sources, context.input.batch_size());
                 while let Some(chunk) = merged.try_next().await? {
                     yield PreparedOutput::Raw(chunk);
                 }
