@@ -4,7 +4,11 @@ USE INFORMATION_SCHEMA;
 Affected Rows: 0
 
 -- The table reports the session's own state, using the column names TiDB
--- documents for `information_schema.session_variables`.
+-- documents for `information_schema.session_variables`. TiDB declares
+-- `variable_name varchar(64) NOT NULL` and `variable_value varchar(1024)`
+-- nullable; GreptimeDB strings carry no length bound and this table always
+-- produces a value, so both columns are unbounded `string` and NOT NULL. The
+-- names match TiDB, the widths and the nullability of `variable_value` do not.
 DESC TABLE SESSION_VARIABLES;
 
 +----------------+--------+-----+------+---------+---------------+
@@ -123,6 +127,36 @@ WHERE VARIABLE_NAME = 'sql_mode';
 +-----------------------------------------------------------------------------------------------------------------------+
 | ONLY_FULL_GROUP_BY STRICT_TRANS_TABLES NO_ZERO_IN_DATE NO_ZERO_DATE ERROR_FOR_DIVISION_BY_ZERO NO_ENGINE_SUBSTITUTION |
 +-----------------------------------------------------------------------------------------------------------------------+
+
+-- `SHOW VARIABLES LIKE 'name'` must agree with the table too, not just `@@`.
+-- Before the shared definitions reached this path it answered with a blank row.
+-- SQLNESS PROTOCOL MYSQL
+SHOW VARIABLES LIKE 'wait_timeout';
+
++---------------+----------+
+| Variable_name | Value    |
++---------------+----------+
+| wait_timeout  | 31536000 |
++---------------+----------+
+
+-- SQLNESS PROTOCOL MYSQL
+SHOW VARIABLES LIKE 'sql_mode';
+
++---------------+-----------------------------------------------------------------------------------------------------------------------+
+| Variable_name | Value                                                                                                                 |
++---------------+-----------------------------------------------------------------------------------------------------------------------+
+| sql_mode      | ONLY_FULL_GROUP_BY STRICT_TRANS_TABLES NO_ZERO_IN_DATE NO_ZERO_DATE ERROR_FOR_DIVISION_BY_ZERO NO_ENGINE_SUBSTITUTION |
++---------------+-----------------------------------------------------------------------------------------------------------------------+
+
+-- A name the shared definitions do not cover keeps the blank compatibility row.
+-- SQLNESS PROTOCOL MYSQL
+SHOW VARIABLES LIKE 'not_a_variable';
+
++---------------+-------+
+| Variable_name | Value |
++---------------+-------+
+|               |       |
++---------------+-------+
 
 -- SQLNESS PROTOCOL MYSQL
 SELECT @@wait_timeout;

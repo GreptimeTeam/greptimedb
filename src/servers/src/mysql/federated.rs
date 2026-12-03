@@ -46,6 +46,16 @@ static SHOW_VARIABLES_LIKE_PATTERN: Lazy<Regex> = Lazy::new(|| {
     ))
     .unwrap()
 });
+// `SHOW VARIABLES LIKE 'name'` for a single variable. `SHOW_VARIABLES_LIKE_PATTERN`
+// above consumes the whole `LIKE ...` clause, so a named lookup has to be
+// recognised first or it degrades to the blank compatibility row.
+static SHOW_VARIABLES_LIKE_NAME_PATTERN: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(&format!(
+        "(?i)^SHOW {VARIABLES_SCOPE}VARIABLES LIKE\\s+['\"]([a-zA-Z0-9_.]+)['\"]\\s*;?\\s*$"
+    ))
+    .unwrap()
+});
+
 static SHOW_WARNINGS_PATTERN: Lazy<Regex> =
     Lazy::new(|| Regex::new("(?i)^(SHOW WARNINGS)").unwrap());
 
@@ -267,6 +277,20 @@ fn check_show_variables(query: &str) -> Option<Output> {
         ))
     } else if SHOW_LOWER_CASE_PATTERN.is_match(query) {
         Some(show_variables("lower_case_table_names", "0"))
+    } else if let Some(matched) = SHOW_VARIABLES_LIKE_NAME_PATTERN.captures(query) {
+        // A single named variable, resolved from the same definitions
+        // `information_schema.session_variables` reports, so the two agree on
+        // `wait_timeout` and friends. A name this module does not define keeps
+        // the compatibility row it produced before this lookup existed.
+        // `VARIABLES_SCOPE` is itself a capture group, so the name is group 2.
+        let name = matched
+            .get(2)
+            .expect("the name group always matches")
+            .as_str();
+        match session::mysql_variables::value_of(name) {
+            Some(value) => Some(show_variables(name, value)),
+            None => Some(show_variables("", "")),
+        }
     } else if let Some(matched) = SHOW_VARIABLES_LIKE_PATTERN.find(query) {
         let mut remainder = strip_leading_comments(&query[matched.end()..]);
         while let Some(rest) = remainder.strip_prefix(';') {
@@ -665,6 +689,29 @@ mod test {
         test(query, expected);
 
         let query = "show variables";
+        let expected = "\
++---------------+-------+
+| Variable_name | Value |
++---------------+-------+
+|               |       |
++---------------+-------+";
+        test(query, expected);
+
+        // A named lookup resolves from the definitions the table also reports,
+        // so `SHOW VARIABLES LIKE 'wait_timeout'` and
+        // `information_schema.session_variables` agree.
+        let query = "show variables like 'wait_timeout'";
+        let expected = "\
++---------------+----------+
+| Variable_name | Value    |
++---------------+----------+
+| wait_timeout  | 31536000 |
++---------------+----------+";
+        test(query, expected);
+
+        // A name the shared definitions do not cover keeps the blank
+        // compatibility row it answered with before this lookup existed.
+        let query = "show variables like 'not_a_variable'";
         let expected = "\
 +---------------+-------+
 | Variable_name | Value |

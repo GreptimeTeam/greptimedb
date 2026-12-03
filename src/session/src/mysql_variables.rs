@@ -22,8 +22,6 @@
 //! (the dependency runs the other way), and duplicating the table in both would
 //! let the two drift apart.
 
-use common_version;
-
 /// The `sql_mode` GreptimeDB reports.
 ///
 /// GreptimeDB does not implement MySQL's strict-mode semantics; this string
@@ -31,46 +29,93 @@ use common_version;
 /// statements get a plausible, stable answer.
 pub const SQL_MODE: &str = "ONLY_FULL_GROUP_BY STRICT_TRANS_TABLES NO_ZERO_IN_DATE NO_ZERO_DATE ERROR_FOR_DIVISION_BY_ZERO NO_ENGINE_SUBSTITUTION";
 
+/// One variable this module defines.
+///
+/// A single list is what keeps the table and the protocol from drifting: both
+/// [`compatibility_variables`] and [`value_of`] read it, so a variable cannot be
+/// reported by one and not the other.
+struct Definition {
+    /// The name `information_schema.session_variables` reports.
+    canonical: &'static str,
+    /// The value both the table and the protocol report.
+    value: &'static str,
+    /// Extra spellings the protocol accepts for the same variable. The table
+    /// reports one row per variable, so it ignores these.
+    aliases: &'static [&'static str],
+}
+
+const VERSION_COMMENT: &str = common_version::product_name();
+
+const DEFINITIONS: &[Definition] = &[
+    Definition {
+        canonical: "transaction_isolation",
+        value: "REPEATABLE-READ",
+        // `tx_isolation` is the pre-5.7.20 spelling of the same variable.
+        aliases: &[
+            "tx_isolation",
+            "session.tx_isolation",
+            "session.transaction_isolation",
+        ],
+    },
+    Definition {
+        canonical: "transaction_read_only",
+        value: "0",
+        aliases: &["session.transaction_read_only"],
+    },
+    Definition {
+        canonical: "max_allowed_packet",
+        value: "134217728",
+        aliases: &[],
+    },
+    Definition {
+        canonical: "interactive_timeout",
+        value: "31536000",
+        aliases: &[],
+    },
+    Definition {
+        canonical: "wait_timeout",
+        value: "31536000",
+        aliases: &[],
+    },
+    Definition {
+        canonical: "net_write_timeout",
+        value: "31536000",
+        aliases: &[],
+    },
+    Definition {
+        canonical: "sql_mode",
+        value: SQL_MODE,
+        aliases: &["session.sql_mode"],
+    },
+    Definition {
+        canonical: "version_comment",
+        value: VERSION_COMMENT,
+        aliases: &[],
+    },
+];
+
 /// Every variable this module defines, as `(name, value)` pairs in the order
 /// `information_schema.session_variables` reports them.
-///
-/// Only canonical names appear here. The protocol layer additionally accepts
-/// the `session.`-prefixed aliases below; the table reports one row per
-/// variable, so the aliases are resolved there instead of duplicated here.
 pub fn compatibility_variables() -> Vec<(&'static str, &'static str)> {
-    vec![
-        ("transaction_isolation", "REPEATABLE-READ"),
-        ("transaction_read_only", "0"),
-        ("max_allowed_packet", "134217728"),
-        ("interactive_timeout", "31536000"),
-        ("wait_timeout", "31536000"),
-        ("net_write_timeout", "31536000"),
-        ("sql_mode", SQL_MODE),
-        ("version_comment", common_version::product_name()),
-    ]
+    DEFINITIONS
+        .iter()
+        .map(|definition| (definition.canonical, definition.value))
+        .collect()
 }
 
 /// Resolves a MySQL variable name to the value GreptimeDB reports for it.
 ///
-/// Accepts the canonical names from [`compatibility_variables`] plus the
-/// aliases MySQL clients send: the `session.` scope prefix, and the pre-5.7.20
-/// `tx_isolation` spelling of `transaction_isolation`.
+/// Accepts the canonical names plus the aliases MySQL clients send: the
+/// `session.` scope prefix, and the pre-5.7.20 `tx_isolation` spelling of
+/// `transaction_isolation`.
 ///
 /// Returns `None` for names this module does not define, leaving the caller to
 /// decide what an unknown variable means.
 pub fn value_of(name: &str) -> Option<&'static str> {
-    match name {
-        "tx_isolation"
-        | "session.tx_isolation"
-        | "transaction_isolation"
-        | "session.transaction_isolation" => Some("REPEATABLE-READ"),
-        "transaction_read_only" | "session.transaction_read_only" => Some("0"),
-        "max_allowed_packet" => Some("134217728"),
-        "interactive_timeout" | "wait_timeout" | "net_write_timeout" => Some("31536000"),
-        "sql_mode" | "session.sql_mode" => Some(SQL_MODE),
-        "version_comment" => Some(common_version::product_name()),
-        _ => None,
-    }
+    DEFINITIONS
+        .iter()
+        .find(|definition| definition.canonical == name || definition.aliases.contains(&name))
+        .map(|definition| definition.value)
 }
 
 #[cfg(test)]
@@ -97,7 +142,7 @@ mod tests {
     #[test]
     fn test_tx_isolation_alias() {
         // The old spelling is not a `session.` alias of a canonical name, so it
-        // needs its own arm.
+        // needs its own entry.
         assert_eq!(Some("REPEATABLE-READ"), value_of("tx_isolation"));
         assert_eq!(Some("REPEATABLE-READ"), value_of("session.tx_isolation"));
     }
@@ -106,5 +151,21 @@ mod tests {
     fn test_unknown_variable_has_no_value() {
         assert_eq!(None, value_of("some_unsupported_var"));
         assert_eq!(None, value_of(""));
+    }
+
+    /// Guards the single-source-of-truth property: every alias must resolve to
+    /// the same value as the canonical name it is attached to.
+    #[test]
+    fn test_aliases_agree_with_their_canonical_name() {
+        for definition in DEFINITIONS {
+            for alias in definition.aliases {
+                assert_eq!(
+                    Some(definition.value),
+                    value_of(alias),
+                    "{alias} should resolve like {}",
+                    definition.canonical
+                );
+            }
+        }
     }
 }

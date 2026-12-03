@@ -23,12 +23,9 @@
 //! `information_schema.columns` and existence checks keep working without a
 //! query context.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
-use common_catalog::consts::{
-    INFORMATION_SCHEMA_NAME, INFORMATION_SCHEMA_SESSION_VARIABLES_TABLE_ID,
-};
+use common_catalog::consts::INFORMATION_SCHEMA_SESSION_VARIABLES_TABLE_ID;
 use common_error::ext::BoxedError;
 use common_recordbatch::adapter::RecordBatchStreamAdapter;
 use common_recordbatch::{RecordBatch, SendableRecordBatchStream};
@@ -40,15 +37,14 @@ use session::context::QueryContextRef;
 use snafu::ResultExt;
 use store_api::storage::{ScanRequest, TableId};
 use table::TableRef;
-use table::requests::{SEMANTIC_TABLE_SCOPE, TableOptions};
 
 use crate::error::{self, InternalSnafu};
+use crate::system_schema::SystemTable;
 use crate::system_schema::information_schema::information_memory_table::get_schema_columns;
 use crate::system_schema::information_schema::{
-    InformationSchemaTableScope, InformationTable, SESSION_VARIABLES,
+    InformationSchemaTableScope, InformationTable, SESSION_VARIABLES, build_information_table,
 };
 use crate::system_schema::predicate::Predicates;
-use crate::system_schema::{SystemTable, build_system_table};
 
 /// Column names of `information_schema.session_variables`.
 pub const VARIABLE_NAME: &str = "variable_name";
@@ -84,9 +80,11 @@ pub const QUERY_OPTIONS: &[&str] = &[
 
 /// Variables reported by the table.
 ///
-/// Each name mirrors a `@@` lookup that [`QueryContext`](session::context::QueryContext)
-/// already answers, so a client reading the table and a client reading `@@` see
-/// the same value for the same variable.
+/// `max_execution_time` and `time_zone` mirror a `@@` lookup the MySQL protocol
+/// layer already answers (`select_variable` in `servers::mysql::federated`), so
+/// both paths report the same value. `read_preference` and `skip_wal` have no
+/// `@@` arm there — the table is their only SQL-visible surface — so a client
+/// comparing the two for those names will see the protocol's `0` fallback.
 pub const MAX_EXECUTION_TIME: &str = "max_execution_time";
 pub const TIME_ZONE: &str = "time_zone";
 pub const READ_PREFERENCE: &str = "read_preference";
@@ -127,19 +125,7 @@ impl InformationSchemaSessionVariables {
         query_options: Option<QueryOptionValueProviderRef>,
     ) -> TableRef {
         let table = Self::new(query_ctx, query_options);
-        let options = TableOptions {
-            extra_options: HashMap::from([(
-                SEMANTIC_TABLE_SCOPE.to_string(),
-                table.scope().as_str().to_string(),
-            )]),
-            ..Default::default()
-        };
-        build_system_table(
-            catalog_name.to_string(),
-            INFORMATION_SCHEMA_NAME,
-            Arc::new(table),
-            options,
-        )
+        build_information_table(catalog_name, Arc::new(table))
     }
 
     /// Returns `(variable_name, variable_value)` rows for the bound session.

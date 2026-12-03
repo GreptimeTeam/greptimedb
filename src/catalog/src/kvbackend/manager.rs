@@ -84,7 +84,7 @@ pub struct KvBackendCatalogManager {
     /// `information_schema.session_variables`. Set once, after the query engine
     /// is built, for the same `catalog -> query` cycle reason as
     /// `entity_graph_provider`; the table omits those options until then.
-    pub(super) query_option_value_provider: Arc<OnceLock<QueryOptionValueProviderRef>>,
+    pub(crate) query_option_value_provider: Arc<OnceLock<QueryOptionValueProviderRef>>,
     /// Manages partition rules.
     pub(super) partition_manager: PartitionRuleManagerRef,
     /// Manages table metadata.

@@ -3,7 +3,11 @@
 USE INFORMATION_SCHEMA;
 
 -- The table reports the session's own state, using the column names TiDB
--- documents for `information_schema.session_variables`.
+-- documents for `information_schema.session_variables`. TiDB declares
+-- `variable_name varchar(64) NOT NULL` and `variable_value varchar(1024)`
+-- nullable; GreptimeDB strings carry no length bound and this table always
+-- produces a value, so both columns are unbounded `string` and NOT NULL. The
+-- names match TiDB, the widths and the nullability of `variable_value` do not.
 DESC TABLE SESSION_VARIABLES;
 
 -- Defaults before anything is set on the session.
@@ -52,6 +56,18 @@ SELECT @@sql_mode;
 SELECT VARIABLE_VALUE
 FROM INFORMATION_SCHEMA.SESSION_VARIABLES
 WHERE VARIABLE_NAME = 'sql_mode';
+
+-- `SHOW VARIABLES LIKE 'name'` must agree with the table too, not just `@@`.
+-- Before the shared definitions reached this path it answered with a blank row.
+-- SQLNESS PROTOCOL MYSQL
+SHOW VARIABLES LIKE 'wait_timeout';
+
+-- SQLNESS PROTOCOL MYSQL
+SHOW VARIABLES LIKE 'sql_mode';
+
+-- A name the shared definitions do not cover keeps the blank compatibility row.
+-- SQLNESS PROTOCOL MYSQL
+SHOW VARIABLES LIKE 'not_a_variable';
 
 -- SQLNESS PROTOCOL MYSQL
 SELECT @@wait_timeout;

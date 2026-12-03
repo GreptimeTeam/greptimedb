@@ -428,23 +428,33 @@ impl InformationSchemaProvider {
             .into_iter()
             .map(|name| {
                 let table = self.information_table(name).expect(name);
-                let options = TableOptions {
-                    extra_options: HashMap::from([(
-                        SEMANTIC_TABLE_SCOPE.to_string(),
-                        table.scope().as_str().to_string(),
-                    )]),
-                    ..Default::default()
-                };
-                let table = build_system_table(
-                    self.catalog_name.clone(),
-                    INFORMATION_SCHEMA_NAME,
-                    table,
-                    options,
-                );
+                let table = build_information_table(&self.catalog_name, table);
                 (name.to_string(), table)
             })
             .collect();
     }
+}
+
+/// Wraps an information-schema table as a [`TableRef`], carrying its scope as a
+/// table option.
+///
+/// Both the provider's cached tables and the per-resolution tables the system
+/// catalog builds directly (see [`InformationSchemaSessionVariables`]) go
+/// through here, so the scope option cannot drift between them.
+pub(crate) fn build_information_table(catalog_name: &str, table: InformationTableRef) -> TableRef {
+    let options = TableOptions {
+        extra_options: HashMap::from([(
+            SEMANTIC_TABLE_SCOPE.to_string(),
+            table.scope().as_str().to_string(),
+        )]),
+        ..Default::default()
+    };
+    build_system_table(
+        catalog_name.to_string(),
+        INFORMATION_SCHEMA_NAME,
+        table,
+        options,
+    )
 }
 
 /// An information-schema table with an explicit visibility guarantee.
