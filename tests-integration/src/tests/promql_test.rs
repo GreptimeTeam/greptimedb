@@ -21676,8 +21676,9 @@ async fn rollup_cache_answers_the_widened_allowlist_like_the_original_plan() {
             what("the middle miss filled more than the one chunk it read")
         );
 
-        // (iii) A request shifted inside the same chunk phase reuses the middle chunk and reads
-        // only its edges directly.
+        // (iii) A request shifted inside the same chunk phase reuses its whole chunk, and each of
+        // its two partial edges is sliced out of the chunk that holds it: both were filled, so the
+        // shifted request reads nothing at all.
         let hits = cache.hit_count();
         let shifted = || {
             PromRangeQuery::new(
@@ -21703,16 +21704,16 @@ async fn rollup_cache_answers_the_widened_allowlist_like_the_original_plan() {
             what("the shifted request answered another part of the grid")
         );
         assert_eq!(
-            hits + 1,
+            hits + 3,
             cache.hit_count(),
             "{}",
-            what("the shifted request did not reuse the one chunk it covers")
+            what("the shifted request did not serve its chunk and both of its edges")
         );
         assert_eq!(
             3,
             cache.entry_count(),
             "{}",
-            what("the direct edges of the shifted request were stored")
+            what("the edges of the shifted request were stored")
         );
     }
 }
@@ -21891,5 +21892,158 @@ async fn rollup_cache_serves_a_mixed_request_like_the_original_plan() {
         entries,
         cache.entry_count(),
         "a span with no whole chunk fills nothing"
+    );
+
+    // (5) The same coverage slid by one step: its partial head and its partial tail are now each
+    // one step inside a chunk, and both of those chunks are filled on their own first, so the slid
+    // request reads nothing and answers what the original plan answers.
+    let (head_start, head_end) = rollup_cache_span(0, ROLLUP_CACHE_CHUNK_POINTS);
+    let (tail_start, tail_end) =
+        rollup_cache_span(4 * ROLLUP_CACHE_CHUNK_POINTS, 5 * ROLLUP_CACHE_CHUNK_POINTS);
+    for (chunk_start, chunk_end) in [(head_start, head_end), (tail_start, tail_end)] {
+        rollup_cache_rows(
+            &app,
+            &PromRangeQuery::new(
+                query,
+                &chunk_start,
+                &chunk_end,
+                ROLLUP_CACHE_STEP,
+                ROLLUP_CACHE_LOOKBACK,
+            ),
+        )
+        .await;
+    }
+    assert_eq!(
+        5,
+        cache.entry_count(),
+        "the two outer chunks the slid request's edges lie in are filled"
+    );
+
+    let (slid_start, slid_end) =
+        rollup_cache_span(ROLLUP_CACHE_MIXED_START + 1, ROLLUP_CACHE_MIXED_END + 1);
+    let slid = || {
+        PromRangeQuery::new(
+            query,
+            &slid_start,
+            &slid_end,
+            ROLLUP_CACHE_STEP,
+            ROLLUP_CACHE_LOOKBACK,
+        )
+    };
+    let hits = cache.hit_count();
+    let entries = cache.entry_count();
+    let slid_cached = rollup_cache_rows(&app, &slid()).await;
+    let slid_uncached = rollup_cache_rows(&app, &slid().without_cache()).await;
+    assert_eq!(
+        slid_uncached, slid_cached,
+        "the slid request answers what the original plan answers"
+    );
+    assert_eq!(
+        rollup_cache_span_rows(
+            &uncached,
+            ROLLUP_CACHE_MIXED_START + 1,
+            ROLLUP_CACHE_MIXED_END + 1
+        ),
+        slid_cached,
+        "the slid request answered another part of the grid"
+    );
+    assert_eq!(
+        hits + 5,
+        cache.hit_count(),
+        "the slid request served its three whole chunks and both of its edges"
+    );
+    assert_eq!(
+        entries,
+        cache.entry_count(),
+        "a request served entirely from memory fills nothing"
+    );
+}
+
+/// A window slid by one step is served by the chunks around it: the head edge is a slice of the
+/// chunk the aligned window filled, and the only work left is the one point the slide adds past
+/// the last whole chunk, whose own chunk is not resident.
+#[tokio::test(flavor = "multi_thread")]
+async fn rollup_cache_serves_a_sliding_window_from_the_adjacent_chunks() {
+    common_telemetry::init_default_ut_logging();
+    let instance = rollup_cache_standalone("rollup_cache_sliding_window").await;
+    let frontend = instance.fe_instance().clone();
+    let cache = frontend
+        .promql_rollup_cache()
+        .expect("the test instance installs the cache")
+        .clone();
+    execute_all(&frontend, &rollup_cache_setup(), QueryContext::arc()).await;
+    let app = prometheus_http_app(&frontend);
+
+    let query = format!("rate({ROLLUP_CACHE_TABLE}[{ROLLUP_CACHE_RANGE}])");
+    let query = query.as_str();
+    // `A` is aligned to the canonical bounds of the cache: three whole chunks, and no edge.
+    let (a_start, a_end) = rollup_cache_span(0, ROLLUP_CACHE_POINTS);
+    // `B` is `A` slid by one step: nineteen points of the chunk before `A`'s first one, `A`'s two
+    // middle chunks, and the single point past `A`'s last chunk.
+    let (b_start, b_end) = rollup_cache_span(1, ROLLUP_CACHE_POINTS + 1);
+    let a = || {
+        PromRangeQuery::new(
+            query,
+            &a_start,
+            &a_end,
+            ROLLUP_CACHE_STEP,
+            ROLLUP_CACHE_LOOKBACK,
+        )
+    };
+    let b = || {
+        PromRangeQuery::new(
+            query,
+            &b_start,
+            &b_end,
+            ROLLUP_CACHE_STEP,
+            ROLLUP_CACHE_LOOKBACK,
+        )
+    };
+
+    frontend.clear_promql_rollup_cache();
+    let hits = cache.hit_count();
+    let a_rows = rollup_cache_rows(&app, &a()).await;
+    assert_eq!(
+        rollup_cache_rows(&app, &a().without_cache()).await,
+        a_rows,
+        "the aligned request answers what the original plan answers"
+    );
+    assert_eq!(hits, cache.hit_count(), "a cold request serves nothing");
+    assert_eq!(
+        3,
+        cache.entry_count(),
+        "the aligned request fills its three chunks"
+    );
+
+    let hits = cache.hit_count();
+    let entries = cache.entry_count();
+    let b_rows = rollup_cache_rows(&app, &b()).await;
+    assert_eq!(
+        rollup_cache_rows(&app, &b().without_cache()).await,
+        b_rows,
+        "the slid request answers what the original plan answers"
+    );
+    // The nineteen points of the head that chunk zero also holds, its two whole chunks, and the
+    // tail point: three of the four spans are served, and the tail point's chunk is not resident.
+    assert_eq!(
+        hits + 3,
+        cache.hit_count(),
+        "the slid request did not serve its head edge and its two whole chunks"
+    );
+    assert_eq!(
+        entries,
+        cache.entry_count(),
+        "the partial tail the slid request reads is never stored"
+    );
+    assert_eq!(
+        rollup_cache_span_rows(&a_rows, 1, ROLLUP_CACHE_POINTS),
+        rollup_cache_span_rows(&b_rows, 1, ROLLUP_CACHE_POINTS),
+        "the slid request answered the points the aligned one shares with it"
+    );
+    assert!(
+        b_rows
+            .iter()
+            .any(|(_, timestamp, _)| *timestamp == rollup_cache_timestamp(ROLLUP_CACHE_POINTS)),
+        "the slid request answered the point past the aligned window"
     );
 }
