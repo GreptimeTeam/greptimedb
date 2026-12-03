@@ -1615,17 +1615,16 @@ async fn test_remote_manifest_failure_fences_only_ambiguous_writes(
         .unwrap();
     let region = engine.get_region(region_id).unwrap();
     let manifest = &region.manifest_ctx;
-    let edit = || {
-        RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
-            compaction_time_window: Some(Duration::from_secs(3600)),
-            ..Default::default()
-        }))
+    let edit = || RegionEdit {
+        compaction_time_window: Some(Duration::from_secs(3600)),
+        ..Default::default()
     };
+    let action = || RegionMetaActionList::with_action(RegionMetaAction::Edit(edit()));
     let before = manifest.manifest_version().await;
     // A stale precondition is terminal for the remote unit, not for the region.
     // Its error would be classified as ambiguous if it came from the commit.
     let stale = manifest
-        .update_manifest_for_remote_compaction(edit(), |_| {
+        .update_manifest_for_remote_compaction(edit(), |_, _| {
             crate::error::StaleCompactionExecutionSnafu { region_id }.fail()
         })
         .await
@@ -1635,7 +1634,7 @@ async fn test_remote_manifest_failure_fences_only_ambiguous_writes(
 
     armed.store(true, Ordering::SeqCst);
     let error = manifest
-        .update_manifest_for_remote_compaction(edit(), |_| Ok(()))
+        .update_manifest_for_remote_compaction(edit(), |_, _| Ok(()))
         .await
         .unwrap_err();
     let ambiguous = matches!(failure, ManifestWriteFailure::AfterWrite);
@@ -1653,10 +1652,10 @@ async fn test_remote_manifest_failure_fences_only_ambiguous_writes(
     assert_eq!(usize::from(ambiguous), deltas.len());
     if let Some((version, bytes)) = deltas.first() {
         assert_eq!(before + 1, *version);
-        assert_eq!(edit(), RegionMetaActionList::decode(bytes).unwrap());
+        assert_eq!(action(), RegionMetaActionList::decode(bytes).unwrap());
     }
     let sibling = manifest
-        .update_manifest_for_remote_compaction(edit(), |_| Ok(()))
+        .update_manifest_for_remote_compaction(edit(), |_, _| Ok(()))
         .await;
     assert_eq!(ambiguous, sibling.is_err());
     engine.stop().await.unwrap();

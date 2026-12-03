@@ -30,7 +30,7 @@ use crate::engine::region_hook::RegionHookRef;
 use crate::error::{
     CompactionCancelledSnafu, InvalidRequestSnafu, Result, StaleCompactionExecutionSnafu,
 };
-use crate::manifest::action::{RegionEdit, RegionManifest, RegionMetaAction, RegionMetaActionList};
+use crate::manifest::action::{RegionEdit, RegionManifest};
 use crate::schedule::CancellableTaskState;
 use crate::sst::FormatType;
 use crate::sst::file::{FileMeta, Level};
@@ -153,12 +153,17 @@ impl RemotePublication {
 
         // An older executor may not echo newer FileMeta fields. Only its input
         // identities are evidence of completion; the edit uses the DN's snapshot.
-        let mut edit = output.into_region_edit();
-        edit.files_to_remove = self.0.inputs.to_vec();
-        let actions = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
-        let version = ctx
-            .update_manifest_for_remote_compaction(actions, |manifest| {
+        let (edit, version) = ctx
+            .update_manifest_for_remote_compaction(output.into_region_edit(), |manifest, edit| {
                 self.validate_current(region, manifest, &edit.files_to_add)?;
+                // Index builds can republish an input since the pick. Record the
+                // entries this unit actually removes, not the pick-time metadata.
+                edit.files_to_remove = self.current_inputs(manifest).ok_or_else(|| {
+                    StaleCompactionExecutionSnafu {
+                        region_id: region.region_id,
+                    }
+                    .build()
+                })?;
                 if claim_at_write {
                     self.claim(region.region_id)?;
                 }
@@ -166,6 +171,20 @@ impl RemotePublication {
             })
             .await?;
         Ok((edit, version))
+    }
+
+    /// Returns the current manifest entries for this unit's inputs.
+    fn current_inputs(&self, manifest: &RegionManifest) -> Option<Vec<FileMeta>> {
+        self.0
+            .inputs
+            .iter()
+            .map(|input| {
+                manifest
+                    .files
+                    .get(&input.file_id)
+                    .map(|file| file.as_ref().clone())
+            })
+            .collect()
     }
 
     fn validate_result(&self, region: &CompactionRegion, output: &MergeOutput) -> Result<()> {
@@ -240,11 +259,12 @@ impl RemotePublication {
                     .is_none_or(|append| append == options.append_mode)
                 && (manifest.sst_format == FormatType::Narthex)
                     == (options.sst_format == Some(FormatType::Narthex))
-                && self
-                    .0
-                    .inputs
-                    .iter()
-                    .all(|f| manifest.files.get(&f.file_id).map(AsRef::as_ref) == Some(f)),
+                && self.0.inputs.iter().all(|f| {
+                    manifest
+                        .files
+                        .get(&f.file_id)
+                        .is_some_and(|current| same_data_file(f, current))
+                }),
             StaleCompactionExecutionSnafu { region_id }
         );
         // Includes collisions with a selected input or another unit's output. A
@@ -261,4 +281,22 @@ impl RemotePublication {
         );
         Ok(())
     }
+}
+
+/// Returns whether two entries describe the same data file.
+///
+/// Async index builds republish an existing SST with only index metadata changed,
+/// and that publication can land between the pick and this unit's commit. The
+/// merge and its removal depend on the data file, so compare everything except
+/// the index generation the pick cannot freeze.
+fn same_data_file(picked: &FileMeta, current: &FileMeta) -> bool {
+    let mut picked = picked.clone();
+    let mut current = current.clone();
+    for meta in [&mut picked, &mut current] {
+        meta.available_indexes = Default::default();
+        meta.indexes = Default::default();
+        meta.index_file_size = 0;
+        meta.index_version = 0;
+    }
+    picked == current
 }

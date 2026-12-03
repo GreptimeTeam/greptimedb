@@ -871,6 +871,16 @@ impl FileHandle {
         }
     }
 
+    /// Advances the metadata used for final purge without changing this view.
+    ///
+    /// A removed file can be recorded with index metadata newer than this handle's
+    /// view, for example when an async index build republished it after a compaction
+    /// pick. Final purge must include that index generation; older metadata never
+    /// replaces newer metadata.
+    pub(crate) fn advance_cleanup_metadata(&self, meta: &FileMeta) {
+        self.inner.lifetime.advance(meta);
+    }
+
     /// Returns the region id of the file.
     pub fn region_id(&self) -> RegionId {
         self.inner.meta.region_id
@@ -1155,6 +1165,16 @@ struct SstLifetime {
     file_purger: FilePurgerRef,
     /// Tracks each metadata view's readers independently for object-store index GC.
     file_ref_manager: Option<FileReferenceManagerRef>,
+}
+
+impl SstLifetime {
+    /// Keeps the metadata used for final purge at least as new as `meta`.
+    fn advance(&self, meta: &FileMeta) {
+        let mut current = self.meta.lock().unwrap();
+        if meta.index_version >= current.index_version {
+            *current = meta.clone().into();
+        }
+    }
 }
 
 impl Drop for SstLifetime {

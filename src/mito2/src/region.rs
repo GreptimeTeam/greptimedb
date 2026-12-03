@@ -1871,15 +1871,20 @@ impl ManifestContext {
 
     /// Checks the proposal against the current manifest under the same write lock as
     /// the ordinary edit checks and commit. Disjoint edits need not share a version.
+    ///
+    /// `check` may replace the edit's file metadata with the current manifest
+    /// entries, so a publication can record the inputs it removes without trusting
+    /// pick-time metadata (for example, index metadata updated since the pick).
     pub(crate) async fn update_manifest_for_remote_compaction(
         &self,
-        action_list: RegionMetaActionList,
-        check: impl FnOnce(&RegionManifest) -> Result<()>,
-    ) -> Result<ManifestVersion> {
+        mut edit: RegionEdit,
+        check: impl FnOnce(&RegionManifest, &mut RegionEdit) -> Result<()>,
+    ) -> Result<(RegionEdit, ManifestVersion)> {
         let mut manager = self.manifest_manager.write().await;
         let manifest = self.remote_compaction_manifest(&manager)?;
+        check(&manifest, &mut edit)?;
+        let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
         Self::validate_edit_actions(&manifest, &action_list)?;
-        check(&manifest)?;
         let pending = match self.update_locked(&mut manager, action_list, false).await {
             Ok(pending) => pending,
             Err(err) => {
@@ -1893,7 +1898,8 @@ impl ManifestContext {
                 return Err(err);
             }
         };
-        Ok(self.unlock_and_fire(manager, pending).await)
+        let version = self.unlock_and_fire(manager, pending).await;
+        Ok((edit, version))
     }
 
     /// Returns the manifest for a guarded remote publication. Also used to preflight

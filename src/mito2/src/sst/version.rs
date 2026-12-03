@@ -178,6 +178,7 @@ impl SstVersion {
                 panic!("Unsupported SST level {}", file.level);
             };
             if let Some(handle) = levels[slot].files.remove(&file.file_id) {
+                handle.advance_cleanup_metadata(&file);
                 handle.mark_deleted();
             }
         }
@@ -342,8 +343,40 @@ fn new_level_meta_vec() -> LevelMetaArray {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
+    use crate::sst::file_purger::FilePurger;
     use crate::test_util::new_noop_file_purger;
+
+    #[derive(Debug, Default)]
+    struct RecordingPurger(Mutex<Vec<FileMeta>>);
+
+    impl FilePurger for RecordingPurger {
+        fn purge_file(&self, meta: FileMeta) {
+            self.0.lock().unwrap().push(meta);
+        }
+    }
+
+    #[test]
+    fn remove_file_advances_cleanup_metadata() {
+        let purger = Arc::new(RecordingPurger::default());
+        let meta = FileMeta {
+            region_id: RegionId::new(1, 1),
+            file_id: FileId::random(),
+            level: 0,
+            ..Default::default()
+        };
+        let mut version = SstVersion::new(crate::test_util::memtable_util::metadata_for_test());
+        version.add_files(purger.clone(), [meta.clone()].into_iter());
+        let mut updated = meta;
+        updated.index_version = 1;
+        version.remove_files([updated].into_iter());
+
+        let purged = purger.0.lock().unwrap();
+        assert_eq!(1, purged.len());
+        assert_eq!(1, purged[0].index_version);
+    }
 
     #[test]
     fn time_range_spans_files_referenced_from_other_regions() {

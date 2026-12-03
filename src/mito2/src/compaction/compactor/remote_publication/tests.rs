@@ -26,7 +26,7 @@ use crate::compaction::CompactionOutput;
 use crate::compaction::compactor::{Compactor, DefaultCompactor, test_compaction_region_in};
 use crate::engine::region_hook::{RegionHook, SstFileInfo};
 use crate::error::Error;
-use crate::manifest::action::RegionPartitionExprChange;
+use crate::manifest::action::{RegionMetaAction, RegionMetaActionList, RegionPartitionExprChange};
 use crate::schedule::RequestCancelResult;
 use crate::sst::file::{self, FileHandle};
 use crate::test_util::new_noop_file_purger;
@@ -341,7 +341,7 @@ async fn test_incomplete_or_mismatched_result_has_no_side_effects() {
 #[derive(Debug)]
 enum RacingEdit {
     RemoveInput,
-    UpdateInputMetadata,
+    UpdateInputSequence,
     ChangePartition,
     TakeOutputId,
 }
@@ -351,7 +351,7 @@ enum RacingEdit {
 async fn test_revalidate_after_hook_without_truncate_marker(
     #[values(
         RacingEdit::RemoveInput,
-        RacingEdit::UpdateInputMetadata,
+        RacingEdit::UpdateInputSequence,
         RacingEdit::ChangePartition,
         RacingEdit::TakeOutputId
     )]
@@ -388,9 +388,9 @@ async fn test_revalidate_after_hook_without_truncate_marker(
 
     let action = match race {
         RacingEdit::RemoveInput => edit_action(vec![], inputs.to_vec()),
-        RacingEdit::UpdateInputMetadata => edit_action(
+        RacingEdit::UpdateInputSequence => edit_action(
             vec![FileMeta {
-                index_version: 1,
+                sequence: std::num::NonZeroU64::new(7),
                 ..inputs[0].clone()
             }],
             vec![],
@@ -423,4 +423,42 @@ async fn test_revalidate_after_hook_without_truncate_marker(
     assert!(publish(&stale, reply()).await.is_err());
     assert!(!state.commit_started());
     assert_eq!(1, hook.calls.load(Ordering::Relaxed));
+}
+
+#[tokio::test]
+async fn test_index_only_update_keeps_remote_publication_valid() {
+    let env = SchedulerEnv::new().await;
+    let input = FileMeta {
+        region_id: RegionId::new(1, 1),
+        file_id: FileId::random(),
+        level: 0,
+        dedup_marker_trusted: true,
+        ..Default::default()
+    };
+    let base = region_with_files(&env, std::slice::from_ref(&input)).await;
+    let schema_version = base.manifest_ctx.manifest().await.metadata.schema_version;
+    let mut updated = input.clone();
+    updated.index_version = 1;
+    updated.index_file_size = 42;
+    let publication = base
+        .manifest_ctx
+        .update_manifest_for_index(
+            &crate::region::IndexBuildSource::new(input.clone(), schema_version),
+            updated,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        publication,
+        crate::region::IndexPublication::Committed { .. }
+    ));
+
+    let (region, state) = submission(&base, std::slice::from_ref(&input), 1);
+    let (edit, _) = publish(&region, files(vec![file(1)], vec![input]))
+        .await
+        .unwrap();
+    assert!(state.commit_started());
+    assert_eq!(1, edit.files_to_remove.len());
+    assert_eq!(1, edit.files_to_remove[0].index_version);
+    assert_eq!(42, edit.files_to_remove[0].index_file_size);
 }
