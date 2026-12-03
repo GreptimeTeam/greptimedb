@@ -23,8 +23,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use datatypes::series::time::GridSpec;
 use promql_parser::parser::{
-    AggregateExpr, Call, EvalStmt, Expr as PromExpr, MatrixSelector, ParenExpr, VectorSelector,
-    token,
+    AggregateExpr, BinaryExpr, Call, EvalStmt, Expr as PromExpr, MatrixSelector, ParenExpr,
+    VectorSelector, token,
 };
 
 use crate::promql::label_values::signed_millis_since_epoch;
@@ -72,12 +72,15 @@ pub fn windowed_eval_stmt(
 ///   `__schema__`, or `__database__` matcher;
 /// - one of [`MATRIX_FUNCTIONS`] over a named matrix selector with no `@` and no
 ///   `offset`, whose only other arguments are number literals;
+/// - one of [`POINTWISE_FUNCTIONS`], one of [`CLAMP_FUNCTIONS`], or a binary an admitted
+///   expression is folded through with a number literal, over the same source and matrix
+///   its admitted child reads;
 /// - `sum(<admitted expr>)`, with or without a `by (...)`/`without (...)` grouping
 ///   clause.
 ///
-/// Parentheses are transparent. Everything else fails closed: every other
-/// aggregate, binaries, subqueries, other functions, dynamic metric discovery, and
-/// any `@`/`offset` modifier.
+/// Parentheses are transparent. Everything else fails closed: every other aggregate, the
+/// set operators and binaries between two vectors, subqueries, other functions, dynamic
+/// metric discovery, and any `@`/`offset` modifier.
 pub fn is_windowable(expr: &PromExpr) -> bool {
     admit(expr).is_some()
 }
@@ -137,6 +140,17 @@ const MATRIX_FUNCTIONS: &[&str] = &[
     "sum_over_time",
 ];
 
+/// The pointwise functions of one vector argument, sorted: each answers a row at `t` by
+/// looking at its child's row at `t` alone.
+///
+/// `round` also takes a precision, which [`pointwise_input`] admits as a number literal.
+const POINTWISE_FUNCTIONS: &[&str] = &[
+    "abs", "ceil", "deg", "exp", "floor", "ln", "log10", "log2", "rad", "round", "sgn", "sqrt",
+];
+
+/// The pointwise functions of one vector argument and literal bounds, sorted.
+const CLAMP_FUNCTIONS: &[&str] = &["clamp", "clamp_max", "clamp_min"];
+
 /// What the allowlist admits, beyond the expression being windowable at all.
 struct Admitted<'a> {
     /// The named selector's source table.
@@ -147,6 +161,10 @@ struct Admitted<'a> {
 }
 
 /// The allowlist, in one place: `None` outside it.
+///
+/// A parent is admitted when it is a pointwise function of its admitted child at the same
+/// evaluation time: it keeps the child's [`Admitted`], so a chunk of the parent reads the
+/// source the child names and folds the same range.
 fn admit(expr: &PromExpr) -> Option<Admitted<'_>> {
     match expr {
         PromExpr::Paren(ParenExpr { expr }) => admit(expr),
@@ -161,6 +179,12 @@ fn admit(expr: &PromExpr) -> Option<Admitted<'_>> {
                 matrix: Some(matrix),
             })
         }
+        PromExpr::Call(Call { func, args })
+            if POINTWISE_FUNCTIONS.contains(&func.name) || CLAMP_FUNCTIONS.contains(&func.name) =>
+        {
+            pointwise_input(&args.args)
+        }
+        PromExpr::Binary(binary) => admitted_binary(binary),
         PromExpr::Aggregate(AggregateExpr {
             op,
             expr,
@@ -194,6 +218,52 @@ fn folded_matrix(args: &[Box<PromExpr>]) -> Option<&MatrixSelector> {
         PromExpr::MatrixSelector(selector) => Some(selector),
         _ => None,
     }
+}
+
+/// The admitted input of a pointwise call: its vector, with every argument after it a
+/// number literal the function reads as a parameter (`round(e, 0.5)`, `clamp(e, 0, 1)`).
+fn pointwise_input(args: &[Box<PromExpr>]) -> Option<Admitted<'_>> {
+    let (vector, params) = args.split_first()?;
+    if params.iter().any(|param| !is_number_literal(param)) {
+        return None;
+    }
+    admit(vector)
+}
+
+/// The admitted side of a binary that folds it with a literal scalar, on either side.
+fn admitted_binary(binary: &BinaryExpr) -> Option<Admitted<'_>> {
+    if !pointwise_binary(binary.op) {
+        return None;
+    }
+    if is_number_literal(&binary.rhs) {
+        return admit(&binary.lhs);
+    }
+    if is_number_literal(&binary.lhs) {
+        return admit(&binary.rhs);
+    }
+    None
+}
+
+/// Whether `op` combines its two operands at one evaluation time.
+///
+/// The set operators (`and`, `or`, `unless`) decide which rows exist by matching both sides'
+/// label sets, and `atan2` is outside what the allowlist is proven for.
+fn pointwise_binary(op: token::TokenType) -> bool {
+    matches!(
+        op.id(),
+        token::T_ADD
+            | token::T_SUB
+            | token::T_MUL
+            | token::T_DIV
+            | token::T_MOD
+            | token::T_POW
+            | token::T_EQLC
+            | token::T_NEQ
+            | token::T_GTR
+            | token::T_LSS
+            | token::T_GTE
+            | token::T_LTE
+    )
 }
 
 /// The table `selector` names, or `None` for `@`/`offset`, `or` matchers, or a
@@ -707,6 +777,80 @@ mod tests {
         }
     }
 
+    /// A pointwise parent of one admitted expression is admitted too, and it keeps what its
+    /// child admits: the table the child reads and the range it folds.
+    #[test]
+    fn admits_pointwise_composition_over_one_source() {
+        for (query, table, range_ms) in [
+            ("abs(cpu)", "cpu", 0),
+            ("((abs(cpu)))", "cpu", 0),
+            ("sum(cpu) * 60", "cpu", 0),
+            ("60 / cpu", "cpu", 0),
+            ("cpu > 0", "cpu", 0),
+            ("abs(rate(m[5m]))", "m", 300_000),
+            ("sum(rate(m[5m])) + 1", "m", 300_000),
+            ("sum(rate(m[5m])) * 60", "m", 300_000),
+            ("round(avg_over_time(m[5m]), 0.5)", "m", 300_000),
+            ("round(cpu)", "cpu", 0),
+            ("clamp(irate(m[5m]), 0, 1)", "m", 300_000),
+            ("clamp_min(cpu, 1)", "cpu", 0),
+            ("clamp_max(max_over_time(m[5m]), 1)", "m", 300_000),
+            ("2 ^ rate(m[5m])", "m", 300_000),
+            ("delta(m[5m]) == 0", "m", 300_000),
+            ("changes(m[5m]) % 2", "m", 300_000),
+            ("sum by (job) (rate(m[5m]) / 1024)", "m", 300_000),
+            ("abs((sum by (job) ((irate((m[5m]))))))", "m", 300_000),
+        ] {
+            assert_eq!(
+                windowed_source_table(&stmt(query).expr),
+                Ok(table),
+                "{query}"
+            );
+            assert_eq!(
+                max_input_range_ms(&stmt(query).expr),
+                Ok(range_ms),
+                "{query}"
+            );
+        }
+    }
+
+    /// What pointwise composition does not admit: a second source, the set operators, a
+    /// parameter that is not a literal, and the functions the proof does not cover.
+    #[test]
+    fn rejects_pointwise_composition_over_two_sources() {
+        for query in [
+            "rate(m[5m]) / rate(n[5m])",
+            "rate(m[5m]) and rate(n[5m])",
+            "rate(m[5m]) or rate(m[5m])",
+            "rate(m[5m]) unless rate(n[5m])",
+            "rate(m[5m]) > scalar(x)",
+            "rate(m[5m]) > cpu",
+            "abs(cpu * memory)",
+            "abs(m @ 123)",
+            "label_replace(rate(m[5m]), \"a\", \"$1\", \"b\", \"(.*)\")",
+            "label_join(rate(m[5m]), \"a\", \",\", \"b\")",
+            "topk(3, rate(m[5m]))",
+            "histogram_quantile(0.9, rate(m[5m]))",
+            "sort(rate(m[5m]))",
+            "sort_desc(rate(m[5m]))",
+            "count_values(\"a\", rate(m[5m]))",
+            "limitk(1, rate(m[5m]))",
+            "predict_linear(m[5m], 60)",
+            "double_exponential_smoothing(m[5m], 0.5, 0.5)",
+            "abs(absent_over_time(m[5m]))",
+            "round(rate(m[5m]), scalar(x))",
+            "clamp(rate(m[5m]), 0, scalar(x))",
+            "-rate(m[5m])",
+            "rate(m[5m]) * rate(m[5m])",
+        ] {
+            assert_eq!(
+                windowed_source_table(&stmt(query).expr),
+                Err(WindowError::NotEligible),
+                "{query}"
+            );
+        }
+    }
+
     /// Everything the allowlist fails closed on: modifiers, other aggregates, binaries,
     /// subqueries, other functions, dynamic metric discovery, and a selector that qualifies
     /// the table it reads (`__name__` names it, `__schema__`/`__database__` move it, so the
@@ -742,10 +886,9 @@ mod tests {
             "sum(topk(5, x))",
             "topk(5, x)",
             "avg(cpu)",
-            "abs(cpu)",
             "cpu + memory",
-            "sum(rate(x[5m])) + 1",
             "sum(rate(cpu[5m]) + rate(memory[5m]))",
+            "sum(rate(x[5m])) + rate(x[5m])",
             "{host=\"a\"}",
             "{__name__=\"x\"}",
             "cpu{__schema__=\"archive\"}",
