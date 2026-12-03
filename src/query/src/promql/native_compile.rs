@@ -49,8 +49,8 @@ use promql::native::plan::{
 use promql::range_eval::{RangeFunction, RangeWindow, subquery_grid};
 use promql::select::{LabelMatcher, MatchOp, SortOrder, absent_labels};
 use promql::vector_match::{
-    BinaryKind, BinaryMatching, BinaryOp, Cardinality, FillValues, MatchingLabels, SetOp,
-    binary_output_schema,
+    BinaryKind, BinaryMatching, BinaryOp, Cardinality, FillValues, MatchingLabels, SetFields,
+    SetOp, binary_output_schema, set_output_fields,
 };
 use promql_parser::label::{MatchOp as ParserMatchOp, Matcher, Matchers};
 use promql_parser::parser::token::TokenType;
@@ -62,6 +62,7 @@ use promql_parser::parser::{
 };
 
 use crate::promql::label_values::signed_millis_since_epoch;
+use crate::promql::planner::FIELD_COLUMN_MATCHER;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelectorTiming {
@@ -614,8 +615,29 @@ fn set_operation(context: &Context, binary: &BinaryExpr, op: SetOp) -> Result<Na
             rhs.fields.len()
         )));
     }
-    // Kept samples pass through unchanged, so the output is the left side's layout.
-    let output = left.output.clone();
+    // Prometheus tells two answers with equal label sets apart by `__name__`, which this route keeps
+    // out of the label set. A `__field__` matcher names a column of the scan rather than a label of
+    // the row, so two sides that each name their own field answer different series: the `or` keeps
+    // both sides' fields. Every other `or` keeps one, pairing the sides' fields by position as `and`
+    // and `unless` do.
+    let fields = if op == SetOp::Or
+        && names_its_own_field(context, &left)
+        && names_its_own_field(context, &right)
+        && lhs.fields[0].name != rhs.fields[0].name
+    {
+        SetFields::Union
+    } else {
+        SetFields::Paired
+    };
+    let fields = set_output_fields(fields, lhs, rhs);
+    let output = if fields == lhs.fields {
+        left.output.clone()
+    } else {
+        NativeType::Samples(Arc::new(SeriesSchema {
+            fields,
+            eval_grid: lhs.eval_grid.clone(),
+        }))
+    };
     Ok(NativeNode {
         expr: NativeExpr::Set {
             left: Box::new(left),
@@ -624,6 +646,31 @@ fn set_operation(context: &Context, binary: &BinaryExpr, op: SetOp) -> Result<Na
         },
         output,
     })
+}
+
+/// Whether `node` answers the column its own `__field__` matcher named.
+///
+/// Only a selection reads a field by name: an expression over one, such as `sum` or `rate`, answers
+/// a field of its own making, which the sides of a set operation pair by position.
+fn names_its_own_field(context: &Context, node: &NativeNode) -> bool {
+    let NativeExpr::Instant { input, op } = &node.expr else {
+        return false;
+    };
+    if op.value != InstantValue::Sample {
+        return false;
+    }
+    let NativeExpr::Input(input) = &input.expr else {
+        return false;
+    };
+    let inputs = context.inputs.borrow();
+    let Some(bound) = inputs.get(input.source_index) else {
+        return false;
+    };
+    !bound
+        .requirement
+        .matchers
+        .find_matchers(FIELD_COLUMN_MATCHER)
+        .is_empty()
 }
 
 /// Binds `op` between two operands, at least one of them a scalar, in written order.

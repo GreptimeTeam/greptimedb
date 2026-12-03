@@ -56,7 +56,7 @@ use promql::native::plan::{
     AggregateKind, AggregateStage, BoundVectorOp, Grouping, NativeExpr, NativeNode, NativeType,
     ParameterizedOp, unifies_its_own_contributions,
 };
-use promql::vector_match::{Cardinality, FillValues, MatchingLabels};
+use promql::vector_match::{Cardinality, FillValues, MatchingLabels, SetFields};
 use promql_parser::label::{Labels, METRIC_NAME};
 use promql_parser::parser;
 use session::context::{MetricDiscoveryScope, QueryContext, QueryContextRef};
@@ -3325,12 +3325,11 @@ async fn native_absent_over_a_missing_table_names_its_grid_beside_a_time_label()
 #[tokio::test]
 async fn native_missing_table_with_a_field_matcher_answers_the_empty_vector() {
     for query in [
-        // The placeholder field the empty input declares, a field no fabricated layout holds, a
-        // regex that would select several fields of a real table, and a negative matcher.
+        // The placeholder field the empty input declares, a field no fabricated layout holds, an
+        // operator that keeps the default field, and the same answer through the nameless spelling.
         r#"nonexistent_metric{__field__="value"}"#,
         r#"nonexistent_metric{__field__="field_0"}"#,
-        r#"nonexistent{__field__=~"field_.*"}"#,
-        r#"nonexistent_metric{__field__!="value"}"#,
+        r#"nonexistent_metric{__field__!="field_0"}"#,
         // The same empty answer through the nameless spelling: it reaches the zero-match branch
         // rather than the named one, and a field selection over a table with no rows is empty
         // either way.
@@ -3664,6 +3663,22 @@ fn fused_merges_answer_histograms(plan: &LogicalPlan) -> bool {
     let mut found = false;
     visit(plan, &mut found);
     found
+}
+
+/// A table that does not exist cannot resolve a field operator any more than a zero-match discovery
+/// can, so a selection whose matcher states no field name is refused by the cause it cannot state.
+#[tokio::test]
+async fn native_missing_table_declines_a_field_operator_it_cannot_apply() {
+    for query in [
+        r#"nonexistent{__field__=~"field_.*"}"#,
+        r#"nonexistent_metric{__field__!="value"}"#,
+    ] {
+        assert_eq!(
+            "field_matcher_has_no_empty_layout",
+            native_decline_reason(query, named_missing_table_provider().await).await,
+            "`{query}` has no table whose fields the operator could rule over"
+        );
+    }
 }
 
 /// Every native tree the plan carries, outermost first: one per stage the plan splits into.
@@ -9986,6 +10001,338 @@ async fn native_fused_preparation_decline_is_an_error() {
         native_decline_reason(query, build_test_text_field_table_provider(false).await).await,
         "a `Utf8` field is no value column of the node, so the operand refuses the statement"
     );
+}
+
+/// `some_metric` with one tag and the two `Float64` fields `field_0` and `field_1`.
+async fn native_two_field_selector_provider() -> DfTableSourceProvider {
+    build_test_table_provider_with_tsid_tag_names(
+        &[(
+            (DEFAULT_SCHEMA_NAME.to_string(), "some_metric".to_string()),
+            1,
+            2,
+        )],
+        &[vec!["tag_0".to_string()]],
+        None,
+    )
+    .await
+}
+
+/// An input that reads no table answers the fields it names, whatever the layout beside it holds.
+///
+/// Two such inputs need no real table to be laid out: each answers its own names, so a set operation
+/// tells their answers apart even where the statement reads no data at all. A selection whose matcher
+/// names fields only the table could resolve is refused rather than narrowed to a sibling's width.
+#[tokio::test]
+async fn native_empty_inputs_answer_the_fields_they_name() {
+    // One side names two fields and the other one: the sides pair a different number of them, which
+    // the compiler refuses rather than publishing the one both happen to share.
+    assert_eq!(
+        "no_kernel_for_the_statement_shape",
+        native_decline_reason(
+            r#"{__name__=~"no_such_metric_.+", __field__="field_0", __field__="field_1"} or some_metric{__field__="field_0"}"#,
+            native_two_field_selector_provider().await,
+        )
+        .await,
+        "a selection of two fields is not narrowed to the one its sibling names"
+    );
+
+    // Neither side reads a table, so neither borrows a layout: each answers its own field.
+    let query = r#"no_such_metric{__field__="field_0"} or no_such_other{__field__="field_1"}"#;
+    take_reported_decline();
+    let plan = build_native_fused_plan_with_provider(
+        query,
+        true,
+        native_two_field_selector_provider().await,
+    )
+    .await;
+    assert_eq!(
+        None,
+        take_reported_decline(),
+        "`{query}` runs natively: {}",
+        plan.display_indent()
+    );
+    let fused = find_fused_series(&plan)
+        .unwrap_or_else(|| panic!("`{query}` did not take the native route: {plan:?}"));
+    let root = fused.tree().root();
+    let NativeExpr::Set { left, op, .. } = &root.expr else {
+        panic!("`{query}` is not planned as one set operation: {plan:?}");
+    };
+    let declared = root
+        .output
+        .samples()
+        .expect("a set operation answers samples");
+    assert_eq!(
+        declared
+            .fields
+            .iter()
+            .map(|field| field.name.to_string())
+            .collect::<Vec<_>>(),
+        vec!["field_0".to_string(), "field_1".to_string()],
+        "`{query}` answers the field each side named: {}",
+        plan.display_indent()
+    );
+    assert_eq!(
+        SetFields::of(
+            op.op,
+            &declared.fields,
+            left.output.samples().expect("an operand answers samples")
+        ),
+        SetFields::Union,
+        "`{query}` answers both sides' fields"
+    );
+
+    // A matcher that names no field states a set only the table could resolve, so an input that reads
+    // none is refused instead of borrowing a layout it cannot answer in.
+    assert_eq!(
+        "field_matcher_has_no_empty_layout",
+        native_decline_reason(
+            r#"no_such_metric{__field__=~"field_0|field_1"} or some_metric{__field__="field_0"}"#,
+            native_two_field_selector_provider().await,
+        )
+        .await,
+        "a field matcher whose names need the table declines an empty selection"
+    );
+}
+
+/// An input that reads no table applies the fields its matchers exclude.
+///
+/// Several `=` matchers name a union of fields and `!=` / `!~` take fields away from it, which is how a
+/// real table's selection resolves them. A selection left with no field reads none of the table, so it is
+/// refused rather than given a field of its own.
+#[tokio::test]
+async fn native_empty_inputs_apply_the_field_exclusions_they_state() {
+    // The one field the selection names is the one it excludes: nothing is left to answer.
+    assert_eq!(
+        "field_matcher_has_no_empty_layout",
+        native_decline_reason(
+            r#"no_such_metric{__field__="field_0", __field__!="field_0"} or some_metric{__field__="field_1"}"#,
+            native_two_field_selector_provider().await,
+        )
+        .await,
+        "a field selection that excludes every field it names answers nothing"
+    );
+
+    // Two fields named, one excluded: the answer carries the survivor and the other side's field, not the
+    // excluded one.
+    let query = r#"no_such_metric{__field__="field_0", __field__="field_1", __field__!="field_1"} or some_metric{__field__="field_1"}"#;
+    take_reported_decline();
+    let plan = build_native_fused_plan_with_provider(
+        query,
+        true,
+        native_two_field_selector_provider().await,
+    )
+    .await;
+    assert_eq!(
+        None,
+        take_reported_decline(),
+        "`{query}` runs natively: {}",
+        plan.display_indent()
+    );
+    let fused = find_fused_series(&plan)
+        .unwrap_or_else(|| panic!("`{query}` did not take the native route: {plan:?}"));
+    let root = fused.tree().root();
+    let NativeExpr::Set { left, op, .. } = &root.expr else {
+        panic!("`{query}` is not planned as one set operation: {plan:?}");
+    };
+    let declared = root
+        .output
+        .samples()
+        .expect("a set operation answers samples");
+    assert_eq!(
+        declared
+            .fields
+            .iter()
+            .map(|field| field.name.to_string())
+            .collect::<Vec<_>>(),
+        vec!["field_0".to_string(), "field_1".to_string()],
+        "`{query}` answers the field it kept and the other side's: {}",
+        plan.display_indent()
+    );
+    assert_eq!(
+        SetFields::of(
+            op.op,
+            &declared.fields,
+            left.output.samples().expect("an operand answers samples")
+        ),
+        SetFields::Union,
+        "`{query}` answers both sides' fields"
+    );
+
+    // A regex states fields only the table can expand, so an exclusion cannot narrow it either.
+    assert_eq!(
+        "field_matcher_has_no_empty_layout",
+        native_decline_reason(
+            r#"no_such_metric{__field__=~"field_0|field_1", __field__!="field_0"} or some_metric{__field__="field_1"}"#,
+            native_two_field_selector_provider().await,
+        )
+        .await,
+        "a regex selection cannot be expanded without the table"
+    );
+}
+
+/// An empty selection keeps the field its own `__field__` matcher named.
+///
+/// The input reads no table, so it takes the layout of the selector beside it, which a set operation
+/// pairs by position. Its own matcher still names the column the answer stands for: two sides that each
+/// name a field answer both, and the empty one answers it with no sample.
+#[tokio::test]
+async fn native_zero_match_keeps_the_field_its_selector_named() {
+    for query in [
+        // A discovery selector that matches no table, and one that names a missing table.
+        r#"{__name__=~"no_such_metric_.+", __field__="field_0"} or some_metric{__field__="field_1"}"#,
+        r#"no_such_metric{__field__="field_0"} or some_metric{__field__="field_1"}"#,
+    ] {
+        take_reported_decline();
+        let plan = build_native_fused_plan_with_provider(
+            query,
+            true,
+            native_two_field_selector_provider().await,
+        )
+        .await;
+        assert_eq!(
+            None,
+            take_reported_decline(),
+            "`{query}` runs natively: {}",
+            plan.display_indent()
+        );
+        let fused = find_fused_series(&plan)
+            .unwrap_or_else(|| panic!("`{query}` did not take the native route: {plan:?}"));
+        let root = fused.tree().root();
+        let NativeExpr::Set { left, op, .. } = &root.expr else {
+            panic!("`{query}` is not planned as one set operation: {plan:?}");
+        };
+        let declared = root
+            .output
+            .samples()
+            .expect("a set operation answers samples");
+        assert_eq!(
+            declared
+                .fields
+                .iter()
+                .map(|field| field.name.to_string())
+                .collect::<Vec<_>>(),
+            vec!["field_0".to_string(), "field_1".to_string()],
+            "`{query}` answers the field each side named: {}",
+            plan.display_indent()
+        );
+        assert_eq!(
+            SetFields::of(
+                op.op,
+                &declared.fields,
+                left.output.samples().expect("an operand answers samples")
+            ),
+            SetFields::Union,
+            "`{query}` answers both sides' fields"
+        );
+    }
+}
+
+/// An `or` of two fields is refused where the node above it pairs fields by position.
+///
+/// Each side of the `or` names a column of the scan, so the answer carries two value columns. A
+/// binary operation or a set operation above it pairs one field per sample, which would keep the
+/// first column and drop the other, so the route declines the statement and the existing plan
+/// answers it. An aggregate, a range function and the statement's own answer read every field and
+/// are planned here.
+#[tokio::test]
+async fn native_set_union_under_one_field_operand_is_refused() {
+    let two_fields = |field_0: &str, field_1: &str| {
+        format!(r#"some_metric{{__field__="{field_0}"}} or some_metric{{__field__="{field_1}"}}"#)
+    };
+    for query in [
+        // The union is the binary's right operand, then its left one.
+        format!(
+            "some_metric{{__field__=\"field_0\"}} + on(tag_0) ({})",
+            two_fields("field_1", "field_2")
+        ),
+        format!(
+            "({}) + on(tag_0) some_metric{{__field__=\"field_0\"}}",
+            two_fields("field_1", "field_2")
+        ),
+        // A scalar broadcast reads the first field of the vector it scales.
+        format!("({}) * 2", two_fields("field_1", "field_2")),
+        // A vector operation reads one field.
+        format!("topk(1, {})", two_fields("field_1", "field_2")),
+        // A node that reads every field passes the two columns on, so the node above it is the one
+        // that would drop one: a point-wise map, an aggregate, and a window over a subquery.
+        format!(
+            "some_metric{{__field__=\"field_0\"}} + abs({})",
+            two_fields("field_1", "field_2")
+        ),
+        format!(
+            "abs({}) + on(tag_0) some_metric{{__field__=\"field_0\"}}",
+            two_fields("field_1", "field_2")
+        ),
+        format!(
+            "some_metric{{__field__=\"field_0\"}} + on(tag_0) sum({})",
+            two_fields("field_1", "field_2")
+        ),
+        format!(
+            "rate(({})[5m:1m]) + on(tag_0) some_metric{{__field__=\"field_0\"}}",
+            two_fields("field_1", "field_2")
+        ),
+    ] {
+        assert_eq!(
+            "set_union_under_a_single_field_operand",
+            native_decline_reason(&query, native_field_selector_provider().await).await,
+            "`{query}` reads one of the two fields the `or` answers"
+        );
+    }
+
+    // `and` and `unless` keep one side's samples and pair the sides' fields by position, so the
+    // compiler refuses a union operand before it is bound.
+    for query in [
+        format!(
+            "({}) and on(tag_0) some_metric{{__field__=\"field_0\"}}",
+            two_fields("field_1", "field_2")
+        ),
+        format!(
+            "({}) unless on(tag_0) some_metric{{__field__=\"field_0\"}}",
+            two_fields("field_1", "field_2")
+        ),
+    ] {
+        let reason = native_decline_reason(&query, native_field_selector_provider().await).await;
+        assert_eq!(
+            "no_kernel_for_the_statement_shape", reason,
+            "`{query}` is refused, one field per side"
+        );
+    }
+
+    // An aggregate folds each field on its own, a window over an evaluated union folds each field
+    // on its own, and a statement answers the row it holds: all three read both.
+    for query in [
+        r#"sum(some_metric{__field__="field_1"} or some_metric{__field__="field_2"})"#.to_string(),
+        r#"some_metric{__field__="field_1"} or some_metric{__field__="field_2"}"#.to_string(),
+        // A fallback the left side's field does not name is not a second field.
+        r#"sum(some_metric{__field__="field_1"}) or vector(1)"#.to_string(),
+        // A window over an evaluated union folds each field on its own.
+        r#"rate((some_metric{__field__="field_1"} or some_metric{__field__="field_2"})[5m:1m])"#
+            .to_string(),
+        // A point-wise function answers every field it reads.
+        r#"abs(some_metric{__field__="field_1"} or some_metric{__field__="field_2"})"#.to_string(),
+        // `timestamp` reads every field and answers one, the row's time.
+        r#"timestamp(some_metric{__field__="field_1"} or some_metric{__field__="field_2"})"#
+            .to_string(),
+    ] {
+        take_reported_decline();
+        let native = build_native_fused_plan_with_provider(
+            &query,
+            true,
+            native_field_selector_provider().await,
+        )
+        .await;
+        assert_eq!(
+            None,
+            take_reported_decline(),
+            "`{query}` answers every field its operands do: {}",
+            native.display_indent()
+        );
+        assert!(
+            find_fused_series(&native).is_some(),
+            "`{query}` runs natively: {}",
+            native.display_indent()
+        );
+    }
 }
 
 /// A subquery is planned natively: it is a window over an evaluated input, which the split and

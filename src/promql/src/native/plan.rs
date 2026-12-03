@@ -44,7 +44,8 @@ use crate::range_eval::{RangeFunction, RangeWindow, fold_offset};
 use crate::raw_time::RawTimeUnit;
 use crate::select::SortOrder;
 use crate::vector_match::{
-    BinaryMatching, BinaryOp, Cardinality, FillValues, MatchingLabels, SetOp,
+    BinaryMatching, BinaryOp, Cardinality, FillValues, MatchingLabels, SetFields, SetOp,
+    set_output_fields,
 };
 
 /// The bucket-bound label a classic histogram function folds away.
@@ -948,7 +949,8 @@ pub enum NativeExpr {
         right: Box<NativeNode>,
         matching: BinaryMatching,
     },
-    /// `and`, `or` or `unless` between two vectors.
+    /// `and`, `or` or `unless` between two vectors. `or` answers both operands' fields, `and` and
+    /// `unless` the left operand's.
     Set {
         left: Box<NativeNode>,
         right: Box<NativeNode>,
@@ -1677,6 +1679,82 @@ pub fn native_tree_supported(tree: &NativeTree) -> bool {
     root_supported && native_node_supported(tree.root())
 }
 
+/// The reason the native route declines a statement whose set operation answers both operands' fields
+/// where a node above it reads one of them.
+const SET_UNION_UNDER_A_SINGLE_FIELD_OPERAND: &str = "set_union_under_a_single_field_operand";
+
+/// The reason `tree` cannot be published as it stands, when a set operation answering both operands'
+/// fields is consumed by a node that reads one of them.
+///
+/// An `or` of two sides that each name a field answers one value column per side, which only a node
+/// that reads every field of its input can carry: one that pairs fields by position would read the
+/// first column and drop the other silently. `root_is_output` states whether the tree is a
+/// statement's answer rather than a binary operand's frame.
+pub fn set_union_refusal(tree: &NativeTree, root_is_output: bool) -> Option<&'static str> {
+    // A frame is a binary operation's operand, which pairs one field per sample; a statement's own
+    // answer carries every field it holds.
+    if !root_is_output && answers_union_fields(tree.root()) {
+        return Some(SET_UNION_UNDER_A_SINGLE_FIELD_OPERAND);
+    }
+    refusal_below(tree.root())
+}
+
+fn refusal_below(node: &NativeNode) -> Option<&'static str> {
+    stacker::maybe_grow(VALIDATE_STACK_RED_ZONE, VALIDATE_STACK_GROWTH, || {
+        for child in node.expr.children() {
+            if answers_union_fields(child) && !reads_every_field(node) {
+                return Some(SET_UNION_UNDER_A_SINGLE_FIELD_OPERAND);
+            }
+        }
+        node.expr.children().into_iter().find_map(refusal_below)
+    })
+}
+
+/// Whether `node` still answers one column per side of a set operation, as `abs(x or y)` and
+/// `sum(x or y)` do.
+///
+/// A node that reads every field of its input passes such an answer through unchanged, so the answer
+/// reaches the next node above it whole; `timestamp` reads every field but answers one, and every
+/// other node either answers a field of its own or is refused where it is bound.
+fn answers_union_fields(node: &NativeNode) -> bool {
+    match &node.expr {
+        NativeExpr::Set { left, op, .. } => {
+            let (Some(lhs), Some(declared)) = (left.output.samples(), node.output.samples()) else {
+                return false;
+            };
+            declared.fields.len() > 1
+                && SetFields::of(op.op, &declared.fields, lhs) == SetFields::Union
+        }
+        NativeExpr::Map { input, .. }
+        | NativeExpr::Aggregate { input, .. }
+        | NativeExpr::ParameterizedAggregate { input, .. }
+        | NativeExpr::Window { input, .. }
+        | NativeExpr::Merge { input } => answers_union_fields(input),
+        _ => false,
+    }
+}
+
+/// Whether `node` reads every field of its input, so a set operation answering one field per side
+/// reaches its answer whole.
+fn reads_every_field(node: &NativeNode) -> bool {
+    match &node.expr {
+        // These fold or rewrite each field on its own: an aggregate groups every field
+        // independently, a window over an evaluated input folds each field separately, and a
+        // point-wise map applies to every field.
+        NativeExpr::Aggregate { .. }
+        | NativeExpr::ParameterizedAggregate { .. }
+        | NativeExpr::Window { .. }
+        | NativeExpr::Map { .. }
+        | NativeExpr::Timestamp { .. }
+        | NativeExpr::Merge { .. } => true,
+        // A root row reports the selected row's fields as they are stored.
+        NativeExpr::Instant { op, .. } => {
+            matches!(op.value, InstantValue::Row | InstantValue::MatrixRows)
+        }
+        _ => false,
+    }
+}
+
 fn native_node_supported(node: &NativeNode) -> bool {
     stacker::maybe_grow(VALIDATE_STACK_RED_ZONE, VALIDATE_STACK_GROWTH, || {
         native_node_supported_within_stack(node)
@@ -2201,7 +2279,7 @@ impl NativeNode {
                     }
                 }
             }
-            NativeExpr::Set { left, right, .. } => {
+            NativeExpr::Set { left, right, op } => {
                 left.validate()?;
                 right.validate()?;
                 let Some((left_schema, left_grid)) = evaluated_vector(&left.output) else {
@@ -2219,7 +2297,6 @@ impl NativeNode {
                 if left_grid.spec() != right_grid.spec() {
                     return Err(invalid("a set operation aligns two different grids"));
                 }
-                // `or` emits the right side's samples under the left side's fields, by position.
                 if left_schema.fields.len() != right_schema.fields.len() {
                     return Err(invalid(&format!(
                         "a set operation pairs fields by position, and its sides carry {} and {}",
@@ -2227,7 +2304,23 @@ impl NativeNode {
                         right_schema.fields.len()
                     )));
                 }
-                ensure_vector_of(self, left, left_grid, "a set operation")?;
+                let declared = ensure_samples(&self.output, "a set operation")?;
+                let fields = SetFields::of(op.op, &declared.fields, left_schema);
+                let fields = set_output_fields(fields, left_schema, right_schema);
+                if declared.fields.as_ref() != fields.as_ref() {
+                    let names = |fields: &[FieldSpec]| {
+                        fields
+                            .iter()
+                            .map(|field| field.name.to_string())
+                            .collect::<Vec<_>>()
+                    };
+                    return Err(invalid(&format!(
+                        "a set operation declares the fields {:?} but its operands answer {:?}",
+                        names(&declared.fields),
+                        names(&fields)
+                    )));
+                }
+                ensure_grid(&self.output, left_grid, "a set operation")?;
             }
             NativeExpr::Info { base, info, .. } => {
                 base.validate()?;

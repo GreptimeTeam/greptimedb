@@ -152,7 +152,7 @@ const DEFAULT_TIME_INDEX_COLUMN: &str = "time";
 const DEFAULT_FIELD_COLUMN: &str = "value";
 
 /// Special modifier to project field columns under multi-field mode
-const FIELD_COLUMN_MATCHER: &str = "__field__";
+pub(crate) const FIELD_COLUMN_MATCHER: &str = "__field__";
 
 /// Special modifier for cross schema query
 const SCHEMA_COLUMN_MATCHER: &str = "__schema__";

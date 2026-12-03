@@ -2940,6 +2940,267 @@ async fn native_promql_or_alternatives_with_their_own_field_or_table_are_refused
     }
 }
 
+/// An `or` of two `__field__` selections keeps both sides' samples.
+///
+/// `__field__` names a column of the scan rather than a label of the row, so two answers whose label
+/// sets are equal are still two answers when they read different fields: Prometheus tells such
+/// series apart by `__name__`, which this route keeps out of the label set. The native route answers
+/// one value column per field, and each side's sample lands in the field that side named.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_or_keeps_the_field_of_each_side() {
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_or_each_field",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    execute_all(
+        &instance,
+        "CREATE TABLE native_or_fields (host STRING NULL, ts TIMESTAMP NOT NULL, v DOUBLE NULL, \
+             w DOUBLE NULL, PRIMARY KEY (host), TIME INDEX (ts)); \
+         INSERT INTO native_or_fields (host, ts, v, w) VALUES ('a', 0, 2, 6)",
+        QueryContext::arc(),
+    )
+    .await;
+
+    // The row of `host="a"` holds `v=2` and `w=6`, and each side of the `or` answers the field it
+    // named, so the one label set carries two values.
+    let query =
+        r#"native_or_fields{__field__="v", host="a"} or native_or_fields{__field__="w", host="a"}"#;
+    let sql = format!("TQL EVAL (0, 0, '1s') {query}");
+    observer.clear();
+    let native = native_answer(native_tql_output(&instance, &sql, true).await).await;
+    assert_native_rows_plan(&observer);
+    assert_eq!(
+        Answer {
+            value_types: vec![DataType::Float64, DataType::Float64],
+            rows: vec![(
+                0,
+                [("host".to_string(), "a".to_string())]
+                    .into_iter()
+                    .collect(),
+                vec!["2.0".to_string(), "6.0".to_string()],
+            )],
+        },
+        native,
+        "{query}: each side of the `or` answers its own field"
+    );
+
+    // The existing plan answers `v=2` alone: it projects the right side's field onto the left side's
+    // column and then drops the row whose label set the left side already holds. The two routes
+    // differ here, so the native answer is the one this test states.
+}
+
+/// An `or` beside a fallback keeps one value column: the fallback answers the field the left side
+/// carries, which the right side's sample folds into by position.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_or_keeps_its_fallback_in_the_left_side_field() {
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_or_fallback",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    execute_all(
+        &instance,
+        "CREATE TABLE native_or_fallback (host STRING NULL, ts TIMESTAMP NOT NULL, v DOUBLE NULL, \
+             w DOUBLE NULL, PRIMARY KEY (host), TIME INDEX (ts)); \
+         INSERT INTO native_or_fallback (host, ts, v, w) VALUES ('a', 0, 2, 6); \
+         CREATE TABLE native_or_absent (host STRING NULL, ts TIMESTAMP NOT NULL, v DOUBLE NULL, \
+             w DOUBLE NULL, PRIMARY KEY (host), TIME INDEX (ts)); \
+         INSERT INTO native_or_absent (host, ts, v, w) VALUES ('b', 0, NULL, 8)",
+        QueryContext::arc(),
+    )
+    .await;
+
+    // The left side holds a sample, so the fallback is not reached.
+    let query = r#"sum(native_or_fallback{__field__="v"}) or vector(1)"#;
+    let sql = format!("TQL EVAL (0, 0, '1s') {query}");
+    observer.clear();
+    let native = native_answer(native_tql_output(&instance, &sql, true).await).await;
+    assert_native_rows_plan(&observer);
+    assert_eq!(
+        Answer {
+            value_types: vec![DataType::Float64],
+            rows: vec![(0, Default::default(), vec!["2.0".to_string()])],
+        },
+        native,
+        "{query}: the left side's field answers, and the fallback beside it is one column"
+    );
+
+    // No sample of `v` is stored, so the sum answers nothing and the fallback answers `1` in the one
+    // column the left side names.
+    let query = r#"sum(native_or_absent{__field__="v"}) or vector(1)"#;
+    let sql = format!("TQL EVAL (0, 0, '1s') {query}");
+    observer.clear();
+    let native = native_answer(native_tql_output(&instance, &sql, true).await).await;
+    assert_native_rows_plan(&observer);
+    assert_eq!(
+        Answer {
+            value_types: vec![DataType::Float64],
+            rows: vec![(0, Default::default(), vec!["1.0".to_string()])],
+        },
+        native,
+        "{query}: the fallback keeps the left side's one column"
+    );
+}
+
+/// An `or` whose empty side names a field answers that field, with no sample in it.
+///
+/// A selector that matches no table reads no data, so its layout comes from the selector beside it —
+/// but its own `__field__` matcher is what names the column its answer stands for. Two sides that each
+/// name a field answer both, so the empty side answers its column empty rather than folding into the
+/// runtime's field.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_or_answers_the_field_of_an_empty_side() {
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_or_empty_side",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    execute_all(
+        &instance,
+        r#"
+        CREATE TABLE native_or_empty_phy (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (host))
+            ENGINE=metric WITH ("physical_metric_table" = "true");
+        CREATE TABLE native_or_empty (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (host))
+            ENGINE=metric WITH ("on_physical_table" = "native_or_empty_phy");
+        INSERT INTO native_or_empty (host, ts, val) VALUES ('a', 0, 6);
+        ADMIN FLUSH_TABLE('native_or_empty_phy');
+        "#,
+        QueryContext::arc(),
+    )
+    .await;
+
+    let scoped = || {
+        let mut ctx = QueryContext::with_db_name(None);
+        ctx.set_extension(QUERY_PARALLELISM_HINT, "4".to_string());
+        ctx.set_extension(NATIVE_PROMQL_EXTENSION_KEY, "true".to_string());
+        Arc::new(ctx)
+    };
+    for query in [
+        // A discovery matcher that matches no table, and a selector that names a missing one.
+        r#"{__name__=~"no_such_metric_.+", __field__="v"} or native_or_empty{__field__="val"}"#,
+        r#"no_such_metric{__field__="v"} or native_or_empty{__field__="val"}"#,
+    ] {
+        let sql = format!("TQL EVAL (0, 0, '1s') {query}");
+        observer.clear();
+        let output = instance.do_query(&sql, scoped()).await.remove(0).unwrap();
+        let native = native_answer(output).await;
+        assert_native_rows_plan(&observer);
+        assert_eq!(
+            Answer {
+                value_types: vec![DataType::Float64, DataType::Float64],
+                rows: vec![(
+                    0,
+                    [("host".to_string(), "a".to_string())]
+                        .into_iter()
+                        .collect(),
+                    vec![String::new(), "6.0".to_string()],
+                )],
+            },
+            native,
+            "{query}: the empty side answers the field it named, with no sample"
+        );
+    }
+}
+
+/// An `or` of two named fields is refused under a node that pairs one field per sample.
+///
+/// The two values the `or` answers are two value columns, and a binary operation reads one value per
+/// label set: it would keep the left column and drop the right one. The route declines such a
+/// statement rather than answer it with a value missing, while a point-wise function, which reads
+/// every field, is planned.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_set_union_under_one_field_operand_is_refused() {
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_set_union_operand",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    execute_all(
+        &instance,
+        "CREATE TABLE native_or_operand (host STRING NULL, ts TIMESTAMP NOT NULL, v DOUBLE NULL, \
+             w DOUBLE NULL, PRIMARY KEY (host), TIME INDEX (ts)); \
+         INSERT INTO native_or_operand (host, ts, v, w) VALUES ('a', 0, 2, 6)",
+        QueryContext::arc(),
+    )
+    .await;
+
+    let both = r#"(native_or_operand{__field__="v"} or native_or_operand{__field__="w"})"#;
+    let one = r#"native_or_operand{__field__="v"}"#;
+    for query in [
+        // The union on the binary's right, then on its left.
+        format!("{one} + on(host) {both}"),
+        format!("{both} + on(host) {one}"),
+        // A scalar broadcast scales the vector's first field only.
+        format!("{both} * 2"),
+        // A node that reads every field passes both columns on, so the node above it is the one that
+        // would drop one: a point-wise map, an aggregate, and a window over a subquery.
+        format!("{one} + abs({both})"),
+        format!("abs({both}) + on(host) {one}"),
+        format!("{one} + on(host) sum({both})"),
+        format!("rate(({both})[5m:1m]) + on(host) {one}"),
+    ] {
+        let sql = format!("TQL EVAL (0, 0, '1s') {query}");
+        observer.clear();
+        assert_native_decline(
+            &instance,
+            &sql,
+            "set_union_under_a_single_field_operand",
+            &query,
+        )
+        .await;
+        assert!(
+            observer.fused().is_none(),
+            "{query}: the answer would drop one of the two fields"
+        );
+    }
+
+    // `and` and `unless` keep one side's samples and pair the sides' fields by position, so the
+    // compiler refuses a union operand before it is bound.
+    for query in [
+        format!("{both} and on(host) {one}"),
+        format!("{both} unless on(host) {one}"),
+    ] {
+        let sql = format!("TQL EVAL (0, 0, '1s') {query}");
+        observer.clear();
+        assert_native_decline(&instance, &sql, "no_kernel_for_the_statement_shape", &query).await;
+        assert!(
+            observer.fused().is_none(),
+            "{query}: a set operation is compiled over one field on each side"
+        );
+    }
+
+    // A point-wise function and an aggregate read every field of their input, so both values reach
+    // the answer: `sum` folds each field on its own and still answers one column per field.
+    for query in [
+        r#"abs(native_or_operand{__field__="v"} or native_or_operand{__field__="w"})"#,
+        r#"sum by (host) (native_or_operand{__field__="v"} or native_or_operand{__field__="w"})"#,
+    ] {
+        let sql = format!("TQL EVAL (0, 0, '1s') {query}");
+        observer.clear();
+        let native = native_answer(native_tql_output(&instance, &sql, true).await).await;
+        assert_native_rows_plan(&observer);
+        assert_eq!(
+            Answer {
+                value_types: vec![DataType::Float64, DataType::Float64],
+                rows: vec![(
+                    0,
+                    [("host".to_string(), "a".to_string())]
+                        .into_iter()
+                        .collect(),
+                    vec!["2.0".to_string(), "6.0".to_string()],
+                )],
+            },
+            native,
+            "{query}: every field reaches the answer"
+        );
+    }
+}
+
 /// A native rows result names each row after the metric it came from.
 ///
 /// The name is part of what the statement answers, not of how a result is displayed: `sum by

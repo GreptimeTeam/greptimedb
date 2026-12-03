@@ -185,6 +185,32 @@ pub enum SetOp {
     Unless,
 }
 
+/// How a set operation relates its two sides' fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetFields {
+    /// Both sides answer the same fields, paired by position: every `and` and `unless`, and the `or`
+    /// of two sides that did not each name their own field.
+    Paired,
+    /// Each side answers the field its own `__field__` matcher named, so the answer carries both.
+    Union,
+}
+
+impl SetFields {
+    /// The pairing `op` answers `declared` with.
+    ///
+    /// The compiler decides this from where each side's field comes from, and states the decision in
+    /// the fields the operation declares: an `or` that keeps both sides' fields declares more than
+    /// its left side's. Reading the decision back off those fields keeps it in the tree, which a
+    /// frontend and a datanode exchange.
+    pub fn of(op: SetOp, declared: &[FieldSpec], lhs: &SeriesSchema) -> Self {
+        if op == SetOp::Or && declared != lhs.fields.as_ref() {
+            Self::Union
+        } else {
+            Self::Paired
+        }
+    }
+}
+
 /// The schema of `binary_vectors` output: fields paired by position, named after the left side.
 pub fn binary_output_schema(lhs: &SeriesSchema, rhs: &SeriesSchema) -> Result<Arc<SeriesSchema>> {
     let grid = same_grid(lhs, rhs)?;
@@ -1079,11 +1105,12 @@ fn earliest_error(errors: Vec<(usize, u8, String)>) -> Result<()> {
     }
 }
 
-/// Applies a set operator at every grid point. Series keep their labels and values; fields are
-/// paired by position.
+/// Applies a set operator at every grid point. Series keep their labels and values; `fields` says
+/// whether they pair by position or by name.
 #[cfg(test)]
 pub(crate) fn set_vectors(
     op: SetOp,
+    fields: SetFields,
     labels: &MatchingLabels,
     lhs_schema: &SeriesSchema,
     lhs: &[Series],
@@ -1092,6 +1119,7 @@ pub(crate) fn set_vectors(
 ) -> Result<Vec<Series>> {
     set_vectors_with_reservation(
         op,
+        fields,
         labels,
         lhs_schema,
         lhs,
@@ -1102,10 +1130,12 @@ pub(crate) fn set_vectors(
 }
 
 /// Applies a set operator at every grid point, reporting its live workspace to `reserve` as
-/// [`binary_vectors_with_reservation`] does. Series keep their labels and values; fields are
-/// paired by position.
+/// [`binary_vectors_with_reservation`] does. Series keep their labels and values; `fields` says
+/// whether they pair by position or by name.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn set_vectors_with_reservation(
     op: SetOp,
+    fields: SetFields,
     labels: &MatchingLabels,
     lhs_schema: &SeriesSchema,
     lhs: &[Series],
@@ -1115,29 +1145,82 @@ pub(crate) fn set_vectors_with_reservation(
 ) -> Result<Vec<Series>> {
     let budget = &mut Budget::new(reserve);
     let grid = same_grid(lhs_schema, rhs_schema)?;
-    if lhs_schema.fields.len() != rhs_schema.fields.len() {
+    if fields == SetFields::Paired && lhs_schema.fields.len() != rhs_schema.fields.len() {
         return Err(DataFusionError::NotImplemented(
             "set operators between vectors with different field counts".into(),
         ));
     }
-    let width = lhs_schema.fields.len();
+    let output_fields = set_output_fields(fields, lhs_schema, rhs_schema);
+    let width = output_fields.len();
     budget.hold(output_bytes(width))?;
     let output = Arc::new(SeriesSchema {
-        fields: lhs_schema.fields.clone(),
+        fields: Arc::clone(&output_fields),
         eval_grid: Some(grid.clone()),
     });
+    // An `or` field only one side carries is filed from that side alone.
+    let pairs: Vec<(Option<usize>, Option<usize>)> = if fields == SetFields::Union {
+        output_fields
+            .iter()
+            .map(|field| {
+                (
+                    field_index(lhs_schema, &field.name),
+                    field_index(rhs_schema, &field.name),
+                )
+            })
+            .collect()
+    } else {
+        (0..width).map(|index| (Some(index), Some(index))).collect()
+    };
     let mut errors = Vec::new();
-    let mut fields = Vec::with_capacity(width);
-    for field in 0..width {
-        let lhs = Operand::try_new(lhs_schema, lhs, field)?;
-        let rhs = Operand::try_new(rhs_schema, rhs, field)?;
-        let results = set_field(op, labels, &grid, &lhs, &rhs, &mut errors, budget)?;
+    let mut results = Vec::with_capacity(width);
+    for (lhs_field, rhs_field) in pairs {
+        let lhs = field_operand(lhs_schema, lhs, lhs_field)?;
+        let rhs = field_operand(rhs_schema, rhs, rhs_field)?;
+        results.push(set_field(op, labels, &grid, lhs, rhs, &mut errors, budget)?);
         // The field's working tables are dropped here; only its filed results stay live.
         budget.phase(0)?;
-        fields.push(results);
     }
     earliest_error(errors)?;
-    merge_fields(fields, output, budget)
+    merge_fields(results, output, budget)
+}
+
+/// The fields a set operation answers.
+///
+/// A `Paired` operation keeps the left side's samples only, so it answers the left side's fields.
+/// A `Union` operation keeps both sides' samples, so it answers the left side's fields in their own
+/// order followed by the right side's own: two fields of one name are one field, where the left
+/// side's sample wins.
+pub fn set_output_fields(
+    fields: SetFields,
+    lhs: &SeriesSchema,
+    rhs: &SeriesSchema,
+) -> Arc<[FieldSpec]> {
+    if fields == SetFields::Paired {
+        return Arc::clone(&lhs.fields);
+    }
+    let mut output: Vec<FieldSpec> = lhs.fields.to_vec();
+    for field in rhs.fields.iter() {
+        if !output.iter().any(|existing| existing.name == field.name) {
+            output.push(field.clone());
+        }
+    }
+    output.into()
+}
+
+/// The position of the field `name` in `schema`.
+fn field_index(schema: &SeriesSchema, name: &str) -> Option<usize> {
+    schema.fields.iter().position(|field| *field.name == *name)
+}
+
+/// The operand view of one field, or `None` when that side does not carry it.
+fn field_operand<'a>(
+    schema: &SeriesSchema,
+    series: &'a [Series],
+    field: Option<usize>,
+) -> Result<Option<Operand<'a>>> {
+    field
+        .map(|field| Operand::try_new(schema, series, field))
+        .transpose()
 }
 
 /// The byte figures one set field's phases are charged from, read once from its operands.
@@ -1152,18 +1235,22 @@ struct SetFieldMetadata {
 
 fn set_field_metadata(
     labels: &MatchingLabels,
-    kept: &Operand<'_>,
-    filter: &Operand<'_>,
+    kept: Option<&Operand<'_>>,
+    filter: Option<&Operand<'_>>,
 ) -> SetFieldMetadata {
     let mut tables = 0usize;
-    for series in filter.series {
+    for series in filter.into_iter().flat_map(|filter| filter.series) {
         tables = tables
             .saturating_add(match_key_bytes(&series.metric, labels))
             .saturating_add(GROUP_SLOT_BYTES);
     }
     // `or` files the filter side's rows too, so both sides bound the keys and the message.
     let (mut scratch, mut text) = (0usize, 0usize);
-    for series in kept.series.iter().chain(filter.series) {
+    for series in kept
+        .into_iter()
+        .flat_map(|kept| kept.series.iter())
+        .chain(filter.into_iter().flat_map(|filter| filter.series.iter()))
+    {
         scratch = scratch
             .max(match_key_bytes(&series.metric, labels))
             .max(result_key_bytes(&series.metric));
@@ -1178,15 +1265,19 @@ fn set_field_metadata(
 
 /// Filters one field of the kept side by the presence of its match group on the filter side, and
 /// appends the first point where two kept rows share a label set as `(point, rank, message)`.
+///
+/// `or` answers both sides' fields, so one of them may be `None` there: a field only one side
+/// carries is filed from that side alone.
 fn set_field(
     op: SetOp,
     labels: &MatchingLabels,
     grid: &EvalGrid,
-    lhs: &Operand<'_>,
-    rhs: &Operand<'_>,
+    lhs: Option<Operand<'_>>,
+    rhs: Option<Operand<'_>>,
     errors: &mut Vec<(usize, u8, String)>,
     budget: &mut Budget<'_>,
 ) -> Result<Results> {
+    let (lhs, rhs) = (lhs.as_ref(), rhs.as_ref());
     let (kept, filter, keep_matched) = match op {
         SetOp::And => (lhs, rhs, true),
         SetOp::Unless => (lhs, rhs, false),
@@ -1195,10 +1286,15 @@ fn set_field(
     // Each group's bitmap grows this phase as the group is first met.
     let metadata = set_field_metadata(labels, kept, filter);
     budget.phase(metadata.tables.saturating_add(metadata.scratch))?;
-    let presence = group_presence(filter, labels, grid.spec().len as usize, budget)?;
+    let presence = match filter {
+        Some(filter) => group_presence(filter, labels, grid.spec().len as usize, budget)?,
+        None => HashMap::default(),
+    };
     let label_set = |metric: &SeriesLabels| result_set_bytes(metric, metric, &[]);
     let mut results = Results::default();
-    if op == SetOp::Or {
+    if op == SetOp::Or
+        && let Some(lhs) = lhs
+    {
         for index in 0..lhs.series.len() {
             let metric = &lhs.series[index].metric;
             let label_set = label_set(metric);
@@ -1219,28 +1315,30 @@ fn set_field(
             }
         }
     }
-    for (index, series) in kept.series.iter().enumerate() {
-        let label_set = label_set(&series.metric);
-        let bits = presence.get(&group_key(&series.metric, labels));
-        let mut cursor = kept.cursor(index);
-        let mut slot = RowSlot::Unfiled(&mut results.series);
-        for (point, row) in kept.positions(index) {
-            let sample = cursor.at(row);
-            if matches!(sample, SampleRef::Missing) {
-                continue;
-            }
-            let matched = bits.is_some_and(|bits| bits[point / 64] & (1 << (point % 64)) != 0);
-            if matched == keep_matched {
-                let value = owned(sample)?;
-                slot = slot.file(
-                    &mut results.totals,
-                    &series.metric,
-                    label_set,
-                    0,
-                    point,
-                    value,
-                    budget,
-                )?;
+    if let Some(kept) = kept {
+        for (index, series) in kept.series.iter().enumerate() {
+            let label_set = label_set(&series.metric);
+            let bits = presence.get(&group_key(&series.metric, labels));
+            let mut cursor = kept.cursor(index);
+            let mut slot = RowSlot::Unfiled(&mut results.series);
+            for (point, row) in kept.positions(index) {
+                let sample = cursor.at(row);
+                if matches!(sample, SampleRef::Missing) {
+                    continue;
+                }
+                let matched = bits.is_some_and(|bits| bits[point / 64] & (1 << (point % 64)) != 0);
+                if matched == keep_matched {
+                    let value = owned(sample)?;
+                    slot = slot.file(
+                        &mut results.totals,
+                        &series.metric,
+                        label_set,
+                        0,
+                        point,
+                        value,
+                        budget,
+                    )?;
+                }
             }
         }
     }

@@ -55,7 +55,8 @@ use promql::extension_plan::{
 };
 use promql::native::plan::{
     BoundInput, InstantValue, NativeExpr, NativeNode, NativeTree, NativeType,
-    binary_output_field_kind, fused_output_tags, native_tree_supported, uniform_field_kind,
+    binary_output_field_kind, fused_output_tags, native_tree_supported, set_union_refusal,
+    uniform_field_kind,
 };
 use promql::native::segment::{
     self, NATIVE_ORDERING, canonical_boundary_stages, canonical_local_prefix,
@@ -751,6 +752,12 @@ impl PromPlanner {
         let PromExpr::Binary(binary) = inner else {
             return Ok(None);
         };
+        // A set operator matches its two sides' label sets rather than pairing their values, so only
+        // the whole-expression attempt binds one; offering it here would record a cause of its own
+        // over the one that attempt reported.
+        if binary.op.is_set_operator() {
+            return Ok(None);
+        }
         let saved = self.ctx.clone();
         // Only vector sides are offered as frames below: a scalar is bound afterwards, against the
         // grid the frame it meets answers on.
@@ -1471,10 +1478,11 @@ impl PromPlanner {
                 .map(|(scan, ..)| scan)
                 .filter(|scan| !is_empty_discovered_input(scan)),
         ) || logical_ids_differ;
-        // An empty selector takes its field layout from the first real selector of the other
-        // operand of its enclosing set operation, since set operators pair fields by position.
-        // Otherwise it takes the statement's first real layout, or keeps the default when every
-        // selector is empty.
+        // A selector that reads no table answers the fields its own `__field__` matchers name; one
+        // that names no field takes the field layout of the first real selector of the other operand
+        // of its enclosing set operation, since set operators pair fields by position, or of the
+        // statement's first real selector. A statement whose selectors all read no table keeps the
+        // placeholder of the one that names nothing.
         let local_layouts = local_empty_layouts(&set_operations, &prepared);
         let statement_layout = prepared
             .iter()
@@ -1484,14 +1492,22 @@ impl PromPlanner {
             if !is_empty_discovered_input(&prepared[index].0) {
                 continue;
             }
-            let Some(schema) = local_layouts[index]
+            let borrowed = local_layouts[index]
                 .map(|sibling| Arc::clone(&prepared[sibling].1))
-                .or_else(|| statement_layout.as_ref().map(Arc::clone))
+                .or_else(|| statement_layout.as_ref().map(Arc::clone));
+            let Some(selector) = selectors.get(index) else {
+                return Err(DataFusionError::Internal(
+                    "an empty input has no selector of its own".to_string(),
+                ))
+                .context(DataFusionPlanningSnafu);
+            };
+            let Some(schema) = empty_input_layout(&prepared[index].1, borrowed, &selector.matchers)
             else {
-                continue;
+                // The fields this selection answers cannot be named without the table it reads.
+                return Ok(declined("field_matcher_has_no_empty_layout"));
             };
             prepared[index].0 = empty_discovered_frame(&schema)?;
-            prepared[index].1 = Arc::clone(&schema);
+            prepared[index].1 = schema;
         }
         let named_by_a_real_input = prepared
             .iter()
@@ -1583,6 +1599,14 @@ impl PromPlanner {
                     .into(),
             ))
             .context(DataFusionPlanningSnafu);
+        }
+        // A set operation that answers a field per side names columns of the scan, not labels of the
+        // row, so a node above it that pairs fields by position would keep one of them and drop the
+        // other. Only a statement's own answer carries both.
+        if let Some(reason) =
+            set_union_refusal(&compiled.tree, format == FusedOutputFormat::PlainRows)
+        {
+            return Ok(declined(reason));
         }
         // The unit each input hands its timestamps over in, which its evaluation is bound to.
         let mut input_time_units = Vec::with_capacity(prepared.len());
@@ -2212,8 +2236,9 @@ fn empty_discovered_series_schema(fields: Vec<String>) -> Arc<SeriesSchema> {
 
 /// The value fields an input that reads no table declares.
 ///
-/// The fields named by `=` `__field__` matchers, or the default field when no matcher states a name and
-/// the remaining operators keep it. `None` when nothing is left to declare.
+/// The fields the `=` `__field__` matchers name, less the ones `!=` and `!~` take away, as a real table's
+/// selection resolves them; or the default field when no matcher states a name and the remaining
+/// operators keep it. `None` when nothing is left to declare.
 fn empty_discovered_fields(matchers: Option<&[Matcher]>) -> Option<Vec<String>> {
     let Some(matchers) = matchers else {
         return Some(vec![DEFAULT_FIELD_COLUMN.to_string()]);
@@ -2227,14 +2252,53 @@ fn empty_discovered_fields(matchers: Option<&[Matcher]>) -> Option<Vec<String>> 
             fields.push(matcher.value.clone());
         }
     }
-    if !fields.is_empty() {
-        return Some(fields);
+    if fields.is_empty() {
+        // No matcher states a name, so the default field is the one these operators keep or drop.
+        let keeps_default = matchers
+            .iter()
+            .all(|matcher| matcher.is_match(DEFAULT_FIELD_COLUMN));
+        return keeps_default.then(|| vec![DEFAULT_FIELD_COLUMN.to_string()]);
     }
-    // No matcher states a name, so the default field is the one these operators keep or drop.
-    let keeps_default = matchers
-        .iter()
-        .all(|matcher| matcher.is_match(DEFAULT_FIELD_COLUMN));
-    keeps_default.then(|| vec![DEFAULT_FIELD_COLUMN.to_string()])
+    // Several `=` matchers name a union of fields, and the negative operators take fields away from it;
+    // a selection left with none reads no field of the table.
+    fields.retain(|field| {
+        matchers.iter().all(|matcher| match &matcher.op {
+            MatchOp::NotEqual | MatchOp::NotRe(_) => matcher.is_match(field),
+            _ => true,
+        })
+    });
+    (!fields.is_empty()).then_some(fields)
+}
+
+/// The layout an input that reads no table declares.
+///
+/// A `__field__` matcher names a column of the scan rather than a label of the row, so such a selection
+/// answers the fields it names, whatever layout the selector it is paired with holds: the names are
+/// what tells one answer from another, and two sides that name a different number of fields are refused
+/// where they are bound rather than narrowed to one. A selection with no `__field__` matcher answers
+/// `borrowed` - the layout a set operation beside it holds, which pairs the two by position - or
+/// `declared`, the placeholder it was prepared with, when nothing reads a table. `None` when a matcher
+/// states fields that cannot be named without the table.
+fn empty_input_layout(
+    declared: &Arc<SeriesSchema>,
+    borrowed: Option<Arc<SeriesSchema>>,
+    matchers: &Matchers,
+) -> Option<Arc<SeriesSchema>> {
+    let field_matchers = matchers.find_matchers(FIELD_COLUMN_MATCHER);
+    if field_matchers.is_empty() {
+        return Some(borrowed.unwrap_or_else(|| Arc::clone(declared)));
+    }
+    let fields = empty_discovered_fields(Some(&field_matchers))?;
+    Some(Arc::new(SeriesSchema {
+        fields: fields
+            .into_iter()
+            .map(|name| FieldSpec {
+                name: Arc::from(name),
+            })
+            .collect::<Vec<_>>()
+            .into(),
+        eval_grid: declared.eval_grid.clone(),
+    }))
 }
 
 /// Whether `expr` asks for `absent_over_time`, whose window is read through a fold that keeps the

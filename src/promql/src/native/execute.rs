@@ -69,7 +69,8 @@ use crate::raw_time::RawTimeUnit;
 use crate::select::{self, SortOrder};
 use crate::vector_match::{
     BinaryKind, BinaryMatching, Cardinality, DuplicateEvidence, FillValues, MatchingLabels,
-    binary_vectors_with_reservation, set_vectors_with_reservation, validate_binary_operand,
+    SetFields, binary_vectors_with_reservation, set_vectors_with_reservation,
+    validate_binary_operand,
 };
 
 #[cfg(test)]
@@ -1280,7 +1281,7 @@ enum PairKernel {
     /// An arithmetic or comparison operation between matched series.
     Binary(Arc<BinaryMatching>),
     /// `and`, `or` or `unless`, which keeps samples of either side as they are.
-    Set(BoundSetOp),
+    Set { op: BoundSetOp, fields: SetFields },
     /// `info`, whose left operand is the base and right operand the info series' sample times.
     Info(InfoSelector),
 }
@@ -1290,7 +1291,7 @@ impl PairKernel {
     fn node(&self) -> &'static str {
         match self {
             Self::Binary(_) => "the binary node",
-            Self::Set(_) => "the set node",
+            Self::Set { .. } => "the set node",
             Self::Info(_) => "the info node",
         }
     }
@@ -1466,9 +1467,10 @@ impl BinaryRuntime {
                         &mut reserve,
                     )
                 }
-                PairKernel::Set(set) => set_vectors_with_reservation(
-                    set.op,
-                    &set.labels,
+                PairKernel::Set { op, fields } => set_vectors_with_reservation(
+                    op.op,
+                    *fields,
+                    &op.labels,
                     left_schema,
                     left,
                     right_schema,
@@ -2912,7 +2914,19 @@ impl<'a> TreeBuilder<'a> {
                         "a set operation consumes two vectors".to_string(),
                     ));
                 };
-                let binary = self.pair(PairKernel::Set(op.clone()), [left_schema, right_schema]);
+                let Some(declared) = node.output.samples() else {
+                    return Err(DataFusionError::Execution(
+                        "a set operation produces evaluated samples".to_string(),
+                    ));
+                };
+                let fields = SetFields::of(op.op, &declared.fields, left_schema);
+                let binary = self.pair(
+                    PairKernel::Set {
+                        op: op.clone(),
+                        fields,
+                    },
+                    [left_schema, right_schema],
+                );
                 RuntimeOp::Binary {
                     left: Box::new(self.build(left, at("left"))?),
                     right: Box::new(self.build(right, at("right"))?),

@@ -28,12 +28,12 @@ use rand::{Rng, SeedableRng};
 
 use super::{
     BinaryMatching, BinaryOp, Budget, Cardinality, FillValues, MatchingLabels, ResultRows, Results,
-    SetOp, binary_vectors, binary_vectors_with_reservation, key_of, merge_fields,
+    SetFields, SetOp, binary_vectors, binary_vectors_with_reservation, key_of, merge_fields,
     merge_multi_field, merge_single_field, set_vectors, set_vectors_with_reservation,
 };
 use crate::grid_series::reference::{
     Dense, Labels, OwnedHistogram, Points, assert_histogram_close, assert_result_eq,
-    canonical_bits, close, field_schema, golden_cases, labels_of, metric_of, mixed_series,
+    canonical_bits, close, expand, field_schema, golden_cases, labels_of, metric_of, mixed_series,
     points_of, random_dense, run_ranges, sparse_series, vector_golden_cases,
 };
 use crate::grid_series::{GridSample, GridSeriesBuilder};
@@ -530,6 +530,7 @@ fn set_vectors_match_prometheus_reference() {
         });
         let actual = set_vectors(
             op,
+            SetFields::Paired,
             &labels,
             &lhs.schema,
             &lhs.series,
@@ -566,6 +567,7 @@ fn rejects_operands_on_other_grids_and_unpaired_or_fields() {
     assert!(matches!(
         set_vectors(
             SetOp::Or,
+            SetFields::Paired,
             &matching.labels,
             &lhs.schema,
             &lhs.series,
@@ -726,7 +728,15 @@ fn check_cases(text: &str) -> (usize, usize) {
                     "or" => SetOp::Or,
                     _ => SetOp::Unless,
                 };
-                set_vectors(op, &labels(spec[2], spec[3]), &schema, &lhs, &schema, &rhs)
+                set_vectors(
+                    op,
+                    SetFields::Paired,
+                    &labels(spec[2], spec[3]),
+                    &schema,
+                    &lhs,
+                    &schema,
+                    &rhs,
+                )
             }
             other => panic!("unknown case {other}"),
         };
@@ -923,7 +933,7 @@ fn histogram_operators_match_prometheus() {
             _ => None,
         };
         let actual = match set_op {
-            Some(op) => set_vectors(op, &labels, &schema, &lhs, &schema, &rhs),
+            Some(op) => set_vectors(op, SetFields::Paired, &labels, &schema, &lhs, &schema, &rhs),
             None => {
                 let matching = BinaryMatching {
                     op: binary_op(spec[0]),
@@ -1384,6 +1394,17 @@ fn budget_grid(points: usize) -> Arc<EvalGrid> {
     // The grid counts its points as a `u64`; every point count here is a small literal.
     let len = u64::try_from(points).unwrap();
     Arc::new(EvalGrid::try_new(GridSpec::try_new(0, 1, len).unwrap()).unwrap())
+}
+
+/// A schema of one field named `name` over `grid`.
+fn field_named(name: &str, grid: &Arc<EvalGrid>) -> Arc<SeriesSchema> {
+    Arc::new(SeriesSchema {
+        fields: vec![FieldSpec {
+            name: Arc::from(name),
+        }]
+        .into(),
+        eval_grid: Some(grid.clone()),
+    })
 }
 
 /// A single-field operand of `schema` holding its position number at each of `at`, with `job` set
@@ -3142,6 +3163,7 @@ fn a_set_operation_keeps_the_payload_of_the_sample_it_keeps() {
     let eval = |op: SetOp| {
         set_vectors(
             op,
+            SetFields::Paired,
             &labels,
             &schema,
             std::slice::from_ref(&lhs),
@@ -3195,6 +3217,7 @@ fn a_set_operation_holds_the_rows_it_keeps() {
         let mut seen = Vec::new();
         let output = set_vectors_with_reservation(
             op,
+            SetFields::Paired,
             &MatchingLabels::Ignoring(Vec::new()),
             &schema,
             &lhs,
@@ -3214,6 +3237,72 @@ fn a_set_operation_holds_the_rows_it_keeps() {
     assert!(
         and >= unless + POINTS * RESULT_ROW_SLOTS,
         "`and` holds {and} bytes and `unless` {unless}"
+    );
+}
+
+/// A field is part of which series a sample belongs to, though it is not a label: `or` answers the
+/// field each side carries even where the two sides' label sets are equal, while `and` and
+/// `unless` match on the labels alone, as Prometheus leaves `__name__` out of a match.
+#[test]
+fn a_set_operation_tells_two_fields_of_one_label_set_apart() {
+    let grid = budget_grid(3);
+    let value = field_named("v", &grid);
+    let other = field_named("w", &grid);
+    // Both sides answer the label set `{__name__="a", job="x"}`, at overlapping points.
+    let lhs = vec![budget_operand(&value, "a", &[0, 1])];
+    let rhs = vec![budget_operand(&other, "a", &[1, 2])];
+    let labels = MatchingLabels::Ignoring(Vec::new());
+    let answer = |op: SetOp,
+                  fields: SetFields,
+                  lhs_schema: &Arc<SeriesSchema>,
+                  rhs_schema: &Arc<SeriesSchema>| {
+        let series = set_vectors(op, fields, &labels, lhs_schema, &lhs, rhs_schema, &rhs)
+            .unwrap_or_else(|error| panic!("{op:?} over two fields: {error}"));
+        series
+            .iter()
+            .map(|series| (labels_of(&series.metric), expand(series)))
+            .collect::<Vec<_>>()
+    };
+    let ab = Labels::from([
+        ("__name__".to_string(), "a".to_string()),
+        ("job".to_string(), "x".to_string()),
+    ]);
+
+    // Each side's samples reach its own field, the right side's included where the left side
+    // already holds the label set.
+    assert_eq!(
+        answer(SetOp::Or, SetFields::Union, &value, &other),
+        [(
+            ab.clone(),
+            vec![
+                vec![Some(0.0), None],
+                vec![Some(1.0), Some(1.0)],
+                vec![None, Some(2.0)],
+            ]
+        )],
+        "`or` did not answer the field of each side"
+    );
+    // Two samples of one field and one label set are one series, and the left side's sample wins.
+    assert_eq!(
+        answer(SetOp::Or, SetFields::Union, &value, &value),
+        [(
+            ab.clone(),
+            vec![vec![Some(0.0)], vec![Some(1.0)], vec![Some(2.0)]]
+        )],
+        "`or` over one field must keep deduplicating by label set"
+    );
+    // The labels alone decide membership, so the left side's samples at the points its own field
+    // and the right side's `w` share are kept by `and` and dropped by `unless`, and answer the
+    // left side's field only.
+    assert_eq!(
+        answer(SetOp::And, SetFields::Paired, &value, &other),
+        [(ab.clone(), vec![vec![None], vec![Some(1.0)], vec![None]])],
+        "`and` must match on the labels alone"
+    );
+    assert_eq!(
+        answer(SetOp::Unless, SetFields::Paired, &value, &other),
+        [(ab, vec![vec![Some(0.0)], vec![None], vec![None]])],
+        "`unless` must match on the labels alone"
     );
 }
 
@@ -3263,6 +3352,7 @@ fn set_membership_of_crowded_sparse_groups_matches_the_reference() {
                 let expected = reference_set(op, &labels, &lhs.dense, &rhs.dense, points);
                 let actual = set_vectors(
                     op,
+                    SetFields::Paired,
                     &labels,
                     &lhs.schema,
                     &lhs.series,
@@ -3290,6 +3380,7 @@ fn a_set_operation_charges_its_presence_bitmaps() {
         let mut seen = Vec::new();
         set_vectors_with_reservation(
             SetOp::Unless,
+            SetFields::Paired,
             &MatchingLabels::On(vec![Arc::from("job")]),
             &schema,
             &lhs,

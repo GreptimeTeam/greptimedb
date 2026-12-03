@@ -35,7 +35,9 @@ use promql::native::plan::{
 };
 use promql::range_eval::RangeFunction;
 use promql::select::MatchOp;
-use promql::vector_match::{BinaryMatching, BinaryOp, Cardinality, MatchingLabels, SetOp};
+use promql::vector_match::{
+    BinaryMatching, BinaryOp, Cardinality, MatchingLabels, SetFields, SetOp,
+};
 use promql_parser::parser::{
     AtModifier, BinModifier, EvalStmt, Expr as PromExpr, NumberLiteral, Offset,
     VectorMatchFillValues,
@@ -45,6 +47,7 @@ use super::{
     CompiledInput, SelectorRequirement, SelectorTiming, compile, compile_selectors,
     compile_statement, validate_inputs,
 };
+use crate::promql::planner::FIELD_COLUMN_MATCHER;
 
 /// Whether a matching names its labels with `on` (`true`) or `ignoring` (`false`), and which.
 fn matching_labels(labels: &MatchingLabels) -> (bool, Vec<&str>) {
@@ -1642,6 +1645,102 @@ fn a_set_operation_refuses_a_fill_value_and_several_fields() {
         assert!(
             matches!(&error, DataFusionError::NotImplemented(message) if message.contains(&expected)),
             "{query}: {error}"
+        );
+    }
+}
+
+/// An `or` answers both sides' fields only when each side names its own with `__field__`.
+///
+/// A `__field__` matcher names a column of the scan rather than a label of the row, so two sides that
+/// name different columns answer different series even where their label sets are equal, and the
+/// `or` keeps both. Every other `or` pairs its sides' fields by position and answers the left side's
+/// one: a `vector(1)` fallback, an aggregate and a range function each name a field of their own.
+#[test]
+fn only_two_named_fields_answer_both_sides_of_an_or() {
+    // A scan of a `__field__` selection projects the column the matcher named.
+    let named_field = |requirement: &SelectorRequirement| {
+        let name = requirement
+            .matchers
+            .find_matchers(FIELD_COLUMN_MATCHER)
+            .first()
+            .map(|matcher| matcher.value.clone())
+            .unwrap_or_else(|| "value".to_string());
+        Ok(Arc::new(SeriesSchema {
+            fields: Arc::new([FieldSpec {
+                name: Arc::from(name),
+            }]),
+            eval_grid: None,
+        }))
+    };
+    for (query, fields, set_fields) in [
+        (
+            r#"a{__field__="v"} or a{__field__="w"}"#,
+            vec!["v", "w"],
+            SetFields::Union,
+        ),
+        // Two tables name their fields the way one table does.
+        (
+            r#"a{__field__="v"} or b{__field__="w"}"#,
+            vec!["v", "w"],
+            SetFields::Union,
+        ),
+        // One field is one field, however many sides name it.
+        (
+            r#"a{__field__="v"} or a{__field__="v"}"#,
+            vec!["v"],
+            SetFields::Paired,
+        ),
+        // A side that names no field answers the field its table carries.
+        ("a or b", vec!["value"], SetFields::Paired),
+        // A `vector` and an aggregate answer a field of their own, which the other side folds into.
+        (
+            r#"sum(a{__field__="v"}) or vector(1)"#,
+            vec!["v"],
+            SetFields::Paired,
+        ),
+        (
+            r#"a{__field__="v"} or vector(1)"#,
+            vec!["v"],
+            SetFields::Paired,
+        ),
+        // `and` and `unless` keep the left side's samples, so they answer its field.
+        (
+            r#"a{__field__="v"} and a{__field__="w"}"#,
+            vec!["v"],
+            SetFields::Paired,
+        ),
+        (
+            r#"a{__field__="v"} unless a{__field__="w"}"#,
+            vec!["v"],
+            SetFields::Paired,
+        ),
+        // A range function over a selection answers the field it makes, not the one named.
+        (
+            r#"rate(a{__field__="v"}[5m]) or rate(a{__field__="w"}[5m])"#,
+            vec!["v"],
+            SetFields::Paired,
+        ),
+    ] {
+        let compiled = compile_selectors(
+            &eval_stmt(query),
+            &named_field,
+            SeriesOrdering::KeyThenTime,
+            Some(FieldKind::Float),
+        )
+        .unwrap_or_else(|error| panic!("`{query}` was refused: {error}"));
+        let root = compiled.tree.root();
+        let (left, _, bound) = set_parts(root);
+        let output = evaluated(root);
+        let names = output
+            .fields
+            .iter()
+            .map(|field| field.name.to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(names, fields, "`{query}` answers the wrong fields");
+        assert_eq!(
+            SetFields::of(bound.op, &output.fields, evaluated(left)),
+            set_fields,
+            "`{query}` pairs its sides' fields the wrong way"
         );
     }
 }
