@@ -17,8 +17,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::write_queue::lock;
 
-/// Estimated fixed overhead charged for the inline `Record` and its queue
-/// bookkeeping; a layout test pins it to at least `size_of::<Record>()`.
+/// Estimated fixed overhead charged for the inline `Record` layout.
+/// A layout test pins it to at least `size_of::<Record>()`.
 const PER_RECORD_OVERHEAD: u64 = 272;
 
 /// Estimated fixed overhead charged for completion state that can outlive a

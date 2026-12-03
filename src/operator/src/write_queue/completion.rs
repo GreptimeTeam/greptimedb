@@ -32,12 +32,12 @@ pub enum CompletionError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompletionWait {
     Applied,
-    /// The recorded settlement is not [`FinalSettlement::Applied`].
+    /// A terminal settlement was published before the deadline.
     ///
-    /// [`FinalSettlement::IssueUnknown`] does not mean the write definitely
-    /// failed: the outcome is unknown, so this variant must not be used to
-    /// conclude that the write was not applied.
-    NonApplied(FinalSettlement),
+    /// The actual outcome must be read from the contained settlement.
+    /// [`FinalSettlement::IssueUnknown`] does not mean the write was
+    /// definitely not applied.
+    Settled(FinalSettlement),
     /// The deadline passed without a settlement recorded before it. The record
     /// is not cancelled.
     Timeout,
@@ -142,7 +142,7 @@ impl CompletionEntry {
             return Some(if settled.settled_at < deadline {
                 match settled.settlement {
                     FinalSettlement::Applied => CompletionWait::Applied,
-                    other => CompletionWait::NonApplied(other),
+                    other => CompletionWait::Settled(other),
                 }
             } else {
                 CompletionWait::Timeout

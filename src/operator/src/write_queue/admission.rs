@@ -103,6 +103,9 @@ impl Admission {
     /// record in the `Runnable` state. Publication only makes the record
     /// eligible for replay; it does not start replay execution.
     ///
+    /// The transition to `Runnable` is the publication linearization point;
+    /// the retry window starts immediately before it.
+    ///
     /// A record whose region id and planning-time sidecar disagree on the
     /// owning table is rejected before any charge is taken, and every
     /// rejection path leaves the ledger unchanged.
@@ -126,11 +129,6 @@ impl Admission {
         if record.request_region_id() != Some(record.region_id) {
             return Err(RejectReason::Unavailable);
         }
-        // A retry budget whose deadline is not representable cannot be
-        // admitted; reject before this path takes any charge.
-        record
-            .start_admission_window(Instant::now())
-            .map_err(|_| RejectReason::Unavailable)?;
 
         let exclusive_bytes = record.exclusive_bytes().ok_or(RejectReason::Unmeasurable)?;
         // Shared guards are charged on their original ledger. Admitting one
@@ -142,16 +140,22 @@ impl Admission {
         {
             return Err(RejectReason::Unavailable);
         }
-        let charges = self.inner.ledger.reserve_admission(exclusive_bytes)?;
-        // Entry ids are finite and never wrap; an exhausted counter rejects the
-        // admission, and the early return drops `charges` to restore the
-        // reservation.
+        // Entry ids are finite; check availability before taking any reservation,
+        // but commit the counter only after every fallible step succeeds.
         let entry_id = state.next_entry_id;
-        state.next_entry_id = entry_id.checked_add(1).ok_or(RejectReason::Unavailable)?;
+        let next_entry_id = entry_id.checked_add(1).ok_or(RejectReason::Unavailable)?;
+
+        let charges = self.inner.ledger.reserve_admission(exclusive_bytes)?;
+        // Sample the retry window only after the reservation succeeds, so time
+        // spent waiting for the ledger lock does not consume the retry budget.
+        record
+            .start_admission_window(Instant::now())
+            .map_err(|_| RejectReason::Unavailable)?;
+        state.next_entry_id = next_entry_id;
 
         record.assign_entry_id(entry_id);
-        // The state was checked as `Admitted` above and this method owns the
-        // record, so the transition cannot fail.
+        // This transition is the publication linearization point: the retry
+        // window starts immediately before it.
         record
             .transition(RecordState::Runnable)
             .expect("admitted record must become runnable");

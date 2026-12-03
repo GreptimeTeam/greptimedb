@@ -1123,7 +1123,7 @@ async fn test_concurrent_waiters_all_observe_settlement() {
     let (first, second) = tokio::join!(completion.wait(deadline), completion.wait(deadline),);
     settle.await.unwrap().unwrap();
 
-    let expected = CompletionWait::NonApplied(FinalSettlement::IssueUnknown);
+    let expected = CompletionWait::Settled(FinalSettlement::IssueUnknown);
     assert_eq!(first, expected);
     assert_eq!(second, expected);
 }
@@ -1324,21 +1324,25 @@ async fn test_wait_returns_applied_settled_before_deadline() {
 }
 
 #[tokio::test]
-async fn test_wait_returns_non_applied_settled_before_deadline() {
-    let ledger = MemoryLedger::new(u64::MAX, 10);
-    let (entry, completion) = completion_entry_handle(&ledger);
-    let deadline = Instant::now();
-    entry
-        .settle_at(
-            FinalSettlement::IssueUnknown,
-            deadline - Duration::from_millis(1),
-        )
-        .unwrap();
+async fn test_wait_returns_settled_outcomes_before_deadline() {
+    for settlement in [
+        FinalSettlement::IssueUnknown,
+        FinalSettlement::StaleTarget,
+        FinalSettlement::ObservedFailure,
+        FinalSettlement::ReplayNotSent,
+    ] {
+        let ledger = MemoryLedger::new(u64::MAX, 10);
+        let (entry, completion) = completion_entry_handle(&ledger);
+        let deadline = Instant::now();
+        entry
+            .settle_at(settlement, deadline - Duration::from_millis(1))
+            .unwrap();
 
-    assert_eq!(
-        completion.wait(deadline).await,
-        CompletionWait::NonApplied(FinalSettlement::IssueUnknown)
-    );
+        assert_eq!(
+            completion.wait(deadline).await,
+            CompletionWait::Settled(settlement)
+        );
+    }
 }
 
 #[tokio::test]

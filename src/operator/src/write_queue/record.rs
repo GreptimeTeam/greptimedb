@@ -399,7 +399,12 @@ impl Record {
 
 #[cfg(test)]
 mod tests {
+    use api::v1::region::region_request::Body;
+    use api::v1::region::{InsertRequest, InsertRequests};
+
     use super::*;
+    use crate::write_queue::admission::Admission;
+    use crate::write_queue::ledger::{MemoryLedger, RejectReason};
 
     fn record() -> Record {
         let region_id = RegionId::new(1024, 1);
@@ -437,6 +442,27 @@ mod tests {
         .unwrap()
     }
 
+    fn publishable_record() -> Record {
+        let mut record = record();
+        let region_id = record.region_id;
+        record.request = Arc::new(RegionRequest {
+            header: None,
+            body: Some(Body::Inserts(InsertRequests {
+                requests: vec![InsertRequest {
+                    region_id: region_id.as_u64(),
+                    rows: None,
+                    partition_expr_version: None,
+                    skip_wal: false,
+                }],
+            })),
+        });
+        record.charge = Some(RecordCharge::Estimated {
+            exclusive_bytes: 0,
+            shared: Vec::new(),
+        });
+        record
+    }
+
     #[test]
     fn test_start_admission_window_overflow_leaves_window_unchanged() {
         let mut record = record();
@@ -448,5 +474,27 @@ mod tests {
             Err(RecordInitError::DeadlineOverflow)
         );
         assert_eq!(record.retry_window(), before);
+    }
+
+    #[test]
+    fn test_publish_deadline_overflow_restores_reservation_and_entry_id() {
+        let ledger = MemoryLedger::new(u64::MAX, 1);
+        let admission = Admission::new(ledger.clone());
+        let mut record = publishable_record();
+        record.retry_budget = Duration::MAX;
+
+        assert!(matches!(
+            admission.publish(record),
+            Err(RejectReason::Unavailable)
+        ));
+        assert_eq!(ledger.retained_bytes(), 0);
+        assert_eq!(ledger.retained_records(), 0);
+
+        let admitted = admission.publish(publishable_record()).unwrap();
+        assert_eq!(admitted.record().entry_id(), Some(0));
+        assert_eq!(ledger.retained_records(), 1);
+        drop(admitted);
+        assert_eq!(ledger.retained_bytes(), 0);
+        assert_eq!(ledger.retained_records(), 0);
     }
 }
