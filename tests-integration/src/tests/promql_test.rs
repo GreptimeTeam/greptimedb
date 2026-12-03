@@ -20,6 +20,7 @@ use api::v1::value::ValueData;
 use api::v1::{
     ColumnDataType, ColumnSchema, Row, RowInsertRequest, RowInsertRequests, Rows, SemanticType,
 };
+use axum::Router;
 use common_base::Plugins;
 use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
 use common_error::ext::ErrorExt;
@@ -55,7 +56,8 @@ use store_api::region_engine::RawLabelSource;
 use table::table::scan::SeriesScanExec;
 
 use super::test_util::{
-    both_instances_cases, check_unordered_output_stream, distributed, standalone,
+    PromRangeQuery, both_instances_cases, check_unordered_output_stream, distributed,
+    prometheus_http_app, rollup_cache_options, standalone,
 };
 use crate::cluster::GreptimeDbClusterBuilder;
 use crate::standalone::GreptimeDbStandaloneBuilder;
@@ -21310,4 +21312,584 @@ async fn windowed_promql_evaluation_matches_full_range_evaluation() {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The rollup cache over the widened allowlist.
+//
+// The allowlist above decides which shapes a window may evaluate; the frontend's rollup cache is
+// what asks for those windows. The differential below drives a cache-enabled instance through the
+// Prometheus range endpoint and compares every request the cache serves with the same request
+// bypassed (`nocache=1`), which runs the original plan over the whole span: a shape is covered when
+// the cache answers the rows the original plan answers, not when it agrees with itself.
+// ---------------------------------------------------------------------------------------------
+
+const ROLLUP_CACHE_TABLE: &str = "rollup_cache_allowlist";
+/// The differential grid: one point a minute for an hour, starting on a canonical chunk bound of
+/// the cache the instance is built with (twenty-minute chunks at a one-minute step).
+const ROLLUP_CACHE_START_MS: i64 = 1_700_000_400_000;
+const ROLLUP_CACHE_STEP_MS: i64 = 60_000;
+/// Grid indices `0..ROLLUP_CACHE_POINTS`: the three whole chunks `[0, 20)`, `[20, 40)` and
+/// `[40, 60)`, with no direct span at either edge.
+const ROLLUP_CACHE_POINTS: usize = 60;
+/// The points of one chunk of that cache.
+const ROLLUP_CACHE_CHUNK_POINTS: usize = 20;
+const ROLLUP_CACHE_RANGE: &str = "5m";
+/// The step and the lookback the endpoint states, in seconds; the lookback is part of the chunk key.
+const ROLLUP_CACHE_STEP: &str = "60";
+const ROLLUP_CACHE_LOOKBACK: &str = "300";
+
+fn rollup_cache_timestamp(index: usize) -> i64 {
+    ROLLUP_CACHE_START_MS + index as i64 * ROLLUP_CACHE_STEP_MS
+}
+
+/// The `start` and `end` parameters of a request over the grid indices `[first, last)`, in the
+/// seconds the Prometheus endpoint states.
+fn rollup_cache_span(first: usize, last: usize) -> (String, String) {
+    (
+        (rollup_cache_timestamp(first) / 1000).to_string(),
+        (rollup_cache_timestamp(last - 1) / 1000).to_string(),
+    )
+}
+
+/// The samples of [`ROLLUP_CACHE_TABLE`]: three series over the differential grid.
+///
+/// - `a` is a counter with a hole from index 28 to index 49: twenty-one minutes without a sample,
+///   longer than the range it folds and longer than one chunk, so a chunk of the answer holds
+///   points the series is missing at while `rate` still answers on both sides of the hole.
+/// - `b` samples from index 25 on, after the first chunk's last point, so the first chunk of the
+///   answer names one series fewer than the later ones.
+/// - `c` samples the range edge of index 20: exactly at `t20 - 5m`, which `rate(c[5m])` leaves
+///   out, one millisecond inside it, and at `t20` itself.
+fn rollup_cache_samples() -> Vec<(&'static str, i64, f64)> {
+    let mut samples = Vec::new();
+    for index in 0..ROLLUP_CACHE_POINTS {
+        let timestamp = rollup_cache_timestamp(index);
+        if !(28..=49).contains(&index) {
+            samples.push(("a", timestamp, 100.0 + 7.0 * index as f64));
+        }
+        if index >= 25 {
+            samples.push(("b", timestamp, 1000.0 + 3.0 * (index - 25) as f64));
+        }
+    }
+    let edge = rollup_cache_timestamp(20) - 300_000;
+    samples.push(("c", edge, 1.0));
+    samples.push(("c", edge + 1, 2.0));
+    samples.push(("c", rollup_cache_timestamp(20), 7.0));
+    samples.sort_by_key(|(_, timestamp, _)| *timestamp);
+    samples
+}
+
+fn rollup_cache_setup() -> String {
+    let rows = rollup_cache_samples()
+        .into_iter()
+        .map(|(host, timestamp, value)| format!("('{host}', {timestamp}, {value})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "CREATE TABLE {ROLLUP_CACHE_TABLE} (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY(host)); \
+         INSERT INTO {ROLLUP_CACHE_TABLE} (host, ts, val) VALUES {rows}"
+    )
+}
+
+/// `text` with everything but the unreserved URI characters escaped, which keeps the brackets,
+/// commas, and operators of a PromQL expression inside one query parameter.
+fn rollup_cache_parameter(text: &str) -> String {
+    let mut encoded = String::with_capacity(text.len() + 8);
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                encoded.push(byte as char)
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
+}
+
+/// The rows of a Prometheus range answer, canonicalised as `(series, timestamp, value)`.
+///
+/// A series is its sorted label set and a value is the text the endpoint answered, so the two paths
+/// agree only on the whole row, duplicates included, and never by the order the endpoint happens to
+/// return series or samples in.
+async fn rollup_cache_rows(
+    app: &Router,
+    request: &PromRangeQuery<'_>,
+) -> Vec<(String, i64, String)> {
+    use tower::ServiceExt;
+
+    let mut uri = format!(
+        "/v1/prometheus/api/v1/query_range?query={}&start={}&end={}&step={}&lookback={}",
+        rollup_cache_parameter(request.query),
+        request.start,
+        request.end,
+        request.step,
+        request.lookback
+    );
+    if request.nocache {
+        uri.push_str("&nocache=1");
+    }
+    let http_request = axum::http::Request::builder()
+        .method("GET")
+        .uri(uri)
+        // The handler reads its parameters from the query string or from a form body,
+        // and its form extractor requires the header even when the body is empty.
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(http_request).await.unwrap();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_else(|_| {
+        panic!(
+            "the range answer is not JSON: {}",
+            String::from_utf8_lossy(&body)
+        )
+    });
+    assert!(
+        status.is_success(),
+        "the range query failed: {status} {body}"
+    );
+    assert_eq!("success", body["status"], "{body}");
+    let result = body["data"]["result"]
+        .as_array()
+        .unwrap_or_else(|| panic!("the range answer holds a result: {body}"));
+    let mut rows = Vec::new();
+    for series in result {
+        let labels = series["metric"]
+            .as_object()
+            .unwrap_or_else(|| panic!("a series holds its labels: {body}"));
+        let mut labels = labels
+            .iter()
+            .map(|(name, value)| {
+                let value = value
+                    .as_str()
+                    .unwrap_or_else(|| panic!("a series label value is a string: {body}"));
+                format!("{name}={value}")
+            })
+            .collect::<Vec<_>>();
+        labels.sort();
+        let name = labels.join(",");
+        let samples = series["values"]
+            .as_array()
+            .unwrap_or_else(|| panic!("the series holds its samples: {body}"));
+        for sample in samples {
+            let timestamp = sample[0]
+                .as_f64()
+                .unwrap_or_else(|| panic!("a sample timestamp is a number: {body}"));
+            let value = sample[1]
+                .as_str()
+                .unwrap_or_else(|| panic!("a sample value is a string: {body}"));
+            rows.push((
+                name.clone(),
+                (timestamp * 1000.0).round() as i64,
+                value.to_string(),
+            ));
+        }
+    }
+    rows.sort();
+    rows
+}
+
+/// The rows of `rows` at grid indices `[first, last)`.
+fn rollup_cache_span_rows(
+    rows: &[(String, i64, String)],
+    first: usize,
+    last: usize,
+) -> Vec<(String, i64, String)> {
+    let span = rollup_cache_timestamp(first)..=rollup_cache_timestamp(last - 1);
+    rows.iter()
+        .filter(|(_, timestamp, _)| span.contains(timestamp))
+        .cloned()
+        .collect()
+}
+
+/// How many rows the whole-span answer of a shape holds on the differential fixture.
+///
+/// The count is what keeps the differential from comparing emptiness with emptiness: a shape that
+/// answered nothing would otherwise agree with itself. `rate` answers where its window holds two
+/// samples, the `_over_time` shapes where it holds one, and the pointwise shapes over `rate` where
+/// `rate` answers at all.
+const ROLLUP_CACHE_RATE_ROWS: usize = 78;
+const ROLLUP_CACHE_OVER_TIME_ROWS: usize = 87;
+const ROLLUP_CACHE_SUM_RATE_ROWS: usize = 59;
+
+/// A standalone instance with the rollup cache installed, which the differentials below drive
+/// through the Prometheus range endpoint.
+async fn rollup_cache_standalone(name: &str) -> crate::standalone::GreptimeDbStandalone {
+    GreptimeDbStandaloneBuilder::new(name)
+        .with_promql_rollup_cache(rollup_cache_options())
+        // `clamp` has no kernel on the existing route, so the shapes are compared on the native
+        // route; the cached and the bypassed requests are planned the same way either way.
+        .with_query_options(QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        })
+        .build()
+        .await
+}
+
+/// The widened allowlist end to end: every shape below is served by the rollup cache, and what it
+/// serves is the rows the original plan answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn rollup_cache_answers_the_widened_allowlist_like_the_original_plan() {
+    common_telemetry::init_default_ut_logging();
+    let instance = rollup_cache_standalone("rollup_cache_allowlist").await;
+    let frontend = instance.fe_instance().clone();
+    let cache = frontend
+        .promql_rollup_cache()
+        .expect("the test instance installs the cache")
+        .clone();
+    execute_all(&frontend, &rollup_cache_setup(), QueryContext::arc()).await;
+    let app = prometheus_http_app(&frontend);
+
+    let (whole_start, whole_end) = rollup_cache_span(0, ROLLUP_CACHE_POINTS);
+    let (shifted_start, shifted_end) = rollup_cache_span(3, ROLLUP_CACHE_POINTS - 3);
+
+    for (query, expected_rows) in [
+        (
+            format!("rate({ROLLUP_CACHE_TABLE}[{ROLLUP_CACHE_RANGE}])"),
+            ROLLUP_CACHE_RATE_ROWS,
+        ),
+        (
+            format!("irate({ROLLUP_CACHE_TABLE}[{ROLLUP_CACHE_RANGE}])"),
+            ROLLUP_CACHE_RATE_ROWS,
+        ),
+        (
+            format!("increase({ROLLUP_CACHE_TABLE}[{ROLLUP_CACHE_RANGE}])"),
+            ROLLUP_CACHE_RATE_ROWS,
+        ),
+        (
+            format!("avg_over_time({ROLLUP_CACHE_TABLE}[{ROLLUP_CACHE_RANGE}])"),
+            ROLLUP_CACHE_OVER_TIME_ROWS,
+        ),
+        (
+            format!("max_over_time({ROLLUP_CACHE_TABLE}[{ROLLUP_CACHE_RANGE}])"),
+            ROLLUP_CACHE_OVER_TIME_ROWS,
+        ),
+        (
+            format!("count_over_time({ROLLUP_CACHE_TABLE}[{ROLLUP_CACHE_RANGE}])"),
+            ROLLUP_CACHE_OVER_TIME_ROWS,
+        ),
+        (
+            format!("sum(rate({ROLLUP_CACHE_TABLE}[{ROLLUP_CACHE_RANGE}])) * 60"),
+            ROLLUP_CACHE_SUM_RATE_ROWS,
+        ),
+        (
+            format!("abs(rate({ROLLUP_CACHE_TABLE}[{ROLLUP_CACHE_RANGE}]))"),
+            ROLLUP_CACHE_RATE_ROWS,
+        ),
+        (
+            format!("clamp(irate({ROLLUP_CACHE_TABLE}[{ROLLUP_CACHE_RANGE}]), 0, 1)"),
+            ROLLUP_CACHE_RATE_ROWS,
+        ),
+    ] {
+        let query = query.as_str();
+        let whole = || {
+            PromRangeQuery::new(
+                query,
+                &whole_start,
+                &whole_end,
+                ROLLUP_CACHE_STEP,
+                ROLLUP_CACHE_LOOKBACK,
+            )
+        };
+        let what = |span: &str| format!("{query}, {span}");
+
+        // The baseline every pattern below is compared with: the original plan over the whole
+        // span, which the cache never sees.
+        let bypassed = rollup_cache_rows(&app, &whole().without_cache()).await;
+        assert_eq!(
+            expected_rows,
+            bypassed.len(),
+            "{}",
+            what("the original plan answered another number of rows")
+        );
+
+        // (i) A cold request fills the whole span as one run of adjacent misses.
+        frontend.clear_promql_rollup_cache();
+        let (hits, entries) = (cache.hit_count(), cache.entry_count());
+        let cold = rollup_cache_rows(&app, &whole()).await;
+        assert_eq!(bypassed, cold, "{}", what("the cold fill"));
+        assert_eq!(
+            hits,
+            cache.hit_count(),
+            "{}",
+            what("a cold request served nothing")
+        );
+        assert_eq!(
+            entries + 3,
+            cache.entry_count(),
+            "{}",
+            what("the coalesced fill did not store every whole chunk")
+        );
+        assert!(
+            !cold
+                .iter()
+                .any(|(series, timestamp, _)| series.contains("host=b")
+                    && *timestamp < rollup_cache_timestamp(ROLLUP_CACHE_CHUNK_POINTS)),
+            "{}",
+            what("the first chunk answered a series that starts later")
+        );
+
+        // (ii) The two edge chunks are filled on their own, so the whole-span request misses the
+        // middle chunk alone and hits both of the others.
+        frontend.clear_promql_rollup_cache();
+        let hits = cache.hit_count();
+        for (first, last) in [
+            (0, ROLLUP_CACHE_CHUNK_POINTS),
+            (2 * ROLLUP_CACHE_CHUNK_POINTS, ROLLUP_CACHE_POINTS),
+        ] {
+            let (start, end) = rollup_cache_span(first, last);
+            let filled = rollup_cache_rows(
+                &app,
+                &PromRangeQuery::new(
+                    query,
+                    &start,
+                    &end,
+                    ROLLUP_CACHE_STEP,
+                    ROLLUP_CACHE_LOOKBACK,
+                ),
+            )
+            .await;
+            assert_eq!(
+                rollup_cache_span_rows(&bypassed, first, last),
+                filled,
+                "{}",
+                what("a chunk filled on its own answered another span")
+            );
+        }
+        let middle = rollup_cache_rows(&app, &whole()).await;
+        assert_eq!(bypassed, middle, "{}", what("the isolated middle miss"));
+        assert_eq!(
+            hits + 2,
+            cache.hit_count(),
+            "{}",
+            what("the request between the two filled chunks hit neither of them")
+        );
+        assert_eq!(
+            3,
+            cache.entry_count(),
+            "{}",
+            what("the middle miss filled more than the one chunk it read")
+        );
+
+        // (iii) A request shifted inside the same chunk phase reuses the middle chunk and reads
+        // only its edges directly.
+        let hits = cache.hit_count();
+        let shifted = || {
+            PromRangeQuery::new(
+                query,
+                &shifted_start,
+                &shifted_end,
+                ROLLUP_CACHE_STEP,
+                ROLLUP_CACHE_LOOKBACK,
+            )
+        };
+        let shifted_cached = rollup_cache_rows(&app, &shifted()).await;
+        let shifted_bypassed = rollup_cache_rows(&app, &shifted().without_cache()).await;
+        assert_eq!(
+            shifted_bypassed,
+            shifted_cached,
+            "{}",
+            what("the shifted request")
+        );
+        assert_eq!(
+            rollup_cache_span_rows(&bypassed, 3, ROLLUP_CACHE_POINTS - 3),
+            shifted_cached,
+            "{}",
+            what("the shifted request answered another part of the grid")
+        );
+        assert_eq!(
+            hits + 1,
+            cache.hit_count(),
+            "{}",
+            what("the shifted request did not reuse the one chunk it covers")
+        );
+        assert_eq!(
+            3,
+            cache.entry_count(),
+            "{}",
+            what("the direct edges of the shifted request were stored")
+        );
+    }
+}
+
+const ROLLUP_CACHE_MIXED_TABLE: &str = "rollup_cache_mixed";
+/// Grid indices `0..ROLLUP_CACHE_MIXED_POINTS` at the differential step: four canonical chunks of
+/// the cache the instance is built with.
+const ROLLUP_CACHE_MIXED_POINTS: usize = 88;
+/// A request that starts and ends mid-chunk, so it leaves a partial head, the three whole chunks
+/// `[20, 40)`, `[40, 60)` and `[60, 80)`, and a partial tail.
+const ROLLUP_CACHE_MIXED_START: usize = 7;
+const ROLLUP_CACHE_MIXED_END: usize = 87;
+
+/// The samples of [`ROLLUP_CACHE_MIXED_TABLE`]: two series over the whole grid whose values name
+/// the chunk they sit in, so a chunk served for another one shows in the answer itself and not
+/// only in the cache's counters.
+fn rollup_cache_mixed_samples() -> Vec<(&'static str, i64, f64)> {
+    let mut samples = Vec::new();
+    for index in 0..ROLLUP_CACHE_MIXED_POINTS {
+        let timestamp = rollup_cache_timestamp(index);
+        let chunk = (index / ROLLUP_CACHE_CHUNK_POINTS) as f64 * 1000.0;
+        samples.push(("a", timestamp, chunk + index as f64));
+        samples.push(("b", timestamp, chunk + index as f64 + 5000.0));
+    }
+    samples
+}
+
+fn rollup_cache_mixed_setup() -> String {
+    let rows = rollup_cache_mixed_samples()
+        .into_iter()
+        .map(|(host, timestamp, value)| format!("('{host}', {timestamp}, {value})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "CREATE TABLE {ROLLUP_CACHE_MIXED_TABLE} (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY(host)); \
+         INSERT INTO {ROLLUP_CACHE_MIXED_TABLE} (host, ts, val) VALUES {rows}"
+    )
+}
+
+/// A request served partly from memory, partly by a read, and partly directly is the same answer
+/// as the original plan's: the rows of the chunks, the refilled chunk, and the direct edges have to
+/// join into the answer the uncached statement gives, per series and point for point.
+#[tokio::test(flavor = "multi_thread")]
+async fn rollup_cache_serves_a_mixed_request_like_the_original_plan() {
+    common_telemetry::init_default_ut_logging();
+    let instance = rollup_cache_standalone("rollup_cache_mixed").await;
+    let frontend = instance.fe_instance().clone();
+    let cache = frontend
+        .promql_rollup_cache()
+        .expect("the test instance installs the cache")
+        .clone();
+    execute_all(&frontend, &rollup_cache_mixed_setup(), QueryContext::arc()).await;
+    let app = prometheus_http_app(&frontend);
+
+    let query = format!("avg_over_time({ROLLUP_CACHE_MIXED_TABLE}[{ROLLUP_CACHE_RANGE}])");
+    let query = query.as_str();
+    let (start, end) = rollup_cache_span(ROLLUP_CACHE_MIXED_START, ROLLUP_CACHE_MIXED_END + 1);
+    let whole = || {
+        PromRangeQuery::new(
+            query,
+            &start,
+            &end,
+            ROLLUP_CACHE_STEP,
+            ROLLUP_CACHE_LOOKBACK,
+        )
+    };
+
+    // The baseline: the same statement, start, end and step, run without the cache.
+    let uncached = rollup_cache_rows(&app, &whole().without_cache()).await;
+    let points = ROLLUP_CACHE_MIXED_END - ROLLUP_CACHE_MIXED_START + 1;
+    assert_eq!(
+        2 * points,
+        uncached.len(),
+        "the original plan answers both series at every requested point"
+    );
+    assert!(
+        uncached
+            .iter()
+            .any(|(series, _, _)| series.contains("host=a"))
+            && uncached
+                .iter()
+                .any(|(series, _, _)| series.contains("host=b")),
+        "the answer carries both series"
+    );
+
+    // (1) Cold: one run of adjacent misses fills the three whole chunks.
+    frontend.clear_promql_rollup_cache();
+    let hits = cache.hit_count();
+    let cold = rollup_cache_rows(&app, &whole()).await;
+    assert_eq!(uncached, cold, "the cold request");
+    assert_eq!(hits, cache.hit_count(), "a cold request serves nothing");
+    assert_eq!(
+        3,
+        cache.entry_count(),
+        "the cold request fills the three whole chunks"
+    );
+
+    // (2) Fill the two outer chunks on their own, so the interior one is the only one missing.
+    frontend.clear_promql_rollup_cache();
+    let hits = cache.hit_count();
+    for (first, last) in [
+        (ROLLUP_CACHE_CHUNK_POINTS, 2 * ROLLUP_CACHE_CHUNK_POINTS),
+        (3 * ROLLUP_CACHE_CHUNK_POINTS, 4 * ROLLUP_CACHE_CHUNK_POINTS),
+    ] {
+        let (first_start, first_end) = rollup_cache_span(first, last);
+        let filled = rollup_cache_rows(
+            &app,
+            &PromRangeQuery::new(
+                query,
+                &first_start,
+                &first_end,
+                ROLLUP_CACHE_STEP,
+                ROLLUP_CACHE_LOOKBACK,
+            ),
+        )
+        .await;
+        assert_eq!(
+            rollup_cache_span_rows(&uncached, first, last),
+            filled,
+            "the chunk of [{first}, {last}) answered another span"
+        );
+    }
+    assert_eq!(hits, cache.hit_count(), "filling the chunks serves nothing");
+    assert_eq!(
+        2,
+        cache.entry_count(),
+        "the two outer chunks are stored before the mixed request"
+    );
+
+    // (3) The mixed request: both outer chunks are served, the interior one is read and stored.
+    let mixed = rollup_cache_rows(&app, &whole()).await;
+    assert_eq!(
+        hits + 2,
+        cache.hit_count(),
+        "the mixed request served both stored chunks"
+    );
+    assert_eq!(
+        3,
+        cache.entry_count(),
+        "the mixed request filled the interior chunk it missed"
+    );
+    assert_eq!(
+        uncached, mixed,
+        "a request served from memory, from a read, and directly answers what the original plan answers"
+    );
+
+    // (4) A span shorter than one chunk has no whole chunk to store: it runs its own plan.
+    let hits = cache.hit_count();
+    let entries = cache.entry_count();
+    let (short_start, short_end) = rollup_cache_span(
+        ROLLUP_CACHE_MIXED_START,
+        ROLLUP_CACHE_MIXED_START + ROLLUP_CACHE_CHUNK_POINTS - 5,
+    );
+    let short = || {
+        PromRangeQuery::new(
+            query,
+            &short_start,
+            &short_end,
+            ROLLUP_CACHE_STEP,
+            ROLLUP_CACHE_LOOKBACK,
+        )
+    };
+    let short_uncached = rollup_cache_rows(&app, &short().without_cache()).await;
+    let short_cached = rollup_cache_rows(&app, &short()).await;
+    assert!(!short_uncached.is_empty(), "the short span answers rows");
+    assert_eq!(
+        short_uncached, short_cached,
+        "a span with no whole chunk answers what the original plan answers"
+    );
+    assert_eq!(
+        hits,
+        cache.hit_count(),
+        "a span with no whole chunk is never served from memory"
+    );
+    assert_eq!(
+        entries,
+        cache.entry_count(),
+        "a span with no whole chunk fills nothing"
+    );
 }
