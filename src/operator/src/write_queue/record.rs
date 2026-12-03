@@ -17,8 +17,8 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use api::v1::SemanticType;
 use api::v1::region::RegionRequest;
+use api::v1::SemanticType;
 use common_error::ext::RetryHint;
 use common_meta::peer::Peer;
 use datatypes::schema::ColumnSchema;
@@ -26,7 +26,7 @@ use store_api::codec::PrimaryKeyEncoding;
 use store_api::storage::{ColumnId, RegionId};
 use table::metadata::TableIdent;
 
-use crate::write_dispatcher::{WriteAttribution, write_region_id};
+use crate::write_dispatcher::{write_region_id, WriteAttribution};
 use crate::write_queue::ledger::ChargeGuard;
 use crate::write_queue::state::{RecordState, RecordStateError};
 
@@ -103,29 +103,33 @@ pub struct CompatibilitySidecar {
 
 /// A charge reserved by the ledger and possibly shared by several records.
 ///
-/// A caller creating the guard must include its `Arc<ChargeGuard>` wrapper in
-/// the reservation; the last clone releases the charge.
+/// The reservation must cover the shared data and the `Arc<ChargeGuard>`
+/// wrapper allocation; the wrapper is not free. Clones share one charge, and
+/// it is released only when the last reference is dropped.
 pub type SharedCharge = Arc<ChargeGuard>;
 
 /// The retained-charge estimate supplied when a record is constructed.
 ///
-/// The estimate is caller-provided. The ledger accounts for it but does not
-/// measure allocations or verify its accuracy, so a caller that under-reports
-/// can exceed the byte budget.
+/// The estimate is caller-provided; the ledger accounts for the supplied value
+/// but does not measure allocations or verify its accuracy. Under-reporting
+/// can let retained memory exceed the byte budget.
 #[derive(Debug)]
 pub enum RecordCharge {
     /// The caller can account for every retained allocation of this record.
     Estimated {
-        /// Conservative estimate of the dynamic bytes this record owns
-        /// exclusively, including its `RegionRequest`, sidecar, the backing
-        /// buffer of `shared`, and other retained exclusive allocations. The
-        /// `Vec` header is part of `Record` and covered by the fixed
-        /// per-record overhead; shared allocations belong in `shared`.
+        /// Conservative estimate of every dynamic allocation this record owns
+        /// exclusively, whether held directly or through another owned object:
+        /// requests, sidecars, maps, buffers, nested objects, and `shared`'s
+        /// backing buffer. Containers are estimated by retained capacity, not
+        /// logical length. The inline `Record` fields and `Vec` header are
+        /// covered by fixed overhead; allocations charged through `shared` are
+        /// excluded.
         exclusive_bytes: u64,
-        /// Guards for allocations shared with other queue records. Every guard
-        /// must belong to the admitting ledger. A shared allocation, including
-        /// its `Arc<ChargeGuard>` wrapper, is charged once by the reservation
-        /// that created the guard and not counted in `exclusive_bytes`.
+        /// Guards for allocations shared with other queue records. Each guard
+        /// must belong to the admitting ledger. The reservation creating the
+        /// guard must include its `Arc<ChargeGuard>` wrapper in addition to the
+        /// shared data; the shared charge is counted once for all holders, not
+        /// in `exclusive_bytes`, and is released by the last reference.
         shared: Vec<SharedCharge>,
     },
     /// The caller cannot provide a safe estimate for the retained charge;

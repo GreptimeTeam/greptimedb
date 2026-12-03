@@ -802,7 +802,8 @@ fn test_charge_guard_releases_exactly_once() {
 
 #[test]
 fn test_shared_charge_is_counted_once_and_released_after_last_record() {
-    let total = expected_record_bytes(10);
+    let first_total = expected_record_bytes(10);
+    let second_total = expected_record_bytes(20);
     let ledger = MemoryLedger::new(u64::MAX, 10);
     let admission = Admission::new(ledger.clone());
 
@@ -810,16 +811,21 @@ fn test_shared_charge_is_counted_once_and_released_after_last_record() {
     let first = admission
         .publish(record_with_shared(10, vec![Arc::clone(&shared)]))
         .unwrap();
+    assert_eq!(ledger.retained_bytes(), 50 + first_total);
+    assert_eq!(ledger.retained_records(), 1);
+
     let second = admission
-        .publish(record_with_shared(10, vec![Arc::clone(&shared)]))
+        .publish(record_with_shared(20, vec![Arc::clone(&shared)]))
         .unwrap();
-    assert_eq!(ledger.retained_bytes(), 50 + total * 2);
+    assert_eq!(ledger.retained_bytes(), 50 + first_total + second_total);
+    assert_eq!(ledger.retained_records(), 2);
 
     drop(shared);
-    assert_eq!(ledger.retained_bytes(), 50 + total * 2);
+    assert_eq!(ledger.retained_bytes(), 50 + first_total + second_total);
 
     first.settle(FinalSettlement::Applied).unwrap();
-    assert_eq!(ledger.retained_bytes(), 50 + total);
+    assert_eq!(ledger.retained_bytes(), 50 + second_total);
+    assert_eq!(ledger.retained_records(), 1);
 
     second.settle(FinalSettlement::Applied).unwrap();
     assert_eq!(ledger.retained_bytes(), 0);
@@ -912,12 +918,14 @@ fn test_shared_charge_and_vec_buffer_are_accounted_once() {
     let first = admission
         .publish(record_with_shared(10 + first_buffer, first_guards))
         .unwrap();
-    let second = admission
-        .publish(record_with_shared(10 + second_buffer, second_guards))
-        .unwrap();
-
     let first_total = expected_record_bytes(10 + first_buffer);
-    let second_total = expected_record_bytes(10 + second_buffer);
+    assert_eq!(ledger.retained_bytes(), shared_bytes + first_total);
+    assert_eq!(ledger.retained_records(), 1);
+
+    let second = admission
+        .publish(record_with_shared(20 + second_buffer, second_guards))
+        .unwrap();
+    let second_total = expected_record_bytes(20 + second_buffer);
     assert_eq!(
         ledger.retained_bytes(),
         shared_bytes + first_total + second_total
@@ -933,6 +941,8 @@ fn test_shared_charge_and_vec_buffer_are_accounted_once() {
 
     first.settle(FinalSettlement::Applied).unwrap();
     assert_eq!(ledger.retained_bytes(), shared_bytes + second_total);
+    assert_eq!(ledger.retained_records(), 1);
+
     second.settle(FinalSettlement::Applied).unwrap();
     assert_eq!(ledger.retained_bytes(), 0);
     assert_eq!(ledger.retained_records(), 0);
@@ -1049,6 +1059,29 @@ fn test_shared_completion_handles_charge_and_release_once() {
     // the completion charge.
     assert_eq!(ledger.retained_bytes(), TEST_COMPLETION_OVERHEAD);
     drop(entry);
+    assert_eq!(ledger.retained_bytes(), 0);
+    assert_eq!(ledger.retained_records(), 0);
+}
+
+#[test]
+fn test_exclusive_bytes_and_record_overhead_release_on_settlement() {
+    let exclusive_bytes = 257;
+    let ledger = MemoryLedger::new(u64::MAX, 1);
+    let admission = Admission::new(ledger.clone());
+
+    let mut admitted = admission.publish(record(exclusive_bytes)).unwrap();
+    assert_eq!(
+        ledger.retained_bytes(),
+        exclusive_bytes + TEST_RECORD_OVERHEAD + TEST_COMPLETION_OVERHEAD
+    );
+    assert_eq!(ledger.retained_records(), 1);
+
+    let completion = admitted.take_completion().unwrap();
+    admitted.settle(FinalSettlement::Applied).unwrap();
+    assert_eq!(ledger.retained_bytes(), TEST_COMPLETION_OVERHEAD);
+    assert_eq!(ledger.retained_records(), 1);
+
+    drop(completion);
     assert_eq!(ledger.retained_bytes(), 0);
     assert_eq!(ledger.retained_records(), 0);
 }
