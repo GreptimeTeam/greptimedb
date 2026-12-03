@@ -6974,13 +6974,18 @@ async fn native_colliding_tag_provider() -> DfTableSourceProvider {
 
 /// Single-region tables of `(name, tags, time index, field)`.
 fn native_tables_provider(tables: &[(&str, &[&str], &str, &str)]) -> DfTableSourceProvider {
+    native_tables_provider_with_tag_types(tables, |_, _| ConcreteDataType::string_datatype())
+}
+
+fn native_tables_provider_with_tag_types(
+    tables: &[(&str, &[&str], &str, &str)],
+    tag_type: impl Fn(&str, &str) -> ConcreteDataType,
+) -> DfTableSourceProvider {
     let catalog_list = MemoryCatalogManager::with_default_setup();
     for (table_id, &(name, tags, time_index, field)) in (1024..).zip(tables) {
         let mut columns = tags
             .iter()
-            .map(|tag| {
-                ColumnSchema::new(tag.to_string(), ConcreteDataType::string_datatype(), false)
-            })
+            .map(|tag| ColumnSchema::new(tag.to_string(), tag_type(name, tag), false))
             .collect::<Vec<_>>();
         columns.push(
             ColumnSchema::new(
@@ -16517,6 +16522,62 @@ async fn binary_matching_label_filter_reaches_scalar_ranking_and_grouped_operand
         1,
         "{query}\n{plan}"
     );
+}
+
+#[tokio::test]
+async fn native_grouped_join_copies_regex_only_to_string_tag_scan() {
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+
+    let query = r#"a{host=~"[12][0-9]"} / on (host) group_left max by (host) (b)"#;
+    let tables: &[(&str, &[&str], &str, &str)] = &[
+        ("a", &["host"], "timestamp", "field_0"),
+        ("b", &["host"], "timestamp", "field_0"),
+    ];
+    for (right_type, expected_right_regexes) in [
+        (ConcreteDataType::string_datatype(), 1),
+        (ConcreteDataType::int64_datatype(), 0),
+    ] {
+        let provider = native_tables_provider_with_tag_types(tables, |table, _| {
+            if table == "b" {
+                right_type.clone()
+            } else {
+                ConcreteDataType::string_datatype()
+            }
+        });
+        let plan = build_native_fused_plan_with_provider(query, true, provider).await;
+        assert!(has_pair_node(&plan), "{right_type:?}: {plan}");
+
+        let mut scans = Vec::new();
+        plan.apply(|node| {
+            if let LogicalPlan::TableScan(scan) = node {
+                let regexes = scan
+                    .filters
+                    .iter()
+                    .filter(|filter| {
+                        matches!(
+                            filter,
+                            DfExpr::BinaryExpr(binary)
+                                if binary.op == Operator::RegexMatch
+                                    && binary.left.as_ref() == &col("host")
+                        )
+                    })
+                    .count();
+                scans.push((scan.table_name.table().to_string(), regexes));
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        scans.sort();
+        assert_eq!(
+            scans,
+            [
+                ("a".to_string(), 1),
+                ("b".to_string(), expected_right_regexes)
+            ],
+            "{right_type:?}: {}",
+            plan.display_indent()
+        );
+    }
 }
 
 #[tokio::test]
