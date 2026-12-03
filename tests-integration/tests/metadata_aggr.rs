@@ -150,7 +150,7 @@ async fn test_metadata_count_distributed_with_filter_and_memtables(#[case] enabl
     assert!(plan.contains("__count_state"), "{plan}");
     assert!(plan.contains("SeqScan:"), "{plan}");
     assert_eq!(
-        plan.matches("MetadataAggrExec").count(),
+        plan.matches("PartialStatAggrExec").count(),
         if enabled { 2 } else { 0 },
         "{plan}"
     );

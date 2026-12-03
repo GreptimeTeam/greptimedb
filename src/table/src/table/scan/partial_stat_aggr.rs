@@ -14,8 +14,8 @@
 
 //! Answers part of a scalar COUNT from metadata.
 //!
-//! [`PartialAggrRule`] wraps the partial COUNT over a region scan in a
-//! [`MetadataAggrExec`] when the region prepared a statistics split: the scan
+//! [`PartialStatAggrRule`] wraps the partial COUNT over a region scan in a
+//! [`PartialStatAggrExec`] when the region prepared a statistics split: the scan
 //! is replaced by its residual scan, and the rows counted from metadata are
 //! merged into the COUNT state once.
 
@@ -24,7 +24,6 @@ use std::sync::Arc;
 
 use datafusion::config::ConfigOptions;
 use datafusion::execution::context::TaskContext;
-use datafusion::functions_aggregate::count::Count;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::execution_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};
@@ -55,13 +54,13 @@ use crate::table::scan::RegionScanExec;
 /// the metadata rows are counted exactly once, however many partitions the
 /// residual scan has and whether or not they emit rows.
 #[derive(Debug)]
-pub struct MetadataAggrExec {
+pub struct PartialStatAggrExec {
     input: Arc<dyn ExecutionPlan>,
     exact_rows: usize,
     properties: Arc<PlanProperties>,
 }
 
-impl MetadataAggrExec {
+impl PartialStatAggrExec {
     fn new(input: Arc<dyn ExecutionPlan>, exact_rows: usize) -> Self {
         let input_properties = input.properties();
         // The extra state row can differ from the input's rows, so the input's
@@ -89,15 +88,15 @@ impl MetadataAggrExec {
     }
 }
 
-impl DisplayAs for MetadataAggrExec {
+impl DisplayAs for PartialStatAggrExec {
     fn fmt_as(&self, _: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "MetadataAggrExec: exact_rows={}", self.exact_rows)
+        write!(f, "PartialStatAggrExec: exact_rows={}", self.exact_rows)
     }
 }
 
-impl ExecutionPlan for MetadataAggrExec {
+impl ExecutionPlan for PartialStatAggrExec {
     fn name(&self) -> &str {
-        "MetadataAggrExec"
+        "PartialStatAggrExec"
     }
 
     fn properties(&self) -> &Arc<PlanProperties> {
@@ -124,7 +123,7 @@ impl ExecutionPlan for MetadataAggrExec {
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let [input] = <[_; 1]>::try_from(children).map_err(|_| {
-            DataFusionError::Internal("MetadataAggrExec requires exactly one child".to_string())
+            DataFusionError::Internal("PartialStatAggrExec requires exactly one child".to_string())
         })?;
         Ok(Arc::new(Self::new(input, self.exact_rows)))
     }
@@ -146,7 +145,7 @@ impl ExecutionPlan for MetadataAggrExec {
     }
 }
 
-/// Wraps a scalar COUNT over a region scan in a [`MetadataAggrExec`] when the
+/// Wraps a scalar COUNT over a region scan in a [`PartialStatAggrExec`] when the
 /// region prepared a statistics split.
 ///
 /// It matches a partial or single-phase scalar COUNT over a region scan,
@@ -154,17 +153,16 @@ impl ExecutionPlan for MetadataAggrExec {
 /// is a non-null literal or a non-nullable column. A single-phase aggregate
 /// is split into a final aggregate over the wrapped partial one. Any other
 /// plan, or a scan without a split, is left unchanged.
-#[derive(Debug, Default)]
-pub struct PartialAggrRule {
-    is_count_state: Option<fn(&AggregateUDF) -> bool>,
+#[derive(Debug)]
+pub struct PartialStatAggrRule {
+    is_count_state: fn(&AggregateUDF) -> bool,
 }
 
-impl PartialAggrRule {
-    /// Uses the engine's predicate for a state wrapper around the builtin COUNT.
+impl PartialStatAggrRule {
+    /// Uses the engine's predicate for the builtin COUNT and its distributed
+    /// state wrapper.
     pub fn with_count_state(is_count_state: fn(&AggregateUDF) -> bool) -> Self {
-        Self {
-            is_count_state: Some(is_count_state),
-        }
+        Self { is_count_state }
     }
 
     fn counts_rows(&self, aggregate: &AggregateExec) -> bool {
@@ -178,11 +176,7 @@ impl PartialAggrRule {
             return false;
         }
         let expr = &aggregate.aggr_expr()[0];
-        let function = expr.fun();
-        if expr.is_distinct()
-            || !(function.inner().is::<Count>()
-                || self.is_count_state.is_some_and(|matches| matches(function)))
-        {
+        if expr.is_distinct() || !(self.is_count_state)(expr.fun()) {
             return false;
         }
         let schema = aggregate.input_schema();
@@ -259,7 +253,7 @@ impl PartialAggrRule {
                 ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
             )?
         };
-        let wrapped: Arc<dyn ExecutionPlan> = Arc::new(MetadataAggrExec::new(
+        let wrapped: Arc<dyn ExecutionPlan> = Arc::new(PartialStatAggrExec::new(
             Self::partial(aggregate, input)?,
             exact_rows,
         ));
@@ -277,7 +271,7 @@ impl PartialAggrRule {
     }
 }
 
-impl PhysicalOptimizerRule for PartialAggrRule {
+impl PhysicalOptimizerRule for PartialStatAggrRule {
     fn optimize(
         &self,
         plan: Arc<dyn ExecutionPlan>,
@@ -287,7 +281,7 @@ impl PhysicalOptimizerRule for PartialAggrRule {
     }
 
     fn name(&self) -> &str {
-        "partial_metadata_aggr"
+        "partial_stat_aggr"
     }
 
     fn schema_check(&self) -> bool {
@@ -350,7 +344,7 @@ mod tests {
     }
 
     #[test]
-    fn test_metadata_aggr_exec_recomputes_child_properties() {
+    fn test_partial_stat_aggr_exec_recomputes_child_properties() {
         let schema = Arc::new(Schema::new(vec![
             Field::new("a", DataType::Int64, false),
             Field::new("b", DataType::Int64, false),
@@ -406,7 +400,7 @@ mod tests {
             assert!(equivalence.constraints().is_empty());
         };
 
-        let plan = Arc::new(MetadataAggrExec::new(input(2), 10));
+        let plan = Arc::new(PartialStatAggrExec::new(input(2), 10));
         assert_wrapped(plan.as_ref(), 2);
         let replaced = plan
             .replace_children(
@@ -438,7 +432,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let plan = Arc::new(MetadataAggrExec::new(input, 10));
+        let plan = Arc::new(PartialStatAggrExec::new(input, 10));
         let ctx = SessionContext::new();
         let mut states = Vec::new();
         for partition in 0..3 {

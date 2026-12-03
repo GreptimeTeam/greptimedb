@@ -39,7 +39,7 @@ use object_store::layers::mock::MockLayerBuilder;
 use store_api::region_engine::{PrepareRequest, RegionEngine, RegionScannerRef};
 use store_api::region_request::{RegionDeleteRequest, RegionPutRequest, RegionRequest};
 use store_api::storage::{RegionId, ScanRequest, TimeSeriesRowSelector};
-use table::table::scan::{PartialAggrRule, RegionScanExec};
+use table::table::scan::{PartialStatAggrRule, RegionScanExec};
 
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
@@ -95,7 +95,9 @@ fn count_context() -> SessionContext {
         .unwrap();
     rules.insert(
         index + 1,
-        Arc::new(PartialAggrRule::with_count_state(is_builtin_count_or_state)),
+        Arc::new(PartialStatAggrRule::with_count_state(
+            is_builtin_count_or_state,
+        )),
     );
     let state = datafusion::execution::session_state::SessionStateBuilder::new()
         .with_default_features()
@@ -2092,7 +2094,10 @@ async fn test_metadata_aggr_exec_merges_metadata_rows() {
         ..Default::default()
     };
     let (plan, count) = sql_count(&engine, region_id, hinted.clone()).await;
-    assert!(plan.contains("MetadataAggrExec: exact_rows=12"), "{plan}");
+    assert!(
+        plan.contains("PartialStatAggrExec: exact_rows=12"),
+        "{plan}"
+    );
     assert_eq!(count, 15);
 
     // Distributed planning uses the registered state wrapper; its final
@@ -2104,7 +2109,10 @@ async fn test_metadata_aggr_exec_merges_metadata_rows() {
         "SELECT __count_state(1) FROM t",
     )
     .await;
-    assert!(plan.contains("MetadataAggrExec: exact_rows=12"), "{plan}");
+    assert!(
+        plan.contains("PartialStatAggrExec: exact_rows=12"),
+        "{plan}"
+    );
     let ScalarValue::Struct(state) = state else {
         panic!("expected a COUNT state struct");
     };
@@ -2115,20 +2123,20 @@ async fn test_metadata_aggr_exec_merges_metadata_rows() {
 
     // Without the hint the scan carries no split.
     let (plan, count) = sql_count(&engine, region_id, ScanRequest::default()).await;
-    assert!(!plan.contains("MetadataAggrExec"), "{plan}");
+    assert!(!plan.contains("PartialStatAggrExec"), "{plan}");
     assert_eq!(count, 15);
 
     // A row in the partition of day 1 overlaps the second file; the first
     // file is still exact.
     test_util::put_rows(&engine, region_id, day_rows(1, 1)).await;
     let (plan, count) = sql_count(&engine, region_id, hinted.clone()).await;
-    assert!(plan.contains("MetadataAggrExec: exact_rows=7"), "{plan}");
+    assert!(plan.contains("PartialStatAggrExec: exact_rows=7"), "{plan}");
     assert_eq!(count, 15);
 
     // A row in the partition of day 0 leaves no exact file.
     test_util::put_rows(&engine, region_id, day_rows(0, 1)).await;
     let (plan, count) = sql_count(&engine, region_id, hinted).await;
-    assert!(!plan.contains("MetadataAggrExec"), "{plan}");
+    assert!(!plan.contains("PartialStatAggrExec"), "{plan}");
     assert_eq!(count, 15);
     engine.stop().await.unwrap();
 }

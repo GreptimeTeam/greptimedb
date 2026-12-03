@@ -317,7 +317,7 @@ impl QueryEngineState {
             })?;
         physical_optimizer.rules.insert(
             aggregate_statistics_index + 1,
-            Arc::new(table::table::scan::PartialAggrRule::with_count_state(
+            Arc::new(table::table::scan::PartialStatAggrRule::with_count_state(
                 common_function::aggrs::aggr_wrapper::is_builtin_count_or_state,
             )),
         );
@@ -884,7 +884,7 @@ mod tests {
     use session::context::QueryContext;
     use store_api::region_engine::PrepareRequest;
     use store_api::storage::ScanRequest;
-    use table::table::scan::{MetadataAggrExec, PartialAggrRule, RegionScanExec};
+    use table::table::scan::{PartialStatAggrExec, PartialStatAggrRule, RegionScanExec};
 
     use super::*;
     use crate::dist_plan::{MergeScanExec, MergeScanLogicalPlan};
@@ -1098,12 +1098,7 @@ mod tests {
         let rules: Vec<_> = session
             .physical_optimizers()
             .iter()
-            .filter(|rule| {
-                matches!(
-                    rule.name(),
-                    "aggregate_statistics" | "partial_metadata_aggr"
-                )
-            })
+            .filter(|rule| matches!(rule.name(), "aggregate_statistics" | "partial_stat_aggr"))
             .collect();
         assert_eq!(rules.len(), 2);
 
@@ -1141,7 +1136,7 @@ mod tests {
                 "{text}"
             );
             assert_eq!(
-                text.contains("MetadataAggrExec: exact_rows=10"),
+                text.contains("PartialStatAggrExec: exact_rows=10"),
                 expect_split,
                 "{text}"
             );
@@ -1151,7 +1146,7 @@ mod tests {
     #[tokio::test]
     async fn test_metadata_aggr_optimizer_checks_function_identity() {
         let session = new_query_engine_state().session_state();
-        let rule = PartialAggrRule::with_count_state(is_builtin_count_or_state);
+        let rule = PartialStatAggrRule::with_count_state(is_builtin_count_or_state);
         let user_aggregate = |name| {
             Arc::new(create_udaf(
                 name,
@@ -1174,7 +1169,7 @@ mod tests {
                 .optimize(aggregate, session.config().options())
                 .unwrap();
             let text = displayable(plan.as_ref()).indent(true).to_string();
-            assert_eq!(text.contains("MetadataAggrExec"), expect_split, "{text}");
+            assert_eq!(text.contains("PartialStatAggrExec"), expect_split, "{text}");
             assert_eq!(
                 aggregate_result(plan, &session).await,
                 ScalarValue::Int64(Some(expected)),
@@ -1192,7 +1187,7 @@ mod tests {
             .optimize(aggregate, session.config().options())
             .unwrap();
         let text = displayable(plan.as_ref()).indent(true).to_string();
-        assert!(!text.contains("MetadataAggrExec"), "{text}");
+        assert!(!text.contains("PartialStatAggrExec"), "{text}");
         let ScalarValue::Struct(state) = aggregate_result(plan, &session).await else {
             panic!("expected a distributed aggregate state");
         };
@@ -1219,12 +1214,12 @@ mod tests {
         let scan = Arc::new(scan.with_new_partitions(partitions, 2).unwrap());
         assert!(scan.is_partition_set());
         let partial = metadata_aggr_aggregate(scan, AggregateMode::Partial, count_udaf());
-        let rule = PartialAggrRule::with_count_state(is_builtin_count_or_state);
+        let rule = PartialStatAggrRule::with_count_state(is_builtin_count_or_state);
         let checked = rule
             .optimize(partial.clone(), session.config().options())
             .unwrap();
         let text = displayable(checked.as_ref()).indent(true).to_string();
-        assert!(!text.contains("MetadataAggrExec"), "{text}");
+        assert!(!text.contains("PartialStatAggrExec"), "{text}");
         let plan = finish_count(checked, &partial);
         assert_eq!(
             aggregate_result(plan, &session).await,
@@ -1239,9 +1234,9 @@ mod tests {
             metadata_aggr_aggregate(metadata_aggr_scan(), AggregateMode::Partial, count_udaf());
         let mut config = session.config().options().as_ref().clone();
         config.execution.target_partitions = 2;
-        let rule = PartialAggrRule::with_count_state(is_builtin_count_or_state);
+        let rule = PartialStatAggrRule::with_count_state(is_builtin_count_or_state);
         let wrapped = rule.optimize(partial.clone(), &config).unwrap();
-        assert!(wrapped.is::<MetadataAggrExec>());
+        assert!(wrapped.is::<PartialStatAggrExec>());
         let plan = ParallelizeScan.optimize(wrapped, &config).unwrap();
         assert_eq!(plan.properties().output_partitioning().partition_count(), 2);
         let children = plan.children();

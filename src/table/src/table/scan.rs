@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod metadata_aggr;
+mod partial_stat_aggr;
 
 use std::collections::{BinaryHeap, HashSet};
 use std::pin::Pin;
@@ -70,7 +70,7 @@ use store_api::storage::{ScanRequest, TimeSeriesDistribution};
 
 use crate::table::metrics::StreamMetrics;
 
-pub use metadata_aggr::{MetadataAggrExec, PartialAggrRule};
+pub use partial_stat_aggr::{PartialStatAggrExec, PartialStatAggrRule};
 
 /// The name of [`RegionScanExec`] plan node.
 pub const REGION_SCAN_EXEC_NAME: &str = "RegionScanExec";
