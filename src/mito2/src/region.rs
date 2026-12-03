@@ -982,6 +982,19 @@ impl MitoRegion {
         }
     }
 
+    /// Publishes the partition info of a staging entry and switches the region from
+    /// EnteringStaging to Staging. The info goes first, so a staging region always has it.
+    /// A role change may have left EnteringStaging after it dropped the info; the info is then
+    /// dropped again, so it does not outlive the staging entry.
+    pub(crate) fn finish_entering_staging(&self, info: StagingPartitionInfo) -> Result<()> {
+        self.manifest_ctx.set_staging_partition_info(info);
+        self.compare_exchange_state(
+            RegionLeaderState::EnteringStaging,
+            RegionRoleState::Leader(RegionLeaderState::Staging),
+        )
+        .inspect_err(|_| self.manifest_ctx.clear_staging_partition_info())
+    }
+
     /// Returns the current manifest byte count without computing other region statistics.
     pub(crate) fn manifest_size(&self) -> u64 {
         self.stats.total_manifest_size()

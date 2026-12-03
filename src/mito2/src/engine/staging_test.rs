@@ -1216,6 +1216,48 @@ async fn test_write_stall_on_enter_staging_with_format(flat_format: bool) {
     assert_eq!(expected, batches.pretty_print().unwrap());
 }
 
+#[tokio::test]
+async fn test_demotion_before_enter_staging_result_drops_partition_info() {
+    let mut env = TestEnv::new().await;
+    let listener = Arc::new(NotifyEnterStagingResultListener::default());
+    let engine = env
+        .create_engine_with(MitoConfig::default(), None, Some(listener.clone()), None)
+        .await;
+    let region_id = RegionId::new(1, 1);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(CreateRequestBuilder::new().build()),
+        )
+        .await
+        .unwrap();
+
+    let engine_cloned = engine.clone();
+    let enter_job = tokio::spawn(async move {
+        engine_cloned
+            .handle_request(
+                region_id,
+                RegionRequest::EnterStaging(EnterStagingRequest {
+                    partition_directive: StagingPartitionDirective::UpdatePartitionExpr(
+                        default_partition_expr(),
+                    ),
+                }),
+            )
+            .await
+    });
+    // Waits until the staging manifest is written and its result is held by the listener.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    engine
+        .set_region_role(region_id, RegionRole::Follower)
+        .unwrap();
+    listener.wake_notify();
+
+    assert!(enter_job.await.unwrap().is_err());
+    let region = engine.get_region(region_id).unwrap();
+    assert_eq!(RegionRoleState::Follower, region.state());
+    assert!(region.manifest_ctx.staging_partition_info().is_none());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_enter_staging_waits_for_pending_checkpoint() {
     for block_last_checkpoint_write in [false, true] {

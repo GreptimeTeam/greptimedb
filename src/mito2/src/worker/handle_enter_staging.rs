@@ -276,33 +276,24 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             }
         };
 
-        if enter_staging_result.result.is_ok() {
-            info!(
-                "Updating region {} staging partition directive to {:?}",
-                region.region_id, enter_staging_result.partition_directive
-            );
-            Self::update_region_staging_partition_info(
-                &region,
-                enter_staging_result.partition_directive,
-            );
-            region.switch_state_to_staging(RegionLeaderState::EnteringStaging);
-        } else {
-            region.switch_state_to_writable(RegionLeaderState::EnteringStaging);
-        }
-        enter_staging_result
-            .sender
-            .send(enter_staging_result.result.map(|_| 0));
+        let result = match enter_staging_result.result {
+            Ok(()) => {
+                info!(
+                    "Updating region {} staging partition directive to {:?}",
+                    region.region_id, enter_staging_result.partition_directive
+                );
+                region.finish_entering_staging(StagingPartitionInfo::from_partition_directive(
+                    enter_staging_result.partition_directive,
+                ))
+            }
+            Err(e) => {
+                region.switch_state_to_writable(RegionLeaderState::EnteringStaging);
+                Err(e)
+            }
+        };
+        enter_staging_result.sender.send(result.map(|_| 0));
         // Handles the stalled requests.
         self.handle_region_stalled_requests(&enter_staging_result.region_id, true)
             .await;
-    }
-
-    fn update_region_staging_partition_info(
-        region: &MitoRegionRef,
-        partition_directive: StagingPartitionDirective,
-    ) {
-        region.manifest_ctx.set_staging_partition_info(
-            StagingPartitionInfo::from_partition_directive(partition_directive),
-        );
     }
 }
