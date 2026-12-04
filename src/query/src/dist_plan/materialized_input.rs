@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -32,6 +33,8 @@ use datafusion_expr::{Extension, LogicalPlan, UserDefinedLogicalNodeCore};
 #[derive(Debug, Clone)]
 pub struct MaterializedInput {
     schema: DFSchemaRef,
+    /// Executed payload, deliberately outside the plan identity: `Eq`/`Hash`/`PartialOrd`
+    /// look at `schema` only, so the optimizer's per-pass plan hashing never walks it.
     batches: Vec<RecordBatch>,
     row_count: usize,
 }
@@ -39,30 +42,17 @@ pub struct MaterializedInput {
 impl PartialEq for MaterializedInput {
     fn eq(&self, other: &Self) -> bool {
         self.schema == other.schema
-            && self.row_count == other.row_count
-            && self.batches == other.batches
     }
 }
 impl Eq for MaterializedInput {}
 impl Hash for MaterializedInput {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.schema.hash(state);
-        self.row_count.hash(state);
-        for batch in &self.batches {
-            batch.num_rows().hash(state);
-            for array in batch.columns() {
-                format!("{array:?}").hash(state);
-            }
-        }
     }
 }
 impl PartialOrd for MaterializedInput {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(
-            self.row_count
-                .cmp(&other.row_count)
-                .then_with(|| self.batches.len().cmp(&other.batches.len())),
-        )
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        (self.schema == other.schema).then_some(Ordering::Equal)
     }
 }
 
@@ -184,6 +174,8 @@ pub(crate) fn find_slot(plan: &LogicalPlan) -> Option<&MaterializedInput> {
 
 #[cfg(test)]
 mod tests {
+    use std::hash::DefaultHasher;
+
     use arrow::array::{Int64Array, StringArray};
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion_common::DFSchema;
@@ -249,5 +241,82 @@ mod tests {
                 .batches()
                 .is_empty()
         );
+    }
+
+    fn id_schema() -> Arc<Schema> {
+        Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]))
+    }
+
+    fn id_batch(schema: &Arc<Schema>, ids: Vec<i64>) -> RecordBatch {
+        RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(ids))]).unwrap()
+    }
+
+    fn hash_of(node: &MaterializedInput) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        node.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    #[test]
+    fn two_slots_with_the_same_schema_and_different_batches_are_equal_and_hash_equal() {
+        let schema = id_schema();
+        let df_schema = Arc::new(DFSchema::try_from(schema.as_ref().clone()).unwrap());
+        let one_row = MaterializedInput::new(df_schema.clone(), vec![id_batch(&schema, vec![1])]);
+        let other_rows = MaterializedInput::new(
+            df_schema,
+            vec![
+                id_batch(&schema, (0..1024).collect()),
+                id_batch(&schema, vec![7]),
+            ],
+        );
+
+        assert_eq!(
+            one_row, other_rows,
+            "the payload is not part of the identity"
+        );
+        assert_eq!(hash_of(&one_row), hash_of(&other_rows));
+        assert_eq!(Some(Ordering::Equal), one_row.partial_cmp(&other_rows));
+    }
+
+    /// Feeds the byte length of everything hashed into its `finish`, so two equal values
+    /// mean "the same amount of data was hashed".
+    #[derive(Default)]
+    struct ByteCountingHasher {
+        bytes: u64,
+    }
+
+    impl Hasher for ByteCountingHasher {
+        fn finish(&self) -> u64 {
+            self.bytes
+        }
+
+        fn write(&mut self, bytes: &[u8]) {
+            self.bytes += bytes.len() as u64;
+        }
+    }
+
+    fn plan_hash_bytes(rows: i64) -> u64 {
+        let schema = id_schema();
+        let df_schema = Arc::new(DFSchema::try_from(schema.as_ref().clone()).unwrap());
+        let slot = MaterializedInput::new(
+            df_schema,
+            vec![id_batch(&schema, (0..rows).collect::<Vec<_>>())],
+        );
+        let plan = LogicalPlanBuilder::from(slot.into_logical_plan())
+            .project(vec![col("id")])
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let mut hasher = ByteCountingHasher::default();
+        plan.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// The optimizer hashes the whole plan once per pass
+    /// (`LogicalPlanSignature::new(plan)`), so the cost must not follow the build side.
+    #[test]
+    fn plan_hash_does_not_grow_with_the_bound_payload() {
+        assert_eq!(plan_hash_bytes(1), plan_hash_bytes(10_000));
     }
 }
