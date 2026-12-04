@@ -79,6 +79,11 @@ impl FlowAdminRegistry {
         Ok(Self { handlers: by_name })
     }
 
+    /// The function names this registry serves, in name order.
+    pub fn names(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.handlers.keys().copied()
+    }
+
     /// Serves one call of `function`.
     ///
     /// A name this deployment does not serve is refused as [`crate::Error::Unsupported`].
@@ -88,7 +93,7 @@ impl FlowAdminRegistry {
                 reason: format!(
                     "flow admin function `{function}` is not supported by this flownode; \
                      it serves {}",
-                    self.handlers.keys().copied().collect::<Vec<_>>().join(", ")
+                    self.names().collect::<Vec<_>>().join(", ")
                 ),
             }
             .fail();
