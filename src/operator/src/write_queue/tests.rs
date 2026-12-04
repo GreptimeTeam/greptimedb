@@ -124,6 +124,11 @@ fn shared_guard_vec(shared: &SharedCharge) -> Vec<SharedCharge> {
     vec![Arc::clone(shared)]
 }
 
+// Shared-guard buffers are charged by retained capacity, not logical length.
+fn shared_buffer_bytes(shared: &Vec<SharedCharge>) -> u64 {
+    shared.capacity() as u64 * size_of::<SharedCharge>() as u64
+}
+
 fn record_init(charge: RecordCharge, retry_budget: Duration) -> RecordInit {
     let region_id = RegionId::new(TEST_TABLE_ID, 1);
     RecordInit {
@@ -854,20 +859,24 @@ fn test_charge_guard_releases_exactly_once() {
 
 #[test]
 fn test_shared_charge_is_counted_once_and_released_after_last_record() {
-    let first_total = expected_record_bytes(10);
-    let second_total = expected_record_bytes(20);
     let ledger = MemoryLedger::new(u64::MAX, 10);
     let admission = Admission::new(ledger.clone());
 
     let shared = Arc::new(ledger.reserve(50).unwrap());
+    let first_shared = shared_guard_vec(&shared);
+    let first_buffer = shared_buffer_bytes(&first_shared);
+    let first_total = expected_record_bytes(10 + first_buffer);
     let first = admission
-        .publish(record_with_shared(10, vec![Arc::clone(&shared)]))
+        .publish(record_with_shared(10 + first_buffer, first_shared))
         .unwrap();
     assert_eq!(ledger.retained_bytes(), 50 + first_total);
     assert_eq!(ledger.retained_records(), 1);
 
+    let second_shared = shared_guard_vec(&shared);
+    let second_buffer = shared_buffer_bytes(&second_shared);
+    let second_total = expected_record_bytes(20 + second_buffer);
     let second = admission
-        .publish(record_with_shared(20, vec![Arc::clone(&shared)]))
+        .publish(record_with_shared(20 + second_buffer, second_shared))
         .unwrap();
     assert_eq!(ledger.retained_bytes(), 50 + first_total + second_total);
     assert_eq!(ledger.retained_records(), 2);
@@ -886,7 +895,6 @@ fn test_shared_charge_is_counted_once_and_released_after_last_record() {
 
 #[test]
 fn test_admission_rejects_foreign_shared_charge_without_accounting_changes() {
-    let total = expected_record_bytes(10);
     let foreign = MemoryLedger::new(u64::MAX, 10);
     let ledger = MemoryLedger::new(u64::MAX, 10);
     let admission = Admission::new(ledger.clone());
@@ -894,7 +902,9 @@ fn test_admission_rejects_foreign_shared_charge_without_accounting_changes() {
     let foreign_charge = Arc::new(foreign.reserve(50).unwrap());
     assert_eq!(foreign.retained_bytes(), 50);
 
-    match admission.publish(record_with_shared(10, vec![Arc::clone(&foreign_charge)])) {
+    let foreign_shared = shared_guard_vec(&foreign_charge);
+    let foreign_buffer = shared_buffer_bytes(&foreign_shared);
+    match admission.publish(record_with_shared(10 + foreign_buffer, foreign_shared)) {
         Err(reason) => assert_eq!(reason, RejectReason::ForeignCharge),
         Ok(_) => panic!("expected a foreign-ledger shared charge to be rejected"),
     }
@@ -903,8 +913,11 @@ fn test_admission_rejects_foreign_shared_charge_without_accounting_changes() {
     assert_eq!(foreign.retained_bytes(), 50);
 
     let local_charge = Arc::new(ledger.reserve(25).unwrap());
+    let local_shared = shared_guard_vec(&local_charge);
+    let local_buffer = shared_buffer_bytes(&local_shared);
+    let total = expected_record_bytes(10 + local_buffer);
     let admitted = admission
-        .publish(record_with_shared(10, vec![Arc::clone(&local_charge)]))
+        .publish(record_with_shared(10 + local_buffer, local_shared))
         .unwrap();
     assert_eq!(ledger.retained_bytes(), 25 + total);
     assert_eq!(ledger.retained_records(), 1);
@@ -930,10 +943,9 @@ fn test_admission_rejects_mixed_ledger_shared_charges_atomically() {
     assert_eq!(ledger_a.retained_bytes(), 40);
     assert_eq!(ledger_b.retained_bytes(), 25);
 
-    match admission.publish(record_with_shared(
-        10,
-        vec![Arc::clone(&shared_a), Arc::clone(&shared_b)],
-    )) {
+    let mixed_shared = vec![Arc::clone(&shared_a), Arc::clone(&shared_b)];
+    let mixed_buffer = shared_buffer_bytes(&mixed_shared);
+    match admission.publish(record_with_shared(10 + mixed_buffer, mixed_shared)) {
         Err(reason) => assert_eq!(reason, RejectReason::ForeignCharge),
         Ok(_) => panic!("expected a mixed-ledger shared charge to be rejected"),
     }
@@ -1002,16 +1014,15 @@ fn test_shared_charge_and_vec_buffer_are_accounted_once() {
 
 #[test]
 fn test_duplicate_shared_charge_arc_is_counted_once() {
-    let total = expected_record_bytes(10);
     let ledger = MemoryLedger::new(u64::MAX, 10);
     let admission = Admission::new(ledger.clone());
 
     let shared = Arc::new(ledger.reserve(50).unwrap());
+    let shared_guards = vec![Arc::clone(&shared), Arc::clone(&shared)];
+    let buffer = shared_buffer_bytes(&shared_guards);
+    let total = expected_record_bytes(10 + buffer);
     let admitted = admission
-        .publish(record_with_shared(
-            10,
-            vec![Arc::clone(&shared), Arc::clone(&shared)],
-        ))
+        .publish(record_with_shared(10 + buffer, shared_guards))
         .unwrap();
     assert_eq!(ledger.retained_bytes(), 50 + total);
     assert_eq!(ledger.retained_records(), 1);

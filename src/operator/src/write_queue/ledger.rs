@@ -337,10 +337,13 @@ mod tests {
     }
 
     #[test]
-    fn test_completion_overhead_covers_completion_only_allocations() {
-        // A settled record with a live handle retains the completion entry,
-        // which owns the completion charge guard, and the record-slot guard
-        // shared with the handle. Each allocation has a two-word Arc header.
+    fn test_completion_overhead_covers_static_arc_layout_estimate() {
+        // Static estimate of the allocations a settled record keeps alive
+        // through a live handle: the completion entry, which owns the
+        // completion charge guard, and the record-slot guard shared with the
+        // handle. Each allocation is assumed to carry a two-word Arc header.
+        // This checks the layout assumption behind the fixed overhead; it does
+        // not measure the sizes requested from the allocator.
         let arc_header = 2 * size_of::<usize>();
         let entry_allocation = arc_header + size_of::<CompletionEntry>();
         let record_slot_allocation = arc_header + size_of::<ChargeGuard>();

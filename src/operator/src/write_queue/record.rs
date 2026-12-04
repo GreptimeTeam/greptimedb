@@ -40,7 +40,7 @@ use crate::write_queue::state::{RecordState, RecordStateError};
 /// admissions may collide, even when those admissions share one ledger.
 pub type EntryId = u64;
 
-/// The first-round outcome that makes a region request eligible for the queue.
+/// The first-round outcome retained for a queue candidate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FirstRoundDisposition {
     /// The request was definitely submitted and failed with a retryable error.
