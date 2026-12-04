@@ -2870,10 +2870,6 @@ async fn assert_skipped_and_unswept(env: &RemovedFileGcEnv) {
         "the skip never reaches update_manifest_removed_files"
     );
     let tombstone_kept = replay_tombstone_cleanup(&snapshot, outcome.needs_retry, region_id);
-    println!(
-        "seq1 needs_retry={} removed_files={:?} tombstone_kept={tombstone_kept}",
-        outcome.needs_retry, outcome.removed_files
-    );
     assert!(
         !tombstone_kept,
         "a settled region without refs loses its meta tombstone entry"
@@ -2884,7 +2880,6 @@ async fn assert_skipped_and_unswept(env: &RemovedFileGcEnv) {
 async fn assert_swept_once_cause_is_gone(env: &RemovedFileGcEnv) {
     let store = env.region.access_layer.object_store().clone();
     let (swept, _) = full_round_for_region(&env.engine, &env.region).await;
-    println!("seq1 control removed_files={:?}", swept.removed_files);
     assert!(
         !swept.removed_files.is_empty(),
         "the removed file was eligible all along"
@@ -3056,7 +3051,6 @@ async fn test_gc_closure_seq2_shared_artifact_after_source_region_drop() {
     .await
     .unwrap();
     let before_rows: usize = before.iter().map(|batch| batch.num_rows()).sum();
-    println!("seq2 control dst rows={before_rows}");
     assert_eq!(1, before_rows, "dst reads the shared artifact");
 
     // (a) the snapshot both regions report, with src -> dst related.
@@ -3064,10 +3058,6 @@ async fn test_gc_closure_seq2_shared_artifact_after_source_region_drop() {
         .get_snapshot_of_file_refs([src, dst], HashMap::from([(src, HashSet::from([dst]))]))
         .await
         .unwrap();
-    println!(
-        "seq2(a) file_refs={:?} cross_region_refs={:?}",
-        snapshot.file_refs, snapshot.cross_region_refs
-    );
 
     // (b) drop the source region for real.
     engine
@@ -3104,7 +3094,6 @@ async fn test_gc_closure_seq2_shared_artifact_after_source_region_drop() {
     .await
     .unwrap();
     let report = worker.run().await.unwrap();
-    println!("seq2(c) report={report:?}");
 
     // (d) the shared artifact's fate and whether dst can still read it.
     let mut deleted = 0;
@@ -3113,7 +3102,6 @@ async fn test_gc_closure_seq2_shared_artifact_after_source_region_drop() {
             deleted += 1;
         }
     }
-    println!("seq2(d) swept {deleted}/{} objects", inventory.len());
     let read: Result<(), String> = match engine.scan_to_stream(dst, ScanRequest::default()).await {
         Ok(stream) => RecordBatches::try_collect(stream)
             .await
@@ -3121,7 +3109,6 @@ async fn test_gc_closure_seq2_shared_artifact_after_source_region_drop() {
             .map_err(|err| err.to_string()),
         Err(err) => Err(err.to_string()),
     };
-    println!("seq2(d) dst scan={read:?}");
     let open = match dst_region
         .version()
         .ssts
@@ -3140,7 +3127,6 @@ async fn test_gc_closure_seq2_shared_artifact_after_source_region_drop() {
         .map_err(|err| err.to_string()),
         None => Ok(()),
     };
-    println!("seq2(d) dst open={open:?}");
     assert_eq!(
         deleted,
         inventory.len(),
@@ -3220,10 +3206,6 @@ async fn test_gc_closure_seq3_uncommitted_artifact_swept_then_same_file_id_commi
 
     // (a) a real full-listing round sweeps the uncommitted artifact.
     let (outcome, _snapshot) = full_round_for_region(&engine, &region).await;
-    println!(
-        "seq3(a) needs_retry={} removed_files={:?}",
-        outcome.needs_retry, outcome.removed_files
-    );
     assert!(
         outcome
             .removed_files
@@ -3242,7 +3224,8 @@ async fn test_gc_closure_seq3_uncommitted_artifact_swept_then_same_file_id_commi
         "the artifact dir is gone"
     );
 
-    // (b) commit the same FileId through the real edit path.
+    // (b) commit the same FileId through the real edit path: admission lists the
+    // artifact and refuses the edit instead of publishing deleted objects.
     let meta = FileMeta {
         region_id,
         file_id,
@@ -3266,58 +3249,39 @@ async fn test_gc_closure_seq3_uncommitted_artifact_swept_then_same_file_id_commi
             },
         )
         .await;
-    println!("seq3(b) commit={commit:?}");
+    let swept = commit.expect_err("a swept artifact must not be published");
     assert!(
-        commit.is_ok(),
-        "admission checks metadata only, never object existence: {commit:?}"
+        matches!(
+            swept,
+            crate::error::Error::EditRegion { ref source, .. }
+                if matches!(**source, crate::error::Error::InvalidRequest { .. })
+        ),
+        "admission rejects the edit that would publish swept objects: {swept:?}"
     );
     assert!(
-        region
+        !region
             .version()
             .ssts
             .levels()
             .iter()
             .any(|level| level.files.contains_key(&file_id)),
-        "the committed file is visible"
+        "the rejected edit publishes no file"
     );
 
-    // (c) the committed file's only part is gone, so a read cannot open it.
-    let read: Result<(), String> = match engine
+    // (c) the region keeps no reference to the swept artifact, so it stays readable.
+    let read: Result<usize, String> = match engine
         .scan_to_stream(region_id, ScanRequest::default())
         .await
     {
         Ok(stream) => RecordBatches::try_collect(stream)
             .await
-            .map(|_| ())
+            .map(|batches| batches.iter().map(|batch| batch.num_rows()).sum())
             .map_err(|err| err.to_string()),
         Err(err) => Err(err.to_string()),
     };
-    println!("seq3(c) scan={read:?}");
-    let open = match region
-        .version()
-        .ssts
-        .levels()
-        .iter()
-        .find_map(|level| level.files.get(&file_id))
-        .cloned()
-    {
-        Some(handle) => crate::series_index::samples::reader::SamplesReader::open(
-            store.clone(),
-            handle,
-            &layer.build_region_dir(region_id),
-        )
-        .await
-        .map(|_| ())
-        .map_err(|err| err.to_string()),
-        None => Ok(()),
-    };
-    println!("seq3(c) open={open:?}");
-    assert!(
-        read.is_err(),
-        "a committed artifact whose parts were swept must fail to open: {read:?}"
-    );
-    assert!(
-        open.is_err(),
-        "opening the committed artifact must fail: {open:?}"
+    assert_eq!(
+        read.ok(),
+        Some(0),
+        "a scan finds nothing after the rejection, and no dangling artifact"
     );
 }

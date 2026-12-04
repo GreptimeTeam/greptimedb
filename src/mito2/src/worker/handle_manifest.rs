@@ -1209,6 +1209,7 @@ async fn edit_region(
                 }
             );
         }
+        ensure_narthex_artifacts_present(region, edit).await?;
     }
     if let Some(write_cache) = cache_manager.write_cache()
         && preload_sst_cache
@@ -1308,6 +1309,60 @@ async fn edit_region(
             .await;
     }
     result.map(|_| ())
+}
+
+/// Refuses to publish Narthex artifacts whose objects are no longer in the object store.
+///
+/// Full-listing GC sweeps objects that no manifest references once their writer has been
+/// silent past its grace period, so a stalled writer can return to an artifact that was
+/// deleted. Committing it would point the manifest at files no reader can open, losing the
+/// rows permanently. A listing per artifact verifies every part at once, and the artifacts
+/// of one edit are listed together so their round trips overlap.
+async fn ensure_narthex_artifacts_present(region: &MitoRegionRef, edit: &RegionEdit) -> Result<()> {
+    let region_id = region.region_id;
+    let access_layer = &region.access_layer;
+    let store = access_layer.object_store().clone();
+    let listings = edit
+        .files_to_add
+        .iter()
+        .chain(&edit.series_indexes_to_add)
+        .map(|file| {
+            let region_dir = access_layer.build_region_dir(file.region_id);
+            let dir = location::narthex_file_dir(&region_dir, file.file_id);
+            let store = store.clone();
+            async move {
+                let Some(objects) = file.narthex_objects(&region_dir) else {
+                    return Ok(None);
+                };
+                let present: HashSet<String> = store
+                    .list(&dir)
+                    .await
+                    .context(crate::error::OpenDalSnafu)?
+                    .into_iter()
+                    .map(|entry| entry.path().to_string())
+                    .collect();
+                Ok(Some((file.file_id, objects, present)))
+            }
+        });
+    for (file_id, objects, present) in futures::future::try_join_all(listings)
+        .await?
+        .into_iter()
+        .flatten()
+    {
+        for object in objects {
+            snafu::ensure!(
+                present.contains(&object.path),
+                crate::error::InvalidRequestSnafu {
+                    region_id,
+                    reason: format!(
+                        "Narthex artifact {file_id} lost object {} before its commit",
+                        object.path
+                    )
+                }
+            );
+        }
+    }
+    Ok(())
 }
 
 fn preload_narthex_files(
