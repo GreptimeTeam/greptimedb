@@ -45,6 +45,9 @@ pub struct CreateFlowArgs {
     pub eval_schedule: Option<common_meta::key::flow::flow_info::FlowScheduleConfig>,
 }
 
+// The engine contract is used statically and is already not object-safe because
+// `list_flows` returns `impl IntoIterator`.
+#[allow(async_fn_in_trait)]
 pub trait FlowEngine {
     /// Create a flow using the provided arguments, return previous flow id if exists and is replaced
     async fn create_flow(&self, args: CreateFlowArgs) -> Result<Option<FlowId>, Error>;

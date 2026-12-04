@@ -79,7 +79,7 @@ use servers::http::prometheus::{
 use servers::request_memory_limiter::ServerMemoryLimiter;
 use servers::server::Server;
 use servers::tls::{TlsMode, TlsOption};
-use session::hints::{HINTS_KEY, INSERT_SKIP_WAL_HINT};
+use session::hints::{DISABLE_PRIVATE_AUTO_CREATE_EXEMPTION_HINT, HINTS_KEY, INSERT_SKIP_WAL_HINT};
 use tests_integration::test_util::{
     MockInstanceImpl, StorageType, assert_wal_delta, setup_grpc_server,
     setup_grpc_server_for_frontend_instance, setup_grpc_server_with,
@@ -1584,6 +1584,27 @@ pub async fn test_private_system_tables_bypass_auto_create_hint(store_type: Stor
         grpc_client,
     );
     let (host, cpu, mem, ts) = expect_data();
+
+    let strict_result = db
+        .insert_with_hints(
+            InsertRequests {
+                inserts: vec![InsertRequest {
+                    table_name: DEFAULT_EVENTS_TABLE_NAME.to_string(),
+                    columns: vec![host.clone(), cpu.clone(), mem.clone(), ts.clone()],
+                    row_count: 4,
+                }],
+            },
+            &[
+                ("auto_create_table", "false"),
+                (DISABLE_PRIVATE_AUTO_CREATE_EXEMPTION_HINT, "true"),
+            ],
+        )
+        .await;
+    let err = strict_result.unwrap_err().to_string();
+    assert!(
+        err.contains(DEFAULT_EVENTS_TABLE_NAME) && err.contains("auto_create_table"),
+        "unexpected error: {err}"
+    );
 
     for table_name in [
         DEFAULT_EVENTS_TABLE_NAME,
