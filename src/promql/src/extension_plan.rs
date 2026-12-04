@@ -21,6 +21,7 @@ mod normalize;
 mod planner;
 mod range_manipulate;
 mod raw_series_source;
+mod row_series_source;
 mod scalar_calculate;
 mod series_divide;
 mod series_execution;
@@ -45,8 +46,8 @@ pub use empty_metric::{EmptyMetric, EmptyMetricExec, EmptyMetricStream, build_sp
 pub use fused_series::is_canonical_producer_exec;
 pub use fused_series::{
     FieldKind, FusedOutputFormat, FusedSeries, FusedSeriesBinding, FusedSeriesExec,
-    FusedSeriesStream, InputLocality, input_locality, matching_operands_drop_key,
-    tree_source_fields,
+    FusedSeriesStream, InputLocality, input_locality, keys_survive_metadata_drop,
+    matching_operands_drop_key, tree_source_fields,
 };
 pub use histogram_fold::{
     HistogramFold, HistogramFoldExec, HistogramFoldOperation, HistogramFoldStream,
@@ -56,6 +57,7 @@ pub use normalize::{SeriesNormalize, SeriesNormalizeExec, SeriesNormalizeStream}
 pub use planner::PromExtensionPlanner;
 pub use range_manipulate::{RangeManipulate, RangeManipulateExec, RangeManipulateStream};
 pub use raw_series_source::{RawSeriesSource, RawSeriesSourceExec};
+pub use row_series_source::{RowSeriesSource, RowSeriesSourceExec};
 pub use scalar_calculate::ScalarCalculate;
 pub use series_divide::{SeriesDivide, SeriesDivideExec, SeriesDivideStream};
 pub use series_execution::{

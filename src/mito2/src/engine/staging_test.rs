@@ -250,22 +250,12 @@ async fn test_staging_state_validation_patterns() {
     assert!(writable_is_writable, "Writable regions should be writable");
 
     // Test flushable state check
-    let staging_is_flushable = matches!(
-        staging_state,
-        RegionRoleState::Leader(RegionLeaderState::Writable)
-            | RegionRoleState::Leader(RegionLeaderState::Staging)
-            | RegionRoleState::Leader(RegionLeaderState::Downgrading)
-    );
-    assert!(staging_is_flushable, "Staging regions should be flushable");
-
-    let writable_is_flushable = matches!(
-        writable_state,
-        RegionRoleState::Leader(RegionLeaderState::Writable)
-            | RegionRoleState::Leader(RegionLeaderState::Staging)
-            | RegionRoleState::Leader(RegionLeaderState::Downgrading)
+    assert!(
+        staging_state.is_flushable(),
+        "Staging regions should be flushable"
     );
     assert!(
-        writable_is_flushable,
+        writable_state.is_flushable(),
         "Writable regions should be flushable"
     );
 }
@@ -456,6 +446,7 @@ async fn test_staging_write_partition_expr_version_with_format(flat_format: bool
 
     let result = engine
         .remap_manifests(RemapManifestsRequest {
+            validate_only: false,
             region_id,
             input_regions: vec![region_id],
             region_mapping: [(region_id, vec![region_id])].into_iter().collect(),
@@ -1223,6 +1214,54 @@ async fn test_write_stall_on_enter_staging_with_format(flat_format: bool) {
     let stream = scanner.scan().await.unwrap();
     let batches = RecordBatches::try_collect(stream).await.unwrap();
     assert_eq!(expected, batches.pretty_print().unwrap());
+}
+
+#[tokio::test]
+async fn test_demotion_before_enter_staging_result_clears_partition_info() {
+    let mut env = TestEnv::new().await;
+    let listener = Arc::new(NotifyEnterStagingResultListener::default());
+    let engine = env
+        .create_engine_with(MitoConfig::default(), None, Some(listener.clone()), None)
+        .await;
+    let region_id = RegionId::new(1, 1);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(CreateRequestBuilder::new().build()),
+        )
+        .await
+        .unwrap();
+
+    let engine_cloned = engine.clone();
+    let enter_job = tokio::spawn(async move {
+        engine_cloned
+            .handle_request(
+                region_id,
+                RegionRequest::EnterStaging(EnterStagingRequest {
+                    partition_directive: StagingPartitionDirective::UpdatePartitionExpr(
+                        default_partition_expr(),
+                    ),
+                }),
+            )
+            .await
+    });
+    listener.wait_begin().await;
+    engine
+        .set_region_role(region_id, RegionRole::Follower)
+        .unwrap();
+    listener.wake_notify();
+
+    let err = enter_job.await.unwrap().unwrap_err();
+    assert_matches!(
+        err.into_inner().as_any().downcast_ref::<Error>().unwrap(),
+        Error::RegionState {
+            expect: RegionRoleState::Leader(RegionLeaderState::EnteringStaging),
+            ..
+        }
+    );
+    let region = engine.get_region(region_id).unwrap();
+    assert_eq!(RegionRoleState::Follower, region.state());
+    assert!(region.manifest_ctx.staging_partition_info().is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2695,6 +2734,7 @@ async fn test_apply_staging_manifest_revalidates_after_close_during_read() {
         let partition_expr = float_range_expr("field_0", 0., 100.).as_json_str().unwrap();
         let manifests = engine
             .remap_manifests(RemapManifestsRequest {
+                validate_only: false,
                 region_id,
                 input_regions: vec![region_id],
                 region_mapping: [(region_id, vec![region_id])].into_iter().collect(),

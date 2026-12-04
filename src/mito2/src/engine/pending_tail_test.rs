@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
+
 use api::v1::region::StrictWindow;
 use api::v1::region::compact_request::Options;
 use api::v1::{Rows, SemanticType};
@@ -23,39 +25,38 @@ use datatypes::schema::{ColumnDefaultConstraint, ColumnSchema};
 use rstest::rstest;
 use store_api::logstore::provider::RaftEngineProvider;
 use store_api::metadata::ColumnMetadata;
-use store_api::region_engine::{RegionEngine, SetRegionRoleStateResponse, SettableRegionRoleState};
+use store_api::metric_engine_consts::METRIC_ENGINE_NAME;
+use store_api::region_engine::{
+    RegionEngine, RegionRole, SetRegionRoleStateResponse, SettableRegionRoleState,
+};
 use store_api::region_request::{
-    AddColumn, AlterKind, EnterStagingRequest, RegionAlterRequest, RegionCloseRequest,
+    AddColumn, AlterKind, EnterStagingRequest, PathType, RegionAlterRequest, RegionCloseRequest,
     RegionCompactRequest, RegionCreateRequest, RegionDropRequest, RegionFlushReason,
-    RegionFlushRequest, RegionRequest, RegionTruncateRequest, SetRegionOption,
+    RegionFlushRequest, RegionOpenRequest, RegionRequest, RegionTruncateRequest, SetRegionOption,
     StagingPartitionDirective,
 };
 use store_api::storage::{RegionId, ScanRequest};
 
 use crate::config::MitoConfig;
-use crate::engine::MitoEngine;
+use crate::engine::object_store_wal_test::{
+    create_leased_region_on, create_region, new_engine, next_manifest_version, open_request,
+    wal_config, wal_options,
+};
+use crate::engine::{MITO_ENGINE_NAME, MitoEngine};
 use crate::error::Error;
 use crate::manifest::action::{
     HandoffFloor, PendingTail, RegionEdit, RegionMetaAction, RegionMetaActionList, UptoKind,
-    WalRecoveryEdit,
 };
+use crate::manifest::storage::{LAST_CHECKPOINT_FILE, delta_file, manifest_dir};
 use crate::region::RegionLeaderState;
+use crate::sst::location::region_dir_from_table_dir;
 use crate::test_util::{
-    CreateRequestBuilder, LogStoreImpl, TestEnv, build_rows, flush_region, put_rows, reopen_region,
-    rows_schema,
+    CreateRequestBuilder, LogStoreImpl, TestEnv, build_rows, encode_delta, flush_region,
+    pending_tails_edit, publish_delta, put_rows, reopen_region, rows_schema, tail,
 };
 use crate::wal::EntryId;
 
 const NODE_ID: u64 = 1;
-
-pub(crate) fn tail(node_id: u64, after: EntryId, upto: EntryId) -> PendingTail {
-    PendingTail {
-        node_id,
-        after,
-        upto,
-        upto_kind: UptoKind::Reported,
-    }
-}
 
 /// Creates a region and writes one row in each of WAL entries `1..=num_entries`.
 async fn create_region_with_entries(
@@ -77,23 +78,6 @@ async fn create_region_with_entries(
         put_rows(engine, region_id, rows).await;
     }
     request
-}
-
-pub(crate) fn pending_tails_edit(pending_tails: Vec<PendingTail>) -> RegionEdit {
-    RegionEdit {
-        files_to_add: vec![],
-        files_to_remove: vec![],
-        timestamp_ms: None,
-        compaction_time_window: None,
-        flushed_entry_id: None,
-        flushed_sequence: None,
-        committed_sequence: None,
-        wal_recovery: WalRecoveryEdit {
-            pending_tails: Some(pending_tails),
-            handoff_floor: None,
-        },
-        ..Default::default()
-    }
 }
 
 pub(crate) async fn commit_edit(engine: &MitoEngine, region_id: RegionId, edit: RegionEdit) {
@@ -440,4 +424,243 @@ async fn test_close_with_flush_rejects_region_with_pending_tails() {
 
     assert_pending_tails_error(&err);
     assert!(engine.get_region(region_id).is_some());
+}
+
+/// Returns the request that opens the region [create_region] creates in `table_dir`.
+fn mito_open_request(table_dir: String) -> RegionOpenRequest {
+    RegionOpenRequest {
+        engine: MITO_ENGINE_NAME.to_string(),
+        ..open_request(table_dir)
+    }
+}
+
+/// Creates a region on the object store WAL with `pending_tails` and demotes it, so this node no
+/// longer writes its WAL. Returns the engine, the region and its table dir.
+async fn create_follower_region(
+    env: &mut TestEnv,
+    pending_tails: Vec<PendingTail>,
+) -> (MitoEngine, RegionId, String) {
+    let (engine, _) = new_engine(env).await;
+    let region_id = RegionId::new(1, 1);
+    let (table_dir, _) = create_region(&engine, region_id).await;
+    set_pending_tails(&engine, region_id, pending_tails).await;
+    engine
+        .set_region_role(region_id, RegionRole::Follower)
+        .unwrap();
+    (engine, region_id, table_dir)
+}
+
+#[tokio::test]
+async fn test_wal_release_bound_caps_at_own_tails() {
+    let mut env = TestEnv::new().await.with_node_id(NODE_ID);
+    let tails = vec![
+        tail(NODE_ID, 5, 6),
+        tail(NODE_ID, 9, 10),
+        tail(NODE_ID + 1, 2, 3),
+    ];
+    let (engine, region_id, table_dir) = create_follower_region(&mut env, tails).await;
+
+    let bound = engine
+        .wal_release_bound(region_id, mito_open_request(table_dir), 20)
+        .await
+        .unwrap();
+
+    assert_eq!(Some(5), bound);
+}
+
+#[tokio::test]
+async fn test_wal_release_bound_reads_legacy_history_with_a_gap() {
+    let mut env = TestEnv::new().await.with_node_id(NODE_ID);
+    let (engine, region_id, table_dir) = create_follower_region(&mut env, vec![]).await;
+    // Without a lease the region publishes in legacy mode, whose history can skip a version.
+    let skipped = next_manifest_version(&engine.get_region(region_id).unwrap()).await;
+    let edit = RegionMetaAction::Edit(pending_tails_edit(vec![tail(NODE_ID, 4, 5)]));
+    let delta = encode_delta(RegionMetaActionList::with_action(edit)).await;
+    let region_dir = region_dir_from_table_dir(&table_dir, region_id, PathType::Bare);
+    publish_delta(
+        &env.get_object_store().unwrap(),
+        &region_dir,
+        skipped + 1,
+        delta,
+    )
+    .await;
+
+    let bound = engine
+        .wal_release_bound(region_id, mito_open_request(table_dir), 20)
+        .await
+        .unwrap();
+
+    assert_eq!(Some(4), bound);
+}
+
+#[tokio::test]
+async fn test_wal_release_bound_without_manifest_is_none() {
+    let mut env = TestEnv::new().await.with_node_id(NODE_ID);
+    let (engine, _) = new_engine(&mut env).await;
+
+    let bound = engine
+        .wal_release_bound(
+            RegionId::new(1, 1),
+            mito_open_request("absent/".to_string()),
+            20,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(None, bound);
+}
+
+#[tokio::test]
+async fn test_wal_release_bound_of_unreadable_manifest_fails() {
+    let mut env = TestEnv::new().await.with_node_id(NODE_ID);
+    let (engine, _) = new_engine(&mut env).await;
+    let region_id = RegionId::new(1, 1);
+    let region_dir = region_dir_from_table_dir("unreadable/", region_id, PathType::Bare);
+    publish_delta(
+        &env.get_object_store().unwrap(),
+        &region_dir,
+        0,
+        b"not gzip".to_vec(),
+    )
+    .await;
+
+    let result = engine
+        .wal_release_bound(region_id, mito_open_request("unreadable/".to_string()), 20)
+        .await;
+
+    assert!(
+        matches!(result, Err(Error::DecompressObject { .. })),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_wal_release_bound_sanitizes_options_as_open() {
+    let mut env = TestEnv::new().await.with_node_id(NODE_ID);
+    let (engine, region_id, table_dir) = create_follower_region(&mut env, vec![]).await;
+    let mut request = mito_open_request(table_dir);
+    request.options.extend(
+        [("append_mode", "true"), ("merge_mode", "last_non_null")]
+            .map(|(key, value)| (key.to_string(), value.to_string())),
+    );
+
+    let bound = engine
+        .wal_release_bound(region_id, request, 20)
+        .await
+        .unwrap();
+
+    assert_eq!(Some(20), bound);
+}
+
+#[rstest]
+#[case::other_engine(METRIC_ENGINE_NAME, wal_options())]
+#[case::other_wal(MITO_ENGINE_NAME, HashMap::new())]
+#[tokio::test]
+async fn test_wal_release_bound_rejects_request(
+    #[case] engine_name: &str,
+    #[case] options: HashMap<String, String>,
+) {
+    let mut env = TestEnv::new().await.with_node_id(NODE_ID);
+    let (engine, region_id, table_dir) = create_follower_region(&mut env, vec![]).await;
+    let request = RegionOpenRequest {
+        engine: engine_name.to_string(),
+        options,
+        ..open_request(table_dir)
+    };
+
+    let err = engine
+        .wal_release_bound(region_id, request, 20)
+        .await
+        .unwrap_err();
+
+    assert!(matches!(err, Error::InvalidRequest { .. }), "{err:?}");
+}
+
+#[tokio::test]
+async fn test_wal_release_bound_after_close() {
+    let mut env = TestEnv::new().await.with_node_id(NODE_ID);
+    let (engine, region_id, table_dir) =
+        create_follower_region(&mut env, vec![tail(NODE_ID, 5, 6)]).await;
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Close(RegionCloseRequest::default()),
+        )
+        .await
+        .unwrap();
+    assert!(engine.get_region(region_id).is_none());
+
+    let bound = engine
+        .wal_release_bound(region_id, mito_open_request(table_dir), 20)
+        .await
+        .unwrap();
+    assert_eq!(Some(5), bound);
+}
+
+#[tokio::test]
+async fn test_wal_release_bound_requires_node_id() {
+    let mut env = TestEnv::new().await;
+    let (engine, _) = new_engine(&mut env).await;
+    let err = engine
+        .wal_release_bound(
+            RegionId::new(1, 1),
+            mito_open_request("absent/".to_string()),
+            20,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Unexpected { .. }), "{err:?}");
+}
+
+#[tokio::test]
+async fn test_wal_release_bound_reads_highest_checkpoint() {
+    let mut env = TestEnv::new().await.with_node_id(NODE_ID);
+    let config = MitoConfig {
+        manifest_checkpoint_distance: 1,
+        ..Default::default()
+    };
+    let (engine, _) = env
+        .create_engine_with_object_store_wal(config, &wal_config())
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let (table_dir, _, _) = create_leased_region_on(&engine, region_id).await;
+    let region = engine.get_region(region_id).unwrap();
+    let wait_for_checkpoint = || async {
+        let mut manager = region.manifest_ctx.manifest_manager.write().await;
+        manager.wait_for_pending_checkpoint().await;
+    };
+    let manifest_dir = manifest_dir(&region_dir_from_table_dir(
+        &table_dir,
+        region_id,
+        PathType::Bare,
+    ));
+    let pointer = format!("{manifest_dir}{LAST_CHECKPOINT_FILE}");
+    let store = env.get_object_store().unwrap();
+    commit_edit(&engine, region_id, RegionEdit::default()).await;
+    wait_for_checkpoint().await;
+    let stale_pointer = store.read(&pointer).await.unwrap().to_vec();
+    // Checkpoints cover the delta that added the tail and delete it.
+    let tail_version = next_manifest_version(&region).await;
+    set_pending_tails(&engine, region_id, vec![tail(NODE_ID, 7, 8)]).await;
+    wait_for_checkpoint().await;
+    commit_edit(&engine, region_id, RegionEdit::default()).await;
+    wait_for_checkpoint().await;
+    store.write(&pointer, stale_pointer).await.unwrap();
+    let tail_delta = delta_file(tail_version);
+    let deltas = store.list(&manifest_dir).await.unwrap();
+    assert!(
+        deltas
+            .iter()
+            .all(|entry| !entry.name().starts_with(&tail_delta))
+    );
+    engine
+        .set_region_role(region_id, RegionRole::Follower)
+        .unwrap();
+
+    let bound = engine
+        .wal_release_bound(region_id, mito_open_request(table_dir), 20)
+        .await
+        .unwrap();
+
+    assert_eq!(Some(7), bound);
 }

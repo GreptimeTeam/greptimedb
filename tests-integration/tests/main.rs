@@ -28,6 +28,7 @@ mod flow_ddl_event;
 mod gc_event;
 mod json2;
 mod jsonbench;
+mod metadata_aggr;
 #[macro_use]
 mod sql;
 #[macro_use]
@@ -73,6 +74,11 @@ http_local_tests!(
 #[tokio::test(flavor = "multi_thread")]
 async fn test_http_auth_from_standalone_user_provider_config() {
     http::test_http_auth_from_standalone_user_provider_config().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_metasrv_admin_http_auth_from_config() {
+    http::test_metasrv_admin_http_auth_from_config().await;
 }
 
 sql_tests!(File);

@@ -83,13 +83,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Failed to convert DataFusion's recordbatch stream"))]
-    ConvertDfRecordBatchStream {
-        #[snafu(implicit)]
-        location: Location,
-        source: common_recordbatch::error::Error,
-    },
-
     #[snafu(display("Failed to cast array to {:?}", typ))]
     TypeCast {
         #[snafu(source)]
@@ -105,13 +98,6 @@ pub enum Error {
         error: ArrowError,
         #[snafu(implicit)]
         location: Location,
-    },
-
-    #[snafu(display("Query engine fail to cast value"))]
-    ToScalarValue {
-        #[snafu(implicit)]
-        location: Location,
-        source: DataTypeError,
     },
 
     #[snafu(display("Failed to get scalar vector"))]
@@ -248,7 +234,6 @@ impl ErrorExt for Error {
         match self {
             Error::StorageWrite { source, .. } => source.status_code(),
             Error::InvalidInputState { .. }
-            | Error::ToScalarValue { .. }
             | Error::GetScalarVector { .. }
             | Error::ArrowCompute { .. }
             | Error::FlownodeNotFound { .. } => StatusCode::EngineExecuteQuery,
@@ -274,8 +259,6 @@ impl ErrorExt for Error {
             // An unrepresentable dynamic predicate is a transport limitation, not a
             // server failure: callers omit the initial snapshot or reset the remote predicate.
             Error::DynFilterUnsupported { .. } => StatusCode::Unsupported,
-
-            Error::ConvertDfRecordBatchStream { source, .. } => source.status_code(),
 
             Error::DecodePlan { source, .. }
             | Error::Execute { source, .. }

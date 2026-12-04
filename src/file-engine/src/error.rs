@@ -17,7 +17,6 @@ use std::any::Any;
 use common_error::ext::{ErrorExt, RetryHint};
 use common_error::status_code::StatusCode;
 use common_macro::stack_trace_debug;
-use datafusion::arrow::error::ArrowError;
 use datafusion::error::DataFusionError;
 use object_store::error::retry_hint_from_opendal_error;
 use serde_json::error::Error as JsonError;
@@ -138,14 +137,6 @@ pub enum Error {
     },
 
     #[snafu(display("Failed to project schema"))]
-    ProjectArrowSchema {
-        #[snafu(source)]
-        error: ArrowError,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("Failed to project schema"))]
     ProjectSchema {
         source: datatypes::error::Error,
         #[snafu(implicit)]
@@ -186,14 +177,6 @@ pub enum Error {
         #[snafu(implicit)]
         location: Location,
     },
-
-    #[snafu(display("Failed to create default value for column: {}", column))]
-    CreateDefault {
-        column: String,
-        source: datatypes::error::Error,
-        #[snafu(implicit)]
-        location: Location,
-    },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -203,13 +186,11 @@ impl ErrorExt for Error {
         use Error::*;
 
         match self {
-            ProjectArrowSchema { .. }
-            | ProjectSchema { .. }
+            ProjectSchema { .. }
             | MissingRequiredField { .. }
             | Unsupported { .. }
             | InvalidMetadata { .. }
-            | ProjectionOutOfBounds { .. }
-            | CreateDefault { .. } => StatusCode::InvalidArguments,
+            | ProjectionOutOfBounds { .. } => StatusCode::InvalidArguments,
 
             RegionNotFound { .. } => StatusCode::RegionNotFound,
 

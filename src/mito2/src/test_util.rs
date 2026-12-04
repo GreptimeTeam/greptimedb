@@ -65,12 +65,13 @@ use rskafka::client::{Client, ClientBuilder};
 use rskafka::record::Record;
 use rstest_reuse::template;
 use store_api::ManifestVersion;
-use store_api::logstore::LogStore;
+use store_api::logstore::{EntryId, LogStore};
 use store_api::metadata::{ColumnMetadata, RegionMetadataRef};
 use store_api::region_engine::{RegionEngine, RegionRole};
 use store_api::region_request::{
-    PathType, RegionCloseRequest, RegionCreateRequest, RegionDeleteRequest, RegionFlushRequest,
-    RegionOpenRequest, RegionPutRequest, RegionRequest,
+    AlterKind, PathType, RegionAlterRequest, RegionCloseRequest, RegionCreateRequest,
+    RegionDeleteRequest, RegionFlushRequest, RegionOpenRequest, RegionPutRequest, RegionRequest,
+    SetRegionOption,
 };
 use store_api::storage::{ColumnId, RegionId};
 use tokio::sync::Notify;
@@ -81,10 +82,12 @@ use crate::engine::listener::EventListenerRef;
 use crate::engine::{MITO_ENGINE_NAME, MitoEngine};
 use crate::error::Result;
 use crate::flush::{WriteBufferManager, WriteBufferManagerRef};
-use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
+use crate::manifest::action::{
+    PendingTail, RegionEdit, RegionMetaAction, RegionMetaActionList, UptoKind, WalRecoveryEdit,
+};
 use crate::manifest::manager::{RegionManifestManager, RegionManifestOptions};
 use crate::manifest::storage::{
-    LAST_CHECKPOINT_FILE, delta_file, is_checkpoint_file, is_delta_file,
+    LAST_CHECKPOINT_FILE, delta_file, gen_path, is_checkpoint_file, is_delta_file, manifest_dir,
 };
 use crate::read::{Batch, BatchBuilder};
 use crate::region::opener::{PartitionExprFetcher, PartitionExprFetcherRef};
@@ -95,6 +98,52 @@ use crate::sst::index::intermediate::IntermediateManager;
 use crate::sst::index::puffin_manager::PuffinManagerFactory;
 use crate::time_provider::{StdTimeProvider, TimeProviderRef};
 use crate::worker::WorkerGroup;
+
+/// Stores `bytes` as manifest version `version` of the region, as another writer would.
+pub async fn publish_delta(store: &ObjectStore, region_dir: &str, version: u64, bytes: Vec<u8>) {
+    let path = gen_path(
+        &manifest_dir(region_dir),
+        &delta_file(version),
+        CompressionType::Gzip,
+    );
+    store.write(&path, bytes).await.unwrap();
+}
+
+/// Encodes `action_list` as the content of a manifest delta.
+pub async fn encode_delta(action_list: RegionMetaActionList) -> Vec<u8> {
+    CompressionType::Gzip
+        .encode(&action_list.encode().unwrap()[..])
+        .await
+        .unwrap()
+}
+
+/// Returns a pending tail of node `node_id` whose upper bound a source reported.
+pub fn tail(node_id: u64, after: EntryId, upto: EntryId) -> PendingTail {
+    PendingTail {
+        node_id,
+        after,
+        upto,
+        upto_kind: UptoKind::Reported,
+    }
+}
+
+/// Returns an edit that replaces the pending tails of a region with `pending_tails`.
+pub fn pending_tails_edit(pending_tails: Vec<PendingTail>) -> RegionEdit {
+    RegionEdit {
+        files_to_add: vec![],
+        files_to_remove: vec![],
+        timestamp_ms: None,
+        compaction_time_window: None,
+        flushed_entry_id: None,
+        flushed_sequence: None,
+        committed_sequence: None,
+        wal_recovery: WalRecoveryEdit {
+            pending_tails: Some(pending_tails),
+            handoff_floor: None,
+        },
+        ..Default::default()
+    }
+}
 
 /// Returns a manifest action list with one empty edit.
 pub(crate) fn nop_action() -> RegionMetaActionList {
@@ -158,8 +207,9 @@ impl CheckpointTaskBlocker {
         self.release.notify_one();
     }
 
-    pub(crate) fn arm_next_close(&self) {
-        self.armed.store(true, Ordering::Release);
+    /// Arms or disarms the blocker for the next write or cleanup it blocks.
+    pub(crate) fn set_armed(&self, armed: bool) {
+        self.armed.store(armed, Ordering::Release);
     }
 
     fn block_write(file_name: String, at_close: bool) -> (Self, MockLayer) {
@@ -253,6 +303,37 @@ impl object_store::layers::mock::Write for BlockingManifestWriter {
     }
 }
 
+/// Parks the first task that passes it once armed, until released.
+#[derive(Default)]
+pub(crate) struct Gate {
+    armed: AtomicBool,
+    entered: Notify,
+    release: Notify,
+}
+
+impl Gate {
+    pub(crate) fn arm(&self) {
+        self.armed.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) async fn pass(&self) {
+        if self.armed.swap(false, Ordering::Relaxed) {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+    }
+
+    pub(crate) async fn wait_entered(&self) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), self.entered.notified())
+            .await
+            .unwrap();
+    }
+
+    pub(crate) fn release(&self) {
+        self.release.notify_one();
+    }
+}
+
 /// Injects faults into the next manifest delta write of a mock object store.
 #[derive(Clone, Default)]
 pub struct DeltaFaults {
@@ -260,6 +341,8 @@ pub struct DeltaFaults {
     lose_response: Arc<AtomicBool>,
     /// Whether the next delta write fails without landing.
     fail_write: Arc<AtomicBool>,
+    /// Whether the next deletion of a staging path fails.
+    fail_staging_delete: Arc<AtomicBool>,
 }
 
 impl DeltaFaults {
@@ -272,9 +355,16 @@ impl DeltaFaults {
         self.fail_write.store(true, Ordering::Relaxed);
     }
 
+    /// Fails the next deletion of a staging path, such as the clearing of the staging manifest
+    /// that entering staging begins with.
+    pub(crate) fn fail_next_staging_delete(&self) {
+        self.fail_staging_delete.store(true, Ordering::Relaxed);
+    }
+
     /// Builds the object-store layer controlled by these faults.
     pub fn layer(&self) -> MockLayer {
         let faults = self.clone();
+        let fail_staging_delete = self.fail_staging_delete.clone();
         MockLayerBuilder::default()
             .writer_factory(Arc::new(move |path, _args, inner| {
                 if !is_delta_file(path.rsplit('/').next().unwrap_or_default()) {
@@ -288,8 +378,33 @@ impl DeltaFaults {
                     })
                 }
             }))
+            .deleter_factory(Arc::new(move |inner| {
+                Box::new(StagingDeleter {
+                    inner,
+                    fail: fail_staging_delete.clone(),
+                })
+            }))
             .build()
             .unwrap()
+    }
+}
+
+/// A deleter whose next deletion of a staging path fails once `fail` is set.
+struct StagingDeleter {
+    inner: Deleter,
+    fail: Arc<AtomicBool>,
+}
+
+impl object_store::layers::mock::Delete for StagingDeleter {
+    async fn delete(&mut self, path: &str, args: OpDelete) -> MockResult<()> {
+        if path.contains("staging") && self.fail.swap(false, Ordering::Relaxed) {
+            return Err(MockError::new(ErrorKind::Unexpected, "mock failed delete"));
+        }
+        self.inner.delete(path, args).await
+    }
+
+    async fn close(&mut self) -> MockResult<()> {
+        self.inner.close().await
     }
 }
 
@@ -1526,6 +1641,42 @@ pub fn delete_rows_schema(request: &RegionCreateRequest) -> Vec<api::v1::ColumnS
         .collect::<Vec<_>>()
 }
 
+pub(crate) fn sparse_metric_create_request(format: &str) -> RegionCreateRequest {
+    let mut request = CreateRequestBuilder::new()
+        .tag_num(1)
+        .field_num(1)
+        .insert_option("primary_key_encoding", "sparse")
+        .insert_option("sst_format", format)
+        .build();
+    if format == "narthex" {
+        for (key, value) in [
+            ("memtable.type", "bulk"),
+            ("memtable.bulk.merge_threshold", "2"),
+            ("memtable.bulk.encode_row_threshold", "1"),
+            ("memtable.bulk.encode_bytes_threshold", "1"),
+        ] {
+            request.options.insert(key.into(), value.into());
+        }
+    }
+    let reserved =
+        sst_util::sst_region_metadata_with_encoding(store_api::codec::PrimaryKeyEncoding::Sparse);
+    request
+        .column_metadatas
+        .extend(reserved.column_metadatas.into_iter().take(2));
+    request
+        .primary_key
+        .splice(0..0, reserved.primary_key.into_iter().take(2));
+    request
+}
+
+pub(crate) fn build_series_index_request() -> RegionRequest {
+    RegionRequest::BuildIndex(store_api::region_request::RegionBuildIndexRequest {
+        options: Some(api::v1::region::build_index_request::Options::SeriesIndex(
+            Default::default(),
+        )),
+    })
+}
+
 /// Builds an encoded sparse metric put, including an explicitly nullable field.
 pub fn sparse_metric_put(key: Vec<u8>, ts: i64, value: Option<f64>) -> RegionRequest {
     use api::v1::ColumnDataType;
@@ -1651,6 +1802,18 @@ pub async fn reopen_region(
     writable: bool,
     options: HashMap<String, String>,
 ) {
+    reopen_region_with(engine, region_id, table_dir, writable, options, false).await;
+}
+
+/// Reopens the region as [reopen_region] does, skipping the WAL replay if `skip_wal_replay`.
+pub(crate) async fn reopen_region_with(
+    engine: &MitoEngine,
+    region_id: RegionId,
+    table_dir: String,
+    writable: bool,
+    options: HashMap<String, String>,
+    skip_wal_replay: bool,
+) {
     // Close the region.
     engine
         .handle_request(
@@ -1668,7 +1831,7 @@ pub async fn reopen_region(
                 engine: String::new(),
                 table_dir,
                 options,
-                skip_wal_replay: false,
+                skip_wal_replay,
                 path_type: PathType::Bare,
                 checkpoint: None,
                 requirements: Default::default(),
@@ -1682,6 +1845,14 @@ pub async fn reopen_region(
             .set_region_role(region_id, RegionRole::Leader)
             .unwrap();
     }
+}
+
+pub(crate) fn set_skip_wal_request(skip_wal: bool) -> RegionRequest {
+    RegionRequest::Alter(RegionAlterRequest {
+        kind: AlterKind::SetRegionOptions {
+            options: vec![SetRegionOption::SkipWal(skip_wal)],
+        },
+    })
 }
 
 pub(crate) fn mock_schema_metadata_manager() -> (Arc<SchemaMetadataManager>, KvBackendRef) {

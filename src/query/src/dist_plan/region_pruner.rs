@@ -14,12 +14,15 @@
 
 //! [`ConstraintPruner`] prunes partition info based on given expressions.
 
+use std::cmp::Ordering;
+
 use ahash::{HashMap, HashSet};
 use common_telemetry::debug;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::value::{OrderedFloat, Value};
 use partition::collider::{AtomicExpr, Collider};
-use partition::expr::{Operand, PartitionExpr};
+use partition::expr::{Operand, PartitionExpr, RestrictedOp};
+use partition::function::IcebergHash;
 use partition::manager::PartitionInfo;
 use partition::overlap::atomic_exprs_overlap;
 use store_api::storage::RegionId;
@@ -29,13 +32,29 @@ use crate::error::Result;
 pub struct ConstraintPruner;
 
 impl ConstraintPruner {
-    /// Prune regions using constraint satisfaction approach
+    /// Returns candidate Regions using only the supplied partition constraints.
     ///
-    /// Takes query expressions and partition info, returns matching region IDs
+    /// This public entry point does not require scan-local predicates. The distributed planner
+    /// supplies those separately when inferring constraints on hash dimensions.
     pub fn prune_regions(
         query_expressions: &[PartitionExpr],
         partitions: &[PartitionInfo],
         column_datatypes: HashMap<String, ConcreteDataType>,
+    ) -> Result<Vec<RegionId>> {
+        Self::prune_regions_with_scan_equalities(
+            query_expressions,
+            partitions,
+            column_datatypes,
+            &[],
+        )
+    }
+
+    /// Also prunes hash dimensions using equalities that apply directly to the scan.
+    pub(crate) fn prune_regions_with_scan_equalities(
+        query_expressions: &[PartitionExpr],
+        partitions: &[PartitionInfo],
+        column_datatypes: HashMap<String, ConcreteDataType>,
+        scan_equalities: &[PartitionExpr],
     ) -> Result<Vec<RegionId>> {
         let start = std::time::Instant::now();
         let all_regions = partitions
@@ -48,7 +67,7 @@ impl ConstraintPruner {
         }
 
         // Collect all partition expressions for unified normalization
-        let Some(all_partition_expressions) = partitions
+        let Some(mut all_partition_expressions) = partitions
             .iter()
             .map(|partition| partition.partition_expr.clone())
             .collect::<Option<Vec<_>>>()
@@ -59,13 +78,39 @@ impl ConstraintPruner {
             return Ok(all_regions);
         };
 
-        // Create unified collider with both query and partition expressions for consistent normalization
+        let hash_equalities = Self::iceberg_hash_equalities(
+            scan_equalities,
+            &all_partition_expressions,
+            &column_datatypes,
+        );
         let mut all_expressions = query_expressions.to_vec();
-        all_expressions.extend(all_partition_expressions.iter().cloned());
-        if !Self::normalize_datatype(&mut all_expressions, &column_datatypes) {
-            return Ok(all_regions);
+        if !Self::normalize_datatype(&mut all_expressions, &column_datatypes)
+            || !Self::normalize_datatype(&mut all_partition_expressions, &column_datatypes)
+        {
+            // A hash can still exclude a route even if we cannot compare its timestamp bounds.
+            if hash_equalities.is_empty() {
+                return Ok(all_regions);
+            }
+            let regions = all_regions
+                .into_iter()
+                .zip(&all_partition_expressions)
+                .filter_map(|(region, rule)| {
+                    (region.region_number() == 0
+                        || hash_equalities.iter().all(|eq| eq.may_match(rule)))
+                    .then_some(region)
+                })
+                .collect();
+            return Ok(regions);
         }
 
+        // Derived comparisons already have the hash dimension's type (Int32 or NULL).
+        all_expressions.extend(
+            hash_equalities
+                .iter()
+                .map(IcebergHashEquality::as_constraint),
+        );
+        let partition_expr_offset = all_expressions.len();
+        all_expressions.extend(all_partition_expressions);
         let collider = match Collider::new(&all_expressions) {
             Ok(collider) => collider,
             Err(err) => {
@@ -77,41 +122,108 @@ impl ConstraintPruner {
             }
         };
 
-        // Extract query atomic expressions (first N expressions in the collider)
-        let query_atomics: Vec<&AtomicExpr> = collider
-            .atomic_exprs
-            .iter()
-            .filter(|atomic| atomic.source_expr_index < query_expressions.len())
-            .collect();
-
-        let mut candidate_regions = HashSet::default();
-
-        for region_atomics in collider
-            .atomic_exprs
-            .iter()
-            .filter(|atomic| atomic.source_expr_index >= query_expressions.len())
-        {
-            if Self::atomic_sets_overlap(&query_atomics, region_atomics) {
-                let partition_expr_index =
-                    region_atomics.source_expr_index - query_expressions.len();
-                candidate_regions.insert(all_regions[partition_expr_index]);
-            }
-        }
-
+        let candidate_regions = Self::matching_regions(
+            &collider.atomic_exprs,
+            &all_regions,
+            query_expressions.len(),
+            partition_expr_offset,
+        );
         debug!(
             "Constraint pruning (cost {}ms): {} -> {} regions",
             start.elapsed().as_millis(),
             partitions.len(),
             candidate_regions.len()
         );
-
-        Ok(candidate_regions.into_iter().collect())
+        Ok(candidate_regions)
     }
 
-    fn atomic_sets_overlap(query_atomics: &[&AtomicExpr], partition_atomic: &AtomicExpr) -> bool {
-        query_atomics
+    fn matching_regions(
+        atomics: &[AtomicExpr],
+        all_regions: &[RegionId],
+        query_expr_count: usize,
+        partition_expr_offset: usize,
+    ) -> Vec<RegionId> {
+        // In partition::collider, Collider::new visits sources in index order and
+        // Collider::collide_expr appends each source's OR branches together. Both partition_point
+        // and chunk_by below rely on that order.
+        let (filter_atomics, partition_atomics) = atomics.split_at(
+            atomics.partition_point(|atomic| atomic.source_expr_index < partition_expr_offset),
+        );
+        let (query_atomics, hash_atomics) = filter_atomics.split_at(
+            filter_atomics.partition_point(|atomic| atomic.source_expr_index < query_expr_count),
+        );
+        // Each scan equality must hold. Its literal and NULL routes are alternatives.
+        partition_atomics
+            .chunk_by(Self::same_source_expr)
+            .filter_map(|route| {
+                if !Self::atomic_sets_overlap(query_atomics, route) {
+                    return None;
+                }
+                let region = all_regions[route[0].source_expr_index - partition_expr_offset];
+                // Persisted rules are loaded without checking coverage. Writes in a gap go to
+                // region 0, so even a fully covered layout may scan one extra region here.
+                let hash_matches = region.region_number() == 0
+                    || hash_atomics
+                        .chunk_by(Self::same_source_expr)
+                        .all(|constraint| Self::atomic_sets_overlap(constraint, route));
+                hash_matches.then_some(region)
+            })
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    fn same_source_expr(lhs: &AtomicExpr, rhs: &AtomicExpr) -> bool {
+        lhs.source_expr_index == rhs.source_expr_index
+    }
+
+    fn atomic_sets_overlap(lhs: &[AtomicExpr], rhs: &[AtomicExpr]) -> bool {
+        lhs.iter()
+            .any(|left| rhs.iter().any(|right| atomic_exprs_overlap(left, right)))
+    }
+
+    fn iceberg_hash_equalities<'a>(
+        scan_equalities: &'a [PartitionExpr],
+        partition_expressions: &[PartitionExpr],
+        column_datatypes: &HashMap<String, ConcreteDataType>,
+    ) -> Vec<IcebergHashEquality<'a>> {
+        if scan_equalities.is_empty() {
+            return Vec::new();
+        }
+        let mut hash_columns = HashSet::default();
+        for expr in partition_expressions {
+            Self::collect_hash_columns(expr, &mut hash_columns);
+        }
+        scan_equalities
             .iter()
-            .any(|qa| atomic_exprs_overlap(qa, partition_atomic))
+            .filter_map(|expr| {
+                let (RestrictedOp::Eq, Operand::Column(column), Operand::Value(literal)) =
+                    (expr.op(), expr.lhs(), expr.rhs())
+                else {
+                    return None;
+                };
+                let datatype = column_datatypes.get(column)?;
+                if !hash_columns.contains(column.as_str()) || datatype != &literal.data_type() {
+                    return None;
+                }
+                let Value::Int32(hash) = IcebergHash::evaluate_value(literal).ok()? else {
+                    return None;
+                };
+                Some(IcebergHashEquality { column, hash })
+            })
+            .collect()
+    }
+
+    fn collect_hash_columns<'a>(expr: &'a PartitionExpr, columns: &mut HashSet<&'a str>) {
+        for operand in [expr.lhs(), expr.rhs()] {
+            match operand {
+                Operand::IcebergHash(hash) => {
+                    columns.insert(hash.column());
+                }
+                Operand::Expr(expr) => Self::collect_hash_columns(expr, columns),
+                Operand::Column(_) | Operand::Value(_) => {}
+            }
+        }
     }
 
     fn normalize_datatype(
@@ -206,20 +318,84 @@ impl ConstraintPruner {
 
                 true
             }
-            // Query predicates never constrain a function dimension, so its values all
-            // come from partition rules, already typed as the function output.
-            (Operand::IcebergHash(_), Operand::Value(_))
-            | (Operand::Value(_), Operand::IcebergHash(_)) => true,
+            (Operand::IcebergHash(_), Operand::Value(val))
+            | (Operand::Value(val), Operand::IcebergHash(_)) => {
+                matches!(val, Value::Int32(_) | Value::Null)
+            }
             _ => false,
         }
     }
 }
-// Value range and atomic overlap logic is now refactored into `partition::diff`.
+
+struct IcebergHashEquality<'a> {
+    column: &'a str,
+    hash: i32,
+}
+
+impl IcebergHashEquality<'_> {
+    fn routing_values(&self) -> [Value; 2] {
+        // An omitted column can route as NULL before the region fills its default.
+        [Value::Int32(self.hash), Value::Null]
+    }
+
+    fn as_constraint(&self) -> PartitionExpr {
+        let dimension = Operand::IcebergHash(IcebergHash::new(self.column));
+        let [literal, missing] = self.routing_values();
+        PartitionExpr::new(
+            Operand::Expr(dimension.clone().eq(literal)),
+            RestrictedOp::Or,
+            Operand::Expr(dimension.eq(missing)),
+        )
+    }
+
+    fn may_match(&self, rule: &PartitionExpr) -> bool {
+        // The lower and upper bounds of a bucket must admit the same routing value.
+        self.routing_values()
+            .iter()
+            .any(|value| self.rule_admits(rule, value))
+    }
+
+    fn rule_admits(&self, rule: &PartitionExpr, routing_value: &Value) -> bool {
+        match (rule.lhs(), rule.op(), rule.rhs()) {
+            (Operand::Expr(lhs), RestrictedOp::And, Operand::Expr(rhs)) => {
+                self.rule_admits(lhs, routing_value) && self.rule_admits(rhs, routing_value)
+            }
+            (Operand::Expr(lhs), RestrictedOp::Or, Operand::Expr(rhs)) => {
+                self.rule_admits(lhs, routing_value) || self.rule_admits(rhs, routing_value)
+            }
+            (Operand::IcebergHash(hash), op, Operand::Value(bound))
+                if hash.column() == self.column
+                    && matches!(bound, Value::Int32(_) | Value::Null) =>
+            {
+                // Value orders NULL before every non-NULL hash, just as write routing does.
+                partition_comparison_matches(op, routing_value.cmp(bound)).unwrap_or(true)
+            }
+            // Other dimensions and unknown bounds can satisfy this branch.
+            _ => true,
+        }
+    }
+}
+
+/// Tests a scalar partition comparison after the operand types have been checked.
+pub(crate) fn partition_comparison_matches(op: &RestrictedOp, ordering: Ordering) -> Option<bool> {
+    Some(match op {
+        RestrictedOp::Eq => ordering.is_eq(),
+        RestrictedOp::NotEq => !ordering.is_eq(),
+        RestrictedOp::Lt => ordering.is_lt(),
+        RestrictedOp::LtEq => ordering.is_le(),
+        RestrictedOp::Gt => ordering.is_gt(),
+        RestrictedOp::GtEq => ordering.is_ge(),
+        RestrictedOp::And | RestrictedOp::Or => return None,
+    })
+}
 
 #[cfg(test)]
 mod tests {
+    use common_time::Timestamp;
     use datatypes::value::Value;
+    use partition::PartitionRule;
     use partition::expr::{Operand, PartitionExpr, RestrictedOp, col};
+    use partition::multi_dim::MultiDimPartitionRule;
     use store_api::storage::RegionId;
 
     use super::*;
@@ -275,9 +451,7 @@ mod tests {
     }
 
     #[test]
-    fn test_constraint_pruning_with_hash_dimension() {
-        use partition::function::IcebergHash;
-
+    fn test_hash_equality_prunes_alongside_plain_column() {
         let hash = Operand::IcebergHash(IcebergHash::new("host"));
         let partitions = [
             col("ts")
@@ -301,28 +475,160 @@ mod tests {
             ("ts".to_string(), ConcreteDataType::int64_datatype()),
             ("host".to_string(), ConcreteDataType::string_datatype()),
         ]);
+        // Both 'b' and a key omitted from a write route to the negative range.
+        let host_eq = col("host").eq(Value::String("b".into()));
         let prune = |query: PartitionExpr| {
-            let mut regions =
-                ConstraintPruner::prune_regions(&[query], &partitions, column_datatypes.clone())
-                    .unwrap();
+            let mut regions = ConstraintPruner::prune_regions_with_scan_equalities(
+                &[query],
+                &partitions,
+                column_datatypes.clone(),
+                std::slice::from_ref(&host_eq),
+            )
+            .unwrap();
             regions.sort();
             regions
         };
+        assert_eq!(
+            prune(host_eq.clone()),
+            vec![RegionId::new(1, 1), RegionId::new(1, 3)]
+        );
+        assert_eq!(
+            prune(host_eq.clone().and(col("ts").gt_eq(Value::Int64(100)))),
+            vec![RegionId::new(1, 3)]
+        );
+    }
 
-        // A filter on the hashed column can't exclude any hash range.
-        assert_eq!(
-            prune(col("host").eq(Value::String("a".into()))),
-            (1..=4).map(|i| RegionId::new(1, i)).collect::<Vec<_>>()
+    #[test]
+    fn test_hash_fallback_checks_each_routing_value_against_the_whole_rule() {
+        let cutoff = Value::Timestamp(Timestamp::new_millisecond(100));
+        let column_types = HashMap::from_iter([
+            ("ts".to_string(), cutoff.data_type()),
+            ("host".to_string(), ConcreteDataType::string_datatype()),
+        ]);
+        let host_eq = [col("host").eq(Value::from("a"))];
+        let keeps = |id, rule, scan_equalities: &[PartitionExpr]| {
+            let region = create_test_partition_info(id, Some(rule));
+            ConstraintPruner::prune_regions_with_scan_equalities(
+                &host_eq,
+                std::slice::from_ref(&region),
+                column_types.clone(),
+                scan_equalities,
+            )
+            .unwrap()
+            .contains(&region.id)
+        };
+
+        // The hash of 'a' is above 100, while an omitted key routes as NULL, below zero.
+        let hash = Operand::IcebergHash(IcebergHash::new("host"));
+        let above = hash.clone().gt_eq(Value::Int32(0));
+        let below = hash.lt(Value::Int32(100));
+        let middle = above.clone().and(below.clone());
+        let before = col("ts").lt(cutoff);
+        let and_rule = before.clone().and(middle.clone());
+        let or_rule = PartitionExpr::new(
+            Operand::Expr(before.clone()),
+            RestrictedOp::Or,
+            Operand::Expr(middle),
         );
-        // Plain columns in the same rule still prune.
-        assert_eq!(
-            prune(
-                col("host")
-                    .eq(Value::String("a".into()))
-                    .and(col("ts").gt_eq(Value::Int64(100)))
-            ),
-            vec![RegionId::new(1, 3), RegionId::new(1, 4)]
-        );
+
+        assert!(keeps(1, before.clone().and(above), &host_eq)); // Literal route.
+        assert!(keeps(1, before.and(below), &host_eq)); // NULL route.
+        assert!(!keeps(1, and_rule.clone(), &host_eq));
+        assert!(keeps(1, or_rule, &host_eq)); // Time alone can match.
+        assert!(keeps(0, and_rule.clone(), &host_eq)); // Unmatched writes.
+        assert!(keeps(1, and_rule, &[])); // No scan-local equality.
+    }
+
+    #[test]
+    fn test_hash_equality_keeps_null_and_unmatched_write_destinations() {
+        let hash = Operand::IcebergHash(IcebergHash::new("host"));
+        let exprs = vec![
+            hash.clone().gt_eq(Value::Int32(1_073_741_824)),
+            hash.clone().lt(Value::Int32(0)),
+            hash.eq(Value::Int32(0)),
+        ];
+        let build_rule = |check_exprs| {
+            MultiDimPartitionRule::try_new(
+                vec!["host".into()],
+                vec![0, 1, 2],
+                exprs.clone(),
+                check_exprs,
+            )
+        };
+        assert!(matches!(
+            build_rule(true),
+            Err(partition::error::Error::CheckpointNotCovered { .. })
+        ));
+
+        // The metadata loader skips the DDL coverage check. 'a' hashes into the gap.
+        let rule = build_rule(false).unwrap();
+        let host = Value::from("a");
+        assert_eq!(rule.find_region(std::slice::from_ref(&host)).unwrap(), 0);
+        assert_eq!(rule.find_region(&[Value::Null]).unwrap(), 1);
+
+        let partitions = exprs
+            .into_iter()
+            .enumerate()
+            .map(|(i, expr)| create_test_partition_info(i as u64, Some(expr)))
+            .collect::<Vec<_>>();
+        let host_eq = [col("host").eq(host)];
+        let mut regions = ConstraintPruner::prune_regions_with_scan_equalities(
+            &host_eq,
+            &partitions,
+            HashMap::from_iter([("host".to_string(), ConcreteDataType::string_datatype())]),
+            &host_eq,
+        )
+        .unwrap();
+        regions.sort_unstable();
+        assert_eq!(regions, [RegionId::new(1, 0), RegionId::new(1, 1)]);
+    }
+
+    #[test]
+    fn test_hash_pruning_keeps_all_regions_for_ineligible_equalities() {
+        let tenant_eq = col("tenant_id").eq(Value::Int32(7));
+        let hash = Operand::IcebergHash(IcebergHash::new("user_id"));
+        let partition_expressions = [
+            tenant_eq.clone().and(hash.clone().lt(Value::Int32(0))),
+            tenant_eq.clone().and(hash.gt_eq(Value::Int32(0))),
+        ];
+        let partitions = partition_expressions
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(i, expr)| create_test_partition_info(i as u64 + 1, Some(expr)))
+            .collect::<Vec<_>>();
+        let column_datatypes = HashMap::from_iter([
+            ("user_id".to_string(), ConcreteDataType::int32_datatype()),
+            ("tenant_id".to_string(), ConcreteDataType::int32_datatype()),
+        ]);
+
+        // 17_486 hashes below zero, so hashing the mismatched literal would prune region 2.
+        for equality in [tenant_eq, col("user_id").eq(Value::Int64(17_486))] {
+            let equalities = std::slice::from_ref(&equality);
+            // Overlap ignores dimensions absent from the route, so also check the inference.
+            assert!(
+                ConstraintPruner::iceberg_hash_equalities(
+                    equalities,
+                    &partition_expressions,
+                    &column_datatypes,
+                )
+                .is_empty(),
+                "{equality:?} should not produce a hash constraint"
+            );
+            let mut regions = ConstraintPruner::prune_regions_with_scan_equalities(
+                equalities,
+                &partitions,
+                column_datatypes.clone(),
+                equalities,
+            )
+            .unwrap();
+            regions.sort_unstable();
+            assert_eq!(
+                regions,
+                vec![RegionId::new(1, 1), RegionId::new(1, 2)],
+                "{equality:?} should keep both regions"
+            );
+        }
     }
 
     #[test]
@@ -464,49 +770,6 @@ mod tests {
             ],
             pruned
         );
-    }
-
-    #[test]
-    fn test_prune_regions_with_simple_equality() {
-        let partitions = vec![
-            // Region 1: user_id >= 0 AND user_id < 100
-            create_test_partition_info(
-                1,
-                Some(
-                    col("user_id")
-                        .gt_eq(Value::Int64(0))
-                        .and(col("user_id").lt(Value::Int64(100))),
-                ),
-            ),
-            // Region 2: user_id >= 100 AND user_id < 200
-            create_test_partition_info(
-                2,
-                Some(
-                    col("user_id")
-                        .gt_eq(Value::Int64(100))
-                        .and(col("user_id").lt(Value::Int64(200))),
-                ),
-            ),
-            // Region 3: user_id >= 200 AND user_id < 300
-            create_test_partition_info(
-                3,
-                Some(
-                    col("user_id")
-                        .gt_eq(Value::Int64(200))
-                        .and(col("user_id").lt(Value::Int64(300))),
-                ),
-            ),
-        ];
-
-        // Query: user_id = 150 (should only match Region 2 which contains values [100, 200))
-        let query_exprs = vec![col("user_id").eq(Value::Int64(150))];
-        let mut column_datatypes = HashMap::default();
-        column_datatypes.insert("user_id".to_string(), ConcreteDataType::int64_datatype());
-        let pruned =
-            ConstraintPruner::prune_regions(&query_exprs, &partitions, column_datatypes).unwrap();
-
-        // user_id = 150 should match Region 2 ([100, 200)) and potentially others due to conservative approach
-        assert!(pruned.contains(&RegionId::new(1, 2)));
     }
 
     #[test]

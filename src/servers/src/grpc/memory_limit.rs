@@ -141,7 +141,7 @@ where
                 // case against the aggregate quota so the decoding phase is
                 // admitted as well. No-op for an unlimited limiter.
                 let reservation = this.max_decoding_message_size as u64;
-                match this.limiter.acquire(reservation).await {
+                match this.limiter.admit_stream(reservation).await {
                     Ok(guard) => {
                         req.extensions_mut().insert(PreDecodeMemoryReservation {
                             _guard: Arc::new(guard),

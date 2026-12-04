@@ -5,22 +5,37 @@ for Prometheus-style metric data. It separates series identities and string tags
 from timestamped numeric samples.
 
 The format has two artifact roles: `NarthexSamples` owns sample data, and
-`NarthexSeriesIndex` indexes series and references the samples it covers.
+`NarthexSeriesIndex` indexes exact series identities for sample discovery.
 Region manifests serialize these roles as `narthex_samples` and
 `narthex_series_index`.
 
-## Authoritative storage and derived sidecars
+## Region manifest
 
-With `sst_format = 'narthex'`, samples are authoritative SSTs. Each artifact owns
-`<region_dir>/<file_id>/manifest.json` and its `part-<n>.samples` or
-`part-<n>.series` objects. The region manifest records the manifest size and a `parts` array in part-ID order.
-Each part record contains its encoded `file_size` in bytes. Series indexes reference region-qualified sample file IDs without owning those
-samples. Both artifact types use ordinary SST lifetimes and reclamation.
+A series index owns `<region_dir>/<file_id>/manifest.json` and its
+`part-<n>.series` objects. The region manifest records the manifest size and
+each part's `file_size` in part-ID order. The
+[samples layout](mito-samples.md) uses inline part tails.
 
-The same codecs also support rebuildable sidecars over Parquet SSTs. The catalog
-paths, source-SST coverage, daily consolidation, and local-cache rollout described
-below apply to that sidecar mode. They do not make authoritative Narthex samples
-rebuildable or subject them to local-cache eviction.
+A native index file belongs to one fixed, epoch-aligned time window. Its region
+manifest entry requires `window` with inclusive `start` and exclusive `end` in
+Unix seconds and the inclusive sequence watermark `max_sequence`. The region
+records `series_window_seconds` on first publication and retains it in
+checkpoints even after every index expires.
+
+Manual and periodic builds wait until a window has at least
+`experimental_series_index_min_files` uncovered live sample SSTs. This Mito
+setting defaults to four. Samples remain queryable while the window is below it.
+
+All index files in a window contribute series keys. Maintenance indexes sample
+SSTs above the previous watermark through a durable sequence boundary. A
+spanning SST contributes to each overlapping window. Discovery can rely on the
+indexes when every overlapping window reaches the sample's known sequence
+bound. Missing or unreadable artifacts fall back to sample discovery. Expired
+windows are retired as a unit. An explicit removal of a contributing file
+invalidates that window's indexes.
+
+Physical tag IDs and names are stored in the artifact manifest. The reader supplies
+null for newly added nullable labels that are absent from the index.
 
 ## Wire specification
 
@@ -40,16 +55,15 @@ from SSTs; there is no dual reader. For samples, see
 
 ## Artifact manifest
 
-The catalog format identifier is `columnar-series`. Its wire version is separate
-from that identifier and from all column-encoding and compression identifiers.
-Legacy catalog entries and the `parquet` identifier keep their existing meaning.
+The format identifier is `columnar-series`. Its wire version is separate
+from that identifier and from column-encoding and compression identifiers.
 
 One immutable artifact owns the following objects under a unique generation:
 
 ```text
-<region_id>/series/<index_uuid>/manifest.json
-<region_id>/series/<index_uuid>/part-0.series
-<region_id>/series/<index_uuid>/part-1.series
+<region_dir>/<file_id>/manifest.json
+<region_dir>/<file_id>/part-0.series
+<region_dir>/<file_id>/part-1.series
 ...
 ```
 
@@ -63,20 +77,20 @@ One immutable artifact owns the following objects under a unique generation:
 | `region_id` | Physical region ID |
 | `generation` | Index UUID, using the existing `FileId` serialization |
 | `tags` | Ordered objects with `column_id` and `name`; all are nullable UTF-8 |
-| `coverage` | Existing `SeriesIndexEntry` representation, with `artifact` omitted and `file_size` zero |
+| `coverage` | Version 1 header with the file ID and time bounds. Size and sequence counters are zero, window summaries are empty, and optional source and artifact fields are omitted |
 | `files` | Ordered objects with `part_id`, `file_size`, `num_series`, `first`, and `last` |
 
 `part_id` is an unsigned 32-bit integer, starting at zero and increasing by one
 in file order. The object name is derived as `part-<part_id>.series`, using the
 decimal ID without leading zeros, under the artifact's generation prefix. No
 path is stored in a file entry. `first` and `last` are inclusive identifiers,
-represented as objects with `table_id` and `tsid`. Ranges are strictly ordered
-and disjoint. Coverage and generation must match the catalog entry.
+represented as objects with `table_id` and `tsid`. Ranges are ordered and may touch where distinct exact keys share a TSID.
+The time bounds and generation must match the region manifest.
 
 The tag list records the schema at build time, including tags currently absent
 from some logical tables. The logical Arrow schema is `__table_id`, `__tsid`,
 `__series_row_count`, followed by stored tags in manifest order. It has no
-timestamp columns and is separate from the existing Parquet index schema.
+timestamp columns.
 
 `ArtifactMetadata.objects` lists the manifest and every part as `{ path, file_size }`
 objects. The artifact-level `file_size` is their total stored size; the manifest
@@ -117,8 +131,7 @@ order are not wire contracts. Reject trailing bytes in decoded structures.
 
 ### Column payloads
 
-An artifact indexes the series in one Mito series-index bucket. In sidecar mode, authoritative
-data remains in Parquet SSTs and these indexes can be rebuilt. Each record contains:
+An artifact indexes series in one certified Narthex window. Each record contains the following fields.
 
 | Logical column | Type | Storage |
 | --- | --- | --- |
@@ -151,7 +164,7 @@ for that identifier under the uniqueness assumption. The count is not necessaril
 the query-visible row count after deduplication or snapshot filtering.
 
 No per-series or per-block timestamps or timestamp unit are stored. Time coverage
-is recorded only in the catalog bucket. Tags named `job` and `instance` are
+is recorded in the region manifest. Tags named `job` and `instance` are
 ordinary tag columns, not dedicated identifier components.
 
 #### Integer encoding 1
@@ -431,10 +444,3 @@ stored. A block contains at most 8,388,608 series. The manifest is at most 64 Mi
 Offsets, lengths, and counts must fit their enclosing areas without arithmetic
 overflow. Counts must not imply allocations larger than the enclosing decoded
 payload permits.
-
-## Local cache compatibility
-
-The local series-index cache has a root `version` marker independent of this
-format version. Before workers start, a missing or incompatible marker causes
-the entire derived cache (including samples, ranges, and catalogs) to be reset.
-Matching-version restarts preserve the cache.

@@ -33,6 +33,7 @@ use store_api::storage::{RegionId, ScanRequest};
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
 use crate::engine::lease_test::promote_to_await_leader_lease;
+use crate::engine::object_store_wal_test::CANDIDATE_LEASE_ID;
 use crate::error::Error;
 use crate::manifest::action::RegionEdit;
 use crate::test_util::{
@@ -161,6 +162,7 @@ async fn test_catchup_with_last_entry_id(factory: Option<LogStoreFactory>) {
             region_id,
             RegionRequest::Catchup(RegionCatchupRequest {
                 set_writable: true,
+                candidate_lease_id: Some(CANDIDATE_LEASE_ID),
                 entry_id: last_entry_id,
                 ..Default::default()
             }),
@@ -324,6 +326,7 @@ async fn test_catchup_preserves_region_edit_sequence(
             region_id,
             RegionRequest::Catchup(RegionCatchupRequest {
                 set_writable: true,
+                candidate_lease_id: Some(CANDIDATE_LEASE_ID),
                 entry_id: last_entry_id,
                 ..Default::default()
             }),
@@ -580,6 +583,7 @@ async fn test_catchup_without_last_entry_id(factory: Option<LogStoreFactory>) {
             region_id,
             RegionRequest::Catchup(RegionCatchupRequest {
                 set_writable: true,
+                candidate_lease_id: Some(CANDIDATE_LEASE_ID),
                 ..Default::default()
             }),
         )
@@ -705,6 +709,7 @@ async fn test_catchup_with_manifest_update(factory: Option<LogStoreFactory>) {
             region_id,
             RegionRequest::Catchup(RegionCatchupRequest {
                 set_writable: true,
+                candidate_lease_id: Some(CANDIDATE_LEASE_ID),
                 ..Default::default()
             }),
         )
@@ -864,6 +869,7 @@ async fn test_local_catchup(
             region_id,
             RegionRequest::Catchup(RegionCatchupRequest {
                 set_writable: true,
+                candidate_lease_id: Some(CANDIDATE_LEASE_ID),
                 ..Default::default()
             }),
         )
@@ -955,6 +961,7 @@ async fn test_catchup_not_exist_with_format(flat_format: bool) {
             non_exist_region_id,
             RegionRequest::Catchup(RegionCatchupRequest {
                 set_writable: true,
+                candidate_lease_id: Some(CANDIDATE_LEASE_ID),
                 ..Default::default()
             }),
         )
@@ -995,6 +1002,7 @@ async fn test_catchup_region_busy(#[case] awaiting_leader_lease: bool) {
             region_id,
             RegionRequest::Catchup(RegionCatchupRequest {
                 set_writable: true,
+                candidate_lease_id: Some(CANDIDATE_LEASE_ID),
                 ..Default::default()
             }),
         )

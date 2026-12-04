@@ -22,6 +22,8 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
+use bytes::Bytes;
+use datatypes::arrow::buffer::Buffer;
 use mito_codec::row_converter::SparseOffsetsCache;
 use mito_codec::row_converter::sparse::SparsePrimaryKeyView;
 use snafu::ResultExt;
@@ -40,8 +42,8 @@ use crate::series_index::MetricSeriesId;
 ///
 /// The serialized value names the layout as well as the identity, because two artifacts can
 /// store the same exact key in incompatible places: the samples format kept one copy per block
-/// inside its pages, then moved to one copy per series in a dedicated key area with a stored
-/// checksum. An artifact of the older layout is structurally valid and ordered too, so without
+/// inside its pages, then moved to one copy per series in a dedicated key area.
+/// An artifact of the older layout is structurally valid and ordered too, so without
 /// the layout in this value maintenance would mark it reusable and only a part read would fail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum IdentityEncoding {
@@ -50,8 +52,8 @@ pub(crate) enum IdentityEncoding {
     /// block descriptor.
     #[serde(rename = "exact-sparse-key")]
     ExactSparseKey,
-    /// Identity is [`ExactSeriesKey`], stored once per series in a part-level key area after
-    /// the column payloads, each copy followed by its checksum.
+    /// Identity is [`ExactSeriesKey`], stored once per series in each sample group's key area
+    /// after its column payloads.
     #[serde(rename = "exact-sparse-key-area")]
     ExactSparseKeyArea,
 }
@@ -112,7 +114,7 @@ pub(crate) struct ExactSeriesKey {
     /// Order-preserving `(table_id, tsid)` prefix decoded from `key`.
     id: MetricSeriesId,
     /// Canonical sparse primary-key encoding of the whole series.
-    key: Box<[u8]>,
+    key: Bytes,
 }
 
 impl ExactSeriesKey {
@@ -134,6 +136,21 @@ impl ExactSeriesKey {
         Ok(Self::from_view(&view, key))
     }
 
+    /// Constructs an identity from bytes already encoded or validated at the source.
+    pub(super) fn from_prevalidated_sparse_key(key: &[u8]) -> Option<Self> {
+        let (table_id, tsid) =
+            mito_codec::row_converter::sparse::read_prevalidated_series_ids(key)?;
+        Some(Self {
+            id: MetricSeriesId { table_id, tsid },
+            key: Bytes::copy_from_slice(key),
+        })
+    }
+
+    /// Wraps an exact key with the ID stored alongside it by the IPC writer.
+    pub(crate) fn from_ipc_directory(id: MetricSeriesId, key: Bytes) -> Self {
+        Self { id, key }
+    }
+
     /// The reserved `(table_id, tsid)` prefix. It is a coarse bucket, not identity.
     pub(crate) fn id(&self) -> MetricSeriesId {
         self.id
@@ -141,7 +158,12 @@ impl ExactSeriesKey {
 
     /// The canonical bytes; the only thing that decides identity.
     pub(crate) fn bytes(&self) -> &[u8] {
-        &self.key
+        self.key.as_ref()
+    }
+
+    /// Shares the canonical key bytes with Arrow output.
+    pub(crate) fn buffer(&self) -> Buffer {
+        Buffer::from(self.key.clone())
     }
 
     /// Builds the key from a view already validated against `key`.
@@ -151,7 +173,7 @@ impl ExactSeriesKey {
                 table_id: view.table_id(),
                 tsid: view.tsid(),
             },
-            key: key.into(),
+            key: Bytes::copy_from_slice(key),
         }
     }
 }
@@ -161,7 +183,7 @@ impl ExactSeriesKey {
 
 impl PartialEq for ExactSeriesKey {
     fn eq(&self, other: &Self) -> bool {
-        self.key == other.key
+        self.bytes() == other.bytes()
     }
 }
 
@@ -175,7 +197,7 @@ impl PartialOrd for ExactSeriesKey {
 
 impl Ord for ExactSeriesKey {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.key.cmp(&other.key)
+        self.bytes().cmp(other.bytes())
     }
 }
 
@@ -183,7 +205,7 @@ impl fmt::Debug for ExactSeriesKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ExactSeriesKey")
             .field("id", &self.id)
-            .field("key", &Hex(&self.key))
+            .field("key", &Hex(self.bytes()))
             .finish()
     }
 }
@@ -193,13 +215,13 @@ impl fmt::Debug for ExactSeriesKey {
 /// comparisons, which is exactly `[u8]`'s order, so the borrow is consistent.
 impl std::borrow::Borrow<[u8]> for ExactSeriesKey {
     fn borrow(&self) -> &[u8] {
-        &self.key
+        self.bytes()
     }
 }
 
 impl Hash for ExactSeriesKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.key.hash(state);
+        self.bytes().hash(state);
     }
 }
 
@@ -244,21 +266,6 @@ pub(crate) fn decode_series_identity(
         );
     }
     Ok((key, tags))
-}
-
-/// Decodes only the reserved `(table_id, tsid)` prefix, without allocating the key.
-///
-/// Callers that already compared the raw bytes must not use this to decide identity;
-/// it only exists where the coarse bucket is the output.
-pub(crate) fn decode_series_id(
-    primary_key: &[u8],
-    offsets: &mut SparseOffsetsCache,
-) -> Result<MetricSeriesId> {
-    let view = SparsePrimaryKeyView::new(primary_key, offsets).context(DecodeSnafu)?;
-    Ok(MetricSeriesId {
-        table_id: view.table_id(),
-        tsid: view.tsid(),
-    })
 }
 
 #[cfg(test)]
@@ -374,7 +381,9 @@ mod tests {
         let good = key(&["a", "b"], 1, 1);
         assert!(ExactSeriesKey::from_sparse_key(&good[..good.len() - 1], &mut offsets).is_err());
         assert_eq!(
-            decode_series_id(&good, &mut offsets).unwrap(),
+            ExactSeriesKey::from_prevalidated_sparse_key(&good)
+                .unwrap()
+                .id(),
             MetricSeriesId {
                 table_id: 1,
                 tsid: 1

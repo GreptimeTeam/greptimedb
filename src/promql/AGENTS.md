@@ -22,12 +22,13 @@ functions, vector matching and extension operators. Statement planning lives in
 ## Native execution boundary
 
 Native PromQL is an experimental, standalone evaluation route alongside the
-existing DataFusion PromQL path. It operates on one storage region, which may
-supply multiple scan partitions. Where a boundary must answer one logical
-series once, `SeriesRepartitionExec` merges that identity's fragments across
-scan partitions and recomputes a single close for it. Cross-region
-`SeriesMerge`/`Exchange` are still not implemented, so a logical series split
-across regions is not merged. Do not describe partition-local work as a global
+existing DataFusion PromQL path. A region may supply multiple scan partitions.
+Where a boundary must answer one logical series once, `SeriesRepartitionExec`
+merges that identity's fragments and recomputes a single close for it. A table
+partitioned on a non-tag column splits series across regions; the planner reads
+such a selector through `RawSeriesSource` and merges the fragments above the
+regions, keyed by the raw primary key, which every region must report
+identically for one series. Do not describe partition-local work as a global
 series merge.
 
 Vector operations use the existing vector-matching semantics; do not describe
@@ -40,8 +41,10 @@ aggregate on each scan partition is globally complete.
 
 The native `timestamp` operation evaluates on its input grid. A tree without
 a source (a literal, `time()`, `vector(s)`) is materialized on its bound grid
-without a scan. Native `count` produces Float64 values, unlike the legacy
-PromQL path's Int64 count. Native SQL/TQL output is not necessarily
+without a scan. Native answers every numeric field as Float64, as a Prometheus
+sample is a float64: integer samples are cast before any fold, and a bare
+selector, `sum` or `count` publishes Float64 where the legacy path keeps the
+field's integer type or builds Int64. Native SQL/TQL output is not necessarily
 schema-identical to legacy output.
 
 The native tree and its compiler describe the implemented model, not the whole
@@ -65,6 +68,26 @@ A `FusedSeries` over more than one table stays on the frontend over one merge
 scan per selector, each carrying a `RawSeriesSource` that answers explicit-label raw frames.
 The frame schema is compared exactly at the merge scan, so its declaration and
 the region's output change together.
+
+A `RawSeriesSource` over a metric-engine physical table merges stored series
+that share a label set (`SeriesRouting::RawLabelSet`). The flag is not
+serialized, and standalone hands the region the logical plan unserialized, so the
+dist planner clears it (`RawSeriesSource::for_regions`) in the plan it gives
+`MergeScanExec` and puts the router above the merge scan. Without a dist planner
+(e.g. flownode), `plan_raw_series_source` puts the router above the region scan.
+
+## Comments and tests
+
+Docs on public items state the contract: inputs, guarantees, errors. Private
+comments record only what code cannot: Prometheus quirks (name the Prometheus
+function), memory-accounting preconditions, finality and ordering invariants.
+Do not restate code, narrate history ("used to", "this change"), or point at
+other comments. When a comment explains why a state cannot occur, prefer a type
+that rules it out.
+
+A new test must catch a concrete failure that existing tests and golden cases
+would miss: an unreached branch, or a wrong result on a reached one (e.g. the
+sign of a zero). Kernel values belong in golden cases, not in executor tests.
 
 ## Gotchas
 

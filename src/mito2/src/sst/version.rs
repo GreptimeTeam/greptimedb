@@ -117,6 +117,19 @@ impl SstVersion {
             let file = file.into();
             let level = file.level;
             let new_index_version = file.index_version;
+            // Slots are keyed by bare `FileId`, but a handle names one physical object. A file
+            // of another creator replaces that object in the region, so the stale handle leaves
+            // every slot instead of lending the new one its bounds, index, proof or lifetime.
+            // It is not marked deleted: a reader that still holds it keeps its object.
+            for level_meta in levels.iter_mut() {
+                if level_meta
+                    .files
+                    .get(&file.file_id)
+                    .is_some_and(|visible| visible.file_id() != file.file_id())
+                {
+                    level_meta.files.remove(&file.file_id);
+                }
+            }
             // A trusted L0 adoption changes classification, not the physical object.
             // Detach the old handle without marking it deleted (old readers may hold it).
             // Admission rejects an existing L1 reference; see `prepare_region_edit`.
@@ -127,23 +140,37 @@ impl SstVersion {
             let Some(slot) = file::level_slot(level) else {
                 panic!("Unsupported SST level {level}");
             };
-            // If the file already exists, then we should only replace the handle when the index is outdated.
             levels[slot]
                 .files
                 .entry(file.file_id)
                 .and_modify(|f| {
-                    if f.meta_ref() == file.as_ref() || f.meta_ref().is_index_up_to_date(&file) {
-                        // same file meta or current file handle's index is up-to-date, skip adding
+                    if f.meta_ref() == file.as_ref() {
+                        return;
+                    }
+                    if f.meta_ref().is_index_up_to_date(&file) {
                         if f.index_id().version > new_index_version {
-                            // what does it mean for us to see older index version?
                             common_telemetry::warn!(
-                                "Adding file with older index version, existing: {:?}, new: {:?}, ignoring new file",
+                                "Adding file with older index version, existing: {:?}, new: {:?}, retaining current index",
                                 f.meta_ref(),
                                 file
                             );
                         }
+                        let current = f.meta_ref();
+                        if current.file_id() == file.file_id()
+                            && current.dedup_marker_trusted != file.dedup_marker_trusted
+                        {
+                            // Adopt the committed provenance with its file bounds and partition
+                            // scope while keeping the current index generation.
+                            let meta = FileMeta {
+                                available_indexes: current.available_indexes.clone(),
+                                indexes: current.indexes.clone(),
+                                index_file_size: current.index_file_size,
+                                index_version: current.index_version,
+                                ..file.as_ref().clone()
+                            };
+                            *f = f.with_updated_index(meta);
+                        }
                     } else {
-                        // include case like old file have no index or index is outdated
                         *f = f.with_updated_index(file.clone());
                     }
                 })
@@ -434,6 +461,86 @@ mod tests {
         assert!(!independent.is_deleted());
         drop(version);
         assert!(old_snapshot.levels()[0].files[&meta.file_id].is_deleted());
+    }
+
+    #[rstest::rstest]
+    fn test_file_meta_dedup_trust_update_retains_a_newer_index(
+        #[values(false, true)] trusted: bool,
+    ) {
+        let purger = new_noop_file_purger();
+        let indexed = FileMeta {
+            file_id: FileId::random(),
+            index_version: 2,
+            available_indexes: smallvec::smallvec![crate::sst::file::IndexType::InvertedIndex],
+            dedup_marker_trusted: trusted,
+            ..Default::default()
+        };
+        let mut version = SstVersion::new(crate::test_util::memtable_util::metadata_for_test());
+        version.add_files(purger.clone(), [indexed.clone()].into_iter());
+        let old_reader = version.levels()[0].files[&indexed.file_id].clone();
+        version.add_files(
+            purger,
+            [FileMeta {
+                index_version: 1,
+                dedup_marker_trusted: !trusted,
+                num_rows: 3,
+                ..indexed.clone()
+            }]
+            .into_iter(),
+        );
+
+        let current = &version.levels()[0].files[&indexed.file_id];
+        assert_eq!(trusted, old_reader.dedup_marker_trusted());
+        assert_eq!(!trusted, current.dedup_marker_trusted());
+        assert_eq!(3, current.num_rows());
+        assert_eq!(current.index_id(), old_reader.index_id());
+    }
+
+    /// A slot is keyed by bare `FileId`, but a handle names one physical object. Another
+    /// creator's file under the same `FileId` has its own bounds, index generation and proof, so
+    /// it replaces the handle instead of borrowing its view, and the previous object stays with
+    /// the readers that still hold it.
+    #[rstest::rstest]
+    fn test_file_meta_of_another_creator_replaces_the_handle(
+        #[values(1, 2)] incoming_index_version: u64,
+    ) {
+        let purger = new_noop_file_purger();
+        let region_id = RegionId::new(1, 1);
+        let other_region_id = RegionId::new(1, 2);
+        let file_id = FileId::random();
+        let current = FileMeta {
+            region_id,
+            file_id,
+            index_version: 2,
+            available_indexes: smallvec::smallvec![crate::sst::file::IndexType::InvertedIndex],
+            num_rows: 7,
+            ..Default::default()
+        };
+        let mut version = SstVersion::new(crate::test_util::memtable_util::metadata_for_test());
+        version.add_files(purger.clone(), [current.clone()].into_iter());
+        let old_reader = version.levels()[0].files[&file_id].clone();
+        let incoming = FileMeta {
+            region_id: other_region_id,
+            file_id,
+            index_version: incoming_index_version,
+            available_indexes: smallvec::smallvec![crate::sst::file::IndexType::BloomFilterIndex],
+            num_rows: 3,
+            time_range: (
+                Timestamp::new_millisecond(0),
+                Timestamp::new_millisecond(1_000),
+            ),
+            ..Default::default()
+        };
+        version.add_files(purger, [incoming.clone()].into_iter());
+
+        let installed = &version.levels()[0].files[&file_id];
+        assert_eq!(incoming.file_id(), installed.file_id());
+        assert_eq!(&incoming, installed.meta_ref());
+        assert_eq!(&current, old_reader.meta_ref());
+        assert!(
+            !old_reader.is_deleted(),
+            "a reader that still holds the replaced object keeps it"
+        );
     }
 
     #[test]
