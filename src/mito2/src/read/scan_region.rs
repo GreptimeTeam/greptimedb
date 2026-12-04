@@ -2233,10 +2233,12 @@ pub struct StreamContext {
 impl StreamContext {
     /// See [RegionScanner::time_range_fingerprint].
     ///
-    /// Memtables are read live, bounded by the time range of the scan range that holds
-    /// them, which can be wider than the memtable: a sequential scan merges overlapping
+    /// A memtable read yields no rows outside the time range of the scan range that holds
+    /// it, even rows written while the scan runs: bulk memtables read the parts captured
+    /// when the scan was built, and other memtables are cut to that time range. The time
+    /// range can be wider than the memtable, as a sequential scan merges overlapping
     /// memtable and file ranges. So every range with a memtable source makes its whole
-    /// time range unfingerprintable.
+    /// time range unfingerprintable, and no other range gets rows from memtables.
     pub(crate) fn time_range_fingerprint(
         &self,
         start: Timestamp,

@@ -774,7 +774,9 @@ pub trait RegionScanner: Debug + DisplayAs + Send {
     /// Two scanners built from the same request return equal fingerprints for a range
     /// only if they read the same rows in it. The fingerprint describes the data the
     /// scanner was built on, not the region's current state, so states computed by this
-    /// scan always match the fingerprint it reports.
+    /// scan always match the fingerprint it reports. A scanner therefore returns `None` for
+    /// a range that its memtable reads can add rows to, including rows written while it
+    /// runs.
     fn time_range_fingerprint(
         &self,
         _start: common_time::Timestamp,
