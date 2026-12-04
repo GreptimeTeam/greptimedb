@@ -236,6 +236,153 @@ LIMIT 5;
 | 6    | 1    | 1970-01-01 00:00:02.001 |
 +------+------+-------------------------+
 
+-- A left outer join keeps the rows of the probe table, i.e. of the side the regions hold, so the
+-- build table is the side that is materialized and broadcast. The probe rows of key 30 and of the
+-- NULL key have no build partner: the region that holds them null-extends them exactly once,
+-- while no row of the build table is appended once per region.
+-- SQLNESS PROTOCOL MYSQL
+-- SQLNESS REPLACE (-+) -
+-- SQLNESS REPLACE (\s\s+) _
+-- SQLNESS REPLACE (RoundRobinBatch.*) REDACTED
+-- SQLNESS REPLACE (Hash.*) REDACTED
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (SeqScan:.*) SeqScan
+-- SQLNESS REPLACE (metrics=.*) REDACTED
+EXPLAIN ANALYZE VERBOSE SELECT p.p_id, p.p_key, p.p_val, b.b_id, b.b_key, b.b_val
+FROM dist_join_probe p LEFT JOIN dist_join_build b
+ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
+WHERE p.p_id < 200
+ORDER BY p.p_val, p.p_id, b.b_val, b.b_id;
+
++-+-+-+
+| stage | node | plan_|
++-+-+-+
+| 0_| 0_|_SortPreservingMergeExec: [p_val@2 ASC NULLS LAST, p_id@0 ASC NULLS LAST, b_val@5 ASC NULLS LAST, b_id@3 ASC NULLS LAST] REDACTED
+|_|_|_SortExec: expr=[p_val@2 ASC NULLS LAST, p_id@0 ASC NULLS LAST, b_val@5 ASC NULLS LAST, b_id@3 ASC NULLS LAST], preserve_partitioning=[true] REDACTED
+|_|_|_MergeScanExec: REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_MaterializeExec REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_MergeScanExec: REDACTED
+|_|_|_|
+| 1_| 0_|_REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_LazyMemoryExec: partitions=1, batch_generators=[VecBatchGenerator] REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_SeqScan
+|_|_|_|
+| 1_| 1_|_REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_LazyMemoryExec: partitions=1, batch_generators=[VecBatchGenerator] REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_SeqScan
+|_|_|_|
+| 1_| 0_|_FilterExec: b_key@1 IS NOT NULL REDACTED
+|_|_|_CooperativeExec REDACTED
+|_|_|_SeqScan
+|_|_|_|
+| 1_| 1_|_FilterExec: b_key@1 IS NOT NULL REDACTED
+|_|_|_CooperativeExec REDACTED
+|_|_|_SeqScan
+|_|_|_|
+|_|_| Total rows: 8_|
++-+-+-+
+
+-- The rewritten left outer join returns every probe row of the query once.
+-- SQLNESS PROTOCOL MYSQL
+SELECT p.p_id, p.p_key, p.p_val, b.b_id, b.b_key, b.b_val
+FROM dist_join_probe p LEFT JOIN dist_join_build b
+ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
+WHERE p.p_id < 200
+ORDER BY p.p_val, p.p_id, b.b_val, b.b_id;
+
++------+-------+-------+------+-------+-------+
+| p_id | p_key | p_val | b_id | b_key | b_val |
++------+-------+-------+------+-------+-------+
+| 5    | 30    | 30    |      |       |       |
+| 1    | 10    | 100   |      |       |       |
+| 4    | 20    | 200   | 101  | 20    | 3     |
+| 2    | 10    | 600   | 1    | 10    | 1     |
+| 2    | 10    | 600   | 2    | 10    | 2     |
+| 3    |       | 700   |      |       |       |
+| 6    | 10    | 700   | 1    | 10    | 1     |
+| 6    | 10    | 700   | 2    | 10    | 2     |
++------+-------+-------+------+-------+-------+
+
+-- A right outer join keeps the rows of its right side, so the probe table has to be that side and
+-- the small build table the left, materialized one. The result is the mirror image of the left
+-- outer join above: the same probe rows once, with the unmatched ones null-extended on the build
+-- side.
+-- SQLNESS PROTOCOL MYSQL
+-- SQLNESS REPLACE (-+) -
+-- SQLNESS REPLACE (\s\s+) _
+-- SQLNESS REPLACE (RoundRobinBatch.*) REDACTED
+-- SQLNESS REPLACE (Hash.*) REDACTED
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (SeqScan:.*) SeqScan
+-- SQLNESS REPLACE (metrics=.*) REDACTED
+EXPLAIN ANALYZE VERBOSE SELECT p.p_id, p.p_key, p.p_val, b.b_id, b.b_key, b.b_val
+FROM dist_join_build b RIGHT JOIN dist_join_probe p
+ON b.b_key = p.p_key AND p.p_val + b.b_val > 105
+WHERE p.p_id < 200
+ORDER BY p.p_val, p.p_id, b.b_val, b.b_id;
+
++-+-+-+
+| stage | node | plan_|
++-+-+-+
+| 0_| 0_|_SortPreservingMergeExec: [p_val@2 ASC NULLS LAST, p_id@0 ASC NULLS LAST, b_val@5 ASC NULLS LAST, b_id@3 ASC NULLS LAST] REDACTED
+|_|_|_ProjectionExec: expr=[p_id@3 as p_id, p_key@4 as p_key, p_val@5 as p_val, b_id@0 as b_id, b_key@1 as b_key, b_val@2 as b_val] REDACTED
+|_|_|_SortExec: expr=[p_val@5 ASC NULLS LAST, p_id@3 ASC NULLS LAST, b_val@2 ASC NULLS LAST, b_id@0 ASC NULLS LAST], preserve_partitioning=[true] REDACTED
+|_|_|_MergeScanExec: REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_MaterializeExec REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_MergeScanExec: REDACTED
+|_|_|_|
+| 1_| 0_|_REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_LazyMemoryExec: partitions=1, batch_generators=[VecBatchGenerator] REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_SeqScan
+|_|_|_|
+| 1_| 1_|_REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_LazyMemoryExec: partitions=1, batch_generators=[VecBatchGenerator] REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_SeqScan
+|_|_|_|
+| 1_| 0_|_FilterExec: b_key@1 IS NOT NULL REDACTED
+|_|_|_CooperativeExec REDACTED
+|_|_|_SeqScan
+|_|_|_|
+| 1_| 1_|_FilterExec: b_key@1 IS NOT NULL REDACTED
+|_|_|_CooperativeExec REDACTED
+|_|_|_SeqScan
+|_|_|_|
+|_|_| Total rows: 8_|
++-+-+-+
+
+-- The rewritten right outer join returns the rows of the plain right outer join.
+-- SQLNESS PROTOCOL MYSQL
+SELECT p.p_id, p.p_key, p.p_val, b.b_id, b.b_key, b.b_val
+FROM dist_join_build b RIGHT JOIN dist_join_probe p
+ON b.b_key = p.p_key AND p.p_val + b.b_val > 105
+WHERE p.p_id < 200
+ORDER BY p.p_val, p.p_id, b.b_val, b.b_id;
+
++------+-------+-------+------+-------+-------+
+| p_id | p_key | p_val | b_id | b_key | b_val |
++------+-------+-------+------+-------+-------+
+| 5    | 30    | 30    |      |       |       |
+| 1    | 10    | 100   |      |       |       |
+| 4    | 20    | 200   | 101  | 20    | 3     |
+| 2    | 10    | 600   | 1    | 10    | 1     |
+| 2    | 10    | 600   | 2    | 10    | 2     |
+| 3    |       | 700   |      |       |       |
+| 6    | 10    | 700   | 1    | 10    | 1     |
+| 6    | 10    | 700   | 2    | 10    | 2     |
++------+-------+-------+------+-------+-------+
+
 DROP TABLE dist_join_probe;
 
 Affected Rows: 0
