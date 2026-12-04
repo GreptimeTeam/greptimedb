@@ -91,8 +91,18 @@ impl PipelineHandler for Instance {
         Ok(outputs)
     }
 
-    fn check_pipeline_query_permission(&self, query_ctx: &QueryContextRef) -> ServerResult<()> {
-        self.check_permission(query_ctx, PermissionReq::Action(PIPELINE_QUERY))
+    fn check_pipeline_query_permission(
+        &self,
+        query_ctx: &QueryContextRef,
+        name: Option<&str>,
+    ) -> ServerResult<()> {
+        self.check_permission(
+            query_ctx,
+            PermissionReq::Pipeline {
+                action: PIPELINE_QUERY,
+                name,
+            },
+        )
     }
 
     async fn get_pipeline(
@@ -114,7 +124,13 @@ impl PipelineHandler for Instance {
         pipeline: &str,
         query_ctx: QueryContextRef,
     ) -> ServerResult<PipelineInfo> {
-        self.check_permission(&query_ctx, PermissionReq::Action(PIPELINE_INSERT))?;
+        self.check_permission(
+            &query_ctx,
+            PermissionReq::Pipeline {
+                action: PIPELINE_INSERT,
+                name: Some(name),
+            },
+        )?;
         self.pipeline_operator
             .insert_pipeline(name, content_type, pipeline, query_ctx)
             .await
@@ -127,7 +143,13 @@ impl PipelineHandler for Instance {
         version: PipelineVersion,
         ctx: QueryContextRef,
     ) -> ServerResult<Option<()>> {
-        self.check_permission(&ctx, PermissionReq::Action(PIPELINE_DELETE))?;
+        self.check_permission(
+            &ctx,
+            PermissionReq::Pipeline {
+                action: PIPELINE_DELETE,
+                name: Some(name),
+            },
+        )?;
         self.pipeline_operator
             .delete_pipeline(name, version, ctx)
             .await
@@ -162,7 +184,13 @@ impl PipelineHandler for Instance {
         version: PipelineVersion,
         query_ctx: QueryContextRef,
     ) -> ServerResult<(String, TimestampNanosecond)> {
-        self.check_permission(&query_ctx, PermissionReq::Action(PIPELINE_QUERY))?;
+        self.check_permission(
+            &query_ctx,
+            PermissionReq::Pipeline {
+                action: PIPELINE_QUERY,
+                name: Some(name),
+            },
+        )?;
         self.pipeline_operator
             .get_pipeline_str(name, version, query_ctx)
             .await

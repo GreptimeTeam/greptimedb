@@ -399,17 +399,46 @@ impl servers::query_handler::DashboardHandler for Instance {
         definition: &str,
         ctx: QueryContextRef,
     ) -> servers::error::Result<()> {
-        self.check_permission(&ctx, PermissionReq::Action(DASHBOARD_SAVE))?;
+        self.check_permission(
+            &ctx,
+            PermissionReq::Dashboard {
+                action: DASHBOARD_SAVE,
+                name: Some(name),
+            },
+        )?;
         self.insert_dashboard(name, definition, ctx).await
     }
 
     async fn list(&self, ctx: QueryContextRef) -> servers::error::Result<Vec<DashboardDefinition>> {
-        self.check_permission(&ctx, PermissionReq::Action(DASHBOARD_QUERY))?;
-        self.list_dashboards(ctx).await
+        self.check_permission(
+            &ctx,
+            PermissionReq::Dashboard {
+                action: DASHBOARD_QUERY,
+                name: None,
+            },
+        )?;
+        let mut dashboards = self.list_dashboards(ctx.clone()).await?;
+        dashboards.retain(|d| {
+            self.check_permission(
+                &ctx,
+                PermissionReq::Dashboard {
+                    action: DASHBOARD_QUERY,
+                    name: Some(&d.name),
+                },
+            )
+            .is_ok()
+        });
+        Ok(dashboards)
     }
 
     async fn delete(&self, name: &str, ctx: QueryContextRef) -> servers::error::Result<()> {
-        self.check_permission(&ctx, PermissionReq::Action(DASHBOARD_DELETE))?;
+        self.check_permission(
+            &ctx,
+            PermissionReq::Dashboard {
+                action: DASHBOARD_DELETE,
+                name: Some(name),
+            },
+        )?;
         self.delete_dashboard(name, ctx).await
     }
 }
