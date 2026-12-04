@@ -604,6 +604,13 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             false
         } else {
             let written = matches!(edit_result.result, Ok(RegionEditOutcome::Written));
+            let wake_series_index = written
+                && edit_result.update_region_state
+                && edit_result
+                    .edit
+                    .files_to_add
+                    .iter()
+                    .any(|file| matches!(file.format, file::FileFormat::NarthexSamples(_)));
             let need_compaction = self.config.schedule_compaction_after_edit
                 && written
                 && edit_result
@@ -644,7 +651,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                             .map(|file| (file.file_id(), file.level))
                             .collect::<Vec<_>>()
                     });
-                    self.apply_published_edit(&region, edit, &[]).await;
+                    region.apply_published_edit(edit, &[]).await;
                     if let Some(files) = preload
                         && let Some(cache) = self.cache_manager.write_cache()
                     {
@@ -654,6 +661,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             }
             if edit_result.update_region_state {
                 region.switch_state_to_writable(RegionLeaderState::Editing);
+                if wake_series_index && let Some(state) = &self.series_index_task_state {
+                    state.wake(region.region_id);
+                }
             }
 
             need_compaction

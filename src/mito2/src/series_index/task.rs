@@ -500,6 +500,13 @@ impl SeriesIndexTask {
         let mut handles: Vec<FileHandle> = Vec::new();
         let mut total_start = None;
         let selection_time = Instant::now();
+        let deferred = |file: &FileHandle| {
+            !manual
+                && (file.compacting()
+                    || file.samples_opened_at().is_some_and(|opened_at| {
+                        selection_time.saturating_duration_since(opened_at) < self.grace_period
+                    }))
+        };
         let after = if manual {
             None
         } else {
@@ -509,15 +516,24 @@ impl SeriesIndexTask {
                 .map(|(_, start)| *start)
         };
         let window_order = |start| (after.is_some_and(|cursor| start <= cursor), start);
-        // Merge the ordered window starts lazily. One wide SST can span many windows,
-        // and a periodic pass only needs the first buildable one.
-        let can_build = !ttl.is_instant() && live_ranges.len() >= self.min_files;
-        let mut windows = files()
-            .filter(|_| can_build)
-            .filter_map(|f| {
+        let sequenced_files = || {
+            files().filter_map(|f| {
                 let sequence = f.meta_ref().sequence?.get();
                 (sequence <= frontier).then_some((f, sequence))
             })
+        };
+        let can_build = !ttl.is_instant()
+            && sequenced_files()
+                .filter(|(file, _)| !expired(file) && !deferred(file))
+                .take(self.min_files)
+                .count()
+                == self.min_files;
+        // Merge the ordered window starts lazily. One wide SST can span many windows,
+        // and a periodic pass only needs the first buildable one.
+        let mut windows = can_build
+            .then(sequenced_files)
+            .into_iter()
+            .flatten()
             .map(|(f, sequence)| {
                 let (mut start, end) = f.time_range();
                 if let Some(first) = first_live_start {
@@ -537,12 +553,7 @@ impl SeriesIndexTask {
                 if sequence <= previous {
                     continue;
                 }
-                if !manual
-                    && (file.compacting()
-                        || file.samples_opened_at().is_some_and(|opened_at| {
-                            selection_time.saturating_duration_since(opened_at) < self.grace_period
-                        }))
-                {
+                if deferred(&file) {
                     max_sequence = max_sequence.min(sequence - 1);
                 }
                 sources.push(file);
@@ -1372,6 +1383,91 @@ mod tests {
         )
         .await;
         assert_eq!(Some(idle_version.flushed_sequence), watermark(&idle, 0));
+        engine.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_fallback_merges_series_indexes() {
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine(MitoConfig {
+                experimental_enable_series_index: true,
+                experimental_series_index_maintenance_interval: Duration::from_secs(1),
+                experimental_series_index_bucket_width: Duration::from_secs(10),
+                experimental_series_index_min_files: MERGE_FAN_IN + 1,
+                ..Default::default()
+            })
+            .await;
+        let id = RegionId::new(1, 0);
+        engine
+            .handle_request(
+                id,
+                RegionRequest::Create(sparse_metric_create_request("narthex")),
+            )
+            .await
+            .unwrap();
+        let region = engine.get_region(id).unwrap();
+        let _pause = engine.pause_compaction(id).await.unwrap();
+        let mut seed = RegionEdit::default();
+        for n in 0..MERGE_FAN_IN {
+            flush_sample(&engine, &region, "api", 1_000 + n as i64).await;
+            let version = region.version();
+            let source = version
+                .ssts
+                .levels()
+                .iter()
+                .flat_map(|level| level.files.values())
+                .max_by_key(|file| file.meta_ref().sequence)
+                .unwrap();
+            let window = WindowSequence {
+                start: 0,
+                end: 10,
+                max_sequence: version.flushed_sequence,
+            };
+            seed.series_indexes_to_add.push(
+                crate::sst::narthex::write_series(
+                    &region.access_layer,
+                    None,
+                    region.metadata(),
+                    std::slice::from_ref(source),
+                    window,
+                )
+                .await
+                .unwrap(),
+            );
+        }
+        // Drain the flush wakes before making the merge inputs visible.
+        engine
+            .handle_request(id, build_series_index_request())
+            .await
+            .unwrap();
+        let version = region.version();
+        let expected_watermark = version.flushed_sequence;
+        region
+            .manifest_ctx
+            .publish_series_indexes(&seed, version.truncated_entry_id, &HashMap::new())
+            .await
+            .unwrap();
+        region
+            .version_control
+            .apply_edit(Some(seed), &[], region.file_purger.clone());
+
+        let merged = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let version = region.version();
+                let indexes = version.ssts.series_indexes();
+                if indexes.len() == 1 {
+                    break indexes.values().next().unwrap().clone();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("fallback did not merge the four indexes");
+        assert_eq!(
+            merged.meta_ref().series_window().unwrap().max_sequence,
+            expected_watermark
+        );
         engine.stop().await.unwrap();
     }
 
