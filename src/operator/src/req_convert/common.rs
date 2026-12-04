@@ -130,9 +130,6 @@ fn validate_rows(rows: &Option<Rows>) -> Result<()> {
     };
 
     for (col_idx, schema) in rows.schema.iter().enumerate() {
-        if schema.datatype != ColumnDataType::Vector as i32 {
-            continue;
-        }
         let column_type =
             ColumnDataTypeWrapper::try_new(schema.datatype, schema.datatype_extension.clone())
                 .context(ColumnDataTypeSnafu)?
