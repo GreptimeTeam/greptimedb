@@ -599,7 +599,7 @@ fn test_admission_accepts_consistent_table_identity() {
 }
 
 #[test]
-fn test_admission_accepts_single_region_request() {
+fn test_admission_structurally_accepts_single_region_insert_request() {
     let ledger = MemoryLedger::new(u64::MAX, 10);
     let admission = Admission::new(ledger.clone());
 
@@ -615,7 +615,9 @@ fn test_admission_accepts_single_region_request() {
 }
 
 #[test]
-fn test_admission_accepts_single_delete_request() {
+fn test_admission_structurally_accepts_single_target_delete_request() {
+    // Structural validation only. RFC V1 does not admit Delete requests to the
+    // production retry queue, so this does not assert production eligibility.
     let ledger = MemoryLedger::new(u64::MAX, 10);
     let admission = Admission::new(ledger.clone());
 
@@ -637,7 +639,9 @@ fn test_admission_accepts_single_delete_request() {
 }
 
 #[test]
-fn test_admission_accepts_bulk_insert_request() {
+fn test_admission_structurally_accepts_single_target_bulk_insert_request() {
+    // Structural validation only. RFC V1 does not admit BulkInsert requests to
+    // the production retry queue, so this does not assert production eligibility.
     let ledger = MemoryLedger::new(u64::MAX, 10);
     let admission = Admission::new(ledger.clone());
 

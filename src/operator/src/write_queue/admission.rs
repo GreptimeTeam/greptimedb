@@ -103,6 +103,14 @@ impl Admission {
     /// record in the `Runnable` state. Publication only makes the record
     /// eligible for replay; it does not start replay execution.
     ///
+    /// This method performs structural validation, resource accounting and
+    /// lifecycle publication only. It does not decide whether a request is
+    /// eligible for the production retry queue under RFC V1: Delete, BulkInsert
+    /// and tracked/confirmed writes remain outside that scope even when their
+    /// structure is accepted here. The whole-call eligibility preflight is
+    /// owned by Task 2 and must run before the first write RPC; only calls that
+    /// pass it may reach this boundary.
+    ///
     /// The transition to `Runnable` is the publication linearization point;
     /// the retry window starts immediately before it.
     ///
