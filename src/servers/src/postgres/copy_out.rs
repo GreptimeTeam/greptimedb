@@ -1,0 +1,372 @@
+// Copyright 2023 Greptime Team
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! `COPY ... TO STDOUT WITH (FORMAT arrow)`: Arrow IPC streams over the
+//! COPY OUT sub-protocol.
+//!
+//! The payload is a plain, uncompressed Arrow IPC stream (encapsulated,
+//! schema message first, end-of-stream marker last), which is exactly what
+//! `COPY ... FROM STDIN WITH (FORMAT arrow)` ([`super::copy_in::arrow`])
+//! accepts and what `pyarrow.ipc.open_stream` reads, so an export
+//! re-imports byte for byte. COPY message boundaries follow record batching
+//! and carry no meaning; clients concatenate them.
+
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use arrow::ipc::writer::{IpcWriteOptions, StreamWriter};
+use bytes::Bytes;
+use common_recordbatch::RecordBatch;
+use common_recordbatch::error::Result as RecordBatchResult;
+use datatypes::schema::SchemaRef;
+use futures::Stream;
+use pgwire::error::{PgWireError, PgWireResult};
+use pgwire::messages::copy::CopyData;
+use snafu::IntoError;
+
+use crate::error;
+use crate::postgres::types::PgErrorCode;
+use crate::postgres::utils::convert_err;
+
+/// Largest `CopyData` message emitted at once. A record batch goes out as
+/// one message; this only bounds pathological batch sizes on the wire.
+const MAX_CHUNK_BYTES: usize = 32 * 1024 * 1024;
+
+/// The formats `COPY ... TO STDOUT` accepts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CopyOutFormat {
+    /// PostgreSQL's default text format (also named `text` / `txt`).
+    Text,
+    Csv,
+    /// PostgreSQL's binary COPY format (PGCOPY).
+    Binary,
+    /// An Arrow IPC stream.
+    Arrow,
+}
+
+impl CopyOutFormat {
+    /// Resolves a `FORMAT` name case-insensitively; `None` is PostgreSQL's
+    /// default (text). Unknown names are rejected rather than silently
+    /// falling back to text, which would pass a misspelled `FORMAT arrow`
+    /// off as a text export.
+    pub(crate) fn parse(name: Option<&str>) -> PgWireResult<Self> {
+        match name.map(str::to_ascii_lowercase).as_deref() {
+            None | Some("text") | Some("txt") => Ok(Self::Text),
+            Some("csv") => Ok(Self::Csv),
+            Some("binary") => Ok(Self::Binary),
+            Some("arrow") => Ok(Self::Arrow),
+            Some(other) => Err(PgWireError::UserError(Box::new(
+                PgErrorCode::Ec0A000
+                    .to_err_info(format!("COPY TO STDOUT does not support format {other:?}")),
+            ))),
+        }
+    }
+
+    /// The per-column format code advertised in `CopyOutResponse`.
+    ///
+    /// Arrow deliberately advertises code 0: pgwire appends the PGCOPY
+    /// trailer to every copy-out that advertises code 1, and the COPY IN
+    /// Arrow decoder rejects bytes after the end-of-stream marker, so
+    /// code 1 would break the byte-exact `TO STDOUT` -> `FROM STDIN`
+    /// round trip. The code is informational either way; clients treat
+    /// COPY OUT payloads as an opaque byte stream.
+    pub(crate) fn wire_format_code(self) -> i8 {
+        match self {
+            Self::Text | Self::Csv | Self::Arrow => 0,
+            Self::Binary => 1,
+        }
+    }
+}
+
+/// An Arrow IPC stream of a record batch stream, as COPY OUT chunks: the
+/// schema message, then one chunk per record batch, then the
+/// end-of-stream marker.
+pub(crate) struct ArrowCopyOutStream<S> {
+    writer: StreamWriter<Vec<u8>>,
+    batches: Pin<Box<S>>,
+    /// Encoded bytes not yet handed to the client.
+    pending: Bytes,
+    /// Set once the end-of-stream marker is written or the stream fails;
+    /// the stream ends when `pending` drains.
+    finished: bool,
+}
+
+impl<S> ArrowCopyOutStream<S>
+where
+    S: Stream<Item = RecordBatchResult<RecordBatch>> + Send + Unpin + 'static,
+{
+    /// Fails only if the schema cannot be encoded as Arrow IPC. The schema
+    /// message is queued first so clients receive it before any batch.
+    pub(crate) fn try_new(schema: SchemaRef, batches: S) -> PgWireResult<Self> {
+        let mut writer = StreamWriter::try_new_with_options(
+            Vec::new(),
+            schema.arrow_schema(),
+            IpcWriteOptions::default(),
+        )
+        .map_err(arrow_err)?;
+        let pending = Bytes::from(std::mem::take(writer.get_mut()));
+        Ok(Self {
+            writer,
+            batches: Box::pin(batches),
+            pending,
+            finished: false,
+        })
+    }
+}
+
+impl<S> Stream for ArrowCopyOutStream<S>
+where
+    S: Stream<Item = RecordBatchResult<RecordBatch>>,
+{
+    type Item = PgWireResult<CopyData>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        loop {
+            // Pending bytes go out before the next batch is pulled, so the
+            // schema message precedes the first batch and the
+            // end-of-stream marker follows the last.
+            if !this.pending.is_empty() {
+                let chunk = this
+                    .pending
+                    .slice(..this.pending.len().min(MAX_CHUNK_BYTES));
+                this.pending = this.pending.slice(chunk.len()..);
+                return Poll::Ready(Some(Ok(CopyData::new(chunk))));
+            }
+            if this.finished {
+                return Poll::Ready(None);
+            }
+
+            // Like the row encoders, encoding runs inline: it is bounded by
+            // one record batch, which is already materialized.
+            match this.batches.as_mut().poll_next(cx) {
+                Poll::Ready(Some(Ok(batch))) => {
+                    let batch = batch.into_df_record_batch();
+                    if batch.num_rows() == 0 {
+                        continue;
+                    }
+                    if let Err(e) = this.writer.write(&batch) {
+                        this.finished = true;
+                        return Poll::Ready(Some(Err(arrow_err(e))));
+                    }
+                    this.pending = Bytes::from(std::mem::take(this.writer.get_mut()));
+                }
+                Poll::Ready(Some(Err(e))) => {
+                    this.finished = true;
+                    return Poll::Ready(Some(Err(convert_err(e))));
+                }
+                Poll::Ready(None) => {
+                    let result = this
+                        .writer
+                        .finish()
+                        .map(|()| Bytes::from(std::mem::take(this.writer.get_mut())));
+                    this.finished = true;
+                    match result {
+                        Ok(pending) => this.pending = pending,
+                        Err(e) => return Poll::Ready(Some(Err(arrow_err(e)))),
+                    }
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
+fn arrow_err(e: arrow_schema::ArrowError) -> PgWireError {
+    convert_err(error::ArrowSnafu.into_error(e))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow::array::{Array, AsArray, RecordBatch as ArrowRecordBatch};
+    use arrow::datatypes::{DataType, TimeUnit};
+    use arrow::ipc::reader::StreamReader;
+    use common_recordbatch::{RecordBatches, SendableRecordBatchStream};
+    use datatypes::prelude::ConcreteDataType;
+    use datatypes::schema::{ColumnSchema, Schema as GtSchema};
+    use datatypes::vectors::{Float64Vector, StringVector, TimestampMillisecondVector};
+    use futures::StreamExt;
+
+    use super::*;
+
+    fn schema() -> SchemaRef {
+        Arc::new(GtSchema::new(vec![
+            ColumnSchema::new("host", ConcreteDataType::string_datatype(), true),
+            ColumnSchema::new("val", ConcreteDataType::float64_datatype(), true),
+            ColumnSchema::new(
+                "ts",
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            ),
+        ]))
+    }
+
+    /// One record batch holding `rows`.
+    fn batches(schema: SchemaRef, rows: &[(&str, Option<f64>, i64)]) -> SendableRecordBatchStream {
+        let batch = RecordBatch::new(
+            schema.clone(),
+            vec![
+                Arc::new(StringVector::from(
+                    rows.iter()
+                        .map(|(host, _, _)| Some(host.to_string()))
+                        .collect::<Vec<_>>(),
+                )) as _,
+                Arc::new(Float64Vector::from(
+                    rows.iter().map(|(_, val, _)| *val).collect::<Vec<_>>(),
+                )) as _,
+                Arc::new(TimestampMillisecondVector::from(
+                    rows.iter().map(|(_, _, ts)| Some(*ts)).collect::<Vec<_>>(),
+                )) as _,
+            ],
+        )
+        .unwrap();
+        RecordBatches::try_new(schema, vec![batch])
+            .unwrap()
+            .as_stream()
+    }
+
+    fn stream_of(
+        schema: SchemaRef,
+        rows: &[(&str, Option<f64>, i64)],
+    ) -> ArrowCopyOutStream<SendableRecordBatchStream> {
+        ArrowCopyOutStream::try_new(schema.clone(), batches(schema, rows)).unwrap()
+    }
+
+    async fn collect(mut out: ArrowCopyOutStream<SendableRecordBatchStream>) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = out.next().await {
+            bytes.extend_from_slice(&chunk.unwrap().data);
+        }
+        bytes
+    }
+
+    /// The export must be a standalone IPC stream: schema first, every
+    /// batch, then the end-of-stream marker, with nothing after it.
+    #[tokio::test]
+    async fn test_arrow_copy_out_is_ipc_stream() {
+        let bytes = collect(stream_of(
+            schema(),
+            &[
+                ("a", Some(1.5), 1000),
+                ("b", None, 2000),
+                ("c", Some(3.0), 3000),
+            ],
+        ))
+        .await;
+
+        let reader = StreamReader::try_new(bytes.as_slice(), None).unwrap();
+        let fields: Vec<_> = reader
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| (f.name().clone(), f.data_type().clone()))
+            .collect();
+        assert_eq!(
+            fields,
+            vec![
+                ("host".to_string(), DataType::Utf8),
+                ("val".to_string(), DataType::Float64),
+                (
+                    "ts".to_string(),
+                    DataType::Timestamp(TimeUnit::Millisecond, None)
+                ),
+            ]
+        );
+        let decoded: Vec<ArrowRecordBatch> = reader.map(|rb| rb.unwrap()).collect();
+        assert_eq!(decoded.len(), 1);
+        let rb = &decoded[0];
+        assert_eq!(rb.num_rows(), 3);
+        let hosts = rb
+            .column(0)
+            .as_string::<i32>()
+            .iter()
+            .map(|v| v.unwrap().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(hosts, vec!["a", "b", "c"]);
+        assert!(
+            rb.column(1)
+                .as_primitive::<arrow::datatypes::Float64Type>()
+                .is_null(1)
+        );
+        let ts = rb
+            .column(2)
+            .as_primitive::<arrow::datatypes::TimestampMillisecondType>()
+            .values();
+        assert_eq!(ts, &[1000, 2000, 3000]);
+    }
+
+    /// No rows still yields a valid (empty) IPC stream that re-imports as
+    /// zero rows.
+    #[tokio::test]
+    async fn test_arrow_copy_out_empty_is_schema_and_eos() {
+        let bytes = collect(stream_of(schema(), &[])).await;
+        let mut reader = StreamReader::try_new(bytes.as_slice(), None).unwrap();
+        assert_eq!(reader.schema().fields().len(), 3);
+        assert!(reader.next().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_arrow_copy_out_chunks_are_concatenable() {
+        let mut out = stream_of(schema(), &[("a", Some(1.0), 1), ("b", Some(2.0), 2)]);
+        let mut chunks = Vec::new();
+        while let Some(chunk) = out.next().await {
+            chunks.push(chunk.unwrap().data.len());
+        }
+        // Schema message, record batch, end-of-stream marker.
+        assert_eq!(chunks.len(), 3, "{chunks:?}");
+        assert!(chunks.iter().all(|&len| len <= MAX_CHUNK_BYTES));
+        assert!(out.next().await.is_none());
+    }
+
+    #[test]
+    fn test_copy_out_format_parse() {
+        assert_eq!(CopyOutFormat::parse(None).unwrap(), CopyOutFormat::Text);
+        for name in ["text", "TXT", "txt"] {
+            assert_eq!(
+                CopyOutFormat::parse(Some(name)).unwrap(),
+                CopyOutFormat::Text,
+                "{name}"
+            );
+        }
+        assert_eq!(
+            CopyOutFormat::parse(Some("CSV")).unwrap(),
+            CopyOutFormat::Csv
+        );
+        assert_eq!(
+            CopyOutFormat::parse(Some("Binary")).unwrap(),
+            CopyOutFormat::Binary
+        );
+        assert_eq!(
+            CopyOutFormat::parse(Some("ARROW")).unwrap(),
+            CopyOutFormat::Arrow
+        );
+        let err = CopyOutFormat::parse(Some("parquet")).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("does not support format \"parquet\""),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_copy_out_wire_format_code() {
+        assert_eq!(CopyOutFormat::Text.wire_format_code(), 0);
+        assert_eq!(CopyOutFormat::Csv.wire_format_code(), 0);
+        assert_eq!(CopyOutFormat::Binary.wire_format_code(), 1);
+        // Must not trigger pgwire's PGCOPY trailer; see `wire_format_code`.
+        assert_eq!(CopyOutFormat::Arrow.wire_format_code(), 0);
+    }
+}
