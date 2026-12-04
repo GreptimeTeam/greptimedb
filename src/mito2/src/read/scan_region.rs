@@ -14,6 +14,11 @@
 
 //! Scans a region according to the scan request.
 
+mod aggr;
+pub(crate) use aggr::StatisticsSplitPlan;
+#[cfg(any(test, feature = "test", feature = "testing"))]
+pub use aggr::overlap as metadata_aggr_overlap;
+
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::num::NonZeroU64;
@@ -40,13 +45,14 @@ use datatypes::extension::json::is_json2_extension_type;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::types::json_type::JsonNativeType;
 use datatypes::value::timestamp_to_scalar_value;
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use mito_codec::row_converter::{SortField, build_primary_key_codec_with_fields};
 use partition::expr::PartitionExpr;
+use serde_json::{Value as JsonValue, json};
 use smallvec::SmallVec;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataRef};
-use store_api::region_engine::{PartitionRange, RegionScannerRef};
+use store_api::region_engine::{PartitionRange, RegionScannerRef, ScannerProperties};
 use store_api::storage::{
     ColumnId, RegionId, ScanRequest, SequenceNumber, SequenceRange, TimeSeriesDistribution,
     TimeSeriesRowSelector,
@@ -243,6 +249,7 @@ pub(crate) struct ScanRegion {
     /// Maximum number of SST files to scan concurrently.
     max_concurrent_scan_files: usize,
     scan_memory_tracker: Option<QueryMemoryTracker>,
+    experimental_metadata_aggr: bool,
     /// Whether to ignore range indexes during scans.
     /// Whether to ignore inverted index.
     ignore_inverted_index: bool,
@@ -278,6 +285,7 @@ impl ScanRegion {
             cache_strategy,
             max_concurrent_scan_files: DEFAULT_MAX_CONCURRENT_SCAN_FILES,
             scan_memory_tracker: None,
+            experimental_metadata_aggr: false,
             ignore_inverted_index: false,
             ignore_fulltext_index: false,
             ignore_bloom_filter: false,
@@ -309,6 +317,12 @@ impl ScanRegion {
 
     pub(crate) fn with_scan_memory_tracker(mut self, tracker: QueryMemoryTracker) -> Self {
         self.scan_memory_tracker = Some(tracker);
+        self
+    }
+
+    /// Enables optional exact-count preparation for hinted scalar count scans.
+    pub(crate) fn with_experimental_metadata_aggr(mut self, enabled: bool) -> Self {
+        self.experimental_metadata_aggr = enabled;
         self
     }
 
@@ -406,7 +420,8 @@ impl ScanRegion {
         let input = self.scan_input().await?;
         let query_start = input.query_start.unwrap_or_else(Instant::now);
         let ranges = RangeMeta::unordered_scan_ranges(&input).await;
-        let stream_ctx = StreamContext::unordered_scan_ctx(input, ranges, query_start);
+        READ_SST_COUNT.observe(input.num_files() as f64);
+        let stream_ctx = StreamContext::with_ranges(input, ranges, query_start);
         Ok(UnorderedScan::new(stream_ctx))
     }
 
@@ -440,6 +455,9 @@ impl ScanRegion {
     /// Creates a scan input.
     #[tracing::instrument(skip_all, fields(region_id = %self.region_id()))]
     async fn scan_input(mut self) -> Result<ScanInput> {
+        // Only SeqScan consumes a split. Other scanners can still use a
+        // full count when every source is covered.
+        let allow_partial = !self.use_unordered_scan() && !self.use_series_scan();
         let metadata = &self.version.metadata;
         let sst_min_sequence = self.request.sst_min_sequence.and_then(NonZeroU64::new);
         let time_range = self.build_time_range_predicate();
@@ -479,7 +497,7 @@ impl ScanRegion {
             }
             .fail();
         }
-        let memtables = self.version.memtables.list_memtables();
+        let memtables = self.version.memtables.list_memtables_with_time_ranges();
         // Skip empty memtables and memtables out of time range.
         let mut mem_range_builders = Vec::new();
         // Narthex may serve raw-series output, which deduplicates append rows.
@@ -500,7 +518,7 @@ impl ScanRegion {
                 )
             };
 
-        for m in memtables {
+        for (m, partition_range) in memtables {
             // check if memtable is empty by reading stats.
             let Some((start, end)) = m.stats().time_range() else {
                 continue;
@@ -520,9 +538,18 @@ impl ScanRegion {
                     ))
                     .with_pre_filter_mode(filter_mode),
             )?;
+            // A range bounds its rows by its captured content when it has one,
+            // otherwise by its partition: memtables may keep accepting writes
+            // after the range is built, but only inside their partition.
+            let partition_range = partition_range.to_inclusive();
             mem_range_builders.extend(ranges_in_memtable.ranges.into_values().map(|v| {
                 let stats = v.stats().clone();
-                MemRangeBuilder::new(v, stats)
+                let container = v.captured_time_range().or(partition_range);
+                let builder = MemRangeBuilder::new(v, stats);
+                match container {
+                    Some(time_range) => builder.with_container_time_range(time_range),
+                    None => builder,
+                }
             }));
         }
 
@@ -619,7 +646,26 @@ impl ScanRegion {
         } else {
             input
         };
-        Ok(input.build())
+        let mut input = input.build();
+        input.row_preserving_request = request_preserves_rows(&self.request);
+        if self.experimental_metadata_aggr
+            && self.request.metadata_aggr_hint
+            && !(input.append_mode
+                && input.predicate_group().predicate_without_region().is_none()
+                && input.source_row_counts_are_exact())
+        {
+            // Reuse the scan's manifest time pruning, even for manifests from
+            // older offline tools.
+            match aggr::prepare(&input, &self.request, allow_partial)
+                .boxed()
+                .await
+            {
+                Some(aggr::MetadataAggr::Exact(rows)) => input.exact_num_rows = Some(rows),
+                Some(aggr::MetadataAggr::Split(plan)) => input.statistics_split = Some(plan),
+                None => {}
+            }
+        }
+        Ok(input)
     }
 
     /// Builds the deduplicated root column ids required by the projection and
@@ -891,6 +937,18 @@ fn file_in_range(file: &FileHandle, predicate: &TimestampRange) -> bool {
     file_ts_range.intersects(predicate)
 }
 
+/// Whether the scan request leaves the source rows visible before predicates.
+pub(crate) fn request_preserves_rows(request: &ScanRequest) -> bool {
+    request.series_row_selector.is_none()
+        && request.limit.is_none()
+        && request.memtable_min_sequence.is_none()
+        && request.memtable_max_sequence.is_none()
+        && request.sst_min_sequence.is_none()
+        && !request.snapshot_on_scan
+        && !request.exact_sequence_range
+        && !request.skip_sst_files
+}
+
 /// Returns true if `time_range` contains the inclusive time range of `file`.
 fn time_range_covers_file(time_range: Option<&TimestampRange>, file: &FileHandle) -> bool {
     let Some(time_range) = time_range else {
@@ -902,6 +960,12 @@ fn time_range_covers_file(time_range: Option<&TimestampRange>, file: &FileHandle
 
 /// Common input for different scanners.
 pub struct ScanInput {
+    /// Count proven against this read view and the complete static predicate.
+    pub(crate) exact_num_rows: Option<usize>,
+    /// Whether the request leaves the source rows visible before predicates.
+    row_preserving_request: bool,
+    /// Exact and residual sources of a hinted COUNT, taken by the scanner.
+    pub(crate) statistics_split: Option<StatisticsSplitPlan>,
     /// Pinned series-index snapshot and its storage, when configured.
     /// Whether to ignore range indexes while retaining series-index candidate discovery.
     /// Region SST access layer.
@@ -981,6 +1045,7 @@ pub struct ScanInput {
 
 /// Cached output of scan request analysis: the optional range-cache fingerprint
 /// plus the derived implied time range used by range cache and prefilter.
+#[derive(Clone)]
 struct ScanAnalysis {
     /// `None` when the scan is not eligible for range caching.
     fingerprint: Option<ScanRequestFingerprint>,
@@ -998,6 +1063,60 @@ pub(crate) struct ScanInputBuilder {
 }
 
 impl ScanInput {
+    /// Returns this scan restricted to the given sources, sharing the read
+    /// view and every query setting. Opens no SST data.
+    pub(crate) fn with_sources(
+        &self,
+        files: Vec<FileHandle>,
+        memtables: Vec<MemRangeBuilder>,
+    ) -> Option<Self> {
+        #[cfg(feature = "enterprise")]
+        if !self.extension_ranges.is_empty() {
+            return None;
+        }
+        Some(Self {
+            exact_num_rows: None,
+            row_preserving_request: self.row_preserving_request,
+            statistics_split: None,
+            page_index_policy: self.page_index_policy,
+            access_layer: self.access_layer.clone(),
+            mapper: self.mapper.clone(),
+            read_cols: self.read_cols.clone(),
+            time_range: self.time_range,
+            scan_analysis: self.scan_analysis.clone(),
+            predicate: self.predicate.clone(),
+            region_partition_expr: self.region_partition_expr.clone(),
+            memtables,
+            files,
+            narthex_series_indexes: self.narthex_series_indexes.clone(),
+            narthex_format: self.narthex_format,
+            primary_key_mapper: self.primary_key_mapper.clone(),
+            batch_size: self.batch_size,
+            cache_strategy: self.cache_strategy.clone(),
+            ignore_file_not_found: self.ignore_file_not_found,
+            max_concurrent_scan_files: self.max_concurrent_scan_files,
+            scan_memory_tracker: self.scan_memory_tracker.clone(),
+            inverted_index_appliers: self.inverted_index_appliers.clone(),
+            bloom_filter_index_appliers: self.bloom_filter_index_appliers.clone(),
+            fulltext_index_appliers: self.fulltext_index_appliers.clone(),
+            query_start: self.query_start,
+            append_mode: self.append_mode,
+            filter_deleted: self.filter_deleted,
+            merge_mode: self.merge_mode,
+            series_row_selector: self.series_row_selector,
+            distribution: self.distribution,
+            explain_flat_format: self.explain_flat_format,
+            snapshot_sequence: self.snapshot_sequence,
+            sequence_range: self.sequence_range,
+            compaction: self.compaction,
+            compaction_read_parallelism: self.compaction_read_parallelism,
+            json2_rewrite_targets: self.json2_rewrite_targets.clone(),
+            query_stat_counters: self.query_stat_counters.clone(),
+            #[cfg(feature = "enterprise")]
+            extension_ranges: Vec::new(),
+        })
+    }
+
     /// Creates a new [ScanInputBuilder].
     #[must_use]
     pub(crate) fn builder(
@@ -1006,6 +1125,9 @@ impl ScanInput {
     ) -> ScanInputBuilder {
         ScanInputBuilder {
             input: ScanInput {
+                exact_num_rows: None,
+                row_preserving_request: true,
+                statistics_split: None,
                 page_index_policy: None,
                 access_layer,
                 read_cols: mapper.read_columns().clone(),
@@ -1765,45 +1887,86 @@ impl ScanInput {
         );
     }
 
-    /// Whether physical source row counts are known and equal the rows visible
-    /// to this region, before applying query predicates.
-    pub(crate) fn total_rows_is_exact(&self) -> bool {
-        // Legacy SST metadata uses zero for unknown row counts.
-        if self.files.iter().any(|file| file.num_rows() == 0) {
-            return false;
-        }
-
-        if self.region_partition_expr.is_none() {
-            return true;
-        }
-
-        // Extension ranges do not expose their partition expressions.
+    /// Whether this read path preserves the ordinary row visibility semantics.
+    pub(crate) fn allows_exact_row_count(&self) -> bool {
         #[cfg(feature = "enterprise")]
         if !self.extension_ranges.is_empty() {
             return false;
         }
-
-        // Repartition flushes existing memtables before entering staging. New
-        // writes are routed under the target partition rules, whereas historical
-        // SSTs can be shared by regions and still need partition filtering.
-        self.files
-            .iter()
-            .all(|file| self.should_skip_region_partition(file))
+        self.row_preserving_request
+            && !self.compaction
+            && self.series_row_selector.is_none()
+            && self.snapshot_sequence.is_none()
+            && self.sequence_range.is_none()
+            && !self.requires_narthex_preparation()
     }
 
-    pub(crate) fn total_rows(&self) -> usize {
-        let rows_in_files: usize = self.files.iter().map(|f| f.num_rows()).sum();
-        let rows_in_memtables: usize = self.memtables.iter().map(|m| m.stats().num_rows()).sum();
+    /// Whether all timestamps in the file can be represented in the current
+    /// time-index unit. An older SST can overflow after a precision widening.
+    pub(crate) fn file_time_bounds_fit(&self, file: &FileHandle) -> bool {
+        let Some(timestamp_type) = self
+            .region_metadata()
+            .time_index_column()
+            .column_schema
+            .data_type
+            .as_timestamp()
+        else {
+            return false;
+        };
+        let (start, end) = file.time_range();
+        let unit = timestamp_type.unit();
+        start <= end
+            && start.unit() == end.unit()
+            && start.unit().factor() >= unit.factor()
+            && start.convert_to(unit).is_some()
+            && end.convert_to(unit).is_some()
+    }
 
-        let rows = rows_in_files + rows_in_memtables;
+    /// Whether physical source row counts are known and equal the rows visible
+    /// to this region, before applying query predicates.
+    fn source_row_counts_are_exact(&self) -> bool {
+        self.allows_exact_row_count()
+            && self.files.iter().all(|file| {
+                // Legacy SST metadata uses zero for unknown row counts.
+                file.num_rows() > 0
+                    && self.file_time_bounds_fit(file)
+                    // Historical SSTs can be shared and still need partition filtering.
+                    && (self.region_partition_expr.is_none()
+                        || self.should_skip_region_partition(file))
+            })
+    }
+
+    pub(crate) fn scanner_properties(&self) -> ScannerProperties {
+        let rows = self.checked_total_rows();
+        let exact = self.append_mode
+            && rows.is_some_and(|rows| i64::try_from(rows).is_ok())
+            && self.source_row_counts_are_exact();
+        let mut properties = ScannerProperties::default()
+            .with_append_mode(self.append_mode)
+            .with_total_rows(rows.unwrap_or(usize::MAX))
+            .with_total_rows_is_exact(exact)
+            .with_exact_num_rows(self.exact_num_rows);
+        if let Some(counters) = self.query_stat_counters.clone() {
+            properties.set_query_stat_counters(counters);
+        }
+        properties
+    }
+
+    fn checked_total_rows(&self) -> Option<usize> {
+        let rows = self
+            .files
+            .iter()
+            .map(FileHandle::num_rows)
+            .chain(self.memtables.iter().map(|m| m.stats().num_rows()))
+            .try_fold(0usize, usize::checked_add)?;
         #[cfg(feature = "enterprise")]
-        let rows = rows
-            + self
-                .extension_ranges
-                .iter()
-                .map(|x| x.num_rows())
-                .sum::<u64>() as usize;
-        rows
+        let rows = self
+            .extension_ranges
+            .iter()
+            .try_fold(rows, |total, range| {
+                total.checked_add(usize::try_from(range.num_rows()).ok()?)
+            })?;
+        Some(rows)
     }
 
     pub(crate) fn predicate_group(&self) -> &PredicateGroup {
@@ -2091,6 +2254,21 @@ impl fmt::Debug for ExplainString<'_> {
     }
 }
 
+fn explain_json_type(target: &JsonNativeType) -> JsonValue {
+    match target {
+        JsonNativeType::Object(fields) => fields
+            .iter()
+            .map(|(name, ty)| (name.clone(), explain_json_type(ty)))
+            .collect(),
+        JsonNativeType::Array(item) => JsonValue::Array(vec![explain_json_type(item)]),
+        JsonNativeType::Number(number) => json!(number),
+        JsonNativeType::Null
+        | JsonNativeType::Bool
+        | JsonNativeType::String
+        | JsonNativeType::Variant => json!(target),
+    }
+}
+
 /// Context shared by different streams from a scanner.
 /// It contains the input and ranges to scan.
 pub struct StreamContext {
@@ -2109,20 +2287,15 @@ impl StreamContext {
         let query_start = input.query_start.unwrap_or_else(Instant::now);
         let ranges = RangeMeta::seq_scan_ranges(&input);
         READ_SST_COUNT.observe(input.num_files() as f64);
-        Self {
-            input,
-            ranges,
-            query_start,
-        }
+        Self::with_ranges(input, ranges, query_start)
     }
 
-    /// Creates a new [StreamContext] for [UnorderedScan].
-    pub(crate) fn unordered_scan_ctx(
+    /// Creates a new [StreamContext] with the caller's range layout.
+    pub(crate) fn with_ranges(
         input: ScanInput,
         ranges: Vec<RangeMeta>,
         query_start: Instant,
     ) -> Self {
-        READ_SST_COUNT.observe(input.num_files() as f64);
         Self {
             input,
             ranges,
@@ -2195,6 +2368,20 @@ impl StreamContext {
 
         self.format_scan_details(f)?;
         if verbose {
+            let targets = self.input.read_cols.json_target_types();
+            if !targets.is_empty() {
+                let metadata = self.input.mapper.metadata();
+                let mut named_targets = BTreeMap::new();
+                for (&id, target) in targets.iter() {
+                    let column = metadata.column_by_id(id).ok_or(fmt::Error)?;
+                    named_targets.insert(&column.column_schema.name, explain_json_type(target));
+                }
+                write!(
+                    f,
+                    ", \"json_target_types\": {}",
+                    serde_json::to_string(&named_targets).map_err(|_| fmt::Error)?
+                )?;
+            }
             self.format_verbose_content(f)?;
         }
 
@@ -2549,6 +2736,19 @@ mod tests {
     use crate::test_util::memtable_util::metadata_with_primary_key;
     use crate::test_util::scheduler_util::SchedulerEnv;
 
+    #[test]
+    fn test_explain_json_type_nested_array() {
+        let target =
+            JsonNativeType::Array(Box::new(JsonNativeType::Object(JsonObjectType::from([
+                ("Number".to_string(), JsonNativeType::u64()),
+                ("Object".to_string(), JsonNativeType::f64()),
+            ]))));
+        assert_eq!(
+            explain_json_type(&target),
+            json!([{"Number": "U64", "Object": "F64"}])
+        );
+    }
+
     async fn new_scan_input(metadata: RegionMetadataRef, filters: Vec<Expr>) -> ScanInputBuilder {
         let env = SchedulerEnv::new().await;
         let mapper = FlatProjectionMapper::new(&metadata, [0, 2, 3]).unwrap();
@@ -2653,6 +2853,17 @@ mod tests {
             (vec![file_meta.clone()], 10, true),
             (vec![legacy_meta.clone()], 0, false),
             (vec![file_meta, legacy_meta], 10, false),
+            (
+                vec![
+                    FileMeta {
+                        num_rows: usize::MAX as u64,
+                        ..Default::default()
+                    };
+                    2
+                ],
+                usize::MAX,
+                false,
+            ),
         ] {
             let files = file_metas
                 .into_iter()
@@ -2665,8 +2876,9 @@ mod tests {
                 .with_append_mode(true)
                 .with_files(files)
                 .build();
-            assert_eq!(input.total_rows(), expected_rows);
-            assert_eq!(input.total_rows_is_exact(), exact);
+            let properties = input.scanner_properties();
+            assert_eq!(properties.total_rows(), expected_rows);
+            assert_eq!(properties.total_rows_is_exact(), exact);
         }
     }
 
@@ -2703,8 +2915,9 @@ mod tests {
             let input = new_scan_input(metadata, vec![])
                 .await
                 .with_files(files)
+                .with_append_mode(true)
                 .build();
-            assert_eq!(input.total_rows_is_exact(), exact);
+            assert_eq!(input.scanner_properties().total_rows_is_exact(), exact);
         }
     }
 

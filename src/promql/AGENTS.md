@@ -41,8 +41,10 @@ aggregate on each scan partition is globally complete.
 
 The native `timestamp` operation evaluates on its input grid. A tree without
 a source (a literal, `time()`, `vector(s)`) is materialized on its bound grid
-without a scan. Native `count` produces Float64 values, unlike the legacy
-PromQL path's Int64 count. Native SQL/TQL output is not necessarily
+without a scan. Native answers every numeric field as Float64, as a Prometheus
+sample is a float64: integer samples are cast before any fold, and a bare
+selector, `sum` or `count` publishes Float64 where the legacy path keeps the
+field's integer type or builds Int64. Native SQL/TQL output is not necessarily
 schema-identical to legacy output.
 
 The native tree and its compiler describe the implemented model, not the whole
@@ -66,6 +68,13 @@ A `FusedSeries` over more than one table stays on the frontend over one merge
 scan per selector, each carrying a `RawSeriesSource` that answers explicit-label raw frames.
 The frame schema is compared exactly at the merge scan, so its declaration and
 the region's output change together.
+
+A `RawSeriesSource` over a metric-engine physical table merges stored series
+that share a label set (`SeriesRouting::RawLabelSet`). The flag is not
+serialized, and standalone hands the region the logical plan unserialized, so the
+dist planner clears it (`RawSeriesSource::for_regions`) in the plan it gives
+`MergeScanExec` and puts the router above the merge scan. Without a dist planner
+(e.g. flownode), `plan_raw_series_source` puts the router above the region scan.
 
 ## Comments and tests
 

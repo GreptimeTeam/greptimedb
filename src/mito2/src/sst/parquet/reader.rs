@@ -757,6 +757,19 @@ impl ParquetReaderBuilder {
         }))
     }
 
+    /// Reads the file's Parquet metadata for callers that only need file and
+    /// row group statistics. Uses the same metadata caches as scans and skips
+    /// the page index.
+    pub(crate) async fn read_statistics(&self) -> Result<Arc<CachedSstMeta>> {
+        let file_path = self.file_handle.file_path(&self.table_dir, self.path_type);
+        let file_size = self.file_handle.meta_ref().file_size;
+        let mut metrics = MetadataCacheMetrics::default();
+        let (metadata, _) = self
+            .read_parquet_metadata(&file_path, file_size, &mut metrics, PageIndexPolicy::Skip)
+            .await?;
+        Ok(metadata)
+    }
+
     /// Reads parquet metadata of specific file.
     /// Returns (fused metadata, cache_miss_flag).
     pub(crate) async fn read_parquet_metadata(
@@ -2551,7 +2564,6 @@ mod tests {
     use api::v1::OpType;
     use common_error::ext::WhateverResult;
     use common_function::scalars::json::json_get::JsonGetWithType;
-    use common_function::scalars::udf::create_udf;
     use common_recordbatch::ext::RecordBatchExt;
     use common_recordbatch::filter::batch_filter;
     use datafusion::arrow::datatypes::DataType;
@@ -3747,7 +3759,7 @@ mod tests {
     #[test]
     fn test_skip_prefilter_for_json_get() -> WhateverResult<()> {
         fn json_get_expr(base: Expr, path: &str) -> Expr {
-            let json_get = Arc::new(create_udf(Arc::new(JsonGetWithType::default())));
+            let json_get = JsonGetWithType::udf();
             Expr::ScalarFunction(ScalarFunction::new_udf(json_get, vec![base, lit(path)]))
         }
 

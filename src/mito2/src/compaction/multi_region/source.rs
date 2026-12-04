@@ -10,7 +10,7 @@
 // either express or implied.
 
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -112,6 +112,9 @@ pub(crate) struct SharedSource {
     window: (Timestamp, Timestamp),
     pub(crate) limits: MemoryLimits,
     pub(crate) index_plans: BTreeMap<RegionId, Arc<IndexBuildPlan>>,
+    /// Targets whose every routed row keeps the numbers their own allocator
+    /// assigned, so an output of the target can state `Original` for its bytes.
+    proved_row_sequences: BTreeSet<RegionId>,
     /// Rows and decoded bytes of the sources, which size output row groups.
     pub(crate) input_size: (u64, u64),
     peak_group_bytes: AtomicU64,
@@ -168,7 +171,7 @@ impl SharedSource {
             );
             footers.push(footer);
         }
-        let legacy_overrides = footers
+        let legacy_overrides: Vec<bool> = footers
             .iter()
             .map(|footer| need_override_sequence(footer))
             .collect();
@@ -176,6 +179,7 @@ impl SharedSource {
             .iter()
             .map(|footer| footer.file_metadata().num_rows())
             .collect();
+        let proved_row_sequences = proved_row_sequence_targets(plan, &legacy_overrides);
         let input_size = decoded_input_size(footers.iter().map(Arc::as_ref));
         let layouts = collect_json2_rewrite_plans_from_parquet(&metadata, &footers)?;
         let json2_targets = crate::compaction::reader::json2_rewrite_targets(&metadata, &layouts)?;
@@ -266,6 +270,7 @@ impl SharedSource {
             ),
             limits,
             index_plans,
+            proved_row_sequences,
             input_size,
             peak_group_bytes: AtomicU64::new(0),
             cancellation: context.cancellation.clone(),
@@ -281,6 +286,13 @@ impl SharedSource {
     pub(crate) fn schema(&self) -> SchemaRef {
         self.schema.clone()
     }
+
+    /// Whether an output of `target` can state that its encoded numbers belong to
+    /// that target's allocator.
+    pub(crate) fn proves_row_sequences(&self, target: RegionId) -> bool {
+        self.proved_row_sequences.contains(&target)
+    }
+
     pub(crate) fn peak_group_bytes(&self) -> u64 {
         self.peak_group_bytes.load(Ordering::Relaxed)
     }
@@ -472,15 +484,13 @@ impl SharedSource {
         let source = &self.sources[index];
         let sequences = owners.iter().enumerate().map(|(row, region)| {
             let input = &self.targets[region].inputs[&source.file_id()];
-            if input.region_id != *region
-                || (!input.preserve_row_sequence && self.legacy_overrides[index])
-            {
+            if keeps_physical_sequence(input, *region, self.legacy_overrides[index]) {
+                physical.value(row)
+            } else {
                 input
                     .sequence
                     .map(|value| value.get())
                     .unwrap_or_else(|| physical.value(row))
-            } else {
-                physical.value(row)
             }
         });
         let columns = [
@@ -742,6 +752,31 @@ impl KeyGroups {
         self.batches.push(batch);
         Ok(())
     }
+}
+
+/// Whether a row of `input` routed to `owner` keeps the physical `__sequence` it
+/// carries instead of the number the target's reader would assign it.
+fn keeps_physical_sequence(input: &FileMeta, owner: RegionId, legacy_override: bool) -> bool {
+    input.region_id == owner && (input.preserve_row_sequence || !legacy_override)
+}
+
+/// Targets whose every possible contributor proves its own encoded numbers and
+/// whose routing keeps them.
+fn proved_row_sequence_targets(
+    plan: &MultiRegionCompactionPlan,
+    legacy_overrides: &[bool],
+) -> BTreeSet<RegionId> {
+    plan.targets
+        .iter()
+        .filter(|(id, target)| {
+            plan.sources.iter().enumerate().all(|(index, source)| {
+                let input = &target.inputs[&source.file_id()];
+                input.has_original_row_sequences()
+                    && keeps_physical_sequence(input, **id, legacy_overrides[index])
+            })
+        })
+        .map(|(id, _)| *id)
+        .collect()
 }
 
 fn trailing_group_start(batch: &RecordBatch) -> Result<usize> {

@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use api::v1::Rows;
+use api::v1::value::ValueData;
 use common_error::ext::ErrorExt;
 use common_wal::options::{WAL_OPTIONS_KEY, WalOptions};
 use rstest::rstest;
@@ -1100,4 +1101,43 @@ async fn test_close_request_skip_wal_during_flush(#[case] new_skip_wal: bool) {
     .pretty_print()
     .unwrap();
     assert_eq!(actual, expected);
+}
+
+/// A skip-WAL write that installs no row leaves the region without skip-WAL rows, so its
+/// downgrade does not report rows that do not exist.
+#[tokio::test]
+async fn test_skip_wal_write_that_installs_nothing_leaves_no_skip_wal_rows() {
+    let mut env = TestEnv::with_prefix("skip-wal-write-installs-nothing").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new().build();
+    let schema = rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    // No time partition can start at this timestamp, so the write fails before it installs a row.
+    let mut rows = build_rows(0, 1);
+    rows[0].values[2].value_data = Some(ValueData::TimestampMillisecondValue(i64::MIN));
+    let put = RegionPutRequest {
+        skip_wal: true,
+        rows: Rows { schema, rows },
+        hint: None,
+        partition_expr_version: None,
+    };
+    let error = engine
+        .handle_request(region_id, RegionRequest::Put(put))
+        .await
+        .unwrap_err();
+    assert!(format!("{error:?}").contains("out of range"), "{error:?}");
+
+    assert!(
+        engine
+            .get_region(region_id)
+            .unwrap()
+            .version()
+            .memtables
+            .is_empty()
+    );
+    assert!(!engine.has_skip_wal_writes(region_id));
 }

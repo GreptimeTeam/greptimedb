@@ -12,20 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub mod migration;
+pub mod partition;
+mod registration;
+mod transport;
+
 use std::collections::{BTreeSet, HashMap};
 use std::env;
 use std::future::Future;
 use std::net::TcpListener;
-use std::ops::{Deref, DerefMut, RangeInclusive};
+use std::ops::RangeInclusive;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
 use std::time::Duration;
 
-use api::v1::health_check_server::HealthCheckServer;
-use api::v1::region::region_server::RegionServer;
-use arrow_flight::flight_service_server::FlightServiceServer;
 use cache::{
     build_datanode_layered_cache_registry, build_fundamental_cache_registry,
     with_default_composite_cache_registry,
@@ -34,13 +34,12 @@ use catalog::information_extension::DistributedInformationExtension;
 use catalog::kvbackend::{
     CachedKvBackendBuilder, KvBackendCatalogManagerBuilder, new_read_only_meta_kv_backend,
 };
-use client::Client;
 use client::client_manager::NodeClients;
 use cmd::frontend::create_heartbeat_task;
 use common_base::Plugins;
 use common_datasource::object_store::LocalFileAccess;
 use common_event_recorder::EventRecorderOptions;
-use common_grpc::channel_manager::{ChannelConfig, ChannelManager};
+use common_grpc::channel_manager::ChannelConfig;
 use common_meta::DatanodeId;
 use common_meta::cache::{CacheRegistryBuilder, LayeredCacheRegistryBuilder};
 use common_meta::kv_backend::KvBackendRef;
@@ -48,10 +47,7 @@ use common_meta::kv_backend::chroot::ChrootKvBackend;
 use common_meta::kv_backend::etcd::EtcdStore;
 use common_meta::kv_backend::memory::MemoryKvBackend;
 use common_meta::peer::Peer;
-use common_runtime::Builder as RuntimeBuilder;
-use common_runtime::runtime::BuilderBuild;
 use common_test_util::temp_dir::create_temp_dir;
-use common_time::util::DefaultSystemTimer;
 use common_wal::config::{DatanodeWalConfig, MetasrvWalConfig};
 use datanode::config::DatanodeOptions;
 use datanode::datanode::{Datanode, DatanodeBuilder, ProcedureConfig};
@@ -61,10 +57,7 @@ use frontend::instance::builder::FrontendBuilder;
 use frontend::server::Services;
 use frontend::service_config::BatcherOptions;
 use futures::TryStreamExt;
-use hyper_util::rt::TokioIo;
 use meta_client::client::MetaClientBuilder;
-use meta_srv::cluster::MetaPeerClientRef;
-use meta_srv::discovery;
 use meta_srv::gc::GcSchedulerOptions;
 use meta_srv::metasrv::{Metasrv, MetasrvOptions, SelectorRef};
 use meta_srv::mocks::MockInfo;
@@ -72,79 +65,41 @@ use mito2::gc::GcConfig;
 use mito2::region::MitoRegionRef;
 use object_store::config::ObjectStoreConfig;
 use rand::Rng;
-use servers::grpc::flight::FlightCraftWrapper;
-use servers::grpc::region_server::RegionServerRequestHandler;
-use servers::grpc::{GrpcOptions, HealthCheckHandler};
+use servers::grpc::GrpcOptions;
 use servers::server::ServerHandlers;
 use store_api::storage::RegionId;
 use tempfile::TempDir;
-use tokio::io::{AsyncRead, AsyncWrite};
-use tonic::codec::CompressionEncoding;
-use tonic::transport::Server;
-use tonic::transport::server::Connected;
-use tower::{Layer, Service, service_fn};
 use uuid::Uuid;
 
+pub use self::registration::wait_for_datanode_registration;
+pub use self::transport::DatanodeRpcStats;
+use crate::cluster::transport::{ActiveDoGet, build_datanode_clients, create_datanode_client};
 use crate::test_util::{
     self, FileDirGuard, StorageType, TestGuard, create_datanode_opts,
     create_tmp_dir_and_datanode_opts,
 };
 
-/// Flight `DoGet` requests sent to a datanode over its network address (see
-/// [`GreptimeDbClusterBuilder::with_real_datanode_grpc_addr`]). In-process duplex requests are not
-/// counted. Request totals are per datanode; active and peak counts are shared by all datanode
-/// listeners in the cluster. By default, the frontend uses duplex, but it can opt into TCP with
-/// [`GreptimeDbClusterBuilder::with_frontend_real_datanode_grpc`].
-#[derive(Debug, Default)]
-pub struct DatanodeRpcStats {
-    do_get_requests: AtomicUsize,
-    active: Arc<Mutex<ActiveDoGet>>,
-}
-
-#[derive(Debug, Default)]
-struct ActiveDoGet {
-    current: usize,
-    peak: usize,
-}
-
-impl DatanodeRpcStats {
-    /// The total number of Flight `DoGet` requests received over TCP.
-    pub fn requests(&self) -> usize {
-        self.do_get_requests.load(Ordering::Relaxed)
+/// Awaits the metadata service, starts each datanode with `start_node`, then passes
+/// the service and nodes to `connect`.
+///
+/// `metadata` is boxed: the metasrv startup future is large enough to overflow the default
+/// 2 MiB test stack when it shares a frame with the datanode and frontend startup.
+pub async fn start_cluster<M, O, N, C, NodeFuture, ClusterFuture>(
+    metadata: Pin<Box<impl Future<Output = M>>>,
+    options: impl IntoIterator<Item = O>,
+    mut start_node: impl FnMut(&M, O) -> NodeFuture,
+    connect: impl FnOnce(M, Vec<N>) -> ClusterFuture,
+) -> C
+where
+    NodeFuture: Future<Output = N>,
+    ClusterFuture: Future<Output = C>,
+{
+    let metadata = metadata.await;
+    let mut nodes = Vec::new();
+    for options in options {
+        nodes.push(start_node(&metadata, options).await);
     }
-
-    /// The cluster-wide number of TCP `DoGet` calls with a pending response or live response body.
-    pub fn active(&self) -> usize {
-        self.active.lock().unwrap().current
-    }
-
-    /// The cluster-wide peak number of concurrently active TCP `DoGet` calls since the last reset.
-    pub fn peak_active(&self) -> usize {
-        self.active.lock().unwrap().peak
-    }
-
-    /// Reset the peak to the number of currently active calls.
-    pub fn reset_peak_active(&self) {
-        let mut active = self.active.lock().unwrap();
-        active.peak = active.current;
-    }
-
-    fn start(self: &Arc<Self>) -> DoGetGuard {
-        self.do_get_requests.fetch_add(1, Ordering::Relaxed);
-        let mut active = self.active.lock().unwrap();
-        active.current += 1;
-        active.peak = active.peak.max(active.current);
-        DoGetGuard(self.clone())
-    }
-}
-
-/// Keeps a `DoGet` active until its response body is dropped, including cancellation and errors.
-struct DoGetGuard(Arc<DatanodeRpcStats>);
-
-impl Drop for DoGetGuard {
-    fn drop(&mut self) {
-        self.0.active.lock().unwrap().current -= 1;
-    }
+    connect(metadata, nodes).await
 }
 
 pub struct GreptimeDbCluster {
@@ -177,18 +132,17 @@ impl GreptimeDbCluster {
 
     /// Number of active TCP `DoGet` calls across all datanodes in this cluster.
     pub fn network_do_get_active(&self) -> usize {
-        self.network_do_get.lock().unwrap().current
+        self.network_do_get.lock().unwrap().current()
     }
 
     /// Peak active TCP `DoGet` calls across all datanodes since the last reset.
     pub fn network_do_get_peak_active(&self) -> usize {
-        self.network_do_get.lock().unwrap().peak
+        self.network_do_get.lock().unwrap().peak()
     }
 
     /// Reset the cluster-wide peak to the number of currently active calls.
     pub fn reset_network_do_get_peak(&self) {
-        let mut active = self.network_do_get.lock().unwrap();
-        active.peak = active.current;
+        self.network_do_get.lock().unwrap().reset_peak();
     }
 
     /// List all SST files from all datanodes.
@@ -259,6 +213,8 @@ pub struct GreptimeDbClusterBuilder {
     store_config: Option<ObjectStoreConfig>,
     store_providers: Option<Vec<StorageType>>,
     datanodes: Option<u32>,
+    datanode_registration_timeout: Duration,
+    mito_config: Option<mito2::config::MitoConfig>,
     datanode_wal_config: DatanodeWalConfig,
     metasrv_wal_config: MetasrvWalConfig,
     datanode_gc_config: GcConfig,
@@ -268,6 +224,7 @@ pub struct GreptimeDbClusterBuilder {
     shared_home_dir: Option<Arc<TempDir>>,
     meta_selector: Option<SelectorRef>,
     plugins: Plugins,
+    frontend_plugins: Option<Plugins>,
     datanode_plugins: Arc<dyn Fn(DatanodeId) -> Plugins + Send + Sync>,
     local_file_access: LocalFileAccess,
     event_recorder_options: EventRecorderOptions,
@@ -301,6 +258,8 @@ impl GreptimeDbClusterBuilder {
             store_config: None,
             store_providers: None,
             datanodes: None,
+            datanode_registration_timeout: Duration::from_secs(10),
+            mito_config: None,
             datanode_wal_config: DatanodeWalConfig::default(),
             metasrv_wal_config: MetasrvWalConfig::default(),
             datanode_gc_config: GcConfig::default(),
@@ -310,6 +269,7 @@ impl GreptimeDbClusterBuilder {
             shared_home_dir: None,
             meta_selector: None,
             plugins: Plugins::default(),
+            frontend_plugins: None,
             datanode_plugins: Arc::new(|_| Plugins::default()),
             local_file_access: LocalFileAccess::default(),
             event_recorder_options: EventRecorderOptions::default(),
@@ -334,6 +294,19 @@ impl GreptimeDbClusterBuilder {
     #[must_use]
     pub fn with_datanodes(mut self, datanodes: u32) -> Self {
         self.datanodes = Some(datanodes);
+        self
+    }
+
+    /// Sets how long to wait for metasrv to observe all datanodes (default 10 seconds).
+    #[must_use]
+    pub fn with_datanode_registration_timeout(mut self, timeout: Duration) -> Self {
+        self.datanode_registration_timeout = timeout;
+        self
+    }
+
+    /// Overrides the Mito config of each datanode in the test cluster.
+    pub fn with_mito_config(mut self, config: mito2::config::MitoConfig) -> Self {
+        self.mito_config = Some(config);
         self
     }
 
@@ -402,7 +375,16 @@ impl GreptimeDbClusterBuilder {
         self
     }
 
-    /// Configure the frontend COPY sandbox for filesystem integration tests.
+    /// Plugins installed on the frontend instance only. The frontend builder registers its
+    /// own components into this shared map, so a cluster built with it cannot be rebuilt.
+    #[must_use]
+    pub fn with_frontend_plugins(mut self, plugins: Plugins) -> Self {
+        self.frontend_plugins = Some(plugins);
+        self
+    }
+
+    /// Configure the frontend COPY and datanode external-table sandbox for filesystem
+    /// integration tests.
     pub fn with_local_file_access(mut self, access: LocalFileAccess) -> Self {
         self.local_file_access = access;
         self
@@ -471,74 +453,85 @@ impl GreptimeDbClusterBuilder {
         test_util::prepare_another_catalog_and_schema_with_kv_backend(self.kv_backend.clone())
             .await;
 
-        let metasrv = meta_srv::mocks::mock_with_plugins(
+        let metadata = Box::pin(meta_srv::mocks::mock_with_plugins(
             opt,
             self.kv_backend.clone(),
             self.meta_selector.clone(),
             Some(datanode_clients.clone()),
             None,
             self.plugins.clone(),
+        ));
+        start_cluster(
+            metadata,
+            datanode_options.clone(),
+            |meta, options: DatanodeOptions| {
+                let meta = meta.clone();
+                async move {
+                    let id = options.node_id.unwrap();
+                    (id, self.create_datanode(options, meta).await)
+                }
+            },
+            move |metasrv: MockInfo, nodes| async move {
+                let datanode_instances = nodes.into_iter().collect();
+                let network_do_get = Arc::new(Mutex::new(ActiveDoGet::default()));
+                let datanode_rpc_stats = if self.real_datanode_grpc_addr {
+                    datanode_options
+                        .iter()
+                        .map(|opts| {
+                            (
+                                opts.node_id.unwrap(),
+                                Arc::new(DatanodeRpcStats::with_active(network_do_get.clone())),
+                            )
+                        })
+                        .collect::<HashMap<_, _>>()
+                } else {
+                    HashMap::new()
+                };
+
+                build_datanode_clients(
+                    datanode_clients.clone(),
+                    &datanode_instances,
+                    &datanode_options,
+                    &datanode_rpc_stats,
+                )
+                .await;
+
+                wait_for_datanode_registration(
+                    metasrv.metasrv.meta_peer_client().as_ref(),
+                    datanodes,
+                    self.datanode_registration_timeout,
+                )
+                .await;
+
+                // Metasrv keeps its duplex clients; the frontend gets an empty cache so its misses
+                // construct TCP clients using the addresses registered by the datanodes.
+                let frontend_clients =
+                    if self.real_datanode_grpc_addr && self.frontend_real_datanode_grpc {
+                        Arc::new(NodeClients::new(channel_config))
+                    } else {
+                        datanode_clients.clone()
+                    };
+                let mut frontend = self
+                    .build_frontend(metasrv.clone(), frontend_clients, start_frontend_servers)
+                    .await;
+
+                frontend.start().await.unwrap();
+
+                GreptimeDbCluster {
+                    datanode_options,
+                    guards,
+                    datanode_instances,
+                    datanode_rpc_stats,
+                    network_do_get,
+                    kv_backend: self.kv_backend.clone(),
+                    metasrv: metasrv.metasrv.clone(),
+                    metasrv_connection: metasrv,
+                    datanode_clients,
+                    frontend: Arc::new(frontend),
+                }
+            },
         )
-        .await;
-
-        let datanode_instances = self
-            .build_datanodes_with_options(&metasrv, &datanode_options)
-            .await;
-
-        let network_do_get = Arc::new(Mutex::new(ActiveDoGet::default()));
-        let datanode_rpc_stats = if self.real_datanode_grpc_addr {
-            datanode_options
-                .iter()
-                .map(|opts| {
-                    (
-                        opts.node_id.unwrap(),
-                        Arc::new(DatanodeRpcStats {
-                            active: network_do_get.clone(),
-                            ..Default::default()
-                        }),
-                    )
-                })
-                .collect::<HashMap<_, _>>()
-        } else {
-            HashMap::new()
-        };
-
-        build_datanode_clients(
-            datanode_clients.clone(),
-            &datanode_instances,
-            &datanode_options,
-            &datanode_rpc_stats,
-        )
-        .await;
-
-        self.wait_datanodes_alive(metasrv.metasrv.meta_peer_client(), datanodes)
-            .await;
-
-        // Metasrv keeps its duplex clients; the frontend gets an empty cache so its misses
-        // construct TCP clients using the addresses registered by the datanodes.
-        let frontend_clients = if self.real_datanode_grpc_addr && self.frontend_real_datanode_grpc {
-            Arc::new(NodeClients::new(channel_config))
-        } else {
-            datanode_clients.clone()
-        };
-        let mut frontend = self
-            .build_frontend(metasrv.clone(), frontend_clients, start_frontend_servers)
-            .await;
-
-        frontend.start().await.unwrap();
-
-        GreptimeDbCluster {
-            datanode_options,
-            guards,
-            datanode_instances,
-            datanode_rpc_stats,
-            network_do_get,
-            kv_backend: self.kv_backend.clone(),
-            metasrv: metasrv.metasrv.clone(),
-            metasrv_connection: metasrv,
-            datanode_clients,
-            frontend: Arc::new(frontend),
-        }
+        .await
     }
 
     /// Creates a fresh plugin registry for each datanode start, including restarts.
@@ -626,6 +619,13 @@ impl GreptimeDbClusterBuilder {
 
                 opts
             };
+            if let Some(config) = &self.mito_config {
+                for engine in &mut opts.region_engine {
+                    if let datanode::config::RegionEngineConfig::Mito(mito) = engine {
+                        *mito = config.clone();
+                    }
+                }
+            }
             // Shared object storage must not make datanodes share a local WAL.
             if self.shared_home_dir.is_some()
                 && let DatanodeWalConfig::RaftEngine(config) = &mut opts.wal
@@ -662,45 +662,6 @@ impl GreptimeDbClusterBuilder {
         format!("{}:{}", localhost, port)
     }
 
-    async fn build_datanodes_with_options(
-        &self,
-        metasrv: &MockInfo,
-        options: &[DatanodeOptions],
-    ) -> HashMap<DatanodeId, Datanode> {
-        let mut instances = HashMap::with_capacity(options.len());
-
-        for opts in options {
-            let datanode = self.create_datanode(opts.clone(), metasrv.clone()).await;
-            let datanode_id = opts.node_id.unwrap();
-            instances.insert(datanode_id, datanode);
-        }
-
-        instances
-    }
-
-    async fn wait_datanodes_alive(
-        &self,
-        meta_peer_client: &MetaPeerClientRef,
-        expected_datanodes: usize,
-    ) {
-        for _ in 0..100 {
-            let alive_datanodes = discovery::utils::alive_datanode_infos(
-                &DefaultSystemTimer,
-                meta_peer_client.as_ref(),
-                Duration::from_secs(u64::MAX),
-                None,
-            )
-            .await
-            .unwrap()
-            .len();
-            if alive_datanodes == expected_datanodes {
-                return;
-            }
-            tokio::time::sleep(Duration::from_micros(100)).await
-        }
-        panic!("Some Datanodes are not alive in 10 seconds!")
-    }
-
     async fn create_datanode(&self, opts: DatanodeOptions, metasrv: MockInfo) -> Datanode {
         let mut meta_client = MetaClientBuilder::datanode_default_options(opts.node_id.unwrap())
             .channel_manager(metasrv.channel_manager)
@@ -717,7 +678,8 @@ impl GreptimeDbClusterBuilder {
         let mut builder = DatanodeBuilder::new(opts.clone(), plugins, meta_backend);
         builder
             .with_cache_registry(layered_cache_registry.clone())
-            .with_meta_client(meta_client);
+            .with_meta_client(meta_client)
+            .with_local_file_access(self.local_file_access.clone());
         let mut datanode = builder.build().await.unwrap();
 
         datanode.start_heartbeat().await.unwrap();
@@ -770,7 +732,7 @@ impl GreptimeDbClusterBuilder {
 
         let fe_opts = self.build_frontend_options();
 
-        let instance = FrontendBuilder::new(
+        let mut builder = FrontendBuilder::new(
             fe_opts.clone(),
             cached_meta_backend.clone(),
             cache_registry.clone(),
@@ -780,10 +742,11 @@ impl GreptimeDbClusterBuilder {
             fe_opts.create_process_manager(None),
         )
         .with_local_file_access(self.local_file_access.clone())
-        .with_local_cache_invalidator(cache_registry)
-        .try_build()
-        .await
-        .unwrap();
+        .with_local_cache_invalidator(cache_registry);
+        if let Some(plugins) = &self.frontend_plugins {
+            builder = builder.with_plugin(plugins.clone());
+        }
+        let instance = builder.try_build().await.unwrap();
 
         let heartbeat_task = create_heartbeat_task(&fe_opts, meta_client, &instance);
 
@@ -863,204 +826,6 @@ impl GreptimeDbClusterBuilder {
     }
 }
 
-async fn build_datanode_clients(
-    clients: Arc<NodeClients>,
-    instances: &HashMap<DatanodeId, Datanode>,
-    options: &[DatanodeOptions],
-    rpc_stats: &HashMap<DatanodeId, Arc<DatanodeRpcStats>>,
-) {
-    for opts in options {
-        let datanode_id = opts.node_id.unwrap();
-        let instance = &instances[&datanode_id];
-        let (addr, client) = create_datanode_client(
-            instance,
-            &opts.grpc.server_addr,
-            rpc_stats.get(&datanode_id).cloned(),
-        )
-        .await;
-        clients
-            .insert_client(Peer::new(datanode_id, addr), client)
-            .await;
-    }
-}
-
-/// Runs a gRPC server that serves the region server of `datanode` over `incoming` until the
-/// cluster is dropped.
-fn serve_datanode_region_server<I, IO>(
-    datanode: &Datanode,
-    incoming: I,
-    rpc_stats: Option<Arc<DatanodeRpcStats>>,
-) where
-    I: futures::Stream<Item = Result<IO, std::io::Error>> + Send + 'static,
-    IO: AsyncRead + AsyncWrite + Connected + Unpin + Send + 'static,
-{
-    let runtime = RuntimeBuilder::default()
-        .worker_threads(2)
-        .thread_name("grpc-handlers")
-        .build()
-        .unwrap();
-
-    let flight_handler = FlightCraftWrapper(datanode.region_server());
-    let region_server_handler =
-        RegionServerRequestHandler::new(Arc::new(datanode.region_server()), runtime);
-
-    tokio::spawn(async move {
-        Server::builder()
-            .layer(CountRequestsLayer { rpc_stats })
-            .add_service(
-                FlightServiceServer::new(flight_handler)
-                    .accept_compressed(CompressionEncoding::Gzip)
-                    .accept_compressed(CompressionEncoding::Zstd)
-                    .send_compressed(CompressionEncoding::Gzip)
-                    .send_compressed(CompressionEncoding::Zstd),
-            )
-            .add_service(
-                RegionServer::new(region_server_handler)
-                    .accept_compressed(CompressionEncoding::Gzip)
-                    .accept_compressed(CompressionEncoding::Zstd)
-                    .send_compressed(CompressionEncoding::Gzip)
-                    .send_compressed(CompressionEncoding::Zstd),
-            )
-            .add_service(HealthCheckServer::new(HealthCheckHandler))
-            .serve_with_incoming(incoming)
-            .await
-    });
-}
-
-/// Serves the region server of `datanode` and returns the address and the client of the address.
-///
-/// The returned client is always an in-process duplex client, keeping its traffic out of
-/// `rpc_stats`. The frontend can instead use separate TCP clients when opted in.
-///
-/// [`test_util::PEER_PLACEHOLDER_ADDR`] is not a real address, so it cannot be served over the
-/// network at all. Any other address is a real one: the region server is additionally served on
-/// its local TCP port, and `rpc_stats` counts requests reaching that port.
-async fn create_datanode_client(
-    datanode: &Datanode,
-    addr: &str,
-    rpc_stats: Option<Arc<DatanodeRpcStats>>,
-) -> (String, Client) {
-    let (client, server) = tokio::io::duplex(1024);
-    serve_datanode_region_server(
-        datanode,
-        futures::stream::iter(vec![Ok::<_, std::io::Error>(server)]),
-        None,
-    );
-
-    if addr != test_util::PEER_PLACEHOLDER_ADDR {
-        let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
-        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
-        serve_datanode_region_server(datanode, incoming, rpc_stats);
-    }
-
-    let mut client = Some(client);
-    let channel_manager = ChannelManager::new();
-    channel_manager
-        .reset_with_connector(
-            addr,
-            service_fn(move |_| {
-                let client = client.take();
-
-                async move {
-                    client
-                        .map(TokioIo::new)
-                        .ok_or_else(|| std::io::Error::other("Client already taken"))
-                }
-            }),
-        )
-        .unwrap();
-
-    (
-        addr.to_string(),
-        // The mock connector pool lives on this single manager, so both lanes
-        // intentionally share it (same semantics as the legacy constructor).
-        Client::with_query_and_control_managers(channel_manager.clone(), channel_manager, [addr]),
-    )
-}
-
-/// Counts Flight `DoGet` requests received by the wrapped server.
-#[derive(Clone)]
-struct CountRequests<S> {
-    inner: S,
-    rpc_stats: Option<Arc<DatanodeRpcStats>>,
-}
-
-impl<S, ReqBody> Service<http::Request<ReqBody>> for CountRequests<S>
-where
-    S: Service<http::Request<ReqBody>, Response = http::Response<tonic::body::Body>>,
-    S::Future: Send + 'static,
-    S::Error: Send + 'static,
-{
-    type Response = http::Response<tonic::body::Body>;
-    type Error = S::Error;
-    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
-
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.inner.poll_ready(cx)
-    }
-
-    fn call(&mut self, request: http::Request<ReqBody>) -> Self::Future {
-        let guard = if request.uri().path() == "/arrow.flight.protocol.FlightService/DoGet" {
-            self.rpc_stats.as_ref().map(DatanodeRpcStats::start)
-        } else {
-            None
-        };
-        let future = self.inner.call(request);
-
-        Box::pin(async move {
-            let response = future.await?;
-            Ok(response.map(|body| match guard {
-                Some(guard) => {
-                    // The pinned body delegates HTTP frames (including gRPC trailers) while the
-                    // pointer owns the guard until the body is dropped.
-                    tonic::body::Body::new(Pin::new(GuardedBody {
-                        body: Box::new(body),
-                        _guard: guard,
-                    }))
-                }
-                None => body,
-            }))
-        })
-    }
-}
-
-// Dereferencing to the inner body lets tonic wrap it while keeping the guard alive until the
-// streaming body is completed and dropped, or the caller cancels the response.
-struct GuardedBody {
-    body: Box<tonic::body::Body>,
-    _guard: DoGetGuard,
-}
-
-impl Deref for GuardedBody {
-    type Target = tonic::body::Body;
-
-    fn deref(&self) -> &Self::Target {
-        &self.body
-    }
-}
-
-impl DerefMut for GuardedBody {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.body
-    }
-}
-
-#[derive(Clone)]
-struct CountRequestsLayer {
-    rpc_stats: Option<Arc<DatanodeRpcStats>>,
-}
-
-impl<S> Layer<S> for CountRequestsLayer {
-    type Service = CountRequests<S>;
-
-    fn layer(&self, inner: S) -> Self::Service {
-        CountRequests {
-            inner,
-            rpc_stats: self.rpc_stats.clone(),
-        }
-    }
-}
-
 // Mock connectors are registered on a shared channel manager.
 #[cfg(test)]
 #[allow(deprecated)]
@@ -1068,6 +833,8 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use api::v1::flow::FlowRequest;
+    use api::v1::health_check_server::HealthCheckServer;
+    use api::v1::region::region_server::RegionServer;
     use api::v1::region::{
         ListMetadataRequest, RegionRequest, RegionRequestHeader, region_request,
     };
@@ -1075,14 +842,22 @@ mod tests {
     use client::Client;
     use common_error::ext::ErrorExt;
     use common_error::status_code::StatusCode;
+    use common_grpc::channel_manager::ChannelManager;
     use common_meta::ddl_manager::{DdlManager, DdlManagerConfigurator, DdlManagerConfiguratorRef};
     use common_meta::key::TableMetadataManager;
     use common_meta::key::flow::FlowMetadataManager;
     use common_meta::kv_backend::memory::MemoryKvBackend;
     use common_meta::node_manager::{DatanodeManager, FlownodeManager};
     use common_meta::peer::Peer;
+    use common_runtime::Builder as RuntimeBuilder;
+    use common_runtime::runtime::BuilderBuild;
     use flow::{FlownodeBuilder, FlownodeOptions, FlownodeServiceBuilder, FrontendClient};
+    use hyper_util::rt::TokioIo;
     use meta_srv::metasrv::builder::DdlManagerConfigureContext;
+    use servers::grpc::HealthCheckHandler;
+    use servers::grpc::region_server::RegionServerRequestHandler;
+    use tonic::transport::Server;
+    use tower::service_fn;
 
     use super::*;
 
@@ -1186,104 +961,6 @@ mod tests {
         )
         .await;
         assert_eq!(kv.range(lost_keys).await.unwrap().kvs, before);
-    }
-
-    #[tokio::test]
-    async fn test_do_get_stats_follow_response_body_lifetime() {
-        let stats = Arc::new(DatanodeRpcStats::default());
-        let mut service = CountRequests {
-            inner: service_fn(|_: http::Request<()>| async {
-                let stream = futures::stream::once(async {
-                    Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"data"))
-                });
-                let body = tonic::body::Body::new(axum::body::Body::from_stream(stream));
-                Ok::<_, std::convert::Infallible>(http::Response::new(body))
-            }),
-            rpc_stats: Some(stats.clone()),
-        };
-        let request = || {
-            http::Request::builder()
-                .uri("/arrow.flight.protocol.FlightService/DoGet")
-                .body(())
-                .unwrap()
-        };
-
-        let first = service.call(request()).await.unwrap();
-        let other_stats = Arc::new(DatanodeRpcStats {
-            active: stats.active.clone(),
-            ..Default::default()
-        });
-        service.rpc_stats = Some(other_stats.clone());
-        let second = service.call(request()).await.unwrap();
-        assert_eq!(
-            (
-                stats.requests(),
-                other_stats.requests(),
-                stats.active(),
-                stats.peak_active()
-            ),
-            (1, 1, 2, 2)
-        );
-        assert_eq!((other_stats.active(), other_stats.peak_active()), (2, 2));
-        stats.reset_peak_active();
-        assert_eq!(stats.peak_active(), 2);
-
-        // Completing one body and dropping another both release their guards.
-        let body = axum::body::Body::new(first.into_body());
-        assert_eq!(
-            axum::body::to_bytes(body, usize::MAX).await.unwrap(),
-            "data"
-        );
-        assert_eq!(stats.active(), 1);
-        stats.reset_peak_active();
-        assert_eq!(stats.peak_active(), 1);
-        drop(second);
-        assert_eq!(stats.active(), 0);
-        stats.reset_peak_active();
-        assert_eq!(stats.peak_active(), 0);
-
-        let other = http::Request::builder().uri("/other").body(()).unwrap();
-        let other = service.call(other).await.unwrap();
-        assert_eq!(
-            (stats.requests(), other_stats.requests(), stats.active()),
-            (1, 1, 0)
-        );
-        drop(other);
-    }
-
-    #[tokio::test]
-    async fn test_do_get_stats_release_on_future_cancel_or_error() {
-        let stats = Arc::new(DatanodeRpcStats::default());
-        let request = || {
-            http::Request::builder()
-                .uri("/arrow.flight.protocol.FlightService/DoGet")
-                .body(())
-                .unwrap()
-        };
-        let mut pending = CountRequests {
-            inner: service_fn(|_: http::Request<()>| {
-                std::future::pending::<
-                    Result<http::Response<tonic::body::Body>, std::convert::Infallible>,
-                >()
-            }),
-            rpc_stats: Some(stats.clone()),
-        };
-        let future = pending.call(request());
-        assert_eq!(stats.active(), 1);
-        drop(future);
-        assert_eq!(stats.active(), 0);
-
-        let mut failing = CountRequests {
-            inner: service_fn(|_: http::Request<()>| async {
-                Err::<http::Response<tonic::body::Body>, _>(std::io::Error::other("failed"))
-            }),
-            rpc_stats: Some(stats.clone()),
-        };
-        assert!(failing.call(request()).await.is_err());
-        assert_eq!(
-            (stats.requests(), stats.active(), stats.peak_active()),
-            (2, 0, 1)
-        );
     }
 
     #[cfg(feature = "enterprise")]

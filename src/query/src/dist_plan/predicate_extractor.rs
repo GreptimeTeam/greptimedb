@@ -100,25 +100,70 @@ impl PredicateExtractor {
         Ok(partition_exprs)
     }
 
+    /// Extracts literal equalities that every matching row of a single scan must satisfy.
+    pub(crate) fn extract_scan_equalities(
+        plan: &LogicalPlan,
+        partition_columns: &[String],
+    ) -> Vec<PartitionExpr> {
+        Self::scan_filters(plan)
+            .into_iter()
+            .flat_map(split_conjunction)
+            .filter_map(|predicate| {
+                let Expr::BinaryExpr(binary) = predicate else {
+                    return None;
+                };
+                if binary.op != Operator::Eq {
+                    return None;
+                }
+                let expr = DataFusionExprConverter::convert(predicate).ok()?;
+                let (Operand::Column(column), Operand::Value(_)) = (expr.lhs(), expr.rhs()) else {
+                    return None;
+                };
+                partition_columns.contains(column).then_some(expr)
+            })
+            .collect()
+    }
+
+    /// Unlike [`Self::collect_filter_expressions`], this drops outer filters across projections
+    /// and limits: a projection can redefine a column, and a limit selects rows before the filter.
+    fn scan_filters(mut plan: &LogicalPlan) -> Vec<&Expr> {
+        let mut predicates = Vec::new();
+        loop {
+            match plan {
+                LogicalPlan::TableScan(scan) => {
+                    if scan.fetch.is_some() {
+                        predicates.clear();
+                    }
+                    predicates.extend(&scan.filters);
+                    return predicates;
+                }
+                LogicalPlan::Filter(filter) => {
+                    predicates.push(&filter.predicate);
+                    plan = &filter.input;
+                }
+                _ => {
+                    predicates.clear();
+                    let [input] = plan.inputs()[..] else {
+                        return Vec::new();
+                    };
+                    plan = input;
+                }
+            }
+        }
+    }
+
     /// Collect all filter expressions from a logical plan.
     ///
-    /// Besides explicit [`LogicalPlan::Filter`] nodes, this must also collect
-    /// predicates already stored in [`LogicalPlan::TableScan`] filters. The
-    /// distributed planner runs a focused DataFusion `PushDownFilter` pass
-    /// before `MergeScan` wrapping, so partition predicates may no longer exist
-    /// as standalone `Filter` nodes by the time region pruning calls this
-    /// extractor. If we ignored `TableScan.filters`, region pruning would miss
-    /// predicates that were successfully pushed down for scan-level pruning.
+    /// Besides explicit [`LogicalPlan::Filter`] nodes, this also collects
+    /// [`LogicalPlan::TableScan`] filters: the distributed planner runs
+    /// DataFusion's `PushDownFilter` before `MergeScan` wrapping, so partition
+    /// predicates may only exist there by the time region pruning runs.
     fn collect_filter_expressions(plan: &LogicalPlan, expressions: &mut Vec<Expr>) -> DfResult<()> {
         if let LogicalPlan::Filter(filter) = plan {
             expressions.push(filter.predicate.clone());
         }
 
-        // Collect filters that DataFusion's PushDownFilter stored in TableScan.
-        // `TableScan.filters` is conjunctive: DataFusion passes scan filters as
-        // a list but the table scan must satisfy all of them. Preserve that AND
-        // semantics for partition pruning instead of returning the filters as
-        // independent top-level expressions.
+        // `TableScan.filters` is conjunctive, so keep it as one AND expression.
         if let LogicalPlan::TableScan(table_scan) = plan
             && let Some(expr) = Self::conjunction(table_scan.filters.iter().cloned())
         {

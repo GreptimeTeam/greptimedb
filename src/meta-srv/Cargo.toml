@@ -6,7 +6,7 @@ license.workspace = true
 
 [features]
 mock = []
-pg_kvbackend = ["dep:tokio-postgres", "common-meta/pg_kvbackend", "dep:deadpool-postgres", "dep:deadpool"]
+pg_kvbackend = ["dep:tokio-postgres", "common-meta/pg_kvbackend", "dep:deadpool-postgres"]
 mysql_kvbackend = ["dep:sqlx", "common-meta/mysql_kvbackend"]
 testing = ["common-wal/testing"]
 enterprise = ["common-meta/enterprise"]
@@ -17,6 +17,7 @@ workspace = true
 [dependencies]
 api.workspace = true
 async-trait.workspace = true
+auth.workspace = true
 axum.workspace = true
 axum-macros.workspace = true
 chrono.workspace = true
@@ -42,7 +43,6 @@ common-wal.workspace = true
 common-workload.workspace = true
 dashmap.workspace = true
 datatypes.workspace = true
-deadpool = { workspace = true, optional = true }
 deadpool-postgres = { workspace = true, optional = true }
 derive_builder.workspace = true
 either.workspace = true

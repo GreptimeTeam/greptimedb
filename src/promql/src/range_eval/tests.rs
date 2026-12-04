@@ -45,6 +45,7 @@ use crate::evaluated::EvaluatedChunk;
 use crate::functions::{
     Changes, CountOverTime, IDelta, LastOverTime, MaxOverTime, MinOverTime, PresentOverTime, Resets,
 };
+use crate::golden::blocks;
 use crate::grid_series::reference::{
     Dense, GoldenCase, Labels, OwnedHistogram, Points, assert_histogram_close, assert_pieces_eq,
     assert_series_eq, assert_series_eq_any_nan, close, expand, golden_cases, labels_of, metric_of,
@@ -53,6 +54,7 @@ use crate::grid_series::reference::{
 use crate::grid_series::{GridSample, GridSeriesBuilder};
 use crate::histogram_eval::float_histogram::FloatHistogram;
 use crate::range_array::RangeArray;
+use crate::raw_time::RawTimeUnit;
 use crate::select::{LabelMatcher, MatchOp, absent, absent_labels};
 
 /// One raw row: source timestamp and a value per field, `None` when missing.
@@ -234,12 +236,9 @@ fn rows_with_a_value(series: &Series) -> usize {
         .time
         .positions()
         .filter(|&(_, row)| {
-            cursors.iter_mut().any(|field| {
-                !matches!(
-                    field.at(row).expect("the axis and the fields are aligned"),
-                    SampleRef::Missing
-                )
-            })
+            cursors
+                .iter_mut()
+                .any(|field| !matches!(field.at(row), SampleRef::Missing))
         })
         .count()
 }
@@ -321,17 +320,12 @@ fn fold_chunks(chunks: &[EvaluatedChunk], schema: &Arc<SeriesSchema>) -> Option<
         for (position, row) in rows_run {
             let values: Vec<Option<GridSample>> = fields
                 .iter_mut()
-                .map(|field| {
-                    match field
-                        .at(row)
-                        .expect("the chunk rows are aligned with its fields")
-                    {
-                        SampleRef::Missing => None,
-                        SampleRef::Float(value) => Some(GridSample::Float(value)),
-                        SampleRef::Histogram(view) => Some(GridSample::Histogram(Box::new(
-                            FloatHistogram::try_from_view(&view).unwrap(),
-                        ))),
-                    }
+                .map(|field| match field.at(row) {
+                    SampleRef::Missing => None,
+                    SampleRef::Float(value) => Some(GridSample::Float(value)),
+                    SampleRef::Histogram(view) => Some(GridSample::Histogram(Box::new(
+                        FloatHistogram::try_from_view(&view).unwrap(),
+                    ))),
                 })
                 .collect();
             if values.iter().any(|value| value.is_some()) {
@@ -835,6 +829,55 @@ fn assert_same_series(actual: Option<&Series>, expected: Option<&Series>, contex
     }
 }
 
+#[test]
+fn complete_float_windows_match_per_window_after_partial_evaluation() {
+    let window = RangeWindow {
+        range_ms: 5_000,
+        offset_ms: 0,
+        anchor_ms: None,
+        modifier: None,
+    };
+    for (irregular, unit, scale) in [
+        (false, RawTimeUnit::Millisecond, 1),
+        (true, RawTimeUnit::Millisecond, 1),
+        (true, RawTimeUnit::Microsecond, 1_000),
+    ] {
+        let rows: Vec<Row> = (0..1_600)
+            .filter(|i| !irregular || !(700..720).contains(i))
+            .map(|i| {
+                let shift = if irregular && i % 3 == 1 { 137 } else { 0 };
+                let fraction = if scale > 1 && i % 2 == 0 { 499 } else { 0 };
+                let ticks = (i * 1_000 + shift) * scale + fraction;
+                (ticks, vec![Some((i % 17) as f64 * 0.25)])
+            })
+            .collect();
+        let pieces = [
+            chunk(&rows[..200], 1, 0, false),
+            chunk(&rows[200..], 1, 0, true),
+        ];
+        let make = || {
+            RangeEvaluator::try_new(
+                &raw_schema(1),
+                grid(-1_000, 1_000, 1_610),
+                window,
+                RangeFunction::Rate,
+            )
+            .unwrap()
+            .with_raw_time_unit(unit)
+        };
+        let mut batch = make();
+        let mut reference = make();
+        reference.batch = None;
+        let actual = collect_chunks(&mut batch, &pieces);
+        let expected = collect_chunks(&mut reference, &pieces);
+        let actual = fold_chunks(&actual, batch.output_schema());
+        let expected = fold_chunks(&expected, reference.output_schema());
+        assert_same_series(actual.as_ref(), expected.as_ref(), "complete float windows");
+        batch.finish().unwrap();
+        reference.finish().unwrap();
+    }
+}
+
 /// The batch and per-window paths must agree to the bit. Histograms in the input force the
 /// mid-batch flush to the per-window path, and random chunk splits make `advance` drop samples
 /// under pending spans.
@@ -1089,7 +1132,7 @@ fn a_single_histogram_with_a_start_timestamp_answers_a_rate() {
             let series = fold_chunks(&chunks, evaluator.output_schema());
             let sample = series
                 .as_ref()
-                .and_then(|series| series.fields.as_slice()[0].cursor().at(0));
+                .and_then(|series| series.fields.as_slice()[0].cursor().try_at(0));
             match (expects_value, sample) {
                 (true, Some(SampleRef::Histogram(view))) => {
                     // The increase since the synthetic zero is the whole sample, which is what
@@ -1183,7 +1226,7 @@ fn multi_sample_histogram_increase_includes_synthetic_zero() {
         ],
     );
     let series = fold_chunks(&chunks, evaluator.output_schema()).unwrap();
-    match series.fields.as_slice()[0].cursor().at(0).unwrap() {
+    match series.fields.as_slice()[0].cursor().at(0) {
         SampleRef::Histogram(histogram) => assert!((histogram.count - 4.0).abs() < 1e-12),
         other => panic!(
             "expected histogram increase, got {}",
@@ -1259,7 +1302,7 @@ fn synthetic_zero_still_extrapolates_to_the_window_end() {
             ],
         );
         let series = fold_chunks(&chunks, evaluator.output_schema()).unwrap();
-        match series.fields.as_slice()[0].cursor().at(0).unwrap() {
+        match series.fields.as_slice()[0].cursor().at(0) {
             SampleRef::Histogram(histogram) => assert!(
                 (histogram.count - expected).abs() < 1e-12,
                 "{function:?}: {} vs {expected}",
@@ -1296,7 +1339,7 @@ fn synthetic_zero_still_extrapolates_to_the_window_end() {
             ],
         );
         let series = fold_chunks(&chunks, evaluator.output_schema()).unwrap();
-        match series.fields.as_slice()[0].cursor().at(0).unwrap() {
+        match series.fields.as_slice()[0].cursor().at(0) {
             SampleRef::Histogram(histogram) => assert!(
                 (histogram.count - expected).abs() < 1e-12,
                 "{function:?} over two samples: {} vs {expected}",
@@ -1330,7 +1373,7 @@ fn single_histogram_start_timestamp_is_compared_on_shifted_axis() {
         &[histogram_chunk_from(&schema, 2, 2_000, Some(1_000), true)],
     );
     let series = fold_chunks(&chunks, evaluator.output_schema()).unwrap();
-    match series.fields.as_slice()[0].cursor().at(0).unwrap() {
+    match series.fields.as_slice()[0].cursor().at(0) {
         // Answers only if the start timestamp is compared on the shifted axis.
         SampleRef::Histogram(histogram) => {
             assert!((histogram.count - 2.0 / 3.0).abs() < 1e-12);
@@ -1369,7 +1412,7 @@ fn equal_histogram_start_timestamps_are_not_a_reset() {
             ],
         );
         let series = fold_chunks(&chunks, evaluator.output_schema()).unwrap();
-        match series.fields.as_slice()[0].cursor().at(0).unwrap() {
+        match series.fields.as_slice()[0].cursor().at(0) {
             SampleRef::Float(resets) => {
                 assert_eq!(resets, expected, "later sample has {later_buckets} buckets")
             }
@@ -1443,7 +1486,7 @@ fn a_negative_first_histogram_count_is_not_extrapolated_towards_zero() {
         &[make_chunk(2_000, -3.0, false), make_chunk(5_000, 9.0, true)],
     );
     let series = fold_chunks(&chunks, evaluator.output_schema()).unwrap();
-    match series.fields.as_slice()[0].cursor().at(0).unwrap() {
+    match series.fields.as_slice()[0].cursor().at(0) {
         // 9 - (-3) = 12 over the 3000ms between the samples, extrapolated 1500ms to the window's
         // open end and 1500ms past the last sample: 12 * 2.
         SampleRef::Histogram(histogram) => assert!(
@@ -1502,7 +1545,7 @@ fn a_selected_histogram_keeps_its_start_timestamp() {
         for chunk in &out {
             let mut cursor = chunk.series.fields.as_slice()[0].cursor();
             for (position, row) in chunk.series.time.positions() {
-                match cursor.at(row).expect("the axis and the fields are aligned") {
+                match cursor.at(row) {
                     SampleRef::Histogram(view) => {
                         picked.push((position, view.count, view.start_timestamp));
                     }
@@ -1554,7 +1597,7 @@ fn a_computed_histogram_drops_its_start_timestamp() {
     for chunk in &out {
         let mut cursor = chunk.series.fields.as_slice()[0].cursor();
         for (position, row) in chunk.series.time.positions() {
-            match cursor.at(row).expect("the axis and the fields are aligned") {
+            match cursor.at(row) {
                 SampleRef::Histogram(view) => {
                     computed.push((position, view.count, view.start_timestamp));
                 }
@@ -1961,6 +2004,46 @@ fn a_series_that_ends_early_still_closes() {
     assert_eq!(rows_with_a_value(&closed.series), 0);
 }
 
+/// Two microsecond samples in one millisecond share a window time, so a chunk ending on the first
+/// one has not settled the window ending at that millisecond: the second may arrive next.
+#[test]
+fn samples_of_one_millisecond_split_across_chunks_stay_in_one_window() {
+    let window = RangeWindow {
+        range_ms: 1,
+        offset_ms: 0,
+        anchor_ms: None,
+        modifier: None,
+    };
+    let rows: Vec<Row> = vec![(1_001, vec![Some(1.0)]), (1_500, vec![Some(2.0)])];
+    for pieces in [
+        vec![chunk(&rows, 1, 0, true)],
+        vec![
+            chunk(&rows[..1], 1, 0, false),
+            chunk(&rows[1..], 1, 0, true),
+        ],
+    ] {
+        let mut evaluator = RangeEvaluator::try_new(
+            &raw_schema(1),
+            grid(2, 1, 1),
+            window,
+            RangeFunction::CountOverTime,
+        )
+        .unwrap()
+        .with_raw_time_unit(RawTimeUnit::Microsecond);
+        let chunks = collect_chunks(&mut evaluator, &pieces);
+        let series =
+            fold_chunks(&chunks, evaluator.output_schema()).expect("the window has samples");
+        let counts: Vec<_> = series.fields.as_slice()[0]
+            .iter()
+            .filter_map(|sample| match sample {
+                SampleRef::Float(value) => Some(value),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(counts, [2.0], "{} chunks", pieces.len());
+    }
+}
+
 /// An empty closing chunk drops `__name__` like the chunks before it.
 #[test]
 fn the_closing_chunk_is_labelled_like_the_chunks_before_it() {
@@ -2323,15 +2406,16 @@ fn rejects_invalid_parameters() {
         anchor_ms: None,
         modifier: None,
     };
-    assert!(matches!(
+    assert!(
         RangeEvaluator::try_new(
             &raw_schema(1),
             grid(0, 10, 4),
             far_offset,
             RangeFunction::PredictLinear(0.0)
-        ),
-        Err(DataFusionError::Plan(_))
-    ));
+        )
+        .is_ok(),
+        "a predict_linear horizon past i64 is read widened, not refused"
+    );
 
     let unrepresentable_anchor = RangeWindow {
         range_ms: 10,
@@ -2899,36 +2983,14 @@ fn rejects_input_of_the_other_kind() {
 /// The range function a golden fixture names, with its constant arguments.
 fn range_function(name: &str, params: &[f64]) -> RangeFunction {
     match name {
-        "rate" => RangeFunction::Rate,
-        "increase" => RangeFunction::Increase,
-        "delta" => RangeFunction::Delta,
-        "irate" => RangeFunction::Irate,
-        "idelta" => RangeFunction::Idelta,
-        "avg_over_time" => RangeFunction::AvgOverTime,
-        "min_over_time" => RangeFunction::MinOverTime,
-        "max_over_time" => RangeFunction::MaxOverTime,
-        "sum_over_time" => RangeFunction::SumOverTime,
-        "count_over_time" => RangeFunction::CountOverTime,
-        "last_over_time" => RangeFunction::LastOverTime,
-        "present_over_time" => RangeFunction::PresentOverTime,
-        "stddev_over_time" => RangeFunction::StddevOverTime,
-        "stdvar_over_time" => RangeFunction::StdvarOverTime,
         "quantile_over_time" => RangeFunction::QuantileOverTime(params[0]),
-        "resets" => RangeFunction::Resets,
-        "changes" => RangeFunction::Changes,
-        "deriv" => RangeFunction::Deriv,
         "predict_linear" => RangeFunction::PredictLinear(params[0]),
         "double_exponential_smoothing" => RangeFunction::DoubleExponentialSmoothing {
             smoothing: params[0],
             trend: params[1],
         },
-        "first_over_time" => RangeFunction::FirstOverTime,
-        "mad_over_time" => RangeFunction::MadOverTime,
-        "ts_of_first_over_time" => RangeFunction::TsOfFirstOverTime,
-        "ts_of_last_over_time" => RangeFunction::TsOfLastOverTime,
-        "ts_of_min_over_time" => RangeFunction::TsOfMinOverTime,
-        "ts_of_max_over_time" => RangeFunction::TsOfMaxOverTime,
-        other => panic!("unknown function {other}"),
+        other => RangeFunction::without_arguments(other)
+            .unwrap_or_else(|| panic!("unknown function {other}")),
     }
 }
 
@@ -3369,11 +3431,11 @@ fn anchored_window_before_the_series_retains_nothing() {
 fn absent_over_time_is_absent_over_present_over_time() {
     let text = include_str!("absent_over_time_cases.txt");
     let mut checked = 0;
-    for case in text.split("end\n").filter(|case| case.contains("case ")) {
-        let lines: Vec<&str> = case.lines().filter(|line| !line.starts_with('#')).collect();
-        let spec: Vec<&str> = lines[0].split_whitespace().collect();
-        let range_ms: i64 = spec[2].parse().unwrap();
-        let matchers: Vec<LabelMatcher> = spec[3]
+    for case in blocks(text) {
+        assert!(case.error.is_none(), "{}: expects no errors", case.header);
+        let spec: Vec<&str> = case.header.split_whitespace().collect();
+        let range_ms: i64 = spec[1].parse().unwrap();
+        let matchers: Vec<LabelMatcher> = spec[2]
             .split(',')
             .filter(|matcher| *matcher != "-")
             .map(|matcher| {
@@ -3393,12 +3455,8 @@ fn absent_over_time_is_absent_over_present_over_time() {
                 }
             })
             .collect();
-        let grid_spec: Vec<i64> = lines[1]
-            .split_whitespace()
-            .skip(1)
-            .map(|field| field.parse().unwrap())
-            .collect();
-        let grid = grid(grid_spec[0], grid_spec[1], grid_spec[2] as u64);
+        let grid_spec = case.grid;
+        let grid = grid(grid_spec.start_ms, grid_spec.step_ms, grid_spec.len);
         let window = RangeWindow {
             range_ms,
             offset_ms: 0,
@@ -3407,33 +3465,24 @@ fn absent_over_time_is_absent_over_present_over_time() {
         };
         let mut present = Vec::new();
         let mut expected = None;
-        for (host, line) in lines[2..].iter().enumerate() {
-            let (kind, rest) = line.split_once(' ').unwrap();
-            let (labels, points) = rest.split_once(" ;").unwrap();
-            let points: Vec<(i64, f64)> = points
-                .split_whitespace()
-                .map(|point| {
-                    let (index, bits) = point.split_once(':').unwrap();
-                    let ts = grid_spec[0] + index.parse::<i64>().unwrap() * grid_spec[1];
-                    (ts, f64::from_bits(u64::from_str_radix(bits, 16).unwrap()))
-                })
-                .collect();
-            if kind == "result" {
-                let mut dense = vec![vec![None]; grid_spec[2] as usize];
-                for (ts, value) in points {
-                    dense[((ts - grid_spec[0]) / grid_spec[1]) as usize][0] = Some(value);
+        for (host, line) in case.lines.iter().enumerate() {
+            let points = line.float_points();
+            if line.kind == "result" {
+                let mut dense = vec![vec![None]; grid_spec.len as usize];
+                for (index, bits) in points {
+                    dense[index][0] = Some(f64::from_bits(bits));
                 }
-                let labels = labels
-                    .split(',')
-                    .filter(|pair| *pair != "-")
-                    .map(|pair| {
-                        let (name, value) = pair.split_once('=').unwrap();
-                        (name.to_string(), value.to_string())
-                    })
-                    .collect();
-                expected = Some((dense, metric_of(&labels)));
+                expected = Some((dense, metric_of(&line.labels(','))));
                 continue;
             }
+            let labels = line.label_text;
+            let points: Vec<(i64, f64)> = points
+                .into_iter()
+                .map(|(index, bits)| {
+                    let ts = grid_spec.start_ms + index as i64 * grid_spec.step_ms;
+                    (ts, f64::from_bits(bits))
+                })
+                .collect();
             let selected = matchers.iter().all(|matcher| {
                 let value = labels
                     .split(',')
@@ -3468,7 +3517,7 @@ fn absent_over_time_is_absent_over_present_over_time() {
         let actual = absent(&schema, &present, absent_labels(&matchers).unwrap()).unwrap();
         let (expected, labels) = expected.unwrap_or_else(|| {
             let none = SeriesLabels::try_new(None, Vec::new()).unwrap();
-            (vec![vec![None]; grid_spec[2] as usize], none)
+            (vec![vec![None]; grid_spec.len as usize], none)
         });
         // `absent` over single-field inputs writes a value at every point where it is absent, so
         // the one series, expanded over the grid, gives the dense expectation.
@@ -3591,7 +3640,7 @@ fn histogram_range_functions_match_prometheus() {
                 // The axis says where each row sits, so a result of several runs compares right.
                 let mut cursor = series.fields.as_slice()[0].cursor();
                 for (point, row) in series.time.positions() {
-                    let sample = cursor.at(row).expect("the axis and the fields are aligned");
+                    let sample = cursor.at(row);
                     match sample {
                         SampleRef::Missing => continue,
                         SampleRef::Float(value) => {
@@ -4530,7 +4579,7 @@ fn offset_does_not_change_the_counter_reset_a_window_reports() {
             ],
         );
         let series = fold_chunks(&chunks, evaluator.output_schema()).unwrap();
-        match series.fields.as_slice()[0].cursor().at(0).unwrap() {
+        match series.fields.as_slice()[0].cursor().at(0) {
             SampleRef::Histogram(histogram) => histogram.count,
             other => panic!("expected a histogram, got {}", describe_sample(Some(other))),
         }
@@ -4566,7 +4615,7 @@ fn resets_counts_a_start_timestamp_restart_the_counts_do_not_show() {
         .unwrap();
         let chunks = collect_chunks(&mut evaluator, chunks);
         let series = fold_chunks(&chunks, evaluator.output_schema()).unwrap();
-        match series.fields.as_slice()[0].cursor().at(0).unwrap() {
+        match series.fields.as_slice()[0].cursor().at(0) {
             SampleRef::Float(value) => value,
             other => panic!("expected a float, got {}", describe_sample(Some(other))),
         }
@@ -4652,7 +4701,7 @@ fn an_offset_that_cancels_a_start_timestamp_still_reads_it_as_a_reset() {
             ],
         );
         let series = fold_chunks(&chunks, evaluator.output_schema()).unwrap();
-        match series.fields.as_slice()[0].cursor().at(0).unwrap() {
+        match series.fields.as_slice()[0].cursor().at(0) {
             SampleRef::Histogram(histogram) => histogram.count,
             other => panic!("expected a histogram, got {}", describe_sample(Some(other))),
         }
@@ -4693,7 +4742,7 @@ fn irate_reads_a_reset_the_start_timestamp_witnesses() {
         ],
     );
     let series = fold_chunks(&chunks, evaluator.output_schema()).unwrap();
-    match series.fields.as_slice()[0].cursor().at(0).unwrap() {
+    match series.fields.as_slice()[0].cursor().at(0) {
         // The reset makes the last sample the whole answer: 7 over a one second interval.
         SampleRef::Histogram(histogram) => assert!(
             (histogram.count - 7.0).abs() < 1e-12,

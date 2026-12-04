@@ -37,7 +37,8 @@ use crate::engine::lease_test::promote_to_await_leader_lease;
 use crate::engine::region_hook::{RegionHook, RegionHookRef, VerifiedSstFileInfo};
 use crate::error::Error;
 use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
-use crate::region::MitoRegionRef;
+use crate::region::{MitoRegionRef, RegionLeaderState};
+use crate::request::{RegionEditRequest, WorkerRequest};
 use crate::sst::file::{ColumnIndexMetadata, FileMeta, IndexType, LEVEL_SHARED, SHARED_LEVEL_SLOT};
 use crate::sst::location;
 use crate::test_util::sst_util::new_sparse_primary_key;
@@ -58,6 +59,7 @@ async fn copy_sst(region: &MitoRegionRef, source: &FileMeta, level: u8) -> FileM
     let mut output = source.clone();
     output.file_id = FileId::random();
     output.level = level;
+    output.dedup_marker_trusted = false;
     let access = &region.access_layer;
     let path = |file: &FileMeta| {
         location::sst_file_path(access.table_dir(), file.file_id(), access.path_type())
@@ -82,7 +84,7 @@ async fn copy_sst(region: &MitoRegionRef, source: &FileMeta, level: u8) -> FileM
 
 /// Input admission is deliberately separate from the compaction API.
 async fn seed(engine: &MitoEngine, region_id: RegionId) -> (TableCompactionSnapshot, FileMeta) {
-    let (snapshot, outputs) = seed_shared_inputs(engine, region_id, &[(0, 3)]).await;
+    let (snapshot, outputs) = seed_shared_inputs(engine, region_id, &[(0, 3)], false).await;
     let output = outputs.into_iter().next().unwrap();
     (snapshot, output)
 }
@@ -93,6 +95,7 @@ async fn seed_shared_inputs(
     engine: &MitoEngine,
     region_id: RegionId,
     row_ranges: &[(usize, usize)],
+    trusted_inputs: bool,
 ) -> (TableCompactionSnapshot, Vec<FileMeta>) {
     let create = CreateRequestBuilder::new().build();
     engine
@@ -111,13 +114,14 @@ async fn seed_shared_inputs(
         .await;
         flush_region(engine, region_id, None).await;
     }
-    promote_flushed_files(engine, region_id, row_ranges.len()).await
+    promote_flushed_files(engine, region_id, row_ranges.len(), trusted_inputs).await
 }
 
 async fn promote_flushed_files(
     engine: &MitoEngine,
     region_id: RegionId,
     file_count: usize,
+    trusted_inputs: bool,
 ) -> (TableCompactionSnapshot, Vec<FileMeta>) {
     let region = engine.get_region(region_id).unwrap();
     let originals = region.version().ssts.levels()[0]
@@ -127,19 +131,28 @@ async fn promote_flushed_files(
     assert_eq!(file_count, originals.len());
     let mut shared = Vec::with_capacity(originals.len());
     for original in &originals {
-        shared.push(copy_sst(&region, original, LEVEL_SHARED).await);
+        let mut file = copy_sst(&region, original, LEVEL_SHARED).await;
+        file.dedup_marker_trusted = trusted_inputs && original.dedup_marker_trusted;
+        shared.push(file);
     }
-    engine
-        .edit_region(
-            region_id,
-            RegionEdit {
-                files_to_add: shared,
-                files_to_remove: originals,
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    let edit = RegionEdit {
+        files_to_add: shared,
+        files_to_remove: originals,
+        ..Default::default()
+    };
+    if trusted_inputs {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let request = RegionEditRequest::new(region_id, edit, false, tx).for_copy_region();
+        engine
+            .inner
+            .workers
+            .submit_to_worker(region_id, WorkerRequest::EditRegion(request))
+            .await
+            .unwrap();
+        rx.await.unwrap().unwrap();
+    } else {
+        engine.edit_region(region_id, edit).await.unwrap();
+    }
     let snapshot = engine.table_compaction_snapshot(region_id).unwrap();
     assert_eq!(file_count, snapshot.inputs.len());
     let mut outputs = Vec::with_capacity(snapshot.inputs.len());
@@ -147,6 +160,41 @@ async fn promote_flushed_files(
         outputs.push(copy_sst(&region, input, 0).await);
     }
     (snapshot, outputs)
+}
+
+#[rstest::rstest]
+#[case::older_snapshot(true, false, false, PublicationOutcome::Applied)]
+#[case::unproven_manifest(false, true, false, PublicationOutcome::StaleInputs)]
+#[case::changed_rows(true, false, true, PublicationOutcome::StaleInputs)]
+#[tokio::test]
+async fn test_table_compaction_snapshot_dedup_marker_compatibility(
+    #[case] manifest_trusted: bool,
+    #[case] snapshot_trusted: bool,
+    #[case] changed_rows: bool,
+    #[case] expected: PublicationOutcome,
+) {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(config()).await;
+    let region_id = RegionId::new(1, 1);
+    let (mut snapshot, outputs) =
+        seed_shared_inputs(&engine, region_id, &[(0, 3)], manifest_trusted).await;
+    let region = engine.get_region(region_id).unwrap();
+    let manifest = region.manifest_ctx.manifest().await;
+    let input = &mut snapshot.inputs[0];
+    assert_eq!(input, manifest.files[&input.file_id].as_ref());
+    assert_eq!(input.dedup_marker_trusted, manifest_trusted);
+    input.dedup_marker_trusted = snapshot_trusted;
+    if changed_rows {
+        input.num_rows += 1;
+    }
+    assert_eq!(
+        engine
+            .publish_table_compaction(region_id, snapshot, outputs)
+            .await
+            .unwrap(),
+        expected
+    );
+    assert_eq!(row_count(&engine, region_id).await, 3);
 }
 
 async fn row_count(engine: &MitoEngine, region_id: RegionId) -> usize {
@@ -246,7 +294,10 @@ async fn test_duplicate_publication_and_later_replacement_do_not_readmit_inputs(
     let replacement = copy_sst(&region, &output, 0).await;
     let edit = RegionEdit {
         files_to_remove: vec![output.clone()],
-        files_to_add: vec![replacement.clone()],
+        files_to_add: vec![FileMeta {
+            dedup_marker_trusted: true,
+            ..replacement.clone()
+        }],
         ..Default::default()
     };
     region
@@ -259,27 +310,44 @@ async fn test_duplicate_publication_and_later_replacement_do_not_readmit_inputs(
     region
         .version_control
         .apply_edit(Some(edit), &[], region.file_purger.clone());
+    let store = region.access_layer.object_store();
     let path = location::sst_file_path(
         region.access_layer.table_dir(),
         output.file_id(),
         region.path_type(),
     );
-    region
-        .access_layer
-        .object_store()
-        .delete(&path)
-        .await
-        .unwrap();
-    assert_eq!(
-        PublicationOutcome::StaleInputs,
-        engine
-            .publish_table_compaction(region_id, snapshot, vec![output.clone()])
-            .await
-            .unwrap()
+    // `apply_edit` drops the retired version, whose purger deletes this same
+    // object concurrently, so whichever delete runs second sees it absent.
+    if let Err(err) = store.delete(&path).await {
+        assert_eq!(
+            object_store::ErrorKind::NotFound,
+            err.kind(),
+            "unexpected error deleting the retired output {path}: {err:?}"
+        );
+    }
+    let replacement_path = location::sst_file_path(
+        region.access_layer.table_dir(),
+        replacement.file_id(),
+        region.path_type(),
     );
+    assert!(!store.exists(&path).await.unwrap(), "{path} still exists");
+    assert!(
+        store.exists(&replacement_path).await.unwrap(),
+        "{replacement_path} is missing"
+    );
+    // Neither the removed file nor the new file with its proof omitted matches a replay.
+    for retry_output in [output.clone(), replacement.clone()] {
+        assert_eq!(
+            PublicationOutcome::StaleInputs,
+            engine
+                .publish_table_compaction(region_id, snapshot.clone(), vec![retry_output])
+                .await
+                .unwrap()
+        );
+    }
     let manifest = region.manifest_ctx.manifest().await;
     assert_eq!(1, manifest.files.len());
-    assert!(manifest.files.contains_key(&replacement.file_id));
+    assert!(manifest.files[&replacement.file_id].dedup_marker_trusted);
     assert!(!manifest.files.contains_key(&output.file_id));
     reopen_region(&engine, region_id, "test".into(), true, Default::default()).await;
     assert_eq!(3, row_count(&engine, region_id).await);
@@ -290,7 +358,8 @@ async fn test_replay_requires_all_inputs_absent_and_all_outputs_matching() {
     let mut env = TestEnv::new().await;
     let engine = env.create_engine(config()).await;
     let region_id = RegionId::new(1, 1);
-    let (snapshot, outputs) = seed_shared_inputs(&engine, region_id, &[(0, 3), (3, 6)]).await;
+    let (snapshot, outputs) =
+        seed_shared_inputs(&engine, region_id, &[(0, 3), (3, 6)], false).await;
     let mut subset = snapshot.clone();
     subset.inputs.truncate(1);
     let output = outputs[0].clone();
@@ -460,6 +529,13 @@ async fn test_invalid_results_preserve_inputs_and_reopen_can_replan() {
         (
             FileMeta {
                 sequence: None,
+                ..output.clone()
+            },
+            invalid_output,
+        ),
+        (
+            FileMeta {
+                dedup_marker_trusted: true,
                 ..output.clone()
             },
             invalid_output,
@@ -925,6 +1001,29 @@ async fn test_empty_target_replacement_preserves_other_shared_reference() {
 }
 
 #[tokio::test]
+async fn test_snapshot_during_edit_and_alter() {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(config()).await;
+    let region_id = RegionId::new(1, 1);
+    let (expected, _) = seed(&engine, region_id).await;
+    let region = engine.get_region(region_id).unwrap();
+
+    region.set_editing(RegionLeaderState::Writable).unwrap();
+    assert_eq!(
+        expected.inputs,
+        engine.table_compaction_snapshot(region_id).unwrap().inputs
+    );
+    region.switch_state_to_writable(RegionLeaderState::Editing);
+
+    region.set_altering().unwrap();
+    assert_eq!(
+        expected.inputs,
+        engine.table_compaction_snapshot(region_id).unwrap().inputs
+    );
+    region.switch_state_to_writable(RegionLeaderState::Altering);
+}
+
+#[tokio::test]
 async fn test_staging_rejects_publication_without_changing_files() {
     use store_api::region_request::{EnterStagingRequest, StagingPartitionDirective};
     let mut env = TestEnv::new().await;
@@ -949,6 +1048,12 @@ async fn test_staging_rejects_publication_without_changing_files() {
             .is_err()
     );
     assert!(region.is_staging());
+    region.set_editing(RegionLeaderState::Staging).unwrap();
+    assert!(matches!(
+        engine.table_compaction_snapshot(region_id),
+        Err(Error::RegionBusy { .. })
+    ));
+    region.switch_state_to_staging(RegionLeaderState::Editing);
     assert_eq!(version, region.manifest_ctx.manifest_version().await);
     assert_eq!(
         1,
@@ -1219,7 +1324,8 @@ async fn test_multiple_outputs_verify_notify_once_and_release_footers(#[case] wi
         env.create_engine(config()).await
     };
     let region_id = RegionId::new(1, 1);
-    let (snapshot, outputs) = seed_shared_inputs(&engine, region_id, &[(0, 3), (3, 6)]).await;
+    let (snapshot, outputs) =
+        seed_shared_inputs(&engine, region_id, &[(0, 3), (3, 6)], false).await;
     let publish = || engine.publish_table_compaction(region_id, snapshot.clone(), outputs.clone());
     assert_eq!(PublicationOutcome::Applied, publish().await.unwrap());
     let region = engine.get_region(region_id).unwrap();
@@ -1268,7 +1374,8 @@ async fn test_failed_verification_does_not_notify_hook() {
     let mut env = TestEnv::new().await;
     let engine = env.create_engine_with_plugins(config(), plugins).await;
     let region_id = RegionId::new(1, 1);
-    let (snapshot, outputs) = seed_shared_inputs(&engine, region_id, &[(0, 3), (3, 6)]).await;
+    let (snapshot, outputs) =
+        seed_shared_inputs(&engine, region_id, &[(0, 3), (3, 6)], false).await;
     let region = engine.get_region(region_id).unwrap();
     let version = region.manifest_ctx.manifest_version().await;
     let invalid = FileMeta {
@@ -1318,7 +1425,7 @@ async fn test_table_compaction_publication_after_nullable_tag_added() {
         .await
         .unwrap();
     flush_region(&engine, region_id, None).await;
-    let (snapshot, outputs) = promote_flushed_files(&engine, region_id, 1).await;
+    let (snapshot, outputs) = promote_flushed_files(&engine, region_id, 1, false).await;
     engine
         .handle_request(
             region_id,

@@ -15,7 +15,8 @@
 #[cfg(test)]
 mod tests;
 
-use datafusion::arrow::buffer::ScalarBuffer;
+use common_query::prometheus::is_prometheus_stale_nan;
+use datafusion::arrow::buffer::{Buffer, ScalarBuffer};
 use datafusion_common::DataFusionError;
 use datatypes::error::InvalidSeriesSnafu;
 use datatypes::series::SeriesLabels;
@@ -34,20 +35,9 @@ pub(crate) fn merge_raw_identity_charging(
     reserve: &mut dyn FnMut(usize) -> std::result::Result<(), DataFusionError>,
     shrink: &mut dyn FnMut(usize),
 ) -> std::result::Result<RawSeriesChunk, DataFusionError> {
-    let invalid = |reason: &str| {
-        DataFusionError::External(Box::new(
-            InvalidSeriesSnafu {
-                reason: reason.to_string(),
-            }
-            .build(),
-        ))
-    };
     let Some(first) = chunks.first() else {
         return Err(invalid("cannot merge an empty raw identity"));
     };
-    if schema.eval_grid.is_some() {
-        return Err(invalid("raw series schema cannot have an evaluation grid"));
-    }
     let key = first.primary_key.clone();
     let labels = first
         .metric
@@ -63,6 +53,81 @@ pub(crate) fn merge_raw_identity_charging(
                 "raw identity chunks have different or missing labels",
             ));
         }
+    }
+    merge_raw_chunks(schema, chunks, key, labels, reserve, shrink)
+}
+
+/// Rebuilds one series from the pieces of every stored series whose labels make the same
+/// Prometheus label set, the way Prometheus chains series with identical labels
+/// (`storage.ChainedSeriesMerge`): samples in timestamp order, one per timestamp.
+///
+/// Prometheus keeps an arbitrary one of the samples several series hold at one timestamp. Here the
+/// first sample that is not a stale marker wins, in the order of the stored primary keys, so the
+/// answer does not depend on which region or partition delivered a piece first, and one series
+/// going stale does not hide a live sample of another; only a timestamp every series marks stale
+/// keeps the marker. The merged series is published under the smallest key and that series'
+/// labels. Pieces of one stored series still have to agree at a shared timestamp, exactly as
+/// [`merge_raw_identity_charging`] requires.
+pub(crate) fn merge_raw_label_set_charging(
+    schema: &SeriesSchema,
+    chunks: &mut [RawSeriesChunk],
+    reserve: &mut dyn FnMut(usize) -> std::result::Result<(), DataFusionError>,
+    shrink: &mut dyn FnMut(usize),
+) -> std::result::Result<RawSeriesChunk, DataFusionError> {
+    // Stable, so the pieces of one stored series keep the order they arrived in.
+    chunks.sort_by(|left, right| {
+        left.primary_key
+            .as_slice()
+            .cmp(right.primary_key.as_slice())
+    });
+    let Some(first) = chunks.first() else {
+        return Err(invalid("cannot merge an empty raw label set"));
+    };
+    let key = first.primary_key.clone();
+    let labels = first
+        .metric
+        .as_ref()
+        .ok_or_else(|| invalid("raw label set chunk has no explicit labels"))?
+        .clone();
+    let expected = label_set(&labels);
+    for chunk in chunks.iter() {
+        if chunk
+            .metric
+            .as_ref()
+            .is_none_or(|metric| label_set(metric) != expected)
+        {
+            return Err(invalid(
+                "raw label set chunks have different or missing labels",
+            ));
+        }
+    }
+    merge_raw_chunks(schema, chunks, key, labels, reserve, shrink)
+}
+
+fn invalid(reason: &str) -> DataFusionError {
+    DataFusionError::External(Box::new(
+        InvalidSeriesSnafu {
+            reason: reason.to_string(),
+        }
+        .build(),
+    ))
+}
+
+/// Chains `chunks` by timestamp. At a timestamp several chunks hold, the earliest chunk in `chunks`
+/// whose row is not a stale marker wins, or the earliest one if every row is. Chunks of one
+/// primary key have to be adjacent in `chunks` and hold the same sample there.
+fn merge_raw_chunks(
+    schema: &SeriesSchema,
+    chunks: &[RawSeriesChunk],
+    key: Buffer,
+    labels: SeriesLabels,
+    reserve: &mut dyn FnMut(usize) -> std::result::Result<(), DataFusionError>,
+    shrink: &mut dyn FnMut(usize),
+) -> std::result::Result<RawSeriesChunk, DataFusionError> {
+    if schema.eval_grid.is_some() {
+        return Err(invalid("raw series schema cannot have an evaluation grid"));
+    }
+    for chunk in chunks {
         if chunk.fields.len() != schema.fields.len()
             || chunk
                 .fields
@@ -137,25 +202,32 @@ pub(crate) fn merge_raw_identity_charging(
             while end < rows.len() && rows[end].0 == rows[index].0 {
                 end += 1;
             }
-            for duplicate in &rows[index + 1..end] {
+            // `chunks` is ordered by primary key, so the rows of one key are adjacent here.
+            let mut key_first = index;
+            for current in index + 1..end {
+                if chunks[rows[current].1].primary_key != chunks[rows[key_first].1].primary_key {
+                    key_first = current;
+                    continue;
+                }
                 for field_index in 0..schema.fields.len() {
                     if !samples_equal(
-                        chunks[rows[index].1]
-                            .fields
-                            .get(field_index)
-                            .ok_or_else(|| invalid("field index out of bounds"))?
-                            .sample(rows[index].2),
-                        chunks[duplicate.1]
-                            .fields
-                            .get(field_index)
-                            .ok_or_else(|| invalid("field index out of bounds"))?
-                            .sample(duplicate.2),
+                        field_sample(chunks, rows[key_first], field_index)?,
+                        field_sample(chunks, rows[current], field_index)?,
                     ) {
                         return Err(invalid(&conflicting_samples(&labels, rows[index].0)));
                     }
                 }
             }
-            selected.push(rows[index]);
+            let mut winner = rows[index];
+            if end - index > 1 {
+                for &row in &rows[index..end] {
+                    if !row_is_stale(chunks, row, schema.fields.len())? {
+                        winner = row;
+                        break;
+                    }
+                }
+            }
+            selected.push(winner);
             index = end;
         }
 
@@ -222,6 +294,37 @@ fn conflicting_samples(labels: &SeriesLabels, timestamp: i64) -> String {
          region kept one version",
         render_label_set(&label_set(labels))
     )
+}
+
+fn field_sample(
+    chunks: &[RawSeriesChunk],
+    (_, chunk_index, row_index): (i64, usize, usize),
+    field_index: usize,
+) -> std::result::Result<SampleRef<'_>, DataFusionError> {
+    Ok(chunks[chunk_index]
+        .fields
+        .get(field_index)
+        .ok_or_else(|| invalid("field index out of bounds"))?
+        .sample(row_index))
+}
+
+/// Matches the range and instant evaluators: a stale marker in any field makes the row stale.
+fn row_is_stale(
+    chunks: &[RawSeriesChunk],
+    row: (i64, usize, usize),
+    field_count: usize,
+) -> std::result::Result<bool, DataFusionError> {
+    for field_index in 0..field_count {
+        let stale = match field_sample(chunks, row, field_index)? {
+            SampleRef::Float(value) => is_prometheus_stale_nan(value),
+            SampleRef::Histogram(histogram) => is_prometheus_stale_nan(histogram.sum),
+            SampleRef::Missing => false,
+        };
+        if stale {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn samples_equal(left: SampleRef<'_>, right: SampleRef<'_>) -> bool {
