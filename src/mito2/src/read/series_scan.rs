@@ -496,6 +496,8 @@ impl SeriesScan {
             self.scan_batch_in_partition(ctx, partition, metrics.clone(), metrics_set)?;
 
         let input = &self.stream_ctx.input;
+        input.register_piece_watermarks(metrics_set);
+
         let record_batch_stream = ConvertBatchStream::new(
             batch_stream,
             input.mapper.clone(),

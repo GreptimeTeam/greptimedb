@@ -42,7 +42,7 @@ mod test {
     use common_grpc::flight::{FlightDecoder, FlightEncoder, FlightMessage};
     use common_meta::peer::Peer;
     use common_query::{Output, OutputData};
-    use common_recordbatch::adapter::RegionWatermarkEntry;
+    use common_recordbatch::adapter::PieceWatermark;
     use common_recordbatch::{
         RecordBatch, RecordBatchStreamWrapper, RecordBatches, SendableRecordBatchStream,
     };
@@ -831,7 +831,7 @@ mod test {
         assert_eq!(affected_rows, 9);
         assert!(result.metrics.is_ready());
         let region_watermark_map = result
-            .region_watermark_map()
+            .holder_watermark_map()
             .expect("standalone affected-rows output should carry terminal region watermarks");
         assert!(
             !region_watermark_map.is_empty(),
@@ -1009,7 +1009,7 @@ mod test {
             batch.unwrap();
         }
         let metrics = stream.metrics().expect("expected terminal metrics");
-        assert!(metrics.region_watermarks.is_empty());
+        assert!(metrics.piece_watermarks.is_empty());
 
         let result = client
             .sql_with_terminal_metrics(sql, &[("flow.return_region_seq", "true")])
@@ -1028,7 +1028,7 @@ mod test {
         let (region_id, region) = regions.into_iter().next().unwrap();
         let expected_watermark = (region_id.as_u64(), region.find_committed_sequence());
         assert_eq!(
-            terminal_metrics.region_watermark_map(),
+            terminal_metrics.holder_watermark_map(),
             Some(std::collections::HashMap::from([expected_watermark]))
         );
 
@@ -1048,12 +1048,14 @@ mod test {
         assert_eq!(row_count, 9);
 
         let metrics = stream.metrics().expect("expected terminal metrics");
-        let region_watermarks = metrics.region_watermarks;
+        let region_watermarks = metrics.piece_watermarks;
         assert_eq!(
             region_watermarks,
-            vec![RegionWatermarkEntry {
-                region_id: expected_watermark.0,
-                watermark: Some(expected_watermark.1),
+            vec![PieceWatermark {
+                scanned_region: expected_watermark.0,
+                creator: expected_watermark.0,
+                partition_expr: None,
+                seq_h: expected_watermark.1,
             }]
         );
 
@@ -1069,7 +1071,7 @@ mod test {
         };
         assert_eq!(affected_rows, 9);
         result.metrics.wait_ready().await;
-        assert!(result.region_watermark_map().is_none());
+        assert!(result.holder_watermark_map().is_none());
 
         let err = client
             .sql_with_terminal_metrics(
@@ -1096,7 +1098,7 @@ mod test {
         assert_eq!(affected_rows, 9);
         result.metrics.wait_ready().await;
         assert_eq!(
-            result.region_watermark_map(),
+            result.holder_watermark_map(),
             Some(std::collections::HashMap::from([previous_watermark]))
         );
     }

@@ -17,9 +17,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use common_recordbatch::adapter::{RecordBatchMetrics, RegionWatermarkEntry};
+use common_recordbatch::adapter::{PieceWatermark, RecordBatchMetrics};
 use common_recordbatch::{OrderOption, RecordBatch, RecordBatchStream, SendableRecordBatchStream};
-use common_telemetry::warn;
 use datafusion::physical_plan::ExecutionPlan;
 use datatypes::schema::SchemaRef;
 use futures::Stream;
@@ -31,22 +30,6 @@ use session::context::QueryContextRef;
 use crate::dist_plan::MergeScanExec;
 use crate::error::Result;
 use crate::options::FlowQueryExtensions;
-
-/// Intermediate merge state for one participating region while collecting
-/// terminal correctness watermarks across merge-scan sub-stages.
-enum MergeState {
-    /// At least one branch reported that this region cannot prove a safe
-    /// checkpoint watermark for the current query round.
-    Unproved,
-    /// All seen branches agree the region can advance safely to this sequence.
-    Proved(u64),
-    /// Different proved sequences were reported for the same region. The final
-    /// result is degraded to `None`, and the collected values are logged.
-    Conflict {
-        /// Distinct proved watermark candidates reported for the region.
-        watermarks: Vec<u64>,
-    },
-}
 
 lazy_static! {
     /// Timer of different stages in query.
@@ -241,9 +224,9 @@ impl RecordBatchStream for RegionWatermarkMetricsStream {
 
     fn metrics(&self) -> Option<RecordBatchMetrics> {
         let mut metrics = self.stream.metrics()?;
-        let region_watermarks = collect_region_watermarks(self.plan.clone());
-        if !region_watermarks.is_empty() {
-            metrics.region_watermarks = region_watermarks;
+        let piece_watermarks = collect_piece_watermarks(self.plan.clone());
+        if !piece_watermarks.is_empty() {
+            metrics.piece_watermarks = piece_watermarks;
         }
         Some(metrics)
     }
@@ -285,12 +268,12 @@ pub fn maybe_attach_region_watermark_metrics(
 pub fn terminal_recordbatch_metrics_from_plan(
     plan: Arc<dyn ExecutionPlan>,
 ) -> Option<RecordBatchMetrics> {
-    let region_watermarks = collect_region_watermarks(plan);
-    if region_watermarks.is_empty() {
+    let piece_watermarks = collect_piece_watermarks(plan);
+    if piece_watermarks.is_empty() {
         None
     } else {
         Some(RecordBatchMetrics {
-            region_watermarks,
+            piece_watermarks,
             ..Default::default()
         })
     }
@@ -308,15 +291,20 @@ pub fn terminal_recordbatch_metrics_from_plan_if_requested(
     }
 }
 
-fn collect_region_watermarks(plan: Arc<dyn ExecutionPlan>) -> Vec<RegionWatermarkEntry> {
-    let mut merged = BTreeMap::<u64, MergeState>::new();
+/// The key of one piece: the region that ran the scan, the region that allocated the delivered
+/// rows' sequences, and the creator-side expression those rows belong to.
+type PieceKey = (u64, u64, Option<String>);
+
+/// Collects what each region scan delivered, piece by piece, across the plan's merge scans.
+fn collect_piece_watermarks(plan: Arc<dyn ExecutionPlan>) -> Vec<PieceWatermark> {
+    let mut merged = BTreeMap::<PieceKey, u64>::new();
     let mut stack = vec![plan];
 
     while let Some(plan) = stack.pop() {
         if let Some(merge_scan) = plan.downcast_ref::<MergeScanExec>()
             && !merge_scan.is_flow_sink_scan()
         {
-            merge_merge_scan_region_watermarks(
+            merge_merge_scan_piece_watermarks(
                 &mut merged,
                 merge_scan
                     .regions()
@@ -328,113 +316,76 @@ fn collect_region_watermarks(plan: Arc<dyn ExecutionPlan>) -> Vec<RegionWatermar
         stack.extend(plan.children().into_iter().cloned());
     }
 
-    finalize_region_watermarks(merged)
+    finalize_piece_watermarks(merged)
 }
 
-/// Merge a batch of per-region watermark entries into the global merged state.
+/// Merge a batch of piece watermarks into the global merged state.
 ///
-/// # Merge strategy: correctness over maximum
-///
-/// Flow checkpoint advancement requires provable watermarks so that incremental
-/// queries never miss rows. This merge uses correctness-first semantics:
-///
-/// | Current state  | New entry       | Result            | Rationale |
-/// |---------------|-----------------|-------------------|-----------|
-/// | Proved(old)   | Proved(same)    | Proved(old)       | Convergent proof, keep |
-/// | Proved(old)   | Proved(diff)    | Conflict([old,diff]) | Ambiguous → degrade to unproved |
-/// | Unproved      | _anything_      | Unproved          | Already unsafe, stays unsafe |
-/// | Conflict{..}  | Proved(seq)     | Conflict[...seq]  | Record for diagnostics |
-///
-/// Using `max(old, new)` would be incorrect because it could advance a
-/// checkpoint past rows that a competing MergeScan sub-stage has not yet
-/// scanned, causing Flow to skip data.
-fn merge_region_watermark_entries(
-    merged: &mut BTreeMap<u64, MergeState>,
-    entries: impl IntoIterator<Item = RegionWatermarkEntry>,
+/// Two reports of one `(scanned_region, creator, partition_expr)` state delivery of
+/// `creator:(SeqC, seq_h]` each, so their union is `creator:(SeqC, max]`: taking the lesser would
+/// shrink the interval a recompute reads and skip rows.
+fn merge_piece_watermarks(
+    merged: &mut BTreeMap<PieceKey, u64>,
+    pieces: impl IntoIterator<Item = PieceWatermark>,
 ) {
-    for entry in entries {
+    for PieceWatermark {
+        scanned_region,
+        creator,
+        partition_expr,
+        seq_h,
+    } in pieces
+    {
         merged
-            .entry(entry.region_id)
-            .and_modify(|existing| match entry.watermark {
-                None => match existing {
-                    MergeState::Proved(_) => {
-                        *existing = MergeState::Unproved;
-                    }
-                    MergeState::Unproved | MergeState::Conflict { .. } => {}
-                },
-                Some(seq) => match existing {
-                    MergeState::Unproved => {}
-                    MergeState::Proved(existing_seq) if *existing_seq == seq => {}
-                    MergeState::Proved(existing_seq) => {
-                        let old_seq = *existing_seq;
-                        *existing = MergeState::Conflict {
-                            watermarks: vec![old_seq, seq],
-                        };
-                    }
-                    MergeState::Conflict { watermarks } => {
-                        if !watermarks.contains(&seq) {
-                            watermarks.push(seq);
-                        }
-                    }
-                },
-            })
-            .or_insert(match entry.watermark {
-                Some(seq) => MergeState::Proved(seq),
-                None => MergeState::Unproved,
-            });
+            .entry((scanned_region, creator, partition_expr))
+            .and_modify(|existing| *existing = (*existing).max(seq_h))
+            .or_insert(seq_h);
     }
 }
 
-fn merge_merge_scan_region_watermarks(
-    merged: &mut BTreeMap<u64, MergeState>,
+fn merge_merge_scan_piece_watermarks(
+    merged: &mut BTreeMap<PieceKey, u64>,
     regions: impl IntoIterator<Item = u64>,
     sub_stage_metrics: impl IntoIterator<Item = RecordBatchMetrics>,
 ) {
     let regions = regions.into_iter().collect::<Vec<_>>();
-    let mut proved_or_unproved_regions = BTreeSet::new();
+    let mut named_regions = BTreeSet::new();
     for metrics in sub_stage_metrics {
-        proved_or_unproved_regions.extend(
+        named_regions.extend(
             metrics
-                .region_watermarks
+                .piece_watermarks
                 .iter()
-                .map(|entry| entry.region_id),
+                .map(|piece| piece.scanned_region),
         );
-        merge_region_watermark_entries(merged, metrics.region_watermarks);
+        merge_piece_watermarks(merged, metrics.piece_watermarks);
     }
 
-    // Regions listed by a MergeScanExec participated even when no sub-stage can
-    // prove a watermark. Merge missing per-scan region entries as explicit
-    // `None` entries so an unproved participating branch vetoes any proof from
-    // another branch for the same region.
-    merge_region_watermark_entries(
+    // A region the merge scan read participated even when no sub-stage reported a piece of it, so
+    // its whole domain is named as having delivered nothing.
+    merge_piece_watermarks(
         merged,
         regions
             .into_iter()
-            .filter(|region_id| !proved_or_unproved_regions.contains(region_id))
-            .map(|region_id| RegionWatermarkEntry {
-                region_id,
-                watermark: None,
+            .filter(|region_id| !named_regions.contains(region_id))
+            .map(|region_id| PieceWatermark {
+                scanned_region: region_id,
+                creator: region_id,
+                partition_expr: None,
+                seq_h: 0,
             }),
     );
 }
 
-fn finalize_region_watermarks(merged: BTreeMap<u64, MergeState>) -> Vec<RegionWatermarkEntry> {
+fn finalize_piece_watermarks(merged: BTreeMap<PieceKey, u64>) -> Vec<PieceWatermark> {
     merged
         .into_iter()
-        .map(|(region_id, state)| RegionWatermarkEntry {
-            region_id,
-            watermark: match state {
-                MergeState::Unproved => None,
-                MergeState::Proved(seq) => Some(seq),
-                MergeState::Conflict { watermarks } => {
-                    warn!(
-                        "Conflicting proved watermarks for region {}: {:?}; degrading to unproved",
-                        region_id, watermarks
-                    );
-                    None
-                }
+        .map(
+            |((scanned_region, creator, partition_expr), seq_h)| PieceWatermark {
+                scanned_region,
+                creator,
+                partition_expr,
+                seq_h,
             },
-        })
+        )
         .collect()
 }
 
@@ -445,6 +396,7 @@ mod tests {
 
     use api::v1::region::{RemoteDynFilterUnregister, RemoteDynFilterUpdate};
     use async_trait::async_trait;
+    use common_recordbatch::adapter::PieceWatermarkAccumulator;
     use datafusion::arrow::datatypes::Schema as ArrowSchema;
     use datafusion::execution::SessionStateBuilder;
     use datafusion::physical_plan::empty::EmptyExec;
@@ -498,16 +450,28 @@ mod tests {
         }
     }
 
-    fn metrics_with_region_watermarks(entries: &[(u64, Option<u64>)]) -> RecordBatchMetrics {
+    /// One report of a scan of `region` that delivered its own numbers up to each stated bound.
+    fn metrics_claiming_own_watermarks(entries: &[(u64, u64)]) -> RecordBatchMetrics {
         RecordBatchMetrics {
-            region_watermarks: entries
+            piece_watermarks: entries
                 .iter()
-                .map(|(region_id, watermark)| RegionWatermarkEntry {
-                    region_id: *region_id,
-                    watermark: *watermark,
+                .map(|(region_id, seq_h)| PieceWatermark {
+                    scanned_region: *region_id,
+                    creator: *region_id,
+                    partition_expr: None,
+                    seq_h: *seq_h,
                 })
                 .collect(),
             ..Default::default()
+        }
+    }
+
+    fn own_piece(region_id: u64, seq_h: u64) -> PieceWatermark {
+        PieceWatermark {
+            scanned_region: region_id,
+            creator: region_id,
+            partition_expr: None,
+            seq_h,
         }
     }
 
@@ -564,160 +528,199 @@ mod tests {
         assert_eq!(
             terminal_recordbatch_metrics_from_plan(plan)
                 .unwrap()
-                .region_watermarks,
-            vec![RegionWatermarkEntry {
-                region_id: RegionId::new(43, 0).as_u64(),
-                watermark: None,
-            }]
+                .piece_watermarks,
+            vec![own_piece(RegionId::new(43, 0).as_u64(), 0)]
+        );
+    }
+
+    /// A region the merge scan read but no branch reported is named with a bound of 0: it
+    /// participated and stated no delivery of its own.
+    #[test]
+    fn merge_merge_scan_piece_watermarks_names_unreported_regions_with_nothing_delivered() {
+        let mut merged = BTreeMap::new();
+
+        merge_merge_scan_piece_watermarks(&mut merged, [1, 2], std::iter::empty());
+
+        assert_eq!(
+            finalize_piece_watermarks(merged),
+            vec![own_piece(1, 0), own_piece(2, 0)]
         );
     }
 
     #[test]
-    fn merge_merge_scan_region_watermarks_marks_missing_watermarks_unproved() {
+    fn merge_merge_scan_piece_watermarks_keeps_matching_delivered_values() {
         let mut merged = BTreeMap::new();
 
-        merge_merge_scan_region_watermarks(&mut merged, [1, 2], std::iter::empty());
+        merge_merge_scan_piece_watermarks(
+            &mut merged,
+            [42],
+            [
+                metrics_claiming_own_watermarks(&[(42, 7)]),
+                metrics_claiming_own_watermarks(&[(42, 7)]),
+            ],
+        );
+
+        assert_eq!(finalize_piece_watermarks(merged), vec![own_piece(42, 7)]);
+    }
+
+    /// Two branches of one holder delivered up to 7 and up to 9 of that holder's numbering, and
+    /// both scans closed at 20: a scan that delivered rows of its own states what it delivered,
+    /// and the union of `(9, 7]` and `(9, 9]` is `(9, 9]`.
+    #[test]
+    fn merge_merge_scan_piece_watermarks_keeps_the_greatest_delivery_of_one_holder() {
+        let branch = |seq_h: u64| {
+            let report = Arc::new(PieceWatermarkAccumulator::new(9));
+            report.record(9, None, seq_h);
+            report.name_whole_domain(20, None);
+            RecordBatchMetrics {
+                piece_watermarks: report.report(),
+                ..Default::default()
+            }
+        };
+
+        for reports in [[7, 9], [9, 7]] {
+            let mut merged = BTreeMap::new();
+
+            merge_merge_scan_piece_watermarks(&mut merged, [9], reports.map(branch));
+
+            assert_eq!(
+                finalize_piece_watermarks(merged),
+                vec![own_piece(9, 9)],
+                "two deliveries of one holder keep the greater, in either order"
+            );
+        }
+    }
+
+    /// Two reports of one foreign piece state delivery of `(C, 7]` and `(C, 9]` of the creator's
+    /// numbering, whose union is `(C, 9]`: the greater is what a recompute can safely skip past.
+    #[test]
+    fn merge_merge_scan_piece_watermarks_keeps_the_greatest_foreign_delivery() {
+        for reports in [[7, 9], [9, 7]] {
+            let mut merged = BTreeMap::new();
+
+            merge_merge_scan_piece_watermarks(
+                &mut merged,
+                [3],
+                reports.map(|seq_h| RecordBatchMetrics {
+                    piece_watermarks: vec![PieceWatermark {
+                        scanned_region: 3,
+                        creator: 1,
+                        partition_expr: None,
+                        seq_h,
+                    }],
+                    ..Default::default()
+                }),
+            );
+
+            assert_eq!(
+                finalize_piece_watermarks(merged),
+                vec![PieceWatermark {
+                    scanned_region: 3,
+                    creator: 1,
+                    partition_expr: None,
+                    seq_h: 9,
+                }],
+                "two reports of one foreign piece keep the greater, in either order"
+            );
+        }
+    }
+
+    /// A foreign delivery never stands in for the holder's own bound: an own bound a branch left
+    /// unproved stays unproved, however far the other creator got.
+    #[test]
+    fn merge_merge_scan_piece_watermarks_keeps_an_unproved_own_bound_unproved() {
+        let mut merged = BTreeMap::new();
+
+        merge_merge_scan_piece_watermarks(
+            &mut merged,
+            [3],
+            [RecordBatchMetrics {
+                piece_watermarks: vec![
+                    PieceWatermark {
+                        scanned_region: 3,
+                        creator: 1,
+                        partition_expr: None,
+                        seq_h: 9,
+                    },
+                    own_piece(3, 0),
+                ],
+                ..Default::default()
+            }],
+        );
 
         assert_eq!(
-            finalize_region_watermarks(merged),
+            finalize_piece_watermarks(merged),
             vec![
-                RegionWatermarkEntry {
-                    region_id: 1,
-                    watermark: None,
+                PieceWatermark {
+                    scanned_region: 3,
+                    creator: 1,
+                    partition_expr: None,
+                    seq_h: 9,
                 },
-                RegionWatermarkEntry {
-                    region_id: 2,
-                    watermark: None,
+                own_piece(3, 0),
+            ],
+            "the greater rule of a foreign delivery does not widen an unproved own bound"
+        );
+    }
+
+    /// Two creators of one holder are two pieces: what one delivered says nothing about the other.
+    #[test]
+    fn merge_merge_scan_piece_watermarks_keeps_creators_apart() {
+        let mut merged = BTreeMap::new();
+        let pieces = |creator: u64, seq_h: u64| RecordBatchMetrics {
+            piece_watermarks: vec![PieceWatermark {
+                scanned_region: 3,
+                creator,
+                partition_expr: None,
+                seq_h,
+            }],
+            ..Default::default()
+        };
+
+        merge_merge_scan_piece_watermarks(&mut merged, [3], [pieces(1, 9), pieces(3, 2)]);
+
+        assert_eq!(
+            finalize_piece_watermarks(merged),
+            vec![
+                PieceWatermark {
+                    scanned_region: 3,
+                    creator: 1,
+                    partition_expr: None,
+                    seq_h: 9,
                 },
+                own_piece(3, 2),
             ]
         );
     }
 
+    /// A region one merge scan read but did not report states nothing delivered; that statement
+    /// does not lower what another scan of the same region delivered. What an unreported region
+    /// should state is not defined by the goal: it stays `0` and the delivery keeps the greater.
     #[test]
-    fn merge_merge_scan_region_watermarks_keeps_matching_proved_values() {
+    fn merge_merge_scan_piece_watermarks_missing_branch_does_not_lower_a_delivery() {
         let mut merged = BTreeMap::new();
 
-        merge_merge_scan_region_watermarks(
-            &mut merged,
-            [42],
-            [
-                metrics_with_region_watermarks(&[(42, Some(7))]),
-                metrics_with_region_watermarks(&[(42, Some(7))]),
-            ],
-        );
-
-        assert_eq!(
-            finalize_region_watermarks(merged),
-            vec![RegionWatermarkEntry {
-                region_id: 42,
-                watermark: Some(7),
-            }]
-        );
-    }
-
-    #[test]
-    fn merge_merge_scan_region_watermarks_degrades_conflicting_proved_values() {
-        let mut merged = BTreeMap::new();
-
-        merge_merge_scan_region_watermarks(
-            &mut merged,
-            [7],
-            [
-                metrics_with_region_watermarks(&[(7, Some(11))]),
-                metrics_with_region_watermarks(&[(7, Some(13))]),
-            ],
-        );
-
-        assert_eq!(
-            finalize_region_watermarks(merged),
-            vec![RegionWatermarkEntry {
-                region_id: 7,
-                watermark: None,
-            }]
-        );
-    }
-
-    #[test]
-    fn merge_merge_scan_region_watermarks_none_vetoes_proved_value() {
-        let mut merged = BTreeMap::new();
-
-        merge_merge_scan_region_watermarks(
+        merge_merge_scan_piece_watermarks(
             &mut merged,
             [9],
-            [
-                metrics_with_region_watermarks(&[(9, Some(21))]),
-                metrics_with_region_watermarks(&[(9, None)]),
-            ],
+            [metrics_claiming_own_watermarks(&[(9, 21)])],
         );
+        merge_merge_scan_piece_watermarks(&mut merged, [9], std::iter::empty());
 
-        assert_eq!(
-            finalize_region_watermarks(merged),
-            vec![RegionWatermarkEntry {
-                region_id: 9,
-                watermark: None,
-            }]
-        );
+        assert_eq!(finalize_piece_watermarks(merged), vec![own_piece(9, 21)]);
     }
 
     #[test]
-    fn merge_merge_scan_region_watermarks_none_vetoes_proved_value_regardless_of_order() {
+    fn merge_merge_scan_piece_watermarks_missing_branch_does_not_lower_a_delivery_in_any_order() {
         let mut merged = BTreeMap::new();
 
-        merge_merge_scan_region_watermarks(
+        merge_merge_scan_piece_watermarks(&mut merged, [9], std::iter::empty());
+        merge_merge_scan_piece_watermarks(
             &mut merged,
             [9],
-            [
-                metrics_with_region_watermarks(&[(9, None)]),
-                metrics_with_region_watermarks(&[(9, Some(21))]),
-            ],
+            [metrics_claiming_own_watermarks(&[(9, 21)])],
         );
 
-        assert_eq!(
-            finalize_region_watermarks(merged),
-            vec![RegionWatermarkEntry {
-                region_id: 9,
-                watermark: None,
-            }]
-        );
-    }
-
-    #[test]
-    fn merge_merge_scan_region_watermarks_missing_branch_vetoes_proved_value() {
-        let mut merged = BTreeMap::new();
-
-        merge_merge_scan_region_watermarks(
-            &mut merged,
-            [9],
-            [metrics_with_region_watermarks(&[(9, Some(21))])],
-        );
-        merge_merge_scan_region_watermarks(&mut merged, [9], std::iter::empty());
-
-        assert_eq!(
-            finalize_region_watermarks(merged),
-            vec![RegionWatermarkEntry {
-                region_id: 9,
-                watermark: None,
-            }]
-        );
-    }
-
-    #[test]
-    fn merge_merge_scan_region_watermarks_missing_branch_vetoes_proved_value_regardless_of_order() {
-        let mut merged = BTreeMap::new();
-
-        merge_merge_scan_region_watermarks(&mut merged, [9], std::iter::empty());
-        merge_merge_scan_region_watermarks(
-            &mut merged,
-            [9],
-            [metrics_with_region_watermarks(&[(9, Some(21))])],
-        );
-
-        assert_eq!(
-            finalize_region_watermarks(merged),
-            vec![RegionWatermarkEntry {
-                region_id: 9,
-                watermark: None,
-            }]
-        );
+        assert_eq!(finalize_piece_watermarks(merged), vec![own_piece(9, 21)]);
     }
 }

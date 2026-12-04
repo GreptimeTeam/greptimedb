@@ -223,6 +223,18 @@ pub struct FlowQueryExtensions {
     pub sink_table_id: Option<TableId>,
 }
 
+/// Whether a payload names at least one region, in either form of the cursor.
+///
+/// A payload that states cursors but names no region bounds no file: it either refuses the scan
+/// or reads every row again, so it is treated as stating no cursor at all.
+fn states_any_region(
+    seqs: Option<&HashMap<u64, u64>>,
+    shards: Option<&HashMap<u64, Vec<CursorShard>>>,
+) -> bool {
+    seqs.is_some_and(|cursors| !cursors.is_empty())
+        || shards.is_some_and(|pieces| !pieces.is_empty())
+}
+
 impl FlowQueryExtensions {
     /// Parses flow-specific query extensions when any flow key is present.
     ///
@@ -305,12 +317,10 @@ impl FlowQueryExtensions {
                     FLOW_INCREMENTAL_AFTER_SEQS, FLOW_INCREMENTAL_MODE, mode
                 )));
             }
-            let states_a_cursor = incremental_after_seqs
-                .as_ref()
-                .is_some_and(|cursors| !cursors.is_empty())
-                || incremental_after_shards
-                    .as_ref()
-                    .is_some_and(|pieces| !pieces.is_empty());
+            let states_a_cursor = states_any_region(
+                incremental_after_seqs.as_ref(),
+                incremental_after_shards.as_ref(),
+            );
             if !states_a_cursor {
                 return Err(invalid_query_context_extension(format!(
                     "{} must not be empty when {}={}.",
@@ -329,6 +339,15 @@ impl FlowQueryExtensions {
         }))
     }
 
+    /// Whether a scan of `source_region_id` must apply the incremental bound the payload states.
+    ///
+    /// Under a physical-sequence read the scanned region may be absent from the cursor map: a
+    /// region whose cursor the map has never carried owes every row it numbered itself, and the
+    /// rows of a file it adopted are bounded by the cursor of the file's creator. mito2 decides
+    /// per file, by the region that allocated the file's numbers, so a scan of such a region is
+    /// not refused here. Every other read needs its own region's cursor, because nothing else
+    /// bounds the rows it has not consumed, and a payload that states cursors but names no region
+    /// at all states no bound for any file and is refused.
     pub fn validate_for_scan(&self, source_region_id: RegionId) -> Result<bool> {
         if self.sink_table_id.is_some() && self.sink_table_id == Some(source_region_id.table_id()) {
             return Ok(false);
@@ -350,7 +369,19 @@ impl FlowQueryExtensions {
                 )));
             }
 
-            if !self.states_cursor_for(source_region_id.as_u64()) {
+            let physical_read = self.read_row_sequence
+                && self.incremental_mode == Some(FlowIncrementalMode::SequenceRange);
+            if !states_any_region(
+                self.incremental_after_seqs.as_ref(),
+                self.incremental_after_shards.as_ref(),
+            ) {
+                return Err(invalid_query_context_extension(format!(
+                    "{} must not be empty when {}={}.",
+                    FLOW_INCREMENTAL_AFTER_SEQS, FLOW_INCREMENTAL_MODE, mode
+                )));
+            }
+
+            if !physical_read && !self.states_cursor_for(source_region_id.as_u64()) {
                 return Err(invalid_query_context_extension(format!(
                     "Missing region {} in {} when {}={}.",
                     source_region_id, FLOW_INCREMENTAL_AFTER_SEQS, FLOW_INCREMENTAL_MODE, mode
@@ -545,6 +576,55 @@ fn parse_incremental_after_seqs(value: &str) -> Result<ParsedCursors> {
         ParsedCursors::Pieces(pieces)
     } else {
         ParsedCursors::Scalars(scalars)
+    })
+}
+
+/// Writes cursor pieces in the expression-keyed [`FLOW_INCREMENTAL_AFTER_SEQS`] form that
+/// [`parse_incremental_after_seqs`] reads back: one versioned object per region, one piece per
+/// partition expression of that region.
+///
+/// The pieces are written as stated: a piece with an upper bound states `until`, and a piece
+/// without one leaves the key out, which reads back as no bound.
+pub fn incremental_after_shards_payload(
+    pieces: &BTreeMap<u64, Vec<CursorShard>>,
+) -> Result<String> {
+    #[derive(Serialize)]
+    struct Payload<'a> {
+        version: u64,
+        shards: Vec<Shard<'a>>,
+    }
+
+    #[derive(Serialize)]
+    struct Shard<'a> {
+        expr: Option<&'a str>,
+        seq: SequenceNumber,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        until: Option<SequenceNumber>,
+    }
+
+    let payload = pieces
+        .iter()
+        .map(|(region_id, shards)| {
+            let payload = Payload {
+                version: CURSOR_SHARD_VERSION,
+                shards: shards
+                    .iter()
+                    .map(|shard| Shard {
+                        expr: shard.partition_expr.as_deref(),
+                        seq: shard.seq,
+                        until: shard.until,
+                    })
+                    .collect(),
+            };
+            (*region_id, payload)
+        })
+        .collect::<BTreeMap<_, _>>();
+
+    serde_json::to_string(&payload).map_err(|e| {
+        invalid_query_context_extension(format!(
+            "Cannot serialize piece cursors of {}: {}",
+            FLOW_INCREMENTAL_AFTER_SEQS, e
+        ))
     })
 }
 
@@ -1269,6 +1349,48 @@ mod flow_extension_tests {
         }
     }
 
+    /// What a producer states piece by piece reads back as the same pieces: one versioned object
+    /// per region, one piece per expression of it, and a bound only where one was stated.
+    #[test]
+    fn test_incremental_after_shards_payload_round_trips() {
+        let low = slice_expr(0, 50);
+        let high = slice_expr(50, 100);
+        let pieces = BTreeMap::from([
+            (
+                7,
+                vec![
+                    CursorShard::new(Some(low), 10).with_until(20),
+                    CursorShard::new(Some(high), 30),
+                ],
+            ),
+            (8, vec![CursorShard::whole_domain(4)]),
+        ]);
+
+        let payload = incremental_after_shards_payload(&pieces).unwrap();
+
+        assert_eq!(
+            parse_after_seqs(&payload).unwrap().creator_cursor_shards(),
+            Some(Arc::new(pieces)),
+            "{payload}"
+        );
+    }
+
+    /// The writer states the version a reader of this build knows and an explicit `null` for a
+    /// whole domain, which is a different statement from stating no expression at all.
+    #[test]
+    fn test_incremental_after_shards_payload_states_version_and_whole_domain() {
+        let payload = incremental_after_shards_payload(&BTreeMap::from([(
+            7,
+            vec![CursorShard::whole_domain(4)],
+        )]))
+        .unwrap();
+
+        assert_eq!(
+            payload,
+            r#"{"7":{"version":2,"shards":[{"expr":null,"seq":4}]}}"#
+        );
+    }
+
     /// A bound below its own cursor owes no row at all, so the payload is a mistake rather than
     /// the empty delta it would otherwise be read as.
     #[test]
@@ -1578,6 +1700,102 @@ mod flow_extension_tests {
 
         let err = parsed.validate_for_scan(RegionId::new(100, 2)).unwrap_err();
         assert!(format!("{err}").contains("Missing region"));
+    }
+
+    /// A scan of a region the payload never named, in the mode and with the opt-in a split child
+    /// sees: the child holds no cursor of its own, so the payload must not refuse the scan. Its
+    /// own files owe every row up to the snapshot and the rows it adopted are decided by the
+    /// cursor of their creator, which is the file's own metadata and not this payload.
+    #[test]
+    fn test_validate_for_scan_accepts_a_missing_region_under_a_physical_read() {
+        let scanned_region_id = RegionId::new(100, 2);
+        let sibling_region_id = RegionId::new(100, 1);
+        let exts = |read_row_sequence: &str| {
+            HashMap::from([
+                (
+                    FLOW_INCREMENTAL_MODE.to_string(),
+                    FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE.to_string(),
+                ),
+                (
+                    FLOW_INCREMENTAL_AFTER_SEQS.to_string(),
+                    format!(r#"{{"{}":10}}"#, sibling_region_id.as_u64()),
+                ),
+                (
+                    FLOW_READ_ROW_SEQUENCE.to_string(),
+                    read_row_sequence.to_string(),
+                ),
+            ])
+        };
+
+        let parsed = FlowQueryExtensions::parse_flow_extensions(&exts("true"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(None, parsed.region_cursor(scanned_region_id.as_u64()));
+        assert!(parsed.validate_for_scan(scanned_region_id).unwrap());
+
+        // Without the opt-in, the region's own cursor is the only bound of its rows, so a payload
+        // that does not state it is still refused.
+        let parsed = FlowQueryExtensions::parse_flow_extensions(&exts("false"))
+            .unwrap()
+            .unwrap();
+        let err = parsed.validate_for_scan(scanned_region_id).unwrap_err();
+        assert!(format!("{err}").contains("Missing region"));
+    }
+
+    /// A memtable-only read bounds the scanned region by its own cursor alone and never reaches a
+    /// file, so the physical-read allowance does not reach it even when the opt-in is stated.
+    #[test]
+    fn test_validate_for_scan_refuses_a_missing_region_in_memtable_only_mode() {
+        let exts = HashMap::from([
+            (
+                FLOW_INCREMENTAL_MODE.to_string(),
+                FLOW_INCREMENTAL_MODE_MEMTABLE_ONLY.to_string(),
+            ),
+            (
+                FLOW_INCREMENTAL_AFTER_SEQS.to_string(),
+                format!(r#"{{"{}":10}}"#, RegionId::new(100, 1).as_u64()),
+            ),
+            (FLOW_READ_ROW_SEQUENCE.to_string(), "true".to_string()),
+        ]);
+        let parsed = FlowQueryExtensions::parse_flow_extensions(&exts)
+            .unwrap()
+            .unwrap();
+
+        let err = parsed.validate_for_scan(RegionId::new(100, 2)).unwrap_err();
+        assert!(format!("{err}").contains("Missing region"));
+    }
+
+    /// A payload that states cursors but names no region bounds no file at all: waiving the
+    /// scanned region's own cursor must not turn it into a read of everything.
+    #[test]
+    fn test_validate_for_scan_refuses_an_all_empty_cursor_map_under_a_physical_read() {
+        let exts = HashMap::from([
+            (
+                FLOW_INCREMENTAL_MODE.to_string(),
+                FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE.to_string(),
+            ),
+            (FLOW_INCREMENTAL_AFTER_SEQS.to_string(), "{}".to_string()),
+            (FLOW_READ_ROW_SEQUENCE.to_string(), "true".to_string()),
+        ]);
+        let err = FlowQueryExtensions::parse_flow_extensions(&exts).unwrap_err();
+        assert!(
+            format!("{err}").contains("must not be empty"),
+            "an all-empty payload is refused when it is parsed: {err}"
+        );
+
+        let hand_built = FlowQueryExtensions {
+            incremental_after_seqs: Some(HashMap::new()),
+            incremental_mode: Some(FlowIncrementalMode::SequenceRange),
+            read_row_sequence: true,
+            ..Default::default()
+        };
+        let err = hand_built
+            .validate_for_scan(RegionId::new(100, 1))
+            .unwrap_err();
+        assert!(
+            format!("{err}").contains("must not be empty"),
+            "an all-empty map is refused before any file is read: {err}"
+        );
     }
 
     #[test]
