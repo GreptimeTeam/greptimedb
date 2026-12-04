@@ -467,13 +467,15 @@ impl CountdownTask {
                             };
 
                             // Finalize leadership if the grant was applied: persist backfilled metadata.
+                            // This only saves metadata: a staging entry that finished since the grant
+                            // must not be ended here.
                             if applied && !prev_role_leader && role == RegionRole::Leader
                                 && let Err(err) = self
                                     .region_server
-                                    .set_region_role_state_gracefully(self.region_id, SettableRegionRoleState::Leader)
+                                    .persist_backfilled_metadata(self.region_id)
                                     .await
                             {
-                                error!(err; "Failed to set region role state gracefully to {role} for region {region_id}");
+                                error!(err; "Failed to persist backfilled metadata for region {region_id}");
                             }
 
                             if let Some(ext_handler) = self.handler_ext.as_ref() {

@@ -1990,6 +1990,14 @@ impl RegionEngine for MitoEngine {
         Ok(true)
     }
 
+    async fn persist_backfilled_metadata(&self, region_id: RegionId) -> Result<(), BoxedError> {
+        // A region closed since its Leader lease has nothing to save.
+        if let Ok(region) = self.inner.find_region(region_id) {
+            region.persist_backfilled_metadata().await;
+        }
+        Ok(())
+    }
+
     async fn set_region_role_state_gracefully(
         &self,
         region_id: RegionId,
