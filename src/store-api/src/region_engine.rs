@@ -1541,10 +1541,7 @@ pub struct MitoCopyRegionFromRequest {
 
 #[derive(Debug, Clone)]
 pub struct MitoCopyRegionFromResponse {
-    /// Source SST IDs installed in the target by this copy. Shared references may
-    /// be installed without copying their physical objects. If no new references
-    /// need installation, returns the source IDs already present in the target.
-    /// This is not a count or inventory of physical object transfers.
+    /// Source SST IDs installed in the target by this copy.
     pub copied_file_ids: Vec<FileId>,
 }
 

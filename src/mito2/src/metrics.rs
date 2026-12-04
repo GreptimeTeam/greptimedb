@@ -39,8 +39,6 @@ pub const STAGING_TYPE: &str = "index_staging";
 /// Recycle bin type label.
 pub const RECYCLE_TYPE: &str = "recycle_bin";
 
-/// Discard reason when an operation cannot admit extension index work.
-pub(crate) const INDEX_DISCARD_ADMISSION_REJECTED: &str = "admission_rejected";
 /// Discard reason when a creator exceeds its retained-memory allowance.
 pub(crate) const INDEX_DISCARD_MEMORY_BUDGET_EXCEEDED: &str = "memory_budget_exceeded";
 
