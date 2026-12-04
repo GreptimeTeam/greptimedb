@@ -26,7 +26,9 @@ use std::time::Instant;
 use api::v1::SemanticType;
 use common_error::ext::BoxedError;
 use common_recordbatch::filter::SimpleFilterEvaluator;
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use datafusion::execution::memory_pool::{
+    MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
+};
 use datafusion_expr::{Expr, utils::split_conjunction};
 use datatypes::arrow::array::{
     Array, ArrayRef, BinaryArray, BooleanArray, DictionaryArray, StringArray, UInt32Array,
@@ -243,6 +245,59 @@ fn predicate_conjuncts(predicate: Option<&Predicate>) -> Vec<&Expr> {
         .collect()
 }
 
+// Discovery only uses table IDs, TSIDs, and tags to construct candidates.
+fn same_series_rows(left: &RecordBatch, right: &RecordBatch) -> bool {
+    let schema = left.schema();
+    schema == right.schema()
+        && left.num_rows() == right.num_rows()
+        && schema.fields().iter().enumerate().all(|(index, field)| {
+            field.name() == ROW_COUNT_COLUMN
+                || left.column(index).as_ref() == right.column(index).as_ref()
+        })
+}
+
+/// Batches already processed at each position in earlier discovery readers.
+struct DiscoveryBatches {
+    batches: Vec<Option<(RecordBatch, usize)>>,
+    reservation: MemoryReservation,
+}
+
+impl DiscoveryBatches {
+    const MAX_BATCHES: usize = 16;
+    const MAX_BYTES: usize = 8 * 1024 * 1024;
+
+    fn new(pool: &Arc<dyn MemoryPool>) -> Option<Self> {
+        // Temporary retention must leave bounded scan budgets available to the readers
+        // and candidate set, which can require additional memory after a cache miss.
+        matches!(pool.memory_limit(), MemoryLimit::Infinite).then(|| Self {
+            batches: Vec::new(),
+            reservation: MemoryConsumer::new("ColumnarDiscoveryBatches").register(pool),
+        })
+    }
+
+    fn check_for_repeat(&mut self, position: usize, batch: &RecordBatch) -> bool {
+        if position >= Self::MAX_BATCHES || batch.num_rows() == 0 {
+            return false;
+        }
+        let previous = self.batches.get(position).and_then(Option::as_ref);
+        if previous.is_some_and(|(previous, _)| same_series_rows(previous, batch)) {
+            return true;
+        }
+
+        let retained = self.reservation.size() - previous.map_or(0, |(_, bytes)| *bytes);
+        let bytes = batch.get_array_memory_size();
+        if bytes <= Self::MAX_BYTES - retained
+            && self.reservation.try_resize(retained + bytes).is_ok()
+        {
+            if position >= self.batches.len() {
+                self.batches.resize_with(position + 1, || None);
+            }
+            self.batches[position] = Some((batch.clone(), bytes));
+        }
+        false
+    }
+}
+
 struct Candidate {
     /// Coarse prefix of the exact key; only a hash, never identity.
     id: MetricSeriesId,
@@ -346,6 +401,11 @@ impl ColumnarPreparedSource {
         };
         let mut retained_rows = 0_usize;
         let mut candidates = BTreeMap::<ExactSeriesKey, Candidate>::new();
+        let mut discovery_batches = if series.readers.len() > 1 {
+            DiscoveryBatches::new(&scan_pool)
+        } else {
+            None
+        };
         while let Some((reader, window)) = series.readers.pop_front() {
             let started = Instant::now();
             let schema = reader.schema();
@@ -396,6 +456,7 @@ impl ColumnarPreparedSource {
             }
             preparation_metrics.add_elapsed("columnar_prepare_compile", started.elapsed());
             let mut batches = reader.read(request)?;
+            let mut discovery_position = 0;
             loop {
                 let timer = preparation_metrics.timer("columnar_prepare_discovery_wall");
                 let batch = batches.try_next().await;
@@ -435,6 +496,24 @@ impl ColumnarPreparedSource {
                     .entry("prepare_selected_rows")
                     .or_default() += batch.num_rows() as u64;
                 let started = Instant::now();
+                let position = discovery_position;
+                discovery_position += 1;
+                if discovery_batches
+                    .as_mut()
+                    .is_some_and(|batches| batches.check_for_repeat(position, &batch))
+                {
+                    *preparation_metrics
+                        .counts
+                        .entry("prepare_duplicate_rows")
+                        .or_default() += batch.num_rows() as u64;
+                    *preparation_metrics
+                        .counts
+                        .entry("prepare_duplicate_batches")
+                        .or_default() += 1;
+                    preparation_metrics
+                        .add_elapsed("columnar_prepare_candidates", started.elapsed());
+                    continue;
+                }
                 let mut duplicate_rows = 0_u64;
                 let table = batch
                     .column_by_name(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
@@ -628,6 +707,7 @@ impl ColumnarPreparedSource {
                 preparation_metrics.add_elapsed("columnar_prepare_candidates", started.elapsed());
             }
         }
+        drop(discovery_batches);
         let started = Instant::now();
         preparation_metrics
             .counts
