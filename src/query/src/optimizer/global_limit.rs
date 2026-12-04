@@ -110,7 +110,7 @@ impl EnsureGlobalLimitForFetch {
             )?
         };
 
-        let Some(fetch) = node_fetch(&plan) else {
+        let Some(fetch) = plan.fetch() else {
             return Ok(plan);
         };
 
@@ -174,15 +174,8 @@ fn effective_partition_count(plan: &Arc<dyn ExecutionPlan>) -> usize {
     plan.output_partitioning().partition_count()
 }
 
-fn node_fetch(plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
-    plan.fetch().or_else(|| {
-        plan.downcast_ref::<SortExec>()
-            .and_then(|sort| sort.fetch())
-    })
-}
-
 fn provided_global_fetch(plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
-    let fetch = node_fetch(plan)?;
+    let fetch = plan.fetch()?;
     (plan.is::<GlobalLimitExec>()
         || plan.is::<CoalescePartitionsExec>()
         || plan.is::<SortPreservingMergeExec>()
