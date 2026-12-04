@@ -17,9 +17,13 @@ use std::sync::{Arc, Mutex};
 
 use crate::write_queue::lock;
 
-/// Estimated fixed overhead charged for the inline `Record` layout.
-/// A layout test pins it to at least `size_of::<Record>()`.
-const PER_RECORD_OVERHEAD: u64 = 272;
+/// Estimated fixed overhead charged for the inline `AdmittedRecord` layout:
+/// the inline `Record`, the two `Arc` pointers, the payload `ChargeGuard` and
+/// the `Option<CompletionHandle>`. It excludes the heap allocations those
+/// pointers refer to; the completion entry and record-slot allocations are
+/// charged separately by `PER_COMPLETION_OVERHEAD` and are not counted again
+/// here. A layout test pins it to at least `size_of::<AdmittedRecord>()`.
+pub(crate) const PER_RECORD_OVERHEAD: u64 = 328;
 
 /// Estimated fixed overhead charged for completion state that can outlive a
 /// settled record. It covers the `Arc<CompletionEntry>` allocation and the
@@ -64,7 +68,8 @@ pub enum RejectReason {
 /// RSS: a record is charged its caller-estimated exclusive dynamic bytes plus
 /// fixed per-record and per-completion overheads, and an allocation shared by
 /// several records is charged once through the guard they share. The fixed
-/// per-record overhead covers only the inline `Record` layout.
+/// per-record overhead covers the inline `AdmittedRecord` layout, while the
+/// per-completion overhead covers the completion allocations it keeps alive.
 ///
 /// The record budget counts an admitted record until its record-slot charge is
 /// released, including a record whose payload is already gone while a caller
@@ -280,15 +285,15 @@ mod tests {
     use std::mem::size_of;
 
     use super::*;
+    use crate::write_queue::AdmittedRecord;
     use crate::write_queue::completion::CompletionEntry;
-    use crate::write_queue::record::Record;
 
     #[test]
-    fn test_record_overhead_covers_record_layout() {
+    fn test_record_overhead_covers_admitted_record_layout() {
         assert!(
-            size_of::<Record>() as u64 <= PER_RECORD_OVERHEAD,
-            "Record retains {} bytes, charged {PER_RECORD_OVERHEAD}",
-            size_of::<Record>(),
+            size_of::<AdmittedRecord>() as u64 <= PER_RECORD_OVERHEAD,
+            "AdmittedRecord retains {} bytes, charged {PER_RECORD_OVERHEAD}",
+            size_of::<AdmittedRecord>(),
         );
     }
 

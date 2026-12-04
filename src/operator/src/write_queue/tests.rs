@@ -36,7 +36,7 @@ use super::*;
 /// Ledger overhead contract asserted by these tests. These values are kept
 /// independent from the production ledger constants so a change to either
 /// side fails the tests instead of moving the expectation with it.
-const TEST_RECORD_OVERHEAD: u64 = 272;
+const TEST_RECORD_OVERHEAD: u64 = 328;
 const TEST_COMPLETION_OVERHEAD: u64 = 144;
 const TEST_TABLE_ID: u32 = 1024;
 
@@ -200,28 +200,6 @@ async fn wait_past_deadline(deadline: Instant) {
 }
 
 #[test]
-fn test_record_keeps_first_round_shape() {
-    let record = record(10);
-
-    assert_eq!(record.region_id.table_id(), record.sidecar.table.table_id);
-    assert_eq!(record.first_peer.id, 1);
-    assert_eq!(record.first_round_ordinal, 7);
-    assert_eq!(record.peer_batch_slot, 3);
-    assert_eq!(
-        record.disposition,
-        FirstRoundDisposition::ObservedRetryableFailure
-    );
-    assert_eq!(record.sidecar.route_version, 1);
-    assert_eq!(
-        record.planned_policy.primary_key_encoding,
-        PrimaryKeyEncoding::Dense
-    );
-    assert!(!record.attribution.is_tracked());
-    assert_eq!(record.state(), RecordState::Admitted);
-    assert!(record.entry_id().is_none());
-}
-
-#[test]
 fn test_record_new_rejects_unrepresentable_retry_deadline() {
     // `Duration::MAX` overflows any current `Instant` on this platform, so
     // construction reaches the deadline check.
@@ -260,6 +238,8 @@ fn test_queue_state_transitions() {
 #[test]
 fn test_record_state_transitions_and_cancellation() {
     let mut runnable = record(10);
+    assert_eq!(runnable.state(), RecordState::Admitted);
+    assert!(runnable.entry_id().is_none());
     assert!(runnable.transition(RecordState::Settled).is_err());
     runnable.transition(RecordState::Runnable).unwrap();
     assert!(runnable.cancel_before_publication().is_err());

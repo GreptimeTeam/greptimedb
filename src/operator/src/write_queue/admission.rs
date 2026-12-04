@@ -12,11 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::mem::size_of;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::write_queue::completion::{CompletionEntry, CompletionError, CompletionHandle};
-use crate::write_queue::ledger::{AdmissionCharges, ChargeGuard, MemoryLedger, RejectReason};
+use crate::write_queue::ledger::{
+    AdmissionCharges, ChargeGuard, MemoryLedger, PER_RECORD_OVERHEAD, RejectReason,
+};
 use crate::write_queue::lock;
 use crate::write_queue::record::{EntryId, Record};
 use crate::write_queue::settlement::FinalSettlement;
@@ -54,6 +57,11 @@ pub struct AdmittedRecord {
     payload: ChargeGuard,
     completion: Option<CompletionHandle>,
 }
+
+// `PER_RECORD_OVERHEAD` must cover the inline layout of the value returned by
+// publication; adding a field here without updating the charge must fail at
+// compile time.
+const _: () = assert!(size_of::<AdmittedRecord>() as u64 <= PER_RECORD_OVERHEAD);
 
 struct AdmissionInner {
     state: Mutex<AdmissionState>,
