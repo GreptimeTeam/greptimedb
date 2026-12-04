@@ -71,6 +71,60 @@ pub(crate) struct RangeMeta {
 }
 
 impl RangeMeta {
+    /// Retains the sources mapped into `input` and keeps their row groups in
+    /// this range together for deduplication.
+    pub(crate) fn remap_sources(
+        &self,
+        mapping: &[Option<usize>],
+        input: &ScanInput,
+    ) -> Option<Self> {
+        let indices: SmallVec<[SourceIndex; 2]> = self
+            .indices
+            .iter()
+            .filter_map(|source| {
+                Some(SourceIndex {
+                    index: mapping[source.index]?,
+                    ..*source
+                })
+            })
+            .collect();
+        if indices.is_empty() {
+            return None;
+        }
+        let row_group_indices = self
+            .row_group_indices
+            .iter()
+            .filter_map(|row_group| {
+                Some(RowGroupIndex {
+                    index: mapping[row_group.index]?,
+                    ..*row_group
+                })
+            })
+            .collect();
+        let num_rows = if indices.len() == self.indices.len() {
+            self.num_rows
+        } else {
+            // A multi-source sequential range contains all row groups of each source.
+            indices
+                .iter()
+                .map(|source| {
+                    if source.index < input.num_memtables() {
+                        input.memtables[source.index].stats().num_rows()
+                    } else {
+                        input.files[source.index - input.num_memtables()].num_rows()
+                    }
+                })
+                .fold(0, usize::saturating_add)
+        };
+        Some(Self {
+            // Keep the original bounds used for time filtering.
+            time_range: self.time_range,
+            indices,
+            row_group_indices,
+            num_rows,
+        })
+    }
+
     /// Creates a [PartitionRange] with specific identifier.
     /// It converts the inclusive max timestamp to exclusive end timestamp.
     pub(crate) fn new_partition_range(&self, identifier: usize) -> PartitionRange {
@@ -171,7 +225,7 @@ impl RangeMeta {
         );
         self.indices.append(&mut other.indices);
         self.row_group_indices.append(&mut other.row_group_indices);
-        self.num_rows += other.num_rows;
+        self.num_rows = self.num_rows.saturating_add(other.num_rows);
     }
 
     /// Returns true if we can split the range into multiple smaller ranges and
@@ -532,12 +586,33 @@ pub(crate) struct MemRangeBuilder {
     range: MemtableRange,
     /// Stats of a memtable.
     stats: MemtableStats,
+    /// Inclusive time range of every row the range can yield, including rows
+    /// written to its memtable after the range was built. `None` if unknown.
+    /// Unlike `stats`, it never shrinks to the rows present at build time.
+    container_time_range: Option<(Timestamp, Timestamp)>,
 }
 
 impl MemRangeBuilder {
     /// Builds a mem range builder from row groups.
     pub(crate) fn new(range: MemtableRange, stats: MemtableStats) -> Self {
-        Self { range, stats }
+        Self {
+            range,
+            stats,
+            container_time_range: None,
+        }
+    }
+
+    /// Sets the inclusive time range bounding every row the range can yield.
+    #[must_use]
+    pub(crate) fn with_container_time_range(mut self, time_range: (Timestamp, Timestamp)) -> Self {
+        self.container_time_range = Some(time_range);
+        self
+    }
+
+    /// Returns the inclusive time range bounding every row the range can
+    /// yield, or `None` if it is unknown.
+    pub(crate) fn container_time_range(&self) -> Option<(Timestamp, Timestamp)> {
+        self.container_time_range
     }
 
     /// Builds mem ranges to read in the memtable.

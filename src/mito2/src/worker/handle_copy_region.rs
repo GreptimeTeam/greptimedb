@@ -166,7 +166,8 @@ impl<S> RegionWorkerLoop<S> {
                                 region_edit,
                                 false,
                                 tx,
-                            ),
+                            )
+                            .for_copy_region(),
                         )))
                         .await
                         .is_err()
@@ -217,7 +218,10 @@ impl<S> RegionWorkerLoop<S> {
         });
     }
 
-    pub(crate) fn handle_copy_region_from_finished(&mut self, request: CopyRegionFromFinished) {
+    pub(crate) async fn handle_copy_region_from_finished(
+        &mut self,
+        request: CopyRegionFromFinished,
+    ) {
         let region_id = request.region_id;
         let sender = request.sender;
         let region = match self.regions.writable_region(region_id) {
@@ -235,9 +239,7 @@ impl<S> RegionWorkerLoop<S> {
             .map(|file_meta| file_meta.file_id)
             .collect();
 
-        region
-            .version_control
-            .apply_edit(Some(request.edit), &[], region.file_purger.clone());
+        region.apply_published_edit(request.edit, &[]).await;
 
         let _ = sender.send(Ok(MitoCopyRegionFromResponse { copied_file_ids }));
     }
@@ -316,37 +318,8 @@ impl<S> RegionWorkerLoop<S> {
                 new_file_metas.push(copied);
             }
         }
-        let target_samples: std::collections::HashMap<_, _> = target_region_manifest
-            .files
-            .values()
-            .map(|meta| meta.as_ref())
-            .chain(new_file_metas.iter())
-            .filter_map(|target| {
-                let source = source_region_manifest.files.get(&target.file_id)?;
-                Some((source.file_id(), target.file_id()))
-            })
-            .collect();
-        let mut new_series_indexes = Vec::new();
-        for (id, index) in &source_region_manifest.series_indexes {
-            if target_region_manifest.series_indexes.contains_key(id) {
-                continue;
-            }
-            let (mut copied, objects) = prepare_narthex_copy(region, index).await?;
-            if let file::FileFormat::NarthexSeriesIndex(narthex) = &mut copied.format {
-                for source in &mut narthex.sources {
-                    // A retained index may refer to samples absent from this copy.
-                    if let Some(target) = target_samples.get(source) {
-                        *source = *target;
-                    }
-                }
-            }
-            // This index has its own physical target objects, even when some
-            // samples remain shared references to a different owner.
-            copied.level = 0;
-            new_series_indexes.push(copied);
-            file_descriptors.extend(objects);
-        }
-        if new_file_metas.is_empty() && new_series_indexes.is_empty() {
+        // Native series coverage belongs to the source region's sequence domain.
+        if new_file_metas.is_empty() {
             return Ok((None, source_file_ids));
         }
 
@@ -362,8 +335,6 @@ impl<S> RegionWorkerLoop<S> {
             )
             .await?;
         let edit = RegionEdit {
-            series_indexes_to_add: new_series_indexes,
-            series_indexes_to_remove: Vec::new(),
             files_to_add: new_file_metas,
             files_to_remove: vec![],
             timestamp_ms: Some(chrono::Utc::now().timestamp_millis()),
@@ -411,6 +382,9 @@ fn remap_copied_file_meta(file_meta: &FileMeta, target_region_id: RegionId) -> F
     // "proven disjoint".
     new_file_meta.preserve_row_sequence = false;
     new_file_meta.sequence = None;
+    // The copy is a new creator object: the numbers in it were allocated by the source
+    // region, so the target states no proof of its own.
+    new_file_meta.row_sequence_provenance = None;
     new_file_meta
 }
 
@@ -447,6 +421,25 @@ async fn prepare_narthex_copy(
     let source_objects = source
         .narthex_objects(&layer.build_region_dir(source.region_id))
         .ok_or_else(|| invalid("expected Narthex copy source"))?;
+    let target_region_dir = layer.build_region_dir(region.region_id);
+    let mut copied = remap_copied_file_meta(source, region.region_id);
+    if matches!(&source.format, FileFormat::NarthexSamples(_)) {
+        // The tail belongs to the immutable file ID, so the entire part can be copied.
+        let targets = copied
+            .narthex_objects(&target_region_dir)
+            .ok_or_else(|| invalid("missing Narthex copy target inventory"))?;
+        let descriptors = source_objects
+            .into_iter()
+            .zip(targets)
+            .map(|(object, target)| FileDescriptor::NarthexObject {
+                source: object.path,
+                target: target.path,
+                size: target.file_size,
+                manifest: None,
+            })
+            .collect();
+        return Ok((copied, descriptors));
+    }
     let (source_manifest, parts) = source_objects
         .split_last()
         .expect("Narthex inventory includes manifest");
@@ -467,13 +460,10 @@ async fn prepare_narthex_copy(
     let bytes = bytes::Bytes::from(
         serde_json::to_vec(&manifest).map_err(|error| invalid(error.to_string()))?,
     );
-    let target_region_dir = layer.build_region_dir(region.region_id);
-    let mut copied = remap_copied_file_meta(source, region.region_id);
     let manifest_size = bytes.len() as u64;
     match &mut copied.format {
-        FileFormat::NarthexSamples(meta) => meta.manifest_size = manifest_size,
         FileFormat::NarthexSeriesIndex(meta) => meta.manifest_size = manifest_size,
-        FileFormat::Parquet => return Err(invalid("expected Narthex copy source")),
+        _ => return Err(invalid("expected Narthex series index copy source")),
     }
     let targets = copied
         .narthex_objects(&target_region_dir)

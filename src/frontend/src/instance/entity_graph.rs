@@ -24,7 +24,7 @@
 //! breaking the `catalog -> query` cycle.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, Weak};
+use std::sync::Weak;
 
 use async_trait::async_trait;
 use auth::{
@@ -42,7 +42,6 @@ use common_catalog::consts::{
 use common_error::ext::{BoxedError, ErrorExt};
 use common_error::status_code::StatusCode;
 use common_function::scalars::json::json_get::JsonGetWithType;
-use common_function::scalars::udf::create_udf;
 use common_query::OutputData;
 use common_query::prelude::OTLP_AGGREGATION_TEMPORALITY_LABEL;
 use common_recordbatch::SendableRecordBatchStream;
@@ -123,6 +122,7 @@ impl EntityGraphProviderImpl {
                 ctx.current_user(),
                 PermissionReq::Action(SEMANTIC_GRAPH_QUERY),
                 targets,
+                Some(&ctx.current_schema()),
             ) {
             Ok(_) => Ok(true),
             Err(err) if err.status_code() == StatusCode::PermissionDenied => Ok(false),
@@ -574,7 +574,7 @@ impl EntityGraphProviderImpl {
             .map_err(BoxedError::new)?;
         let virtual_candidates = &conventions.virtual_dst_candidates;
         columns.extend(virtual_candidates.iter().map(|candidate| &candidate.column));
-        let get = create_udf(Arc::new(JsonGetWithType::default()));
+        let get = JsonGetWithType::udf();
         for column in columns {
             if let Some((root, key)) = trace_v2_attribute(&info.meta.schema, data_model, column) {
                 let path = format!("$.{}", serde_json::Value::String(key.to_string()));
@@ -815,6 +815,7 @@ mod tests {
             _: auth::UserInfoRef,
             _: PermissionReq,
             targets: PermissionTableTargets,
+            _: Option<&str>,
         ) -> auth::error::Result<auth::PermissionResp> {
             let PermissionTableTargets::Resolved(targets) = targets else {
                 panic!("entity graph must resolve its sources");

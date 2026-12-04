@@ -1,0 +1,121 @@
+# Frontend rollup cache: warm historical range against an uncached base.
+#
+# - A chunk is at least 20 query steps and its bounds are canonical multiples, so
+#   this 6h range at a 5m step plans three 100-minute chunks: 60 of its 73 points
+#   are cacheable and 13 are read directly (02:00-02:55 plus 08:00).
+# - The tail is measured from the wall clock and this data is from 2024, so
+#   `tail = "0s"` puts every point on the cacheable side.
+# - The cache is candidate-only: the base renders no `[promql_rollup_cache]` table
+#   at all and runs the frontend default (disabled), so this compares an uncached
+#   base against a cached candidate.
+# - `min_candidate_latency_speedup_pct` on the two cached shapes is what catches a
+#   cache that silently did not take effect: such a candidate measures base-equal
+#   latency and fails instead of passing quietly.
+
+[case]
+name = "prom_rollup_cache_warm_range"
+description = "Frontend rollup cache serving warm historical PromQL ranges against an uncached base"
+
+[scenario]
+kind = "prom_remote_write_then_query"
+
+[scenario.remote_write]
+database = "public"
+metric = "prom_rollup_cache_warm_range"
+physical_table = "greptime_physical_table"
+series_count = 2048
+samples_per_series = 720
+sample_chunk_size = 240
+flush_every_sample_chunks = 1
+start_unix_millis = 1_704_067_200_000 # 2024-01-01T00:00:00Z
+step_millis = 60_000
+chunk_series_count = 256
+timeout_seconds = 600
+visibility_timeout_seconds = 300
+
+# `linear` is a per-series monotonic counter, so `rate(...)` folds a realistic
+# increasing signal.
+[scenario.remote_write.value]
+pattern = "linear"
+base = 0.0
+step = 0.125
+
+[scenario.remote_write.prom_store]
+pending_rows_flush_interval = "1s"
+max_batch_rows = 100000
+
+# Candidate only: the base renders no `[promql_rollup_cache]` table at all, so it
+# runs the frontend default (disabled). Unset bounds are not rendered either, so
+# `chunk` stays the frontend default of 5m (100 minutes at this step, after
+# planning) and `max_bytes` is stated because a measurement wants a budget it
+# chose. `tail = "0s"` keeps the 2024 data inside the cacheable range, and
+# `ttl = "1h"` outlives the run, so a chunk the first warmup repetition filled is
+# still served by the measured ones.
+[scenario.remote_write.prom_store.candidate_promql_rollup_cache]
+max_bytes = "256MB"
+tail = "0s"
+ttl = "1h"
+
+# Control: a bare top-level selector bypasses the cache
+# (`windowed_expr_is_bare_selector`), because serving 2048 series x 73 points from
+# a cached payload measured slower than scanning them. Both targets run the same
+# path, so it guards against a cache that slowed the selector down.
+[[scenario.queries]]
+name = "prom_range_selector_6h_5m_bypass_control"
+kind = "prom_http"
+query = "prom_rollup_cache_warm_range{host=~\"host.*\"}"
+start = "1704074400" # 2024-01-01T02:00:00Z
+end = "1704096000" # 2024-01-01T08:00:00Z
+step = "5m"
+warmup = 3
+iterations = 7
+
+[scenario.queries.thresholds]
+max_candidate_latency_regression_pct = 25
+
+# `rate(...)` folds 5m of input per output point, so the uncached base reads far
+# more rows than it returns while the cached candidate returns the same payload.
+# The Prometheus JSON response and the merged rows are the floor either way.
+# Measured 18.5% once, so the gate sits at 10%: well under that measurement, but
+# still out of reach for a candidate whose cache did not take effect.
+[[scenario.queries]]
+name = "prom_range_rate_5m_6h_5m"
+kind = "prom_http"
+query = "rate(prom_rollup_cache_warm_range{host=~\"host.*\"}[5m])"
+start = "1704074400"
+end = "1704096000"
+step = "5m"
+warmup = 3
+iterations = 7
+
+[scenario.queries.thresholds]
+min_candidate_latency_speedup_pct = 10
+
+# `sum` is the one admitted aggregate; grouping by `host` folds 2048 series into
+# 1024 groups, so the base keeps its full input read while the cached candidate
+# returns the folded payload. Measured 58% once, so the gate stays at 25%.
+[[scenario.queries]]
+name = "prom_range_sum_rate_by_host_6h_5m"
+kind = "prom_http"
+query = "sum by (host) (rate(prom_rollup_cache_warm_range{host=~\"host.*\"}[5m]))"
+start = "1704074400"
+end = "1704096000"
+step = "5m"
+warmup = 3
+iterations = 7
+
+[scenario.queries.thresholds]
+min_candidate_latency_speedup_pct = 25
+
+# Control: `TQL` never consults the rollup cache, so both targets run the same
+# storage path, where an ordinary scan regression shows up. The gate is 50% rather
+# than 25% only because that path is noisy on a shared runner.
+[[scenario.queries]]
+name = "tql_rate_5m_1h_uncached_control"
+kind = "tql"
+query = "TQL ANALYZE VERBOSE (1704074400, 1704078000, '1m') rate(prom_rollup_cache_warm_range{host=~'host.*'}[5m])"
+warmup = 1
+iterations = 5
+
+[scenario.queries.thresholds]
+max_candidate_latency_regression_pct = 50

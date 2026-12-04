@@ -27,8 +27,8 @@ use store_api::{MAX_VERSION, MIN_VERSION, ManifestVersion};
 use crate::cache::manifest_cache::ManifestCache;
 use crate::config::MitoConfig;
 use crate::error::{
-    EndStagingPendingSnafu, InstallManifestToSnafu, NoCheckpointSnafu, NoManifestsSnafu,
-    RegionStoppedSnafu, Result,
+    EndStagingPendingSnafu, InstallManifestToSnafu, ManifestCheckpointAdvancedSnafu,
+    NoCheckpointSnafu, NoManifestsSnafu, RegionStoppedSnafu, Result,
 };
 use crate::manifest::action::{
     RegionChange, RegionCheckpoint, RegionEdit, RegionManifest, RegionManifestBuilder,
@@ -333,6 +333,7 @@ impl RegionManifestManager {
         // calculate the manifest size from the latest checkpoint
         let mut version = MIN_VERSION;
         let checkpoint = Self::last_checkpoint(&mut store).await?;
+        let has_checkpoint = checkpoint.is_some();
         let last_checkpoint_version = checkpoint
             .as_ref()
             .map(|checkpoint| checkpoint.last_version)
@@ -362,7 +363,46 @@ impl RegionManifestManager {
         );
 
         // apply actions from storage
-        let manifests = store.fetch_manifests(version, MAX_VERSION).await?;
+        let deltas = store.delta_storage();
+        let entries = if store.is_conditional_publication() {
+            let entries = store.scan_conditional(version, !has_checkpoint).await?;
+            let has_gap = (replay_start_version..)
+                .zip(&entries)
+                .any(|(expected, (found, _))| *found != expected);
+            if has_gap
+                && let Some((checkpoint_version, _)) =
+                    store.find_checkpoint(version, true, false).await?
+            {
+                return ManifestCheckpointAdvancedSnafu {
+                    checkpoint_version,
+                    replay_start_version,
+                    manifest_dir: &options.manifest_dir,
+                }
+                .fail();
+            }
+            entries
+        } else {
+            deltas.scan(version, MAX_VERSION).await?
+        };
+        let manifests = deltas.fetch_manifests_from_entries(&entries).await?;
+        // A fenced writer can recreate a listed delta before its payload is read.
+        if store.is_conditional_publication()
+            && let Some((checkpoint_version, _)) = store
+                .find_checkpoint(version, true, !has_checkpoint && manifests.is_empty())
+                .await?
+        {
+            drop(manifests);
+            if let Some(cache) = &options.manifest_cache {
+                let keys: Vec<_> = entries.iter().map(|(_, e)| e.path().to_owned()).collect();
+                cache.remove_batch(&keys).await;
+            }
+            return ManifestCheckpointAdvancedSnafu {
+                checkpoint_version,
+                replay_start_version,
+                manifest_dir: &options.manifest_dir,
+            }
+            .fail();
+        }
         let replayed_deltas = manifests.len();
 
         for (manifest_version, raw_action_list) in manifests {
@@ -861,6 +901,9 @@ impl RegionManifestManager {
     pub fn clear_deleted_files(&mut self, deleted_files: Vec<RemovedFile>) {
         let mut manifest = (*self.manifest()).clone();
         manifest.removed_files.clear_deleted_files(deleted_files);
+        manifest
+            .removed_files
+            .update_file_removed_cnt_to_stats(&self.stats);
         self.set_manifest(Arc::new(manifest));
     }
 

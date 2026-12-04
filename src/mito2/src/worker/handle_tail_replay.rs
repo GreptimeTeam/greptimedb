@@ -34,13 +34,14 @@ use crate::request::{BackgroundNotify, BuildIndexRequest, OptionOutputTx, Worker
 use crate::schedule::CancellableTaskState;
 use crate::sst::index::IndexBuildType;
 use crate::tail_replay::{
-    TailReplayTask, notify_worker, release_wal_after_tails_edit, should_replay_tails,
+    TailReplayTask, notify_worker, release_wal_to_replay_start, should_replay_tails,
 };
 use crate::worker::RegionWorkerLoop;
 use crate::worker::handle_reload::notify_if_fenced;
 
 impl<S: LogStore> RegionWorkerLoop<S> {
-    /// Starts replaying the pending tails of the region, unless a replay of it still runs.
+    /// Starts replaying the pending tails of the region, unless a replay of the region, of this or
+    /// an earlier instance, has not reported its end.
     pub(crate) fn maybe_replay_tails(&mut self, region_id: RegionId) {
         let Some(region) = self.regions.get_region(region_id) else {
             return;
@@ -50,6 +51,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         }
         info!("Replaying the pending WAL tails of region {region_id}");
         let state = CancellableTaskState::new();
+        self.tail_replays
+            .insert(region_id, (region.clone(), state.clone()));
         let task = TailReplayTask {
             sst_writer: self.tail_replay_limits.new_sst_writer(
                 &region,
@@ -62,15 +65,14 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             listener: self.listener.clone(),
             request_sender: self.sender.clone(),
             limits: self.tail_replay_limits.clone(),
-            state: state.clone(),
+            state,
         };
-        self.tail_replays.insert(region_id, state);
         common_runtime::spawn_global(task.run());
     }
 
     /// Cancels the tail replay of the region. The replay still reports its end.
     pub(crate) fn cancel_tail_replay(&self, region_id: RegionId) {
-        if let Some(state) = self.tail_replays.get(&region_id) {
+        if let Some((_, state)) = self.tail_replays.get(&region_id) {
             let _ = state.request_cancel();
         }
     }
@@ -159,7 +161,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                         sender,
                     };
                     notify_worker(&request_sender, region_id, notify).await;
-                    release_wal_after_tails_edit(&region, &wal, local_node_id).await;
+                    release_wal_to_replay_start(&region, &wal, local_node_id).await;
                     listener.on_discarded_tails_wal_released(region_id);
                 }
                 Ok(TailPublication::Busy) => {
@@ -238,9 +240,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             region.version_control.set_entry_id(flushed_entry_id);
         }
         let file_metas = edit.files_to_add.clone();
-        region
-            .version_control
-            .apply_edit(Some(edit), &[], region.file_purger.clone());
+        region.apply_published_edit(edit, &[]).await;
         if self.config.index.build_mode == IndexBuildMode::Async && !file_metas.is_empty() {
             self.handle_rebuild_index(
                 BuildIndexRequest {
@@ -273,12 +273,14 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     }
 }
 
-/// Asks the worker to replay the pending tails of a region that became writable, if it has
-/// any, without waiting.
+/// Tells the worker that a region became writable, so it replays the pending tails and runs the
+/// work due once the region is a writable leader with its Leader lease, without waiting.
 pub(crate) fn notify_writable(sender: &Sender<WorkerRequestWithTime>, region: &MitoRegionRef) {
-    if !region.version().has_pending_tails() {
-        return;
-    }
+    #[cfg(test)]
+    region
+        .manifest_ctx
+        .writable_notifications
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let sender = sender.clone();
     let region_id = region.region_id;
     common_runtime::spawn_global(async move {

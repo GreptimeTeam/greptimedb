@@ -48,11 +48,19 @@ DEFAULT_CASES = [
 
 HEAVY_CASES = [
     "tests/perf/query_cases/prom_remote_write_7913/case.toml",
+    # The rollup cache case compares a candidate-only frontend feature against
+    # an uncached base, so it is a feature measurement rather than a routine
+    # scan-path gate: run it on demand, not on every PR.
+    "tests/perf/query_cases/prom_rollup_cache_warm_range/case.toml",
     # High-cardinality direct-SST cases exceed the default query-regression
     # runner's resources (the self-hosted runner is repeatedly lost during the
     # run). Keep them in the heavy set so they only run on demand.
     "tests/perf/query_cases/promql_constant_tag_concat_ms_10k/case.toml",
     "tests/perf/query_cases/promql_constant_tag_concat_ms_100k/case.toml",
+    # 100,000 short series x 8 samples across 8 SSTs: the per-series setup
+    # dominates, and the fixture is as large as the high-cardinality cases
+    # above, so it stays on demand.
+    "tests/perf/query_cases/many_short_series/case.toml",
 ]
 
 CASE_GROUPS = {
@@ -445,6 +453,7 @@ def run_remote_case(
         render = [
             str(runner), "render-remote-config", "--case", str(case_path),
             "--fixture-generator", str(fixture_generator),
+            "--target", target.name,
             "--output", str(target.frontend_config),
         ]
         render_status = subprocess.run(render, check=False).returncode

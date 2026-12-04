@@ -45,6 +45,7 @@ use crate::error::{
 use crate::metrics::{COMPACTION_STAGE_ELAPSED, FLUSH_ELAPSED, TAIL_REPLAY_ELAPSED};
 use crate::read::FlatSource;
 use crate::region::options::IndexOptions;
+use crate::series_index::samples::bulk::NarthexBulkPart;
 use crate::sst::file::{FileHandle, RegionFileId, RegionIndexId};
 use crate::sst::index::build::IndexBuildInputs;
 use crate::sst::index::intermediate::IntermediateManager;
@@ -402,6 +403,7 @@ impl AccessLayer {
             provider.can_merge_inputs &= write_opts.max_file_size.is_none();
         }
         let context = context.unwrap_or_default();
+        let override_sequence = request.sequence_override();
         if request.sst_write_format == FormatType::Narthex {
             if context.limits.is_some() {
                 return crate::error::UnsupportedOperationSnafu {
@@ -412,6 +414,7 @@ impl AccessLayer {
             return crate::sst::narthex::write_samples(
                 self,
                 request,
+                override_sequence,
                 context.guard,
                 context.cancellation,
             )
@@ -424,12 +427,6 @@ impl AccessLayer {
         let region_id = request.metadata.region_id;
         let region_metadata = request.metadata.clone();
         let cache_manager = request.cache_manager.clone();
-        let override_sequence = if request.preserve_row_sequence {
-            None
-        } else {
-            request.max_sequence
-        };
-
         let sst_info = if let Some(write_cache) = cache_manager.write_cache()
             && limits.is_none()
         {
@@ -583,6 +580,27 @@ impl AccessLayer {
         Ok(sst_info)
     }
 
+    /// Uploads the complete sample parts before making their codec manifest available.
+    pub(crate) async fn put_narthex_part(
+        &self,
+        region: RegionId,
+        artifact: &NarthexBulkPart,
+        cache_manager: &CacheManagerRef,
+    ) -> Result<()> {
+        let prefix = crate::sst::location::narthex_file_dir(
+            &self.build_region_dir(region),
+            artifact.file_id(),
+        );
+        artifact
+            .upload(
+                &self.object_store,
+                &prefix,
+                region,
+                cache_manager.write_cache().map(Arc::as_ref),
+            )
+            .await
+    }
+
     /// Puts encoded SST bytes to the write cache (if enabled) and uploads it to the object store.
     ///
     /// Builds the SST's indexes from `data` into `sst_info.index_metadata` when
@@ -717,6 +735,7 @@ pub struct SstWriteRequest {
     pub source: FlatSource,
     pub cache_manager: CacheManagerRef,
     /// Optional uniform row sequence for writes that do not preserve sequences.
+    /// The caller must supply a safe upper bound for the merged input source.
     /// Compaction and LastNonNull flushes pass `None` to retain input sequences.
     pub max_sequence: Option<SequenceNumber>,
     pub sst_write_format: FormatType,
@@ -729,6 +748,27 @@ pub struct SstWriteRequest {
     pub inverted_index_config: InvertedIndexConfig,
     pub fulltext_index_config: FulltextIndexConfig,
     pub bloom_filter_index_config: BloomFilterConfig,
+}
+
+impl SstWriteRequest {
+    /// Returns the requested uniform sequence when row sequences may be replaced.
+    pub(crate) fn sequence_override(&self) -> Option<SequenceNumber> {
+        if self.preserve_row_sequence {
+            None
+        } else {
+            self.max_sequence
+        }
+    }
+
+    /// Whether this write keeps the source rows' own `__sequence` values.
+    ///
+    /// A Narthex write bypasses the Parquet writer, and [`Self::sequence_override`]
+    /// replaces the source numbers, so neither keeps them. This states only what the
+    /// encoder does to the column; a caller that states `RowSequenceProvenance::Original`
+    /// must also prove the source numbers themselves.
+    pub(crate) fn keeps_source_row_sequences(&self) -> bool {
+        self.sst_write_format != FormatType::Narthex && self.sequence_override().is_none()
+    }
 }
 
 /// Index inputs for SST bytes that were encoded outside [ParquetWriter].
@@ -840,6 +880,11 @@ pub(crate) async fn new_fs_cache_store(root: &str) -> Result<ObjectStore> {
     // Preserve native filesystem prefixes such as Windows UNC shares.
     let atomic_write_dir = Path::new(root).join(ATOMIC_WRITE_DIR);
     clean_dir(&atomic_write_dir.to_string_lossy()).await?;
+
+    // A process can exit after the Narthex codec closes a part but before its upload.
+    let narthex_stage =
+        Path::new(root).join(crate::cache::write_cache::WriteCache::narthex_stage(""));
+    clean_dir(&narthex_stage.to_string_lossy()).await?;
 
     // Compatible code. Remove this after a major release.
     let old_atomic_temp_dir = join_dir(root, OLD_ATOMIC_WRITE_DIR);

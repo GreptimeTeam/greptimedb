@@ -46,7 +46,6 @@
 
 use std::any::Any;
 use std::cmp::Ordering;
-use std::collections::VecDeque;
 use std::fmt::{self, Formatter};
 use std::hash::{Hash, Hasher};
 use std::pin::Pin;
@@ -86,7 +85,9 @@ use datafusion::physical_plan::{
     Partitioning, PlanProperties, RecordBatchStream, SendableRecordBatchStream,
 };
 use datatypes::data_type::DataType as _;
+use datatypes::schema::ColumnSchema;
 use datatypes::series::SeriesOrdering;
+use datatypes::series::aggregate_state::{AggregateStateSchema as FrameStateSchema, StateSeries};
 use datatypes::series::frame::{
     FrameContent, FrameLabelMode, SeriesFrameDeclaration, aggregate_state_frame_schema,
 };
@@ -95,7 +96,7 @@ use datatypes::series::raw::RawSeriesChunk;
 use datatypes::series::samples::{DenseSamplesRef, FieldSpec, SampleRef, Samples, SeriesSchema};
 use datatypes::series::time::{EvalGrid, GridSpec};
 use futures::stream::SelectAll;
-use futures::{Stream, StreamExt};
+use futures::{Stream, StreamExt, TryStreamExt};
 use store_api::region_engine::RawLabelSource;
 use table::table::scan::SeriesScanExec;
 
@@ -108,15 +109,18 @@ use crate::extension_plan::series_repartition::SeriesRepartitionExec;
 use crate::extension_plan::{RawSeriesSourceExec, SeriesRouting};
 use crate::grid_series::METADATA_LABELS;
 use crate::histogram_eval::HISTOGRAM_ROUTING_EXCLUDED_LABELS;
-use crate::native::execute::{InputId, NativeExecutionState, NativeExecutor};
+use crate::native::execute::{InputId, NativeExecutionState, NativeExecutor, SourceFacts};
 use crate::native::metrics::NodeMetricsSnapshot;
 use crate::native::plan::{
     AggregateStage, AggregateStateSchema, BoundInput, BoundMap, Grouping, InstantValue, MapOp,
     NativeExpr, NativeNode, NativeTree, NativeType, reads_across_series,
 };
 use crate::native::state::{StateChunk, state_row_from_frame_row};
+use crate::raw_time::RawTimeUnit;
 use crate::source::materialize_raw_labels;
-use crate::vector_match::{BinaryMatching, BinaryOp, DuplicateEvidence, MatchingLabels};
+use crate::vector_match::{
+    BinaryMatching, BinaryOp, DuplicateCandidate, DuplicateEvidence, MatchingLabels,
+};
 
 #[cfg(test)]
 mod tests;
@@ -124,7 +128,7 @@ mod tests;
 /// The label a metric name is stored under, which is not a tag column of the input.
 const METRIC_NAME: &str = "__name__";
 
-/// How many input steps one poll of [`FusedSeriesStream`] runs before it wakes itself.
+/// How many input steps one poll of a [`FusedExecution`] runs before it wakes itself.
 ///
 /// A step polls the input once and hands what it settled to the executor. Settling is not
 /// guaranteed: raw samples before the first evaluation point settle nothing, so an input of many
@@ -268,26 +272,31 @@ fn state_frame_output_schema(tree: &NativeTree) -> DataFusionResult<SchemaRef> {
             "FusedSeries Partial root does not produce aggregate state".into(),
         ));
     };
-    let schema = Arc::new(SeriesSchema {
-        fields: state.accumulators.clone(),
-        eval_grid: Some(Arc::clone(&state.grid)),
-    });
-    let state_schema = datatypes::series::aggregate_state::AggregateStateSchema::try_new(
-        state.kind,
-        state.components.to_vec(),
+    aggregate_state_frame_schema(
+        frame_state_schema(state)?.as_ref(),
+        &state_series_schema(state),
+        FrameLabelMode::Explicit,
     )
     .map_err(|error| {
         DataFusionError::Plan(format!(
             "FusedSeries cannot declare state frame schema: {error}"
         ))
-    })?;
-    aggregate_state_frame_schema(&state_schema, &schema, FrameLabelMode::Explicit).map_err(
-        |error| {
-            DataFusionError::Plan(format!(
-                "FusedSeries cannot declare state frame schema: {error}"
-            ))
-        },
-    )
+    })
+}
+
+/// The series layout aggregate state is indexed by: one accumulator column per field, on its grid.
+fn state_series_schema(state: &AggregateStateSchema) -> SeriesSchema {
+    SeriesSchema {
+        fields: state.accumulators.clone(),
+        eval_grid: Some(Arc::clone(&state.grid)),
+    }
+}
+
+/// The state layout a frame declares for a tree's aggregate-state binding.
+fn frame_state_schema(state: &AggregateStateSchema) -> DataFusionResult<Arc<FrameStateSchema>> {
+    FrameStateSchema::try_new(state.kind, state.components.to_vec())
+        .map(Arc::new)
+        .map_err(|error| DataFusionError::Plan(error.to_string()))
 }
 
 fn output_frame_schema(
@@ -352,29 +361,12 @@ pub struct FusedSeries {
     canonical_producer: bool,
 }
 
-fn canonical_evaluated_local_prefix(node: &NativeNode) -> bool {
-    match &node.expr {
-        NativeExpr::Input(input) => input
-            .output
-            .samples()
-            .is_some_and(|schema| schema.eval_grid.is_some()),
-        NativeExpr::Merge { input } => canonical_evaluated_local_prefix(input),
-        NativeExpr::Map { input, .. } | NativeExpr::Timestamp { input } => {
-            canonical_evaluated_local_prefix(input)
-        }
-        NativeExpr::ParameterizedMap {
-            input, parameters, ..
-        } => {
-            canonical_evaluated_local_prefix(input)
-                && parameters.iter().all(canonical_evaluated_local_prefix)
-        }
-        _ => false,
-    }
-}
-
-/// Experimental FusedSeries envelope version. The format is not persisted; any incompatible
-/// layout change may reset this rather than reserving numbers for unreleased revisions.
-const FUSED_SERIES_ENVELOPE_VERSION: u32 = 1;
+/// FusedSeries envelope version. The format is not persisted, but a frontend and a datanode on
+/// different builds exchange it during a rolling upgrade.
+///
+/// Version 2 appends the time unit of every input leaf after the version 1 payload; a version 1
+/// payload reads every leaf in milliseconds.
+const FUSED_SERIES_ENVELOPE_VERSION: u32 = 2;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct FusedSeriesPayload {
@@ -401,7 +393,8 @@ impl FusedSeries {
     /// another machine is a separate decision, made by the planner and the transport, not here.
     ///
     /// The envelope is [`FUSED_SERIES_ENVELOPE_VERSION`], the payload's length in bytes, then the
-    /// postcard payload itself.
+    /// postcard payload itself, followed by the input leaves' time units in
+    /// [`NativeNode::inputs`] order.
     pub fn serialize(&self) -> DataFusionResult<Vec<u8>> {
         let payload = FusedSeriesPayload {
             tree: self.tree.clone(),
@@ -414,7 +407,14 @@ impl FusedSeries {
             output_schema: self.output_schema.as_arrow().clone(),
             canonical_producer: self.canonical_producer,
         };
-        let encoded = postcard::to_stdvec(&payload).map_err(|e| {
+        let time_units = self
+            .tree
+            .root()
+            .inputs()
+            .iter()
+            .map(|input| input.time_unit)
+            .collect::<Vec<_>>();
+        let encoded = postcard::to_stdvec(&(payload, time_units)).map_err(|e| {
             DataFusionError::Plan(format!("cannot serialize FusedSeries payload: {e}"))
         })?;
         let len = u32::try_from(encoded.len())
@@ -435,7 +435,7 @@ impl FusedSeries {
             ));
         }
         let version = u32::from_le_bytes(bytes[..4].try_into().unwrap());
-        if version != FUSED_SERIES_ENVELOPE_VERSION {
+        if version != 1 && version != FUSED_SERIES_ENVELOPE_VERSION {
             return Err(DataFusionError::Plan(format!(
                 "unsupported FusedSeries envelope version {version}"
             )));
@@ -451,10 +451,18 @@ impl FusedSeries {
                 "trailing bytes in FusedSeries payload".into()
             }));
         }
-        let (payload, remainder) = postcard::take_from_bytes::<FusedSeriesPayload>(&bytes[8..])
-            .map_err(|e| {
-                DataFusionError::Plan(format!("cannot deserialize FusedSeries payload: {e}"))
-            })?;
+        let decode_error =
+            |e| DataFusionError::Plan(format!("cannot deserialize FusedSeries payload: {e}"));
+        let ((payload, time_units), remainder) = if version == 1 {
+            let (payload, remainder) = postcard::take_from_bytes::<FusedSeriesPayload>(&bytes[8..])
+                .map_err(decode_error)?;
+            ((payload, None), remainder)
+        } else {
+            let ((payload, units), remainder) =
+                postcard::take_from_bytes::<(FusedSeriesPayload, Vec<RawTimeUnit>)>(&bytes[8..])
+                    .map_err(decode_error)?;
+            ((payload, Some(units)), remainder)
+        };
         if !remainder.is_empty() {
             return Err(DataFusionError::Plan(
                 "trailing bytes in FusedSeries payload".into(),
@@ -471,6 +479,19 @@ impl FusedSeries {
             output_schema,
             canonical_producer: _,
         } = payload;
+        let tree = match time_units {
+            None => tree,
+            Some(units) => {
+                let leaves = tree.root().inputs().len();
+                if units.len() != leaves {
+                    return Err(DataFusionError::Plan(format!(
+                        "FusedSeries payload carries {} input time units for {leaves} inputs",
+                        units.len()
+                    )));
+                }
+                NativeTree::try_new(tree.root().with_leaf_time_units(&mut units.into_iter()))?
+            }
+        };
         let grid = Arc::new(
             EvalGrid::try_deferred(grid)
                 .map_err(|e| DataFusionError::Plan(format!("invalid FusedSeries grid: {e}")))?,
@@ -498,9 +519,13 @@ impl FusedSeries {
         let mut node =
             Self::try_new_with_format(promql, tree, binding, children, output_schema, format)?;
         if canonical_producer {
-            if !matches!(node.tree.root().expr, NativeExpr::Merge { .. }) {
+            if !matches!(node.tree.root().expr, NativeExpr::Merge { .. })
+                || format != FusedOutputFormat::SeriesFrame
+            {
                 return Err(DataFusionError::Plan(
-                    "a canonical merge producer requires a merge at the tree's root".into(),
+                    "a canonical merge producer requires a merge at the tree's root and a \
+                     series frame output"
+                        .into(),
                 ));
             }
             node.canonical_producer = true;
@@ -508,9 +533,8 @@ impl FusedSeries {
         // Placement is not part of the encoding: the envelope keeps the bytes it has always had, and
         // a node read back from one is placed by its shape, which keeps a producer above the regions.
         if format == FusedOutputFormat::PlainRows {
-            let schema = Arc::new(node.output_schema.as_arrow().clone());
-            validate_plain_output_schema(
-                &schema,
+            classify_plain_output(
+                node.output_schema.inner(),
                 &node.tree,
                 &node.output_tags()?,
                 &node.binding.time_index,
@@ -589,9 +613,8 @@ impl FusedSeries {
             Err(DataFusionError::NotImplemented(_)) => return Ok(None),
             Err(error) => return Err(error),
         };
-        Ok(split
-            .into_trees()?
-            .map(|trees| (trees.partial, trees.final_tree)))
+        let trees = split.into_trees()?;
+        Ok(Some((trees.partial, trees.final_tree)))
     }
 
     /// The evaluated series-frame schema declared by a native tree's root.
@@ -684,13 +707,6 @@ impl FusedSeries {
         })
     }
 
-    /// Whether a canonical producer's input prefix is safe to run at its local execution width.
-    pub fn canonical_producer_prefix_is_local(&self) -> bool {
-        matches!(&self.tree.root().expr, NativeExpr::Merge { input }
-            if matches!(input_locality(input), InputLocality::PartitionLocal)
-                || canonical_evaluated_local_prefix(input))
-    }
-
     /// Whether this node is the partition-local producer of a canonical boundary.
     pub fn is_canonical_producer(&self) -> bool {
         self.canonical_producer
@@ -778,7 +794,7 @@ impl FusedSeries {
             SeriesFrameDeclaration::parse(input.schema().as_ref())
                 .is_ok_and(|declaration| declaration.content() == FrameContent::Evaluated)
         });
-        let locality = self.execution_locality();
+        let locality = execution_locality(self.tree.root(), self.canonical_producer);
         let state_group = state_routing(self.tree.root());
         let normalize = matches!(locality, InputLocality::SinglePartition);
 
@@ -860,86 +876,7 @@ impl FusedSeries {
                     } else {
                         input
                     };
-                    let routed = Arc::new(SeriesRepartitionExec::try_new_with_routing(
-                        input,
-                        required,
-                        policy.clone(),
-                    )?) as Arc<dyn ExecutionPlan>;
-                    let ordering = series_frame_ordering(routed.schema().as_ref())?;
-                    return Ok((routed, RawLabelSource::Explicit, ordering));
-                }
-                if declaration.content() != FrameContent::Evaluated {
-                    let count = input.properties().partitioning.partition_count();
-                    if count == 0 {
-                        return Err(DataFusionError::Plan(format!(
-                            "FusedSeries input {index} has no partitions"
-                        )));
-                    }
-                    // Region streams may each close the same storage key. Reconcile those
-                    // fragments even when the merged stream has only one output partition.
-                    let (input, label_source, ordering) = if ordering == SeriesOrdering::Interleaved
-                    {
-                        let width = if normalize { 1 } else { count };
-                        let input = Arc::new(SeriesRepartitionExec::try_new_with_routing(
-                            input,
-                            width,
-                            SeriesRouting::RawPrimaryKey,
-                        )?) as Arc<dyn ExecutionPlan>;
-                        (input, RawLabelSource::Explicit, SeriesOrdering::Contiguous)
-                    } else {
-                        (input, label_source, ordering)
-                    };
-                    let count = input.properties().partitioning.partition_count();
-                    // A per-series tree reads each raw series on its own, so its width is a choice:
-                    // route the raw frames by their stored key up to the width this execution was
-                    // asked for, and each series still lands on exactly one owner.
-                    if !normalize
-                        && count < target_partitions.unwrap_or(count).max(1)
-                        && matching_policy.is_none()
-                    {
-                        let width = target_partitions.unwrap_or(count).max(1);
-                        let input = Arc::new(SeriesRepartitionExec::try_new_with_routing(
-                            input,
-                            width,
-                            SeriesRouting::RawPrimaryKey,
-                        )?) as Arc<dyn ExecutionPlan>;
-                        let ordering = series_frame_ordering(input.schema().as_ref())?;
-                        return Ok((input, RawLabelSource::Explicit, ordering));
-                    }
-                    if normalize && count != 1 {
-                        let input = Arc::new(SeriesRepartitionExec::try_new(input, 1)?)
-                            as Arc<dyn ExecutionPlan>;
-                        let ordering = series_frame_ordering(input.schema().as_ref())?;
-                        return Ok((input, RawLabelSource::Explicit, ordering));
-                    }
-                    if let (Some(policy), Some(required)) =
-                        (matching_policy.as_ref(), matching_partitions)
-                    {
-                        if required == 1 && count != 1 {
-                            let input = Arc::new(SeriesRepartitionExec::try_new(input, 1)?)
-                                as Arc<dyn ExecutionPlan>;
-                            let ordering = series_frame_ordering(input.schema().as_ref())?;
-                            return Ok((input, RawLabelSource::Explicit, ordering));
-                        }
-                        let has_router =
-                            input
-                                .downcast_ref::<SeriesRepartitionExec>()
-                                .is_some_and(|router| {
-                                    router.outputs() == required
-                                        && router.routing_policy()
-                                            == &SeriesRouting::Matching(policy.clone())
-                                });
-                        if required > 1 && !has_router {
-                            let input = Arc::new(SeriesRepartitionExec::try_new_with_routing(
-                                input,
-                                required,
-                                SeriesRouting::Matching(policy.clone()),
-                            )?) as Arc<dyn ExecutionPlan>;
-                            let ordering = series_frame_ordering(input.schema().as_ref())?;
-                            return Ok((input, RawLabelSource::Explicit, ordering));
-                        }
-                    }
-                    return Ok((input, label_source, ordering));
+                    return routed_frames(input, required, policy.clone());
                 }
                 let count = input.properties().partitioning.partition_count();
                 if count == 0 {
@@ -947,55 +884,77 @@ impl FusedSeries {
                         "FusedSeries input {index} has no partitions"
                     )));
                 }
+                if declaration.content() != FrameContent::Evaluated {
+                    // Region streams may each close the same storage key. Reconcile those
+                    // fragments even when the merged stream has only one output partition.
+                    let (input, label_source, ordering) = if ordering == SeriesOrdering::Interleaved
+                    {
+                        let width = if normalize { 1 } else { count };
+                        routed_frames(input, width, SeriesRouting::RawPrimaryKey)?
+                    } else {
+                        (input, label_source, ordering)
+                    };
+                    let count = input.properties().partitioning.partition_count();
+                    // A per-series tree reads each raw series on its own, so its width is a choice:
+                    // route the raw frames by their stored key up to the width this execution was
+                    // asked for, and each series still lands on exactly one owner.
+                    let width = target_partitions.unwrap_or(count).max(1);
+                    if !normalize && count < width && matching_policy.is_none() {
+                        return routed_frames(input, width, SeriesRouting::RawPrimaryKey);
+                    }
+                    if normalize && count != 1 {
+                        return routed_frames(input, 1, SeriesRouting::RawPrimaryKey);
+                    }
+                    if let (Some(policy), Some(required)) =
+                        (matching_policy.as_ref(), matching_partitions)
+                    {
+                        if required == 1 && count != 1 {
+                            return routed_frames(input, 1, SeriesRouting::RawPrimaryKey);
+                        }
+                        let routing = SeriesRouting::Matching(policy.clone());
+                        if required > 1 && !routes_as(input.as_ref(), required, &routing) {
+                            return routed_frames(input, required, routing);
+                        }
+                    }
+                    return Ok((input, label_source, ordering));
+                }
                 let required = if normalize {
                     1
                 } else {
                     matching_partitions.unwrap_or(count)
                 };
-                let needs_owner = window_sources.contains(&index);
-                let contiguous = actual_ordering == SeriesOrdering::Contiguous;
-                let has_router =
-                    input
-                        .downcast_ref::<SeriesRepartitionExec>()
-                        .is_some_and(|router| {
-                            router.outputs() == required
-                                && matching_policy.as_ref().is_some_and(|policy| {
-                                    router.routing_policy()
-                                        == &SeriesRouting::Matching(policy.clone())
-                                })
-                        });
-                if normalize && count != required {
-                    let input = Arc::new(SeriesRepartitionExec::try_new(input, required)?)
-                        as Arc<dyn ExecutionPlan>;
-                    Ok((input, label_source, SeriesOrdering::Contiguous))
-                } else if normalize {
-                    // Already the one partition a global tree needs; wrapping it would add a node
-                    // that changes nothing.
-                    Ok((input, label_source, ordering))
-                } else if let Some(policy) = matching_policy.as_ref()
-                    && required > 1
-                    && (count != required || !has_router)
+                let routing = if normalize {
+                    // One partition is what a global tree needs; a router over one already there
+                    // would change nothing.
+                    (count != required).then_some(SeriesRouting::CanonicalLabels)
+                } else if let Some(routing) = matching_policy
+                    .as_ref()
+                    .map(|policy| SeriesRouting::Matching(policy.clone()))
+                    .filter(|routing| required > 1 && !routes_as(input.as_ref(), required, routing))
                 {
                     // Either there is no router yet or the one there routes by another key. The
                     // second case re-routes what the first produced: a router's output is plain
                     // partitions, so another one above it is a legitimate shuffle rather than a
                     // no-op, and refusing the query would be worse than paying for the move.
-                    let input = Arc::new(SeriesRepartitionExec::try_new_with_routing(
-                        input,
-                        required,
-                        SeriesRouting::Matching(policy.clone()),
-                    )?) as Arc<dyn ExecutionPlan>;
-                    Ok((input, label_source, SeriesOrdering::Contiguous))
-                } else if needs_owner
-                    && !(count == 1 && contiguous)
+                    Some(routing)
+                } else if window_sources.contains(&index)
+                    && !(count == 1 && actual_ordering == SeriesOrdering::Contiguous)
                     && input.downcast_ref::<SeriesRepartitionExec>().is_none()
                 {
-                    let input = Arc::new(SeriesRepartitionExec::try_new(input, required)?)
-                        as Arc<dyn ExecutionPlan>;
-                    Ok((input, label_source, SeriesOrdering::Contiguous))
+                    Some(SeriesRouting::CanonicalLabels)
                 } else {
-                    Ok((input, label_source, ordering))
-                }
+                    None
+                };
+                Ok(match routing {
+                    Some(routing) => (
+                        Arc::new(SeriesRepartitionExec::try_new_with_routing(
+                            input, required, routing,
+                        )?) as Arc<dyn ExecutionPlan>,
+                        label_source,
+                        SeriesOrdering::Contiguous,
+                    ),
+                    None => (input, label_source, ordering),
+                })
             })
             .collect::<DataFusionResult<Vec<_>>>()?;
         let exec: Arc<dyn ExecutionPlan> = Arc::new(FusedSeriesExec::build(
@@ -1005,25 +964,18 @@ impl FusedSeries {
             output_schema,
             self.binding.time_index.clone(),
             tags,
+            self.binding.metric_name.clone(),
             self.format,
-            target_partitions,
             self.canonical_producer,
         )?);
         self.with_canonical_router(exec)
     }
 
-    /// Routes a canonical producer's frames by label set: the canonical collection step above it.
+    /// Routes a canonical producer's frames by canonical label set.
     ///
-    /// The producer cannot do this itself.
-    ///
-    /// The producer answers one series per label set *per partition*: it merged what it found there.
-    /// The pieces of one set that landed in other partitions are still apart, and every consumer
-    /// above this boundary reads whole label sets, so they are collected here - by canonical label
-    /// set, not by matching key, and by the conservative completion contract, because a producer can
-    /// only promise one series per set per partition and not that each set lives in one partition.
-    ///
-    /// This router is the boundary's middle stage and nothing else: a query whose tree holds no
-    /// canonical merge never reaches this code, and a merge that is not a boundary stays where it is.
+    /// The producer answers one series per label set *per partition*, so the pieces of one set in
+    /// other partitions are still apart; the router collects them with the merging completion
+    /// contract, since a set may span partitions.
     fn with_canonical_router(
         &self,
         exec: Arc<dyn ExecutionPlan>,
@@ -1031,36 +983,15 @@ impl FusedSeries {
         if !self.canonical_producer {
             return Ok(exec);
         }
-        // The producer's own partitions are where the pieces are, so the router runs at exactly that
-        // width: it neither invents more owners than there is work for nor collects every piece into
-        // one. The session's `target_partitions` is not consulted, because it describes the session
-        // that plans this node and not the work below it: this boundary is planned where its producer
-        // runs - in the region for a regional producer - and the producer's width is already the
-        // scan's, which the frontend assigned. Asking the region's own default instead would gather
-        // every piece into a single owner, which is the shape this boundary exists to avoid.
+        // The router keeps the producer's width, not the session's `target_partitions`: this is
+        // planned where the producer runs (in the region for a regional producer), whose width the
+        // frontend already assigned, and the region's default would gather every piece into one.
         let outputs = exec.properties().partitioning.partition_count().max(1);
         Ok(Arc::new(SeriesRepartitionExec::try_new_with_routing(
             exec,
             outputs,
             SeriesRouting::CanonicalLabels,
         )?))
-    }
-
-    /// The locality this node's physical execution runs at.
-    ///
-    /// Normally that is the tree's own classification: a tree that reads across series answers one
-    /// partition and gathers what it reads. A partition-local canonical merge is the one deliberate
-    /// exception, and it is a fact about *this* node's contract rather than about the tree, so it is
-    /// read here and not inferred from the root: the caller that built the node knows its inputs are
-    /// whole per partition, and the merge it ends with collects only that partition's fragments.
-    /// Treating every merge as partition-local would instead let a merge that needs every piece run
-    /// where it cannot see them.
-    fn execution_locality(&self) -> InputLocality {
-        if self.canonical_producer {
-            InputLocality::PartitionLocal
-        } else {
-            input_locality(self.tree.root())
-        }
     }
 
     /// The label columns of the output, independent of the raw-input binding.
@@ -1241,10 +1172,7 @@ fn collect_source_schemas_from_inputs(
         let kind = FusedInputKind::from_native_type(&input.output)?;
         let found = match &input.output {
             NativeType::Samples(schema) => Arc::clone(schema),
-            NativeType::AggregateState(state) => Arc::new(SeriesSchema {
-                fields: state.accumulators.clone(),
-                eval_grid: Some(Arc::clone(&state.grid)),
-            }),
+            NativeType::AggregateState(state) => Arc::new(state_series_schema(state)),
             NativeType::Scalar(_) => {
                 return Err(DataFusionError::Plan(
                     "FusedSeries scalar cannot be a source".into(),
@@ -1331,20 +1259,14 @@ fn same_source(node: &NativeNode) -> Option<usize> {
         {
             same_source(input)
         }
-        NativeExpr::Binary {
-            left,
-            right,
-            matching,
-        } if matches!(left.output, NativeType::Scalar(_)) && left.is_data_free() => {
-            let _ = matching;
+        NativeExpr::Binary { left, right, .. }
+            if matches!(left.output, NativeType::Scalar(_)) && left.is_data_free() =>
+        {
             same_source(right)
         }
-        NativeExpr::Binary {
-            left,
-            right,
-            matching,
-        } if matches!(right.output, NativeType::Scalar(_)) && right.is_data_free() => {
-            let _ = matching;
+        NativeExpr::Binary { left, right, .. }
+            if matches!(right.output, NativeType::Scalar(_)) && right.is_data_free() =>
+        {
             same_source(left)
         }
         NativeExpr::Binary {
@@ -1465,7 +1387,6 @@ pub fn matching_operands_drop_key(root: &NativeNode) -> bool {
     })
 }
 
-/// Derives the partition contract from the bound root, not from a physical property registry.
 /// Whether `node` contains a vector-vector binary, which matches series of the whole vector.
 ///
 /// A tree of unary nodes evaluates each series on its own, so its partitions need nothing from
@@ -1547,6 +1468,21 @@ fn matching_site(node: &NativeNode) -> Option<(&NativeNode, &NativeNode, &Matchi
     }
 }
 
+/// The locality a node over `root` runs at.
+///
+/// A canonical producer's root merge reads across series in general; only the caller that built
+/// the producer knows each partition holds whole label sets, so the merge collects per partition.
+/// Inferring that from the root would let a merge that needs every piece run where it cannot see
+/// them.
+fn execution_locality(root: &NativeNode, canonical_producer: bool) -> InputLocality {
+    if canonical_producer {
+        InputLocality::PartitionLocal
+    } else {
+        input_locality(root)
+    }
+}
+
+/// Derives the partition contract from the bound root, not from a physical property registry.
 pub fn input_locality(root: &NativeNode) -> InputLocality {
     // A `Partial` aggregate folds only the rows its own partition reads and exports the state it
     // folded; the `Final` half above the exchange is what needs every contribution in one place.
@@ -1623,6 +1559,11 @@ fn state_routing(root: &NativeNode) -> Option<(StateGroup, SeriesRouting)> {
             // A fold that is not this one reads the values of the rows below it and folds whole
             // groups together, so what it reads has to be in one place.
             NativeExpr::Aggregate { input, .. } => find(input, histogram, true),
+            // Which series a ranking keeps depends on the whole vector, so it reads across groups.
+            NativeExpr::Vector {
+                input,
+                op: crate::native::plan::BoundVectorOp::TopK { .. },
+            } => find(input, histogram, true),
             NativeExpr::Vector { input, op } => find(
                 input,
                 histogram || matches!(op, crate::native::plan::BoundVectorOp::Histogram(_)),
@@ -1689,6 +1630,26 @@ fn state_routing(root: &NativeNode) -> Option<(StateGroup, SeriesRouting)> {
         };
         Some((owners, SeriesRouting::CanonicalLabels))
     }
+}
+
+/// Whether `input` is a router with `outputs` partitions routing by `policy`.
+fn routes_as(input: &dyn ExecutionPlan, outputs: usize, policy: &SeriesRouting) -> bool {
+    input
+        .downcast_ref::<SeriesRepartitionExec>()
+        .is_some_and(|router| router.outputs() == outputs && router.routing_policy() == policy)
+}
+
+/// A router with `outputs` partitions over `input`, as the explicit-label frames it publishes.
+fn routed_frames(
+    input: Arc<dyn ExecutionPlan>,
+    outputs: usize,
+    policy: SeriesRouting,
+) -> DataFusionResult<(Arc<dyn ExecutionPlan>, RawLabelSource, SeriesOrdering)> {
+    let routed: Arc<dyn ExecutionPlan> = Arc::new(SeriesRepartitionExec::try_new_with_routing(
+        input, outputs, policy,
+    )?);
+    let ordering = series_frame_ordering(routed.schema().as_ref())?;
+    Ok((routed, RawLabelSource::Explicit, ordering))
 }
 
 /// How many owners the groups of a state input have to be split across.
@@ -1788,41 +1749,24 @@ pub fn tree_source_fields(tree: &NativeTree) -> DataFusionResult<Vec<Vec<String>
         .collect())
 }
 
-/// Validates a decoded plain-row node's schema against the tree that produces it.
-///
-/// A deserialized node carries its own output schema, so this is where a payload that names
-/// columns the tree cannot produce is refused, before the node runs.
-fn validate_plain_output_schema(
+/// Classifies the row table `tree` answers under `schema`, refusing columns its root cannot fill.
+fn classify_plain_output(
     schema: &SchemaRef,
     tree: &NativeTree,
     tags: &[String],
     time: &str,
     promql: &str,
-) -> DataFusionResult<()> {
-    let fields = match &tree.root().output {
-        NativeType::Samples(s) => s.fields.to_vec(),
+) -> DataFusionResult<Vec<OutputColumn>> {
+    match &tree.root().output {
+        NativeType::Samples(series) => classify_output(schema, &series.fields, tags, time, promql),
         NativeType::Scalar(_) => {
-            let non_time_columns = schema
-                .fields()
-                .iter()
-                .filter(|field| field.name().as_str() != time)
-                .count();
-            if non_time_columns != 1 {
-                return Err(DataFusionError::Plan(format!(
-                    "FusedSeriesExec scalar root cannot produce {} tag columns",
-                    non_time_columns.saturating_sub(1)
-                )));
-            }
-            scalar_root_fields(schema, &[], time)?
+            let fields = scalar_root_fields(schema, tags, time)?;
+            classify_output(schema, &fields, tags, time, promql)
         }
-        NativeType::AggregateState(_) => {
-            return Err(DataFusionError::Plan(
-                "PlainRows does not support aggregate-state roots".into(),
-            ));
-        }
-    };
-    classify_output(schema, &fields, tags, time, promql)?;
-    Ok(())
+        NativeType::AggregateState(_) => Err(DataFusionError::Plan(
+            "PlainRows does not support aggregate-state roots".into(),
+        )),
+    }
 }
 
 /// Validates the tree's bound inputs and carries the root kind with their schemas.
@@ -1900,10 +1844,11 @@ fn scalar_root_fields(
             "missing value column in scalar root output schema".to_string(),
         ));
     };
-    if values.next().is_some() {
-        return Err(DataFusionError::Plan(
-            "scalar root output schema must contain exactly one value column".into(),
-        ));
+    let extra = values.count();
+    if extra > 0 {
+        return Err(DataFusionError::Plan(format!(
+            "FusedSeriesExec scalar root cannot produce {extra} tag columns"
+        )));
     }
     Ok(vec![FieldSpec {
         name: Arc::from(value.name().as_str()),
@@ -1977,17 +1922,6 @@ pub(crate) fn classify_output(
     promql: &str,
 ) -> DataFusionResult<Vec<OutputColumn>> {
     let field_names = output_field_names(output_schema, series_fields, promql);
-    if output_schema
-        .fields()
-        .iter()
-        .filter(|field| field.name().as_str() == time_column)
-        .count()
-        > 1
-    {
-        return Err(DataFusionError::Plan(format!(
-            "duplicate time column {time_column:?} in FusedSeriesExec output schema"
-        )));
-    }
     for (index, tag) in tags.iter().enumerate() {
         if tags[..index].contains(tag) {
             return Err(DataFusionError::Plan(format!(
@@ -2107,11 +2041,6 @@ pub(crate) fn classify_output(
             )));
         }
     }
-    if output_schema.fields().len() != 1 + series_fields.len() + tags.len() {
-        return Err(DataFusionError::Plan(
-            "FusedSeriesExec output schema has an unexpected number of columns".into(),
-        ));
-    }
     Ok(classification)
 }
 
@@ -2171,6 +2100,13 @@ pub struct FusedSeriesExec {
     time_column: String,
     /// The tag column names, indexed by [`OutputColumn::Tag`].
     tags: Arc<[String]>,
+    /// The one metric every input series is named, taken from the binding.
+    ///
+    /// The canonical pass judged a dropped label set by this: a node that drops the metric name is
+    /// only told to stream when everything below it is named the same one. The execution reads it
+    /// so the collection it performs at run time is decided by that same proof; `None` is a binding
+    /// that names no metric - one raw source per input - and every consumer then collects.
+    metric_name: Option<Arc<str>>,
     /// The columns this node produces.
     output_schema: SchemaRef,
     /// The evidence claimed by this plan's output partitions.
@@ -2186,7 +2122,6 @@ pub struct FusedSeriesExec {
     /// or this cache must gain invalidation; otherwise the membership regression test will fail.
     own_metrics: MetricsSet,
     format: FusedOutputFormat,
-    matching_parallelism: Option<usize>,
     /// Whether this node is a partition-local canonical producer.
     canonical_producer: bool,
     /// This node's partitioning, emission and boundedness.
@@ -2223,18 +2158,33 @@ struct StoredSeriesLabels {
     /// Every tag name a stored series reports besides its metric name.
     tags: Arc<[Arc<str>]>,
     /// Whether the primary key keeps telling two stored series apart once a name-dropping kernel
-    /// has normalized their labels.
-    ///
-    /// Two facts make that true. The tags and the primary key must be free of the metadata labels:
-    /// `__type__` and `__unit__` go with the metric name when a kernel drops it, so a binding that
-    /// keys a series by either of them stops telling two series apart once the name is gone. And
-    /// every primary-key column must always decode a value, which is what a non-nullable column
-    /// states. A kernel that drops the name drops every label whose value is empty with it, and a
-    /// nullable column lets one series hold `NULL` while another holds `''`: two different storage
-    /// keys, which decode to an absent label and to an empty one, so both are handed over as no
-    /// label at all once the empty one is dropped. Two such series that agree on every other tag
-    /// then leave as one identity, whether they arrive in one partition or in two.
+    /// has normalized their labels; see [`keys_survive_metadata_drop`] for the rule itself.
     keys_survive_metadata_drop: bool,
+}
+
+/// Whether the storage key of a scan keeps telling its stored series apart once a name-dropping
+/// kernel has normalized their labels.
+///
+/// `logical_tags` are the tag names every stored series of the scan reports, and `key_columns` are
+/// the columns the scan keys one series by. The drop is injective when:
+///
+/// - no tag or key column is a metadata label, since `__type__` and `__unit__` go with the name;
+/// - every key column is non-nullable. A kernel that drops the name also drops empty label values,
+///   so a series holding `NULL` and one holding `''` in a nullable key column would leave as one
+///   identity.
+///
+/// The physical scan and the planner's count of unproved drops
+/// ([`leaves_a_drop_to_the_storage_keys`](crate::native::plan::leaves_a_drop_to_the_storage_keys))
+/// share this rule so they cannot drift apart.
+pub fn keys_survive_metadata_drop<'a, 'b>(
+    logical_tags: impl IntoIterator<Item = &'a str>,
+    key_columns: impl IntoIterator<Item = &'b ColumnSchema>,
+) -> bool {
+    let metadata = |name: &str| METADATA_LABELS.contains(&name);
+    logical_tags.into_iter().all(|tag| !metadata(tag))
+        && key_columns
+            .into_iter()
+            .all(|column| !metadata(&column.name) && !column.is_nullable())
 }
 
 impl StoredSeriesLabels {
@@ -2250,19 +2200,17 @@ impl StoredSeriesLabels {
         else {
             return None;
         };
-        let metadata = |name: &str| METADATA_LABELS.contains(&name);
         Some(Self {
             tags: logical_tags
                 .iter()
                 .map(|tag| Arc::clone(&tag.name))
                 .collect(),
-            keys_survive_metadata_drop: logical_tags.iter().all(|tag| !metadata(&tag.name))
-                && physical_metadata.primary_key_columns().all(|column| {
-                    // A nullable key column can be `NULL` in one series and `''` in another, and a
-                    // name-dropping kernel turns both into no label; only a column that always
-                    // decodes a value keeps the two apart under such a kernel.
-                    !metadata(&column.column_schema.name) && !column.column_schema.is_nullable()
-                }),
+            keys_survive_metadata_drop: keys_survive_metadata_drop(
+                logical_tags.iter().map(|tag| tag.name.as_ref()),
+                physical_metadata
+                    .primary_key_columns()
+                    .map(|column| &column.column_schema),
+            ),
         })
     }
 
@@ -2283,17 +2231,11 @@ impl StoredSeriesLabels {
 /// selection of an info sample and a filtering comparison hand that series over under the labels it
 /// read.
 ///
-/// `labels` states what the scan below the tree proves about those labels: the tags each stored
-/// series reports, and whether they tell two of them apart once the metadata labels and the empty
-/// values are gone. A node that drops the metric name - a range function such as `rate`,
-/// `timestamp`, a math or histogram map, a parameterized map, and an arithmetic or `bool` scalar
-/// broadcast - drops `__type__` and `__unit__` with it, and normalizes away every empty label value.
-/// The name such a node drops is the one a single-metric scan binds for every series it reads, so
-/// dropping it merges nothing; such a node therefore keeps two series apart exactly when the scan
-/// keys its series by labels that survive the drop, which is what `labels` states. Without that
-/// proof the name is part of what tells two series apart, and the node can file two of them under
-/// one output label set - as it can when the key it drops the empty value of is one column of the
-/// two series that holds `NULL` in one of them and `''` in the other.
+/// `labels` states what the scan below the tree proves about those labels. A node that drops the
+/// metric name - a range function such as `rate`, `timestamp`, a math or histogram map, a
+/// parameterized map, and an arithmetic or `bool` scalar broadcast - drops the name a single-metric
+/// scan binds for every series, so it keeps two series apart exactly when
+/// [`keys_survive_metadata_drop`] holds for the scan.
 ///
 /// Everything else answers one series per group or set it names, or pairs several inputs, so an
 /// identity above it is not an identity of what it read.
@@ -2479,18 +2421,10 @@ impl FusedSeriesExec {
     /// metric name over a scan that reads one metric and keys its series by labels that survive the
     /// drop.
     ///
-    /// A node that drops the metric name is proved rather than refused outright: a `PrimaryKey`
-    /// binding reads one metric, so the name those nodes drop is the one every stored series
-    /// carries, and what tells two of them apart are the tags the binding names. Requiring the rows
-    /// to carry those tags, refusing a binding that keys a series by `__type__` or `__unit__` -
-    /// which a name-dropping kernel removes with the name - and refusing a binding whose key columns
-    /// are not every one of them non-nullable, because only a nullable column lets one series hold
-    /// `NULL` where another holds `''`, which such a kernel normalizes into one absent label, is
-    /// what keeps this an identity of what the tree read. A scan that states none of those facts
-    /// proves nothing, and a row table that would not carry the tags below it proves nothing either,
-    /// so both are refused here rather than refined later: the router above a producer that claims
-    /// [`CompleteDisjoint`] stops checking for duplicates, and a refusal only keeps the merging path
-    /// it would otherwise have taken.
+    /// A name-dropping chain also needs the rows to carry every tag the scan binds and
+    /// [`keys_survive_metadata_drop`] to hold. Anything unproved answers `false`: the router above a
+    /// producer that claims [`CompleteDisjoint`] stops checking for duplicates, while a refusal only
+    /// keeps the merging path.
     ///
     /// [`CompleteDisjoint`]: crate::extension_plan::IdentityCompletion::CompleteDisjoint
     pub fn has_partition_disjoint_identities(&self) -> bool {
@@ -2515,38 +2449,8 @@ impl FusedSeriesExec {
         preserves_partition_identity(self.tree.root(), labels.as_ref())
     }
 
-    /// Creates the node, rejecting whatever this node cannot execute or convert.
-    ///
-    /// `input` produces native raw series frames: the series' encoded key, its finality, its
-    /// timestamps and its fields, plus the complete labels when `label_source` is
-    /// [`RawLabelSource::Explicit`]. `time_column` and `tags` name the columns of the output, which
-    /// is a row table rather than a frame.
-    ///
-    /// The parameters stay separate because each is a fact its own caller has: the query, the plan
-    /// below, the frame's label binding and ordering, the tree, and the three things the output
-    /// schema is classified by. A struct over them would be the same list under another name.
-    #[allow(clippy::too_many_arguments)]
-    pub fn try_new(
-        promql: Arc<str>,
-        inputs: Vec<(Arc<dyn ExecutionPlan>, RawLabelSource, SeriesOrdering)>,
-        tree: Arc<NativeTree>,
-        output_schema: SchemaRef,
-        time_column: String,
-        tags: Vec<String>,
-    ) -> DataFusionResult<Self> {
-        Self::build(
-            promql,
-            inputs,
-            tree,
-            output_schema,
-            time_column,
-            tags,
-            FusedOutputFormat::PlainRows,
-            None,
-            false,
-        )
-    }
-
+    /// Builds the node from what its logical [`FusedSeries`] proved, rejecting inputs this node
+    /// cannot execute or convert.
     #[allow(clippy::too_many_arguments)]
     fn build(
         promql: Arc<str>,
@@ -2555,36 +2459,11 @@ impl FusedSeriesExec {
         output_schema: SchemaRef,
         time_column: String,
         tags: Vec<String>,
+        metric_name: Option<Arc<str>>,
         format: FusedOutputFormat,
-        matching_parallelism: Option<usize>,
         canonical_producer: bool,
     ) -> DataFusionResult<Self> {
-        // A partition-local canonical merge is an explicit contract about this node's inputs, so it
-        // replaces the tree's own classification rather than being folded into it: the tree's root
-        // merge reads across series in general, and only the caller knows that these partitions each
-        // hold whole series.
-        let locality = if canonical_producer {
-            InputLocality::PartitionLocal
-        } else {
-            input_locality(tree.root())
-        };
-        if canonical_producer {
-            if !matches!(tree.root().expr, NativeExpr::Merge { .. }) {
-                return Err(DataFusionError::Plan(
-                    "a canonical boundary requires a merge at the tree's root".into(),
-                ));
-            }
-            if matches!(&tree.root().output, NativeType::AggregateState(_)) {
-                return Err(DataFusionError::Plan(
-                    "a canonical boundary exports series frames, not aggregate state".into(),
-                ));
-            }
-            if format != FusedOutputFormat::SeriesFrame {
-                return Err(DataFusionError::Plan(
-                    "a canonical merge producer exports a series frame".into(),
-                ));
-            }
-        }
+        let locality = execution_locality(tree.root(), canonical_producer);
         let (raw_schemas, source_kinds, root_kind) = validate_physical_tree(&tree)?;
         if inputs.len() != raw_schemas.len() {
             return Err(DataFusionError::Plan(format!(
@@ -2596,15 +2475,8 @@ impl FusedSeriesExec {
         // Building a state proves the runtime executes this tree; drop the validation state now.
         let _ =
             NativeExecutionState::try_new(&tree, Arc::new(UnboundedMemoryPool::default()), None)?;
-        let output_series = tree.root().output.samples();
-        let scalar_root = matches!(tree.root().output, NativeType::Scalar(_));
-        let partial_root = matches!(&tree.root().expr, NativeExpr::Aggregate { op, .. } if op.stage == AggregateStage::Partial);
-        if partial_root && format != FusedOutputFormat::SeriesFrame {
-            return Err(DataFusionError::Plan(
-                "FusedSeries Partial stage requires SeriesFrame output".into(),
-            ));
-        }
-        let frame_schema = if format == FusedOutputFormat::SeriesFrame {
+        let frame_output = format == FusedOutputFormat::SeriesFrame;
+        let classification = if frame_output {
             if inputs.iter().any(|(input, _, _)| {
                 matches!(
                     input.properties().boundedness,
@@ -2622,27 +2494,9 @@ impl FusedSeriesExec {
                     "FusedSeriesExec schema does not match: declared {output_schema:?}, expected {declared:?}"
                 )));
             }
-            true
-        } else {
-            false
-        };
-        let classification = if partial_root || frame_schema {
             Vec::new()
-        } else if scalar_root {
-            let scalar_fields = scalar_root_fields(&output_schema, &tags, &time_column)?;
-            classify_output(&output_schema, &scalar_fields, &tags, &time_column, &promql)?
         } else {
-            classify_output(
-                &output_schema,
-                &output_series
-                    .ok_or_else(|| {
-                        DataFusionError::Plan("FusedSeries output is not samples".into())
-                    })?
-                    .fields,
-                &tags,
-                &time_column,
-                &promql,
-            )?
+            classify_plain_output(&output_schema, &tree, &tags, &time_column, &promql)?
         };
         let partition_count = inputs.first().map_or(1, |(input, _, _)| {
             input.properties().partitioning.partition_count()
@@ -2682,13 +2536,7 @@ impl FusedSeriesExec {
                         "FusedSeries reads aggregate state but holds no Final aggregate".into(),
                     )
                 })?;
-                if owners == StateGroup::Single
-                    || input
-                        .downcast_ref::<SeriesRepartitionExec>()
-                        .is_none_or(|router| {
-                            router.outputs() != count || router.routing_policy() != &policy
-                        })
-                {
+                if owners == StateGroup::Single || !routes_as(input.as_ref(), count, &policy) {
                     return Err(DataFusionError::Plan(format!(
                         "FusedSeries state input {index} requires a direct owner router with the Final routing policy"
                     )));
@@ -2701,12 +2549,11 @@ impl FusedSeriesExec {
             }
             if let InputLocality::MatchingLocal(policy) = &locality
                 && count > 1
-                && input
-                    .downcast_ref::<SeriesRepartitionExec>()
-                    .is_none_or(|router| {
-                        router.outputs() != count
-                            || router.routing_policy() != &SeriesRouting::Matching(policy.clone())
-                    })
+                && !routes_as(
+                    input.as_ref(),
+                    count,
+                    &SeriesRouting::Matching(policy.clone()),
+                )
             {
                 return Err(DataFusionError::Plan(format!(
                     "FusedSeries matching-local input {index} requires a direct matching-key SeriesRepartitionExec with {count} outputs"
@@ -2779,30 +2626,10 @@ impl FusedSeriesExec {
                     unpack_raw_series(empty(), Some(raw_schemas[index].clone()))?;
                 }
                 FusedInputKind::AggregateState => {
-                    let bound = tree
-                        .root()
-                        .inputs()
-                        .into_iter()
-                        .find(|bound| bound.source_index == index)
-                        .ok_or_else(|| {
-                            DataFusionError::Plan(format!(
-                                "FusedSeries state source {index} has no bound input"
-                            ))
-                        })?;
-                    let NativeType::AggregateState(state) = &bound.output else {
-                        return Err(DataFusionError::Plan(format!(
-                            "FusedSeries source {index} is declared aggregate state but its binding is not"
-                        )));
-                    };
+                    let state = state_binding_of(&tree.root().inputs(), index)?;
                     let _ = unpack_aggregate_state(
                         empty(),
-                        Some(Arc::new(
-                            datatypes::series::aggregate_state::AggregateStateSchema::try_new(
-                                state.kind,
-                                state.components.to_vec(),
-                            )
-                            .map_err(|error| DataFusionError::Plan(error.to_string()))?,
-                        )),
+                        Some(frame_state_schema(&state)?),
                         Some(raw_schemas[index].clone()),
                     )?;
                 }
@@ -2811,12 +2638,12 @@ impl FusedSeriesExec {
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(output_schema.clone()),
             Partitioning::UnknownPartitioning(partition_count),
-            if partial_root || frame_schema {
+            if frame_output {
                 // Partial aggregate state and canonical frame series are emitted only after EOF.
                 EmissionType::Final
             } else {
-                // A frame's identities, and every other output, are emitted while the input is
-                // still arriving, so the node's emission type is the input's.
+                // Rows leave while the input is still arriving, so the node's emission type is the
+                // input's.
                 inputs.first().map_or(EmissionType::Final, |(input, _, _)| {
                     input.properties().emission_type
                 })
@@ -2839,6 +2666,7 @@ impl FusedSeriesExec {
             classification: classification.into(),
             time_column,
             tags: tags.into(),
+            metric_name,
             output_schema,
             duplicate_evidence: Mutex::new(EvidenceClaims {
                 evidence: None,
@@ -2848,7 +2676,6 @@ impl FusedSeriesExec {
             own_metrics,
             properties,
             format,
-            matching_parallelism,
             canonical_producer,
         })
     }
@@ -2982,8 +2809,8 @@ impl ExecutionPlan for FusedSeriesExec {
             self.output_schema.clone(),
             self.time_column.clone(),
             self.tags.to_vec(),
+            self.metric_name.clone(),
             self.format,
-            self.matching_parallelism,
             self.canonical_producer,
         )?))
     }
@@ -2993,24 +2820,30 @@ impl ExecutionPlan for FusedSeriesExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
-        let FusedExecution { stream, state } = self.output_stream(partition, context)?;
-        match (self.format, state) {
-            (FusedOutputFormat::SeriesFrame, Some(state)) => {
+        match self.output_kind()? {
+            // A row table is the query's answer, not a publication another native operator reads.
+            FusedOutputKind::Rows => Ok(Box::pin(FusedSeriesStream {
+                execution: self.output_stream(partition, context)?,
+                classification: Arc::clone(&self.classification),
+                tags: Arc::clone(&self.tags),
+                output_schema: self.output_schema.clone(),
+            })),
+            FusedOutputKind::Evaluated(schema) => {
+                let source: SendableEvaluatedSeriesStream = Box::pin(
+                    self.output_stream(partition, context)?
+                        .evaluated()
+                        .map_ok(|chunk| (chunk.series, chunk.is_last)),
+                );
+                Ok(pack_evaluated_series(source, schema)?)
+            }
+            FusedOutputKind::State(state) => {
                 let source: SendableStateSeriesStream = Box::pin(FusedStateStream {
-                    source: stream,
+                    execution: self.output_stream(partition, context)?,
                     pending: Vec::new().into_iter(),
                     reservation: None,
                 });
                 Ok(pack_aggregate_state(source, state.declared, state.series)?)
             }
-            (FusedOutputFormat::SeriesFrame, None) => {
-                let schema = evaluated_output(&self.tree)?;
-                let source: SendableEvaluatedSeriesStream =
-                    Box::pin(FusedEvaluatedStream { source: stream });
-                Ok(pack_evaluated_series(source, schema)?)
-            }
-            // A row table is the query's answer, not a publication another native operator reads.
-            (FusedOutputFormat::PlainRows, _) => Ok(Box::pin(stream)),
         }
     }
 }
@@ -3030,23 +2863,20 @@ impl SeriesExecutionPlan for FusedSeriesExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableSeriesStream> {
-        if self.format != FusedOutputFormat::SeriesFrame {
-            return Err(DataFusionError::Execution(format!(
+        match self.output_kind()? {
+            FusedOutputKind::Rows => Err(DataFusionError::Execution(format!(
                 "FusedSeries partition {partition} answers a row table, which is read as rows"
-            )));
-        }
-        let FusedExecution { stream, state } = self.output_stream(partition, context)?;
-        match state {
-            Some(state) => Ok(Box::pin(FusedStateChunks {
-                source: stream,
+            ))),
+            FusedOutputKind::Evaluated(_) => Ok(Box::pin(
+                self.output_stream(partition, context)?
+                    .evaluated()
+                    .map_ok(|chunk| HandedSeriesChunk::uncharged(SeriesChunk::Evaluated(chunk))),
+            )),
+            FusedOutputKind::State(state) => Ok(Box::pin(FusedStateChunks {
+                execution: self.output_stream(partition, context)?,
                 declared: state.binding,
                 pending: Vec::new().into_iter(),
             })),
-            None => {
-                let source: SendableEvaluatedSeriesStream =
-                    Box::pin(FusedEvaluatedStream { source: stream });
-                Ok(Box::pin(FusedEvaluatedChunks { source }))
-            }
         }
     }
 }
@@ -3058,6 +2888,22 @@ impl FusedSeriesExec {
     /// answers a statement with is not: rows are the query's answer, and `execute` hands them out.
     pub fn hands_over_series(&self) -> bool {
         self.format == FusedOutputFormat::SeriesFrame
+    }
+
+    /// What one execution answers. A `SeriesFrame` root that exports state is a `Partial`
+    /// aggregate; `build` refused every other combination.
+    fn output_kind(&self) -> DataFusionResult<FusedOutputKind> {
+        if self.format == FusedOutputFormat::PlainRows {
+            return Ok(FusedOutputKind::Rows);
+        }
+        match &self.tree.root().output {
+            NativeType::AggregateState(binding) => Ok(FusedOutputKind::State(FusedStateOutput {
+                declared: frame_state_schema(binding)?,
+                binding: Arc::clone(binding),
+                series: Arc::new(state_series_schema(binding)),
+            })),
+            _ => Ok(FusedOutputKind::Evaluated(evaluated_output(&self.tree)?)),
+        }
     }
 
     /// One partition's execution, before it is put in the form a consumer asked for.
@@ -3086,23 +2932,24 @@ impl FusedSeriesExec {
         } else {
             None
         };
-        let mut claim = evidence.as_ref().map(|evidence| EvidenceClaim {
+        let evidence_claim = evidence.as_ref().map(|evidence| EvidenceClaim {
             evidence: Arc::clone(evidence),
             active: true,
         });
-        let mut state = match NativeExecutionState::try_new(
+        // The canonical pass decided where a merge belongs from the labels the binding names; the
+        // execution judges the collection it performs by the same fact, so an already-streaming
+        // window is not turned into a collecting one here.
+        let sources = SourceFacts::uniform(
+            self.tags.to_vec(),
+            self.metric_name.clone(),
+            self.series_schemas.len(),
+        );
+        let mut state = NativeExecutionState::try_new_with_sources(
             &self.tree,
             Arc::clone(&context.runtime_env().memory_pool),
-            evidence.clone(),
-        ) {
-            Ok(state) => state,
-            Err(error) => {
-                if let Some(claim) = &mut claim {
-                    claim.abort();
-                }
-                return Err(error);
-            }
-        };
+            evidence,
+            &sources,
+        )?;
         // The planner registers the query's collector in the session's `ConfigOptions.extensions`
         // rather than the separate `SessionConfig` container, so it is read from where it was
         // written. The HTTP entry point holds a strong reference to that same collector for the life
@@ -3175,16 +3022,9 @@ impl FusedSeriesExec {
                 }
                 FusedInputKind::AggregateState => {
                     let binding = state_binding_of(&bound_inputs, source)?;
-                    let declared = Arc::new(
-                        datatypes::series::aggregate_state::AggregateStateSchema::try_new(
-                            binding.kind,
-                            binding.components.to_vec(),
-                        )
-                        .map_err(|error| DataFusionError::Plan(error.to_string()))?,
-                    );
                     let decoded = unpack_aggregate_state(
                         frames,
-                        Some(declared.clone()),
+                        Some(frame_state_schema(&binding)?),
                         Some(Arc::clone(&self.series_schemas[source])),
                     )?;
                     streams.push(
@@ -3225,33 +3065,6 @@ impl FusedSeriesExec {
         let input_ids = (0..self.series_schemas.len())
             .map(|source| state.input_ids(source).collect())
             .collect();
-        // One reading of the root decides both the mode and its binding, so the mode cannot
-        // disagree with its binding: a Partial root without state output is a plan error.
-        let state_binding = match (&self.tree.root().expr, &self.tree.root().output) {
-            (NativeExpr::Aggregate { op, .. }, NativeType::AggregateState(binding))
-                if op.stage == AggregateStage::Partial =>
-            {
-                Some(Arc::clone(binding))
-            }
-            (NativeExpr::Aggregate { op, .. }, _) if op.stage == AggregateStage::Partial => {
-                return Err(DataFusionError::Plan(
-                    "FusedSeries Partial root must produce aggregate state".into(),
-                ));
-            }
-            _ => None,
-        };
-        let state_mode = state_binding.is_some();
-        let state_schema = state_binding
-            .as_ref()
-            .map(|binding| {
-                datatypes::series::aggregate_state::AggregateStateSchema::try_new(
-                    binding.kind,
-                    binding.components.to_vec(),
-                )
-                .map(Arc::new)
-                .map_err(|error| DataFusionError::Plan(error.to_string()))
-            })
-            .transpose()?;
         let mut executor = NativeExecutor::new(state);
         let inputs = if streams.is_empty() {
             executor.end_of_input()?;
@@ -3259,47 +3072,13 @@ impl FusedSeriesExec {
         } else {
             Some(futures::stream::select_all(streams))
         };
-        // A frame is encoded from the tree's own evaluated output, and only when the node answers
-        // values rather than state: partial state is a third output the format does not reach.
-        let frame_mode = self.format == FusedOutputFormat::SeriesFrame && !state_mode;
-        let stream = FusedSeriesStream {
+        Ok(FusedExecution {
+            evidence_claim,
             inputs,
             executor: Some(executor),
             input_ids,
-            classification: Arc::clone(&self.classification),
-            tags: Arc::clone(&self.tags),
-            output_schema: self.output_schema.clone(),
-            state_mode,
-            frame_mode,
-            ready: VecDeque::new(),
             done: false,
-            duplicate_evidence: evidence,
-            evidence_completed: false,
-            evidence_claim: claim,
-        };
-        Ok(FusedExecution {
-            state: state_binding.as_ref().map(|binding| FusedStateOutput {
-                declared: state_schema
-                    .clone()
-                    .expect("a binding declares a frame state layout"),
-                binding: Arc::clone(binding),
-                series: Arc::new(SeriesSchema {
-                    fields: binding.accumulators.clone(),
-                    eval_grid: Some(Arc::clone(&binding.grid)),
-                }),
-            }),
-            stream,
         })
-    }
-}
-
-impl Drop for FusedSeriesStream {
-    fn drop(&mut self) {
-        if !self.evidence_completed
-            && let Some(claim) = &mut self.evidence_claim
-        {
-            claim.abort();
-        }
     }
 }
 
@@ -3412,18 +3191,18 @@ enum FusedChunk {
     State(StateChunk),
 }
 
-/// One partition's execution: the tree's own output, and its state layout when it exports state.
-struct FusedExecution {
-    /// The tree's output, which a consumer reads as values, as state, or as rows.
-    stream: FusedSeriesStream,
-    /// What a `Partial` root exports.
-    state: Option<FusedStateOutput>,
+/// What one execution of [`FusedSeriesExec`] answers.
+enum FusedOutputKind {
+    Rows,
+    /// Evaluated series of this layout.
+    Evaluated(Arc<SeriesSchema>),
+    State(FusedStateOutput),
 }
 
 /// The aggregate state a `Partial` root exports.
 struct FusedStateOutput {
     /// The layout as the frame path declares it, which is what the packer takes.
-    declared: Arc<datatypes::series::aggregate_state::AggregateStateSchema>,
+    declared: Arc<FrameStateSchema>,
     /// The same layout as the tree's binding, which is what a handed-over chunk names.
     binding: Arc<AggregateStateSchema>,
     /// The series schema the export is of.
@@ -3491,11 +3270,7 @@ fn in_process_feed(
                             state_schema.kind, binding.kind
                         )));
                     }
-                    let declared = SeriesSchema {
-                        fields: state_schema.accumulators.clone(),
-                        eval_grid: Some(Arc::clone(&state_schema.grid)),
-                    };
-                    ensure_declared_series(&declared, series, source)?;
+                    ensure_declared_series(&state_series_schema(state_schema), series, source)?;
                 }
             }
             FusedChunk::State(chunk)
@@ -3566,9 +3341,7 @@ fn ensure_declared_series(
 
 /// A failure in the handover's own error type.
 fn failed(reason: String) -> BoxedError {
-    BoxedError::new(common_query::error::Error::from(
-        DataFusionError::Execution(reason),
-    ))
+    boxed(DataFusionError::Execution(reason))
 }
 
 /// The native histogram column of one evaluated field.
@@ -3621,8 +3394,13 @@ fn canonical_histogram(view: &HistogramView<'_>) -> NativeHistogram {
     }
 }
 
-/// The batches one execution of [`FusedSeriesExec`] yields.
-pub struct FusedSeriesStream {
+/// One partition's execution of the tree: the inputs it reads and the executor they feed.
+///
+/// The stream wrapping it decides what it pulls from the executor: rows, evaluated chunks or
+/// exported state.
+struct FusedExecution {
+    /// Aborts on drop unless the execution completed.
+    evidence_claim: Option<EvidenceClaim>,
     /// Every input partition, read concurrently, or `None` once they all ended.
     ///
     /// Each decoder holds its current batch, decoded chunks and upstream source. Dropping this on
@@ -3633,23 +3411,8 @@ pub struct FusedSeriesStream {
     executor: Option<NativeExecutor>,
     /// Runtime input IDs for each source index.
     input_ids: Vec<Vec<InputId>>,
-    /// Where each output column comes from.
-    classification: Arc<[OutputColumn]>,
-    /// The tag column names, indexed by `OutputColumn::Tag`.
-    tags: Arc<[String]>,
-    /// The schema of every batch this stream yields.
-    output_schema: SchemaRef,
-    /// Whether the root exports aggregate-state chunks.
-    state_mode: bool,
-    /// Whether output is a declared SeriesFrame rather than rows.
-    frame_mode: bool,
-    /// The batches the executor settled since the last poll of the input.
-    ready: VecDeque<RecordBatch>,
-    /// Whether the input ended and everything it settled has been handed out.
+    /// Whether the input ended and everything the tree settled has been handed out.
     done: bool,
-    duplicate_evidence: Option<Arc<DuplicateEvidence>>,
-    evidence_completed: bool,
-    evidence_claim: Option<EvidenceClaim>,
 }
 
 struct EvidenceClaim {
@@ -3664,13 +3427,13 @@ impl EvidenceClaim {
             self.active = false;
         }
     }
-    fn complete(&mut self) -> bool {
-        if self.active {
-            self.active = false;
-            self.evidence.complete()
-        } else {
-            false
+
+    /// Completes this partition's claim, answering the duplicate verdict once every partition has.
+    fn complete(&mut self) -> Option<DuplicateCandidate> {
+        if !std::mem::replace(&mut self.active, false) || !self.evidence.complete() {
+            return None;
         }
+        self.evidence.take_verdict()
     }
 }
 
@@ -3680,8 +3443,74 @@ impl Drop for EvidenceClaim {
     }
 }
 
-impl FusedSeriesStream {
-    /// Hands one raw chunk over and queues what it settled.
+impl FusedExecution {
+    /// Runs the tree until `settled` takes an output from it, or until the input and everything
+    /// the tree settled from it are both exhausted.
+    fn poll_settled<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        mut settled: impl FnMut(&mut NativeExecutor) -> DataFusionResult<Option<T>>,
+    ) -> Poll<Option<DataFusionResult<T>>> {
+        for _ in 0..POLL_BUDGET {
+            if self.done {
+                return Poll::Ready(None);
+            }
+            match self.executor.as_mut().map_or(Ok(None), &mut settled) {
+                Ok(Some(output)) => return Poll::Ready(Some(Ok(output))),
+                Ok(None) => {}
+                Err(error) => return Poll::Ready(Some(Err(self.fail(error)))),
+            }
+            let Some(inputs) = self.inputs.as_mut() else {
+                // The input ended and the tree has nothing more: closing the execution returns its
+                // reservations now rather than when the stream is dropped.
+                self.done = true;
+                self.executor = None;
+                if let Some(candidate) = self
+                    .evidence_claim
+                    .as_mut()
+                    .and_then(EvidenceClaim::complete)
+                {
+                    let error = DataFusionError::Execution(candidate.message());
+                    return Poll::Ready(Some(Err(self.fail(error))));
+                }
+                return Poll::Ready(None);
+            };
+            match Pin::new(inputs).poll_next(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => {
+                    self.inputs = None;
+                    // Only the input is ended here; the answers are pulled one per poll above, so
+                    // each leaves as the tree settles it rather than all at once.
+                    if let Some(executor) = self.executor.as_mut()
+                        && let Err(error) = executor.end_of_input()
+                    {
+                        return Poll::Ready(Some(Err(self.fail(error))));
+                    }
+                }
+                Poll::Ready(Some(Err(error))) => {
+                    let error = DataFusionError::External(Box::new(error));
+                    return Poll::Ready(Some(Err(self.fail(error))));
+                }
+                Poll::Ready(Some(Ok(feed))) => {
+                    if let Err(error) = self.push(feed) {
+                        return Poll::Ready(Some(Err(self.fail(error))));
+                    }
+                }
+            }
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+
+    /// The evaluated chunks the tree settles.
+    fn evaluated(mut self) -> impl Stream<Item = Result<EvaluatedChunk, BoxedError>> + Send {
+        futures::stream::poll_fn(move |cx| {
+            self.poll_settled(cx, NativeExecutor::next_chunk)
+                .map_err(boxed)
+        })
+    }
+
+    /// Hands one input chunk to the tree.
     fn push(&mut self, feed: FusedFeed) -> DataFusionResult<()> {
         let FusedFeed {
             source,
@@ -3709,14 +3538,13 @@ impl FusedSeriesStream {
         // payload, so it is never bound to several inputs -- and it stays refused either way.
         if let [input_id] = input_ids.as_slice() {
             match chunk {
-                FusedChunk::Raw(value) => executor.push_raw(*input_id, value)?,
-                FusedChunk::Evaluated(value) => executor.push_evaluated(*input_id, value)?,
-                FusedChunk::State(chunk) => executor.push_state(*input_id, chunk)?,
+                FusedChunk::Raw(value) => executor.push_raw(*input_id, value),
+                FusedChunk::Evaluated(value) => executor.push_evaluated(*input_id, value),
+                FusedChunk::State(chunk) => executor.push_state(*input_id, chunk),
             }
         } else {
-            let chunk = Some(chunk);
             for input_id in input_ids {
-                match chunk.as_ref().expect("the feed is read at most twice") {
+                match &chunk {
                     FusedChunk::Raw(value) => executor.push_raw(*input_id, value.clone())?,
                     FusedChunk::Evaluated(value) => {
                         executor.push_evaluated(*input_id, value.clone())?
@@ -3732,200 +3560,35 @@ impl FusedSeriesStream {
                     }
                 }
             }
-        }
-        if self.frame_mode || self.state_mode {
-            Ok(())
-        } else {
-            let mut settled = Vec::new();
-            while let Some(chunk) = executor.next_chunk()? {
-                settled.push(chunk);
-            }
-            for chunk in settled {
-                self.convert_rows(chunk)?;
-            }
             Ok(())
         }
     }
 
-    /// Ends the input, so the tree settles what it was holding.
+    /// Ends the execution in `error`, releasing the executor and the inputs.
     ///
-    /// `finish()` would be the same thing plus a drain, but the drain collects: it holds the whole
-    /// answer in a `Vec` before anything is handed out, so a tree that answers many chunks after its
-    /// input ends would sit on all of them while the consumer waits for the first. Only the input is
-    /// ended here, and the answers are pulled one per call below, so each chunk leaves as the tree
-    /// settles it and what has not been pulled yet stays charged to the node holding it.
-    fn close_input(&mut self) -> DataFusionResult<()> {
-        match self.executor.as_mut() {
-            Some(executor) => executor.end_of_input(),
-            // Every answer was pulled and the execution closed itself.
-            None => Ok(()),
-        }
-    }
-
-    /// Pulls the next answer the tree settles after its input ended, or `None` when it has none.
-    ///
-    /// One chunk per call is what keeps this a stream: collecting them first would hold the whole
-    /// answer while the consumer waits for the first, and would charge the pool for all of it at
-    /// once. `None` is also when the execution closes and returns its reservations, so it is
-    /// dropped here rather than staying alive until the stream is.
-    fn pull_one(&mut self) -> DataFusionResult<Option<EvaluatedChunk>> {
-        if self.state_mode {
-            return Ok(None);
-        }
-        let Some(executor) = self.executor.as_mut() else {
-            return Ok(None);
-        };
-        match executor.next_chunk() {
-            Ok(Some(chunk)) => Ok(Some(chunk)),
-            Ok(None) => {
-                self.executor = None;
-                Ok(None)
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    /// Ends the stream in an error, releasing the execution and the inputs.
-    ///
-    /// An ordinary drop of the stream releases all of this as well, so this is not about the last
-    /// release: it is about a consumer that keeps the terminated stream, which would otherwise
-    /// hold the evaluator, the decoder's held batch and chunks, and the plan upstream of it.
-    fn fail(&mut self) {
+    /// An ordinary drop releases all of this as well; this is for a consumer that keeps the
+    /// terminated stream, which would otherwise hold the evaluator, the decoders' held batches and
+    /// the plan upstream of them.
+    fn fail(&mut self, error: DataFusionError) -> DataFusionError {
         self.done = true;
-        if !self.evidence_completed {
-            if let Some(claim) = &mut self.evidence_claim {
-                claim.abort();
-            }
-            self.evidence_completed = true;
+        if let Some(claim) = &mut self.evidence_claim {
+            claim.abort();
         }
         self.executor = None;
         self.inputs = None;
-        // This reservation belongs only to this execution. Release it even if the consumer keeps
-        // the failed stream and the plan alive.
-        // A batch queued before the error was settled by a run that has now stopped.
-        self.ready.clear();
-    }
-
-    /// Converts one settled chunk into a row batch. Evaluated frames leave this driver as chunks.
-    fn convert_rows(&mut self, chunk: EvaluatedChunk) -> DataFusionResult<()> {
-        let batch = series_to_record_batch(
-            &self.classification,
-            &self.tags,
-            &self.output_schema,
-            &chunk,
-        )?;
-        self.ready.push_back(batch);
-        Ok(())
+        error
     }
 }
 
-enum FusedOutput {
-    Rows(RecordBatch),
-    Evaluated(EvaluatedChunk),
-    /// Aggregate state decoded from a declared state frame.
-    State(StateChunk),
-}
-
-impl FusedSeriesStream {
-    fn poll_output(&mut self, cx: &mut Context<'_>) -> Poll<Option<DataFusionResult<FusedOutput>>> {
-        for _ in 0..POLL_BUDGET {
-            if let Some(batch) = self.ready.pop_front() {
-                return Poll::Ready(Some(Ok(FusedOutput::Rows(batch))));
-            }
-            if self.state_mode && !self.done {
-                match self
-                    .executor
-                    .as_mut()
-                    .map_or(Ok(None), NativeExecutor::next_state)
-                {
-                    Ok(Some(chunk)) => return Poll::Ready(Some(Ok(FusedOutput::State(chunk)))),
-                    Ok(None) if self.inputs.is_none() => self.executor = None,
-                    Ok(None) => {}
-                    Err(error) => {
-                        self.fail();
-                        return Poll::Ready(Some(Err(error)));
-                    }
-                }
-            }
-            if self.frame_mode && !self.done {
-                match self
-                    .executor
-                    .as_mut()
-                    .map_or(Ok(None), NativeExecutor::next_chunk)
-                {
-                    Ok(Some(chunk)) => return Poll::Ready(Some(Ok(FusedOutput::Evaluated(chunk)))),
-                    Ok(None) if self.inputs.is_none() => self.executor = None,
-                    Ok(None) => {}
-                    Err(error) => {
-                        self.fail();
-                        return Poll::Ready(Some(Err(error)));
-                    }
-                }
-            }
-            if self.done {
-                return Poll::Ready(None);
-            }
-            let Some(inputs) = self.inputs.as_mut() else {
-                match self.pull_one() {
-                    Ok(Some(chunk)) if self.frame_mode => {
-                        return Poll::Ready(Some(Ok(FusedOutput::Evaluated(chunk))));
-                    }
-                    Ok(Some(chunk)) => {
-                        if let Err(error) = self.convert_rows(chunk) {
-                            self.fail();
-                            return Poll::Ready(Some(Err(error)));
-                        }
-                    }
-                    Ok(None) => {
-                        self.done = true;
-                        if self
-                            .evidence_claim
-                            .as_mut()
-                            .is_some_and(EvidenceClaim::complete)
-                            && let Some(candidate) = self
-                                .duplicate_evidence
-                                .as_ref()
-                                .and_then(|evidence| evidence.take_verdict())
-                        {
-                            self.fail();
-                            return Poll::Ready(Some(Err(DataFusionError::Execution(
-                                candidate.message(),
-                            ))));
-                        }
-                        self.evidence_completed = true;
-                        continue;
-                    }
-                    Err(error) => {
-                        self.fail();
-                        return Poll::Ready(Some(Err(error)));
-                    }
-                }
-                continue;
-            };
-            match Pin::new(inputs).poll_next(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(None) => {
-                    self.inputs = None;
-                    if let Err(error) = self.close_input() {
-                        self.fail();
-                        return Poll::Ready(Some(Err(error)));
-                    }
-                }
-                Poll::Ready(Some(Err(error))) => {
-                    self.fail();
-                    return Poll::Ready(Some(Err(DataFusionError::External(Box::new(error)))));
-                }
-                Poll::Ready(Some(Ok(feed))) => {
-                    if let Err(error) = self.push(feed) {
-                        self.fail();
-                        return Poll::Ready(Some(Err(error)));
-                    }
-                }
-            }
-        }
-        cx.waker().wake_by_ref();
-        Poll::Pending
-    }
+/// The row batches one execution of [`FusedSeriesExec`] yields.
+pub struct FusedSeriesStream {
+    execution: FusedExecution,
+    /// Where each output column comes from.
+    classification: Arc<[OutputColumn]>,
+    /// The tag column names, indexed by `OutputColumn::Tag`.
+    tags: Arc<[String]>,
+    /// The schema of every batch this stream yields.
+    output_schema: SchemaRef,
 }
 
 impl RecordBatchStream for FusedSeriesStream {
@@ -3938,40 +3601,39 @@ impl Stream for FusedSeriesStream {
     type Item = DataFusionResult<RecordBatch>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match self.poll_output(cx) {
-            Poll::Ready(Some(Ok(FusedOutput::Rows(batch)))) => Poll::Ready(Some(Ok(batch))),
-            Poll::Ready(Some(Ok(FusedOutput::Evaluated(_) | FusedOutput::State(_)))) => {
-                self.fail();
-                Poll::Ready(Some(Err(DataFusionError::Internal(
-                    "evaluated chunk reached the row stream adapter".into(),
-                ))))
-            }
-            Poll::Ready(Some(Err(error))) => Poll::Ready(Some(Err(error))),
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Pending => Poll::Pending,
-        }
+        let Self {
+            execution,
+            classification,
+            tags,
+            output_schema,
+        } = &mut *self;
+        execution.poll_settled(cx, |executor| {
+            executor
+                .next_chunk()?
+                .map(|chunk| series_to_record_batch(classification, tags, output_schema, &chunk))
+                .transpose()
+        })
     }
 }
 
-/// The tree's evaluated output, handed over as the chunks a native consumer reads.
-struct FusedEvaluatedChunks {
-    source: SendableEvaluatedSeriesStream,
+fn boxed(error: DataFusionError) -> BoxedError {
+    BoxedError::new(common_query::error::Error::from(error))
 }
 
-impl Stream for FusedEvaluatedChunks {
-    type Item = Result<HandedSeriesChunk, BoxedError>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match Pin::new(&mut self.source).poll_next(cx) {
-            Poll::Ready(Some(Ok((series, is_last)))) => {
-                Poll::Ready(Some(Ok(HandedSeriesChunk::uncharged(
-                    SeriesChunk::Evaluated(EvaluatedChunk { series, is_last }),
-                ))))
-            }
-            Poll::Ready(Some(Err(error))) => Poll::Ready(Some(Err(error))),
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Pending => Poll::Pending,
-        }
+/// The groups of the next state chunk a `Partial` root exports, with the charge they carry.
+fn next_state_series(
+    executor: &mut NativeExecutor,
+) -> DataFusionResult<Option<(Vec<StateSeries>, Option<MemoryReservation>)>> {
+    match executor.next_state()? {
+        Some(StateChunk::Series {
+            series,
+            reservation,
+            ..
+        }) => Ok(Some((series, reservation))),
+        Some(StateChunk::Row(_)) => Err(DataFusionError::Internal(
+            "row state reached the state export".into(),
+        )),
+        None => Ok(None),
     }
 }
 
@@ -3981,7 +3643,7 @@ impl Stream for FusedEvaluatedChunks {
 /// one group and holds it is holding the bytes of the batch that group was folded in, so the
 /// reservation is shared by every group of that batch and released with the last of them.
 struct FusedStateChunks {
-    source: FusedSeriesStream,
+    execution: FusedExecution,
     /// The layout every group of this export was folded on.
     declared: Arc<AggregateStateSchema>,
     /// The groups of the batch last taken off the tree, in the order it folded them, each with a
@@ -3990,10 +3652,7 @@ struct FusedStateChunks {
     /// The reference is taken once per group rather than held by this stream, so the batch's charge
     /// is released when the last group a consumer holds is dropped - not when this stream is polled
     /// again, and not when it goes away either.
-    pending: std::vec::IntoIter<(
-        datatypes::series::aggregate_state::StateSeries,
-        Option<Arc<MemoryReservation>>,
-    )>,
+    pending: std::vec::IntoIter<(StateSeries, Option<Arc<MemoryReservation>>)>,
 }
 
 impl Stream for FusedStateChunks {
@@ -4018,106 +3677,38 @@ impl Stream for FusedStateChunks {
                     None => HandedSeriesChunk::uncharged(chunk),
                 })));
             }
-            match Pin::new(&mut this.source).poll_output(cx) {
-                Poll::Ready(Some(Ok(FusedOutput::State(chunk)))) => {
-                    let StateChunk::Series {
-                        series,
-                        reservation,
-                        ..
-                    } = chunk
-                    else {
-                        Pin::new(&mut this.source).fail();
-                        return Poll::Ready(Some(Err(BoxedError::new(
-                            common_query::error::Error::from(DataFusionError::Internal(
-                                "row state reached the state chunk stream".into(),
-                            )),
-                        ))));
-                    };
-                    this.pending = {
-                        // One reference per group, so none of them is this stream's to hold.
-                        let held = reservation.map(Arc::new);
-                        series
-                            .into_iter()
-                            .map(|group| (group, held.clone()))
-                            .collect::<Vec<_>>()
-                            .into_iter()
-                    };
+            match std::task::ready!(this.execution.poll_settled(cx, next_state_series)) {
+                Some(Ok((series, reservation))) => {
+                    let held = reservation.map(Arc::new);
+                    this.pending = series
+                        .into_iter()
+                        .map(|group| (group, held.clone()))
+                        .collect::<Vec<_>>()
+                        .into_iter();
                 }
-                Poll::Ready(Some(Ok(_))) => {
-                    Pin::new(&mut this.source).fail();
-                    return Poll::Ready(Some(Err(BoxedError::new(
-                        common_query::error::Error::from(DataFusionError::Internal(
-                            "non-state output reached the state chunk stream".into(),
-                        )),
-                    ))));
-                }
-                Poll::Ready(Some(Err(error))) => {
-                    Pin::new(&mut this.source).fail();
-                    return Poll::Ready(Some(Err(BoxedError::new(
-                        common_query::error::Error::from(error),
-                    ))));
-                }
-                Poll::Ready(None) => return Poll::Ready(None),
-                Poll::Pending => return Poll::Pending,
+                Some(Err(error)) => return Poll::Ready(Some(Err(boxed(error)))),
+                None => return Poll::Ready(None),
             }
         }
     }
 }
 
-struct FusedEvaluatedStream {
-    source: FusedSeriesStream,
-}
-
-impl Stream for FusedEvaluatedStream {
-    type Item = Result<(datatypes::series::samples::Series, bool), common_error::ext::BoxedError>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match Pin::new(&mut self.source).poll_output(cx) {
-            Poll::Ready(Some(Ok(FusedOutput::Evaluated(chunk)))) => {
-                Poll::Ready(Some(Ok((chunk.series, chunk.is_last))))
-            }
-            Poll::Ready(Some(Ok(FusedOutput::Rows(_) | FusedOutput::State(_)))) => {
-                Pin::new(&mut self.source).fail();
-                Poll::Ready(Some(Err(common_error::ext::BoxedError::new(
-                    common_query::error::Error::from(DataFusionError::Internal(
-                        "row batch reached the evaluated stream adapter".into(),
-                    )),
-                ))))
-            }
-            Poll::Ready(Some(Err(error))) => {
-                Pin::new(&mut self.source).fail();
-                Poll::Ready(Some(Err(common_error::ext::BoxedError::new(
-                    common_query::error::Error::from(error),
-                ))))
-            }
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Pending => Poll::Pending,
-        }
-    }
-}
-
+/// Exported state, handed to the frame packer one group at a time.
 struct FusedStateStream {
-    source: FusedSeriesStream,
+    execution: FusedExecution,
     /// The series of the one producer chunk being handed out.
-    pending: std::vec::IntoIter<datatypes::series::aggregate_state::StateSeries>,
+    pending: std::vec::IntoIter<StateSeries>,
     /// What that chunk still holds, released once its last series has been handed out.
     reservation: Option<MemoryReservation>,
 }
 
-impl FusedStateStream {
-    /// Drops what this stream still held and ends it: the packer above reads nothing more.
-    fn finish(&mut self) {
-        self.pending = Vec::new().into_iter();
-        self.reservation = None;
-    }
-}
-
 impl Stream for FusedStateStream {
-    type Item = Result<(datatypes::series::aggregate_state::StateSeries, bool), BoxedError>;
+    type Item = Result<(StateSeries, bool), BoxedError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = &mut *self;
         loop {
-            if let Some(series) = self.pending.next() {
+            if let Some(series) = this.pending.next() {
                 // is_last closes this producer's partial chunk chain; Final still merges every
                 // producer's contribution before completing a group.
                 return Poll::Ready(Some(Ok((series, true))));
@@ -4127,47 +3718,15 @@ impl Stream for FusedStateStream {
             // this point is what keeps the last series' payload accounted for while the packer
             // still reads it; dropping the exhausted iterator here keeps its spare capacity from
             // outliving the charge that covered it.
-            self.reservation = None;
-            self.pending = Vec::new().into_iter();
-            match Pin::new(&mut self.source).poll_output(cx) {
-                Poll::Ready(Some(Ok(FusedOutput::State(chunk)))) => {
-                    let StateChunk::Series {
-                        series,
-                        reservation,
-                        ..
-                    } = chunk
-                    else {
-                        Pin::new(&mut self.source).fail();
-                        self.finish();
-                        return Poll::Ready(Some(Err(BoxedError::new(
-                            common_query::error::Error::from(DataFusionError::Internal(
-                                "row state reached state export stream".into(),
-                            )),
-                        ))));
-                    };
-                    self.pending = series.into_iter();
-                    self.reservation = reservation;
+            this.reservation = None;
+            this.pending = Vec::new().into_iter();
+            match std::task::ready!(this.execution.poll_settled(cx, next_state_series)) {
+                Some(Ok((series, reservation))) => {
+                    this.pending = series.into_iter();
+                    this.reservation = reservation;
                 }
-                Poll::Ready(Some(Ok(_))) => {
-                    Pin::new(&mut self.source).fail();
-                    self.finish();
-                    return Poll::Ready(Some(Err(BoxedError::new(
-                        common_query::error::Error::from(DataFusionError::Internal(
-                            "non-state output reached state stream".into(),
-                        )),
-                    ))));
-                }
-                Poll::Ready(Some(Err(error))) => {
-                    self.finish();
-                    return Poll::Ready(Some(Err(BoxedError::new(
-                        common_query::error::Error::from(error),
-                    ))));
-                }
-                Poll::Ready(None) => {
-                    self.finish();
-                    return Poll::Ready(None);
-                }
-                Poll::Pending => return Poll::Pending,
+                Some(Err(error)) => return Poll::Ready(Some(Err(boxed(error)))),
+                None => return Poll::Ready(None),
             }
         }
     }

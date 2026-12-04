@@ -184,7 +184,7 @@ impl<T: Tracker> DeltaStorage<T> {
     /// Common implementation for fetching manifests from entries in parallel.
     pub(crate) async fn fetch_manifests_from_entries(
         &self,
-        entries: Vec<(ManifestVersion, Entry)>,
+        entries: &[(ManifestVersion, Entry)],
     ) -> Result<Vec<(ManifestVersion, Vec<u8>)>> {
         if entries.is_empty() {
             return Ok(vec![]);
@@ -254,7 +254,7 @@ impl<T: Tracker> DeltaStorage<T> {
         end_version: ManifestVersion,
     ) -> Result<Vec<(ManifestVersion, Vec<u8>)>> {
         let manifests = self.scan(start_version, end_version).await?;
-        self.fetch_manifests_from_entries(manifests).await
+        self.fetch_manifests_from_entries(&manifests).await
     }
 
     /// Save the delta manifest file.

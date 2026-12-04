@@ -23,12 +23,14 @@ use api::helper::{
     proto_value_type_match,
 };
 use api::v1::column_def::options_from_column_schema;
+use api::v1::value::ValueData;
 use api::v1::{ColumnDataType, ColumnSchema, OpType, Rows, SemanticType, Value, WriteHint};
 use common_telemetry::info;
-use datatypes::arrow::array::{Array, ArrayRef};
+use datatypes::arrow::array::{Array, ArrayRef, AsArray};
 use datatypes::arrow::datatypes::DataType as ArrowDataType;
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::prelude::DataType;
+use mito_codec::row_converter::sparse::MAX_SPARSE_KEY_BYTES;
 use partition::expr::PartitionExpr;
 use prometheus::HistogramTimer;
 use prost::Message;
@@ -63,6 +65,7 @@ use crate::memtable::MemtableId;
 use crate::memtable::bulk::part::BulkPart;
 use crate::metrics::COMPACTION_ELAPSED_TOTAL;
 use crate::region::MitoRegionRef;
+use crate::region::catchup::TakeoverPrepared;
 use crate::region::options::RegionOptions;
 use crate::sst::file::FileMeta;
 use crate::sst::index::{IndexBuildType, ResultMpscSender};
@@ -183,6 +186,20 @@ impl WriteRequest {
                 reason: "sparse regions require pre-encoded primary keys",
             }
         );
+        if self.primary_key_encoding() == PrimaryKeyEncoding::Sparse
+            && let Some(index) = self.column_index_by_name(PRIMARY_KEY_COLUMN_NAME)
+        {
+            ensure!(
+                !self.rows.rows.iter().any(|row| matches!(
+                    &row.values[index].value_data,
+                    Some(ValueData::BinaryValue(key)) if key.len() > MAX_SPARSE_KEY_BYTES
+                )),
+                InvalidRequestSnafu {
+                    region_id: self.region_id,
+                    reason: oversized_sparse_key_reason(),
+                }
+            );
+        }
         Ok(())
     }
 
@@ -631,6 +648,13 @@ pub fn check_bulk_insert_batch(metadata: &RegionMetadata, batch: &RecordBatch) -
                 ),
             }
         );
+        ensure!(
+            !sparse_key_array_exceeds_limit(primary_key.as_ref()),
+            InvalidRequestSnafu {
+                region_id,
+                reason: oversized_sparse_key_reason(),
+            }
+        );
     }
     let mut needs_fill = false;
     check_request_columns(region_id, metadata, columns, |column| {
@@ -642,6 +666,30 @@ pub fn check_bulk_insert_batch(metadata: &RegionMetadata, batch: &RecordBatch) -
         }
     })?;
     Ok(needs_fill)
+}
+
+fn oversized_sparse_key_reason() -> String {
+    format!("encoded sparse primary key exceeds {MAX_SPARSE_KEY_BYTES} bytes")
+}
+
+/// Checks lengths after the bulk schema has established the Binary key type.
+fn sparse_key_array_exceeds_limit(keys: &dyn Array) -> bool {
+    if let Some(dictionary) = keys.as_any_dictionary_opt() {
+        let values = dictionary.values().as_binary::<i32>();
+        values
+            .iter()
+            .flatten()
+            .any(|key| key.len() > MAX_SPARSE_KEY_BYTES)
+            && dictionary
+                .normalized_keys()
+                .into_iter()
+                .any(|index| values.value_length(index) as usize > MAX_SPARSE_KEY_BYTES)
+    } else {
+        keys.as_binary::<i32>()
+            .iter()
+            .flatten()
+            .any(|key| key.len() > MAX_SPARSE_KEY_BYTES)
+    }
 }
 
 /// Validate proto value schema.
@@ -894,12 +942,13 @@ impl WorkerRequest {
         region_id: RegionId,
         request: RegionCatchupRequest,
         entry_receiver: Option<WalEntryReceiver>,
+        takeover: Option<Result<TakeoverPrepared>>,
     ) -> (WorkerRequest, Receiver<Result<AffectedRows>>) {
         let (sender, receiver) = oneshot::channel();
         let worker_request = WorkerRequest::Ddl(SenderDdlRequest {
             region_id,
             sender: sender.into(),
-            request: DdlRequest::Catchup((request, entry_receiver)),
+            request: DdlRequest::Catchup((request, entry_receiver, takeover)),
         });
         (worker_request, receiver)
     }
@@ -1006,7 +1055,7 @@ impl WorkerRequest {
             RegionRequest::Catchup(v) => WorkerRequest::Ddl(SenderDdlRequest {
                 region_id,
                 sender: sender.into(),
-                request: DdlRequest::Catchup((v, None)),
+                request: DdlRequest::Catchup((v, None, None)),
             }),
             RegionRequest::EnterStaging(v) => WorkerRequest::Ddl(SenderDdlRequest {
                 region_id,
@@ -1085,6 +1134,7 @@ impl WorkerRequest {
             input_regions,
             region_mapping,
             new_partition_exprs,
+            validate_only,
         }: store_api::region_engine::RemapManifestsRequest,
     ) -> Result<(WorkerRequest, Receiver<Result<HashMap<RegionId, String>>>)> {
         let (sender, receiver) = oneshot::channel();
@@ -1105,6 +1155,7 @@ impl WorkerRequest {
             input_regions,
             region_mapping,
             new_partition_exprs,
+            validate_only,
             sender,
         };
 
@@ -1143,7 +1194,13 @@ pub(crate) enum DdlRequest {
     Compact(RegionCompactRequest),
     BuildIndex(RegionBuildIndexRequest),
     Truncate(RegionTruncateRequest),
-    Catchup((RegionCatchupRequest, Option<WalEntryReceiver>)),
+    Catchup(
+        (
+            RegionCatchupRequest,
+            Option<WalEntryReceiver>,
+            Option<Result<TakeoverPrepared>>,
+        ),
+    ),
     EnterStaging(EnterStagingRequest),
     ApplyStagingManifest(ApplyStagingManifestRequest),
 }
@@ -1216,11 +1273,20 @@ pub(crate) enum BackgroundNotify {
     },
     /// The catchup again of a region that awaited its Leader lease has finished.
     CaughtUpAgain(CaughtUpAgain),
-    /// The region became writable and may have pending tails to replay.
+    /// A catchup committed the handover of a region, whose edit the worker applies.
+    HandedOver(HandedOver),
+    /// The region became writable and may have pending tails to replay, or work due once it is a
+    /// writable leader with its Leader lease.
     RegionBecameWritable,
     /// A lease ended the region's wait for its Leader lease, so the work the wait deferred may
     /// start.
     LeaderLeaseWaitEnded,
+    /// A save of the region's backfilled metadata found it not a writable leader with its
+    /// Leader lease, so it saved nothing.
+    BackfillDeferred {
+        /// The instance the save ran on.
+        region: MitoRegionRef,
+    },
     /// A role change left the region unable to replay its tails (see
     /// [MitoRegion::can_replay_tails](crate::region::MitoRegion::can_replay_tails)); a running
     /// replay is cancelled.
@@ -1286,8 +1352,10 @@ impl BackgroundNotify {
             | Self::RegionFenced
             | Self::RegionReloaded { .. }
             | Self::CaughtUpAgain(_)
+            | Self::HandedOver(_)
             | Self::RegionBecameWritable
             | Self::LeaderLeaseWaitEnded
+            | Self::BackfillDeferred { .. }
             | Self::RegionCannotReplay { .. }
             | Self::TailReplayCommitted { .. }
             | Self::TailReplayEnded
@@ -1531,7 +1599,9 @@ impl Waiters {
 /// Transient execution semantics; this is never serialized into the manifest.
 #[derive(Debug)]
 pub(crate) enum RegionEditKind {
-    Import,
+    Import {
+        external: bool,
+    },
     #[cfg(feature = "enterprise")]
     Compaction(Box<crate::engine::table_compaction::PublicationContext>),
 }
@@ -1562,7 +1632,7 @@ impl RegionEditRequest {
             region_id,
             edit,
             preload_sst_cache,
-            kind: RegionEditKind::Import,
+            kind: RegionEditKind::Import { external: true },
             waiters: Waiters::one(waiter),
             staging_partition_expr: None,
         }
@@ -1570,12 +1640,27 @@ impl RegionEditRequest {
 
     /// Binds the edit to the staging for `partition_expr`.
     pub(crate) fn for_staging(mut self, partition_expr: String) -> Self {
+        self.kind = RegionEditKind::Import { external: false };
         self.staging_partition_expr = Some(partition_expr);
+        self
+    }
+
+    /// Preserves the provenance of SSTs copied from a source region's manifest.
+    pub(crate) fn for_copy_region(mut self) -> Self {
+        self.kind = RegionEditKind::Import { external: false };
         self
     }
 }
 
-/// Notifies the regin the result of editing region.
+/// Whether the worker needs to install the edit in the in-memory version.
+#[derive(Debug)]
+pub(crate) enum RegionEditOutcome {
+    Written,
+    #[cfg(feature = "enterprise")]
+    AlreadyApplied,
+}
+
+/// Notifies the region of the result of editing its manifest.
 #[derive(Debug)]
 pub(crate) struct RegionEditResult {
     /// Region id.
@@ -1587,7 +1672,9 @@ pub(crate) struct RegionEditResult {
     /// Region edit to apply.
     pub(crate) edit: RegionEdit,
     /// Result from the manifest manager.
-    pub(crate) result: std::result::Result<(), Arc<Error>>,
+    pub(crate) result: std::result::Result<RegionEditOutcome, Arc<Error>>,
+    /// Whether to preload Narthex SST files after applying the edit.
+    pub(crate) preload_sst_cache: bool,
     /// Whether region state need to be set to Writable after handling this request.
     pub(crate) update_region_state: bool,
     /// The region is in staging mode before handling this request.
@@ -1618,6 +1705,25 @@ pub(crate) struct CaughtUpAgain {
     pub(crate) result: Result<MitoRegionRef>,
     /// Whether the catchup promotes the region.
     pub(crate) set_writable: bool,
+    /// The candidate lease id of the catchup, which the promotion records.
+    pub(crate) candidate_lease_id: Option<u64>,
+    /// What the engine prepared for a takeover, which commits only after its version and while
+    /// the latest lease is its candidate's.
+    pub(crate) takeover: Option<TakeoverPrepared>,
+    /// Receives the result of the catchup.
+    pub(crate) sender: OptionOutputTx,
+}
+
+/// The handover a catchup committed for a region, see
+/// [hand_over](crate::region::catchup::hand_over).
+#[derive(Debug)]
+pub(crate) struct HandedOver {
+    /// The instance the catchup handed over.
+    pub(crate) region: MitoRegionRef,
+    /// The committed handover edit.
+    pub(crate) edit: RegionEdit,
+    /// The candidate lease id of the catchup, which the promotion records.
+    pub(crate) candidate_lease_id: Option<u64>,
     /// Receives the result of the catchup.
     pub(crate) sender: OptionOutputTx,
 }
@@ -1640,6 +1746,8 @@ pub(crate) struct RemapManifestsRequest {
     pub(crate) region_mapping: HashMap<RegionId, Vec<RegionId>>,
     /// New partition expressions for the new regions.
     pub(crate) new_partition_exprs: HashMap<RegionId, PartitionExpr>,
+    /// Only verify the ownership rule of [`Self::region_id`] instead of remapping.
+    pub(crate) validate_only: bool,
     /// Sender for the result of the remap operation.
     ///
     /// The result is a map from region IDs to their corresponding staging manifest paths.
