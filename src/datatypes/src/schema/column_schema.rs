@@ -69,6 +69,10 @@ pub const HLL_KEY: &str = "greptime:hll";
 pub const KLL_KEY: &str = "greptime:kll";
 /// Key used to store MG options in arrow field's metadata.
 pub const MG_KEY: &str = "greptime:mg";
+/// Key used to mark a relational (external table) column as synthetic: it is
+/// filled from its default constraint at scan time rather than fetched from the
+/// remote table.
+pub const RELATIONAL_SYNTHETIC_KEY: &str = "greptime:relational_synthetic";
 
 /// Keys used in fulltext options
 pub const COLUMN_FULLTEXT_CHANGE_OPT_KEY_ENABLE: &str = "enable";

@@ -958,9 +958,12 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Failed to connect to remote database, connection: {}", connection))]
+    #[snafu(display(
+        "Failed to connect to remote database, connection: {}",
+        redacted_connection
+    ))]
     ConnectRemote {
-        connection: String,
+        redacted_connection: String,
         #[snafu(implicit)]
         location: Location,
         source: BoxedError,

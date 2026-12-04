@@ -19,7 +19,7 @@
 //! Types that cannot be mapped faithfully (e.g. `BIT`, spatial types, a
 //! `DECIMAL` wider than 38 digits, or `TIME`) are rejected rather than
 //! silently degraded. A few types map with documented caveats — `DATETIME`
-//! and `TIMESTAMP` lose their timezone semantics (see `map_timestamp`).
+//! and `TIMESTAMP` lose their timezone semantics.
 
 use std::collections::HashSet;
 use std::net::{IpAddr, ToSocketAddrs};
@@ -62,6 +62,9 @@ pub struct MySqlColumnType {
     pub scale: Option<i64>,
     /// `DATETIME_PRECISION` for `time` / `datetime` / `timestamp`.
     pub fsp: Option<u8>,
+    /// `CHARACTER_SET_NAME`; `"binary"` marks a binary string (e.g. `VARBINARY`
+    /// or a text type declared with the `BINARY` attribute).
+    pub character_set_name: String,
 }
 
 /// A remote column read from `INFORMATION_SCHEMA.COLUMNS`, before its type is
@@ -81,6 +84,7 @@ impl MySqlColumnType {
             precision: None,
             scale: None,
             fsp: None,
+            character_set_name: "utf8mb4".to_string(),
         }
     }
 
@@ -99,83 +103,30 @@ impl MySqlColumnType {
         self.fsp = Some(fsp);
         self
     }
+
+    pub fn with_charset(mut self, charset: impl Into<String>) -> Self {
+        self.character_set_name = charset.into();
+        self
+    }
 }
 
 /// Maps a MySQL column type to a GreptimeDB [`ConcreteDataType`].
+///
+/// The decision table lives in [`common_relational`] and is shared with the
+/// scan side so creation and validation always agree.
 pub fn map_mysql_column_type(col: &MySqlColumnType) -> Result<ConcreteDataType> {
-    let unsigned = col.unsigned;
-    match col.data_type.as_str() {
-        "tinyint" => Ok(if unsigned {
-            ConcreteDataType::uint8_datatype()
-        } else {
-            ConcreteDataType::int8_datatype()
-        }),
-        "smallint" => Ok(if unsigned {
-            ConcreteDataType::uint16_datatype()
-        } else {
-            ConcreteDataType::int16_datatype()
-        }),
-        "mediumint" => Ok(if unsigned {
-            ConcreteDataType::uint32_datatype()
-        } else {
-            ConcreteDataType::int32_datatype()
-        }),
-        "int" | "integer" => Ok(if unsigned {
-            ConcreteDataType::uint32_datatype()
-        } else {
-            ConcreteDataType::int32_datatype()
-        }),
-        "bigint" => Ok(if unsigned {
-            ConcreteDataType::uint64_datatype()
-        } else {
-            ConcreteDataType::int64_datatype()
-        }),
-        "float" => Ok(ConcreteDataType::float32_datatype()),
-        // `REAL` is an alias for `DOUBLE` unless the `REAL_AS_FLOAT` SQL mode
-        // is enabled, in which case it means `FLOAT` (4 bytes). We always map
-        // it to float64 — a harmless widening under that mode (no data lost).
-        "double" | "real" => Ok(ConcreteDataType::float64_datatype()),
-        "decimal" | "numeric" => map_decimal(col.precision, col.scale),
-        "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" | "enum" | "set" => {
-            Ok(ConcreteDataType::string_datatype())
-        }
-        "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob" => {
-            Ok(ConcreteDataType::binary_datatype())
-        }
-        "date" => Ok(ConcreteDataType::date_datatype()),
-        "datetime" | "timestamp" => Ok(map_timestamp(col.fsp)),
-        "year" => Ok(ConcreteDataType::int16_datatype()),
-        "json" => Ok(ConcreteDataType::json_datatype()),
-        other => unsupported(other),
-    }
-}
-
-fn map_decimal(precision: Option<u64>, scale: Option<i64>) -> Result<ConcreteDataType> {
-    // MySQL `DECIMAL` defaults to (10, 0).
-    let precision = precision.unwrap_or(10);
-    let scale = scale.unwrap_or(0);
-    if precision > 38 {
-        return unsupported(format!("`DECIMAL({precision}, {scale})` (precision > 38)"));
-    }
-    if scale < 0 || scale as u64 > precision {
-        return unsupported(format!("`DECIMAL({precision}, {scale})` (invalid scale)"));
-    }
-    Ok(ConcreteDataType::decimal128_datatype(
-        precision as u8,
-        scale as i8,
-    ))
-}
-
-fn map_timestamp(fsp: Option<u8>) -> ConcreteDataType {
-    // NOTE: MySQL `DATETIME` is a literal wall-clock value while `TIMESTAMP` is
-    // normalized to UTC on the server (and converted back on read using the
-    // session `time_zone`). Both are mapped to GreptimeDB's timezone-less
-    // `Timestamp`; callers that need to distinguish them should consult the
-    // original `DATA_TYPE`.
-    match fsp.unwrap_or(0) {
-        0 => ConcreteDataType::timestamp_second_datatype(),
-        1..=3 => ConcreteDataType::timestamp_millisecond_datatype(),
-        _ => ConcreteDataType::timestamp_microsecond_datatype(),
+    match common_relational::from_mysql_type_name(
+        &col.data_type,
+        col.unsigned,
+        col.precision,
+        col.scale,
+        col.fsp,
+        &col.character_set_name,
+    )
+    .and_then(|ty| ty.to_greptime_type())
+    {
+        Some(data_type) => Ok(data_type),
+        None => unsupported(&col.data_type),
     }
 }
 
@@ -218,7 +169,7 @@ async fn resolve_host_ips(connection: &str, host: &str) -> Result<Vec<IpAddr>> {
     .and_then(|res| res.map_err(|e| box_foreign_error(e, connection)))
     .and_then(|res| res.map_err(|e| box_foreign_error(e, connection)))
     .with_context(|_| ConnectRemoteSnafu {
-        connection: redact_connection(connection),
+        redacted_connection: redact_connection(connection),
     })?;
 
     let ips: Vec<IpAddr> = addrs.into_iter().map(|addr| addr.ip()).collect();
@@ -231,7 +182,7 @@ async fn resolve_host_ips(connection: &str, host: &str) -> Result<Vec<IpAddr>> {
             connection,
         ))
         .context(ConnectRemoteSnafu {
-            connection: redact_connection(connection),
+            redacted_connection: redact_connection(connection),
         });
     }
     Ok(ips)
@@ -245,7 +196,7 @@ async fn build_mysql_opts(connection: &str) -> Result<mysql_async::Opts> {
     let opts = mysql_async::Opts::from_url(connection)
         .map_err(|e| box_foreign_error(e, connection))
         .with_context(|_| ConnectRemoteSnafu {
-            connection: redact_connection(connection),
+            redacted_connection: redact_connection(connection),
         })?;
 
     // A Unix-socket connection has no TCP host to resolve; an unresolvable
@@ -265,7 +216,7 @@ async fn build_mysql_opts(connection: &str) -> Result<mysql_async::Opts> {
 }
 
 /// A raw `INFORMATION_SCHEMA.COLUMNS` row decoded by the driver:
-/// (`name`, `data_type`, `column_type`, `precision`, `scale`, `fsp`).
+/// (`name`, `data_type`, `column_type`, `precision`, `scale`, `fsp`, `character_set`).
 type RawColumnRow = (
     String,
     String,
@@ -273,6 +224,7 @@ type RawColumnRow = (
     Option<i64>,
     Option<i64>,
     Option<i64>,
+    String,
 );
 
 /// Connects to the remote MySQL instance and reads the column list of
@@ -295,7 +247,7 @@ pub async fn fetch_mysql_columns(connection: &str, remote_table: &str) -> Result
         .map_err(|_| box_timeout_error("connecting to the remote database", CONNECT_TIMEOUT))
         .and_then(|res| res.map_err(|e| box_foreign_error(e, connection)))
         .with_context(|_| ConnectRemoteSnafu {
-            connection: redact_connection(connection),
+            redacted_connection: redact_connection(connection),
         })?;
     let schema = schema
         .filter(|s| !s.is_empty())
@@ -312,7 +264,7 @@ pub async fn fetch_mysql_columns(connection: &str, remote_table: &str) -> Result
 
     let sql = "SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, \
                CAST(NUMERIC_PRECISION AS SIGNED), CAST(NUMERIC_SCALE AS SIGNED), \
-               CAST(DATETIME_PRECISION AS SIGNED) \
+               CAST(DATETIME_PRECISION AS SIGNED), COALESCE(CHARACTER_SET_NAME, '') \
                FROM INFORMATION_SCHEMA.COLUMNS \
                WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION";
 
@@ -339,13 +291,14 @@ pub async fn fetch_mysql_columns(connection: &str, remote_table: &str) -> Result
     );
 
     let mut columns = Vec::with_capacity(rows.len());
-    for (name, data_type, column_type, precision, scale, fsp) in rows {
+    for (name, data_type, column_type, precision, scale, fsp, character_set_name) in rows {
         let column_type = MySqlColumnType {
             data_type: data_type.to_ascii_lowercase(),
             unsigned: column_type.to_ascii_lowercase().contains("unsigned"),
             precision: precision.map(|v| v as u64),
             scale,
             fsp: fsp.map(|v| v as u8),
+            character_set_name,
         };
         columns.push(MySqlColumn { name, column_type });
     }
@@ -524,6 +477,23 @@ mod tests {
         assert_eq!(
             map_mysql_column_type(&MySqlColumnType::new("binary")).unwrap(),
             ConcreteDataType::binary_datatype()
+        );
+    }
+
+    #[test]
+    fn test_string_binary_charset() {
+        // A text type declared with the `BINARY` attribute (`CHARACTER SET
+        // binary`) is a binary string, not text.
+        assert_eq!(
+            map_mysql_column_type(&MySqlColumnType::new("varchar").with_charset("binary")).unwrap(),
+            ConcreteDataType::binary_datatype()
+        );
+        // A `_bin` collation does not make a column binary: its charset stays
+        // utf8mb4, so it maps to String.
+        assert_eq!(
+            map_mysql_column_type(&MySqlColumnType::new("varchar").with_charset("utf8mb4"))
+                .unwrap(),
+            ConcreteDataType::string_datatype()
         );
     }
 
