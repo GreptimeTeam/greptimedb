@@ -615,10 +615,13 @@ impl DirtyTimeWindows {
                 });
 
         // not sure window_size is zero have any meaning, but just in case
-        if window_size.num_seconds() == 0 {
+        if window_size.num_seconds() <= 0 {
             0
         } else {
-            (total_window_time_range.num_seconds() / window_size.num_seconds()) as usize
+            // Rounds up: calendar windows can be shorter than the probed size, e.g. a
+            // 29-day February against a 30-day probe, and must still be counted.
+            (total_window_time_range.num_seconds().max(0) as u64)
+                .div_ceil(window_size.num_seconds() as u64) as usize
         }
     }
 
@@ -1197,6 +1200,26 @@ mod test {
     }
 
     #[test]
+    fn test_short_calendar_window_gets_flush_budget() {
+        // A dirty February window against a 30-day probed window size.
+        let window_size = chrono::Duration::days(30);
+        let february = (
+            Timestamp::new_second(1706745600),
+            Timestamp::new_second(1709251200),
+        );
+        let mut dirty = DirtyTimeWindows::default();
+        dirty.add_window(february.0, Some(february.1));
+
+        let window_cnt = dirty.effective_count(&window_size.to_std().unwrap());
+        let filter = dirty
+            .gen_filter_exprs("ts", None, window_size, window_cnt, 0, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(vec![february], filter.time_ranges);
+        assert!(dirty.windows.is_empty());
+    }
+
+    #[test]
     fn test_merge_dirty_time_windows_with_bounded_ranges() {
         let window_size = chrono::Duration::seconds(5);
         let testcases = vec![
@@ -1309,6 +1332,22 @@ mod test {
                 ((Timestamp::new_second(8), None), (Timestamp::new_second(5), None)),
                 ((Timestamp::new_second(8), Some(Timestamp::new_second(10))), (Timestamp::new_second(5), Some(Timestamp::new_second(10)))),
                 ((Timestamp::new_second(8), Some(Timestamp::new_second(9))), (Timestamp::new_second(5), Some(Timestamp::new_second(10)))),
+            ],
+        },
+        // Month windows are 28-31 days wide.
+        TestCase{
+            sql: "SELECT date_trunc('month', ts) AS time_window FROM numbers_with_ts GROUP BY time_window;".to_string(),
+            aligns: vec![
+                // 2024-01-01 -> 2024-01-01
+                ((Timestamp::new_second(1704067200), None), (Timestamp::new_second(1704067200), None)),
+                // [2023-12-15, 2024-01-01) -> [2023-12-01, 2024-01-01)
+                ((Timestamp::new_second(1702598400), Some(Timestamp::new_second(1704067200))), (Timestamp::new_second(1701388800), Some(Timestamp::new_second(1704067200)))),
+                // [2024-02-10, 2024-02-11) -> [2024-02-01, 2024-03-01)
+                ((Timestamp::new_second(1707523200), Some(Timestamp::new_second(1707609600))), (Timestamp::new_second(1706745600), Some(Timestamp::new_second(1709251200)))),
+                // [2024-01-10, 2024-01-11) -> [2024-01-01, 2024-02-01)
+                ((Timestamp::new_second(1704844800), Some(Timestamp::new_second(1704931200))), (Timestamp::new_second(1704067200), Some(Timestamp::new_second(1706745600)))),
+                // [1969-01-15, 1969-01-16) -> [1969-01-01, 1969-02-01)
+                ((Timestamp::new_second(-30326400), Some(Timestamp::new_second(-30240000))), (Timestamp::new_second(-31536000), Some(Timestamp::new_second(-28857600)))),
             ],
         }];
 
