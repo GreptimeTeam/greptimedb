@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 
 use auth::PermissionCheckerRef;
 use cache::{PARTITION_INFO_CACHE_NAME, TABLE_FLOWNODE_SET_CACHE_NAME, TABLE_ROUTE_CACHE_NAME};
@@ -461,7 +461,8 @@ impl FrontendBuilder {
                     max_bytes = config.max_bytes(),
                     chunk = ?config.chunk(),
                     tail = ?config.tail(),
-                    ttl = ?config.ttl(),
+                    refresh_interval = ?config.refresh_interval(),
+                    max_age = ?config.max_age(),
                     "PromQL rollup cache enabled"
                 );
                 Some(Arc::new(PromqlRollupCache::new(config)))
@@ -492,6 +493,8 @@ impl FrontendBuilder {
             otlp_resource_info: self.options.otlp.experimental_enable_resource_info,
             suspend: Arc::new(AtomicBool::new(false)),
             promql_rollup_cache,
+            // The refresher is started by `Frontend::start`, which owns the process lifetime.
+            promql_rollup_cache_refresher: Arc::new(Mutex::new(None)),
         })
     }
 }
