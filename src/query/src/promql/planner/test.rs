@@ -56,7 +56,7 @@ use promql::native::plan::{
     AggregateKind, AggregateStage, BoundVectorOp, Grouping, NativeExpr, NativeNode, NativeType,
     ParameterizedOp, unifies_its_own_contributions,
 };
-use promql::vector_match::{Cardinality, FillValues, MatchingLabels};
+use promql::vector_match::{Cardinality, FillValues, MatchingLabels, SetOp};
 use promql_parser::label::{Labels, METRIC_NAME};
 use promql_parser::parser;
 use session::context::{MetricDiscoveryScope, QueryContext, QueryContextRef};
@@ -9657,28 +9657,106 @@ async fn native_alternatives_read_as_one_scan() {
     );
 }
 
-/// Alternatives one scan cannot answer as they are written are refused: a single scan reads one
-/// field list, and one table, for every alternative.
+/// Alternatives that read their own fields read one scan each: MetricsQL gives every `or` group a
+/// selector of its own, so a group's field selection narrows its own scan, and the `or` between the
+/// groups is the set operation a written `or` compiles to.
 #[tokio::test]
-async fn native_alternatives_one_scan_cannot_answer_are_refused() {
-    for (statement, refusal) in [
-        // Alternatives that read different fields: one projection cannot keep them apart.
+async fn native_alternatives_reading_their_own_fields_read_one_scan_each() {
+    for (statement, expected_fields, expected_filters) in [
         (
             r#"some_metric{__field__="field_0", tag_0="x" or __field__="field_1", tag_0="y"}"#,
-            "or_alternatives_select_different_fields",
+            vec![vec!["field_0".to_string()], vec!["field_1".to_string()]],
+            vec![tag_is("tag_0", "x"), tag_is("tag_0", "y")],
         ),
         (
             r#"some_metric{__field__="field_0", tag_0="x" or __field__="field_1"}"#,
-            "or_alternatives_select_different_fields",
-        ),
-        // An alternative that names no field reads the whole table's.
-        (
-            r#"some_metric{__field__="field_0", tag_0="x" or tag_0="y"}"#,
-            "or_alternatives_select_different_fields",
+            vec![vec!["field_0".to_string()], vec!["field_1".to_string()]],
+            vec![tag_is("tag_0", "x")],
         ),
         (
             r#"some_metric{__field__="field_0" or __field__="field_2"}"#,
-            "or_alternatives_select_different_fields",
+            vec![vec!["field_0".to_string()], vec!["field_2".to_string()]],
+            vec![],
+        ),
+    ] {
+        let native = build_native_fused_plan_with_provider(
+            statement,
+            true,
+            native_field_selector_provider().await,
+        )
+        .await;
+        let display = native.display_indent().to_string();
+        let scans = table_scans(&native);
+        let mut projected = scans
+            .iter()
+            .map(|scan| {
+                scan.projected_schema
+                    .fields()
+                    .iter()
+                    .filter(|field| is_value_column(field))
+                    .map(|field| field.name().clone())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        projected.sort();
+        assert_eq!(
+            expected_fields, projected,
+            "`{statement}` reads one scan per group, each projecting its own field: {display}"
+        );
+        for filter in &expected_filters {
+            assert_eq!(
+                1,
+                scans
+                    .iter()
+                    .filter(|scan| scan.filters.contains(filter))
+                    .count(),
+                "`{statement}`: one group's rows filter one scan: {display}"
+            );
+        }
+        let Some(fused) = find_fused_series(&native) else {
+            panic!("`{statement}` plans natively: {display}");
+        };
+        assert_eq!(
+            expected_fields.len(),
+            fused.children().len(),
+            "`{statement}` hands one input per group to the node: {display}"
+        );
+        let NativeExpr::Set { op, .. } = &fused.tree().root().expr else {
+            panic!("`{statement}` unions the groups in one node: {display}");
+        };
+        assert_eq!(
+            SetOp::Or,
+            op.op,
+            "`{statement}`: the groups are unioned as a written `or` is: {display}"
+        );
+    }
+}
+
+/// Alternatives one scan cannot answer as they are written are refused: a single scan reads one
+/// field list, and one table, for every alternative, and a matrix is no operand of a set operation.
+#[tokio::test]
+async fn native_alternatives_one_scan_cannot_answer_are_refused() {
+    for (statement, refusal) in [
+        // An alternative that names no field reads the whole table's, and a set operation pairs its
+        // sides' fields by position.
+        (
+            r#"some_metric{__field__="field_0", tag_0="x" or tag_0="y"}"#,
+            "no_kernel_for_the_statement_shape",
+        ),
+        // A range selector is one matrix, and a set operation takes no matrix operand.
+        (
+            r#"rate(some_metric{__field__="field_0", tag_0="x" or __field__="field_1", tag_0="y"}[5m])"#,
+            "or_alternatives_select_different_fields_in_a_matrix",
+        ),
+        // `absent` reports the labels one selector's matchers name, so one selector with
+        // alternatives is refused whether its groups agree on their field or not.
+        (
+            r#"absent(some_metric{__field__="field_0", tag_0="x" or __field__="field_1", tag_0="y"})"#,
+            "or_alternatives_select_different_fields_in_absent",
+        ),
+        (
+            r#"absent(some_metric{__field__="field_0", tag_0="x" or __field__="field_0", tag_0="y"})"#,
+            "no_kernel_for_the_statement_shape",
         ),
         // An alternative that names a table would have one scan read it for its siblings too.
         (
@@ -9698,6 +9776,123 @@ async fn native_alternatives_one_scan_cannot_answer_are_refused() {
             refusal,
             native_decline_reason(statement, native_field_selector_provider().await).await,
             "`{statement}` is refused: one scan cannot state it"
+        );
+    }
+
+    // A range selector root answers its window's rows from the one instant selection it compiles
+    // to, which a union of selectors is not.
+    let mut stmt = build_eval_stmt(
+        r#"some_metric{__field__="field_0", tag_0="x" or __field__="field_1", tag_0="y"}[5m]"#,
+    );
+    stmt.end = stmt.start;
+    let error = PromPlanner::stmt_to_plan_with_annotations(
+        native_field_selector_provider().await,
+        &stmt,
+        &build_query_engine_state(),
+        None,
+        true,
+    )
+    .await
+    .expect_err("the native route answered a range root with one scan per group");
+    assert_eq!(
+        "or_alternatives_select_different_fields_in_a_matrix",
+        decline_reason(&error),
+        "a range selector root answers stored rows from one instant selection"
+    );
+}
+
+/// `timestamp` answers a selector's own sample times, but the evaluation times of an already
+/// evaluated vector, so a selector that splits into an `or` answers through `timestamp` what the
+/// selector did not.
+#[tokio::test]
+async fn native_timestamp_over_alternative_field_groups_is_refused() {
+    for statement in [
+        r#"timestamp(some_metric{__field__="field_0", tag_0="x" or __field__="field_1", tag_0="y"})"#,
+        r#"timestamp((some_metric{__field__="field_0", tag_0="x" or __field__="field_1", tag_0="y"}))"#,
+        r#"abs(timestamp(some_metric{__field__="field_0" or __field__="field_2"}))"#,
+    ] {
+        assert_eq!(
+            "or_alternatives_select_different_fields_under_timestamp",
+            native_decline_reason(statement, native_field_selector_provider().await).await,
+            "`{statement}` must not answer evaluation times for a split selector's samples"
+        );
+    }
+
+    // An argument that is no such selector is expanded as it is written: `timestamp` of a vector
+    // answers the same grid before and after the groups below it split.
+    for (statement, written_out) in [(
+        r#"timestamp(sum(some_metric{__field__="field_0", tag_0="x" or __field__="field_1", tag_0="y"}))"#,
+        r#"timestamp(sum(some_metric{__field__="field_0", tag_0="x"} or some_metric{__field__="field_1", tag_0="y"}))"#,
+    )] {
+        let native = build_native_fused_plan_with_provider(
+            statement,
+            true,
+            native_field_selector_provider().await,
+        )
+        .await;
+        let display = native.display_indent().to_string();
+        let written = build_native_fused_plan_with_provider(
+            written_out,
+            true,
+            native_field_selector_provider().await,
+        )
+        .await;
+        assert_eq!(
+            written.display_indent().to_string(),
+            display,
+            "`{statement}` plans as `{written_out}`"
+        );
+    }
+}
+
+/// `absent` derives labels from its argument only when that argument is a selector itself, so a
+/// split below it leaves the labels it names empty either way and the statement still plans.
+#[tokio::test]
+async fn native_absent_of_an_operator_over_alternative_field_groups_plans() {
+    for (statement, written_out) in [
+        (
+            r#"absent(sum(some_metric{__field__="field_0", tag_0="x" or __field__="field_1", tag_0="y"}))"#,
+            r#"absent(sum(some_metric{__field__="field_0", tag_0="x"} or some_metric{__field__="field_1", tag_0="y"}))"#,
+        ),
+        (
+            r#"absent(sum(some_metric{__field__="field_0" or __field__="field_2"}))"#,
+            r#"absent(sum(some_metric{__field__="field_0"} or some_metric{__field__="field_2"}))"#,
+        ),
+    ] {
+        let native = build_native_fused_plan_with_provider(
+            statement,
+            true,
+            native_field_selector_provider().await,
+        )
+        .await;
+        let display = native.display_indent().to_string();
+        assert!(
+            find_fused_series(&native).is_some(),
+            "`{statement}` plans natively: {display}"
+        );
+        let written = build_native_fused_plan_with_provider(
+            written_out,
+            true,
+            native_field_selector_provider().await,
+        )
+        .await;
+        assert_eq!(
+            written.display_indent().to_string(),
+            display,
+            "`{statement}` plans as `{written_out}`"
+        );
+    }
+
+    // A selector of its own is the argument whose labels `absent` reads, and an `or` of selectors
+    // states them differently: parenthesized or not, it is refused.
+    for statement in [
+        r#"absent(some_metric{__field__="field_0", tag_0="x" or __field__="field_1", tag_0="y"})"#,
+        r#"absent((some_metric{__field__="field_0", tag_0="x" or __field__="field_1", tag_0="y"}))"#,
+    ] {
+        assert_eq!(
+            "or_alternatives_select_different_fields_in_absent",
+            native_decline_reason(statement, native_field_selector_provider().await).await,
+            "`{statement}` names labels an `or` of selectors states differently"
         );
     }
 }

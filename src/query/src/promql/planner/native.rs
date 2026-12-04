@@ -68,9 +68,11 @@ pub(crate) use promql::native::segment::{
 };
 use promql::raw_time::RawTimeUnit;
 use promql_parser::label::{METRIC_NAME, MatchOp, Matcher, Matchers};
+use promql_parser::parser::token::TokenType;
 use promql_parser::parser::value::ValueType;
 use promql_parser::parser::{
-    EvalStmt, Expr as PromExpr, MatrixSelector, ParenExpr, SubqueryExpr, VectorSelector,
+    AggregateExpr, BinaryExpr, Call, EvalStmt, Expr as PromExpr, FunctionArgs, MatrixSelector,
+    ParenExpr, SubqueryExpr, UnaryExpr, VectorSelector, token,
 };
 use session::context::{MetricDiscoveryScope, QueryContextRef};
 use snafu::{OptionExt, ResultExt, ensure};
@@ -90,7 +92,7 @@ use crate::promql::native_compile::{
 };
 use crate::promql::planner::{
     DB_COLUMN_MATCHER, DEFAULT_FIELD_COLUMN, DEFAULT_TIME_INDEX_COLUMN, FIELD_COLUMN_MATCHER,
-    GrownStack, PromPlanner, SCHEMA_COLUMN_MATCHER,
+    GrownStack, PLANNER_STACK_GROWTH, PLANNER_STACK_RED_ZONE, PromPlanner, SCHEMA_COLUMN_MATCHER,
 };
 use crate::query_engine::QueryEngineState;
 
@@ -1073,6 +1075,13 @@ impl PromPlanner {
             Some(subquery) => subquery.expr.as_ref(),
             None => &stmt.expr,
         };
+        // A selector whose `or` groups read different fields answers the groups' union, one scan
+        // each, as the same `or` written out would.
+        let expanded_expr = match expand_field_groups(effective_expr, sample_window.is_some()) {
+            Ok(expanded) => expanded,
+            Err(reason) => return Ok(declined(reason)),
+        };
+        let effective_expr: &PromExpr = expanded_expr.as_ref().unwrap_or(effective_expr);
         // Each selector records whether `rate` or `increase` reads it, so `rate(a) / b` stays
         // admissible when only `b` has delta temporality.
         let mut selectors = Vec::new();
@@ -2737,8 +2746,10 @@ const MAX_DISCOVERED_METRICS: usize = 1024;
 ///
 /// Alternatives are row filters over one table, so they become one scan's predicate rather than one
 /// scan each: a scan per group would report a twice-kept series twice and hand rows in group order.
-/// What the groups must agree on is what is read: an alternative's `__field__` selection and its
-/// `__name__` / `__schema__` / `__database__` are its own, so one scan refuses what they disagree on.
+/// An alternative's `__name__` / `__schema__` / `__database__` is its own, so one scan refuses what
+/// they disagree on. Its `__field__` selection is its own too, which one projection cannot keep
+/// apart: such a selector becomes one selector per group before its alternatives are read, in
+/// [`one_selector_per_field_group`].
 #[derive(Debug, Clone)]
 struct AlternativeFilters {
     shared: Matchers,
@@ -2824,18 +2835,220 @@ impl AlternativeFilters {
     }
 
     fn merge_refusal(&self) -> Option<&'static str> {
-        if self.alternative_names_a_table {
-            return Some("or_alternatives_name_a_table");
-        }
-        if !self
-            .groups
+        self.alternative_names_a_table
+            .then_some("or_alternatives_name_a_table")
+    }
+}
+
+/// The cause reported for groups that read different fields where their split would need a matrix
+/// operand of a set operation.
+const ALTERNATIVE_FIELDS_IN_A_MATRIX: &str = "or_alternatives_select_different_fields_in_a_matrix";
+
+/// The cause reported for groups that read different fields inside `absent`, which reports the
+/// labels one selector's matchers name rather than those of an `or` of selectors.
+const ALTERNATIVE_FIELDS_IN_ABSENT: &str = "or_alternatives_select_different_fields_in_absent";
+
+/// The cause reported for groups that read different fields under `timestamp`, which answers a
+/// selector's sample times rather than the evaluation times of the `or` it splits into.
+const ALTERNATIVE_FIELDS_UNDER_TIMESTAMP: &str =
+    "or_alternatives_select_different_fields_under_timestamp";
+
+/// Whether `expr` is, parentheses aside, a selector whose `or` groups read fields of their own.
+fn splits_into_field_groups(expr: &PromExpr) -> bool {
+    let mut expr = expr;
+    while let PromExpr::Paren(paren) = expr {
+        expr = &paren.expr;
+    }
+    match expr {
+        PromExpr::VectorSelector(selector) => one_selector_per_field_group(selector).is_some(),
+        _ => false,
+    }
+}
+
+/// The selectors `selector` splits into, one per `or` group that reads fields of its own, or `None`
+/// when its groups read the same fields and one scan answers them all.
+///
+/// MetricsQL gives each `or` group a whole selector: a group's rows and its field selection are its
+/// own, and the answer is the groups' union. A group's `__field__` selection says which field of the
+/// metric that group reads, exactly as a `__field__`-qualified selector of its own would, so groups
+/// that select different ones read different columns and share no projection. `None` also answers a
+/// group that names its own `__name__` / `__schema__` / `__database__`: no group selector carries
+/// it, so the statement is left to [`AlternativeFilters::merge_refusal`].
+fn one_selector_per_field_group(selector: &VectorSelector) -> Option<Vec<VectorSelector>> {
+    let alternatives = AlternativeFilters::of_selector(selector)?;
+    let groups = alternatives.groups;
+    if alternatives.alternative_names_a_table
+        || groups.len() < 2
+        || groups
             .windows(2)
             .all(|pair| pair[0].fields == pair[1].fields)
-        {
-            return Some("or_alternatives_select_different_fields");
-        }
-        None
+    {
+        return None;
     }
+    Some(
+        groups
+            .into_iter()
+            .map(|group| VectorSelector {
+                matchers: Matchers::new(
+                    group
+                        .fields
+                        .into_iter()
+                        .flatten()
+                        .chain(group.rows.matchers)
+                        .collect(),
+                ),
+                ..selector.clone()
+            })
+            .collect(),
+    )
+}
+
+/// `selectors` as the left-associated `or` chain a written `or` of the same selectors parses to.
+fn join_with_or(selectors: Vec<VectorSelector>) -> PromExpr {
+    let mut selectors = selectors.into_iter().map(PromExpr::VectorSelector);
+    let first = selectors
+        .next()
+        .expect("a split selector has at least two groups");
+    selectors.fold(first, |lhs, rhs| {
+        PromExpr::Binary(BinaryExpr {
+            op: TokenType::new(token::T_LOR),
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+            modifier: None,
+        })
+    })
+}
+
+/// The statement with every selector whose `or` groups read different fields split into one
+/// selector per group, joined by `or`; `None` when no selector splits, so the statement is planned
+/// as written.
+///
+/// A split group reads its own field of its own rows, in a scan of its own, and the `or` between the
+/// groups is the one a written `or` compiles to: the sides' series are unioned by label set and grid
+/// point, the left side's value winning. Two groups whose fields differ but whose labels agree are
+/// therefore one label set, and only the left group's sample survives: the matching signature of an
+/// `or` carries no field name, here as in a written `or`, and as in the default `or` of Prometheus
+/// and VictoriaMetrics, whose signatures leave the metric name out.
+///
+/// `answers_stored_rows` marks a range selector root, whose rows the one instant selection it
+/// compiles to answers; it is not followed into the statement, whose matrices are refused instead,
+/// a matrix being no operand of a set operation.
+fn expand_field_groups(
+    expr: &PromExpr,
+    answers_stored_rows: bool,
+) -> std::result::Result<Option<PromExpr>, &'static str> {
+    // The walk is synchronous and its frames are as deep as the expression, so every level checks
+    // the stack it is about to descend on rather than the walk's entry checking it once.
+    stacker::maybe_grow(PLANNER_STACK_RED_ZONE, PLANNER_STACK_GROWTH, || {
+        expand_field_groups_level(expr, answers_stored_rows)
+    })
+}
+
+/// One level of [`expand_field_groups`], whose own descents check the stack again.
+fn expand_field_groups_level(
+    expr: &PromExpr,
+    answers_stored_rows: bool,
+) -> std::result::Result<Option<PromExpr>, &'static str> {
+    Ok(match expr {
+        PromExpr::VectorSelector(selector) => {
+            let Some(groups) = one_selector_per_field_group(selector) else {
+                return Ok(None);
+            };
+            if answers_stored_rows {
+                return Err(ALTERNATIVE_FIELDS_IN_A_MATRIX);
+            }
+            Some(join_with_or(groups))
+        }
+        PromExpr::MatrixSelector(MatrixSelector { vs, .. }) => {
+            if one_selector_per_field_group(vs).is_some() {
+                return Err(ALTERNATIVE_FIELDS_IN_A_MATRIX);
+            }
+            None
+        }
+        PromExpr::Paren(paren) => expand_field_groups(&paren.expr, false)?.map(|expr| {
+            PromExpr::Paren(ParenExpr {
+                expr: Box::new(expr),
+            })
+        }),
+        PromExpr::Unary(unary) => expand_field_groups(&unary.expr, false)?.map(|expr| {
+            PromExpr::Unary(UnaryExpr {
+                expr: Box::new(expr),
+            })
+        }),
+        PromExpr::Subquery(subquery) => expand_field_groups(&subquery.expr, false)?.map(|expr| {
+            PromExpr::Subquery(SubqueryExpr {
+                expr: Box::new(expr),
+                ..subquery.clone()
+            })
+        }),
+        PromExpr::Binary(binary) => {
+            let lhs = expand_field_groups(&binary.lhs, false)?;
+            let rhs = expand_field_groups(&binary.rhs, false)?;
+            (lhs.is_some() || rhs.is_some()).then(|| {
+                PromExpr::Binary(BinaryExpr {
+                    lhs: Box::new(lhs.unwrap_or_else(|| binary.lhs.as_ref().clone())),
+                    rhs: Box::new(rhs.unwrap_or_else(|| binary.rhs.as_ref().clone())),
+                    ..binary.clone()
+                })
+            })
+        }
+        // `timestamp` answers a selector's own sample times but an already evaluated vector's
+        // evaluation times, so a split that turns the selector into an `or` changes the answer.
+        PromExpr::Call(call)
+            if call.func.name == "timestamp"
+                && matches!(call.args.args.as_slice(), [argument]
+                    if splits_into_field_groups(argument)) =>
+        {
+            return Err(ALTERNATIVE_FIELDS_UNDER_TIMESTAMP);
+        }
+        // `absent` answers the labels its argument states when that argument is a selector, which an
+        // `or` of selectors states differently. Any other argument answers no labels either way, so
+        // it is expanded as the operators it holds are.
+        PromExpr::Call(call)
+            if call.func.name == "absent"
+                && matches!(call.args.args.as_slice(), [argument]
+                    if splits_into_field_groups(argument)) =>
+        {
+            return Err(ALTERNATIVE_FIELDS_IN_ABSENT);
+        }
+        PromExpr::Call(call) => {
+            let args = call
+                .args
+                .args
+                .iter()
+                .map(|argument| expand_field_groups(argument, false))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            args.iter().any(Option::is_some).then(|| {
+                PromExpr::Call(Call {
+                    func: call.func.clone(),
+                    args: FunctionArgs {
+                        args: args
+                            .into_iter()
+                            .zip(call.args.args.iter())
+                            .map(|(expanded, written)| {
+                                expanded.map_or_else(|| written.clone(), Box::new)
+                            })
+                            .collect(),
+                    },
+                })
+            })
+        }
+        PromExpr::Aggregate(aggregate) => {
+            let expr = expand_field_groups(&aggregate.expr, false)?;
+            let param = match &aggregate.param {
+                Some(param) => expand_field_groups(param, false)?.map(Box::new),
+                None => None,
+            };
+            (expr.is_some() || param.is_some()).then(|| {
+                PromExpr::Aggregate(AggregateExpr {
+                    expr: Box::new(expr.unwrap_or_else(|| aggregate.expr.as_ref().clone())),
+                    param: param.or_else(|| aggregate.param.clone()),
+                    ..aggregate.clone()
+                })
+            })
+        }
+        PromExpr::NumberLiteral(_) | PromExpr::StringLiteral(_) | PromExpr::Extension(_) => None,
+    })
 }
 
 /// The conjuncts a selector's alternatives add to its scan.
