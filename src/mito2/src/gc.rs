@@ -339,6 +339,33 @@ impl LocalGcWorker {
         Ok(tmp_ref_files)
     }
 
+    /// Returns the files that regions referencing `region_id` still import from
+    /// it, or `None` if one of them is missing from this pass and its manifest
+    /// therefore cannot be inspected.
+    async fn imported_files(
+        &self,
+        region_id: RegionId,
+    ) -> Option<HashSet<(FileId, Option<IndexVersion>)>> {
+        let Some(referencing_regions) = self.file_ref_manifest.cross_region_refs.get(&region_id)
+        else {
+            return Some(HashSet::new());
+        };
+
+        let mut imported = HashSet::new();
+        for referencing_region in referencing_regions {
+            let Some(Some(region)) = self.regions.get(referencing_region) else {
+                return None;
+            };
+            let manifest = region.manifest_ctx.manifest().await;
+            for file in manifest.all_files() {
+                if file.region_id == region_id {
+                    imported.insert((file.file_id, file.index_version()));
+                }
+            }
+        }
+        Some(imported)
+    }
+
     /// Run the GC worker in serial mode,
     /// considering list files could be slow and run multiple regions in parallel
     /// may cause too many concurrent listing operations.
@@ -487,6 +514,24 @@ impl LocalGcWorker {
             }
         );
 
+        // A dropped region has no manifest left to protect its files, so the only
+        // evidence that another region still reads them is the cross-region
+        // reference shipped with this pass.
+        let imported_files = if region.is_none() {
+            self.imported_files(region_id).await
+        } else {
+            Some(HashSet::new())
+        };
+        let Some(imported_files) = imported_files else {
+            info!(
+                "gc: a region still imports files from dropped region {region_id} but is not part of this pass, deferring its reclamation"
+            );
+            return Ok(RegionGcOutcome {
+                removed_files: vec![],
+                needs_retry: true,
+            });
+        };
+
         let manifest = if let Some(region) = &region {
             let manager = region.manifest_ctx.manifest_manager.read().await;
             let manifest = manager.manifest();
@@ -580,10 +625,11 @@ impl LocalGcWorker {
 
         let is_region_dropped = region.is_none();
 
-        let in_tmp_ref = tmp_ref_files
+        let mut in_tmp_ref = tmp_ref_files
             .iter()
             .map(|file_ref| (file_ref.file_id, file_ref.index_version))
             .collect::<HashSet<_>>();
+        in_tmp_ref.extend(imported_files);
 
         let DeletableFiles {
             files: mut deletable_files,
