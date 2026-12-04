@@ -958,26 +958,35 @@ mod test {
             .await
             .unwrap();
 
-        let record_batches = create_record_batches(1);
-        let schema = record_batches[0].schema.arrow_schema().clone();
-        let stream = futures::stream::once(async move { encode_put_schema(schema.as_ref()) })
-            .chain(tokio_stream::iter(
-                record_batches
-                    .into_iter()
-                    .enumerate()
-                    .flat_map(|(i, batch)| {
-                        let mut data = FlightEncoder::default()
-                            .encode(FlightMessage::RecordBatch(batch.into_df_record_batch()));
-                        let metadata =
-                            serde_json::to_vec(&DoPutMetadata::new((i + 1) as i64)).unwrap();
-                        data.iter_mut()
-                            .for_each(|x| x.app_metadata = metadata.clone().into());
-                        data
-                    }),
-            ))
-            .boxed();
+        let put_stream = || {
+            let record_batches = create_record_batches(1);
+            let schema = record_batches[0].schema.arrow_schema().clone();
+            futures::stream::once(async move { encode_put_schema(schema.as_ref()) })
+                .chain(tokio_stream::iter(
+                    record_batches
+                        .into_iter()
+                        .enumerate()
+                        .flat_map(|(i, batch)| {
+                            let mut data = FlightEncoder::default()
+                                .encode(FlightMessage::RecordBatch(batch.into_df_record_batch()));
+                            let metadata =
+                                serde_json::to_vec(&DoPutMetadata::new((i + 1) as i64)).unwrap();
+                            data.iter_mut()
+                                .for_each(|x| x.app_metadata = metadata.clone().into());
+                            data
+                        }),
+                ))
+                .boxed()
+        };
+        let empty = "\
++----------+
+| count(*) |
++----------+
+| 0        |
++----------+";
+
         let responses = client
-            .do_put(stream)
+            .do_put(put_stream())
             .await
             .unwrap()
             .collect::<Vec<_>>()
@@ -986,14 +995,28 @@ mod test {
         for response in responses {
             assert_eq!(response.unwrap().affected_rows(), 0);
         }
+        query_and_expect(db.frontend().as_ref(), "select count(*) from foo", empty).await;
 
-        let expected = "\
-+----------+
-| count(*) |
-+----------+
-| 0        |
-+----------+";
-        query_and_expect(db.frontend().as_ref(), "select count(*) from foo", expected).await;
+        // A streaming flow on an instant-TTL source only receives rows mirrored by row
+        // inserts, so the bulk path must reject the write instead of dropping it.
+        client
+            .sql("CREATE FLOW foo_flow SINK TO foo_flow_sink AS SELECT DISTINCT a FROM foo")
+            .await
+            .unwrap();
+        let responses = client
+            .do_put(put_stream())
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        let err = responses
+            .into_iter()
+            .find_map(Result::err)
+            .expect("bulk insert into a flow source must be rejected");
+        assert_eq!(err.status_code(), StatusCode::Unsupported);
+        let message = err.to_string();
+        assert!(message.contains("flow source"), "{message}");
+        query_and_expect(db.frontend().as_ref(), "select count(*) from foo", empty).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

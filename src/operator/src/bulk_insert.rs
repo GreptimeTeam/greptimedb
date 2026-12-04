@@ -165,15 +165,31 @@ impl Inserter {
         .await
         .context(error::WriteRejectedSnafu)?;
 
+        if table_info.is_ttl_instant_table() {
+            // Streaming flows only see instant-TTL rows through the row-insert mirror, which
+            // this path lacks, so dropping the batch would silently starve them.
+            let flownodes = self
+                .table_flownode_set_cache
+                .get(table_id)
+                .await
+                .context(error::RequestInsertsSnafu)?;
+            ensure!(
+                flownodes.is_none_or(|flownodes| flownodes.is_empty()),
+                error::NotSupportedSnafu {
+                    feat: format!(
+                        "bulk insert into instant-TTL table '{}' that is a flow source",
+                        table_info.full_table_name()
+                    ),
+                }
+            );
+            // Row inserts drop instant-TTL rows in the frontend; storage does not filter them.
+            return Ok(0);
+        }
+
         let body_size = raw_flight_data.data_body.len();
         // TODO(yingwen): Fill record batch impure default values. Note that we should override `raw_flight_data` if we have to fill defaults.
         // notify flownode to update dirty timestamps if flow is configured.
         self.maybe_update_flow_dirty_window(table_info.clone(), record_batch.clone());
-
-        // Row inserts drop instant-TTL rows in the frontend; storage does not filter them.
-        if table_info.is_ttl_instant_table() {
-            return Ok(0);
-        }
 
         metrics::BULK_REQUEST_MESSAGE_SIZE.observe(body_size as f64);
         metrics::BULK_REQUEST_ROWS
