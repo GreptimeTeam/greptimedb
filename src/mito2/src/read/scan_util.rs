@@ -1536,6 +1536,10 @@ pub(crate) async fn scan_flat_file_ranges(
 /// batches have already been virtualized to the target-local file barrier, so
 /// they are filtered using the effective batch sequence. Local untrusted files
 /// pass through because exact capability excludes them before row filtering.
+/// A physical-sequence read states the decision itself: the selection proved the
+/// column carries the allocating region's numbers
+/// (`FileMeta::has_original_row_sequences`), so the target-effective marker of a
+/// participating file never suppresses the filter.
 pub(crate) fn filter_flat_batch_by_sequence(
     record_batch: RecordBatch,
     sequence_range: Option<SequenceRange>,
@@ -1633,12 +1637,23 @@ pub fn build_flat_file_range_scan_stream(
             let build_cost = build_reader_start.elapsed();
             part_metrics.inc_build_reader_cost(build_cost);
 
-            let file_sequence_trusted = range
-                .file_handle()
-                .is_effective_target_sequence_trusted(stream_ctx.input.region_metadata().region_id);
+            // Which rows of this file the read has already consumed: whichever region allocated
+            // a row's number decides, through the cursor of the piece the row belongs to. Only a
+            // file whose region states no cursor this scan can use falls back to the scan's own
+            // `(C, H]`, which bounds a local file's numbering, and fails closed for a foreign one.
+            let (file_sequence_range, file_sequence_trusted) =
+                match stream_ctx.input.row_sequence_filter(range.file_handle())? {
+                    Some(creator_range) => (Some(creator_range), true),
+                    None => (
+                        stream_ctx.input.sequence_range,
+                        range.file_handle().is_effective_target_sequence_trusted(
+                            stream_ctx.input.region_metadata().region_id,
+                        ),
+                    ),
+                };
 
             while let Some(batch) = next_aligned_file_batch(
-                &range, &mut reader, stream_ctx.input.sequence_range, file_sequence_trusted,
+                &range, &mut reader, file_sequence_range, file_sequence_trusted,
             ).await? {
                 yield batch;
             }

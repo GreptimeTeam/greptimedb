@@ -49,7 +49,7 @@ use partition::expr::PartitionExpr;
 use snafu::{OptionExt, ResultExt};
 use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataRef};
 use store_api::region_request::PathType;
-use store_api::storage::{ColumnId, FileId};
+use store_api::storage::{ColumnId, CursorShard, FileId};
 use table::predicate::Predicate;
 
 use crate::cache::index::result_cache::PredicateKey;
@@ -58,10 +58,11 @@ use crate::cache::{
     prepare_sst_meta,
 };
 use crate::error::{
-    ParquetToArrowSchemaSnafu, ReadDataPartSnafu, Result, SerializePartitionExprSnafu,
-    UnexpectedSnafu,
+    InvalidPartitionExprSnafu, ParquetToArrowSchemaSnafu, ReadDataPartSnafu, Result,
+    SerializePartitionExprSnafu, UnexpectedSnafu,
 };
 use crate::metrics::{READ_ROWS_TOTAL, READ_STAGE_ELAPSED};
+use crate::read::piece_cursor::{PieceCursorBound, agreed_piece_rows, agreed_piece_rows_or_refuse};
 use crate::read::prune::FlatPruneReader;
 use crate::read::read_columns::ReadColumns;
 use crate::sst::file::FileHandle;
@@ -75,7 +76,8 @@ use crate::sst::index::inverted_index::applier::{
     InvertedIndexApplierRef, InvertedIndexApplyMetrics,
 };
 use crate::sst::parquet::file_range::{
-    FileRangeContext, FileRangeContextRef, PartitionFilterContext, PreFilterMode, RangeBase,
+    CreatorSliceFilter, FileRangeContext, FileRangeContextRef, PartitionFilterContext,
+    PreFilterMode, RangeBase,
 };
 use crate::sst::parquet::flat_format::{FlatReadFormat, primary_key_column_index};
 use crate::sst::parquet::format::{INTERNAL_COLUMN_NUM, need_override_sequence};
@@ -212,6 +214,23 @@ pub struct ParquetReaderBuilder {
     expected_metadata: Option<RegionMetadataRef>,
     /// Whether this reader is for compaction.
     compaction: bool,
+    /// Keeps the physical `__sequence` column of a file instead of virtualizing it at the
+    /// handle's admission barrier.
+    ///
+    /// Only a physical-sequence read sets this, and only once the file proved that its bytes
+    /// carry the numbers its allocating region assigned
+    /// (`FileMeta::has_original_row_sequences`); its caller then filters the rows by the cursor
+    /// of that region. Every other reader leaves it `false`: compaction and ordinary queries
+    /// depend on the substitution.
+    read_row_sequence: bool,
+    /// Candidate piece cursors of a physical-sequence read, keyed by the region that allocated
+    /// the numbers ([`ScanRequest::creator_cursor_shards`]) and already narrowed to the pieces
+    /// that may hold a row of this file.
+    ///
+    /// The reader compiles each identity into a row filter and keeps a row only when its own
+    /// sequence lies in the range of the piece its values fall into
+    /// (`PartitionFilterContext::creator_slices`).
+    creator_slice_cursors: Option<Arc<Vec<CursorShard>>>,
     /// Mode to pre-filter columns.
     pre_filter_mode: PreFilterMode,
     /// Whether to run the reduced-column predicate prefilter pass.
@@ -257,6 +276,8 @@ impl ParquetReaderBuilder {
             fulltext_index_appliers: [None, None],
             expected_metadata: None,
             compaction: false,
+            read_row_sequence: false,
+            creator_slice_cursors: None,
             pre_filter_mode: PreFilterMode::All,
             enable_predicate_prefilter: true,
             postpone_time_index_filter: false,
@@ -345,6 +366,29 @@ impl ParquetReaderBuilder {
     #[must_use]
     pub fn compaction(mut self, compaction: bool) -> Self {
         self.compaction = compaction;
+        self
+    }
+
+    /// Reads the physical `__sequence` of a file instead of substituting the handle's barrier for
+    /// every row.
+    ///
+    /// See [`ScanRequest::read_row_sequence`]; the selection refuses a file that cannot prove its
+    /// bytes carry the allocating region's numbers, and the caller filters the rows by that
+    /// region's cursor.
+    #[must_use]
+    pub(crate) fn read_row_sequence(mut self, read_row_sequence: bool) -> Self {
+        self.read_row_sequence = read_row_sequence;
+        self
+    }
+
+    /// Sets the candidate piece cursors of a physical-sequence read.
+    ///
+    /// The reader keeps a row only when its own sequence lies in the range of the piece its
+    /// values fall into (`PartitionFilterContext::creator_slices`), so the file's rows are split
+    /// by the piece they belong to instead of by one bound for the whole file.
+    #[must_use]
+    pub(crate) fn creator_slice_cursors(mut self, cursors: Option<Arc<Vec<CursorShard>>>) -> Self {
+        self.creator_slice_cursors = cursors;
         self
     }
 
@@ -505,7 +549,14 @@ impl ParquetReaderBuilder {
             );
         }
         let file_meta = self.file_handle.meta_ref();
-        let override_sequence = if is_foreign {
+        let override_sequence = if self.read_row_sequence {
+            // The selection proved the file's bytes carry the numbers its allocating region
+            // assigned (`FileMeta::has_original_row_sequences`), and the caller compares each row
+            // against that region's cursor. A local barrier says only when the file was admitted
+            // and a footer-derived value only what a writer substituted, so either would make
+            // every row look uniformly old or freshly published.
+            None
+        } else if is_foreign {
             file_meta.sequence.map(|sequence| sequence.get())
         } else if file_meta.preserve_row_sequence {
             None
@@ -693,6 +744,10 @@ impl ParquetReaderBuilder {
     /// precise filtering gathers these columns temporarily before compatibility.
     /// Compare partition expressions from expected metadata and file metadata,
     /// and build a partition filter if they differ.
+    ///
+    /// It also compiles the candidate piece cursors of a physical-sequence read
+    /// (`Self::creator_slice_cursors`) into row filters: both are per-row expressions over the
+    /// same minimal schema, so one projection of the batch serves all of them.
     fn build_partition_filter(
         &self,
         read_format: &FlatReadFormat,
@@ -707,17 +762,67 @@ impl ParquetReaderBuilder {
         let (region_partition_expr, is_same_region_partition) =
             Self::is_same_region_partition(region_partition_expr_str, file_partition_expr_ref)?;
 
-        if is_same_region_partition {
+        // A file stating this region's own expression holds only this region's rows, so it needs
+        // no region filter; the piece cursors below are independent of that.
+        let region_partition_expr = if is_same_region_partition {
+            None
+        } else {
+            region_partition_expr
+        };
+
+        let cursors = self
+            .creator_slice_cursors
+            .as_deref()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if region_partition_expr.is_none() && cursors.is_empty() {
             return Ok(None);
         }
 
-        let Some(region_partition_expr) = region_partition_expr else {
-            return Ok(None);
-        };
-
-        // Collect columns referenced by the partition expression.
+        // Collect columns referenced by every expression this context evaluates.
         let mut referenced_columns = HashSet::new();
-        region_partition_expr.collect_column_names(&mut referenced_columns);
+        if let Some(expr) = &region_partition_expr {
+            expr.collect_column_names(&mut referenced_columns);
+        }
+        let scan_region_id = self
+            .expected_metadata
+            .as_ref()
+            .map(|metadata| metadata.region_id)
+            .unwrap_or_else(|| read_format.metadata().region_id);
+        let meta = self.file_handle.meta_ref();
+        let mut piece_exprs = Vec::with_capacity(cursors.len());
+        for cursor in cursors {
+            // A whole-domain cursor selects every row: it takes part in the per-row rule as a
+            // filter of its own, so its range is credited to a row without widening the range of
+            // the piece whose expression also selects it.
+            let Some(identity) = cursor.partition_expr.as_deref() else {
+                piece_exprs.push((None, cursor.rows_owed()));
+                continue;
+            };
+            let Some(expr) = PartitionExpr::from_json_str(identity).with_context(|_| {
+                InvalidPartitionExprSnafu {
+                    expr: identity.to_string(),
+                }
+            })?
+            else {
+                // The identity names no piece this build can read back, so no row can be
+                // attributed to one: collapse the candidates into the single whole-domain piece
+                // they agree on, the way the memtable side does, and keep the region filter. A
+                // file another region shares holds rows this region's cursors say nothing about,
+                // and only that filter can exclude them.
+                let agreed = agreed_piece_rows_or_refuse(
+                    scan_region_id,
+                    &format!("file {} of region {}", meta.file_id, meta.region_id),
+                    cursors,
+                    "it cannot read back the partition expression of one of its candidate pieces",
+                )?;
+                piece_exprs.clear();
+                piece_exprs.extend(agreed.map(|range| (None, range)));
+                break;
+            };
+            expr.collect_column_names(&mut referenced_columns);
+            piece_exprs.push((Some(expr), cursor.rows_owed()));
+        }
 
         // Build a partition_schema containing only referenced columns.
         let partition_schema = Arc::new(datatypes::schema::Schema::new(
@@ -748,12 +853,28 @@ impl ParquetReaderBuilder {
         ));
 
         let region_partition_physical_expr = region_partition_expr
-            .try_as_physical_expr(partition_schema.arrow_schema())
+            .map(|expr| expr.try_as_physical_expr(partition_schema.arrow_schema()))
+            .transpose()
             .context(SerializePartitionExprSnafu)?;
+        let creator_slices = piece_exprs
+            .into_iter()
+            .map(|(expr, range)| {
+                Ok(CreatorSliceFilter {
+                    filter: expr
+                        .map(|expr| expr.try_as_physical_expr(partition_schema.arrow_schema()))
+                        .transpose()
+                        .context(SerializePartitionExprSnafu)?,
+                    range,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let fallback_range = agreed_piece_rows(cursors);
 
         Ok(Some(PartitionFilterContext {
             region_partition_physical_expr,
             partition_schema,
+            creator_slices,
+            fallback_range,
         }))
     }
 
@@ -2882,6 +3003,73 @@ mod tests {
                     "coalesce={coalesce} concurrency={CONCURRENCY} cold_storage_reads={expected_reads} warm_storage_reads=0"
                 );
             }
+        }
+    }
+
+    /// A shared file holds the rows of several regions' value domains, and the region filter is
+    /// what excludes the rows of the others. A candidate piece whose identity the parser reads
+    /// back as no expression cannot decide a piece, so the file is bounded by the rows every
+    /// candidate agrees on — but the region filter must survive that fallback: it is the only
+    /// thing that keeps another region's rows out, and a whole-domain piece cannot replace it.
+    #[tokio::test]
+    async fn test_partition_filter_keeps_the_region_filter_when_a_piece_states_no_expression() {
+        let source = crate::test_util::sst_util::sst_region_metadata_with_encoding(
+            PrimaryKeyEncoding::Sparse,
+        );
+        let props = WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![parquet::file::metadata::KeyValue::new(
+                crate::sst::parquet::PARQUET_METADATA_KEY.to_string(),
+                source.to_json().unwrap(),
+            )]))
+            .build();
+        let store = ObjectStore::new(Memory::default()).unwrap();
+        // One file of six rows, of which the series `b` row belongs to another region's domain.
+        let (fixture, metadata) = prefilter_test_builder_with(
+            store.clone(),
+            2,
+            3,
+            PageIndexPolicy::Skip,
+            Some(props),
+            Predicate::new(vec![col("tag_0").eq(lit("a"))]),
+            CacheStrategy::Disabled,
+        )
+        .await;
+        let mut expected = metadata.as_ref().clone();
+        expected.set_partition_expr(Some(
+            partition::expr::col("tag_0")
+                .eq(datatypes::value::Value::String("a".into()))
+                .as_json_str()
+                .unwrap(),
+        ));
+        let expected = Arc::new(expected);
+
+        for (cursors, expected_rows) in [
+            (vec![CursorShard::whole_domain(0)], 5),
+            (vec![CursorShard::new(Some(String::new()), 0)], 5),
+        ] {
+            // No predicate: the region filter of the reader is the only statement about the
+            // file's value domains.
+            let mut reader = ParquetReaderBuilder::new(
+                "prefilter_test".into(),
+                PathType::Bare,
+                fixture.file_handle.clone(),
+                store.clone(),
+            )
+            .expected_metadata(Some(expected.clone()))
+            .read_row_sequence(true)
+            .creator_slice_cursors(Some(Arc::new(cursors.clone())))
+            .build()
+            .await
+            .unwrap()
+            .unwrap();
+            let mut rows = 0;
+            while let Some(batch) = reader.next_record_batch().await.unwrap() {
+                rows += batch.num_rows();
+            }
+            assert_eq!(
+                expected_rows, rows,
+                "{cursors:?}: the region filter keeps the rows of the other domain out"
+            );
         }
     }
 
