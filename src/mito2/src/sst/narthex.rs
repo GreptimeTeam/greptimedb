@@ -17,6 +17,7 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 use std::sync::Arc;
+use std::time::Instant;
 
 use datatypes::arrow::array::{Array, BinaryArray, DictionaryArray};
 use datatypes::arrow::compute::{cast, max, min};
@@ -235,6 +236,9 @@ pub(crate) async fn write_samples(
             };
             writer.write(&batch).await?;
         }
+        SERIES_INDEX_BUILD_ELAPSED
+            .with_label_values(&[operation, "merge_and_write"])
+            .observe(merge_and_write.elapsed().as_secs_f64());
         Ok(())
     }
     .await;
@@ -346,9 +350,7 @@ pub(crate) async fn write_series(
         ));
     }
     let write_result: Result<()> = async {
-        let open_sources = SERIES_INDEX_BUILD_ELAPSED
-            .with_label_values(&[operation, "open_sources"])
-            .start_timer();
+        let open_sources = Instant::now();
         let mut streams = Vec::with_capacity(sources.len());
         let mut heads = BinaryHeap::new();
         for source in sources {
@@ -382,28 +384,30 @@ pub(crate) async fn write_series(
             }
             streams.push(stream);
         }
-        drop(open_sources);
-        let _merge_and_write = SERIES_INDEX_BUILD_ELAPSED
-            .with_label_values(&[operation, "merge_and_write"])
-            .start_timer();
+        SERIES_INDEX_BUILD_ELAPSED
+            .with_label_values(&[operation, "open_sources"])
+            .observe(open_sources.elapsed().as_secs_f64());
+        let merge_and_write = Instant::now();
         while let Some(Reverse((key, index, rows))) = heads.pop() {
             writer.append_key(key.bytes(), rows).await?;
             if let Some((key, rows)) = streams[index].try_next().await? {
                 heads.push(Reverse((key, index, rows)));
             }
         }
+        SERIES_INDEX_BUILD_ELAPSED
+            .with_label_values(&[operation, "merge_and_write"])
+            .observe(merge_and_write.elapsed().as_secs_f64());
         Ok(())
     }
     .await;
     if let Err(error) = write_result {
         return Err(abort_narthex_write(writer, error).await);
     }
-    let artifact = {
-        let _finish = SERIES_INDEX_BUILD_ELAPSED
-            .with_label_values(&[operation, "finish"])
-            .start_timer();
-        writer.finish().await?
-    };
+    let finish = Instant::now();
+    let artifact = writer.finish().await?;
+    SERIES_INDEX_BUILD_ELAPSED
+        .with_label_values(&[operation, "finish"])
+        .observe(finish.elapsed().as_secs_f64());
     file.file_size = artifact.file_size;
     if let FileFormat::NarthexSeriesIndex(index) = &mut file.format {
         // The series codec returns its manifest after the ordered parts.

@@ -14,7 +14,7 @@
 
 //! Worker-owned background maintenance for series indexes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -25,12 +25,12 @@ use itertools::Itertools;
 use snafu::ensure;
 use store_api::storage::{FileId, RegionId};
 use tokio::sync::mpsc::{self, Receiver, Sender};
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::error::{InvalidRequestSnafu, RegionBusySnafu, Result, WorkerStoppedSnafu};
-use crate::metrics::SERIES_INDEX_BUILD_ELAPSED;
+use crate::metrics::{SERIES_INDEX_BUILD_ELAPSED, SERIES_INDEX_FAILURES_TOTAL};
 use crate::region::{MitoRegion, MitoRegionRef, RegionLeaderState, RegionMapRef, RegionRoleState};
 use crate::request::{
     BackgroundNotify, RegionEditOutcome, RegionEditResult, Waiters, WorkerRequest,
@@ -48,6 +48,7 @@ pub(crate) enum SeriesIndexCommand {
         region: MitoRegionRef,
         sender: oneshot::Sender<Result<()>>,
     },
+    Wake,
     Stop,
 }
 
@@ -57,27 +58,19 @@ pub(crate) struct SeriesIndexTaskState {
     worker_id: u32,
     running: AtomicBool,
     sender: Sender<SeriesIndexCommand>,
-    grace_period: Duration,
-    wake_at: Mutex<HashMap<RegionId, Instant>>,
-    wake_changed: Notify,
+    pending: Mutex<HashSet<RegionId>>,
     pub(crate) worker: Option<Sender<WorkerRequestWithTime>>,
 }
 
 impl SeriesIndexTaskState {
-    pub(crate) fn new(
-        worker_id: u32,
-        channel_size: usize,
-        grace_period: Duration,
-    ) -> (Self, Receiver<SeriesIndexCommand>) {
+    pub(crate) fn new(worker_id: u32, channel_size: usize) -> (Self, Receiver<SeriesIndexCommand>) {
         let (sender, receiver) = mpsc::channel(channel_size);
         (
             Self {
                 worker_id,
                 running: AtomicBool::new(true),
                 sender,
-                grace_period,
-                wake_at: Mutex::new(HashMap::new()),
-                wake_changed: Notify::new(),
+                pending: Mutex::new(HashSet::new()),
                 worker: None,
             },
             receiver,
@@ -90,43 +83,30 @@ impl SeriesIndexTaskState {
 
     /// Requests immediate maintenance for this region.
     pub(crate) fn wake(&self, region_id: RegionId) {
-        self.schedule_wake(region_id, Instant::now());
-    }
-
-    /// Schedules maintenance after the region's new samples have had time to compact.
-    pub(crate) fn wake_after_grace_period(&self, region_id: RegionId) {
-        self.schedule_wake(region_id, Instant::now() + self.grace_period);
-    }
-
-    fn schedule_wake(&self, region_id: RegionId, deadline: Instant) {
+        let mut pending = self.pending.lock().unwrap();
         if !self.is_running() {
             return;
         }
-        let mut wake_at = self.wake_at.lock().unwrap();
-        if wake_at
-            .get(&region_id)
-            .is_none_or(|current| deadline < *current)
-        {
-            wake_at.insert(region_id, deadline);
-            self.wake_changed.notify_one();
+        let was_empty = pending.is_empty();
+        pending.insert(region_id);
+        if was_empty {
+            // A full queue already has a command that will wake the receiver.
+            let _ = self.sender.try_send(SeriesIndexCommand::Wake);
         }
     }
 
-    /// Consumes elapsed wakes before starting a pass. Wakes arriving during
-    /// the pass remain pending, even if the manual command queue is full.
-    fn take_due_wakes(&self, now: Instant, mut next: Instant) -> (Vec<RegionId>, Instant) {
-        let mut wake_at = self.wake_at.lock().unwrap();
-        let mut due = Vec::new();
-        wake_at.retain(|region_id, deadline| {
-            if *deadline <= now {
-                due.push(*region_id);
-                false
-            } else {
-                next = next.min(*deadline);
-                true
-            }
-        });
-        (due, next)
+    /// Forgets a wake when the worker unregisters the region.
+    pub(crate) fn forget_wake(&self, region_id: RegionId) {
+        self.pending.lock().unwrap().remove(&region_id);
+    }
+
+    fn take_pending(&self) -> HashSet<RegionId> {
+        std::mem::take(&mut *self.pending.lock().unwrap())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending_wake(&self, region_id: RegionId) -> bool {
+        self.pending.lock().unwrap().contains(&region_id)
     }
 
     /// Returns a receiver for build completion, or RegionBusy if the queue is full.
@@ -150,6 +130,7 @@ impl SeriesIndexTaskState {
 
     pub(crate) fn stop(&self) {
         if self.running.swap(false, Ordering::AcqRel) {
+            self.pending.lock().unwrap().clear();
             // A full queue already wakes the task, which checks the running flag.
             let _ = self.sender.try_send(SeriesIndexCommand::Stop);
         }
@@ -167,6 +148,7 @@ pub(crate) fn spawn_series_index_tasks(
     receiver: Receiver<SeriesIndexCommand>,
     bucket_width: Duration,
     min_files: usize,
+    grace_period: Duration,
     interval: Duration,
     time_provider: TimeProviderRef,
 ) -> JoinHandle<()> {
@@ -182,6 +164,7 @@ pub(crate) fn spawn_series_index_tasks(
             last_build_window: HashMap::new(),
             state,
             receiver,
+            grace_period,
             interval,
             time_provider,
         }
@@ -204,6 +187,7 @@ struct SeriesIndexTask {
     worker_id: u32,
     state: Arc<SeriesIndexTaskState>,
     receiver: Receiver<SeriesIndexCommand>,
+    grace_period: Duration,
     interval: Duration,
     time_provider: TimeProviderRef,
 }
@@ -292,35 +276,29 @@ impl SeriesIndexTask {
         let interval = self.time_provider.wait_duration(self.interval);
         let mut fallback = Instant::now() + interval;
         while self.state.is_running() {
-            // Check both deadlines before receiving so a busy channel cannot starve maintenance.
-            let now = Instant::now();
-            let (due, deadline) = self.state.take_due_wakes(now, fallback);
-            let command = if now >= fallback || !due.is_empty() {
-                if now >= fallback {
-                    self.maintain_all().await;
-                    fallback = Instant::now() + interval;
-                } else {
-                    for id in due {
-                        if let Some(region) = self.regions.get_region(id) {
-                            self.maintain_region(region).await;
-                        }
+            let pending = self.state.take_pending();
+            if Instant::now() >= fallback {
+                self.maintain_all().await;
+                fallback = Instant::now() + interval;
+            } else {
+                for id in pending {
+                    if let Some(region) = self.regions.get_region(id) {
+                        self.maintain_region(region).await;
                     }
                 }
-                // Give a queued manual build a turn even when writes keep maintenance due.
-                match self.receiver.try_recv() {
-                    Ok(command) => Some(command),
-                    Err(mpsc::error::TryRecvError::Empty) => continue,
-                    Err(mpsc::error::TryRecvError::Disconnected) => None,
-                }
-            } else {
-                tokio::select! {
-                    _ = tokio::time::sleep_until(deadline) => continue,
-                    _ = self.state.wake_changed.notified() => continue,
-                    command = self.receiver.recv() => command,
-                }
+            }
+            if !self.state.is_running() {
+                break;
+            }
+            // Give a queued command a turn between maintenance batches.
+            let command = tokio::select! {
+                biased;
+                command = self.receiver.recv() => command,
+                _ = tokio::time::sleep_until(fallback) => continue,
             };
             match command {
                 None | Some(SeriesIndexCommand::Stop) => break,
+                Some(SeriesIndexCommand::Wake) => {}
                 Some(SeriesIndexCommand::Reconcile { region, sender }) => {
                     let result = self.reconcile_manual(region).await;
                     let _ = sender.send(result);
@@ -390,9 +368,7 @@ impl SeriesIndexTask {
             let truncated = version.truncated_entry_id;
             let metadata = version.metadata.clone();
             drop(version);
-            let _total = SERIES_INDEX_BUILD_ELAPSED
-                .with_label_values(&["merge", "total"])
-                .start_timer();
+            let total_start = Instant::now();
             let output = crate::sst::narthex::write_series(
                 &region.access_layer,
                 self.write_cache.as_ref(),
@@ -403,6 +379,9 @@ impl SeriesIndexTask {
             .await
             .inspect_err(|_| {
                 self.failed_merge.insert(region.region_id, rank);
+                SERIES_INDEX_FAILURES_TOTAL
+                    .with_label_values(&["merge", "write"])
+                    .inc();
             })?;
             let handle = FileHandle::new(output.clone(), region.file_purger.clone());
             let edit = crate::manifest::action::RegionEdit {
@@ -410,9 +389,7 @@ impl SeriesIndexTask {
                 series_indexes_to_remove: inputs.iter().map(FileHandle::file_id).collect(),
                 ..Default::default()
             };
-            let _publish = SERIES_INDEX_BUILD_ELAPSED
-                .with_label_values(&["merge", "publish"])
-                .start_timer();
+            let publish_start = Instant::now();
             self.publish_narthex(
                 &region,
                 edit,
@@ -420,7 +397,18 @@ impl SeriesIndexTask {
                 truncated,
                 &HashMap::from([(window.start, expected_watermark)]),
             )
-            .await?;
+            .await
+            .inspect_err(|_| {
+                SERIES_INDEX_FAILURES_TOTAL
+                    .with_label_values(&["merge", "publish"])
+                    .inc();
+            })?;
+            SERIES_INDEX_BUILD_ELAPSED
+                .with_label_values(&["merge", "publish"])
+                .observe(publish_start.elapsed().as_secs_f64());
+            SERIES_INDEX_BUILD_ELAPSED
+                .with_label_values(&["merge", "total"])
+                .observe(total_start.elapsed().as_secs_f64());
         }
         Ok(())
     }
@@ -510,8 +498,7 @@ impl SeriesIndexTask {
             }
         }
         let mut handles: Vec<FileHandle> = Vec::new();
-        let mut total_timer = None;
-        let mut next_wake: Option<Instant> = None;
+        let mut total_start = None;
         let selection_time = Instant::now();
         let after = if manual {
             None
@@ -550,17 +537,13 @@ impl SeriesIndexTask {
                 if sequence <= previous {
                     continue;
                 }
-                if !manual {
-                    let ready_at = file
-                        .samples_opened_at()
-                        .map(|at| at + self.state.grace_period)
-                        .filter(|at| *at > selection_time);
-                    if let Some(ready_at) = ready_at {
-                        next_wake = Some(next_wake.map_or(ready_at, |wake| wake.min(ready_at)));
-                    }
-                    if file.compacting() || ready_at.is_some() {
-                        max_sequence = max_sequence.min(sequence - 1);
-                    }
+                if !manual
+                    && (file.compacting()
+                        || file.samples_opened_at().is_some_and(|opened_at| {
+                            selection_time.saturating_duration_since(opened_at) < self.grace_period
+                        }))
+                {
+                    max_sequence = max_sequence.min(sequence - 1);
                 }
                 sources.push(file);
             }
@@ -579,11 +562,7 @@ impl SeriesIndexTask {
                 end: start + width,
                 max_sequence,
             };
-            total_timer.get_or_insert_with(|| {
-                SERIES_INDEX_BUILD_ELAPSED
-                    .with_label_values(&["build", "total"])
-                    .start_timer()
-            });
+            total_start.get_or_insert_with(Instant::now);
             if !manual {
                 self.last_build_window
                     .insert(region.region_id, (Arc::downgrade(region), start));
@@ -596,17 +575,12 @@ impl SeriesIndexTask {
                 window,
             )
             .await;
-            if !manual {
-                if windows.peek().is_some() {
-                    self.state.wake_after_grace_period(region.region_id);
-                }
-                if let Some(deadline) = next_wake.take() {
-                    self.state.schedule_wake(region.region_id, deadline);
-                }
-            }
             let output = match output {
                 Ok(output) => output,
                 Err(error) => {
+                    SERIES_INDEX_FAILURES_TOTAL
+                        .with_label_values(&["build", "write"])
+                        .inc();
                     for handle in handles {
                         handle.mark_deleted();
                     }
@@ -619,17 +593,26 @@ impl SeriesIndexTask {
                 break;
             }
         }
-        if let Some(deadline) = next_wake {
-            self.state.schedule_wake(region.region_id, deadline);
-        }
         if !handles.is_empty() || !edit.series_indexes_to_remove.is_empty() {
-            let _publish = total_timer.as_ref().map(|_| {
+            let publish_start = Instant::now();
+            let result = self
+                .publish_narthex(region, edit, &handles, truncated_entry_id, &watermarks)
+                .await;
+            if let Some(total_start) = total_start {
+                result.inspect_err(|_| {
+                    SERIES_INDEX_FAILURES_TOTAL
+                        .with_label_values(&["build", "publish"])
+                        .inc();
+                })?;
                 SERIES_INDEX_BUILD_ELAPSED
                     .with_label_values(&["build", "publish"])
-                    .start_timer()
-            });
-            self.publish_narthex(region, edit, &handles, truncated_entry_id, &watermarks)
-                .await?;
+                    .observe(publish_start.elapsed().as_secs_f64());
+                SERIES_INDEX_BUILD_ELAPSED
+                    .with_label_values(&["build", "total"])
+                    .observe(total_start.elapsed().as_secs_f64());
+            } else {
+                result?;
+            }
         }
         Ok(())
     }
@@ -723,7 +706,7 @@ mod tests {
     use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
     use object_store::layers::mock::{self, MockLayerBuilder, oio};
     use store_api::region_engine::{BoundTag, QueryScanContext, RawLabelSource, RegionEngine};
-    use store_api::region_request::RegionRequest;
+    use store_api::region_request::{RegionCloseRequest, RegionDropRequest, RegionRequest};
     use store_api::storage::{RegionId, ScanRequest, TimeSeriesDistribution};
     use tokio::sync::Notify;
 
@@ -1191,7 +1174,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_flush_wake_survives_running_series_index_build() {
+    async fn test_pending_wakes_during_blocked_series_index_build() {
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
         let writer_entered = entered.clone();
@@ -1213,10 +1196,13 @@ mod tests {
             .build()
             .unwrap();
         let mut env = TestEnv::new().await.with_mock_layer(layer);
-        let interval = Duration::from_secs(6);
+        let interval = Duration::from_secs(60);
         let engine = env
             .create_engine(MitoConfig {
+                num_workers: 1,
+                worker_channel_size: 1,
                 experimental_enable_series_index: true,
+                experimental_series_index_grace_period: Duration::ZERO,
                 experimental_series_index_maintenance_interval: interval,
                 ..Default::default()
             })
@@ -1233,15 +1219,38 @@ mod tests {
         let region = engine.get_region(id).unwrap();
 
         flush_sample(&engine, &region, "first", 1_000).await;
-        tokio::time::timeout(interval, entered.notified())
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
             .await
             .expect("a single flush should start a build before fallback");
+        for (region_number, request) in [
+            (1, RegionRequest::Close(RegionCloseRequest::default())),
+            (
+                2,
+                RegionRequest::Drop(RegionDropRequest {
+                    fast_path: false,
+                    force: false,
+                    partial_drop: false,
+                }),
+            ),
+        ] {
+            let transient = RegionId::new(1, region_number);
+            engine
+                .handle_request(
+                    transient,
+                    RegionRequest::Create(sparse_metric_create_request("narthex")),
+                )
+                .await
+                .unwrap();
+            assert!(engine.has_pending_series_index_wake(transient));
+            engine.handle_request(transient, request).await.unwrap();
+            assert!(!engine.has_pending_series_index_wake(transient));
+        }
+        // The channel still holds a wake for a removed region, but the next flush
+        // must be serviced when the task consumes that command.
         flush_sample(&engine, &region, "second", 2_000).await;
         let second_sequence = region.version().flushed_sequence;
-        // Let the second wake become due while the first build is still blocked.
-        tokio::time::sleep(interval / 2).await;
         release.notify_one();
-        wait_for_coverage(&region, 0, second_sequence, interval / 2).await;
+        wait_for_coverage(&region, 0, second_sequence, Duration::from_secs(5)).await;
         engine.stop().await.unwrap();
     }
 
@@ -1274,6 +1283,7 @@ mod tests {
             .create_engine(MitoConfig {
                 experimental_enable_series_index: true,
                 experimental_series_index_maintenance_interval: Duration::from_secs(1),
+                experimental_series_index_grace_period: Duration::from_millis(100),
                 experimental_series_index_bucket_width: Duration::from_secs(10),
                 ..Default::default()
             })
@@ -1318,43 +1328,16 @@ mod tests {
 
     #[tokio::test]
     async fn test_flush_wakes_leave_idle_region_to_fallback() {
-        use crate::time_provider::{StdTimeProvider, TimeProvider};
-
-        #[derive(Debug)]
-        struct MaintenanceClock;
-
-        impl TimeProvider for MaintenanceClock {
-            fn current_time_millis(&self) -> i64 {
-                StdTimeProvider.current_time_millis()
-            }
-
-            fn elapsed_since(&self, current_millis: i64) -> i64 {
-                StdTimeProvider.elapsed_since(current_millis)
-            }
-
-            fn wait_duration(&self, duration: Duration) -> Duration {
-                // Give several flush wakes time to run before the independent fallback.
-                if duration == Duration::from_millis(400) {
-                    Duration::from_secs(5)
-                } else {
-                    duration
-                }
-            }
-        }
-
         let mut env = TestEnv::new().await;
+        let grace = Duration::from_millis(300);
         let engine = env
-            .create_engine_with_time(
-                MitoConfig {
-                    num_workers: 1,
-                    experimental_enable_series_index: true,
-                    experimental_series_index_maintenance_interval: Duration::from_millis(400),
-                    ..Default::default()
-                },
-                None,
-                None,
-                Arc::new(MaintenanceClock),
-            )
+            .create_engine(MitoConfig {
+                num_workers: 1,
+                experimental_enable_series_index: true,
+                experimental_series_index_maintenance_interval: Duration::from_secs(5),
+                experimental_series_index_grace_period: grace,
+                ..Default::default()
+            })
             .await;
         let idle_id = RegionId::new(1, 0);
         let busy_id = RegionId::new(1, 1);
@@ -1373,34 +1356,21 @@ mod tests {
         let busy = engine.get_region(busy_id).unwrap();
         flush_sample(&engine, &idle, "idle", 1_000).await;
         let idle_version = idle.version();
-        let idle_file = idle_version.ssts.levels()[0].files.values().next().unwrap();
-        idle_file.set_compacting(true);
-
-        let wake_timeout = Duration::from_secs(2);
         flush_sample(&engine, &busy, "first", 1_000).await;
-        wait_for_coverage(&busy, 0, busy.version().flushed_sequence, wake_timeout).await;
-        // The manual request runs after the automatic batch that consumed the idle wake.
-        engine
-            .handle_request(busy_id, build_series_index_request())
-            .await
-            .unwrap();
-        idle_file.set_compacting(false);
-
         for ts in [2_000, 3_000] {
+            let sequence = busy.version().flushed_sequence;
+            tokio::time::sleep(grace).await;
             flush_sample(&engine, &busy, "more", ts).await;
-            wait_for_coverage(&busy, 0, busy.version().flushed_sequence, wake_timeout).await;
+            wait_for_coverage(&busy, 0, sequence, Duration::from_secs(2)).await;
             assert_eq!(None, watermark(&idle, 0));
         }
-        tokio::time::timeout(Duration::from_secs(6), async {
-            let mut ts = 4_000;
-            while watermark(&idle, 0).is_none() {
-                flush_sample(&engine, &busy, "more", ts).await;
-                wait_for_coverage(&busy, 0, busy.version().flushed_sequence, wake_timeout).await;
-                ts += 1;
-            }
-        })
-        .await
-        .expect("the fallback sweep should run while flush wakes continue");
+        wait_for_coverage(
+            &idle,
+            0,
+            idle_version.flushed_sequence,
+            Duration::from_secs(6),
+        )
+        .await;
         assert_eq!(Some(idle_version.flushed_sequence), watermark(&idle, 0));
         engine.stop().await.unwrap();
     }
@@ -1412,6 +1382,7 @@ mod tests {
             .create_engine(MitoConfig {
                 experimental_enable_series_index: true,
                 experimental_series_index_maintenance_interval: Duration::from_secs(4),
+                experimental_series_index_grace_period: Duration::from_secs(2),
                 experimental_series_index_bucket_width: Duration::from_secs(10),
                 schedule_compaction_after_edit: false,
                 ..Default::default()

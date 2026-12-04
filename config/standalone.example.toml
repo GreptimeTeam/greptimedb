@@ -810,9 +810,12 @@ compress_manifest = false
 ## Build certified series indexes for Narthex regions.
 #+ experimental_enable_series_index = false
 
-## Fallback interval for series-index maintenance. New SSTs get half this interval
-## before automatic builds consider them. Zero uses the default of 10 seconds.
-#+ experimental_series_index_maintenance_interval = "10s"
+## Fallback interval for series-index maintenance. Zero uses the default of five minutes.
+#+ experimental_series_index_maintenance_interval = "5m"
+
+## Minimum age of a sample SST before an automatic series-index build considers it.
+## Zero disables the age check.
+#+ experimental_series_index_grace_period = "5s"
 
 ## Series-index window width (default: 5 days). Native series indexes persist the
 ## width on first build.

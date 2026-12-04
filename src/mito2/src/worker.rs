@@ -766,11 +766,8 @@ impl<S: LogStore> WorkerStarter<S> {
         let running = Arc::new(AtomicBool::new(true));
         let (series_index_task_state, series_index_receiver) =
             if self.config.experimental_enable_series_index {
-                let (mut state, receiver) = SeriesIndexTaskState::new(
-                    self.id,
-                    self.config.worker_channel_size,
-                    self.config.experimental_series_index_maintenance_interval / 2,
-                );
+                let (mut state, receiver) =
+                    SeriesIndexTaskState::new(self.id, self.config.worker_channel_size);
                 state.worker = Some(sender.clone());
                 (Some(Arc::new(state)), Some(receiver))
             } else {
@@ -789,6 +786,7 @@ impl<S: LogStore> WorkerStarter<S> {
                     receiver,
                     self.config.experimental_series_index_bucket_width,
                     self.config.experimental_series_index_min_files,
+                    self.config.experimental_series_index_grace_period,
                     self.config.experimental_series_index_maintenance_interval,
                     self.time_provider.clone(),
                 )
@@ -1023,6 +1021,13 @@ impl RegionWorker {
     #[cfg(test)]
     pub(crate) fn regions(&self) -> &RegionMapRef {
         &self.regions
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending_series_index_wake(&self, region_id: RegionId) -> bool {
+        self.series_index_task_state
+            .as_ref()
+            .is_some_and(|state| state.has_pending_wake(region_id))
     }
 }
 
@@ -1848,7 +1853,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                             && region.version().options.sst_format == Some(FormatType::Narthex)
                     })
                 {
-                    state.wake_after_grace_period(region_id);
+                    state.wake(region_id);
                 }
                 let _ = drained.send(());
             }
@@ -2028,7 +2033,7 @@ impl<S> RegionWorkerLoop<S> {
         });
         region.apply_published_edit(edit, memtables_to_remove).await;
         if let Some(state) = wake {
-            state.wake_after_grace_period(region.region_id);
+            state.wake(region.region_id);
         }
     }
 

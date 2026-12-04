@@ -483,12 +483,19 @@ lazy_static! {
         exponential_buckets(0.1, 10.0, 6).unwrap(),
     )
     .unwrap();
-    /// Wall time of Narthex series-index build and merge attempts.
+    /// Wall time of successful Narthex series-index builds, merges, and stages.
     pub static ref SERIES_INDEX_BUILD_ELAPSED: HistogramVec = register_histogram_vec!(
         "greptime_mito_series_index_build_elapsed_seconds",
         "Narthex series-index build and merge wall time in seconds",
         &["operation", STAGE_LABEL],
         exponential_buckets(0.001, 4.0, 11).unwrap(),
+    )
+    .unwrap();
+    /// Counter of failed Narthex series-index builds and merges.
+    pub static ref SERIES_INDEX_FAILURES_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "greptime_mito_series_index_failures_total",
+        "Failed Narthex series-index builds and merges",
+        &["operation", STAGE_LABEL],
     )
     .unwrap();
     /// Counter of rows indexed.
