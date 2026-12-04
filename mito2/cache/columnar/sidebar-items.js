@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["COLUMNAR_META"],"enum":["MetadataIdentity","NarthexMetadata","Uncached"],"fn":["load","load_cached","lookup","narthex_page_io_error"],"macro":[["metadata_value",1]],"struct":["DecodedValue","MetadataCache","MetadataPart","NarthexPageReader","NarthexRefill","ObjectReader","PartArea"],"trait":["MetadataValue"]};

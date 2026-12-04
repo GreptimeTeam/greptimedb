@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["assert_partition_column_rows","assert_partition_expression","check_partition_column_change","create_on_columns_test_table","insert_on_columns_old_rows","query_partitions_sql","repartition_on_columns_sql","split_on_columns_sql"]};

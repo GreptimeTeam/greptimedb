@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_DEFAULT_BYTES","MEMORY_FRACTION","MIN_DEFAULT_BYTES"],"fn":["default_max_bytes"],"struct":["PromqlRollupCacheOptions"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEDUPED_SST_KEY","DEFAULT_PREFETCH_SIZE"],"fn":["deduped_sst_marker","extract_primary_key_range","extract_time_range","has_deduped_sst_marker","has_only_puts","primary_key_leaf_index","top_level_leaf_index","unbox_external_error"],"struct":["MetadataLoader","ObjectStoreFetch"]};

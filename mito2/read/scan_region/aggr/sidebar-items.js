@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["MetadataAggr"],"fn":["bounds_match","classify","eq_literal","file_evidence","footer_proves_visible_rows","leftmost_primary_key","overlapping_files","prepare","resolve","split_and","time_filter","verify_residual_bounds"],"mod":["overlap"],"struct":["AggrFilters","Classification","StatisticsSplitPlan"]};
