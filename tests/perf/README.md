@@ -416,6 +416,23 @@ seed = 12345
 The outer driver currently supports `direct_readable_sst`,
 `prom_remote_write_then_query`, and `otlp_trace_load`.
 
+A direct-SST case sizes its tables with the shared `[scenario.layout]` and can
+override `sst_count` and `rows_per_sst` per table, so a case can join a large fact
+table with a small dimension table. Setting `require_region_statistics = true`
+on any query makes the direct-SST targets wait for every case table's leader
+reports with non-zero disk size in `information_schema.region_statistics`. This
+untimed wait precedes all measurements; timeout or request failure aborts that
+target with no timed samples. Cases without an opted-in query do not wait. A query can list
+`candidate_session_sql` statements that only the candidate target runs, or
+`base_session_sql` statements that only the base target runs; the runner sends
+them in the same `/v1/sql` request as the query itself (validation, warmup and
+measurement), because every request gets its own session context and a `SET`
+statement only affects the statements of its own request. A base build that does
+not know a setting yet therefore keeps measuring the query without it. Setting it
+on both targets through `base_session_sql` and `candidate_session_sql` compares
+two implementations behind the same opt-in, e.g. two versions of the materialized
+broadcast join.
+
 ### Query repetitions and latency thresholds
 
 Each `[[scenario.queries]]` entry runs its `warmup` repetitions, then its
@@ -763,6 +780,15 @@ Additional SQL optimizer cases:
   `LIMIT`.
 - `sql_join_filter_order`: two direct-SST tables joined on a shared tag with
   time filters, aggregate ordering, and `LIMIT`.
+- `sql_join_dist_broadcast`: a 32-SST fact table joined with a 16-row dimension
+  table, comparing the join on the frontend with the nested broadcast join
+  rewrite of the experimental `experimental_dist_join` opt-in. Only the
+  candidate target sends the opt-in, through `candidate_session_sql`, and the
+  candidate query sets `require_region_statistics = true` so it waits for the
+  region statistics the rewrite needs before it is measured.
+
+These cases are not part of the routine default case group; run them by path, for
+example `--cases tests/perf/query_cases/sql_join_dist_broadcast/case.toml`.
 
 ### Precompiled query-regression helpers
 
