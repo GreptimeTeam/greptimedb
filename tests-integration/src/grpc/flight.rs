@@ -958,8 +958,7 @@ mod test {
             .await
             .unwrap();
 
-        let put_stream = || {
-            let record_batches = create_record_batches(1);
+        let put_stream = |record_batches: Vec<RecordBatch>| {
             let schema = record_batches[0].schema.arrow_schema().clone();
             futures::stream::once(async move { encode_put_schema(schema.as_ref()) })
                 .chain(tokio_stream::iter(
@@ -986,7 +985,7 @@ mod test {
 +----------+";
 
         let responses = client
-            .do_put(put_stream())
+            .do_put(put_stream(create_record_batches(1)))
             .await
             .unwrap()
             .collect::<Vec<_>>()
@@ -997,6 +996,35 @@ mod test {
         }
         query_and_expect(db.frontend().as_ref(), "select count(*) from foo", empty).await;
 
+        let mismatched = RecordBatch::new(
+            Arc::new(Schema::new(vec![
+                ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                )
+                .with_time_index(true),
+                ColumnSchema::new("a", ConcreteDataType::int32_datatype(), false),
+                ColumnSchema::new("B", ConcreteDataType::int32_datatype(), true),
+            ])),
+            vec![
+                Arc::new(TimestampMillisecondVector::from_vec(vec![1])) as VectorRef,
+                Arc::new(Int32Vector::from_vec(vec![1])),
+                Arc::new(Int32Vector::from_vec(vec![1])),
+            ],
+        )
+        .unwrap();
+        let err = client
+            .do_put(put_stream(vec![mismatched]))
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .find_map(Result::err)
+            .expect("a batch with a mismatched column type must be rejected");
+        assert!(err.to_string().contains("expects type"), "{err}");
+
         // A streaming flow on an instant-TTL source only receives rows mirrored by row
         // inserts, so the bulk path must reject the write instead of dropping it.
         client
@@ -1004,7 +1032,7 @@ mod test {
             .await
             .unwrap();
         let responses = client
-            .do_put(put_stream())
+            .do_put(put_stream(create_record_batches(1)))
             .await
             .unwrap()
             .collect::<Vec<_>>()
