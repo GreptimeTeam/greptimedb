@@ -68,6 +68,113 @@ async fn test_metadata_count_non_append(#[case] enabled: bool) {
     assert_count_and_scan(frontend, 2, true).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn test_metadata_count_time_range() {
+    // Pins that predicate absorption still publishes an exact count.
+    common_telemetry::init_default_ut_logging();
+    let standalone = GreptimeDbStandaloneBuilder::new("metadata_count_time_range")
+        .with_mito_config(MitoConfig {
+            experimental_metadata_aggr: true,
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .build()
+        .await;
+    let frontend = standalone.fe_instance();
+
+    execute_sql(
+        frontend,
+        "CREATE TABLE metadata_count (
+            host STRING, ts TIMESTAMP TIME INDEX, v BIGINT, PRIMARY KEY(host)
+        ) ENGINE=mito WITH (append_mode = 'false')",
+    )
+    .await;
+    execute_sql(
+        frontend,
+        "INSERT INTO metadata_count VALUES ('a', 1000, 1), ('a', 2000, 2)",
+    )
+    .await;
+    execute_sql(frontend, "ADMIN FLUSH_TABLE('metadata_count')").await;
+    // The overwrite is flushed together with the row it replaces, so the flush
+    // folds it and the second SST carries the dedup marker.
+    execute_sql(
+        frontend,
+        "INSERT INTO metadata_count VALUES
+            ('b', 3000, 3), ('b', 3000, 33), ('b', 4000, 4)",
+    )
+    .await;
+    execute_sql(frontend, "ADMIN FLUSH_TABLE('metadata_count')").await;
+
+    // Both SSTs lie inside the requested range, so the predicate can be
+    // answered from the manifest.
+    assert_count_and_scan_sql(
+        frontend,
+        "SELECT count(*) FROM metadata_count WHERE ts >= 1000 AND ts < 5000",
+        4,
+        false,
+    )
+    .await;
+
+    // The window covers only the first SST, whose rows are all visible, so
+    // the count stays exact without a scan.
+    assert_count_and_scan_sql(
+        frontend,
+        "SELECT count(*) FROM metadata_count WHERE ts >= 1000 AND ts < 3000",
+        2,
+        false,
+    )
+    .await;
+
+    // The window partially covers the second SST, so the count needs the
+    // residual scan.
+    assert_count_and_scan_sql(
+        frontend,
+        "SELECT count(*) FROM metadata_count WHERE ts >= 3000 AND ts < 4000",
+        1,
+        true,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_metadata_count_skips_non_row_aggregates() {
+    // Exactness is claimed for row counts only, so these must scan.
+    common_telemetry::init_default_ut_logging();
+    let standalone = GreptimeDbStandaloneBuilder::new("metadata_count_non_row_aggregates")
+        .with_mito_config(MitoConfig {
+            experimental_metadata_aggr: true,
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .build()
+        .await;
+    let frontend = standalone.fe_instance();
+
+    execute_sql(
+        frontend,
+        "CREATE TABLE metadata_count (
+            host STRING, ts TIMESTAMP TIME INDEX, v BIGINT, PRIMARY KEY(host)
+        ) ENGINE=mito WITH (append_mode = 'false')",
+    )
+    .await;
+    execute_sql(
+        frontend,
+        "INSERT INTO metadata_count VALUES
+            ('a', 1000, 1), ('a', 2000, NULL), ('a', 3000, 3), ('b', 1000, NULL)",
+    )
+    .await;
+    execute_sql(frontend, "ADMIN FLUSH_TABLE('metadata_count')").await;
+
+    assert_count_and_scan_sql(frontend, "SELECT count(v) FROM metadata_count", 2, true).await;
+    assert_count_and_scan_sql(
+        frontend,
+        "SELECT count(DISTINCT ts) FROM metadata_count",
+        3,
+        true,
+    )
+    .await;
+}
+
 #[rstest::rstest]
 #[case::enabled(true)]
 #[case::disabled(false)]
@@ -164,21 +271,7 @@ async fn execute_sql(frontend: &Instance, sql: &str) -> Output {
 }
 
 async fn assert_count_and_scan(frontend: &Instance, expected: i64, expect_scan: bool) {
-    assert_count(frontend, COUNT_SQL, expected).await;
-
-    // ANALYZE includes the actual region plan below the frontend MergeScan.
-    let plan = explain_count(frontend, COUNT_SQL).await;
-    assert_eq!(
-        plan.contains("SeqScan:"),
-        expect_scan,
-        "unexpected region plan:\n{plan}"
-    );
-    if !expect_scan {
-        assert!(
-            plan.contains("PlaceholderRowExec"),
-            "expected the region scan to be replaced by a literal projection:\n{plan}"
-        );
-    }
+    assert_count_and_scan_sql(frontend, COUNT_SQL, expected, expect_scan).await;
 }
 
 async fn assert_count(frontend: &Instance, sql: &str, expected: i64) {
@@ -202,6 +295,50 @@ async fn assert_count(frontend: &Instance, sql: &str, expected: i64) {
         })
         .collect::<Vec<_>>();
     assert_eq!(counts, vec![Some(expected)], "{sql}");
+}
+
+async fn assert_count_and_scan_sql(
+    frontend: &Instance,
+    sql: &str,
+    expected: i64,
+    expect_scan: bool,
+) {
+    let output = execute_sql(frontend, sql).await;
+    let batches = match output.data {
+        OutputData::RecordBatches(batches) => batches,
+        OutputData::Stream(stream) => RecordBatches::try_collect(stream).await.unwrap(),
+        OutputData::AffectedRows(rows) => {
+            panic!("expected a COUNT result, got {rows} affected rows")
+        }
+    };
+    let counts = batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .iter()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(counts, vec![Some(expected)], "{sql}");
+
+    // ANALYZE includes the actual region plan below the frontend MergeScan.
+    let plan = explain_count(frontend, sql).await;
+    assert_eq!(
+        plan.contains("SeqScan:"),
+        expect_scan,
+        "unexpected region plan:
+{plan}"
+    );
+    if !expect_scan {
+        assert!(
+            plan.contains("PlaceholderRowExec"),
+            "expected the region scan to be replaced by a literal projection:
+{plan}"
+        );
+    }
 }
 
 async fn explain_count(frontend: &Instance, sql: &str) -> String {
