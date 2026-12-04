@@ -33,8 +33,20 @@ const PER_COMPLETION_OVERHEAD: u64 = 144;
 pub enum RejectReason {
     /// The queue is closed.
     Closed,
-    /// The queue is draining, or the record is not eligible for admission.
+    /// The queue is draining, so new records are not admitted.
     Unavailable,
+    /// The record failed admission validation: it was not in the admitted
+    /// state, its table identities disagreed, or its retained request did not
+    /// target the record's region.
+    InvalidRecord,
+    /// The record retained a shared charge owned by another ledger.
+    ForeignCharge,
+    /// The admission's entry-id counter cannot allocate another id.
+    IdExhausted,
+    /// The admission cannot compute the absolute retry deadline.
+    DeadlineOverflow,
+    /// A queue mutex was poisoned by a panicking holder.
+    Poisoned,
     /// The record budget is exhausted by already-admitted records.
     FullRecords,
     /// The byte budget is exhausted by already-retained charges.
@@ -112,7 +124,7 @@ impl MemoryLedger {
     /// A caller creating a `SharedCharge` must include the `Arc<ChargeGuard>`
     /// wrapper in `bytes`; this method adds no wrapper overhead.
     pub fn reserve(&self, bytes: u64) -> Result<ChargeGuard, RejectReason> {
-        let mut state = lock(&self.state);
+        let mut state = lock(&self.state).map_err(|_| RejectReason::Poisoned)?;
         let retained_bytes = state
             .retained_bytes
             .checked_add(bytes)
@@ -144,13 +156,13 @@ impl MemoryLedger {
         let total_bytes = payload_bytes
             .checked_add(PER_COMPLETION_OVERHEAD)
             .ok_or(RejectReason::RecordTooLarge)?;
+        let mut state = lock(&self.state).map_err(|_| RejectReason::Poisoned)?;
         // A record that cannot fit in an empty ledger is too large; a record
         // that fits alone can only be rejected by the current retained usage.
         if total_bytes > self.max_bytes {
             return Err(RejectReason::RecordTooLarge);
         }
 
-        let mut state = lock(&self.state);
         let retained_records = state
             .retained_records
             .checked_add(1)
@@ -182,14 +194,14 @@ impl MemoryLedger {
     /// that every release path returns its charge.
     #[cfg(test)]
     pub(crate) fn retained_bytes(&self) -> u64 {
-        lock(&self.state).retained_bytes
+        lock(&self.state).unwrap().retained_bytes
     }
 
     /// Returns the currently retained record count. Tests use this to assert
     /// that every release path returns its slot.
     #[cfg(test)]
     pub(crate) fn retained_records(&self) -> u64 {
-        lock(&self.state).retained_records
+        lock(&self.state).unwrap().retained_records
     }
 
     /// Returns whether `guard` charges this ledger.
@@ -207,17 +219,25 @@ impl MemoryLedger {
 
 impl Drop for ChargeGuard {
     fn drop(&mut self) {
-        let mut state = lock(&self.ledger);
+        // Release cleanup must not panic during unwinding. If a holder panicked
+        // while updating the ledger, recover the guard best-effort and use
+        // saturating subtraction. This does not clear the poison marker or
+        // restore accounting: the counters may remain untrustworthy.
+        let (mut state, poisoned) = match self.ledger.lock() {
+            Ok(state) => (state, false),
+            Err(poisoned) => (poisoned.into_inner(), true),
+        };
         // Under the ledger's invariants the counter covers this release, so
         // the subtraction below is exact. `saturating_sub` only prevents an
         // unsigned wrap after an invariant violation; it does not restore
         // accounting, and a broken ledger may remain over- or under-counted.
         // The debug assertion catches a release larger than the counter, not
-        // every accounting mismatch.
+        // every accounting mismatch. Skip it when recovering from poison so a
+        // drop during unwinding cannot panic again.
         match self.charge {
             Charge::Bytes(bytes) => {
                 debug_assert!(
-                    state.retained_bytes >= bytes,
+                    poisoned || state.retained_bytes >= bytes,
                     "released {bytes} bytes with only {} retained",
                     state.retained_bytes
                 );
@@ -225,7 +245,7 @@ impl Drop for ChargeGuard {
             }
             Charge::Record => {
                 debug_assert!(
-                    state.retained_records >= 1,
+                    poisoned || state.retained_records >= 1,
                     "released a record slot with none retained"
                 );
                 state.retained_records = state.retained_records.saturating_sub(1);
@@ -238,7 +258,12 @@ impl fmt::Display for RejectReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let reason = match self {
             Self::Closed => "queue is closed",
-            Self::Unavailable => "queue is unavailable",
+            Self::Unavailable => "queue is draining",
+            Self::InvalidRecord => "record is not eligible for admission",
+            Self::ForeignCharge => "shared charge belongs to another ledger",
+            Self::IdExhausted => "entry id space is exhausted",
+            Self::DeadlineOverflow => "retry deadline is not representable",
+            Self::Poisoned => "queue state is poisoned",
             Self::FullRecords => "record budget is full",
             Self::FullBytes => "byte budget is full",
             Self::RecordTooLarge => "record exceeds the byte budget",
@@ -325,5 +350,40 @@ mod tests {
             retained as u64 <= PER_COMPLETION_OVERHEAD,
             "completion-only state retains {retained} bytes, charged {PER_COMPLETION_OVERHEAD}",
         );
+    }
+
+    #[test]
+    fn test_poisoned_ledger_rejects_reservations_and_drop_releases_best_effort() {
+        let ledger = MemoryLedger::new(u64::MAX, 10);
+        let guard = ledger.reserve(100).unwrap();
+
+        let poisoner = ledger.clone();
+        let poison = std::thread::spawn(move || {
+            let _state = poisoner.state.lock().unwrap();
+            panic!("poison ledger state");
+        });
+        assert!(poison.join().is_err());
+        assert!(ledger.state.is_poisoned());
+
+        assert!(matches!(ledger.reserve(1), Err(RejectReason::Poisoned)));
+        assert!(matches!(
+            ledger.reserve_completion(),
+            Err(RejectReason::Poisoned)
+        ));
+        assert!(matches!(
+            ledger.reserve_admission(0),
+            Err(RejectReason::Poisoned)
+        ));
+
+        // Release cleanup recovers the guard so it cannot panic during
+        // unwinding, but it does not clear the poison marker.
+        drop(guard);
+        let state = ledger
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        assert_eq!(state.retained_bytes, 0);
+        assert_eq!(state.retained_records, 0);
+        assert!(ledger.state.is_poisoned());
     }
 }

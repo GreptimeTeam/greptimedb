@@ -93,7 +93,7 @@ impl Admission {
 
     /// Applies one queue lifecycle transition to the state shared by all clones.
     pub fn transition(&self, next: QueueState) -> Result<(), QueueStateError> {
-        let mut state = lock(&self.inner.state);
+        let mut state = lock(&self.inner.state).map_err(|_| QueueStateError::Poisoned)?;
         let next = state.queue.transition(next)?;
         state.queue = next;
         Ok(())
@@ -108,26 +108,28 @@ impl Admission {
     ///
     /// A record whose region id and planning-time sidecar disagree on the
     /// owning table is rejected before any charge is taken, and every
-    /// rejection path leaves the ledger unchanged.
+    /// rejection path leaves the ledger unchanged. A poisoned admission state
+    /// or ledger fails closed instead of reading or mutating possibly
+    /// inconsistent state.
     pub fn publish(&self, mut record: Record) -> Result<AdmittedRecord, RejectReason> {
         // Held across the ledger charge: publication must not race a concurrent
         // close, and the ledger lock is the only nested lock.
-        let mut state = lock(&self.inner.state);
+        let mut state = lock(&self.inner.state).map_err(|_| RejectReason::Poisoned)?;
         match state.queue {
             QueueState::Open => {}
             QueueState::Draining => return Err(RejectReason::Unavailable),
             QueueState::Closed => return Err(RejectReason::Closed),
         }
         if record.state() != RecordState::Admitted {
-            return Err(RejectReason::Unavailable);
+            return Err(RejectReason::InvalidRecord);
         }
         if record.region_id.table_id() != record.sidecar.table.table_id {
-            return Err(RejectReason::Unavailable);
+            return Err(RejectReason::InvalidRecord);
         }
         // The retained request is the replay input. Its own target must match
         // the record so replay cannot send it to a different region.
         if record.request_region_id() != Some(record.region_id) {
-            return Err(RejectReason::Unavailable);
+            return Err(RejectReason::InvalidRecord);
         }
 
         let exclusive_bytes = record.exclusive_bytes().ok_or(RejectReason::Unmeasurable)?;
@@ -138,19 +140,19 @@ impl Admission {
             .iter()
             .all(|charge| self.inner.ledger.owns(charge))
         {
-            return Err(RejectReason::Unavailable);
+            return Err(RejectReason::ForeignCharge);
         }
         // Entry ids are finite; check availability before taking any reservation,
         // but commit the counter only after every fallible step succeeds.
         let entry_id = state.next_entry_id;
-        let next_entry_id = entry_id.checked_add(1).ok_or(RejectReason::Unavailable)?;
+        let next_entry_id = entry_id.checked_add(1).ok_or(RejectReason::IdExhausted)?;
 
         let charges = self.inner.ledger.reserve_admission(exclusive_bytes)?;
         // Sample the retry window only after the reservation succeeds, so time
         // spent waiting for the ledger lock does not consume the retry budget.
         record
             .start_admission_window(Instant::now())
-            .map_err(|_| RejectReason::Unavailable)?;
+            .map_err(|_| RejectReason::DeadlineOverflow)?;
         state.next_entry_id = next_entry_id;
 
         record.assign_entry_id(entry_id);
@@ -234,5 +236,96 @@ impl AdmittedRecord {
         drop(completion);
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    use api::v1::region::RegionRequest;
+    use common_error::ext::RetryHint;
+    use common_meta::peer::Peer;
+    use store_api::codec::PrimaryKeyEncoding;
+    use store_api::storage::RegionId;
+    use table::metadata::TableIdent;
+
+    use super::*;
+    use crate::write_queue::record::{
+        CompatibilitySidecar, FirstRoundDisposition, FlowDecision, RecordCharge, RecordInit,
+        ReplayPolicy,
+    };
+
+    fn record() -> Record {
+        let region_id = RegionId::new(1024, 1);
+        Record::new(RecordInit {
+            region_id,
+            first_peer: Peer {
+                id: 1,
+                addr: "127.0.0.1:4001".to_string(),
+            },
+            first_round_ordinal: 0,
+            peer_batch_slot: 0,
+            disposition: FirstRoundDisposition::FirstRoundNotSubmitted,
+            retry_hint: RetryHint::Retryable,
+            attribution: Default::default(),
+            request: Arc::new(RegionRequest::default()),
+            sidecar: CompatibilitySidecar {
+                table: TableIdent {
+                    table_id: 1024,
+                    version: 0,
+                },
+                route_version: 0,
+                partition_expr_version: 0,
+                columns: BTreeMap::new(),
+            },
+            planned_policy: ReplayPolicy {
+                engine: "mito".to_string(),
+                append_mode: false,
+                instant_ttl: false,
+                primary_key_encoding: PrimaryKeyEncoding::Dense,
+                flow_decision: FlowDecision::NonFlow,
+            },
+            retry_budget: Duration::from_secs(60),
+            charge: RecordCharge::Unmeasurable,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn test_poisoned_admission_fails_closed_without_mutating_state() {
+        let ledger = MemoryLedger::new(u64::MAX, 10);
+        let admission = Admission::new(ledger.clone());
+
+        let poisoner = admission.clone();
+        let poison = std::thread::spawn(move || {
+            let _state = poisoner.inner.state.lock().unwrap();
+            panic!("poison admission state");
+        });
+        assert!(poison.join().is_err());
+        assert!(admission.inner.state.is_poisoned());
+
+        assert!(matches!(
+            admission.publish(record()),
+            Err(RejectReason::Poisoned)
+        ));
+        assert_eq!(
+            admission.transition(QueueState::Draining),
+            Err(QueueStateError::Poisoned)
+        );
+        assert_eq!(ledger.retained_bytes(), 0);
+        assert_eq!(ledger.retained_records(), 0);
+
+        let state = admission
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        // Inspect the guarded value without clearing the poison marker.
+        assert_eq!(state.queue, QueueState::Open);
+        assert_eq!(state.next_entry_id, 0);
+        drop(state);
+        assert!(admission.inner.state.is_poisoned());
     }
 }

@@ -351,7 +351,7 @@ fn test_entry_id_exhaustion_rejects_without_leaking_charge() {
 
     // The counter stops instead of wrapping to zero.
     match admission.publish(record(10)) {
-        Err(reason) => assert_eq!(reason, RejectReason::Unavailable),
+        Err(reason) => assert_eq!(reason, RejectReason::IdExhausted),
         Ok(_) => panic!("expected entry id exhaustion to reject admission"),
     }
     assert_eq!(ledger.retained_bytes(), 0);
@@ -394,6 +394,41 @@ fn test_admission_rejects_closed_and_draining() {
         Ok(_) => panic!("expected Closed to reject admission"),
     }
     assert_eq!(ledger.retained_bytes(), 0);
+}
+
+#[test]
+fn test_publish_then_draining_rejects_later_publish() {
+    let ledger = MemoryLedger::new(10_000, 10);
+    let admission = Admission::new(ledger.clone());
+
+    let admitted = admission.publish(record(10)).unwrap();
+    assert_eq!(ledger.retained_records(), 1);
+
+    admission.transition(QueueState::Draining).unwrap();
+    match admission.publish(record(10)) {
+        Err(reason) => assert_eq!(reason, RejectReason::Unavailable),
+        Ok(_) => panic!("expected Draining to reject publication after publish"),
+    }
+    assert_eq!(ledger.retained_bytes(), expected_record_bytes(10));
+    assert_eq!(ledger.retained_records(), 1);
+
+    drop(admitted);
+    assert_eq!(ledger.retained_bytes(), 0);
+    assert_eq!(ledger.retained_records(), 0);
+}
+
+#[test]
+fn test_draining_then_publish_rejects_without_charging() {
+    let ledger = MemoryLedger::new(10_000, 10);
+    let admission = Admission::new(ledger.clone());
+    admission.transition(QueueState::Draining).unwrap();
+
+    match admission.publish(record(10)) {
+        Err(reason) => assert_eq!(reason, RejectReason::Unavailable),
+        Ok(_) => panic!("expected Draining to reject publication"),
+    }
+    assert_eq!(ledger.retained_bytes(), 0);
+    assert_eq!(ledger.retained_records(), 0);
 }
 
 #[test]
@@ -459,7 +494,7 @@ fn test_cancel_before_publication_is_charge_neutral() {
     cancelled.cancel_before_publication().unwrap();
 
     match admission.publish(cancelled) {
-        Err(reason) => assert_eq!(reason, RejectReason::Unavailable),
+        Err(reason) => assert_eq!(reason, RejectReason::InvalidRecord),
         Ok(_) => panic!("expected a cancelled record to be rejected"),
     }
     assert_eq!(ledger.retained_bytes(), 0);
@@ -538,7 +573,7 @@ fn test_admission_rejects_mismatched_table_identity_without_accounting_changes()
     };
 
     match admission.publish(mismatched) {
-        Err(reason) => assert_eq!(reason, RejectReason::Unavailable),
+        Err(reason) => assert_eq!(reason, RejectReason::InvalidRecord),
         Ok(_) => panic!("expected a mismatched table identity to be rejected"),
     }
     assert_eq!(ledger.retained_bytes(), 0);
@@ -633,7 +668,7 @@ fn test_admission_rejects_multi_region_delete_request_without_accounting_changes
     multi.request = delete_request(&[target, RegionId::new(target.table_id(), 2)]);
 
     match admission.publish(multi) {
-        Err(reason) => assert_eq!(reason, RejectReason::Unavailable),
+        Err(reason) => assert_eq!(reason, RejectReason::InvalidRecord),
         Ok(_) => panic!("expected a multi-region delete request to be rejected"),
     }
     assert_eq!(ledger.retained_bytes(), 0);
@@ -652,7 +687,7 @@ fn test_admission_rejects_request_region_mismatch_without_accounting_changes() {
     mismatched.request = insert_request(&[RegionId::new(target.table_id(), 2)]);
 
     match admission.publish(mismatched) {
-        Err(reason) => assert_eq!(reason, RejectReason::Unavailable),
+        Err(reason) => assert_eq!(reason, RejectReason::InvalidRecord),
         Ok(_) => panic!("expected a mismatched request target to be rejected"),
     }
     assert_eq!(ledger.retained_bytes(), 0);
@@ -669,7 +704,7 @@ fn test_admission_rejects_multi_region_request_without_accounting_changes() {
     multi.request = insert_request(&[target, RegionId::new(target.table_id(), 2)]);
 
     match admission.publish(multi) {
-        Err(reason) => assert_eq!(reason, RejectReason::Unavailable),
+        Err(reason) => assert_eq!(reason, RejectReason::InvalidRecord),
         Ok(_) => panic!("expected a multi-region request to be rejected"),
     }
     assert_eq!(ledger.retained_bytes(), 0);
@@ -688,7 +723,7 @@ fn test_admission_rejects_request_without_region_payload_without_accounting_chan
 
     for candidate in [empty, bodyless] {
         match admission.publish(candidate) {
-            Err(reason) => assert_eq!(reason, RejectReason::Unavailable),
+            Err(reason) => assert_eq!(reason, RejectReason::InvalidRecord),
             Ok(_) => panic!("expected a request without a region payload to be rejected"),
         }
         assert_eq!(ledger.retained_bytes(), 0);
@@ -841,7 +876,7 @@ fn test_admission_rejects_foreign_shared_charge_without_accounting_changes() {
     assert_eq!(foreign.retained_bytes(), 50);
 
     match admission.publish(record_with_shared(10, vec![Arc::clone(&foreign_charge)])) {
-        Err(reason) => assert_eq!(reason, RejectReason::Unavailable),
+        Err(reason) => assert_eq!(reason, RejectReason::ForeignCharge),
         Ok(_) => panic!("expected a foreign-ledger shared charge to be rejected"),
     }
     assert_eq!(ledger.retained_bytes(), 0);
@@ -880,7 +915,7 @@ fn test_admission_rejects_mixed_ledger_shared_charges_atomically() {
         10,
         vec![Arc::clone(&shared_a), Arc::clone(&shared_b)],
     )) {
-        Err(reason) => assert_eq!(reason, RejectReason::Unavailable),
+        Err(reason) => assert_eq!(reason, RejectReason::ForeignCharge),
         Ok(_) => panic!("expected a mixed-ledger shared charge to be rejected"),
     }
     assert_eq!(ledger_a.retained_bytes(), 40);
@@ -1141,9 +1176,43 @@ async fn test_wait_timeout_does_not_cancel_record() {
 
     admitted.settle(FinalSettlement::Applied).unwrap();
     assert_eq!(ledger.retained_records(), 1);
+    // The earlier timeout did not cancel the record or its completion entry; a
+    // later wait with a future completion deadline observes the settlement.
+    let later_deadline = Instant::now() + Duration::from_secs(60);
+    assert_eq!(
+        completion.wait(later_deadline).await,
+        CompletionWait::Applied
+    );
     drop(completion);
     assert_eq!(ledger.retained_bytes(), 0);
     assert_eq!(ledger.retained_records(), 0);
+}
+
+#[tokio::test]
+async fn test_completion_deadline_is_independent_of_expired_retry_deadline() {
+    let ledger = MemoryLedger::new(u64::MAX, 10);
+    let admission = Admission::new(ledger);
+    let init = record_init(
+        RecordCharge::Estimated {
+            exclusive_bytes: 10,
+            shared: Vec::new(),
+        },
+        Duration::ZERO,
+    );
+    let mut admitted = admission.publish(Record::new(init).unwrap()).unwrap();
+    // A zero retry budget closes the replay window at publication.
+    assert!(!admitted.record().is_before_deadline_at(Instant::now()));
+
+    let completion = admitted.take_completion().unwrap();
+    let completion_deadline = Instant::now() + Duration::from_secs(60);
+    admitted.settle(FinalSettlement::Applied).unwrap();
+
+    // The expired retry deadline does not invalidate the terminal settlement
+    // or bound how long completion observation may wait.
+    assert_eq!(
+        completion.wait(completion_deadline).await,
+        CompletionWait::Applied
+    );
 }
 
 #[tokio::test]
@@ -1234,6 +1303,28 @@ async fn test_wait_times_out_for_settlement_recorded_after_deadline() {
         .unwrap();
 
     assert_eq!(completion.wait(deadline).await, CompletionWait::Timeout);
+}
+
+#[tokio::test]
+async fn test_rpc_result_before_completion_deadline_does_not_count_when_settlement_is_late() {
+    let ledger = MemoryLedger::new(u64::MAX, 10);
+    let (entry, completion) = completion_entry_handle(&ledger);
+    let now = Instant::now();
+    let completion_deadline = now + Duration::from_secs(1);
+
+    // The RPC result exists before the deadline, but the terminal settlement is
+    // published after it. Publication time, not RPC completion, is decisive.
+    entry
+        .settle_at(
+            FinalSettlement::ObservedFailure,
+            completion_deadline + Duration::from_millis(1),
+        )
+        .unwrap();
+
+    assert_eq!(
+        completion.wait(completion_deadline).await,
+        CompletionWait::Timeout
+    );
 }
 
 #[tokio::test]

@@ -40,9 +40,11 @@ pub enum RecordState {
 
 /// An invalid queue lifecycle transition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct QueueStateError {
-    pub from: QueueState,
-    pub to: QueueState,
+pub enum QueueStateError {
+    /// The queue state lock was poisoned by a panicking holder.
+    Poisoned,
+    /// The requested transition is not part of the queue lifecycle.
+    InvalidTransition { from: QueueState, to: QueueState },
 }
 
 /// An invalid record lifecycle transition.
@@ -63,7 +65,7 @@ impl QueueState {
         if allowed {
             Ok(next)
         } else {
-            Err(QueueStateError {
+            Err(QueueStateError::InvalidTransition {
                 from: self,
                 to: next,
             })
@@ -101,11 +103,12 @@ impl RecordState {
 
 impl fmt::Display for QueueStateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "invalid queue state transition: {:?} -> {:?}",
-            self.from, self.to
-        )
+        match self {
+            Self::Poisoned => f.write_str("queue state lock is poisoned"),
+            Self::InvalidTransition { from, to } => {
+                write!(f, "invalid queue state transition: {from:?} -> {to:?}")
+            }
+        }
     }
 }
 

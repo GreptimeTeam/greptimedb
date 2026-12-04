@@ -485,7 +485,7 @@ mod tests {
 
         assert!(matches!(
             admission.publish(record),
-            Err(RejectReason::Unavailable)
+            Err(RejectReason::DeadlineOverflow)
         ));
         assert_eq!(ledger.retained_bytes(), 0);
         assert_eq!(ledger.retained_records(), 0);

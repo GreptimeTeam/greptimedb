@@ -26,21 +26,26 @@ use crate::write_queue::settlement::FinalSettlement;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompletionError {
     AlreadySettled,
+    /// The completion state lock was poisoned by a panicking holder.
+    Poisoned,
 }
 
 /// The result of waiting for a record settlement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompletionWait {
     Applied,
-    /// A terminal settlement was published before the deadline.
+    /// A terminal settlement was published before the completion deadline.
     ///
     /// The actual outcome must be read from the contained settlement.
     /// [`FinalSettlement::IssueUnknown`] does not mean the write was
     /// definitely not applied.
     Settled(FinalSettlement),
-    /// The deadline passed without a settlement recorded before it. The record
-    /// is not cancelled.
+    /// The completion deadline passed without a settlement recorded before it.
+    /// The record is not cancelled or settled by this result.
     Timeout,
+    /// The completion state lock was poisoned, so no terminal outcome can be
+    /// read safely. The record is not cancelled.
+    Poisoned,
 }
 
 /// The single terminal settlement observed by all waiters for one entry.
@@ -107,13 +112,14 @@ impl CompletionEntry {
     /// while the state lock is held, so the recorded time and the published
     /// settlement become visible to waiters together. A second call returns
     /// [`CompletionError::AlreadySettled`] and leaves the original state
-    /// unchanged.
+    /// unchanged. A poisoned lock returns [`CompletionError::Poisoned`] and is
+    /// not cleared.
     fn store(
         &self,
         settlement: FinalSettlement,
         settled_at: Option<Instant>,
     ) -> Result<(), CompletionError> {
-        let mut state = lock(&self.state);
+        let mut state = lock(&self.state).map_err(|_| CompletionError::Poisoned)?;
         if state.is_some() {
             return Err(CompletionError::AlreadySettled);
         }
@@ -129,17 +135,22 @@ impl CompletionEntry {
         Ok(())
     }
 
-    /// Classifies the entry against `deadline`, or returns `None` while the
-    /// caller should keep waiting.
+    /// Classifies the entry against `completion_deadline`, or returns `None`
+    /// while the caller should keep waiting. A poisoned lock returns
+    /// [`CompletionWait::Poisoned`] instead of treating the observation as
+    /// pending or settled.
     ///
     /// The state read and the deadline check happen under the same lock that
     /// serializes settlement publication. A settlement visible to this read is
     /// classified by its recorded time; a settlement published later samples
     /// its time after this check, so it cannot be mistaken for a timely one.
-    fn observe(&self, deadline: Instant) -> Option<CompletionWait> {
-        let state = lock(&self.state);
+    fn observe(&self, completion_deadline: Instant) -> Option<CompletionWait> {
+        let state = match lock(&self.state) {
+            Ok(state) => state,
+            Err(_) => return Some(CompletionWait::Poisoned),
+        };
         if let Some(settled) = *state {
-            return Some(if settled.settled_at < deadline {
+            return Some(if settled.settled_at < completion_deadline {
                 match settled.settlement {
                     FinalSettlement::Applied => CompletionWait::Applied,
                     other => CompletionWait::Settled(other),
@@ -151,7 +162,7 @@ impl CompletionEntry {
 
         // Still holding the lock: no settlement exists at this instant, so any
         // later one is recorded after this clock reading.
-        if Instant::now() >= deadline {
+        if Instant::now() >= completion_deadline {
             return Some(CompletionWait::Timeout);
         }
         None
@@ -168,11 +179,18 @@ impl CompletionHandle {
 
     /// Waits for the record's settlement without cancelling the record.
     ///
+    /// `completion_deadline` is independent of the record's retry deadline.
+    /// The retry deadline only gates authorization of new replay attempts:
+    /// crossing it does not cancel the record, invalidate an already-authorized
+    /// RPC, or stop this wait. This deadline only classifies observation of the
+    /// terminal settlement.
+    ///
     /// A settlement counts as observed only if it was recorded strictly before
-    /// `deadline`. Both the notification and the timer arm re-check the entry,
-    /// so whichever arm wakes first cannot discard an already recorded
-    /// settlement.
-    pub async fn wait(&self, deadline: Instant) -> CompletionWait {
+    /// `completion_deadline`. Both the notification and the timer arm re-check
+    /// the entry, so whichever arm wakes first cannot discard an already
+    /// recorded settlement. [`CompletionWait::Timeout`] does not cancel or
+    /// settle the record; a later wait can still observe its settlement.
+    pub async fn wait(&self, completion_deadline: Instant) -> CompletionWait {
         loop {
             let notified = self.entry.notify.notified();
             tokio::pin!(notified);
@@ -181,11 +199,12 @@ impl CompletionHandle {
             // that is not yet registered, and the wake-up would be lost.
             notified.as_mut().enable();
 
-            if let Some(wait) = self.entry.observe(deadline) {
+            if let Some(wait) = self.entry.observe(completion_deadline) {
                 return wait;
             }
 
-            let sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
+            let sleep =
+                tokio::time::sleep_until(tokio::time::Instant::from_std(completion_deadline));
             tokio::select! {
                 _ = notified.as_mut() => {}
                 _ = sleep => {}
@@ -196,7 +215,10 @@ impl CompletionHandle {
 
 impl fmt::Display for CompletionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("record was already settled")
+        match self {
+            Self::AlreadySettled => f.write_str("record was already settled"),
+            Self::Poisoned => f.write_str("completion state lock is poisoned"),
+        }
     }
 }
 
@@ -204,6 +226,8 @@ impl std::error::Error for CompletionError {}
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use crate::write_queue::ledger::MemoryLedger;
 
@@ -217,5 +241,35 @@ mod tests {
             entry.settle(FinalSettlement::IssueUnknown),
             Err(CompletionError::AlreadySettled)
         );
+    }
+
+    #[tokio::test]
+    async fn test_poisoned_completion_fails_closed() {
+        let ledger = MemoryLedger::new(u64::MAX, 1);
+        let entry = Arc::new(CompletionEntry::new(ledger.reserve_completion().unwrap()));
+        let record_slot = Arc::new(ledger.reserve(1).unwrap());
+        let handle = CompletionHandle::new(Arc::clone(&entry), record_slot);
+
+        let poisoner = Arc::clone(&entry);
+        let poison = std::thread::spawn(move || {
+            let _state = poisoner.state.lock().unwrap();
+            panic!("poison completion state");
+        });
+        assert!(poison.join().is_err());
+        assert!(entry.state.is_poisoned());
+
+        assert_eq!(
+            entry.settle(FinalSettlement::Applied),
+            Err(CompletionError::Poisoned)
+        );
+        assert_eq!(
+            entry.settle_at(FinalSettlement::ObservedFailure, Instant::now()),
+            Err(CompletionError::Poisoned)
+        );
+        assert_eq!(
+            handle.wait(Instant::now() + Duration::from_secs(60)).await,
+            CompletionWait::Poisoned
+        );
+        assert!(entry.state.is_poisoned());
     }
 }
