@@ -1236,7 +1236,7 @@ mod tests {
         ));
         let metadata = Arc::new(sst_region_metadata());
         let uncommitted =
-            UncommittedSsts::new(metadata.region_id, layer.clone(), Some(cache.clone()));
+            UncommittedSsts::new(metadata.region_id, layer.clone(), Some(cache.clone()), None);
         let cancellation = CancellationToken::new();
         let signal = cancellation.clone();
         let tracked = uncommitted.clone();

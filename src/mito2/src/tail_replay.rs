@@ -207,6 +207,7 @@ impl<S: LogStore> TailReplayTask<S> {
             region_id,
             self.region.access_layer.clone(),
             Some(self.sst_writer.cache_manager().clone()),
+            Some(self.sst_writer.write_guard().clone()),
         );
         let replayed = self.replay_tails(&tails, &uncommitted).await;
         drop(permit);
@@ -295,6 +296,7 @@ impl<S: LogStore> TailReplayTask<S> {
             region_id,
             self.region.access_layer.clone(),
             Some(self.sst_writer.cache_manager().clone()),
+            Some(self.region.write_guard_registry.clone()),
         );
         let replayed = {
             let _permit = self

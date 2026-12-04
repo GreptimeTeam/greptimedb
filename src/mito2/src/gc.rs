@@ -50,7 +50,7 @@ use crate::metrics::{
     GC_DELETE_FILE_CNT, GC_DURATION_SECONDS, GC_ERRORS_TOTAL, GC_FILES_DELETED_TOTAL,
     GC_ORPHANED_INDEX_FILES, GC_RUNS_TOTAL, GC_SKIPPED_UNPARSABLE_FILES,
 };
-use crate::region::{MitoRegionRef, RegionRoleState};
+use crate::region::{MitoRegionRef, RegionRoleState, WriteGuardRegistry, WriteGuardState};
 use crate::sst::file::{RegionFileId, RegionIndexId, delete_files, delete_indexes};
 use crate::sst::location::SstObjectType;
 use crate::sst::location::{self};
@@ -615,6 +615,7 @@ impl LocalGcWorker {
                 &in_tmp_ref,
                 recently_removed_files,
                 all_entries,
+                region.as_ref().map(|r| &r.write_guard_registry),
             )
             .await?;
 
@@ -1121,6 +1122,7 @@ impl LocalGcWorker {
         may_linger_files: &HashSet<&RemovedFile>,
         eligible_for_delete: &HashSet<&RemovedFile>,
         unknown_file_may_linger_until: chrono::DateTime<chrono::Utc>,
+        write_guard: Option<&WriteGuardRegistry>,
     ) -> DeletableFiles {
         let mut ready_for_delete = vec![];
         let mut narthex_parts: HashMap<FileId, Vec<String>> = HashMap::new();
@@ -1148,6 +1150,10 @@ impl LocalGcWorker {
         // Every listed object must be eligible before deleting an artifact. In
         // particular, an old part cannot bypass a younger manifest's grace period.
         let mut narthex_eligibility: HashMap<FileId, bool> = HashMap::new();
+        // A writer's own bookkeeping is per task and invisible here, so an in-flight
+        // artifact is protected through the region's registry instead.
+        let stale_guard_after = self.opt.unknown_file_lingering_time.saturating_mul(2);
+        let mut write_guards: HashMap<FileId, WriteGuardState> = HashMap::new();
         for entry in entries {
             if let Some(owner) = location::parse_narthex_file_id(entry.path()) {
                 let Some(file_id) = narthex_owner(&region_dir, entry.path()) else {
@@ -1158,6 +1164,30 @@ impl LocalGcWorker {
                     );
                     continue;
                 };
+                let guard = match write_guards.get(&file_id) {
+                    Some(state) => *state,
+                    None => {
+                        let state = write_guard.map_or(WriteGuardState::Untracked, |registry| {
+                            registry.state(file_id, stale_guard_after)
+                        });
+                        if state == WriteGuardState::Stale {
+                            warn!(
+                                "The write guard of Narthex artifact {file_id} outlived {}s; GC treats it as an ordinary unknown object",
+                                stale_guard_after.as_secs()
+                            );
+                            GC_ERRORS_TOTAL
+                                .with_label_values(&["stale_write_guard"])
+                                .inc();
+                        }
+                        write_guards.insert(file_id, state);
+                        state
+                    }
+                };
+                if guard == WriteGuardState::InFlight {
+                    // The writer deregisters once its parts are committed, so no retry is needed.
+                    narthex_eligibility.insert(file_id, false);
+                    continue;
+                }
                 let in_manifest = in_manifest.contains_key(&file_id);
                 let in_tmp_ref = referenced_ssts.contains(&file_id);
                 let linger = may_linger_files.contains_key(&file_id);
@@ -1298,7 +1328,8 @@ impl LocalGcWorker {
     /// improves performance. When `full_file_listing` is true, it read from `all_entries` to find
     /// and delete orphan files (files not tracked in the manifest).
     ///
-    pub async fn list_to_be_deleted_files(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn list_to_be_deleted_files(
         &self,
         region_id: RegionId,
         is_region_dropped: bool,
@@ -1306,6 +1337,7 @@ impl LocalGcWorker {
         in_tmp_ref: &HashSet<(FileId, Option<IndexVersion>)>,
         recently_removed_files: BTreeMap<Timestamp, HashSet<RemovedFile>>,
         all_entries: Vec<Entry>,
+        write_guard: Option<&WriteGuardRegistry>,
     ) -> Result<DeletableFiles> {
         let now = chrono::Utc::now();
         let may_linger_until = self
@@ -1399,6 +1431,7 @@ impl LocalGcWorker {
             &all_may_linger_files,
             &eligible_for_removal,
             unknown_file_may_linger_until,
+            write_guard,
         ))
     }
 }

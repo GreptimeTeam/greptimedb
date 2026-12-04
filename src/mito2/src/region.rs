@@ -247,6 +247,61 @@ fn next_state(current: RegionRoleState, role: RegionRole) -> RoleTransition {
     }
 }
 
+/// Whether an artifact's parts may still be written, as seen by GC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteGuardState {
+    /// No writer registered the artifact.
+    Untracked,
+    /// A writer is still uploading its parts, so GC must keep them.
+    InFlight,
+    /// A writer registered the artifact but never deregistered it within the stale window.
+    Stale,
+}
+
+/// Region-level registry of Narthex artifacts whose parts a flush, a compaction or a tail replay
+/// is still uploading.
+///
+/// A writing job registers an artifact before its first part exists and deregisters it once the
+/// parts are committed or deleted. GC reads this registry because the writers' own per-task
+/// bookkeeping is invisible to it: without it, parts of a write that outlives
+/// `unknown_file_lingering_time` look like orphans.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WriteGuardRegistry {
+    files: Arc<Mutex<HashMap<FileId, Instant>>>,
+}
+
+impl WriteGuardRegistry {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn register(&self, file_id: FileId) {
+        self.files.lock().unwrap().insert(file_id, Instant::now());
+    }
+
+    pub(crate) fn deregister(&self, file_id: FileId) {
+        self.files.lock().unwrap().remove(&file_id);
+    }
+
+    /// Classifies `file_id` for GC. A guard older than `stale_after` no longer protects the
+    /// artifact: a writer that never deregistered must not keep its parts uncollectable forever.
+    pub(crate) fn state(&self, file_id: FileId, stale_after: Duration) -> WriteGuardState {
+        match self.files.lock().unwrap().get(&file_id) {
+            None => WriteGuardState::Untracked,
+            Some(since) if since.elapsed() > stale_after => WriteGuardState::Stale,
+            Some(_) => WriteGuardState::InFlight,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn register_since(&self, file_id: FileId, elapsed: Duration) {
+        let since = Instant::now()
+            .checked_sub(elapsed)
+            .expect("registered instant must not underflow");
+        self.files.lock().unwrap().insert(file_id, since);
+    }
+}
+
 /// Metadata and runtime status of a region.
 ///
 /// Writing and reading a region follow a single-writer-multi-reader rule:
@@ -270,6 +325,8 @@ pub struct MitoRegion {
     pub(crate) access_layer: AccessLayerRef,
     /// Context to maintain manifest for this region.
     pub(crate) manifest_ctx: ManifestContextRef,
+    /// Narthex artifacts this region is still writing, so GC keeps their parts.
+    pub(crate) write_guard_registry: WriteGuardRegistry,
     /// SST file purger.
     pub(crate) file_purger: FilePurgerRef,
     /// The provider of log store.
@@ -3285,7 +3342,8 @@ mod tests {
     use crate::region::{
         IndexBuildSource, IndexPublication, IndexPublicationStale, ManifestContext, ManifestStats,
         MitoRegion, PromotionFence, RegionLeaderState, RegionRoleState, RegionStats,
-        RoleTransition, StagingPartitionInfo, TailPublication, TailsEditor, next_state,
+        RoleTransition, StagingPartitionInfo, TailPublication, TailsEditor, WriteGuardRegistry,
+        next_state,
     };
     use crate::sst::FormatType;
     use crate::sst::index::intermediate::IntermediateManager;
@@ -3421,6 +3479,7 @@ mod tests {
             version_control,
             access_layer: env.access_layer.clone(),
             manifest_ctx,
+            write_guard_registry: WriteGuardRegistry::new(),
             file_purger: crate::test_util::new_noop_file_purger(),
             provider: Provider::noop_provider(),
             last_flush_millis: Default::default(),
@@ -4677,6 +4736,7 @@ mod tests {
             version_control,
             access_layer,
             manifest_ctx: manifest_ctx.clone(),
+            write_guard_registry: WriteGuardRegistry::new(),
             file_purger: crate::test_util::new_noop_file_purger(),
             provider: Provider::noop_provider(),
             last_flush_millis: Default::default(),

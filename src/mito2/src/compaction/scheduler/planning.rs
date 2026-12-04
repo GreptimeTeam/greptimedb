@@ -45,8 +45,8 @@ use crate::error::{CompactRegionSnafu, Error, RemoteCompactionSnafu, Result, Une
 use crate::metrics::{
     COMPACTION_MEMORY_REJECTED, COMPACTION_STAGE_ELAPSED, INFLIGHT_COMPACTION_COUNT,
 };
-use crate::region::ManifestContextRef;
 use crate::region::options::{MergeMode, RegionOptions};
+use crate::region::{ManifestContextRef, WriteGuardRegistry};
 use crate::request::{BackgroundNotify, OutputTx, WorkerRequest, WorkerRequestWithTime};
 use crate::schedule::remote_job_scheduler::{
     CompactionJob, DefaultNotifier, RemoteJob, RemoteJobSchedulerRef,
@@ -62,6 +62,8 @@ pub struct CompactionRequest {
     pub(crate) engine_config: Arc<MitoConfig>,
     pub(crate) current_version: CompactionVersion,
     pub(crate) access_layer: AccessLayerRef,
+    /// Narthex artifacts the region is still writing, or `None` without a region registry.
+    pub(crate) write_guard: Option<WriteGuardRegistry>,
     /// Sender to send notification to the region worker.
     pub(crate) request_sender: mpsc::Sender<WorkerRequestWithTime>,
     /// Start time of compaction task.
@@ -283,6 +285,7 @@ impl CompactionScheduler {
             engine_config,
             current_version,
             access_layer,
+            write_guard,
             request_sender: _,
             start_time,
             cache_manager,
@@ -300,6 +303,7 @@ impl CompactionScheduler {
             region_metadata: current_version.metadata.clone(),
             cache_manager: cache_manager.clone(),
             access_layer: access_layer.clone(),
+            write_guard,
             manifest_ctx: manifest_ctx.clone(),
             file_purger: None,
             ttl: Some(ttl),
