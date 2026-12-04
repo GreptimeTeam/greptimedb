@@ -252,7 +252,12 @@ mod tests {
             memory_manager: Arc::new(new_compaction_memory_manager(0)),
             memory_policy: OnExhaustedPolicy::default(),
             estimated_memory_bytes: 0,
-            uncommitted: UncommittedSsts::new(region.region_id, region.access_layer.clone(), None),
+            uncommitted: UncommittedSsts::new(
+                region.region_id,
+                region.access_layer.clone(),
+                None,
+                None,
+            ),
         };
         let task_handle = tokio::spawn(async move { task.run().await });
 

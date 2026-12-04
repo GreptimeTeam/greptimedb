@@ -69,7 +69,7 @@ use crate::region::options::RegionOptions;
 use crate::region::version::{Version, VersionBuilder, VersionControl, VersionControlRef};
 use crate::region::{
     ManifestContext, ManifestStats, MitoRegion, MitoRegionRef, RegionLeaderState, RegionRoleState,
-    RegionStats,
+    RegionStats, WriteGuardRegistry,
 };
 use crate::region_write_ctx::{RegionWriteCtx, WriteSource};
 use crate::request::OptionOutputTx;
@@ -483,6 +483,7 @@ impl RegionOpener {
                 self.hook.clone(),
                 self.node_lease.clone(),
             )),
+            write_guard_registry: WriteGuardRegistry::new(),
             file_purger: create_file_purger(
                 config.gc.enable,
                 self.path_type,
@@ -730,6 +731,7 @@ impl RegionOpener {
                 self.hook.clone(),
                 self.node_lease.clone(),
             )),
+            write_guard_registry: WriteGuardRegistry::new(),
             file_purger,
             provider: provider.clone(),
             last_flush_millis: AtomicI64::new(now),

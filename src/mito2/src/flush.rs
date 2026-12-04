@@ -60,7 +60,9 @@ use crate::read::flat_dedup::{FlatDedupIterator, FlatLastNonNull, FlatLastRow};
 use crate::read::flat_merge::FlatMergeIterator;
 use crate::region::options::{IndexOptions, MergeMode, RegionOptions};
 use crate::region::version::{VersionControlData, VersionControlRef, VersionRef};
-use crate::region::{ManifestContextRef, MitoRegion, RegionLeaderState, parse_partition_expr};
+use crate::region::{
+    ManifestContextRef, MitoRegion, RegionLeaderState, WriteGuardRegistry, parse_partition_expr,
+};
 use crate::request::{
     BackgroundNotify, DdlRequest, FlushFailed, FlushFinished, OnFailure, OptionOutputTx, OutputTx,
     SenderBulkRequest, SenderDdlRequest, SenderWriteRequest, WorkerRequest, WorkerRequestWithTime,
@@ -305,6 +307,8 @@ pub(crate) struct MemtableSstWriter {
     engine_config: Arc<MitoConfig>,
     row_group_size: Option<usize>,
     cache_manager: CacheManagerRef,
+    /// Region-level registry of the Narthex artifacts this writer is uploading.
+    write_guard: WriteGuardRegistry,
     /// Hook told of the written SSTs.
     hook: Option<RegionHookRef>,
 
@@ -431,6 +435,7 @@ impl RegionFlushTask {
             self.region_id,
             self.sst_writer.access_layer.clone(),
             Some(self.sst_writer.cache_manager.clone()),
+            Some(self.sst_writer.write_guard.clone()),
         );
         self.listener.on_flush_begin(self.region_id).await;
         let flush_result = if state.is_cancelled() {
@@ -670,6 +675,7 @@ impl MemtableSstWriter {
             // region option.
             row_group_size: row_group_size.or(region.version().options.max_row_group_row_count),
             cache_manager,
+            write_guard: region.write_guard_registry.clone(),
             hook: region.manifest_ctx.hook(),
             index_options: region.version().options.index_options.clone(),
             write_semaphore,
@@ -680,6 +686,11 @@ impl MemtableSstWriter {
     /// Returns the cache manager the written SSTs go through.
     pub(crate) fn cache_manager(&self) -> &CacheManagerRef {
         &self.cache_manager
+    }
+
+    /// Returns the registry that lets GC see the artifacts this writer is still uploading.
+    pub(crate) fn write_guard(&self) -> &WriteGuardRegistry {
+        &self.write_guard
     }
 
     /// Writes the immutable memtables of `version` to level 0 SSTs, which `uncommitted`
@@ -1959,6 +1970,7 @@ mod tests {
                 engine_config: Arc::new(MitoConfig::default()),
                 row_group_size: None,
                 cache_manager: Arc::new(CacheManager::default()),
+                write_guard: WriteGuardRegistry::new(),
                 hook: None,
                 index_options: IndexOptions::default(),
                 write_semaphore: Arc::new(Semaphore::new(2)),
@@ -2414,7 +2426,7 @@ mod tests {
             .unwrap();
         assert!(env.access_layer.object_store().exists(&path).await.unwrap());
 
-        let uncommitted = UncommittedSsts::new(region_id, env.access_layer.clone(), None);
+        let uncommitted = UncommittedSsts::new(region_id, env.access_layer.clone(), None, None);
         uncommitted.track(&[SstInfo {
             file_id,
             ..Default::default()
@@ -2704,7 +2716,8 @@ mod tests {
             cache.clone(),
             Arc::new(Semaphore::new(1)),
         );
-        let uncommitted = UncommittedSsts::new(region_id, region.access_layer.clone(), Some(cache));
+        let uncommitted =
+            UncommittedSsts::new(region_id, region.access_layer.clone(), Some(cache), None);
         let written = writer
             .do_flush_memtables(
                 &region.version(),

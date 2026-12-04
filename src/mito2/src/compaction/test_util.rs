@@ -182,6 +182,7 @@ pub(crate) async fn compaction_region_with_ssts(
         region_metadata: metadata.clone(),
         cache_manager: Arc::new(CacheManager::default()),
         access_layer: env.access_layer,
+        write_guard: None,
         manifest_ctx,
         current_version: CompactionVersion {
             metadata,

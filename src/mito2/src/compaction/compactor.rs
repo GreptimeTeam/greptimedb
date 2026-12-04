@@ -52,7 +52,7 @@ use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList
 use crate::manifest::manager::{RegionManifestManager, RegionManifestOptions};
 use crate::region::options::{MergeMode, RegionOptions};
 use crate::region::version::VersionRef;
-use crate::region::{ManifestContext, RegionLeaderState, RegionRoleState};
+use crate::region::{ManifestContext, RegionLeaderState, RegionRoleState, WriteGuardRegistry};
 use crate::schedule::scheduler::LocalScheduler;
 use crate::sst::FormatType;
 use crate::sst::file::{
@@ -121,6 +121,9 @@ pub struct CompactionRegion {
     pub(crate) cache_manager: CacheManagerRef,
     /// Access layer to get the table path and path type.
     pub access_layer: AccessLayerRef,
+    /// Narthex artifacts the region is still writing, or `None` if no region registry backs
+    /// this compaction.
+    pub(crate) write_guard: Option<WriteGuardRegistry>,
     pub(crate) manifest_ctx: Arc<ManifestContext>,
     pub(crate) current_version: CompactionVersion,
     pub(crate) file_purger: Option<Arc<LocalFilePurger>>,
@@ -151,6 +154,7 @@ pub struct CompactionContext {
     region_metadata: RegionMetadataRef,
     pub(crate) cache_manager: CacheManagerRef,
     pub(crate) access_layer: AccessLayerRef,
+    pub(crate) write_guard: Option<WriteGuardRegistry>,
     manifest_ctx: Arc<ManifestContext>,
     plugins: Plugins,
     index_plan: Arc<IndexBuildPlan>,
@@ -180,6 +184,7 @@ impl TryFrom<&CompactionRegion> for CompactionContext {
             region_metadata: region.region_metadata.clone(),
             cache_manager: region.cache_manager.clone(),
             access_layer: region.access_layer.clone(),
+            write_guard: region.write_guard.clone(),
             manifest_ctx: region.manifest_ctx.clone(),
             plugins: region.plugins.clone(),
             index_plan,
@@ -202,6 +207,7 @@ pub(crate) async fn new_test_compaction_region() -> CompactionRegion {
         region_metadata: metadata.clone(),
         cache_manager: Arc::new(CacheManager::default()),
         access_layer: env.access_layer.clone(),
+        write_guard: None,
         manifest_ctx,
         current_version: CompactionVersion {
             metadata: metadata.clone(),
@@ -387,6 +393,9 @@ impl CompactionRegionOpener {
                     .build(),
             ),
             access_layer,
+            // The executor holds no live region instance, so there is no registry for GC to
+            // consult here.
+            write_guard: None,
             manifest_ctx,
             current_version,
             file_purger: Some(file_purger),
@@ -783,6 +792,7 @@ impl SstMerger for DefaultSstMerger {
             context.region_id,
             context.access_layer.clone(),
             Some(context.cache_manager.clone()),
+            context.write_guard.clone(),
         );
         let result = self
             .merge_output(context, output, write_opts, &uncommitted, cancellation)
@@ -1947,6 +1957,7 @@ mod tests {
             region_metadata: version.metadata.clone(),
             cache_manager: engine.cache_manager(),
             access_layer: region.access_layer.clone(),
+            write_guard: None,
             manifest_ctx: region.manifest_ctx.clone(),
             current_version: version.into(),
             file_purger: None,
@@ -2109,6 +2120,7 @@ mod tests {
                     .build(),
             ),
             access_layer: region.access_layer.clone(),
+            write_guard: None,
             manifest_ctx: region.manifest_ctx.clone(),
             plugins: Plugins::new(),
             index_plan: Arc::default(),

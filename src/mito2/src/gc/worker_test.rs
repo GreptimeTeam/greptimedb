@@ -43,10 +43,14 @@ use crate::error::UnexpectedSnafu;
 use crate::gc::{GcConfig, LocalGcWorker, should_delete_file};
 use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList, RemovedFile};
 use crate::manifest::storage::{delta_file, gen_path};
-use crate::metrics::GC_SKIPPED_UNPARSABLE_FILES;
+use crate::metrics::{GC_ERRORS_TOTAL, GC_SKIPPED_UNPARSABLE_FILES};
 use crate::region::{MitoRegionRef, RegionLeaderState};
-use crate::sst::file::{ColumnIndexMetadata, FileHandle, FileMeta, IndexType, RegionIndexId};
+use crate::sst::file::{
+    ColumnIndexMetadata, FileHandle, FileMeta, IndexType, RegionFileId, RegionIndexId,
+    UncommittedSsts,
+};
 use crate::sst::location;
+use crate::sst::parquet::writer::SstWriteGuard as _;
 use crate::test_util::{
     CreateRequestBuilder, TestEnv, build_rows, flush_region, put_rows, rows_schema, tail,
 };
@@ -227,6 +231,7 @@ async fn test_gc_keeps_sst_across_index_versions(
                 &tmp_refs,
                 env.removed_files.clone(),
                 env.entries.clone(),
+                None,
             )
             .await
             .unwrap();
@@ -270,6 +275,7 @@ async fn test_gc_reference_protects_parquet_and_only_its_index(
             &tmp_refs,
             env.removed_files.clone(),
             env.entries.clone(),
+            None,
         )
         .await
         .unwrap();
@@ -1938,6 +1944,7 @@ async fn test_narthex_artifact_gc_inventory_and_references() {
             &HashSet::new(),
             &HashSet::from([&removed]),
             threshold,
+            None,
         );
         assert!(delete.is_empty());
     }
@@ -1948,6 +1955,7 @@ async fn test_narthex_artifact_gc_inventory_and_references() {
         &HashSet::new(),
         &HashSet::from([&removed]),
         threshold,
+        None,
     );
     assert_eq!(delete, vec![removed]);
     env.worker.delete_files(region_id, &delete).await.unwrap();
@@ -1980,6 +1988,7 @@ async fn test_narthex_artifact_gc_requires_age_for_every_object() {
         &HashSet::new(),
         &HashSet::new(),
         threshold,
+        None,
     );
     assert!(delete.is_empty());
     assert!(deferred);
@@ -2251,4 +2260,247 @@ async fn test_narthex_shared_samples_and_pinned_index_gc_after_owner_drop() {
         }
     }
     engine.stop().await.unwrap();
+}
+
+/// A live region whose full-listing GC worker runs with `gc`.
+struct WriteGuardGcEnv {
+    engine: MitoEngine,
+    region: MitoRegionRef,
+    worker: LocalGcWorker,
+    region_id: RegionId,
+    _env: TestEnv,
+}
+
+impl WriteGuardGcEnv {
+    async fn new(gc: GcConfig) -> Self {
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine(MitoConfig {
+                gc,
+                ..Default::default()
+            })
+            .await;
+        let region_id = RegionId::new(5, 1);
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Create(CreateRequestBuilder::new().build()),
+            )
+            .await
+            .unwrap();
+        let region = engine.get_region(region_id).unwrap();
+        let version = region.manifest_ctx.manifest().await.manifest_version;
+        let file_ref_manifest = FileRefsManifest {
+            file_refs: Default::default(),
+            manifest_version: [(region_id, version)].into(),
+            cross_region_refs: HashMap::new(),
+        };
+        let worker = create_gc_worker(
+            &engine,
+            BTreeMap::from([(region_id, Some(region.clone()))]),
+            &file_ref_manifest,
+            true,
+        )
+        .await;
+        Self {
+            engine,
+            region,
+            worker,
+            region_id,
+            _env: env,
+        }
+    }
+
+    /// Writes the objects of one Narthex artifact, as a flush does before publishing it.
+    async fn write_artifact(&self, id: FileId) -> Vec<String> {
+        let layer = &self.region.access_layer;
+        let prefix = location::narthex_file_dir(&layer.build_region_dir(self.region_id), id);
+        let paths = ["manifest.json", "part-0", "part-1"]
+            .into_iter()
+            .map(|name| format!("{prefix}{name}"))
+            .collect::<Vec<_>>();
+        for path in &paths {
+            layer
+                .object_store()
+                .write(path, "narthex".as_bytes())
+                .await
+                .unwrap();
+        }
+        paths
+    }
+
+    fn uncommitted(&self) -> UncommittedSsts {
+        UncommittedSsts::new(
+            self.region_id,
+            self.region.access_layer.clone(),
+            Some(self.engine.cache_manager()),
+            Some(self.region.write_guard_registry.clone()),
+        )
+    }
+
+    async fn run_gc(&self) -> crate::gc::RegionGcOutcome {
+        self.worker
+            .do_region_gc(self.region_id, Some(self.region.clone()), &HashSet::new())
+            .await
+            .unwrap()
+    }
+
+    async fn assert_parts_exist(&self, paths: &[String], reason: &str) {
+        let store = self.region.access_layer.object_store();
+        for path in paths {
+            assert!(
+                store.exists(path).await.unwrap(),
+                "{path} must survive: {reason}"
+            );
+        }
+    }
+}
+
+/// GC must keep every part of an artifact whose write guard is still registered, however long the
+/// write takes, while an equally old orphan of the same region is reclaimed.
+#[tokio::test]
+async fn test_gc_keeps_in_flight_narthex_artifact() {
+    init_default_ut_logging();
+    let env = WriteGuardGcEnv::new(GcConfig {
+        enable: true,
+        lingering_time: None,
+        unknown_file_lingering_time: std::time::Duration::from_millis(100),
+        ..Default::default()
+    })
+    .await;
+    let in_flight = FileId::random();
+    let orphan = FileId::random();
+    let in_flight_paths = env.write_artifact(in_flight).await;
+    env.write_artifact(orphan).await;
+    env.uncommitted()
+        .before_create_narthex(RegionFileId::new(env.region_id, in_flight))
+        .await
+        .unwrap();
+    // Past the young-object window, but well inside the write guard's stale window.
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+    let outcome = env.run_gc().await;
+
+    assert!(
+        !outcome
+            .removed_files
+            .contains(&RemovedFile::Narthex(in_flight)),
+        "an in-flight artifact must not be scheduled for deletion: {:?}",
+        outcome.removed_files
+    );
+    assert!(
+        outcome
+            .removed_files
+            .contains(&RemovedFile::Narthex(orphan)),
+        "the control orphan must be reclaimed: {:?}",
+        outcome.removed_files
+    );
+    assert!(
+        !outcome.needs_retry,
+        "no retry is needed for an in-flight write"
+    );
+    env.assert_parts_exist(&in_flight_paths, "the write has not committed yet")
+        .await;
+    let orphan_prefix = location::narthex_file_dir(
+        &env.region.access_layer.build_region_dir(env.region_id),
+        orphan,
+    );
+    assert!(
+        !env.region
+            .access_layer
+            .object_store()
+            .exists(&orphan_prefix)
+            .await
+            .unwrap()
+    );
+}
+
+/// Once the writer disarms its guard, the artifact competes for reclamation like any other
+/// object: an old one is deleted, a young one is kept for a later pass.
+#[tokio::test]
+async fn test_gc_reclaims_narthex_artifact_after_guard_cleared() {
+    init_default_ut_logging();
+    let env = WriteGuardGcEnv::new(GcConfig {
+        enable: true,
+        lingering_time: None,
+        unknown_file_lingering_time: std::time::Duration::from_millis(100),
+        ..Default::default()
+    })
+    .await;
+    let id = FileId::random();
+    let paths = env.write_artifact(id).await;
+    let uncommitted = env.uncommitted();
+    uncommitted
+        .before_create_narthex(RegionFileId::new(env.region_id, id))
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let protected = env.run_gc().await;
+    assert!(
+        protected.removed_files.is_empty(),
+        "{:?}",
+        protected.removed_files
+    );
+    env.assert_parts_exist(&paths, "the write guard protects the parts")
+        .await;
+
+    // The manifest edit may have committed: the writer stops protecting the artifact.
+    uncommitted.disarm_cleanup();
+    let young = FileId::random();
+    let young_paths = env.write_artifact(young).await;
+
+    let outcome = env.run_gc().await;
+
+    assert_eq!(outcome.removed_files, vec![RemovedFile::Narthex(id)]);
+    assert!(!outcome.needs_retry);
+    assert!(
+        !env.region
+            .access_layer
+            .object_store()
+            .exists(&paths[0])
+            .await
+            .unwrap(),
+        "an artifact past the lingering window is reclaimed"
+    );
+    env.assert_parts_exist(&young_paths, "a young unknown object is kept")
+        .await;
+}
+
+/// A guard that outlives twice the unknown-object window no longer protects its artifact: GC
+/// counts it and reclaims the artifact as an ordinary unknown object.
+#[tokio::test]
+async fn test_gc_treats_stale_write_guard_as_unknown() {
+    init_default_ut_logging();
+    let env = WriteGuardGcEnv::new(GcConfig {
+        enable: true,
+        lingering_time: None,
+        unknown_file_lingering_time: std::time::Duration::ZERO,
+        ..Default::default()
+    })
+    .await;
+    let id = FileId::random();
+    let paths = env.write_artifact(id).await;
+    env.region
+        .write_guard_registry
+        .register_since(id, std::time::Duration::from_millis(1));
+    let stale_guards = || {
+        GC_ERRORS_TOTAL
+            .with_label_values(&["stale_write_guard"])
+            .get()
+    };
+    let before = stale_guards();
+
+    let outcome = env.run_gc().await;
+
+    assert_eq!(stale_guards(), before + 1);
+    assert_eq!(outcome.removed_files, vec![RemovedFile::Narthex(id)]);
+    assert!(
+        !env.region
+            .access_layer
+            .object_store()
+            .exists(&paths[0])
+            .await
+            .unwrap(),
+        "a stale guard must not keep the artifact alive"
+    );
 }

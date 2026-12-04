@@ -38,6 +38,7 @@ use store_api::storage::{ColumnId, FileId, IndexVersion, RegionId, SequenceNumbe
 use crate::access_layer::AccessLayerRef;
 use crate::cache::CacheManagerRef;
 use crate::cache::file_cache::{FileType, IndexKey};
+use crate::region::WriteGuardRegistry;
 use crate::region::options::IndexOptions;
 use crate::sst::file_metadata::MetadataRef;
 use crate::sst::file_purger::FilePurgerRef;
@@ -1334,6 +1335,8 @@ pub(crate) struct UncommittedSsts {
     files: Arc<Mutex<HashMap<FileId, UncommittedFile>>>,
     access_layer: AccessLayerRef,
     cache_manager: Option<CacheManagerRef>,
+    /// Mirrors the Narthex artifacts of [`Self::files`] to the region, where GC can see them.
+    write_guard: Option<WriteGuardRegistry>,
 }
 
 #[async_trait::async_trait]
@@ -1345,6 +1348,9 @@ impl SstWriteGuard for UncommittedSsts {
                 samples_parts: None,
             },
         );
+        if let Some(write_guard) = &self.write_guard {
+            write_guard.register(file_id.file_id());
+        }
         Ok(())
     }
 
@@ -1360,12 +1366,14 @@ impl UncommittedSsts {
         region_id: RegionId,
         access_layer: AccessLayerRef,
         cache_manager: Option<CacheManagerRef>,
+        write_guard: Option<WriteGuardRegistry>,
     ) -> Self {
         Self {
             region_id,
             files: Arc::new(Mutex::new(HashMap::new())),
             access_layer,
             cache_manager,
+            write_guard,
         }
     }
 
@@ -1373,21 +1381,24 @@ impl UncommittedSsts {
     pub(crate) fn track(&self, ssts: &[SstInfo]) {
         let mut files = self.files.lock().unwrap();
         for sst in ssts {
-            files.insert(
-                sst.file_id,
-                match &sst.format {
-                    FileFormat::Parquet => UncommittedFile::Parquet {
-                        index_version: sst.index_metadata.version,
-                        has_index: sst.index_metadata.file_size > 0,
-                    },
-                    FileFormat::NarthexSamples(samples) => UncommittedFile::Narthex {
-                        samples_parts: Some(samples.parts.len()),
-                    },
-                    FileFormat::NarthexSeriesIndex(_) => UncommittedFile::Narthex {
-                        samples_parts: None,
-                    },
+            let uncommitted = match &sst.format {
+                FileFormat::Parquet => UncommittedFile::Parquet {
+                    index_version: sst.index_metadata.version,
+                    has_index: sst.index_metadata.file_size > 0,
                 },
-            );
+                FileFormat::NarthexSamples(samples) => UncommittedFile::Narthex {
+                    samples_parts: Some(samples.parts.len()),
+                },
+                FileFormat::NarthexSeriesIndex(_) => UncommittedFile::Narthex {
+                    samples_parts: None,
+                },
+            };
+            if matches!(uncommitted, UncommittedFile::Narthex { .. })
+                && let Some(write_guard) = &self.write_guard
+            {
+                write_guard.register(sst.file_id);
+            }
+            files.insert(sst.file_id, uncommitted);
         }
     }
 
@@ -1407,7 +1418,20 @@ impl UncommittedSsts {
     /// A manifest update error does not guarantee that the edit was not persisted. Once an edit
     /// may become visible, its SSTs must be retained to avoid deleting referenced files.
     pub(crate) fn disarm_cleanup(&self) {
-        self.files.lock().unwrap().clear();
+        let files = std::mem::take(&mut *self.files.lock().unwrap());
+        for (id, file) in files {
+            if matches!(file, UncommittedFile::Narthex { .. }) {
+                self.deregister_narthex(id);
+            }
+        }
+    }
+
+    /// Stops protecting `file_id` from GC, so a part that a committed edit no longer covers falls
+    /// back to the ordinary removed-file rules.
+    fn deregister_narthex(&self, file_id: FileId) {
+        if let Some(write_guard) = &self.write_guard {
+            write_guard.deregister(file_id);
+        }
     }
 
     #[cfg(test)]
@@ -1442,6 +1466,7 @@ impl UncommittedSsts {
                     delete_index |= has_index;
                 }
                 UncommittedFile::Narthex { samples_parts } => {
+                    self.deregister_narthex(id);
                     if let Some(parts) = samples_parts
                         && let Some(cache) =
                             self.cache_manager.as_ref().and_then(|c| c.write_cache())

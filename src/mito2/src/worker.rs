@@ -1355,6 +1355,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         self.compaction_scheduler.register_region(
             &region.version_control,
             &region.access_layer,
+            &region.write_guard_registry,
             &region.compaction_state,
         );
         self.regions.insert_region(region.clone());

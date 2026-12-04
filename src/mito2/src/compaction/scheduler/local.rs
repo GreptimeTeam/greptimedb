@@ -320,6 +320,7 @@ impl CompactionScheduler {
                     context.region_id,
                     context.access_layer.clone(),
                     Some(context.cache_manager.clone()),
+                    context.write_guard.clone(),
                 ),
             });
         }
