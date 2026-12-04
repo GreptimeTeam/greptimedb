@@ -24,7 +24,9 @@ use snafu::ensure;
 use store_api::ManifestVersion;
 use store_api::storage::RegionId;
 
-use crate::compaction::compactor::{CompactionRegion, MergeOutput, invoke_sst_hook};
+use crate::compaction::compactor::{
+    CompactionRegion, MergeOutput, invoke_sst_hook, same_compaction_partition,
+};
 use crate::compaction::unit::CompactionUnit;
 use crate::engine::region_hook::RegionHookRef;
 use crate::error::{
@@ -233,7 +235,7 @@ impl RemotePublication {
         let options = &region.current_version.options;
         ensure!(
             manifest.metadata.region_id == region_id
-                && manifest.metadata == region.region_metadata
+                && same_compaction_partition(&region.region_metadata, &manifest.metadata)
                 && manifest.pending_tails.is_empty()
                 && manifest
                     .append_mode

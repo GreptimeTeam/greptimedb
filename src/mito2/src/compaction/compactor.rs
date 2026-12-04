@@ -32,7 +32,7 @@ pub(crate) use remote_publication::RemotePublication;
 use serde::{Deserialize, Serialize};
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::ManifestVersion;
-use store_api::metadata::RegionMetadataRef;
+use store_api::metadata::{RegionMetadata, RegionMetadataRef};
 use store_api::region_request::PathType;
 use store_api::storage::{RegionId, SequenceNumber};
 use tokio_util::sync::CancellationToken;
@@ -73,6 +73,17 @@ use crate::sst::parquet::parallel_writer::EncodeRuntime;
 use crate::sst::parquet::writer::SstWriteContext;
 use crate::sst::parquet::{SstInfo, WriteOptions};
 use crate::sst::version::{SstVersion, SstVersionRef};
+
+/// An ALTER can change the schema while an SST is being compacted. Its output
+/// still belongs to the captured partition as long as the range and its version match.
+pub(crate) fn same_compaction_partition(
+    captured: &RegionMetadata,
+    current: &RegionMetadata,
+) -> bool {
+    captured.region_id == current.region_id
+        && captured.partition_expr_version == current.partition_expr_version
+        && captured.partition_expr == current.partition_expr
+}
 
 /// Region version for compaction that does not hold memtables.
 #[derive(Clone)]
