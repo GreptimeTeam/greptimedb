@@ -1738,7 +1738,7 @@ impl StatementExecutor {
                 .await
                 .context(CatalogSnafu)?
             {
-                tables.push(table.table_info().table_id());
+                tables.push((table_name, table.table_info().table_id()));
             } else if drop_if_exists {
                 // DROP TABLE IF EXISTS meets table not found - ignored
                 continue;
@@ -1750,7 +1750,7 @@ impl StatementExecutor {
             }
         }
 
-        for (table_name, table_id) in table_names.iter().zip(tables.into_iter()) {
+        for (table_name, table_id) in tables {
             self.drop_table_procedure(table_name, table_id, drop_if_exists, query_context.clone())
                 .await?;
 
