@@ -26,7 +26,7 @@ use tokio::sync::Mutex;
 
 use crate::error::{self, Result};
 use crate::key::NodeSchedulingRole;
-use crate::metasrv::SelectorContext;
+use crate::metasrv::{SelectorContext, SelectorRef};
 use crate::node_scheduling::NodeSchedulingManagerRef;
 use crate::procedure::drain_datanode::{
     Context as DrainDatanodeContext, DEFAULT_DRAIN_TIMEOUT, DrainDatanodeProcedure,
@@ -96,6 +96,7 @@ pub struct DrainDatanodeManager {
     node_scheduling_manager: NodeSchedulingManagerRef,
     region_migration_manager: RegionMigrationManagerRef,
     selector_ctx: SelectorContext,
+    selector: SelectorRef,
 
     tracker: DrainDatanodeProcedureTracker,
     /// Serializes submissions with restoring scheduling, including their KV operations.
@@ -110,6 +111,7 @@ impl DrainDatanodeManager {
         node_scheduling_manager: NodeSchedulingManagerRef,
         region_migration_manager: RegionMigrationManagerRef,
         selector_ctx: SelectorContext,
+        selector: SelectorRef,
     ) -> Self {
         Self {
             procedure_manager,
@@ -117,6 +119,7 @@ impl DrainDatanodeManager {
             node_scheduling_manager,
             region_migration_manager,
             selector_ctx,
+            selector,
 
             tracker: DrainDatanodeProcedureTracker::default(),
             admission: Mutex::new(()),
@@ -130,6 +133,7 @@ impl DrainDatanodeManager {
             self.node_scheduling_manager.clone(),
             self.region_migration_manager.clone(),
             self.selector_ctx.clone(),
+            self.selector.clone(),
             persistent_ctx,
         )
     }
@@ -232,6 +236,7 @@ impl DrainDatanodeManager {
         let node_scheduling_manager = self.node_scheduling_manager.clone();
         let region_migration_manager = self.region_migration_manager.clone();
         let selector_ctx = self.selector_ctx.clone();
+        let selector = self.selector.clone();
         let tracker = self.tracker.clone();
         self.procedure_manager
             .register_loader(
@@ -241,12 +246,14 @@ impl DrainDatanodeManager {
                     let node_scheduling_manager = node_scheduling_manager.clone();
                     let region_migration_manager = region_migration_manager.clone();
                     let selector_ctx = selector_ctx.clone();
+                    let selector = selector.clone();
                     let factory = move |persistent_ctx| {
                         DrainDatanodeContext::new(
                             table_metadata_manager,
                             node_scheduling_manager,
                             region_migration_manager,
                             selector_ctx,
+                            selector,
                             persistent_ctx,
                         )
                     };
@@ -484,6 +491,7 @@ mod tests {
             env.node_scheduling_manager.clone(),
             env.region_migration_manager.clone(),
             env.selector_ctx.clone(),
+            env.selector.clone(),
         );
         manager.try_start().unwrap();
         let start = tokio::spawn({
@@ -657,6 +665,7 @@ mod tests {
             env.node_scheduling_manager.clone(),
             env.region_migration_manager.clone(),
             env.selector_ctx.clone(),
+            env.selector.clone(),
         );
         assert!(matches!(
             manager.submit_procedure(Default::default(), task()).await,
