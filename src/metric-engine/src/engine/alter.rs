@@ -668,17 +668,7 @@ mod test {
                 env.create_physical_region(physical, &TestEnv::default_table_dir(), vec![])
                     .await;
             }
-            let request = RegionAlterRequest {
-                kind: AlterKind::SetRegionOptions {
-                    options: vec![SetRegionOption::SkipWal(true)],
-                },
-            };
             let engine = env.metric();
-            let direct = engine
-                .inner
-                .alter_physical_region(physical, request.clone())
-                .await
-                .unwrap();
             let mut expected_columns = vec![
                 (greptime_timestamp(), 0),
                 (greptime_value(), 1),
@@ -688,18 +678,10 @@ mod test {
             if with_logical {
                 expected_columns.push(("job", 2));
             }
-            let columns =
-                parse_column_metadatas(&direct.extensions, TABLE_COLUMN_METADATA_EXTENSION_KEY)
-                    .unwrap();
-            assert_column_name_and_id(&columns, &expected_columns);
-            let direct_manifest = parse_manifest_infos_from_extensions(&direct.extensions).unwrap();
-            assert_eq!(direct_manifest.len(), 1);
-            assert_eq!(direct_manifest[0].0, to_data_region_id(physical));
-            assert!(direct_manifest[0].1.is_mito());
 
             let mito = env.mito();
             let assert_metric_alter_response = |response: &api::region::RegionResponse| {
-                assert_eq!(response.affected_rows, direct.affected_rows);
+                assert_eq!(response.affected_rows, 0);
                 let columns = parse_column_metadatas(
                     &response.extensions,
                     TABLE_COLUMN_METADATA_EXTENSION_KEY,
@@ -743,7 +725,7 @@ mod test {
 
             let single_request = RegionAlterRequest {
                 kind: AlterKind::SetRegionOptions {
-                    options: vec![SetRegionOption::SkipWal(false)],
+                    options: vec![SetRegionOption::SkipWal(true)],
                 },
             };
             let single_response = engine
@@ -752,8 +734,16 @@ mod test {
                 .unwrap();
             assert_metric_alter_response(&single_response);
 
+            let batch_request = RegionAlterRequest {
+                kind: AlterKind::SetRegionOptions {
+                    options: vec![SetRegionOption::SkipWal(false)],
+                },
+            };
             let batch_response = engine
-                .handle_batch_ddl_requests(BatchRegionDdlRequest::Alter(vec![(physical, request)]))
+                .handle_batch_ddl_requests(BatchRegionDdlRequest::Alter(vec![(
+                    physical,
+                    batch_request,
+                )]))
                 .await
                 .unwrap();
             assert_metric_alter_response(&batch_response);
