@@ -720,7 +720,9 @@ fn binary_search_expr(
         })?
         .value();
     while low < high {
-        let mid = (low + high) / 2;
+        // Floors for negative timestamps too; `(low + high) / 2` rounds toward zero and can
+        // return `high`, which never shrinks the range.
+        let mid = low + (high - low) / 2;
         let mid_probe = common_time::Timestamp::new(mid, output_unit);
         let mid_time_window = eval_phy_time_window_expr(phy_expr, df_schema, mid_probe)?;
 
