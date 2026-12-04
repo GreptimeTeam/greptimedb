@@ -614,30 +614,16 @@ pub async fn find_plan_time_window_bound(
             &df_schema,
             &engine.engine_state().session_state(),
         )?;
-        let lower_bound = calc_expr_time_window_lower_bound(&phy_expr, &df_schema, new_current)?;
+        let lower_bound = Some(eval_phy_time_window_expr(
+            &phy_expr,
+            &df_schema,
+            new_current,
+        )?);
         let upper_bound = probe_expr_time_window_upper_bound(&phy_expr, &df_schema, new_current)?;
         Ok((ts_col_name, lower_bound, upper_bound))
     } else {
         Ok((ts_col_name, None, None))
     }
-}
-
-/// Find the lower bound of time window in given `expr` and `current` timestamp.
-///
-/// i.e. for `current="2021-07-01 00:01:01.000"` and `expr=date_bin(INTERVAL '5 minutes', ts) as time_window` and `ts_col=ts`,
-/// return `Some("2021-07-01 00:00:00.000")` since it's the lower bound
-/// return `Some("2021-07-01 00:00:00.000")` since it's the lower bound
-/// of current time window given the current timestamp
-///
-/// if return None, meaning this time window have no lower bound
-fn calc_expr_time_window_lower_bound(
-    phy_expr: &PhysicalExprRef,
-    df_schema: &DFSchema,
-    current: Timestamp,
-) -> Result<Option<Timestamp>, Error> {
-    let cur_time_window = eval_phy_time_window_expr(phy_expr, df_schema, current)?;
-    let input_time_unit = cur_time_window.unit();
-    Ok(cur_time_window.convert_to(input_time_unit))
 }
 
 /// Probe for the upper bound for time window expression
