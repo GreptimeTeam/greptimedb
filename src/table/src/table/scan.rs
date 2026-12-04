@@ -1110,16 +1110,14 @@ impl ExecutionPlan for RegionScanExec {
             }
         }
 
-        if !scanner_filters.is_empty() {
-            // Release the exact-filter lock before calling into the scanner.
-            let scanner_supported = self.add_dyn_filters_to_predicate(scanner_filters);
-            for (index, is_supported) in scanner_filter_indices.into_iter().zip(scanner_supported) {
-                if parent_filters[index]
-                    .downcast_ref::<DynamicFilterPhysicalExpr>()
-                    .is_none()
-                {
-                    supported[index] = is_supported;
-                }
+        // Release the exact-filter lock before calling into the scanner.
+        let scanner_supported = self.add_dyn_filters_to_predicate(scanner_filters);
+        for (index, is_supported) in scanner_filter_indices.into_iter().zip(scanner_supported) {
+            if parent_filters[index]
+                .downcast_ref::<DynamicFilterPhysicalExpr>()
+                .is_none()
+            {
+                supported[index] = is_supported;
             }
         }
 
