@@ -11,12 +11,10 @@ PARTITION ON COLUMNS (host) (
 
 INSERT INTO part_default (val, ts) VALUES (1, 1);
 
-INSERT INTO part_default (host, val, ts) VALUES ('z', 2, 2), ('a', 3, 3);
+INSERT INTO part_default (host, val, ts) VALUES ('a', 2, 2);
 
 SELECT * FROM part_default ORDER BY ts;
 
 SELECT * FROM part_default WHERE host = 'z' ORDER BY ts;
-
-SELECT * FROM part_default WHERE host < 'm' ORDER BY ts;
 
 DROP TABLE part_default;

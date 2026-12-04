@@ -19,7 +19,7 @@ use api::v1::region::{
     BulkInsertRequest, DeleteRequest, DeleteRequests, InsertRequest, InsertRequests, RegionRequest,
     bulk_insert_request, region_request::Body,
 };
-use api::v1::{ArrowIpc, PartitionExprVersion, Rows};
+use api::v1::{ArrowIpc, PartitionExprVersion, Rows, SemanticType};
 use common_error::ext::BoxedError;
 use common_grpc::flight::{self, FlightDecoder};
 use datatypes::arrow::array::{Array, BinaryArray, StringBuilder, UInt32Builder, UInt64Builder};
@@ -67,6 +67,8 @@ pub(crate) struct TablePartitioner {
     rule: PartitionRuleRef,
     versions: HashMap<RegionNumber, Option<PartitionExprVersion>>,
     sparse_partition_columns: Vec<SparsePartitionColumn>,
+    /// Partition columns that declare a default constraint.
+    partition_defaults: Vec<(datatypes::schema::ColumnSchema, SemanticType)>,
 }
 
 impl<'a> Partitioner<'a> {
@@ -79,14 +81,13 @@ impl<'a> Partitioner<'a> {
     pub async fn partition_insert_requests(
         &self,
         table_info: &TableInfo,
-        mut rows: Rows,
+        rows: Rows,
         skip_wal: bool,
     ) -> Result<Vec<InsertRequest>> {
-        let partitioner = TablePartitioner::try_new(self.partition_manager, table_info)
+        TablePartitioner::try_new(self.partition_manager, table_info)
             .await
-            .context(SplitInsertSnafu)?;
-        fill_partition_defaults(table_info, partitioner.rule.partition_columns(), &mut rows)?;
-        partitioner.partition_insert_requests(rows, skip_wal)
+            .context(SplitInsertSnafu)?
+            .partition_insert_requests(rows, skip_wal)
     }
 
     /// Routes delete rows using the current table partitions.
@@ -345,10 +346,12 @@ impl TablePartitioner {
             .find_table_partition_rule(table_info)
             .await?;
         let sparse_partition_columns = resolve_sparse_partition_columns(rule.as_ref(), table_info);
+        let partition_defaults = resolve_partition_defaults(rule.as_ref(), table_info);
         Ok(Self {
             table_id: table_info.table_id(),
             rule,
             sparse_partition_columns,
+            partition_defaults,
             versions: versions
                 .into_iter()
                 .map(|(region, version)| {
@@ -398,9 +401,10 @@ impl TablePartitioner {
     /// Moves insert rows into requests for this snapshot's destination regions.
     pub fn partition_insert_requests(
         &self,
-        rows: Rows,
+        mut rows: Rows,
         skip_wal: bool,
     ) -> Result<Vec<InsertRequest>> {
+        self.fill_partition_defaults(&mut rows)?;
         Ok(RowSplitter::new(self.rule.clone())
             .split(rows)
             .context(SplitInsertSnafu)?
@@ -607,38 +611,49 @@ impl TablePartitioner {
     fn version(&self, region: RegionNumber) -> Option<PartitionExprVersion> {
         self.versions.get(&region).copied().flatten()
     }
+
+    /// Appends omitted partition columns that declare a default, so rows are routed by
+    /// the value the datanode would otherwise fill in after routing them as `NULL`.
+    /// Impure defaults are evaluated here once; the later impure-default filler and the
+    /// datanode keep the value because the column is now present.
+    fn fill_partition_defaults(&self, rows: &mut Rows) -> Result<()> {
+        for (column, semantic_type) in &self.partition_defaults {
+            if rows.schema.iter().any(|c| c.column_name == column.name) {
+                continue;
+            }
+            let Some(value) = column
+                .create_default()
+                .context(error::ColumnDefaultValueSnafu {
+                    column: &column.name,
+                })?
+            else {
+                continue;
+            };
+            let value = api::helper::to_grpc_value(value);
+            rows.schema
+                .push(super::grpc_column_schema(column, *semantic_type)?);
+            for row in &mut rows.rows {
+                row.values.push(value.clone());
+            }
+        }
+        Ok(())
+    }
 }
 
-/// Appends omitted partition columns that declare a default, so rows are routed by
-/// the value the datanode would otherwise fill in after routing them as `NULL`.
-/// Impure defaults are evaluated here once; the later impure-default filler and the
-/// datanode keep the value because the column is now present.
-fn fill_partition_defaults(
+fn resolve_partition_defaults(
+    rule: &dyn PartitionRule,
     table_info: &TableInfo,
-    partition_columns: &[String],
-    rows: &mut Rows,
-) -> Result<()> {
-    for name in partition_columns {
-        if rows.schema.iter().any(|column| &column.column_name == name) {
-            continue;
-        }
-        let Some(column) = table_info.meta.schema.column_schema_by_name(name) else {
-            continue;
-        };
-        let Some(constraint) = column.default_constraint() else {
-            continue;
-        };
-        let value = constraint
-            .create_default(&column.data_type, column.is_nullable())
-            .context(error::ColumnDefaultValueSnafu { column: name })?;
-        let value = api::helper::to_grpc_value(value);
-        rows.schema
-            .push(super::grpc_column_schema(table_info, column)?);
-        for row in &mut rows.rows {
-            row.values.push(value.clone());
-        }
-    }
-    Ok(())
+) -> Vec<(datatypes::schema::ColumnSchema, SemanticType)> {
+    let meta = &table_info.meta;
+    rule.partition_columns()
+        .iter()
+        .filter_map(|name| {
+            let index = meta.schema.column_index_by_name(name)?;
+            let column = &meta.schema.column_schemas()[index];
+            column.default_constraint()?;
+            Some((column.clone(), super::semantic_type_at(meta, index)))
+        })
+        .collect()
 }
 
 fn resolve_sparse_partition_columns(
@@ -869,6 +884,7 @@ mod tests {
     fn build_sparse_partitioner() -> TablePartitioner {
         TablePartitioner {
             table_id: 1,
+            partition_defaults: Vec::new(),
             sparse_partition_columns: Vec::new(),
             rule: Arc::new(
                 MultiDimPartitionRule::try_new(
@@ -994,6 +1010,7 @@ mod tests {
         // Initially no partition uses table id, but the payload must retain it.
         let initial = TablePartitioner {
             table_id: 1,
+            partition_defaults: Vec::new(),
             sparse_partition_columns: Vec::new(),
             rule: Arc::new(MultiDimPartitionRule::try_new(vec![], vec![1], vec![], false).unwrap()),
             versions: HashMap::from([(1, Some(PartitionExprVersion { value: 1 }))]),
@@ -1018,6 +1035,7 @@ mod tests {
         );
         let refreshed = TablePartitioner {
             table_id: 1,
+            partition_defaults: Vec::new(),
             sparse_partition_columns: resolve_sparse_partition_columns(
                 refreshed_rule.as_ref(),
                 &table_info,
@@ -2407,6 +2425,7 @@ mod tests {
                 resolve_sparse_partition_columns(rule.as_ref(), &table_info);
             let partitioner = TablePartitioner {
                 table_id: 1,
+                partition_defaults: Vec::new(),
                 rule,
                 sparse_partition_columns,
                 versions: versions.clone(),
@@ -2569,6 +2588,7 @@ mod tests {
         );
         let ex_partitioner = TablePartitioner {
             table_id: 2,
+            partition_defaults: Vec::new(),
             sparse_partition_columns: resolve_sparse_partition_columns(ex_rule.as_ref(), &ex_table),
             rule: ex_rule,
             versions,
@@ -2669,7 +2689,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_omitted_partition_column_routes_by_default() {
+    async fn test_rebuilt_insert_routes_omitted_partition_column_by_default() {
         // table_1 routes `a >= 50` to region 1 and `a < 10` (including NULL) to region 3.
         let manager =
             test_util::create_partition_rule_manager(test_util::prepare_mocked_backend().await)
@@ -2698,10 +2718,29 @@ mod tests {
             }],
         };
 
-        let inserts = Partitioner::new(&manager)
-            .partition_insert_requests(&table_info, rows, false)
+        // A request routed under an older partition version is rebuilt with the rule
+        // loaded from the refreshed table info, the same path first routing uses.
+        let partitioner = TablePartitioner::try_new(&manager, &table_info)
             .await
             .unwrap();
+        let request = build_request(Body::Inserts(InsertRequests {
+            requests: vec![InsertRequest {
+                region_id: RegionId::new(1, 3).as_u64(),
+                rows: Some(rows),
+                partition_expr_version: Some(PartitionExprVersion { value: 1 }),
+                skip_wal: false,
+            }],
+        }));
+        let rebuilt = partitioner
+            .rebuild_write_requests(request, &table_info)
+            .unwrap();
+        let inserts = rebuilt
+            .into_iter()
+            .flat_map(|request| match request.body {
+                Some(Body::Inserts(inserts)) => inserts.requests,
+                _ => unreachable!(),
+            })
+            .collect::<Vec<_>>();
 
         assert_eq!(inserts.len(), 1);
         assert_eq!(inserts[0].region_id, RegionId::new(1, 1).as_u64());
