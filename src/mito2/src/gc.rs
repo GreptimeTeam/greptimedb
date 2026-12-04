@@ -552,9 +552,11 @@ impl LocalGcWorker {
                 GC_ERRORS_TOTAL
                     .with_label_values(&["manifest_mismatch"])
                     .inc();
+                // Skipped is not settled: the pass did no listing and swept nothing,
+                // so the metasrv must keep the region's tombstone for a later round.
                 return Ok(RegionGcOutcome {
                     removed_files: vec![],
-                    needs_retry: false,
+                    needs_retry: true,
                 });
             }
             // SSTs written for pending tails but not committed yet, and SSTs of a newer
@@ -570,9 +572,12 @@ impl LocalGcWorker {
                     "Skip full listing GC for region {}: it has pending WAL tails or a newer manifest may exist",
                     region_id
                 );
+                // Skipped is not settled: a full-listing request that did no listing
+                // must keep the region's tombstone, or the metasrv drops the last
+                // reference to files this round never judged.
                 return Ok(RegionGcOutcome {
                     removed_files: vec![],
-                    needs_retry: false,
+                    needs_retry: true,
                 });
             }
             Some(manifest)

@@ -2848,8 +2848,9 @@ async fn removed_file_gc_env() -> RemovedFileGcEnv {
     }
 }
 
-/// Asserts that one skipped full-listing pass reports the region as settled and
-/// leaves the tracked removed file unswept, and that the tombstone is dropped.
+/// Asserts that one skipped full-listing pass is not settled: it sweeps
+/// nothing, reports `needs_retry` so the tombstone survives, and the metasrv
+/// replay keeps the region's last tombstone entry.
 async fn assert_skipped_and_unswept(env: &RemovedFileGcEnv) {
     let region_id = env.region.region_id();
     let store = env.region.access_layer.object_store().clone();
@@ -2857,8 +2858,8 @@ async fn assert_skipped_and_unswept(env: &RemovedFileGcEnv) {
 
     assert!(outcome.removed_files.is_empty(), "the skip deletes nothing");
     assert!(
-        !outcome.needs_retry,
-        "gc.rs:528-531 returns needs_retry = false on the skip"
+        outcome.needs_retry,
+        "a skipped pass is not settled and must keep the tombstone"
     );
     assert!(
         store.exists(&env.object_path).await.unwrap(),
@@ -2877,8 +2878,8 @@ async fn assert_skipped_and_unswept(env: &RemovedFileGcEnv) {
     );
     let tombstone_kept = replay_tombstone_cleanup(&snapshot, outcome.needs_retry, region_id);
     assert!(
-        !tombstone_kept,
-        "a settled region without refs loses its meta tombstone entry"
+        tombstone_kept,
+        "needs_retry keeps the region's last tombstone entry"
     );
 }
 
