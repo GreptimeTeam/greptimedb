@@ -30,6 +30,7 @@ use common_query::series_frame::{
 use common_recordbatch::adapter::{
     RecordBatchStreamAdapter, RegionQueryStatCounters, SERIES_SCAN_EXEC_NAME,
 };
+use common_recordbatch::recordbatch::raw_series_chunk_memory_size;
 use common_recordbatch::{
     DfRecordBatch, DfSendableRecordBatchStream, MemoryTrackedStream, QueryMemoryTracker,
     RecordBatch, SendableRecordBatchStream,
@@ -914,6 +915,8 @@ impl Stream for RawScanStream {
                 })();
                 if let Ok(chunk) = &validation {
                     this.metric.record_output(chunk.time.len());
+                    this.metric
+                        .record_output_bytes(raw_series_chunk_memory_size(chunk));
                 } else {
                     this.done = true;
                 }

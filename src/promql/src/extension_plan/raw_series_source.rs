@@ -701,7 +701,7 @@ pub(crate) mod tests {
     use datafusion::physical_plan::execution_plan::{
         ChildrenPropertiesMode, ReplaceChildrenOptions,
     };
-    use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
+    use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricValue};
     use datafusion::prelude::SessionContext;
     use datatypes::data_type::ConcreteDataType;
     use datatypes::prelude::Value;
@@ -1390,7 +1390,7 @@ pub(crate) mod tests {
         let input = series_chunk("a", &[1000, 2000], true);
         let timestamps = input.time.as_buffer().clone();
         let scan = per_series_scan_with(1, vec![input], true, SeriesOrdering::KeyThenTime);
-        let root = raw_source(Arc::new(CooperativeExec::new(scan)));
+        let root = raw_source(Arc::new(CooperativeExec::new(Arc::clone(&scan))));
         let raw_source = root.downcast_ref::<RawSeriesSourceExec>().unwrap();
         let mut chunks = raw_source
             .execute_series(0, SessionContext::new().task_ctx())
@@ -1404,6 +1404,10 @@ pub(crate) mod tests {
         assert_eq!(raw.time.as_buffer(), &timestamps);
         assert!(raw.is_last);
         assert!(chunks.next().await.is_none());
+        let metrics = scan.metrics().unwrap();
+        assert!(metrics.iter().any(|metric| {
+            matches!(metric.value(), MetricValue::OutputBytes(bytes) if bytes.value() > 0)
+        }));
     }
 
     /// A child whose frame is this node's own is still decoded when nothing vouches for it.
