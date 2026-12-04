@@ -1337,3 +1337,13 @@ pub async fn execute_sql_and_expect(instance: &Arc<Instance>, sql: &str, expecte
     let output = output.data.pretty_print().await;
     assert_eq!(output, expected.trim());
 }
+
+/// Creates a temporary local-file test directory inside the standalone test sandbox.
+pub fn create_local_file_test_dir(prefix: &str) -> tempfile::TempDir {
+    let parent = common_test_util::find_workspace_path("target/local-file-tests");
+    std::fs::create_dir_all(&parent).unwrap();
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in(parent)
+        .unwrap()
+}
