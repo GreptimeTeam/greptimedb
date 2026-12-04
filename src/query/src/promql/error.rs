@@ -58,15 +58,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display(
-        "duplicate native PromQL output column name(s): {names}; time index, value and tag columns must have distinct names"
-    ))]
-    DuplicateOutputColumns {
-        names: String,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[snafu(display("Unexpected plan or expression: {}", desc))]
     UnexpectedPlanExpr {
         desc: String,
@@ -263,6 +254,20 @@ pub enum Error {
         #[snafu(implicit)]
         location: Location,
     },
+
+    #[snafu(display("invalid label name {:?}", label_name))]
+    InvalidLabelName {
+        label_name: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Native PromQL route declined this expression: {}", reason))]
+    NativeDeclined {
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
 }
 
 impl ErrorExt for Error {
@@ -291,7 +296,7 @@ impl ErrorExt for Error {
             | AtModifierTimestampOutOfRange { .. }
             | InvalidRegularExpression { .. }
             | InvalidDestinationLabelName { .. }
-            | DuplicateOutputColumns { .. } => StatusCode::InvalidArguments,
+            | InvalidLabelName { .. } => StatusCode::InvalidArguments,
 
             UnknownTable { .. } => StatusCode::Internal,
 
@@ -304,6 +309,7 @@ impl ErrorExt for Error {
             MultipleMetricMatchers { .. } | NoMetricMatcher { .. } => StatusCode::InvalidSyntax,
 
             MultiFieldsNotSupported { .. } => StatusCode::Unsupported,
+            NativeDeclined { .. } => StatusCode::Unsupported,
             Catalog { source, .. } => source.status_code(),
         }
     }

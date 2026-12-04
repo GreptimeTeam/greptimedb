@@ -23,7 +23,7 @@ use crate::compaction::multi_region::{MultiRegionCompactionContext, MultiRegionT
 use crate::error::Result;
 use crate::read::FlatSource;
 use crate::sst::FormatType;
-use crate::sst::file::FileMeta;
+use crate::sst::file::{FileFormat, FileMeta, RowSequenceProvenance};
 use crate::sst::index::build::IndexBuildInputs;
 use crate::sst::index::registry::IndexBuildPlan;
 use crate::sst::parquet::metadata::extract_primary_key_range;
@@ -41,6 +41,9 @@ pub(crate) struct TargetWriter<'a> {
     input_size: (u64, u64),
     sequence: Option<NonZeroU64>,
     preserve_row_sequence: bool,
+    /// Every possible contributor proves its own numbers are this target's and
+    /// routing keeps them.
+    proved_row_sequences: bool,
 }
 
 impl<'a> TargetWriter<'a> {
@@ -51,6 +54,7 @@ impl<'a> TargetWriter<'a> {
         max_file_size: usize,
         input_size: (u64, u64),
         index_plan: Arc<IndexBuildPlan>,
+        proved_row_sequences: bool,
     ) -> Self {
         let sequence = crate::sst::file::known_max_input_sequence(target.inputs.values());
         let preserve_row_sequence = target.options.preserve_row_sequence
@@ -67,6 +71,7 @@ impl<'a> TargetWriter<'a> {
             input_size,
             sequence,
             preserve_row_sequence,
+            proved_row_sequences,
         }
     }
 
@@ -209,6 +214,10 @@ impl<'a> TargetWriter<'a> {
             primary_key_min: range.as_ref().map(|(min, _)| min.clone()),
             primary_key_max: range.map(|(_, max)| max),
             preserve_row_sequence: self.preserve_row_sequence,
+            dedup_marker_trusted: false,
+            row_sequence_provenance: (self.proved_row_sequences
+                && matches!(&info.format, FileFormat::Parquet))
+            .then_some(RowSequenceProvenance::Original),
             format: info.format.clone(),
         })
     }

@@ -79,6 +79,10 @@ pending_rows_flush_interval = "1s"
 max_batch_rows = 100000
 ```
 
+A case that measures the frontend rollup cache can add
+`[scenario.remote_write.prom_store.candidate_promql_rollup_cache]`; see
+[Frontend rollup cache configuration](#frontend-rollup-cache-configuration).
+
 Cases can optionally add `[scenario.remote_write.value]` to control the generated
 sample values without changing label cardinality or the runner lifecycle:
 
@@ -193,6 +197,38 @@ before trusting the query measurements. Use
 `--fixture-generator /path/to/query_perf_fixture` to provide the Rust helper to
 the outer driver.
 
+### Frontend rollup cache configuration
+
+A remote-write case can render the frontend `[promql_rollup_cache]` section
+(`src/frontend/src/promql_query_cache.rs`) into the candidate's config only, so one
+case compares an uncached base against a cached candidate:
+
+```toml
+[scenario.remote_write.prom_store.candidate_promql_rollup_cache]
+tail = "0s"
+ttl = "1h"
+```
+
+Every field is optional and only the ones a case sets are rendered, so the
+frontend owns every default. Values are the strings the frontend parses itself:
+`max_bytes` is a `ReadableSize` (`256MB`), and `chunk`, `tail`, and `ttl` are
+`humantime` durations (`5m`, `0s`, `1h`). Rendering the table enables the cache;
+the base render writes no table at all, which leaves the frontend default
+(disabled). `query_regression_runner render-remote-config --target base|candidate`
+picks the side and defaults to `base`.
+
+The cache serves only PromQL range queries whose expression is in the
+`selector`/`rate`/`sum` allowlist (`src/query/src/promql/window.rs`) and whose
+points are all older than `now - tail`. `chunk` is a target rather than the length
+used: planning aligns it down to a whole number of the step and floors it at 20
+steps. The cache is read-through and bounded by `ttl` alone — nothing probes the
+source — so a case that wants warm measured iterations writes historical data,
+keeps the measured range out of the tail, and lets the first `warmup` repetition
+fill. A bare top-level selector is in the allowlist but bypasses the cache
+(`windowed_expr_is_bare_selector`), and so is any query that does not go through
+`kind = "prom_http"`: that endpoint marks the output unordered, which is the path
+the cache serves.
+
 Large manual remote-write cases can set `sample_chunk_size` to split ingestion by
 time. For each chunk, `prepare-remote` invokes `query_perf_fixture prom-remote-write` with the
 same series cardinality but a shorter `--samples-per-series` and an advanced
@@ -228,15 +264,47 @@ case for issue #7913. It writes 8192 series × 20160 samples through remote-writ
 in 1440-sample daily time chunks, flushing after each chunk before running 1d/7d/14d
 TQL selectors. It is not included in the default `all` case set because ingestion
 cost dominates routine CI validation. Commenting `/query-regression heavy` runs
-only this case; `/query-regression` runs the nine routine default cases, including
+the heavy set, which starts with this case; `/query-regression` runs the nine routine default cases, including
 `sst_float_bss`, `promql_instant_last_row_9034`, and
 `mito_prefilter_all_match`. Manual
 workflow dispatch accepts the `heavy` token to select this case.
+
+`tests/perf/query_cases/many_short_series/case.toml` is the wide-and-shallow
+companion to `promql_constant_tag_concat_ms_100k`: 100,000 series x 8 samples in
+8 non-overlapping SSTs (800,000 rows, `TIMESTAMP(3)`, not `append_mode`), with 19
+queries covering the split aggregate, `topk`, `on(...)`/`ignoring` matching,
+`avg`/`max`/`quantile_over_time`, `label_replace` rewriting a label (`dst`), filter and
+`bool` comparison, `and`, a subquery, `offset`, `@` and an instant evaluation.
+Every query must stay on the native fused-series route. Like the other
+high-cardinality cases it is in the `heavy` set, not the routine one.
 
 The routine default set also includes
 `tests/perf/query_cases/mito_prefilter_all_match/case.toml`. It covers the
 Mito prefilter all-match path, a mixed integer/float filter, and integer and
 float selective controls over a 262144-row direct SST fixture.
+
+### Rollup cache case
+
+`tests/perf/query_cases/prom_rollup_cache_warm_range/case.toml` measures the
+frontend rollup cache serving warm historical PromQL ranges against an uncached
+base. The header of that file states the chunk geometry and what each query is
+there for; [Query repetitions and latency thresholds](#query-repetitions-and-latency-thresholds)
+covers how `warmup` fills the cache and how a speedup gate fails a no-op cache.
+
+The case is in the `heavy` group rather than the routine `all` set: it measures a
+candidate-only feature instead of gating a routine scan path, so it runs on demand
+with `--cases heavy`, or on its own when given its path.
+
+```bash
+uv run --no-project python .github/scripts/query-regression-run.py \
+  --cases heavy \
+  --base-bin "$BASE_GREPTIME" --candidate-bin "$CANDIDATE_GREPTIME" \
+  --fixture-generator "$FIXTURE_GENERATOR" --runner "$RUNNER" \
+  --work-dir "$WORK_DIR"
+```
+
+The base build may predate the `[promql_rollup_cache]` option: the base render
+never emits it, so such a build only ever sees keys it can parse.
 
 ## OTLP trace load scenario
 
@@ -348,6 +416,82 @@ seed = 12345
 The outer driver currently supports `direct_readable_sst`,
 `prom_remote_write_then_query`, and `otlp_trace_load`.
 
+### Query repetitions and latency thresholds
+
+Each `[[scenario.queries]]` entry runs its `warmup` repetitions, then its
+`iterations` measured repetitions, against each target. `warmup` is where a
+read-through cache such as the rollup cache fills: the first repetition executes
+and stores, the rest hit, and the measured repetitions then measure the cached
+path. There is no separate settle or refresh step to wait for.
+
+Two latency thresholds are supported, both on the candidate median:
+
+- `max_candidate_latency_regression_pct` (default gate): fails when the candidate
+  median is more than this percentage slower than the base median. `25` allows
+  25%.
+- `min_candidate_latency_speedup_pct` (feature gate): fails when the candidate
+  does not save at least this percentage of the base median. `50` requires the
+  candidate to be at least twice as fast. Use it for cases whose whole point is
+  that a candidate-only feature is in effect, so that a silently inert feature
+  (option ignored, expression outside a feature's allowlist, cache entry aged
+  out) fails instead of passing with base-equal latency.
+
+Any other key in a query's `thresholds` table fails the case as an unsupported
+threshold rather than being ignored.
+
+## Native PromQL route enforcement
+
+The native fused-series PromQL route is off by default
+(`query.experimental_native_promql`) and a query it does not accept falls back to
+the legacy planner without saying so. A case that means to time the native route
+therefore declares it:
+
+```toml
+[[scenario.queries]]
+name = "native_rate"
+kind = "sql"
+query = "TQL ANALYZE VERBOSE FORMAT JSON (1704067200, 1704070800, '15s') rate(some_metric[5m])"
+require_native = true
+warmup = 3
+iterations = 15
+```
+
+`require_native` defaults to `false`, is legal only on a `TQL ANALYZE [VERBOSE]
+FORMAT JSON (...)` statement, and changes two things for that query:
+
+- `query_regression_runner` adds
+  `x-greptime-hints: query.experimental_native_promql=true` to every request it
+  makes for the query, on both the base and the candidate target. A query without
+  the flag sends exactly the request it sent before the flag existed.
+- Once per target, before warmup, the runner runs the same statement one extra
+  time and inspects that untimed response. `FORMAT JSON` is required because the
+  text `ANALYZE` output is plan lines, and a label value or a filter can begin a
+  line with anything; the JSON form answers a plan tree instead. The assertion
+  walks that tree's `children` and reads each node's `name` only, accepting a node
+  whose name is `FusedSeries` or `FusedSeriesExec` (the name may carry the rest of
+  its plan line). A node's `param` is never read, because that is where a label
+  value or a filter spells the marker, and the trailing `Total rows: N` cell is
+  text that carries no node. The timed samples themselves are not re-inspected.
+
+A plan tree without such a node, or a response that is not a JSON plan tree, fails
+that target: the run records a `validation_errors` entry naming the case, query,
+and target plus the observed response, and reports no benchmark measurement for
+that query, so its latency is never compared. The earlier validation sample of the
+first query keeps its own latency; `measure` exits non-zero.
+
+A `require_native` query whose statement is not a `TQL ANALYZE [VERBOSE] FORMAT
+JSON (...)` form — `kind = "prom_http"`, a plain `TQL EVAL`, `TQL ANALYZE` without
+`FORMAT JSON`, plain SQL — is a configuration error: the run stops before it
+contacts either target, with a message naming the case and the query. Only that
+statement answers the plan tree of the statement being timed, so nothing else
+could prove the route. The statement is parsed, so a keyword that only appears in
+a comment does not qualify.
+
+An unknown `query.*` option is a hard HTTP error, so a target whose binary
+predates `query.experimental_native_promql` fails the assertion instead of being
+timed on the legacy route. A `require_native` case needs a base that supports the
+option, and the same holds for the candidate.
+
 ## Metrics
 
 Primary gates should compare query work rather than plan text:
@@ -377,12 +521,12 @@ stops only both datanodes, writes File-object-store destination TOMLs, invokes
 `measure` (with one frontend restart retry). `materialize` uses OpenDAL and only
 replaces the fixture's exact region prefix in each target data home.
 
-For `prom_remote_write_then_query`, it renders a target frontend configuration
-with `render-remote-config`, starts both clusters, runs `prepare-remote` and
-`measure`, stops both datanodes, then runs `finalize-remote`. Finalization owns
-storage inspection and read-bench against the quiescent data homes. Both paths
-write `query-regression-report.json` in the case work directory and always clean
-up the remaining components.
+For `prom_remote_write_then_query`, it renders one frontend configuration per
+target with `render-remote-config --target <target>`, starts both clusters, runs
+`prepare-remote` and `measure`, stops both datanodes, then runs
+`finalize-remote`. Finalization owns storage inspection and read-bench against
+the quiescent data homes. Both paths write `query-regression-report.json` in the
+case work directory and always clean up the remaining components.
 
 For local orchestration after building the three binaries, invoke the outer
 driver directly:
@@ -561,8 +705,9 @@ The workflow runs when an allowlisted repository admin comments
 `/query-regression` on a non-draft PR. It does not rerun on pushes,
 ready-for-review, or reopen events. `/query-regression` runs the nine routine
 default cases, including `sst_float_bss`, `promql_instant_last_row_9034`, and
-`mito_prefilter_all_match`; `/query-regression heavy` runs only the
-high-cardinality remote-write #7913 case. PR runs build base/candidate once and
+`mito_prefilter_all_match`; `/query-regression heavy` runs the heavy set: the
+high-cardinality remote-write #7913 case, the two constant-tag concat cases, and
+`many_short_series`. PR runs build base/candidate once and
 use `--allow-large-fixture`. Manual `workflow_dispatch` runs can pass `all`,
 `heavy`, one case path, or a comma/whitespace-separated list of case paths, and
 can override refs.

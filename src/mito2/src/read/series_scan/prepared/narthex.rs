@@ -29,13 +29,10 @@ use store_api::metadata::RegionMetadataRef;
 use store_api::region_engine::PartitionRange;
 use store_api::storage::consts::{ReservedColumnId, SEQUENCE_COLUMN_NAME};
 
-use crate::error::{
-    ComputeArrowSnafu, DecodeSnafu, Error, NewRecordBatchSnafu, RecordBatchSnafu, Result,
-};
+use crate::error::{ComputeArrowSnafu, DecodeSnafu, NewRecordBatchSnafu, RecordBatchSnafu, Result};
 use crate::read::scan_region::StreamContext;
-use crate::read::series_scan::prepared::{SeriesDiscovery, invalid};
+use crate::read::series_scan::prepared::{PreparedSamplesSource, SeriesDiscovery, invalid};
 use crate::series_index::ROW_COUNT_COLUMN;
-use crate::series_index::artifact::SamplesFileHandle;
 use crate::series_index::format::{
     FormatReader, SamplesBatch, SamplesFormatReader, SamplesReadRequest, SeriesReadRequest,
 };
@@ -49,10 +46,7 @@ use store_api::metric_engine_consts::{
 
 /// Validates every assignment before opening authoritative objects. Missing support is an
 /// error, never permission to read narthex files through the legacy adapter.
-pub(crate) fn file_indices(
-    context: &StreamContext,
-    ranges: &[PartitionRange],
-) -> Result<BTreeSet<usize>> {
+fn file_indices(context: &StreamContext, ranges: &[PartitionRange]) -> Result<BTreeSet<usize>> {
     let mut files = BTreeSet::new();
     for range in ranges {
         let range = context
@@ -65,7 +59,7 @@ pub(crate) fn file_indices(
             }
             if !context.is_file_range_index(*index) {
                 return Err(invalid(
-                    "narthex preparation requires a prepared memtable source",
+                    "Narthex prepared scans support only SST and memtable ranges",
                 ));
             }
             let i = index.index - context.input.num_memtables();
@@ -84,7 +78,7 @@ impl SeriesDiscovery {
     pub(crate) fn fallback_to_samples(
         &mut self,
         window: WindowSequence,
-        samples: &[Arc<dyn SamplesFormatReader>],
+        samples: &[PreparedSamplesSource],
         metadata: &RegionMetadataRef,
         pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
     ) -> Result<()> {
@@ -95,8 +89,11 @@ impl SeriesDiscovery {
             .covered_samples
             .extract_if(.., |(range, _)| window.intersects(*range))
         {
-            let reader =
-                NarthexSeriesReader::new(metadata.clone(), samples[i].clone(), pool.clone())?;
+            let reader = NarthexSeriesReader::new(
+                metadata.clone(),
+                samples[i].reader.clone(),
+                pool.clone(),
+            )?;
             self.readers.push_back((Box::new(reader), None));
         }
         Ok(())
@@ -107,8 +104,8 @@ pub(crate) async fn open_sources(
     context: &StreamContext,
     ranges: &[PartitionRange],
     pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
-) -> Result<(Vec<Arc<dyn SamplesFormatReader>>, SeriesDiscovery)> {
-    let mut samples = Vec::<Arc<dyn SamplesFormatReader>>::new();
+) -> Result<(Vec<PreparedSamplesSource>, SeriesDiscovery)> {
+    let mut samples = Vec::new();
     let mut series = SeriesDiscovery::default();
     let indices = file_indices(context, ranges)?;
     let mut windows = BTreeMap::new();
@@ -125,57 +122,51 @@ pub(crate) async fn open_sources(
         {
             continue;
         }
-        let mut reader = match crate::series_index::columnar::reader::ColumnarReader::open_cached(
-            context.input.access_layer.object_store().clone(),
-            crate::series_index::SeriesIndexFileHandle::from_narthex(
+        let opened = async {
+            let mut reader = crate::series_index::columnar::reader::ColumnarReader::open_cached(
+                context.input.access_layer.object_store().clone(),
                 file.clone(),
                 &context
                     .input
                     .access_layer
-                    .build_region_dir(file.meta_ref().region_id),
-            )?,
-            context
-                .input
-                .cache_strategy
-                .columnar_metadata(file.meta_ref().file_id),
-        )
-        .await
-        {
+                    .build_region_dir(file.region_id()),
+                context.input.cache_strategy.columnar_metadata(),
+            )
+            .await?;
+            reader.adapt_tags(context.input.region_metadata())?;
+            Ok::<_, crate::error::Error>(reader)
+        }
+        .await;
+        let reader = match opened {
             Ok(reader) => reader,
-            Err(error)
-                if error.is_object_not_found()
-                    || matches!(
-                        error,
-                        Error::InvalidMeta { .. } | Error::UnsupportedOperation { .. }
-                    ) =>
-            {
+            Err(error) => {
+                common_telemetry::warn!(
+                    ?error,
+                    ?window,
+                    "Failed to open series index, discovering keys from samples"
+                );
                 unavailable.insert(window.start);
                 continue;
             }
-            Err(error) => return Err(error),
         };
-        if reader.adapt_tags(context.input.region_metadata()).is_err() {
-            unavailable.insert(window.start);
-            continue;
-        }
         let current = windows.entry(window.start).or_insert(window);
         current.max_sequence = current.max_sequence.max(window.max_sequence);
         series.readers.push_back((Box::new(reader), Some(window)));
     }
+    series
+        .readers
+        .retain(|(_, window)| window.is_none_or(|w| !unavailable.contains(&w.start)));
     windows.retain(|start, _| !unavailable.contains(start));
     for i in indices {
         let file = &context.input.files[i];
-        let namespace = file.meta_ref().file_id;
         let reader = SamplesReader::open_cached(
             context.input.access_layer.object_store().clone(),
-            SamplesFileHandle::from_narthex(
-                file.clone(),
-                &context
-                    .input
-                    .access_layer
-                    .build_region_dir(file.meta_ref().region_id),
-            )?,
-            context.input.cache_strategy.columnar_metadata(namespace),
+            file.clone(),
+            &context
+                .input
+                .access_layer
+                .build_region_dir(file.region_id()),
+            context.input.cache_strategy.columnar_metadata(),
         )
         .await?;
         // Match Parquet: foreign SSTs use the destination admission sequence,
@@ -202,7 +193,10 @@ pub(crate) async fn open_sources(
                 .covered_samples
                 .push((file.time_range(), samples.len()));
         }
-        samples.push(reader);
+        samples.push(PreparedSamplesSource {
+            reader,
+            clips_time_range: true,
+        });
     }
     let mut seen = BTreeSet::new();
     for range in ranges {
@@ -223,7 +217,10 @@ pub(crate) async fn open_sources(
                     )?),
                     None,
                 ));
-                samples.push(reader);
+                samples.push(PreparedSamplesSource {
+                    reader,
+                    clips_time_range: false,
+                });
             }
         }
     }
@@ -237,6 +234,10 @@ struct NarthexSamplesReader {
 }
 
 impl SamplesFormatReader for NarthexSamplesReader {
+    fn supports_page_batches(&self) -> bool {
+        self.reader.supports_page_batches()
+    }
+
     fn schema(&self) -> SchemaRef {
         self.reader.schema()
     }
@@ -250,11 +251,11 @@ impl SamplesFormatReader for NarthexSamplesReader {
         Ok(Box::pin(async_stream::try_stream! {
             while let Some(mut samples) = stream.try_next().await? {
                 if let Some(sequence) = sequence
-                    && let Ok(index) = samples.batch.schema().index_of(SEQUENCE_COLUMN_NAME)
+                    && let Ok(index) = samples.schema().index_of(SEQUENCE_COLUMN_NAME)
                 {
-                    let mut columns = samples.batch.columns().to_vec();
-                    columns[index] = Arc::new(UInt64Array::from(vec![sequence; samples.batch.num_rows()]));
-                    samples.batch = RecordBatch::try_new(samples.batch.schema(), columns).context(NewRecordBatchSnafu)?;
+                    let mut columns = samples.columns().to_vec();
+                    columns[index] = Arc::new(UInt64Array::from(vec![sequence; samples.num_rows()]));
+                    *samples.batch_mut() = RecordBatch::try_new(samples.schema(), columns).context(NewRecordBatchSnafu)?;
                 }
                 yield samples;
             }
@@ -321,10 +322,11 @@ impl FormatReader for NarthexSeriesReader {
             let mut previous: Option<ExactSeriesKey> = None;
             let mut keys = Vec::with_capacity(1024);
             while let Some(samples) = stream.try_next().await? {
-                if previous.as_ref() == Some(&samples.key) { continue; }
-                previous = Some(samples.key.clone());
-                if request.ids.as_ref().is_some_and(|ids| !ids.contains(&samples.key.id())) { continue; }
-                keys.push(samples.key);
+                let key = samples.into_key().ok_or_else(|| invalid("expected a series discovery key"))?;
+                if previous.as_ref() == Some(&key) { continue; }
+                previous = Some(key.clone());
+                if request.ids.as_ref().is_some_and(|ids| !ids.contains(&key.id())) { continue; }
+                keys.push(key);
                 if keys.len() == 1024 {
                     yield series_batch(&schema, &tags, &keys, &request)?;
                     keys.clear();
@@ -429,7 +431,7 @@ impl SamplesFormatReader for NarthexMemtableReader {
                         let batch = RecordBatch::try_new_with_options(schema.clone(), vec![],
                             &datatypes::arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(1)))
                             .context(NewRecordBatchSnafu)?;
-                        yield SamplesBatch { batch, key };
+                        yield SamplesBatch::Series { batch, key };
                     }
                 }
             }));
@@ -456,7 +458,7 @@ impl SamplesFormatReader for NarthexMemtableReader {
                     let key = ExactSeriesKey::from_sparse_key(bytes, &mut offsets)?;
                     if request.table_id.is_none_or(|table| key.id().table_id == table)
                         && request.keys.as_ref().is_none_or(|keys| keys.contains(&key)) {
-                        yield SamplesBatch { batch: projected.slice(start, end-start), key };
+                        yield SamplesBatch::Series { batch: projected.slice(start, end-start), key };
                     }
                     start = end;
                 }

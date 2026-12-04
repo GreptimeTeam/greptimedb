@@ -57,6 +57,14 @@ region statistic without pending tails decodes and encodes as before the flag ex
 cargo nextest run -p common-meta -E 'test(test_has_pending_tails_wire)'
 ```
 
+The [downgrade region reply fixture](wire/downgrade_region_skip_wal_writes/README.md) checks
+that a downgrade reply that reports `has_skip_wal_writes` as false decodes and encodes as before
+the flag existed, and that a reply with the flag decodes in the layout before it:
+
+```shell
+cargo nextest run -p common-meta -E 'test(test_has_skip_wal_writes_wire)'
+```
+
 ## Object store WAL fixtures
 
 Frozen objects of the object store WAL are checked byte for byte by the format tests of

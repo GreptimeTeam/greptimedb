@@ -49,13 +49,10 @@ use sql::statements::query::Query;
 use sql::statements::statement::Statement;
 use sql::statements::tql::Tql;
 use sqlparser::ast::{AccessExpr, Value, visit_expressions_mut};
-use store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME;
 
-use crate::dist_plan::DistPlannerOptions;
-use crate::dist_plan::region_local_node;
 use crate::error::{
-    CteColumnSchemaMismatchSnafu, PlanSqlSnafu, QueryPlanSnafu, Result, SqlSnafu,
-    UnimplementedSnafu,
+    CteColumnSchemaMismatchSnafu, NativeColumnsNotPublishableSnafu, PlanSqlSnafu, QueryPlanSnafu,
+    Result, SqlSnafu, UnimplementedSnafu,
 };
 use crate::log_query::planner::LogQueryPlanner;
 use crate::optimizer::expr_depth;
@@ -70,6 +67,16 @@ use crate::{DfContextProviderAdapter, QueryEngineContext};
 pub trait LogicalPlanner: Send + Sync {
     async fn plan(&self, stmt: &QueryStatement, query_ctx: QueryContextRef) -> Result<LogicalPlan>;
 
+    /// Plans a statement whose output columns are read by SQL rather than returned to a client, such
+    /// as a flow's sink rows. A PromQL statement may still run on the native route, but publishes the
+    /// existing planner's columns on either route, as a TQL CTE does. A selector that names no metric
+    /// has no existing columns and publishes the native route's own.
+    async fn plan_relation(
+        &self,
+        stmt: &QueryStatement,
+        query_ctx: QueryContextRef,
+    ) -> Result<LogicalPlan>;
+
     async fn plan_logs_query(
         &self,
         query: LogQuery,
@@ -79,139 +86,6 @@ pub trait LogicalPlanner: Send + Sync {
     fn optimize(&self, plan: LogicalPlan) -> Result<LogicalPlan>;
 
     fn as_any(&self) -> &dyn Any;
-}
-
-/// A native plan a distributed planner splits over regions may place fused evaluation in one of two
-/// places: above one independent raw source per region, or inside the region whose own scan it
-/// reads.
-///
-/// The second placement is the analyzer's to give. It moves a node into a region only when it
-/// classifies the node as running where its scan is, and a bare scan is never shipped across a
-/// region boundary on its own: nothing below the boundary could read it. So a scan is admitted only
-/// under a node the analyzer would move, and every other input of the plan has to be a raw source
-/// that names the region it reads.
-///
-/// A fused node that reads no region is the one exception: it has nothing to place in a region, so
-/// the frontend evaluates it and the transport this gate protects is never used.
-fn remote_native_raw_plan_supported(plan: &LogicalPlan) -> bool {
-    /// `region_local` says the nearest enclosing node reads its scan where that scan is planned, so
-    /// the subtree below it travels inside the region's own plan.
-    fn walk(
-        plan: &LogicalPlan,
-        region_local: bool,
-        found_raw: &mut bool,
-        found_region_local: &mut bool,
-    ) -> bool {
-        match plan {
-            LogicalPlan::TableScan(_) => region_local,
-            LogicalPlan::Extension(extension) => {
-                if extension
-                    .node
-                    .as_any()
-                    .is::<promql::extension_plan::RawSeriesSource>()
-                {
-                    *found_raw = true;
-                    return matches!(
-                        extension.node.inputs().as_slice(),
-                        [LogicalPlan::TableScan(_)]
-                    );
-                }
-                let region_local = extension
-                    .node
-                    .as_any()
-                    .is::<promql::extension_plan::FusedSeries>()
-                    && region_local_node(extension.node.as_ref());
-                *found_region_local |= region_local;
-                extension
-                    .node
-                    .inputs()
-                    .iter()
-                    .all(|child| walk(child, region_local, found_raw, found_region_local))
-            }
-            _ => plan
-                .inputs()
-                .iter()
-                .all(|child| walk(child, region_local, found_raw, found_region_local)),
-        }
-    }
-    let mut found_raw = false;
-    let mut found_region_local = false;
-    walk(plan, false, &mut found_raw, &mut found_region_local)
-        && (found_raw || found_region_local || is_regionless_fused_plan(plan))
-}
-
-/// Whether `plan` is a native fused plan with no region below it.
-///
-/// Two shapes qualify, and both are already the finished plan: a statement that reads no data -
-/// `time()`, `vector(1)`, a label rewrite over one of them - is one node with no input at all,
-/// and a discovered selector that matched no metric table is planned over the typed empty frame
-/// [`is_empty_discovered_input`](crate::promql::planner::native::is_empty_discovered_input)
-/// builds. Neither has a scan to ship, so neither needs the remote transport.
-///
-/// The route stacks its own nodes above such an input: a split aggregate runs a `Final` half over
-/// the `Partial` half that reads it, and a segmented statement runs its parent over the segment's
-/// own node. So the inputs a node reads are followed through fused nodes only - never through
-/// another extension, and never through a scan - and every leaf that is not one of them rejects
-/// the shape.
-fn is_regionless_fused_plan(plan: &LogicalPlan) -> bool {
-    // `strip_tsid_column` publishes a statement's own columns over a node that reported the
-    // internal series id, which a data-free statement can synthesize with `label_replace`. That
-    // wrapper is this route's own, so it is read through when it drops exactly that one column.
-    if let LogicalPlan::Projection(projection) = plan {
-        return strips_only_tsid(plan, projection.input.as_ref())
-            && is_regionless_fused_chain(projection.input.as_ref());
-    }
-    is_regionless_fused_chain(plan)
-}
-
-/// Whether `plan` is a fused node whose inputs are fused nodes or the typed empty frame.
-fn is_regionless_fused_chain(plan: &LogicalPlan) -> bool {
-    let LogicalPlan::Extension(extension) = plan else {
-        return false;
-    };
-    let Some(fused) = extension
-        .node
-        .as_any()
-        .downcast_ref::<promql::extension_plan::FusedSeries>()
-    else {
-        return false;
-    };
-    fused.children().iter().all(|child| {
-        crate::promql::planner::native::is_empty_discovered_input(child)
-            || is_regionless_fused_chain(child)
-    })
-}
-
-/// Whether `plan` is the projection that drops exactly the internal series-id column of `inner`.
-///
-/// That is the projection `strip_tsid_column` builds: one plain column per field of its input,
-/// in order, except `__tsid__`. A computed expression, a reordering or a second dropped column is
-/// some other plan and is not read through.
-fn strips_only_tsid(plan: &LogicalPlan, inner: &LogicalPlan) -> bool {
-    let LogicalPlan::Projection(projection) = plan else {
-        return false;
-    };
-    if projection
-        .expr
-        .iter()
-        .any(|expr| !matches!(expr, DfExpr::Column(_)))
-    {
-        return false;
-    }
-    let stripped = inner
-        .schema()
-        .fields()
-        .iter()
-        .filter(|field| field.name() != DATA_SCHEMA_TSID_COLUMN_NAME)
-        .map(|field| field.name())
-        .collect::<Vec<_>>();
-    let projected = plan
-        .schema()
-        .fields()
-        .iter()
-        .map(|field| field.name())
-        .collect::<Vec<_>>();
-    projected == stripped && projected.len() + 1 == inner.schema().fields().len()
 }
 
 /// Whether `plan` runs on the native fused-series route.
@@ -227,6 +101,53 @@ fn contains_native_fused(plan: &LogicalPlan) -> bool {
     plan.inputs()
         .iter()
         .any(|input| contains_native_fused(input))
+}
+
+/// Whether `expr` holds a selector that names no metric and is answered by discovering metric
+/// tables. The label selector of `info` names no metric either, but it stands for the info table
+/// rather than a discovery.
+fn discovers_any_metric(expr: &promql_parser::parser::Expr) -> bool {
+    use promql_parser::parser::Expr as PromExpr;
+
+    #[derive(Default)]
+    struct Visitor {
+        discovers: bool,
+        /// Addresses of `info` label selectors, compared only.
+        info_label_selectors: Vec<usize>,
+    }
+
+    impl promql_parser::util::ExprVisitor for Visitor {
+        type Error = std::convert::Infallible;
+
+        fn pre_visit(&mut self, expr: &PromExpr) -> std::result::Result<bool, Self::Error> {
+            match expr {
+                PromExpr::Call(call) if call.func.name == "info" => {
+                    if let Some(PromExpr::VectorSelector(labels)) =
+                        call.args.args.get(1).map(|labels| labels.as_ref())
+                    {
+                        self.info_label_selectors
+                            .push(std::ptr::from_ref(labels) as usize);
+                    }
+                }
+                PromExpr::VectorSelector(selector)
+                    if !self
+                        .info_label_selectors
+                        .contains(&(std::ptr::from_ref(selector) as usize)) =>
+                {
+                    self.discovers |= crate::promql::planner::discovers_metric_name(selector);
+                }
+                PromExpr::MatrixSelector(selector) => {
+                    self.discovers |= crate::promql::planner::discovers_metric_name(&selector.vs);
+                }
+                _ => {}
+            }
+            Ok(!self.discovers)
+        }
+    }
+
+    let mut visitor = Visitor::default();
+    let _ = promql_parser::util::walk_expr(&mut visitor, expr);
+    visitor.discovers
 }
 
 /// Whether `schema` is a series frame's declaration, which describes the columns below it.
@@ -281,25 +202,29 @@ fn unwrap_dictionary(data_type: &DataType) -> &DataType {
 /// it. This wraps the native plan in the projection that publishes the existing planner's answer for
 /// the same statement instead.
 ///
-/// One column follows the answer rather than the existing planner: a native rows answer declares the
-/// per-row metric name, which the existing planner never publishes, and that column is part of what
-/// the statement answers. It is appended after the existing planner's columns, so those keep their
-/// names, order, types and metadata, while a column list the CTE declares needs one more name - and a
-/// statement whose answer declares no name column (a scalar-typed answer) publishes none here. A CTE
-/// answered by the existing planner publishes exactly the columns it always has.
+/// The per-row metric-name column a native rows answer declares is not published: the existing
+/// planner never publishes one, so a column list the CTE declares (`tql (ts, val)`) and every
+/// column the outer query reads stay the same on both routes. The name column serves the Prometheus
+/// HTTP response, which reads the plan's own output rather than a CTE.
 ///
 /// The projection is made of expressions - an alias per column, and a cast where the two routes carry
 /// the same values in different Arrow types - because that is what survives analysis: the analyzer
 /// rebuilds a projection's schema from its expressions, so anything the projection declared but its
 /// expressions did not carry would be gone by the time the CTE's columns are read.
 ///
-/// The mapping is the identity on every column both plans publish alike - the time index and the
-/// label columns, which carry the same metadata on both routes now - and is a cast for a column
-/// whose identity is unambiguous: one native column of the same type once both are unencoded, no
-/// per-column metadata to lose and the same nullability. `None` says the two plans admit no such
-/// mapping - a differently named time index, an ambiguous set of columns left over, or a column a
-/// cast cannot reproduce faithfully - and the caller then keeps the existing plan rather than publish
-/// a column it cannot fill faithfully.
+/// Columns are paired by the role they play in a rows answer rather than by type alone, because a
+/// series usually carries several labels of the same type:
+/// - the time index is the one column each plan marks as such, and is renamed if the routes name it
+///   differently;
+/// - a label is the native column of the same name, cast where only the dictionary encoding
+///   differs. Every native label has to be published, or the existing plan answers rows without a
+///   label the native answer keeps;
+/// - the value columns are what is left on each side, paired in order, of the same type.
+///
+/// `None` says the plans admit no such pairing - the value columns differ in number or in type, a
+/// label of one plan is missing from the other, or the result does not publish exactly the existing
+/// columns - and the caller then refuses the statement rather than publish a column it cannot fill
+/// faithfully.
 fn publish_legacy_schema(native: LogicalPlan, legacy: &LogicalPlan) -> Option<LogicalPlan> {
     let native_schema = native.schema().clone();
     let legacy_schema = legacy.schema();
@@ -313,78 +238,86 @@ fn publish_legacy_schema(native: LogicalPlan, legacy: &LogicalPlan) -> Option<Lo
     if publishes_columns(native_schema.as_ref(), legacy_schema.as_ref()) {
         return Some(native);
     }
+    // A statement that reads no data publishes two columns the routes mark and name differently;
+    // that one shape is published here, and nothing wider.
+    if let Some(published) = publish_empty_time_columns(&native, legacy) {
+        return publishes_columns(published.schema().as_ref(), legacy_schema.as_ref())
+            .then_some(published);
+    }
 
+    let is_time_index = |field: &arrow_schema::Field| {
+        field
+            .metadata()
+            .contains_key(datatypes::schema::TIME_INDEX_KEY)
+    };
     let native_fields = native_schema
         .iter()
         .map(|(qualifier, field)| (qualifier.cloned(), field))
         .collect::<Vec<_>>();
-    let mut taken = vec![false; native_fields.len()];
-    let mut source: Vec<Option<usize>> = vec![None; legacy_schema.fields().len()];
-    // First the columns both plans publish alike: the same name and the same column, metadata
-    // included. These are read as they are, so nothing about them is re-declared here.
+    let mut native_time = None;
+    let mut native_tags = Vec::new();
+    let mut native_values = Vec::new();
+    // The native rows layout publishes every label as `Utf8` and every value as a float or a
+    // histogram (`segment::fused_output_schema`), so the type alone tells the two apart.
+    for (index, (_, field)) in native_fields.iter().enumerate() {
+        if is_time_index(field) {
+            if native_time.replace(index).is_some() {
+                return None;
+            }
+        } else if datatypes::schema::is_metric_name_field(field) {
+            // The per-row name serves the Prometheus response; the existing planner publishes none.
+        } else if field.data_type() == &DataType::Utf8 {
+            native_tags.push(index);
+        } else {
+            native_values.push(index);
+        }
+    }
+    let native_time = native_time?;
+
+    let mut source = vec![None; legacy_schema.fields().len()];
+    let mut legacy_values = Vec::new();
+    let mut paired_tags = 0;
+    let mut legacy_time = false;
     for (legacy_index, (_, legacy_field)) in legacy_schema.iter().enumerate() {
-        let found =
-            native_fields
-                .iter()
-                .enumerate()
-                .find_map(|(native_index, (_, native_field))| {
-                    (!taken[native_index]
-                        && native_field.name() == legacy_field.name()
-                        && native_field.data_type() == legacy_field.data_type()
-                        && native_field.is_nullable() == legacy_field.is_nullable()
-                        && native_field.metadata() == legacy_field.metadata())
-                    .then_some(native_index)
-                });
-        if let Some(native_index) = found {
-            taken[native_index] = true;
-            source[legacy_index] = Some(native_index);
-        }
-    }
-    // Then the columns whose only difference is that the routes carry them in different Arrow
-    // types. A cast reproduces the existing planner's type, so it is only paired when exactly one
-    // native column can be that column: the same type once both are unencoded, the same
-    // nullability, and no metadata a cast would drop.
-    for (legacy_index, source) in source.iter_mut().enumerate() {
-        if source.is_some() {
-            continue;
-        }
-        let legacy_field = legacy_schema.field(legacy_index);
-        if !legacy_field.metadata().is_empty() {
-            continue;
-        }
-        let candidates = native_fields
+        if is_time_index(legacy_field) {
+            if legacy_time {
+                return None;
+            }
+            legacy_time = true;
+            source[legacy_index] = Some(native_time);
+        } else if let Some(&native_index) = native_tags
             .iter()
-            .enumerate()
-            .filter(|(native_index, (_, native_field))| {
-                !taken[*native_index]
-                    && unwrap_dictionary(native_field.data_type())
-                        == unwrap_dictionary(legacy_field.data_type())
-                    && native_field.is_nullable() == legacy_field.is_nullable()
-                    // A cast reproduces the field it rebuilds, and the native rows layout marks its
-                    // metric-name column with metadata a cast would drop. Such a column is never a
-                    // candidate for a legacy column: the name is the native answer's own and this
-                    // boundary publishes the existing planner's columns.
-                    && native_field.metadata().is_empty()
-            })
-            .map(|(native_index, _)| native_index)
-            .collect::<Vec<_>>();
-        if let [native_index] = candidates.as_slice() {
-            taken[*native_index] = true;
-            *source = Some(*native_index);
+            .find(|&&index| native_fields[index].1.name() == legacy_field.name())
+        {
+            paired_tags += 1;
+            source[legacy_index] = Some(native_index);
+        } else {
+            legacy_values.push(legacy_index);
         }
     }
-    let source = source.into_iter().collect::<Option<Vec<usize>>>()?;
+    if !legacy_time
+        || paired_tags != native_tags.len()
+        || legacy_values.len() != native_values.len()
+    {
+        return None;
+    }
+    for (legacy_index, native_index) in legacy_values.into_iter().zip(native_values) {
+        source[legacy_index] = Some(native_index);
+    }
 
     let mut exprs = Vec::with_capacity(source.len());
     for ((_, legacy_field), native_index) in legacy_schema.iter().zip(source) {
-        let (native_qualifier, native_field) = &native_fields[native_index];
+        let (native_qualifier, native_field) = &native_fields[native_index?];
+        if unwrap_dictionary(native_field.data_type())
+            != unwrap_dictionary(legacy_field.data_type())
+        {
+            return None;
+        }
         let column = DfExpr::Column(datafusion_common::Column::new(
             native_qualifier.clone(),
             native_field.name().clone(),
         ));
-        // A column the two plans publish alike is read as it is; one they carry in different Arrow
-        // types is cast to the existing planner's type, which keeps the same values under the same
-        // name - and keeps them when the analyzer rebuilds this projection.
+        // A cast only adds or removes the dictionary encoding, so the values stay the same strings.
         let value = if native_field.data_type() == legacy_field.data_type() {
             column
         } else {
@@ -395,54 +328,98 @@ fn publish_legacy_schema(native: LogicalPlan, legacy: &LogicalPlan) -> Option<Lo
         };
         exprs.push(value.alias(legacy_field.name().clone()));
     }
-    // A native rows answer declares the per-row name column, and that is part of what the statement
-    // answers, so the CTE publishes it too - after the columns above, which keep their names and
-    // order. A statement whose answer has no such column (a scalar-typed answer, for one) publishes
-    // none here either: what the CTE exposes is the answer, not a schema chosen for it.
-    let name_source = native_fields
-        .iter()
-        .position(|(_, native_field)| datatypes::schema::is_metric_name_field(native_field));
-    if let Some(native_index) = name_source {
-        let (native_qualifier, native_field) = &native_fields[native_index];
-        exprs.push(
-            DfExpr::Column(datafusion_common::Column::new(
-                native_qualifier.clone(),
-                native_field.name().clone(),
-            ))
-            .alias(native_field.name().clone()),
-        );
-    }
     let plan = LogicalPlanBuilder::from(native)
         .project(exprs)
         .ok()?
         .build()
         .ok()?;
     // The published columns are the ones this set out to publish, or the native plan is not used at
-    // all: what a CTE exposes may not change for a reason this did not predict. The legacy columns
-    // come first and in their order; the name column, when the answer declared one, is last.
-    let published = plan.schema();
-    let legacy_len = legacy_schema.fields().len();
-    let expected_len = legacy_len + usize::from(name_source.is_some());
-    (published.fields().len() == expected_len
-        && published.metadata() == legacy_schema.metadata()
-        && legacy_schema.iter().zip(published.iter()).all(
-            |((_, legacy_field), (_, published_field))| {
-                legacy_field.name() == published_field.name()
-                    && legacy_field.data_type() == published_field.data_type()
-                    && legacy_field.is_nullable() == published_field.is_nullable()
-                    && legacy_field.metadata() == published_field.metadata()
-            },
+    // all: what a CTE exposes may not change for a reason this did not predict.
+    publishes_columns(plan.schema().as_ref(), legacy_schema.as_ref()).then_some(plan)
+}
+
+/// Whether `native` and `legacy` are the two columns a no-input `time()` answer publishes: a
+/// millisecond grid column marked as the time index beside one float, and the same column unmarked
+/// beside one float.
+///
+/// The marking is what tells the two apart, and nothing else here is a time column: a plan that
+/// marks its `time` on both sides is already paired by role, and one that marks neither has no grid
+/// to publish.
+fn is_empty_time_pair(native: &DFSchema, legacy: &DFSchema) -> bool {
+    let (native_fields, legacy_fields) = (native.fields(), legacy.fields());
+    if native_fields.len() != 2 || legacy_fields.len() != 2 {
+        return false;
+    }
+    let millis = DataType::Timestamp(arrow_schema::TimeUnit::Millisecond, None);
+    let marks_time_index = |field: &Arc<arrow_schema::Field>| {
+        field
+            .metadata()
+            .contains_key(datatypes::schema::TIME_INDEX_KEY)
+    };
+    marks_time_index(&native_fields[0])
+        && !marks_time_index(&legacy_fields[0])
+        && native_fields[0].data_type() == &millis
+        && legacy_fields[0].data_type() == &millis
+        && !native_fields[0].is_nullable()
+        && !legacy_fields[0].is_nullable()
+        && native_fields[1].data_type() == &DataType::Float64
+        && legacy_fields[1].data_type() == &DataType::Float64
+}
+
+/// The native plan, wrapped in the projection that publishes a no-input `time()` answer's columns.
+///
+/// A statement that reads no data is one node without a scan: the native node marks its `time` as
+/// the time index and names its value after the expression, while `EmptyMetric` publishes an
+/// unmarked millisecond `time` and the expression it planned. Both carry the same two values -
+/// `time` in milliseconds there, and `time()` as that count over a thousand in the kernel - so this
+/// maps those columns by role. It maps that one shape and no other: the native plan must be the
+/// no-input `EvalTime` node, and [`is_empty_time_pair`] must hold for the two schemas.
+fn publish_empty_time_columns(native: &LogicalPlan, legacy: &LogicalPlan) -> Option<LogicalPlan> {
+    let LogicalPlan::Extension(extension) = native else {
+        return None;
+    };
+    let fused = extension
+        .node
+        .as_any()
+        .downcast_ref::<promql::extension_plan::FusedSeries>()?;
+    if !native.inputs().is_empty()
+        || !matches!(
+            fused.tree().root().expr,
+            promql::native::plan::NativeExpr::EvalTime { date: None }
         )
-        && name_source.is_none_or(|native_index| {
-            let wanted = &native_schema.fields()[native_index];
-            let published = &published.fields()[legacy_len];
-            published.name() == wanted.name()
-                && published.data_type() == wanted.data_type()
-                && published.is_nullable() == wanted.is_nullable()
-                && published.metadata() == wanted.metadata()
-                && datatypes::schema::is_metric_name_field(published.as_ref())
-        }))
-    .then_some(plan)
+    {
+        return None;
+    }
+    let native_schema = native.schema();
+    let legacy_schema = legacy.schema();
+    if !is_empty_time_pair(native_schema.as_ref(), legacy_schema.as_ref()) {
+        return None;
+    }
+    let (native_fields, legacy_fields) = (native_schema.fields(), legacy_schema.fields());
+    let columns = vec![
+        col(native_fields[0].name().clone()).alias(legacy_fields[0].name().clone()),
+        col(native_fields[1].name().clone()).alias(legacy_fields[1].name().clone()),
+    ];
+    // The published schema is the existing one, byte for byte: its columns and the schema metadata
+    // the empty node carries none of.
+    let published = Arc::new(
+        DFSchema::new_with_metadata(
+            legacy_schema
+                .iter()
+                .map(|(qualifier, field)| (qualifier.cloned(), Arc::clone(field)))
+                .collect(),
+            legacy_schema.metadata().clone(),
+        )
+        .ok()?,
+    );
+    Some(LogicalPlan::Projection(
+        datafusion_expr::Projection::try_new_with_schema(
+            columns,
+            Arc::new(native.clone()),
+            published,
+        )
+        .ok()?,
+    ))
 }
 
 pub struct DfLogicalPlanner {
@@ -704,9 +681,9 @@ impl DfLogicalPlanner {
     /// Plans a PromQL statement, offering it to the native fused-series route when the statement
     /// may take it and the query options it is planned with ask for it.
     ///
-    /// `native_route_allowed` states whether the statement may take the route at all: a PromQL
-    /// statement embedded in a CTE may not (see [`Self::tql_to_logical_plan`]), every other one
-    /// may. Everything else the route depends on is read from the query options snapshot the
+    /// `native_route_allowed` states whether the statement may take the route at all: it is off
+    /// only when [`Self::plan_pql_relation`] plans the existing plan whose columns it publishes.
+    /// Everything else the route depends on is read from the query options snapshot the
     /// statement is planned with, where every option is already resolved as request > session
     /// `SET` > engine default.
     #[tracing::instrument(skip_all)]
@@ -719,22 +696,9 @@ impl DfLogicalPlanner {
         let engine_context = self.derive_session_state_with_scheduled_time(query_ctx)?;
         let query_ctx = engine_context.query_ctx();
         let mut scheduled_state = engine_context.state().clone();
-        // Whether the distributed planner may fall back to the fallback plan rewriter. A fallback
-        // rewriter can wrap a native region scan in an unusable MergeScan, so the native route is
-        // only offered to a query that cannot fall back.
-        //
-        // `apply_query_options` above resolved the three sources this used to disjoin - the engine
-        // option, the session `allow_query_fallback` variable and the `query_fallback` hint - into
-        // this extension, so the read happens here instead. One mainline semantic is kept: a stated
-        // `false` overrides the engine default rather than leaving it on.
-        let allow_query_fallback = scheduled_state
-            .config_options()
-            .extensions
-            .get::<DistPlannerOptions>()
-            .is_some_and(|options| options.allow_query_fallback);
-        // Whether the statement is offered to the native fused-series compiler. This is the second,
-        // independent switch: it states what the query asks for, and no source of it is derived
-        // from the fallback option.
+        // Whether the statement is offered to the native fused-series compiler. This is the one
+        // switch the route reads: it states what the query asks for, and no source of it is derived
+        // from the fallback option, which answers a distributed plan that cannot be pushed down.
         let native_promql = scheduled_state
             .config_options()
             .extensions
@@ -764,41 +728,18 @@ impl DfLogicalPlanner {
                     .enable_ident_normalization,
             )
         };
-        let native_requested = native_route_allowed && !allow_query_fallback && native_promql;
+        let native_requested = native_route_allowed && native_promql;
         let plan = PromPlanner::stmt_to_plan_with_annotations(
             table_provider(),
             stmt,
             &self.engine_state,
-            promql_annotations.clone(),
-            // A fallback rewriter can wrap a native region scan in an unusable MergeScan.
+            promql_annotations,
             native_requested,
         )
         .await
         .map_err(BoxedError::new)
         .context(QueryPlanSnafu)?;
 
-        // A distributed planner plans a native statement over per-selector raw sources, and a
-        // statement that reads no table needs none. Anything else keeps the existing plan. Decide
-        // while the original statement is still available: physical planning cannot fall back
-        // safely. An engine with no distributed planner plans no region, so there is nothing to
-        // admit its plan against.
-        let plan = if native_requested
-            && self.engine_state.with_dist_planner()
-            && !remote_native_raw_plan_supported(&plan)
-        {
-            PromPlanner::stmt_to_plan_with_annotations(
-                table_provider(),
-                stmt,
-                &self.engine_state,
-                promql_annotations,
-                false,
-            )
-            .await
-            .map_err(BoxedError::new)
-            .context(QueryPlanSnafu)?
-        } else {
-            plan
-        };
         let context = QueryEngineContext::new(scheduled_state, query_ctx);
         Ok(self
             .engine_state
@@ -889,6 +830,46 @@ impl DfLogicalPlanner {
         Ok(())
     }
 
+    /// Plans a PromQL statement whose output is read by SQL: a hybrid CTE or a flow's sink rows.
+    async fn plan_pql_relation(
+        &self,
+        eval: &EvalStmt,
+        query_ctx: QueryContextRef,
+    ) -> Result<LogicalPlan> {
+        let plan = self.plan_pql(eval, query_ctx.clone(), true).await?;
+        if !contains_native_fused(&plan) {
+            // The route was not taken - it is off for this query - so this is the existing plan,
+            // which already publishes the existing columns.
+            return Ok(plan);
+        }
+        // The existing planner refuses a selector that names no metric, so the native answer's own
+        // columns are the relation's. A series frame is not a table SQL reads, so it still goes to
+        // the existing planner, which refuses it.
+        if discovers_any_metric(&eval.expr) && !publishes_series_frame(plan.schema()) {
+            return Ok(plan);
+        }
+        // The relation's columns are SQL-visible, and this route names and orders its output its own
+        // way, so its own schema cannot stand in for the existing planner's: plan the statement for
+        // that schema and publish it over the native answer. A statement whose columns that
+        // projection cannot fill faithfully is refused: publishing the existing plan instead would
+        // answer a statement this route was asked to plan.
+        let existing = self.plan_pql(eval, query_ctx, false).await?;
+        let native: Vec<String> = plan
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect();
+        let expected: Vec<String> = existing
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect();
+        publish_legacy_schema(plan, &existing)
+            .ok_or_else(|| NativeColumnsNotPublishableSnafu { native, expected }.build())
+    }
+
     /// Convert TQL to LogicalPlan directly
     async fn tql_to_logical_plan(
         &self,
@@ -921,20 +902,7 @@ impl DfLogicalPlanner {
                 let QueryStatement::Promql(eval, _alias) = &stmt else {
                     unreachable!("a TQL eval parses to a PromQL statement");
                 };
-                let plan = self.plan_pql(eval, query_ctx.clone(), true).await?;
-                if !contains_native_fused(&plan) {
-                    // The route was not taken - it is off for this query, or it declined this
-                    // shape - so this is the existing plan, which already publishes what a CTE has
-                    // always published.
-                    return Ok(plan);
-                }
-                // What the CTE publishes is SQL-visible, and this route names and orders its output
-                // its own way, so its own schema cannot stand in for the existing planner's: plan
-                // the statement for that schema and publish it over the native answer. A statement
-                // whose columns that projection cannot fill faithfully keeps the existing plan
-                // instead of changing the schema the CTE exposes.
-                let existing = self.plan_pql(eval, query_ctx, false).await?;
-                Ok(publish_legacy_schema(plan, &existing).unwrap_or(existing))
+                self.plan_pql_relation(eval, query_ctx).await
             }
             Tql::Explain(_) => UnimplementedSnafu {
                 operation: "TQL EXPLAIN in CTEs",
@@ -1173,6 +1141,17 @@ impl LogicalPlanner for DfLogicalPlanner {
             QueryStatement::Sql(stmt) => self.plan_sql(stmt, query_ctx).await,
             // The statement's own plan is what a region receives, so the native route is offered.
             QueryStatement::Promql(stmt, _alias) => self.plan_pql(stmt, query_ctx, true).await,
+        }
+    }
+
+    async fn plan_relation(
+        &self,
+        stmt: &QueryStatement,
+        query_ctx: QueryContextRef,
+    ) -> Result<LogicalPlan> {
+        match stmt {
+            QueryStatement::Sql(stmt) => self.plan_sql(stmt, query_ctx).await,
+            QueryStatement::Promql(stmt, _alias) => self.plan_pql_relation(stmt, query_ctx).await,
         }
     }
 
@@ -1538,7 +1517,7 @@ mod tests {
     }
 
     /// Plans `rate(some_metric[5m])` with the fallback option the caller states, while the native
-    /// route is on and requested, so only the fallback option decides.
+    /// route is on and requested.
     async fn plan_native_promql_with_fallback(
         engine_fallback: bool,
         session_fallback: Option<bool>,
@@ -1561,33 +1540,29 @@ mod tests {
         .await
     }
 
-    /// The native route is admitted only when the query cannot fall back, and the fallback option
-    /// resolves from the same snapshot, so a stated value overrides the engine default in both
-    /// directions instead of only ever turning the fallback on.
+    /// The fallback option answers a distributed plan that cannot be pushed down. It is no source
+    /// of the native route, so whatever it says the statement is planned natively.
     #[tokio::test]
-    async fn test_plan_pql_declines_native_route_when_query_may_fall_back() {
-        // (engine option, session variable, hint, native route admitted)
-        for (engine, session, request, native) in [
-            // Nothing asks for the fallback, so the route is planned as before.
-            (false, None, None, true),
-            (false, None, Some("false"), true),
-            (false, Some(false), None, true),
-            // A per-query source turns the fallback on, so the route is declined.
-            (false, Some(true), None, false),
-            (false, None, Some("true"), false),
-            (false, None, Some("TRUE"), false),
-            // The engine option is the default: a stated `false` overrides it.
-            (true, None, None, false),
-            (true, None, Some("false"), true),
-            (true, Some(true), Some("false"), true),
-            (true, Some(false), None, true),
+    async fn test_plan_pql_offers_the_native_route_whatever_the_fallback_says() {
+        // (engine option, session variable, hint)
+        for (engine, session, request) in [
+            (false, None, None),
+            (false, None, Some("false")),
+            (false, Some(false), None),
+            // A per-query source turns the fallback on.
+            (false, Some(true), None),
+            (false, None, Some("true")),
+            (false, None, Some("TRUE")),
+            (true, None, None),
+            (true, None, Some("false")),
+            (true, Some(true), Some("false")),
+            (true, Some(false), None),
         ] {
             let plan = plan_native_promql_with_fallback(engine, session, request)
                 .await
                 .unwrap();
-            assert_eq!(
+            assert!(
                 plan.contains("FusedSeries"),
-                native,
                 "engine={engine}, session={session:?}, request={request:?}: {plan}"
             );
         }
@@ -1652,16 +1627,35 @@ mod tests {
     }
 
     /// One deployment, one topology: an engine that plans regions reads every selector through one
-    /// source per region, so the admission gate admits the same shapes wherever those regions are.
-    /// An engine with no distributed planner plans no region, so its plans keep the shapes a region
-    /// runs itself and there is nothing for the gate to judge.
+    /// source per region, and either deployment answers a statement it was offered for with the
+    /// route's own fused node - the wrappers a statement root can carry included.
     #[tokio::test]
-    async fn test_native_promql_admission_is_the_same_for_both_deployments() {
-        for (with_dist_planner, query, sourced) in [
-            (false, "some_metric + other_metric", true),
-            (false, "rate(some_metric[5m])", false),
-            (true, "some_metric + other_metric", true),
-            (true, "rate(some_metric[5m])", true),
+    async fn test_native_promql_plans_the_same_for_both_deployments() {
+        for (with_dist_planner, query, alias, wrapper, sourced) in [
+            (false, "some_metric + other_metric", None, None, true),
+            (false, "rate(some_metric[5m])", None, None, false),
+            (true, "some_metric + other_metric", None, None, true),
+            (true, "rate(some_metric[5m])", None, None, true),
+            // A statement that reads no table has no region to read, and a wrapper over it - the
+            // `EXPLAIN`/`ANALYZE` shell, or the `AS` alias's renamed projection - is planned
+            // natively as well.
+            (false, "time()", None, None, false),
+            (true, "time()", None, None, false),
+            (true, "time()", Some("v"), None, false),
+            (
+                true,
+                "time()",
+                None,
+                Some(crate::parser::EXPLAIN_NODE_NAME),
+                false,
+            ),
+            (
+                true,
+                "time()",
+                None,
+                Some(crate::parser::ANALYZE_NODE_NAME),
+                false,
+            ),
         ] {
             let engine = create_promql_test_engine_with(
                 crate::options::QueryOptions {
@@ -1682,26 +1676,36 @@ mod tests {
                     end: "10".to_string(),
                     step: "5s".to_string(),
                     lookback: "300s".to_string(),
-                    alias: None,
+                    alias: alias.map(str::to_string),
                 },
                 &query_ctx,
             )
             .unwrap();
+            let stmt = match wrapper {
+                Some(name) => stmt
+                    .post_process(HashMap::from([("name".to_string(), name.to_string())]))
+                    .unwrap(),
+                None => stmt,
+            };
             let plan = engine.planner().plan(&stmt, query_ctx).await.unwrap();
             let display = plan.display_indent().to_string();
             assert!(
-                display.contains("FusedSeries"),
-                "with_dist_planner={with_dist_planner}, query={query}: {display}"
+                !fused_series_nodes(&plan).is_empty(),
+                "with_dist_planner={with_dist_planner}, query={query}, alias={alias:?}, \
+                 wrapper={wrapper:?}: {display}"
             );
-            if with_dist_planner {
-                // The gate admits the plan instead of replanning it through the legacy route: one
-                // source per region under a fused node.
-                assert!(remote_native_raw_plan_supported(&plan), "{display}");
-            }
+            assert!(
+                !logical_plan_nodes(&plan)
+                    .iter()
+                    .any(|node| matches!(node, LogicalPlan::Join(_))),
+                "with_dist_planner={with_dist_planner}, query={query}, alias={alias:?}, \
+                 wrapper={wrapper:?}: {display}"
+            );
             assert_eq!(
                 display.contains("RawSeriesSource"),
                 sourced,
-                "with_dist_planner={with_dist_planner}, query={query}: {display}"
+                "with_dist_planner={with_dist_planner}, query={query}, alias={alias:?}, \
+                 wrapper={wrapper:?}: {display}"
             );
         }
     }
@@ -2592,16 +2596,12 @@ mod tests {
         );
     }
 
-    /// A native answer that declares the per-row name column publishes it after the existing
-    /// planner's columns.
+    /// A native answer's per-row name column is not published by the CTE.
     ///
-    /// The name column is text like a label, so pairing by type alone would leave `host` with two
-    /// candidates and no answer at all; the metadata it carries is what tells the two apart, and
-    /// what keeps it from standing in for a label. The CTE publishes the existing planner's columns
-    /// first and in its order, then the name the answer carries: the column is part of what the
-    /// statement answers.
+    /// The existing planner publishes no such column, and a column list the CTE declares names
+    /// exactly the existing planner's columns, so `tql (ts, val)` over one metric must still see two.
     #[test]
-    fn a_cte_publishes_the_name_an_answer_carries_after_the_existing_columns() {
+    fn a_cte_does_not_publish_the_native_name_column() {
         let native = plan_publishing_marked(
             &[
                 ("ts", time_value()),
@@ -2617,21 +2617,11 @@ mod tests {
         let existing = existing_answer();
 
         let published = publish_legacy_schema(native, &existing)
-            .expect("the declared name column does not compete with a label");
+            .expect("the name column does not compete with a label");
 
-        assert_eq!(
-            column_names(&published),
-            vec!["host", "ts", "lhs.val + rhs.val", "__name__"],
-            "the CTE publishes the existing planner's columns, then the name the answer carries"
-        );
         assert!(
-            datatypes::schema::is_metric_name_field(
-                published
-                    .schema()
-                    .field_with_name(None, "__name__")
-                    .unwrap()
-            ),
-            "the name column is marked as one: {}",
+            publishes_columns(published.schema().as_ref(), existing.schema().as_ref()),
+            "the CTE publishes exactly the existing planner's columns: {}",
             published.schema()
         );
     }
@@ -2668,51 +2658,126 @@ mod tests {
         );
     }
 
-    /// The declared name column survives the analyzer rebuilding the projection as well.
+    /// The no-input `time()` pair is the only one the narrow publication accepts.
+    ///
+    /// The rule opens for exactly one shape: a marked millisecond grid column beside one float, on
+    /// the native side, against the same column unmarked beside one float on the existing side.
+    /// Every near miss - both sides marked, an integer value, a third column, a microsecond or a
+    /// nullable grid - stays unpublishable, which is what keeps it from publishing a relation whose
+    /// columns really do differ.
     #[test]
-    fn the_declared_name_column_survives_the_analyzer_rebuilding_the_projection() {
-        let existing = existing_answer();
-        let native = plan_publishing_marked(
-            &[
-                ("ts", time_value()),
-                ("val", ScalarValue::Float64(Some(2.0))),
-                ("host", ScalarValue::Utf8(Some("a".to_string()))),
-                (
-                    "__name__",
-                    ScalarValue::Utf8(Some("cte_native".to_string())),
-                ),
-            ],
-            "ts",
-        );
-        let published = publish_legacy_schema(native, &existing)
-            .expect("the name column does not compete with a label");
+    fn only_the_no_input_time_pair_is_published_by_the_narrow_rule() {
+        use std::collections::HashMap;
 
-        // The rebuild `DistPlannerAnalyzer` performs on every projection it visits.
-        let rebuilt = published
-            .with_new_exprs(
-                published.expressions(),
-                published.inputs().into_iter().cloned().collect(),
-            )
-            .expect("the analyzer rebuilds a projection from its expressions");
+        use arrow_schema::Field;
 
-        let field = rebuilt
-            .schema()
-            .field_with_name(None, "__name__")
-            .expect("the name column is still published");
+        let millis = || DataType::Timestamp(arrow_schema::TimeUnit::Millisecond, None);
+        let grid = |marked: bool| {
+            let field = Field::new("time", millis(), false);
+            let field = if marked {
+                field.with_metadata(HashMap::from([(
+                    datatypes::schema::TIME_INDEX_KEY.to_string(),
+                    "true".to_string(),
+                )]))
+            } else {
+                field
+            };
+            (None, Arc::new(field))
+        };
+        let value =
+            |name: &str, data_type: DataType| (None, Arc::new(Field::new(name, data_type, true)));
+        let schema = |fields: Vec<(Option<datafusion_common::TableReference>, Arc<Field>)>| {
+            Arc::new(DFSchema::new_with_metadata(fields, HashMap::new()).unwrap())
+        };
+        let native = schema(vec![grid(true), value("time()", DataType::Float64)]);
+        let legacy = schema(vec![
+            grid(false),
+            value("time / Float64(1000)", DataType::Float64),
+        ]);
         assert!(
-            datatypes::schema::is_metric_name_field(field),
-            "and is still marked as one: {}",
-            rebuilt.schema()
+            is_empty_time_pair(native.as_ref(), legacy.as_ref()),
+            "the empty `time()` pair is published"
         );
+
+        // Both sides marking their grid is already paired by role, and neither side marking one has
+        // no grid to publish.
+        assert!(!is_empty_time_pair(
+            native.as_ref(),
+            schema(vec![
+                grid(true),
+                value("time / Float64(1000)", DataType::Float64),
+            ])
+            .as_ref()
+        ));
+        assert!(!is_empty_time_pair(
+            schema(vec![grid(false), value("time()", DataType::Float64),]).as_ref(),
+            legacy.as_ref()
+        ));
+        // A value the two routes type differently is not the same answer.
+        assert!(!is_empty_time_pair(
+            native.as_ref(),
+            schema(vec![
+                grid(false),
+                value("time / Float64(1000)", DataType::Int64)
+            ])
+            .as_ref()
+        ));
+        // A third column is a different answer, whatever its type.
+        assert!(!is_empty_time_pair(
+            native.as_ref(),
+            schema(vec![
+                grid(false),
+                value("time / Float64(1000)", DataType::Float64),
+                value("host", DataType::Utf8),
+            ])
+            .as_ref()
+        ));
+        // The grid must be the millisecond one both routes compute on, and non-null.
+        assert!(!is_empty_time_pair(
+            native.as_ref(),
+            schema(vec![
+                (
+                    None,
+                    Arc::new(Field::new(
+                        "time",
+                        DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None),
+                        false,
+                    )),
+                ),
+                value("time / Float64(1000)", DataType::Float64),
+            ])
+            .as_ref()
+        ));
+        assert!(!is_empty_time_pair(
+            Arc::new(
+                DFSchema::new_with_metadata(
+                    vec![
+                        (
+                            None,
+                            Arc::new(Field::new("time", millis(), true).with_metadata(
+                                HashMap::from([(
+                                    datatypes::schema::TIME_INDEX_KEY.to_string(),
+                                    "true".to_string(),
+                                )]),
+                            )),
+                        ),
+                        value("time()", DataType::Float64),
+                    ],
+                    HashMap::new(),
+                )
+                .unwrap(),
+            )
+            .as_ref(),
+            legacy.as_ref()
+        ));
     }
 
-    /// A statement whose columns do not pair keeps the existing plan.
+    /// A statement whose columns do not pair publishes no plan.
     ///
-    /// Publishing a column this cannot fill would change what the CTE means, so a shape it cannot
-    /// map faithfully is refused instead: the caller keeps the existing plan and the CTE keeps the
-    /// columns it has always published.
+    /// Publishing a column this cannot fill would change what the CTE means, so such a shape maps
+    /// to `None` and the caller refuses the statement rather than publish another route's answer.
     #[test]
-    fn a_shape_with_no_faithful_column_mapping_keeps_the_existing_plan() {
+    fn a_shape_with_no_faithful_column_mapping_publishes_nothing() {
         // One native value column cannot fill two of the existing plan's value columns.
         let two_values = plan_publishing_marked(
             &[
@@ -2725,8 +2790,86 @@ mod tests {
         );
         assert!(publish_legacy_schema(native_answer(), &two_values).is_none());
 
-        // A time index the other route had to rename is marked as the time index on both sides, and
-        // a column that carries metadata is never reproduced by a cast.
+        // A label the native answer keeps and the existing answer does not publish has nothing to
+        // be published under.
+        let extra_label = plan_publishing_marked(
+            &[
+                ("ts", time_value()),
+                ("val", ScalarValue::Float64(Some(2.0))),
+                ("host", ScalarValue::Utf8(Some("a".to_string()))),
+                ("dc", ScalarValue::Utf8(Some("x".to_string()))),
+            ],
+            "ts",
+        );
+        assert!(publish_legacy_schema(extra_label, &existing_answer()).is_none());
+
+        // A value the existing planner publishes as an integer is not the native float column.
+        let integer_value = plan_publishing_marked(
+            &[
+                ("host", dictionary_label("a")),
+                ("ts", time_value()),
+                ("val", ScalarValue::Int64(Some(2))),
+            ],
+            "ts",
+        );
+        assert!(publish_legacy_schema(native_answer(), &integer_value).is_none());
+    }
+
+    /// Labels are paired by name, so a series with several labels of the same type still pairs, and
+    /// each label keeps its own values.
+    #[test]
+    fn labels_of_one_type_are_paired_by_name() {
+        let native = plan_publishing_marked(
+            &[
+                ("ts", time_value()),
+                ("rate(pf[2m])", ScalarValue::Float64(Some(2.0))),
+                ("loc", ScalarValue::Utf8(Some("A".to_string()))),
+                ("sensor", ScalarValue::Utf8(Some("s1".to_string()))),
+                ("__name__", ScalarValue::Utf8(Some("pf".to_string()))),
+            ],
+            "ts",
+        );
+        let existing = plan_publishing_marked(
+            &[
+                ("sensor", dictionary_label("s1")),
+                ("ts", time_value()),
+                (
+                    "prom_rate(ts_range,value,ts,Int64(120000))",
+                    ScalarValue::Float64(Some(2.0)),
+                ),
+                ("loc", dictionary_label("A")),
+            ],
+            "ts",
+        );
+
+        let published = publish_legacy_schema(native, &existing)
+            .expect("each label has one native column of its name");
+
+        assert!(
+            publishes_columns(published.schema().as_ref(), existing.schema().as_ref()),
+            "{}",
+            published.schema()
+        );
+        let LogicalPlan::Projection(projection) = &published else {
+            panic!("the native plan is wrapped in a projection: {published}");
+        };
+        let sources = projection
+            .expr
+            .iter()
+            .map(|expr| {
+                let mut columns = expr.column_refs().into_iter();
+                let column = columns.next().unwrap().name.clone();
+                assert!(columns.next().is_none());
+                column
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(sources, vec!["sensor", "ts", "rate(pf[2m])", "loc"]);
+    }
+
+    /// The time index is paired by its marker, so a native answer that had to name its grid
+    /// differently publishes it under the existing planner's name.
+    #[test]
+    fn the_time_index_is_paired_by_its_marker() {
         let renamed_time = plan_publishing_marked(
             &[
                 ("native_time_0", time_value()),
@@ -2743,7 +2886,11 @@ mod tests {
             ],
             "ts",
         );
-        assert!(publish_legacy_schema(renamed_time, &existing).is_none());
+        let published = publish_legacy_schema(renamed_time, &existing).unwrap();
+        assert!(publishes_columns(
+            published.schema().as_ref(),
+            existing.schema().as_ref()
+        ));
     }
 
     #[tokio::test]

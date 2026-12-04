@@ -59,9 +59,9 @@ use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
 use crate::engine::lease_test::promote_to_await_leader_lease;
 use crate::engine::object_store_wal_test::{
-    encode_delta, is_replaced, next_manifest_version, publish_delta, wait_until,
+    CANDIDATE_LEASE_ID, is_replaced, next_manifest_version, wait_until,
 };
-use crate::engine::pending_tail_test::{set_pending_tails, tail};
+use crate::engine::pending_tail_test::set_pending_tails;
 use crate::manifest::action::{
     PendingTail, RegionEdit, RegionMetaAction, RegionMetaActionList, UptoKind,
 };
@@ -69,8 +69,8 @@ use crate::region::{MitoRegionRef, RegionLeaderState, RegionRoleState};
 use crate::request::WorkerRequest;
 use crate::sst::location::region_dir_from_table_dir;
 use crate::test_util::{
-    CreateRequestBuilder, TestEnv, build_rows, build_rows_for_key, flush_region, nop_action,
-    put_rows, rows_schema,
+    CreateRequestBuilder, TestEnv, build_rows, build_rows_for_key, encode_delta, flush_region,
+    nop_action, publish_delta, put_rows, rows_schema, tail,
 };
 use crate::wal::entry_distributor::WalEntryReceiver;
 
@@ -905,6 +905,7 @@ async fn test_reopen_a_region_created_on_an_empty_prefix_without_writes() {
             REGION_A,
             RegionRequest::Catchup(RegionCatchupRequest {
                 set_writable: true,
+                candidate_lease_id: Some(CANDIDATE_LEASE_ID),
                 ..Default::default()
             }),
         )
@@ -959,6 +960,7 @@ async fn test_moving_the_wal_keeps_the_history_only_with_its_objects() {
             REGION_A,
             RegionRequest::Catchup(RegionCatchupRequest {
                 set_writable: true,
+                candidate_lease_id: Some(CANDIDATE_LEASE_ID),
                 ..Default::default()
             }),
         )
@@ -1033,6 +1035,7 @@ async fn test_catchups_that_hand_nothing_over() {
     let catchup = |set_writable, entry_id| {
         RegionRequest::Catchup(RegionCatchupRequest {
             set_writable,
+            candidate_lease_id: Some(CANDIDATE_LEASE_ID),
             entry_id,
             ..Default::default()
         })
@@ -1136,6 +1139,7 @@ async fn test_catchup_with_reported_entry_id_hands_the_region_over() {
             REGION_A,
             RegionRequest::Catchup(RegionCatchupRequest {
                 set_writable: true,
+                candidate_lease_id: Some(CANDIDATE_LEASE_ID),
                 entry_id: Some(reported_entry_id),
                 ..Default::default()
             }),
@@ -1666,6 +1670,7 @@ fn spawn_catchup(engine: &MitoEngine, set_writable: bool, entry_id: Option<u64>)
     tokio::spawn(async move {
         let request = RegionCatchupRequest {
             set_writable,
+            candidate_lease_id: Some(CANDIDATE_LEASE_ID),
             entry_id,
             ..Default::default()
         };
@@ -1864,6 +1869,7 @@ async fn test_catchup_again_hands_over_and_commits_before_the_swap() {
     let reported_entry_id = entry_id(100, 1);
     let request = RegionCatchupRequest {
         set_writable: true,
+        candidate_lease_id: Some(CANDIDATE_LEASE_ID),
         entry_id: Some(reported_entry_id),
         checkpoint: Some(ReplayCheckpoint {
             entry_id: reported_entry_id,
@@ -2081,9 +2087,11 @@ async fn test_catchup_again_failed_replay_keeps_rows(#[case] empty_replay: bool)
             REGION_A,
             RegionCatchupRequest {
                 set_writable: true,
+                candidate_lease_id: Some(CANDIDATE_LEASE_ID),
                 ..Default::default()
             },
             Some(WalEntryReceiver::new(entry_receiver, start_sender)),
+            None,
         );
         // The replay reads no entry.
         drop(entry_sender);
@@ -3118,7 +3126,7 @@ async fn test_wal_pressure_flushes_blockers_across_workers(
             .extend(lease_deadline);
         region_a
             .manifest_ctx
-            .start_leader_lease_wait_for_test(REGION_A);
+            .start_leader_lease_wait_for_test(REGION_A, None);
     }
     clock.set_now(now + 240_000);
     if state != RegionRoleState::Leader(RegionLeaderState::Writable) || awaiting_leader_lease {

@@ -17,9 +17,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use auth::UserProviderRef;
+use axum::Router;
 use axum::extract::{Request, State};
+use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::IntoResponse;
+use axum::routing::post;
 use common_base::Plugins;
 use common_config::Configurable;
 use common_telemetry::{info, warn};
@@ -157,6 +160,27 @@ where
         }
 
         builder = builder.with_dashboard_handler(self.instance.clone());
+
+        if self.instance.promql_rollup_cache().is_some() {
+            // Registered under `/debug` so the existing `check_http_auth` layer requires
+            // the request's credentials exactly as it does for `/debug/log_level`: that
+            // layer only demands them for the `/v1` and `/debug` namespaces, so a route
+            // anywhere else would be served unauthenticated. It is operational-route auth
+            // (any authenticated user, and every caller when no user provider is set), not
+            // an admin boundary.
+            let instance = self.instance.clone();
+            let reset = Router::new().route(
+                "/debug/reset_promql_rollup_cache",
+                post(move || {
+                    let instance = instance.clone();
+                    async move {
+                        instance.clear_promql_rollup_cache();
+                        StatusCode::NO_CONTENT
+                    }
+                }),
+            );
+            builder = builder.with_extra_router(reset);
+        }
 
         if let Some(configurator) = self.plugins.get::<RouterConfigurator>() {
             info!("Adding extra router from plugins");
@@ -435,6 +459,7 @@ where
                 .with_influxdb_handler(instance.clone())
                 .with_otlp_handler(instance.clone(), prom_store.with_metric_engine)
                 .with_memory_limiter(self.server_memory_limiter.clone())
+                .with_max_copy_in_payload(opts.max_copy_in_payload)
                 .with_prom_remote_write(
                     instance.clone(),
                     Some(instance.clone()),
@@ -1045,6 +1070,127 @@ mod tests {
                 .err()
                 .and_then(|err| err.tonic_code())
         );
+    }
+
+    /// One frontend whose rollup cache holds exactly one chunk, with an HTTP listener
+    /// that authenticates `greptime:greptime` when `secured` is set.
+    async fn reset_endpoint_services(
+        secured: bool,
+    ) -> (
+        ServerHandlers,
+        std::net::SocketAddr,
+        Arc<crate::promql_query_cache::PromqlRollupCache>,
+    ) {
+        use common_recordbatch::RecordBatches;
+        use datatypes::arrow::datatypes::Schema as ArrowSchema;
+
+        use crate::promql_query_cache::{
+            Insert, PlanSchema, QueryIdentity, QueryRoute, TimeChunk, TimeChunkKey,
+        };
+
+        let options = FrontendOptions {
+            http: HttpOptions {
+                addr: "127.0.0.1:0".to_string(),
+                ..Default::default()
+            },
+            grpc: GrpcOptions::default().with_bind_addr("127.0.0.1:0"),
+            mysql: crate::service_config::MysqlOptions {
+                enable: false,
+                ..Default::default()
+            },
+            postgres: crate::service_config::PostgresOptions {
+                enable: false,
+                ..Default::default()
+            },
+            promql_rollup_cache: crate::service_config::PromqlRollupCacheOptions {
+                enable: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let meta_client = Arc::new(
+            MetaClientBuilder::new(0, Role::Frontend)
+                .enable_procedure()
+                .build(),
+        );
+        let instance = Arc::new(
+            FrontendBuilder::new_test(&options, meta_client)
+                .try_build()
+                .await
+                .unwrap(),
+        );
+        let cache = instance
+            .promql_rollup_cache()
+            .expect("enabling the cache installs one")
+            .clone();
+        let key = TimeChunkKey::new(
+            QueryIdentity {
+                tenant: "greptime".to_string(),
+                catalog: "greptime".to_string(),
+                schema: "public".to_string(),
+                query: "rate(cpu[5m])".to_string(),
+                source_table: "cpu".to_string(),
+                table_id: 1024,
+                step_ms: 60_000,
+                lookback_ms: 300_000,
+                route: QueryRoute::Legacy,
+                output_schema: PlanSchema::of(&ArrowSchema::empty()),
+                alias: None,
+                read_preference: None,
+            },
+            TimeChunk::new(0, 300_000),
+        );
+        assert_eq!(
+            Insert::Stored,
+            cache.insert(&key, Arc::new(RecordBatches::empty()), Arc::default())
+        );
+        assert_eq!(1, cache.entry_count());
+
+        let plugins = Plugins::default();
+        if secured {
+            let provider =
+                static_user_provider_from_option("static_user_provider:cmd:greptime=greptime")
+                    .unwrap();
+            plugins.insert::<UserProviderRef>(Arc::new(provider));
+        }
+        let mut services = Services::new(options, instance, plugins).build().unwrap();
+        services.start_all().await.unwrap();
+        let addr = services.addr(servers::http::HTTP_SERVER).unwrap();
+        (services, addr, cache)
+    }
+
+    #[tokio::test]
+    async fn test_promql_rollup_cache_reset_endpoint_is_authenticated_like_the_debug_routes() {
+        // With a user provider configured, the reset is behind the same `check_http_auth`
+        // layer as `/debug/log_level`: an unauthenticated request is rejected and its
+        // credentials are what the layer checks.
+        let (mut services, addr, cache) = reset_endpoint_services(true).await;
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/debug/reset_promql_rollup_cache");
+        let rejected = client.post(&url).send().await.unwrap();
+        assert_eq!(reqwest::StatusCode::UNAUTHORIZED, rejected.status());
+        assert_eq!(1, cache.entry_count(), "a rejected request resets nothing");
+        let accepted = client
+            .post(&url)
+            .basic_auth("greptime", Some("greptime"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reqwest::StatusCode::NO_CONTENT, accepted.status());
+        assert_eq!(0, cache.entry_count(), "the endpoint emptied the cache");
+        services.shutdown_all().await.unwrap();
+
+        // Without one, the layer is the pass-through every `/debug` route has: the reset
+        // is operational-route auth, not an admin boundary.
+        let (mut services, addr, cache) = reset_endpoint_services(false).await;
+        let response = client
+            .post(format!("http://{addr}/debug/reset_promql_rollup_cache"))
+            .send()
+            .await
+            .unwrap();
+        services.shutdown_all().await.unwrap();
+        assert_eq!(reqwest::StatusCode::NO_CONTENT, response.status());
+        assert_eq!(0, cache.entry_count());
     }
 
     #[tokio::test]

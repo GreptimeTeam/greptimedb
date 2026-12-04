@@ -86,7 +86,9 @@ impl Serialize for PromSampleValue {
             Self::Number(value) if value.is_finite() => {
                 serializer.serialize_str(Buffer::new().format_finite(*value))
             }
-            Self::Number(value) => serializer.collect_str(value),
+            Self::Number(value) if value.is_nan() => serializer.serialize_str("NaN"),
+            Self::Number(value) if value.is_sign_positive() => serializer.serialize_str("+Inf"),
+            Self::Number(_) => serializer.serialize_str("-Inf"),
             Self::Text(value) => serializer.serialize_str(value),
         }
     }
@@ -117,12 +119,12 @@ fn prometheus_native_histogram(histogram: &NativeHistogram) -> Result<PromNative
 ///
 /// Finite sample strings use ryu's shortest-roundtrip representation and may
 /// differ textually from previous Rust/Prometheus wire formatting; values parse
-/// identically. Non-finite values retain Rust's `f64::to_string()` output.
+/// identically. Non-finite values use Prometheus' `+Inf`, `-Inf` and `NaN`.
 fn format_prometheus_sample_value(value: f64) -> String {
     if value.is_finite() {
         Buffer::new().format_finite(value).to_string()
     } else {
-        value.to_string()
+        format_prometheus_float(value)
     }
 }
 
@@ -1235,10 +1237,10 @@ mod tests {
     }
 
     #[test]
-    fn format_prometheus_sample_value_preserves_nonfinite_values() {
+    fn format_prometheus_sample_value_spells_nonfinite_values_like_prometheus() {
         assert_eq!(format_prometheus_sample_value(f64::NAN), "NaN");
-        assert_eq!(format_prometheus_sample_value(f64::INFINITY), "inf");
-        assert_eq!(format_prometheus_sample_value(f64::NEG_INFINITY), "-inf");
+        assert_eq!(format_prometheus_sample_value(f64::INFINITY), "+Inf");
+        assert_eq!(format_prometheus_sample_value(f64::NEG_INFINITY), "-Inf");
 
         // Parsing a NaN does not preserve its payload bits, so NaN is checked
         // by its required semantic spelling rather than by to_bits().
@@ -1335,7 +1337,7 @@ mod tests {
             "status": "success",
             "data": {"resultType": "matrix", "result": [{
                 "metric": {"host": "a"},
-                "values": [[1.0, "-0.0"], [2.0, "NaN"], [3.0, "1e-7"], [4.0, "inf"], [5.0, "-inf"]]
+                "values": [[1.0, "-0.0"], [2.0, "NaN"], [3.0, "1e-7"], [4.0, "+Inf"], [5.0, "-Inf"]]
             }]}
         }))
         .unwrap();
@@ -1453,8 +1455,7 @@ mod tests {
     }
 
     #[test]
-    fn record_batches_to_data_preserves_infinity_output() {
-        // NaN and infinities use Rust's `f64::to_string()` output.
+    fn record_batches_to_data_formats_nonfinite_values() {
         let schema = Arc::new(Schema::new(vec![
             ColumnSchema::new(
                 "timestamp",
@@ -1493,7 +1494,7 @@ mod tests {
         assert_eq!(series.len(), 1);
         assert_eq!(
             serde_json::to_value(&series[0].values).unwrap(),
-            serde_json::json!([[1.0, "inf"], [2.0, "-inf"], [3.0, "NaN"]])
+            serde_json::json!([[1.0, "+Inf"], [2.0, "-Inf"], [3.0, "NaN"]])
         );
     }
 
