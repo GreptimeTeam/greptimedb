@@ -46,7 +46,8 @@ use crate::series_index::samples::metadata::{
     self, Areas, Block, BlockOrder, Bounds, Column, Page, PageReference,
 };
 use crate::series_index::samples::{
-    Manifest, MetricSeriesId, TimestampUnit, codec, histogram, invalid, require, unsupported,
+    FLOAT64_ENCODING, Manifest, MetricSeriesId, SHUFFLED_FLOAT64_ENCODING, TimestampUnit, codec,
+    histogram, invalid, require, unsupported,
 };
 use crate::series_index::samples::{SamplesLayout, ipc_pages};
 use crate::sst::file::{FileFormat, FileHandle, NarthexSamplePartMeta, NarthexSamplesMeta};
@@ -68,10 +69,20 @@ fn samples_meta(handle: &FileHandle) -> Result<&NarthexSamplesMeta> {
 
 fn decode_float_column(
     bytes: &[u8],
+    encoding: u16,
     rows: usize,
     nulls: u32,
     selected: impl Iterator<Item = usize>,
 ) -> Result<ArrayRef> {
+    if encoding == SHUFFLED_FLOAT64_ENCODING {
+        require(nulls == 0, "shuffled samples float chunk has nulls")?;
+        return Ok(Arc::new(Float64Array::from(codec::decode_shuffled_float(
+            bytes, rows, selected,
+        )?)));
+    }
+    if encoding != FLOAT64_ENCODING {
+        return Err(unsupported("samples Float64 encoding"));
+    }
     let values = codec::decode_float(bytes, rows, nulls)?;
     Ok(Arc::new(Float64Array::from_iter(
         selected.map(|i| values[i].map(f64::from_bits)),
@@ -145,7 +156,7 @@ impl NarthexBulkPart {
                             rows,
                         )?)),
                         _ if *ty == DataType::Float64 => {
-                            decode_float_column(&bytes, rows, col.nulls, 0..rows)
+                            decode_float_column(&bytes, payload.encoding, rows, col.nulls, 0..rows)
                         }
                         _ => Ok(Arc::new(histogram::decode(&bytes, ty, rows, col.nulls)?)),
                     }
@@ -1016,7 +1027,10 @@ fn load_column_chunk<'a>(
         1 => matches!(column.payload.encoding, 1 | 2),
         2 => matches!(column.payload.encoding, 3 | 4),
         3 => matches!(column.payload.encoding, 6 | 7),
-        4 => matches!(column.payload.encoding, 5 | histogram::ENCODING),
+        4 => matches!(
+            column.payload.encoding,
+            FLOAT64_ENCODING | histogram::ENCODING | SHUFFLED_FLOAT64_ENCODING
+        ),
         _ => false,
     };
     if !allowed {
@@ -1361,6 +1375,7 @@ async fn read_block(
                     } else if let Some(column) = column {
                         decode_float_column(
                             load_column_chunk(&scratch.buffers, column, decoder)?,
+                            column.payload.encoding,
                             block.rows as usize,
                             column.nulls,
                             selected.iter().copied(),
