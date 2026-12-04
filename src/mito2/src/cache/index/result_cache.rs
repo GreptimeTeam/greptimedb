@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use common_cache::Cache;
 use common_cache::metrics::CacheMetrics;
@@ -35,11 +35,6 @@ use crate::sst::parquet::row_selection::RowGroupSelection;
 const INDEX_RESULT_TYPE: &str = "index_result";
 const SERIES_COLUMN_TYPE: &str = "index_result_series_column";
 const SERIES_BLOCK_TYPE: &str = "index_result_series_block";
-
-static SERIES_COLUMN_LOADS: LazyLock<Arc<CacheMetrics>> =
-    LazyLock::new(|| cache_loading_metrics(SERIES_COLUMN_TYPE));
-static SERIES_BLOCK_LOADS: LazyLock<Arc<CacheMetrics>> =
-    LazyLock::new(|| cache_loading_metrics(SERIES_BLOCK_TYPE));
 
 /// The location of an immutable payload within a published series index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -108,6 +103,8 @@ enum Uncached<T> {
 /// A shared cache for Parquet predicate results and immutable decoded series index payloads.
 pub struct IndexResultCache {
     cache: Cache<IndexResultKey, Arc<IndexResultEntry>>,
+    series_column_metrics: Arc<CacheMetrics>,
+    series_block_metrics: Arc<CacheMetrics>,
 }
 
 impl IndexResultCache {
@@ -123,7 +120,11 @@ impl IndexResultCache {
                     .inc();
             },
         );
-        Self { cache }
+        Self {
+            cache,
+            series_column_metrics: cache_loading_metrics(SERIES_COLUMN_TYPE),
+            series_block_metrics: cache_loading_metrics(SERIES_BLOCK_TYPE),
+        }
     }
 
     /// Puts a query result into the cache. It may cover only some row groups.
@@ -163,7 +164,7 @@ impl IndexResultCache {
     ) -> Result<Arc<Decoded>> {
         self.load_series(
             IndexResultKey::SeriesColumn(key),
-            &SERIES_COLUMN_LOADS,
+            &self.series_column_metrics,
             Decoded::retained_size,
             IndexResultValue::SeriesColumn,
             |value| match value {
@@ -183,7 +184,7 @@ impl IndexResultCache {
     ) -> Result<Arc<DecodedProjection>> {
         self.load_series(
             IndexResultKey::SeriesBlock(key),
-            &SERIES_BLOCK_LOADS,
+            &self.series_block_metrics,
             |columns: &DecodedProjection| {
                 // The block can outlive separately cached entries for these columns.
                 columns.capacity() * size_of::<(String, Arc<Decoded>)>()
