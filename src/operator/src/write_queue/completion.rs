@@ -40,7 +40,7 @@ pub enum CompletionWait {
     /// [`FinalSettlement::IssueUnknown`] does not mean the write was
     /// definitely not applied.
     Settled(FinalSettlement),
-    /// The completion deadline passed without a settlement recorded before it.
+    /// The completion deadline passed without a settlement published before it.
     /// The record is not cancelled or settled by this result.
     Timeout,
     /// The completion state lock was poisoned, so no terminal outcome can be
@@ -50,7 +50,7 @@ pub enum CompletionWait {
 
 /// The single terminal settlement observed by all waiters for one entry.
 ///
-/// The time at which the settlement was recorded decides whether it counts as
+/// The time at which the settlement was published decides whether it counts as
 /// observed before a waiter's deadline; the time at which a waiter happens to
 /// be scheduled does not. The instant is sampled while the entry's state lock
 /// is held, so it is the logical linearization point of the settlement.
@@ -96,9 +96,9 @@ impl CompletionEntry {
         self.store(settlement, None)
     }
 
-    /// Records a settlement at an explicit time. Tests use this to model
-    /// settlements that were recorded before or after a waiter's deadline
-    /// without sleeping.
+    /// Publishes a settlement at an explicit time. Tests use this to model
+    /// settlements published before or after a waiter's deadline without
+    /// sleeping.
     #[cfg(test)]
     pub(crate) fn settle_at(
         &self,
@@ -109,8 +109,8 @@ impl CompletionEntry {
     }
 
     /// Publishes the single terminal state. The settlement instant is sampled
-    /// while the state lock is held, so the recorded time and the published
-    /// settlement become visible to waiters together. A second call returns
+    /// while the state lock is held, so the publication time and the settlement
+    /// become visible to waiters together. A second call returns
     /// [`CompletionError::AlreadySettled`] and leaves the original state
     /// unchanged. A poisoned lock returns [`CompletionError::Poisoned`] and is
     /// not cleared.
@@ -142,7 +142,7 @@ impl CompletionEntry {
     ///
     /// The state read and the deadline check happen under the same lock that
     /// serializes settlement publication. A settlement visible to this read is
-    /// classified by its recorded time; a settlement published later samples
+    /// classified by its publication time; a settlement published later samples
     /// its time after this check, so it cannot be mistaken for a timely one.
     fn observe(&self, completion_deadline: Instant) -> Option<CompletionWait> {
         let state = match lock(&self.state) {
@@ -161,7 +161,7 @@ impl CompletionEntry {
         }
 
         // Still holding the lock: no settlement exists at this instant, so any
-        // later one is recorded after this clock reading.
+        // later one is published after this clock reading.
         if Instant::now() >= completion_deadline {
             return Some(CompletionWait::Timeout);
         }
@@ -179,17 +179,23 @@ impl CompletionHandle {
 
     /// Waits for the record's settlement without cancelling the record.
     ///
-    /// `completion_deadline` is independent of the record's retry deadline.
-    /// The retry deadline only gates authorization of new replay attempts:
-    /// crossing it does not cancel the record, invalidate an already-authorized
-    /// RPC, or stop this wait. This deadline only classifies observation of the
+    /// `completion_deadline` is judged by settlement publication time, not by
+    /// RPC response arrival. A terminal [`FinalSettlement`] becomes visible to
+    /// waiters only once it is published in the record's completion entry; an
+    /// RPC response that returned earlier does not complete this wait. Only a
+    /// settlement published strictly before `completion_deadline` counts as
+    /// timely.
+    ///
+    /// This deadline is independent of the record's retry deadline. The retry
+    /// deadline only gates authorization of new replay attempts: crossing it
+    /// does not cancel the record, invalidate an already-authorized RPC, or
+    /// stop this wait. This deadline only classifies observation of the
     /// terminal settlement.
     ///
-    /// A settlement counts as observed only if it was recorded strictly before
-    /// `completion_deadline`. Both the notification and the timer arm re-check
-    /// the entry, so whichever arm wakes first cannot discard an already
-    /// recorded settlement. [`CompletionWait::Timeout`] does not cancel or
-    /// settle the record; a later wait can still observe its settlement.
+    /// Both the notification and the timer arm re-check the entry, so whichever
+    /// arm wakes first cannot discard an already published settlement.
+    /// [`CompletionWait::Timeout`] does not cancel or settle the record; a
+    /// later wait can still observe its settlement.
     pub async fn wait(&self, completion_deadline: Instant) -> CompletionWait {
         loop {
             let notified = self.entry.notify.notified();

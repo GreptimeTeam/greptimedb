@@ -1321,7 +1321,7 @@ async fn test_wait_wakes_for_settlement_recorded_before_deadline() {
 }
 
 #[tokio::test]
-async fn test_wait_times_out_for_settlement_recorded_after_deadline() {
+async fn test_settlement_published_after_completion_deadline_times_out() {
     let ledger = MemoryLedger::new(u64::MAX, 10);
     let (entry, completion) = completion_entry_handle(&ledger);
     let deadline = Instant::now();
@@ -1333,28 +1333,6 @@ async fn test_wait_times_out_for_settlement_recorded_after_deadline() {
         .unwrap();
 
     assert_eq!(completion.wait(deadline).await, CompletionWait::Timeout);
-}
-
-#[tokio::test]
-async fn test_rpc_result_before_completion_deadline_does_not_count_when_settlement_is_late() {
-    let ledger = MemoryLedger::new(u64::MAX, 10);
-    let (entry, completion) = completion_entry_handle(&ledger);
-    let now = Instant::now();
-    let completion_deadline = now + Duration::from_secs(1);
-
-    // The RPC result exists before the deadline, but the terminal settlement is
-    // published after it. Publication time, not RPC completion, is decisive.
-    entry
-        .settle_at(
-            FinalSettlement::ObservedFailure,
-            completion_deadline + Duration::from_millis(1),
-        )
-        .unwrap();
-
-    assert_eq!(
-        completion.wait(completion_deadline).await,
-        CompletionWait::Timeout
-    );
 }
 
 #[tokio::test]
