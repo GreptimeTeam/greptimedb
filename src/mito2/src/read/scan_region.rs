@@ -3973,14 +3973,9 @@ mod tests {
         let batch =
             RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![1]))]).unwrap();
         let complete = futures::stream::iter([Ok(batch.clone())]).boxed();
-        let mut polled = false;
-        let panicking = futures::stream::poll_fn(move |_| {
-            if std::mem::replace(&mut polled, true) {
-                panic!("source panicked");
-            }
-            std::task::Poll::Ready(Some(Ok(batch.clone())))
-        })
-        .boxed();
+        let panicking = futures::stream::iter([Ok(batch)])
+            .chain(futures::stream::once(async { panic!("source panicked") }))
+            .boxed();
 
         let streams = input
             .create_parallel_flat_sources(vec![complete, panicking], Arc::new(Semaphore::new(2)), 1)

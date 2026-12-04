@@ -938,13 +938,9 @@ mod test {
             false,
         )]));
         let first = int_batch(schema.clone(), [1]);
-        let mut polled = false;
-        let source = futures::stream::poll_fn(move |_| {
-            if std::mem::replace(&mut polled, true) {
-                panic!("record batch stream panicked");
-            }
-            Poll::Ready(Some(Ok(first.clone())))
-        });
+        let source = futures::stream::iter([Ok(first)]).chain(futures::stream::once(async {
+            panic!("record batch stream panicked")
+        }));
         let recordbatches: SendableRecordBatchStream = Box::pin(
             common_recordbatch::RecordBatchStreamWrapper::new(schema, Box::pin(source)),
         );
