@@ -425,6 +425,9 @@ async fn test_leader_grant_exits_staging() {
     common_telemetry::init_default_ut_logging();
     let mut env = TestEnv::with_prefix("staging-leader-grant").await;
     let (_listener, engine, _schema) = create_region(&mut env, None).await;
+    // Later than the region's creation, which ignores grants sent before it, and earlier than
+    // the staging entry below.
+    let sent_before = Instant::now();
     let request = EnterStagingRequest {
         partition_directive: StagingPartitionDirective::RejectAllWrites,
     };
@@ -433,6 +436,10 @@ async fn test_leader_grant_exits_staging() {
         .await
         .unwrap();
     let state = || engine.get_region(REGION_ID).unwrap().state();
+    assert_eq!(RegionRoleState::Leader(RegionLeaderState::Staging), state());
+
+    // A grant for a heartbeat sent before staging began may predate the staging route.
+    assert!(!grant_at(&engine, RegionRole::Leader, sent_before, None));
     assert_eq!(RegionRoleState::Leader(RegionLeaderState::Staging), state());
 
     grant(&engine, RegionRole::Leader, Instant::now() + LEASE);
