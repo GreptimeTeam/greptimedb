@@ -1256,7 +1256,7 @@ mod tests {
                 api::v1::RowInsertRequests { inserts: vec![] },
                 DEFAULT_CATALOG_NAME,
                 DEFAULT_SCHEMA_NAME,
-                &[(table::requests::AUTO_CREATE_TABLE_KEY, "false")],
+                crate::adapter::stateless::NO_AUTO_CREATE_TABLE_HINTS,
                 &mut peer_desc,
             )
             .await
@@ -1270,7 +1270,7 @@ mod tests {
         ));
         assert_eq!(
             hints.lock().unwrap().as_slice(),
-            ["auto_create_table=false"]
+            ["auto_create_table=false,internal.disable_private_auto_create_exemption=true"]
         );
     }
 

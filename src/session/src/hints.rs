@@ -26,6 +26,11 @@ pub const LIVE_ANALYZE_METRICS_EXTENSION_KEY: &str = "query.live_analyze_metrics
 /// Skip WAL for this insert only; never persisted as a table option.
 pub const INSERT_SKIP_WAL_HINT: &str = "insert_skip_wal";
 
+/// Internal write hint that disables the private-system-table exemption from
+/// automatic table creation/alteration for this request only.
+pub const DISABLE_PRIVATE_AUTO_CREATE_EXEMPTION_HINT: &str =
+    "internal.disable_private_auto_create_exemption";
+
 pub const READ_PREFERENCE_HINT: &str = "read_preference";
 /// Extension key marking a query as not cacheable by the rollup cache.
 pub const PROMQL_ROLLUP_CACHE_NOCACHE: &str = "internal.promql_rollup_cache_nocache";

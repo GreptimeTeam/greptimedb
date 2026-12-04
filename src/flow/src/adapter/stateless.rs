@@ -33,6 +33,7 @@ use datatypes::schema::{ColumnSchema, SchemaRef};
 use datatypes::value::Value;
 use query::QueryEngine;
 use session::context::QueryContextRef;
+use session::hints::DISABLE_PRIVATE_AUTO_CREATE_EXEMPTION_HINT;
 use snafu::{OptionExt, ResultExt, ensure};
 use table::metadata::TableId;
 use table::requests::AUTO_CREATE_TABLE_KEY;
@@ -45,7 +46,10 @@ use crate::batching_mode::frontend_client::FrontendClient;
 use crate::error::{DatafusionSnafu, Error, ExternalSnafu, InvalidQuerySnafu, UnexpectedSnafu};
 use crate::repr::DiffRow;
 
-const NO_AUTO_CREATE_TABLE_HINTS: &[(&str, &str)] = &[(AUTO_CREATE_TABLE_KEY, "false")];
+pub(crate) const NO_AUTO_CREATE_TABLE_HINTS: &[(&str, &str)] = &[
+    (AUTO_CREATE_TABLE_KEY, "false"),
+    (DISABLE_PRIVATE_AUTO_CREATE_EXEMPTION_HINT, "true"),
+];
 
 /// The validated, immutable part of one streaming flow.
 #[derive(Clone)]

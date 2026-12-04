@@ -72,6 +72,7 @@ use meter_core::data::MeterRecord;
 use meter_macros::write_meter;
 use partition::manager::PartitionRuleManagerRef;
 use session::context::QueryContextRef;
+use session::hints::DISABLE_PRIVATE_AUTO_CREATE_EXEMPTION_HINT;
 use snafu::ResultExt;
 use snafu::prelude::*;
 use sql::partition::partition_rule_for_hexstring;
@@ -1833,11 +1834,30 @@ impl Inserter {
             .await
     }
 
+    /// Returns whether this internal write opts out of the private-system-table
+    /// auto-create exemption. Ordinary writes retain the exemption.
+    fn private_auto_create_exemption_disabled(ctx: &QueryContextRef) -> Result<bool> {
+        ctx.extension(DISABLE_PRIVATE_AUTO_CREATE_EXEMPTION_HINT)
+            .map(|v| v.parse::<bool>())
+            .transpose()
+            .map_err(|_| {
+                InvalidInsertRequestSnafu {
+                    reason: "`internal.disable_private_auto_create_exemption` hint must be a boolean",
+                }
+                .build()
+            })
+            .map(|hint| hint == Some(true))
+    }
+
     /// Returns `Some(reason)` if the config or request hint disables automatic
-    /// table creation. Frontend-configured disablement still permits exempt private
-    /// system tables; an explicit `auto_create_table=false` hint does not.
-    fn auto_create_table_hint_disabled(ctx: &QueryContextRef) -> Result<bool> {
-        ctx.extension(AUTO_CREATE_TABLE_KEY)
+    /// table creation. Exempt private system tables are handled by
+    /// [`Self::is_auto_create_exempt_private_table`].
+    pub fn auto_create_disabled_reason(
+        &self,
+        ctx: &QueryContextRef,
+    ) -> Result<Option<&'static str>> {
+        let auto_create_table_hint = ctx
+            .extension(AUTO_CREATE_TABLE_KEY)
             .map(|v| v.parse::<bool>())
             .transpose()
             .map_err(|_| {
@@ -1845,17 +1865,11 @@ impl Inserter {
                     reason: "`auto_create_table` hint must be a boolean",
                 }
                 .build()
-            })
-            .map(|hint| hint == Some(false))
-    }
-
-    pub fn auto_create_disabled_reason(
-        &self,
-        ctx: &QueryContextRef,
-    ) -> Result<Option<&'static str>> {
+            })?
+            .unwrap_or(true);
         Ok(if !self.auto_create_table {
             Some("auto-create table is disabled by frontend config")
-        } else if Self::auto_create_table_hint_disabled(ctx)? {
+        } else if !auto_create_table_hint {
             Some("`auto_create_table` hint is disabled")
         } else {
             None
@@ -1884,7 +1898,7 @@ impl Inserter {
     ) -> Result<TableRef> {
         let table_info = table.table_info();
         if self.auto_create_disabled_reason(ctx)?.is_some()
-            && (Self::auto_create_table_hint_disabled(ctx)?
+            && (Self::private_auto_create_exemption_disabled(ctx)?
                 || !Self::is_auto_create_exempt_private_table(
                     &table_info.schema_name,
                     &table_info.name,
@@ -2030,7 +2044,7 @@ impl Inserter {
         let schema = ctx.current_schema();
 
         let auto_create_disabled_reason = self.auto_create_disabled_reason(ctx)?;
-        let private_table_auto_create_exempt = !Self::auto_create_table_hint_disabled(ctx)?;
+        let private_table_auto_create_exempt = !Self::private_auto_create_exemption_disabled(ctx)?;
         // Enabled batches permit every table, so only disabled batches need a whitelist scan.
         let has_auto_create_exempt_table = auto_create_disabled_reason.is_some()
             && private_table_auto_create_exempt

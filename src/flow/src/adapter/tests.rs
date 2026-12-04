@@ -460,6 +460,7 @@ fn stateless_captured_slot_rejects_source_mismatch() {
 struct RecordingSink {
     inserts: std::sync::Mutex<Vec<api::v1::RowInsertRequest>>,
     auto_create_hints: std::sync::Mutex<Vec<Option<String>>>,
+    private_exemption_hints: std::sync::Mutex<Vec<Option<String>>>,
     failed_calls: std::sync::atomic::AtomicUsize,
 }
 
@@ -472,6 +473,10 @@ impl crate::batching_mode::frontend_client::GrpcQueryHandlerWithBoxedError for R
     ) -> std::result::Result<common_query::Output, BoxedError> {
         self.auto_create_hints.lock().unwrap().push(
             ctx.extension(table::requests::AUTO_CREATE_TABLE_KEY)
+                .map(str::to_string),
+        );
+        self.private_exemption_hints.lock().unwrap().push(
+            ctx.extension(session::hints::DISABLE_PRIVATE_AUTO_CREATE_EXEMPTION_HINT)
                 .map(str::to_string),
         );
         let api::v1::greptime_request::Request::RowInserts(request) = request else {
@@ -827,6 +832,10 @@ async fn stateless_disables_on_demand_sink_create_when_not_allowed() {
     assert_eq!(
         h.sink.auto_create_hints.lock().unwrap().as_slice(),
         &[Some("false".to_string())]
+    );
+    assert_eq!(
+        h.sink.private_exemption_hints.lock().unwrap().as_slice(),
+        &[Some("true".to_string())]
     );
 }
 
