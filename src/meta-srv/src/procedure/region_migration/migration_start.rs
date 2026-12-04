@@ -31,6 +31,7 @@ use crate::procedure::region_migration::{Context, State};
 ///
 /// - If all regions have been migrated, transitions to [RegionMigrationEnd].
 /// - If any of the region leaders is not the `from_peer`, transitions to [RegionMigrationAbort].
+/// - If any of the region leaders is staging, fails the procedure through [RegionMigrationAbort].
 /// - Otherwise, continues with [OpenCandidateRegion] to initiate the candidate region.
 ///
 /// A recovered procedure starts here again, whatever state it was persisted in.
@@ -102,6 +103,22 @@ impl State for RegionMigrationStart {
                     status,
                 ));
             }
+        }
+
+        // A repartition keeps the sources it will drop staging until it drops them, so they keep
+        // rejecting writes routed by stale caches. Migrating one would replace its leader state
+        // and let it accept writes that the drop then loses. A group stages its sources under
+        // their region locks, which this procedure holds, so none can become staging until it ends.
+        if let Some(region_route) = region_routes.iter().find(|route| route.is_leader_staging()) {
+            let reason = format!(
+                "Region {} is staging, it can't be migrated",
+                region_route.region.id
+            );
+            info!("Abort region migration: {reason}");
+            return Ok((
+                Box::new(RegionMigrationAbort::new(&reason)),
+                Status::executing(false),
+            ));
         }
 
         // Updates the region ids to the unmigrated regions.
@@ -211,7 +228,7 @@ mod tests {
 
     use common_meta::key::test_utils::{new_test_table_info, new_test_table_info_with_name};
     use common_meta::peer::Peer;
-    use common_meta::rpc::router::{Region, RegionRoute};
+    use common_meta::rpc::router::{LeaderState, Region, RegionRoute};
     use store_api::storage::RegionId;
 
     use super::*;
@@ -402,5 +419,35 @@ mod tests {
             .unwrap();
         // The abort runs, so the procedure fails and rolls back.
         assert!(!status.is_done());
+    }
+
+    #[tokio::test]
+    async fn test_next_migration_abort_staging_leader() {
+        let mut state = Box::new(RegionMigrationStart);
+        let persistent_context = new_persistent_context();
+        let from_peer_id = persistent_context.from_peer.id;
+        let region_id = persistent_context.region_ids[0];
+        let env = TestingEnv::new();
+        let mut ctx = env.context_factory().new_context(persistent_context);
+
+        let table_info = new_test_table_info(1024);
+        let region_routes = vec![RegionRoute {
+            region: Region::new_test(region_id),
+            leader_peer: Some(Peer::empty(from_peer_id)),
+            leader_state: Some(LeaderState::Staging),
+            ..Default::default()
+        }];
+        env.create_physical_table_metadata(table_info, region_routes)
+            .await;
+        let procedure_ctx = new_procedure_context();
+        let (mut next, status) = state.next(&mut ctx, &procedure_ctx).await.unwrap();
+
+        assert!(next.as_any().is::<RegionMigrationAbort>());
+        assert!(!status.is_done());
+        let err = next.next(&mut ctx, &procedure_ctx).await.unwrap_err();
+        assert_matches!(err, Error::MigrationAbort { .. });
+        assert!(!err.is_retryable());
+        let table_route = ctx.get_table_route_value(1024).await.unwrap();
+        assert!(table_route.region_routes().unwrap()[0].is_leader_staging());
     }
 }
