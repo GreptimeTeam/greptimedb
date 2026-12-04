@@ -46,7 +46,6 @@ create table bar (
 
 DROP TABLE foo, bar;
 
-
 create table foo (
      host string,
      ts timestamp DEFAULT '2024-06-01 00:00:00+00:00',
