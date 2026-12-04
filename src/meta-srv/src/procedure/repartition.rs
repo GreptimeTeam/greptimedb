@@ -1136,6 +1136,7 @@ mod tests {
             plan.group_id,
             &plan.source_regions,
             &plan.target_regions,
+            &plan.pending_deallocate_region_ids,
             current_region_routes,
         )
         .unwrap()
