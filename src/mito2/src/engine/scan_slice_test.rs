@@ -659,6 +659,230 @@ async fn test_legacy_scan_reports_one_whole_domain_bound() {
     );
 }
 
+/// One split round on the real engine, end to end: the holder reads the file its creator left it
+/// exactly where that creator's cursor stopped, reports the pieces it delivered, and the next round
+/// continues from those reported numbers. The consumed rows are not replayed, the live ones are not
+/// lost, and the holder's own rows keep advancing in the holder's own clock.
+#[tokio::test]
+async fn test_split_round_advances_by_the_reported_watermarks() {
+    let mut env = TestEnv::with_prefix("test_split_round_advances").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    // The region `1::0` split into `1::1`, which now holds the file where its creator wrote it.
+    let creator = RegionId::new(1, 0);
+    let holder = RegionId::new(1, 1);
+    let holder_domain = piece("0", "9");
+    let holder_expr = piece_identity("0", "9");
+
+    // Nine rows numbered 1..=9 by their creator, written under the creator's domain `[0, 5)`.
+    let schema = create_region_in_domain(&engine, creator, &piece("0", "5")).await;
+    test_util::put_rows(
+        &engine,
+        creator,
+        Rows {
+            schema,
+            rows: test_util::build_rows_for_key("1", 0, 9, 0),
+        },
+    )
+    .await;
+    test_util::flush_region(&engine, creator, None).await;
+    let file = only_file(&engine, creator);
+    assert_eq!(
+        creator, file.region_id,
+        "the file belongs to the region that allocated its rows' numbers"
+    );
+    assert_eq!(
+        Some(RowSequenceProvenance::Original),
+        file.physical_row_sequence_proof(),
+        "the creator's flush states the numbers its bytes carry"
+    );
+
+    let holder_schema = create_region_in_domain(&engine, holder, &holder_domain).await;
+    adopt_file(&engine, holder, file);
+
+    // The creator consumed up to 5 before the split, so its file owes 6..=9. The holder allocated
+    // no number of its own yet, so its own domain is `(0, 0]` — below every number of the file.
+    let own_cursor = committed_sequence(&engine, holder);
+    assert_eq!(
+        0, own_cursor,
+        "the holder's own clock starts at zero and adopting a file allocates no number"
+    );
+    let creator_piece = |seq: u64| CursorShard::new(Some(holder_expr.clone()), seq);
+
+    // Round 1: the consumed rows 1..=5 are not replayed, the live rows 6..=9 are delivered although
+    // the holder's own bound sits below them, and the report states where each piece stopped.
+    let round1 = piece_scan(creator, vec![creator_piece(5)], own_cursor, own_cursor);
+    let rows = scan_row_sequences(&engine, holder, round1.clone()).await;
+    assert_eq!(
+        vec![(5000, 6), (6000, 7), (7000, 8), (8000, 9)],
+        rows,
+        "the round delivers exactly the rows above the creator's cursor: 1..=5 are consumed and \
+         not replayed, 6..=9 are live and not lost"
+    );
+    let report = scan_piece_watermarks(&engine, holder, round1).await;
+    assert_eq!(
+        vec![
+            PieceWatermark {
+                scanned_region: holder.as_u64(),
+                creator: creator.as_u64(),
+                partition_expr: Some(holder_expr.clone()),
+                seq_h: 9,
+            },
+            PieceWatermark {
+                scanned_region: holder.as_u64(),
+                creator: holder.as_u64(),
+                partition_expr: Some(holder_expr.clone()),
+                seq_h: 0,
+            },
+        ],
+        report,
+        "the report states the greatest row the creator's piece delivered, in the creator's clock \
+         under the holder's domain, and the terminal of the holder's own empty domain"
+    );
+
+    // Round 2 starts from what round 1 reported, so the creator's file owes nothing.
+    let reported_creator = watermark_of(&report, creator);
+    let reported_own = watermark_of(&report, holder);
+    assert_eq!(
+        9, reported_creator,
+        "round 1 delivered the creator's greatest row, which is what round 2 starts from"
+    );
+    let round2 = piece_scan(
+        creator,
+        vec![creator_piece(reported_creator)],
+        reported_own,
+        reported_own,
+    );
+    let rows = scan_row_sequences(&engine, holder, round2.clone()).await;
+    assert!(
+        rows.is_empty(),
+        "a round that starts where the reported watermark stopped has nothing to replay, got \
+         {rows:?}"
+    );
+    let report = scan_piece_watermarks(&engine, holder, round2).await;
+    assert_eq!(
+        vec![PieceWatermark {
+            scanned_region: holder.as_u64(),
+            creator: holder.as_u64(),
+            partition_expr: Some(holder_expr.clone()),
+            seq_h: reported_own,
+        }],
+        report,
+        "a round that delivers nothing still states the terminal bound of the holder's own domain"
+    );
+
+    // The holder keeps writing in its own clock: two rows numbered 1 and 2 by the holder itself.
+    test_util::put_rows(
+        &engine,
+        holder,
+        Rows {
+            schema: holder_schema,
+            rows: test_util::build_rows_for_key("1", 9, 11, 0),
+        },
+    )
+    .await;
+    test_util::flush_region(&engine, holder, None).await;
+    let own_upper = committed_sequence(&engine, holder);
+    assert_eq!(
+        2, own_upper,
+        "the two rows the holder wrote are numbered 1 and 2 in its own clock"
+    );
+
+    // The next round states both cursors: the creator's reported watermark and the holder's own.
+    let mut round3 = piece_scan(
+        creator,
+        vec![creator_piece(reported_creator)],
+        reported_own,
+        own_upper,
+    );
+    round3.creator_cursor_shards = Some(Arc::new(BTreeMap::from([
+        (creator.as_u64(), vec![creator_piece(reported_creator)]),
+        (holder.as_u64(), vec![creator_piece(reported_own)]),
+    ])));
+    let rows = scan_row_sequences(&engine, holder, round3.clone()).await;
+    assert_eq!(
+        vec![(9000, 1), (10000, 2)],
+        rows,
+        "the next round delivers only the rows the holder wrote after the split, in its own \
+         numbering, and replays nothing of the creator's file"
+    );
+    let report = scan_piece_watermarks(&engine, holder, round3).await;
+    assert_eq!(
+        vec![PieceWatermark {
+            scanned_region: holder.as_u64(),
+            creator: holder.as_u64(),
+            partition_expr: Some(holder_expr),
+            seq_h: 2,
+        }],
+        report,
+        "the holder's own piece advances to the greatest row it delivered"
+    );
+}
+
+/// A round that states only the holder's own cursor says nothing about the numbers the holder's
+/// file's creator allocated, so it cannot split that file into consumed and live rows: it fails
+/// closed instead of delivering every row of it again.
+#[tokio::test]
+async fn test_split_round_refuses_a_missing_creator_cursor() {
+    let mut env = TestEnv::with_prefix("test_split_round_missing_creator").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let creator = RegionId::new(1, 0);
+    let holder = RegionId::new(1, 1);
+
+    let schema = create_region_in_domain(&engine, creator, &piece("0", "5")).await;
+    test_util::put_rows(
+        &engine,
+        creator,
+        Rows {
+            schema,
+            rows: test_util::build_rows_for_key("1", 0, 9, 0),
+        },
+    )
+    .await;
+    test_util::flush_region(&engine, creator, None).await;
+    let file = only_file(&engine, creator);
+
+    create_region_in_domain(&engine, holder, &piece("0", "9")).await;
+    adopt_file(&engine, holder, file);
+
+    let err = scan_error(
+        &engine,
+        holder,
+        piece_scan(
+            holder,
+            vec![CursorShard::new(Some(piece_identity("0", "9")), 0)],
+            0,
+            0,
+        ),
+    )
+    .await;
+    let Error::SequenceRangeUnsupported {
+        region_id, reason, ..
+    } = &err
+    else {
+        panic!("an adopted file without a cursor of its creator must fail the read, got {err}");
+    };
+    assert_eq!(holder, *region_id);
+    assert!(
+        reason.contains("has no cursor of its creator region"),
+        "the read refuses the adopted file for its missing creator cursor, not for its proof: \
+         {reason}"
+    );
+}
+
+/// The sequence `region` itself has committed: the `H` a round bounds its own domain with.
+fn committed_sequence(engine: &MitoEngine, region: RegionId) -> u64 {
+    engine.get_region(region).unwrap().find_committed_sequence()
+}
+
+/// The greatest sequence `report` states for the numbers `creator` allocated.
+fn watermark_of(report: &[PieceWatermark], creator: RegionId) -> u64 {
+    report
+        .iter()
+        .find(|watermark| watermark.creator == creator.as_u64())
+        .unwrap_or_else(|| panic!("the report states no watermark of {creator}"))
+        .seq_h
+}
+
 /// Adopts `file` of another region into `region`'s version, the way a repartition move leaves it:
 /// the bytes stay where their creator wrote them and the holder references them.
 fn adopt_file(engine: &MitoEngine, region: RegionId, file: FileMeta) {
