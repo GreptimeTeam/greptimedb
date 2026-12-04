@@ -444,17 +444,18 @@ impl MetricEngineInner {
             }
         }
 
-        let data_region_id = utils::to_data_region_id(physical_region_id);
-        let cached_logical_regions = {
-            let state = self.state.read().unwrap();
-            state
-                .logical_columns()
-                .keys()
-                .filter(|id| state.get_physical_region_id(**id) == Some(data_region_id))
-                .copied()
-                .collect::<Vec<_>>()
-        };
-        for logical_region_id in cached_logical_regions {
+        // Covers every registered logical region, not only those with cached columns: a fill for
+        // an uncached region may have read the stale metadata and not published yet. A physical
+        // region missing from the state was closed concurrently, which drops its columns.
+        let registered_logical_regions = self
+            .state
+            .read()
+            .unwrap()
+            .physical_region_states()
+            .get(&utils::to_data_region_id(physical_region_id))
+            .map(|state| state.logical_regions().iter().copied().collect::<Vec<_>>())
+            .unwrap_or_default();
+        for logical_region_id in registered_logical_regions {
             // A fill holds the read lock until it publishes, so none that read the metadata before
             // the invalidation above publishes after this. A missing lock means a concurrent drop
             // owns the region and clears its columns itself.
