@@ -1539,7 +1539,13 @@ async fn test_narthex_shared_samples_and_pinned_index_gc_after_owner_drop() {
         )
         .await
         .unwrap();
-        worker.run().await.unwrap();
+        let report = worker.run().await.unwrap();
+        if phase == 0 {
+            assert!(
+                report.need_retry_regions.contains(&owner),
+                "the pass cannot inspect the importing region, so it defers: {report:?}"
+            );
+        }
         let expected = match phase {
             0 => [true, true, true],
             1 => [true, false, true], // Series coverage does not own the unpinned samples.
@@ -1614,9 +1620,9 @@ async fn test_narthex_shared_samples_and_pinned_index_gc_after_owner_drop() {
 // while the region's tracked `removed_files` stay unswept, so the meta-srv
 // tombstone replay at `src/meta-srv/src/gc/procedure.rs:542-556` removes the
 // mapping and nothing revisits the region.
-// Sequence 2: a shared artifact lives in its owner's region dir. A dropped owner
-// pass (`gc.rs:446-470`) protects it only through `file_refs[owner]`, which
-// `src/mito2/src/sst/file_ref.rs:141-151` de-duplicates against the owner manifest.
+// Sequence 2: a shared artifact lives in its owner's region dir. A snapshot taken
+// while the owner was still open carries no `file_refs[owner]`, so a later pass on
+// the dropped owner must protect the artifact from its cross-region references.
 // Sequence 3: an uncommitted artifact that GC sweeps can still be admitted under
 // the same FileId; admission validates metadata (`handle_manifest.rs:1200-1212`),
 // never object existence.
@@ -1823,22 +1829,26 @@ async fn test_gc_closure_seq2_shared_artifact_after_source_region_drop() {
     .unwrap();
     let report = worker.run().await.unwrap();
 
-    // (d) the shared artifact's fate and whether dst can still read it.
-    let mut deleted = 0;
+    // (d) the dropped owner keeps every object dst still imports.
     for path in &inventory {
-        if !store.exists(path).await.unwrap() {
-            deleted += 1;
-        }
+        assert!(
+            store.exists(path).await.unwrap(),
+            "{path} survives the dropped owner's pass: {report:?}"
+        );
     }
-    println!("seq2(d) swept {deleted}/{} objects", inventory.len());
-    let read: Result<(), String> = match engine.scan_to_stream(dst, ScanRequest::default()).await {
+    assert!(
+        !report.need_retry_regions.contains(&src),
+        "the pass verified dst's manifest, so it settled the region: {report:?}"
+    );
+    let read: Result<usize, String> = match engine.scan_to_stream(dst, ScanRequest::default()).await
+    {
         Ok(stream) => RecordBatches::try_collect(stream)
             .await
-            .map(|_| ())
+            .map(|batches| batches.iter().map(|batch| batch.num_rows()).sum())
             .map_err(|err| err.to_string()),
         Err(err) => Err(err.to_string()),
     };
-    println!("seq2(d) dst scan={read:?}");
+    assert_eq!(read.ok(), Some(1), "dst still reads the shared artifact");
     let open = match dst_region
         .version()
         .ssts
@@ -1857,19 +1867,57 @@ async fn test_gc_closure_seq2_shared_artifact_after_source_region_drop() {
         .map_err(|err| err.to_string()),
         None => Ok(()),
     };
-    println!("seq2(d) dst open={open:?}");
-    assert_eq!(
-        deleted,
-        inventory.len(),
-        "the dropped owner pass sweeps the shared artifact: {report:?}"
-    );
     assert!(
-        read.is_err(),
-        "dst still references the swept artifact, so its read must fail"
+        open.is_ok(),
+        "dst's shared artifact stays openable: {open:?}"
     );
+
+    // (e) once dst releases the shared artifact, the same round reclaims it.
+    engine
+        .handle_request(
+            dst,
+            RegionRequest::Drop(RegionDropRequest {
+                partial_drop: true,
+                fast_path: false,
+                force: false,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(engine.find_region(dst).is_none());
+    let released = engine
+        .get_snapshot_of_file_refs([src, dst], HashMap::new())
+        .await
+        .unwrap();
     assert!(
-        open.is_err(),
-        "opening dst's shared artifact after the sweep must fail: {open:?}"
+        released.cross_region_refs.is_empty(),
+        "no region imports files from src anymore: {released:?}"
+    );
+    let worker = LocalGcWorker::try_new(
+        src_region.access_layer.clone(),
+        Some(engine.cache_manager()),
+        BTreeMap::from([(src, None)]),
+        engine.mito_config().gc.clone(),
+        released,
+        &engine.gc_limiter(),
+        true,
+        engine.region_hook(),
+    )
+    .await
+    .unwrap();
+    let report = worker.run().await.unwrap();
+    for path in &inventory {
+        assert!(
+            !store.exists(path).await.unwrap(),
+            "{path} is reclaimed once dst releases it: {report:?}"
+        );
+    }
+    assert!(
+        report
+            .deleted_files
+            .get(&src)
+            .is_some_and(|files| files.contains(&shared.file_id)),
+        "the released artifact is reported as reclaimed: {report:?}"
     );
 }
 
