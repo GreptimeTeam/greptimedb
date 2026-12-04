@@ -1453,6 +1453,28 @@ impl PromPlanner {
         let Some((mut prepared, logical_ids_differ, statement_kind)) = preparation? else {
             return Ok(None);
         };
+        // Selectors keep their original identity and labels for native compilation.
+        if selectors.len() == 2
+            && matches!(prepared[0].0, LogicalPlan::TableScan(_))
+            && matches!(prepared[1].0, LogicalPlan::TableScan(_))
+            && let Some(matchers) = super::matching_filters::native_scan_matchers(
+                effective_expr,
+                &prepared[0].4,
+                &prepared[1].4,
+                |label| {
+                    prepared
+                        .iter()
+                        .all(|(scan, ..)| Self::scan_label_is_string(scan.schema(), label))
+                },
+            )
+        {
+            for ((scan, ..), matchers) in prepared.iter_mut().zip(matchers) {
+                let mut filters = Self::matchers_to_expr(Matchers::new(matchers), scan.schema())?;
+                if let LogicalPlan::TableScan(table_scan) = scan {
+                    table_scan.filters.append(&mut filters);
+                }
+            }
+        }
         // `absent_over_time` keeps `__name__`, which a bare scan takes from the binding's metric. A
         // nameless input that is neither sourced nor empty has no name to bind.
         if reads_presence(prom_expr)

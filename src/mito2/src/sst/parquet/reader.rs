@@ -2564,7 +2564,6 @@ mod tests {
     use api::v1::OpType;
     use common_error::ext::WhateverResult;
     use common_function::scalars::json::json_get::JsonGetWithType;
-    use common_function::scalars::udf::create_udf;
     use common_recordbatch::ext::RecordBatchExt;
     use common_recordbatch::filter::batch_filter;
     use datafusion::arrow::datatypes::DataType;
@@ -3760,7 +3759,7 @@ mod tests {
     #[test]
     fn test_skip_prefilter_for_json_get() -> WhateverResult<()> {
         fn json_get_expr(base: Expr, path: &str) -> Expr {
-            let json_get = Arc::new(create_udf(Arc::new(JsonGetWithType::default())));
+            let json_get = JsonGetWithType::udf();
             Expr::ScalarFunction(ScalarFunction::new_udf(json_get, vec![base, lit(path)]))
         }
 

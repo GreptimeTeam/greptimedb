@@ -632,7 +632,10 @@ impl SamplesFormatReader for SamplesReader {
                     // `KeyRef` is the cache key; its fields are readable, so the map needs no
                     // ordering or hashing of the reference type itself.
                     let mut group_keys = HashMap::<(u64, u32), Arc<ExactSeriesKey>>::new();
-                    let mut frames = GroupKeyReader::default();
+                    let mut frames = GroupKeyReader {
+                        selection: request.keys.as_deref(),
+                        ..Default::default()
+                    };
                     loop {
                         let page = if let Some(page) = active.take() { page } else {
                             let Some(child) = children.next() else { break; };
@@ -738,9 +741,8 @@ impl SamplesFormatReader for SamplesReader {
                             // reservation is then the only charge alive with the batch.
                             scratch.release();
                             if let Some((batch, _reservation)) = batch {
-                                // The key is copied only now: `read_block` has just reserved the
-                                // bytes the batch retains, so the clone is paid for before it
-                                // happens instead of being allocated first and charged after.
+                                // `read_block` reserves the key bytes the batch can retain
+                                // after the group or selection is released.
                                 let key = group_keys
                                     .get(&key_id)
                                     .ok_or_else(|| invalid("missing sample key"))?
@@ -841,12 +843,13 @@ pub(crate) fn reserve_scan(reservation: Option<&MemoryReservation>, bytes: usize
 }
 
 #[derive(Default)]
-struct GroupKeyReader {
+struct GroupKeyReader<'a> {
+    selection: Option<&'a BTreeSet<ExactSeriesKey>>,
     offsets: Vec<u64>,
     cached: Option<(usize, bytes::Bytes)>,
 }
 
-impl GroupKeyReader {
+impl GroupKeyReader<'_> {
     async fn load_directory(
         &mut self,
         reader: &PartArea,
@@ -955,9 +958,7 @@ impl GroupKeyReader {
             }
             if matching.is_none() {
                 if !spans_frames {
-                    return ExactSeriesKey::from_prevalidated_sparse_key(slice)
-                        .map(Arc::new)
-                        .ok_or_else(|| invalid("truncated sample key prefix"));
+                    return self.reuse_or_decode_key(slice).map(Arc::new);
                 }
                 if consumed == 0 {
                     assembled.reserve_exact(assembly_bytes);
@@ -970,12 +971,20 @@ impl GroupKeyReader {
         if let Some(prior) = matching {
             return Ok(Arc::clone(prior));
         }
-        let key = ExactSeriesKey::from_prevalidated_sparse_key(&assembled)
-            .ok_or_else(|| invalid("truncated sample key prefix"))?;
+        let key = self.reuse_or_decode_key(&assembled)?;
         if let Some(pool) = pool {
             pool.shrink(length);
         }
         Ok(Arc::new(key))
+    }
+
+    fn reuse_or_decode_key(&self, bytes: &[u8]) -> Result<ExactSeriesKey> {
+        // The complete stored key determines whether it shares discovery's identity.
+        if let Some(key) = self.selection.and_then(|keys| keys.get(bytes)) {
+            return Ok(key.clone());
+        }
+        ExactSeriesKey::from_prevalidated_sparse_key(bytes)
+            .ok_or_else(|| invalid("truncated sample key prefix"))
     }
 }
 
@@ -1220,7 +1229,7 @@ async fn read_block(
     // The map keeps its allocation; the previous block's slices were already released.
     scratch.buffers.clear();
     for column in &columns {
-        if let Some(bytes) = prefetched.buffers.get(&column.payload.offset) {
+        if let Some(bytes) = prefetched.get(column.payload.offset) {
             scratch.buffers.insert(column.payload.offset, bytes.clone());
         }
     }
@@ -1666,7 +1675,7 @@ fn merge_read_ranges_into(ranges: &[std::ops::Range<u64>], merged: &mut Vec<std:
 /// block's slices are copied out first. The block's own reservation already covers them.
 fn release_read_ahead(prefetched: &mut PrefetchedBlocks, buffers: &mut HashMap<u64, bytes::Bytes>) {
     for (offset, bytes) in buffers.iter_mut() {
-        if prefetched.buffers.contains_key(offset) {
+        if prefetched.get(*offset).is_some() {
             *bytes = bytes::Bytes::copy_from_slice(bytes);
         }
     }
@@ -1681,8 +1690,28 @@ fn release_read_ahead(prefetched: &mut PrefetchedBlocks, buffers: &mut HashMap<u
 #[derive(Default)]
 struct PrefetchedBlocks {
     end: usize,
-    buffers: HashMap<u64, bytes::Bytes>,
+    buffers: Vec<(u64, bytes::Bytes)>,
+    next: usize,
     _reservation: Option<MemoryReservation>,
+}
+
+impl PrefetchedBlocks {
+    fn get(&mut self, offset: u64) -> Option<&bytes::Bytes> {
+        let next = self.next;
+        let index = if self
+            .buffers
+            .get(next)
+            .is_some_and(|entry| entry.0 == offset)
+        {
+            next
+        } else {
+            self.buffers
+                .binary_search_by_key(&offset, |entry| entry.0)
+                .ok()?
+        };
+        self.next = index + 1;
+        Some(&self.buffers[index].1)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1770,18 +1799,26 @@ async fn prefetch_blocks(
             ..Default::default()
         });
     }
-    let mut buffers = HashMap::new();
-    fetch_columns(
-        reader,
-        &columns,
-        &mut buffers,
-        reservation.as_ref(),
-        metrics,
-    )
-    .await?;
+    // The leaf validates nonempty payloads in offset order across its blocks.
+    // Selecting projected columns retains that order.
+    let ranges = columns
+        .into_iter()
+        .map(|column| Ok(column.payload.offset..column.payload.end()?))
+        .collect::<Result<Vec<_>>>()?;
+    let fetched = if ranges.is_empty() {
+        Vec::new()
+    } else {
+        fetch_ranges(reader, &ranges, reservation.as_ref(), metrics).await?
+    };
+    let buffers = ranges
+        .into_iter()
+        .map(|range| range.start)
+        .zip(fetched)
+        .collect();
     Ok(PrefetchedBlocks {
         end,
         buffers,
+        next: 0,
         _reservation: reservation,
     })
 }

@@ -71,8 +71,8 @@ pub(crate) struct SamplesReadRequest {
     pub(crate) page_batches: bool,
     /// Exact selection. A block whose key is absent here is never read, even when its
     /// coarse `(table_id, tsid)` is present. The reader derives its coarse pruning set
-    /// from these keys.
-    pub(crate) keys: Option<BTreeSet<ExactSeriesKey>>,
+    /// from these keys, so the selection cannot disagree with itself.
+    pub(crate) keys: Option<Arc<BTreeSet<ExactSeriesKey>>>,
     pub(crate) start: Option<i64>,
     pub(crate) end: Option<i64>,
 }
