@@ -184,11 +184,15 @@ mod tests {
     use std::collections::HashSet;
     use std::sync::Arc;
 
-    use common_meta::ddl::test_util::datanode_handler::RetryErrorDatanodeHandler;
+    use api::v1::region::region_request::Body;
+    use common_meta::ddl::test_util::datanode_handler::{
+        DatanodeWatcher, RetryErrorDatanodeHandler,
+    };
     use common_meta::peer::Peer;
     use common_meta::rpc::router::{Region, RegionRoute};
     use common_meta::test_util::MockDatanodeManager;
     use store_api::storage::{RegionId, TableId};
+    use tokio::sync::mpsc;
 
     use crate::error::Error;
     use crate::procedure::repartition::State;
@@ -247,6 +251,43 @@ mod tests {
         );
         assert_eq!(new_region_routes.len(), 1);
         assert_eq!(new_region_routes[0].region.id, RegionId::new(table_id, 2));
+    }
+
+    #[tokio::test]
+    async fn test_next_drops_retired_regions_with_partial_drop() {
+        let env = TestingEnv::new();
+        let table_id = 1024;
+        env.create_physical_table_metadata(table_id, test_region_routes(table_id))
+            .await;
+
+        let (tx, mut rx) = mpsc::channel(8);
+        let node_manager = Arc::new(MockDatanodeManager::new(DatanodeWatcher::new(tx)));
+        let mut ctx = new_parent_context(&env, node_manager, table_id);
+        ctx.persistent_ctx.plans = vec![RepartitionPlanEntry {
+            group_id: uuid::Uuid::new_v4(),
+            source_regions: vec![],
+            target_regions: vec![],
+            allocated_region_ids: vec![],
+            pending_deallocate_region_ids: vec![RegionId::new(table_id, 1)],
+            transition_map: vec![],
+            original_target_routes: vec![],
+        }];
+
+        DeallocateRegion
+            .next(&mut ctx, &TestingEnv::procedure_context())
+            .await
+            .unwrap();
+
+        // The datanode drops a retired region that its lease left a follower only for a
+        // partial drop.
+        let (peer, request) = rx.try_recv().unwrap();
+        assert_eq!(peer.id, 1);
+        let Some(Body::Drop(drop)) = request.body else {
+            panic!("expected a drop request, got {:?}", request.body);
+        };
+        assert_eq!(drop.region_id, RegionId::new(table_id, 1).as_u64());
+        assert!(drop.partial_drop);
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]

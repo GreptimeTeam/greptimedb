@@ -1446,6 +1446,64 @@ async fn test_failed_drop_keeps_staging_session() {
     assert!(engine.get_region(region_id).is_none());
 }
 
+#[tokio::test]
+async fn test_drop_retired_follower_region() {
+    let fail = Arc::new(AtomicBool::new(false));
+    let writer_flag = fail.clone();
+    let mock_layer = MockLayerBuilder::default()
+        .writer_factory(Arc::new(move |path, _args, inner| {
+            Box::new(SuffixFailWriter {
+                path: path.to_string(),
+                suffix: DROPPING_MARKER_FILE,
+                inner,
+                fail: writer_flag.clone(),
+            })
+        }))
+        .build()
+        .unwrap();
+    let mut env = TestEnv::new().await.with_mock_layer(mock_layer);
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1024, 3);
+    create_staging_region(&engine, region_id).await;
+    // A retired repartition source whose lease expired: the StagingLeader leases it keeps
+    // receiving leave it a follower.
+    engine
+        .set_region_role(region_id, RegionRole::Follower)
+        .unwrap();
+    engine
+        .set_region_role(region_id, RegionRole::StagingLeader)
+        .unwrap();
+    let region = engine.get_region(region_id).unwrap();
+    assert_eq!(RegionRoleState::Follower, region.state());
+    let drop = |partial_drop| {
+        RegionRequest::Drop(RegionDropRequest {
+            fast_path: false,
+            force: false,
+            partial_drop,
+        })
+    };
+
+    let err = engine
+        .handle_request(region_id, drop(false))
+        .await
+        .unwrap_err();
+    assert_matches!(
+        err.into_inner().as_any().downcast_ref::<Error>().unwrap(),
+        Error::RegionState { .. }
+    );
+
+    fail.store(true, Ordering::Relaxed);
+    engine
+        .handle_request(region_id, drop(true))
+        .await
+        .unwrap_err();
+    assert_eq!(RegionRoleState::Follower, region.state());
+
+    fail.store(false, Ordering::Relaxed);
+    engine.handle_request(region_id, drop(true)).await.unwrap();
+    assert!(engine.get_region(region_id).is_none());
+}
+
 struct MockDeleter {
     inner: Deleter,
 }

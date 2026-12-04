@@ -683,6 +683,10 @@ pub struct RegionDropRequest {
 
     /// If true, indicates that only a portion of the region is being dropped, and files may still be referenced by other regions.
     /// This is used to prevent deletion of files that are still in use by other regions.
+    ///
+    /// Repartition sets it when it deallocates a source region it retired. Such a region has
+    /// handed its data to other regions and rejected writes since it entered staging, so it is
+    /// dropped even if it is a follower, e.g. after its lease expired.
     pub partial_drop: bool,
 }
 
