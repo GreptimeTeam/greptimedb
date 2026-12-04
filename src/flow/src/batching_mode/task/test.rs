@@ -39,7 +39,7 @@ use pretty_assertions::assert_eq;
 use prost::Message;
 use query::options::{
     FLOW_INCREMENTAL_AFTER_SEQS, FLOW_INCREMENTAL_MODE, FLOW_INCREMENTAL_MODE_MEMTABLE_ONLY,
-    FLOW_SCHEDULED_TIME_MILLIS, FLOW_SINK_TABLE_ID, QueryOptions,
+    FLOW_READ_ROW_SEQUENCE, FLOW_SCHEDULED_TIME_MILLIS, FLOW_SINK_TABLE_ID, QueryOptions,
 };
 use session::context::QueryContext;
 use snafu::ResultExt;
@@ -3003,6 +3003,126 @@ async fn test_sequence_range_producer_keeps_memtable_only_for_non_mito_source() 
     .await;
     configure_source_capability(&parts.query_engine, "file", true).await;
     let task = parts.task;
+    task.state
+        .write()
+        .unwrap()
+        .advance_checkpoints(HashMap::from([(1024_u64, 10_u64)]));
+
+    let extensions = task.build_flow_query_extensions(true, true).await.unwrap();
+
+    assert_eq!(
+        extensions,
+        vec![
+            ("flow.return_region_seq", "true".to_string()),
+            (FLOW_SINK_TABLE_ID, "1".to_string()),
+            (
+                FLOW_INCREMENTAL_MODE,
+                FLOW_INCREMENTAL_MODE_MEMTABLE_ONLY.to_string(),
+            ),
+            (
+                FLOW_INCREMENTAL_AFTER_SEQS,
+                serde_json::json!({"1024": 10}).to_string(),
+            ),
+        ]
+    );
+}
+
+/// States fixed piece watermarks for the next delta.
+struct PieceWatermarkExecution {
+    watermarks: Vec<PieceWatermark>,
+}
+
+#[async_trait::async_trait]
+impl crate::BatchingExecution for PieceWatermarkExecution {
+    async fn execute_once(
+        self: Arc<Self>,
+        _guard: BatchingExecutionGuard,
+        _task: &BatchingTask,
+        _engine: &QueryEngineRef,
+        _frontend: &Arc<FrontendClient>,
+        _max_window_cnt: Option<usize>,
+    ) -> ExecuteOnceOutcome {
+        ExecuteOnceOutcome {
+            new_query: None,
+            result: Ok(None),
+        }
+    }
+
+    fn piece_watermarks(&self, _task: &BatchingTask) -> Option<Vec<PieceWatermark>> {
+        Some(self.watermarks.clone())
+    }
+}
+
+fn piece(holder: u64, creator: u64, partition_expr: Option<&str>, seq_h: u64) -> PieceWatermark {
+    PieceWatermark {
+        scanned_region: holder,
+        creator,
+        partition_expr: partition_expr.map(str::to_string),
+        seq_h,
+    }
+}
+
+#[tokio::test]
+async fn test_sequence_range_producer_emits_the_pieces_the_execution_states() {
+    let parts = new_test_task_engine_and_plan_with_query_and_opts_and_required(
+        "SELECT number, ts FROM numbers_with_ts",
+        "numbers_with_ts",
+        incremental_batch_opts(),
+        true,
+    )
+    .await;
+    configure_source_capability(&parts.query_engine, "mito", true).await;
+    let low = "k0 >= 0 AND k0 < 50";
+    let task = parts
+        .task
+        .with_execution(Some(Arc::new(PieceWatermarkExecution {
+            watermarks: vec![
+                piece(1024, 1024, None, 10),
+                // One piece of creator 512 stated by two holders: the rows above the least advanced
+                // cursor are the ones neither holder proved consumed.
+                piece(1024, 512, Some(low), 7),
+                piece(2048, 512, Some(low), 9),
+            ],
+        })));
+    task.state
+        .write()
+        .unwrap()
+        .advance_checkpoints(HashMap::from([(1024_u64, 10_u64), (2048_u64, 20_u64)]));
+
+    let extensions = task.build_flow_query_extensions(true, true).await.unwrap();
+
+    assert_eq!(
+        extensions,
+        vec![
+            ("flow.return_region_seq", "true".to_string()),
+            (FLOW_SINK_TABLE_ID, "1".to_string()),
+            (FLOW_INCREMENTAL_MODE, "sequence_range".to_string()),
+            (FLOW_READ_ROW_SEQUENCE, "true".to_string()),
+            (
+                FLOW_INCREMENTAL_AFTER_SEQS,
+                format!(
+                    r#"{{"512":{{"version":2,"shards":[{{"expr":{},"seq":7}}]}},"1024":{{"version":2,"shards":[{{"expr":null,"seq":10}}]}},"2048":{{"version":2,"shards":[{{"expr":null,"seq":20}}]}}}}"#,
+                    serde_json::to_string(low).unwrap()
+                ),
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn test_memtable_only_producer_keeps_region_cursors_despite_piece_watermarks() {
+    let parts = new_test_task_engine_and_plan_with_query_and_opts(
+        "SELECT number, ts FROM numbers_with_ts",
+        "numbers_with_ts",
+        incremental_batch_opts(),
+    )
+    .await;
+    configure_source_capability(&parts.query_engine, "file", true).await;
+    let task = parts
+        .task
+        .with_execution(Some(Arc::new(PieceWatermarkExecution {
+            watermarks: vec![piece(1024, 1024, None, 10)],
+        })));
     task.state
         .write()
         .unwrap()

@@ -579,6 +579,55 @@ fn parse_incremental_after_seqs(value: &str) -> Result<ParsedCursors> {
     })
 }
 
+/// Writes cursor pieces in the expression-keyed [`FLOW_INCREMENTAL_AFTER_SEQS`] form that
+/// [`parse_incremental_after_seqs`] reads back: one versioned object per region, one piece per
+/// partition expression of that region.
+///
+/// The pieces are written as stated: a piece with an upper bound states `until`, and a piece
+/// without one leaves the key out, which reads back as no bound.
+pub fn incremental_after_shards_payload(
+    pieces: &BTreeMap<u64, Vec<CursorShard>>,
+) -> Result<String> {
+    #[derive(Serialize)]
+    struct Payload<'a> {
+        version: u64,
+        shards: Vec<Shard<'a>>,
+    }
+
+    #[derive(Serialize)]
+    struct Shard<'a> {
+        expr: Option<&'a str>,
+        seq: SequenceNumber,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        until: Option<SequenceNumber>,
+    }
+
+    let payload = pieces
+        .iter()
+        .map(|(region_id, shards)| {
+            let payload = Payload {
+                version: CURSOR_SHARD_VERSION,
+                shards: shards
+                    .iter()
+                    .map(|shard| Shard {
+                        expr: shard.partition_expr.as_deref(),
+                        seq: shard.seq,
+                        until: shard.until,
+                    })
+                    .collect(),
+            };
+            (*region_id, payload)
+        })
+        .collect::<BTreeMap<_, _>>();
+
+    serde_json::to_string(&payload).map_err(|e| {
+        invalid_query_context_extension(format!(
+            "Cannot serialize piece cursors of {}: {}",
+            FLOW_INCREMENTAL_AFTER_SEQS, e
+        ))
+    })
+}
+
 /// `flow.incremental_after_seqs` as the entries it states.
 ///
 /// A repeated region id has to be refused: a map keeps one of the two cursors without a word,
@@ -1298,6 +1347,48 @@ mod flow_extension_tests {
                 "{case}: {value}"
             );
         }
+    }
+
+    /// What a producer states piece by piece reads back as the same pieces: one versioned object
+    /// per region, one piece per expression of it, and a bound only where one was stated.
+    #[test]
+    fn test_incremental_after_shards_payload_round_trips() {
+        let low = slice_expr(0, 50);
+        let high = slice_expr(50, 100);
+        let pieces = BTreeMap::from([
+            (
+                7,
+                vec![
+                    CursorShard::new(Some(low), 10).with_until(20),
+                    CursorShard::new(Some(high), 30),
+                ],
+            ),
+            (8, vec![CursorShard::whole_domain(4)]),
+        ]);
+
+        let payload = incremental_after_shards_payload(&pieces).unwrap();
+
+        assert_eq!(
+            parse_after_seqs(&payload).unwrap().creator_cursor_shards(),
+            Some(Arc::new(pieces)),
+            "{payload}"
+        );
+    }
+
+    /// The writer states the version a reader of this build knows and an explicit `null` for a
+    /// whole domain, which is a different statement from stating no expression at all.
+    #[test]
+    fn test_incremental_after_shards_payload_states_version_and_whole_domain() {
+        let payload = incremental_after_shards_payload(&BTreeMap::from([(
+            7,
+            vec![CursorShard::whole_domain(4)],
+        )]))
+        .unwrap();
+
+        assert_eq!(
+            payload,
+            r#"{"7":{"version":2,"shards":[{"expr":null,"seq":4}]}}"#
+        );
     }
 
     /// A bound below its own cursor owes no row at all, so the payload is a mistake rather than
