@@ -58,7 +58,6 @@ impl RecordBatch {
         // corresponding to view arrays. What we can do is to only cast them.
         // As to "temporary": we are planing to use Arrow's RecordBatch directly in the read path.
         // the casting here will be removed in the end.
-        // TODO(LFC): Remove the casting here once `Batch` is no longer used.
         let arrow_arrays = Self::cast_view_arrays(schema.arrow_schema(), arrow_arrays)?;
 
         let df_record_batch = DfRecordBatch::try_new(schema.arrow_schema().clone(), arrow_arrays)
@@ -83,7 +82,6 @@ impl RecordBatch {
         // corresponding to view arrays. What we can do is to only cast them.
         // As to "temporary": we are planing to use Arrow's RecordBatch directly in the read path.
         // the casting here will be removed in the end.
-        // TODO(LFC): Remove the casting here once `Batch` is no longer used.
         let arrow_arrays = Self::cast_view_arrays(&arrow_schema, arrow_arrays)?;
 
         let df_record_batch = DfRecordBatch::try_new(arrow_schema, arrow_arrays)
