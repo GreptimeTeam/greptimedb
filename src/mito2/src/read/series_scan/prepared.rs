@@ -875,7 +875,7 @@ impl ColumnarPreparedSource {
                                 let bytes = block.time.inner().capacity()
                                     .saturating_add(block.values.inner().capacity());
                                 reservation.try_grow(bytes).context(crate::error::ScanMemoryExhaustedSnafu)?;
-                                yield RawInput::ScalarPut { key: candidates[ordinal].key.clone(), time: block.time, values: block.values, sequence: block.sequence };
+                                yield RawInput::ScalarPut { key: candidates[ordinal].key.buffer(), time: block.time, values: block.values, sequence: block.sequence };
                                 reservation.shrink(bytes);
                                 continue;
                             }
@@ -899,7 +899,7 @@ impl ColumnarPreparedSource {
                                     if batch.num_rows() == 0 { continue; }
                                     let bytes = batch.get_array_memory_size();
                                     reservation.try_grow(bytes).context(crate::error::ScanMemoryExhaustedSnafu)?;
-                                    yield RawInput::Dense { batch, key: candidates[ordinal].key.clone(), columns };
+                                    yield RawInput::Dense { batch, key: candidates[ordinal].key.buffer(), columns };
                                     reservation.shrink(bytes);
                                     continue;
                                 }
