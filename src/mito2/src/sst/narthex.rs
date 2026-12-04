@@ -236,9 +236,6 @@ pub(crate) async fn write_samples(
             };
             writer.write(&batch).await?;
         }
-        SERIES_INDEX_BUILD_ELAPSED
-            .with_label_values(&[operation, "merge_and_write"])
-            .observe(merge_and_write.elapsed().as_secs_f64());
         Ok(())
     }
     .await;
