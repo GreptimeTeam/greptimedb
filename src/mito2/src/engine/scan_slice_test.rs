@@ -552,10 +552,12 @@ async fn test_piece_scan_reports_an_adopted_file_in_its_creators_clock() {
     );
 }
 
-/// A file a split moved is held in the domain its holder is kept in now, so every entry of the
-/// report names that holder expression — not the one the file was written under before the move.
+/// A report mirrors the request, not the file it read: the creator was asked for its whole domain,
+/// so the delivered rows are reported under that piece — neither the domain its file was written
+/// in nor the holder's. The holder's own rows state the holder's own domain, which no piece of
+/// this request names.
 #[tokio::test]
-async fn test_piece_scan_reports_the_holder_domain_not_the_files() {
+async fn test_piece_scan_reports_a_foreign_file_under_the_requested_piece() {
     let mut env = TestEnv::with_prefix("test_piece_scan_holder_domain").await;
     let engine = env.create_engine(MitoConfig::default()).await;
     let region = RegionId::new(1, 1);
@@ -597,25 +599,92 @@ async fn test_piece_scan_reports_the_holder_domain_not_the_files() {
     )
     .await;
 
-    let holder_domain = holder_domain.as_json_str().unwrap();
     assert_eq!(
         vec![
             PieceWatermark {
                 scanned_region: region.as_u64(),
                 creator: creator.as_u64(),
-                partition_expr: Some(holder_domain.clone()),
+                partition_expr: None,
                 seq_h: 9,
             },
             PieceWatermark {
                 scanned_region: region.as_u64(),
                 creator: region.as_u64(),
-                partition_expr: Some(holder_domain),
+                partition_expr: Some(holder_domain.as_json_str().unwrap()),
                 seq_h: 2,
             },
         ],
         report,
-        "an adopted file reports its creator's numbers under the holder's domain, not the domain \
-         its creator wrote it in"
+        "a foreign file reports its creator's numbers under the piece the request named, not under \
+         the domain its creator wrote it in, and not under the holder's"
+    );
+}
+
+/// One creator region can be asked for several pieces of its domain at once. Each is read and
+/// reported separately: the rows of `[0, 5)` above its own cursor 3 report the greatest of them,
+/// and the row of `[5, 9)` above its cursor 0 reports its own — one entry per requested piece,
+/// never one entry for the file as a whole.
+#[tokio::test]
+async fn test_piece_scan_reports_each_requested_piece_of_one_creator() {
+    let mut env = TestEnv::with_prefix("test_piece_scan_requested_pieces").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region = RegionId::new(1, 1);
+    let creator = RegionId::new(1, 0);
+    let holder_domain = piece("0", "9");
+
+    // Five rows of the piece `[0, 5)` numbered 1..=5 and the row of the piece `[5, 9)` numbered 6,
+    // left where their creator wrote them.
+    let schema = create_region_in_domain(&engine, creator, &holder_domain).await;
+    put_two_pieces(&engine, creator, &schema).await;
+    test_util::flush_region(&engine, creator, None).await;
+
+    create_region_in_domain(&engine, region, &holder_domain).await;
+    adopt_file(&engine, region, only_file(&engine, creator));
+
+    let left = piece_identity("0", "5");
+    let right = piece_identity("5", "9");
+    let round = piece_scan(
+        creator,
+        vec![
+            CursorShard::new(Some(left.clone()), 3),
+            CursorShard::new(Some(right.clone()), 0),
+        ],
+        0,
+        20,
+    );
+    let rows = scan_row_sequences(&engine, region, round.clone()).await;
+    assert_eq!(
+        vec![(3000, 4), (4000, 5), (5000, 6)],
+        rows,
+        "each requested piece delivers the rows above its own cursor: 4 and 5 of `[0, 5)`, and 6 \
+         of `[5, 9)`"
+    );
+
+    let report = scan_piece_watermarks(&engine, region, round).await;
+    assert_eq!(
+        vec![
+            PieceWatermark {
+                scanned_region: region.as_u64(),
+                creator: creator.as_u64(),
+                partition_expr: Some(left),
+                seq_h: 5,
+            },
+            PieceWatermark {
+                scanned_region: region.as_u64(),
+                creator: creator.as_u64(),
+                partition_expr: Some(right),
+                seq_h: 6,
+            },
+            PieceWatermark {
+                scanned_region: region.as_u64(),
+                creator: region.as_u64(),
+                partition_expr: Some(holder_domain.as_json_str().unwrap()),
+                seq_h: 20,
+            },
+        ],
+        report,
+        "each requested piece reports the greatest row it delivered, and the holder that delivered \
+         nothing of its own states the terminal its own domain closed at"
     );
 }
 
@@ -735,8 +804,9 @@ async fn test_split_round_advances_by_the_reported_watermarks() {
             },
         ],
         report,
-        "the report states the greatest row the creator's piece delivered, in the creator's clock \
-         under the holder's domain, and the terminal of the holder's own empty domain"
+        "the report states the greatest row the piece the round requested delivered, in the \
+         creator's clock and under that piece's expression, and the terminal of the holder's own \
+         empty domain"
     );
 
     // Round 2 starts from what round 1 reported, so the creator's file owes nothing.

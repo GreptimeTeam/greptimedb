@@ -715,8 +715,8 @@ pub struct RecordBatchMetrics {
 /// `scanned_region` is the holder that ran the scan; `creator` is the region that
 /// allocated the delivered rows' sequences; `seq_h` is the greatest sequence **delivered**
 /// in the creator's own clock (0 when the piece delivered nothing but was named);
-/// `partition_expr` is the holder's own partition expression — the domain the rows were held
-/// in at scan time, `None` for the holder's whole domain.
+/// `partition_expr` is the piece the read delivered under — the expression of the cursor
+/// shard the scan was asked for, `None` for a whole domain.
 ///
 /// A holder that delivered no own row states its own whole domain with the terminal sequence
 /// it closed at, which is what a round that saw nothing new advances to. That entry is the
@@ -753,7 +753,7 @@ struct PieceWatermarkState {
     /// of its own.
     whole_domain: Option<(u64, Option<String>)>,
     /// The greatest delivered sequence of each piece, keyed by the region that allocated it and
-    /// the holder-side expression the delivered rows were held in.
+    /// the expression of the piece the scan was asked for.
     pieces: BTreeMap<(u64, Option<String>), u64>,
 }
 
@@ -780,8 +780,8 @@ impl PieceWatermarkAccumulator {
         self.lock().whole_domain.as_ref().map(|(seq_h, _)| *seq_h)
     }
 
-    /// Records that a reader of `creator`'s rows delivered a batch numbered up to `seq`, held in
-    /// the holder-side expression `partition_expr`.
+    /// Records that a reader of `creator`'s rows delivered a batch numbered up to `seq` for the
+    /// piece `partition_expr` names.
     pub fn record(&self, creator: u64, partition_expr: Option<&str>, seq: u64) {
         let mut state = self.lock();
         let delivered = state

@@ -22,6 +22,7 @@ pub use aggr::overlap as metadata_aggr_overlap;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::num::NonZeroU64;
+use std::ops::BitAnd;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -42,7 +43,8 @@ use datafusion_common::{Column, ScalarValue, ToDFSchema};
 use datafusion_expr::Expr;
 use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::utils::expr_to_columns;
-use datatypes::arrow::array::{ArrayRef, BooleanArray, UInt64Array};
+use datatypes::arrow::array::{Array as _, ArrayRef, BooleanArray, UInt64Array};
+use datatypes::arrow::buffer::BooleanBuffer;
 use datatypes::extension::json::is_json2_extension_type;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::types::json_type::JsonNativeType;
@@ -69,8 +71,8 @@ use crate::access_layer::AccessLayerRef;
 use crate::cache::CacheStrategy;
 use crate::config::DEFAULT_MAX_CONCURRENT_SCAN_FILES;
 use crate::error::{
-    EvalPartitionFilterSnafu, InvalidPartitionExprSnafu, InvalidRequestSnafu,
-    RegionSequenceDomainBrokenSnafu, Result, SequenceRangeUnsupportedSnafu,
+    ComputeArrowSnafu, EvalPartitionFilterSnafu, InvalidPartitionExprSnafu, InvalidRequestSnafu,
+    RegionSequenceDomainBrokenSnafu, Result, SequenceRangeUnsupportedSnafu, UnexpectedSnafu,
 };
 #[cfg(feature = "enterprise")]
 use crate::extension::{BoxedExtensionRange, BoxedExtensionRangeProvider};
@@ -78,6 +80,7 @@ use crate::memtable::{MemtableRange, RangesOptions};
 use crate::metrics::READ_SST_COUNT;
 use crate::read::compat::{self, FlatCompatBatch};
 use crate::read::flat_projection::FlatProjectionMapper;
+use crate::read::piece_cursor::PieceCursorBound;
 use crate::read::range::{FileRangeBuilder, MemRangeBuilder, RangeMeta, RowGroupIndex};
 use crate::read::range_cache::{ScanRequestFingerprint, implied_time_range_from_exprs};
 use crate::read::read_columns::ReadColumns;
@@ -2213,10 +2216,17 @@ impl ScanInput {
         self.piece_watermarks.register(metrics_set);
     }
 
-    /// Records that `batch`, read from `file`, was delivered: the sequences it carries belong to
-    /// the region that allocated the file's rows, and they were delivered under this region's own
-    /// partition expression — the domain the file is held in now, not the one it was written
-    /// under before a split moved it.
+    /// Records that `batch`, read from `file`, was delivered.
+    ///
+    /// The sequences it carries belong to the region that allocated the file's rows, and each row
+    /// is credited to the pieces the scan was **asked** to read of that region: the expression
+    /// that selects the row and the range its piece still owes. The report then mirrors the
+    /// request — one entry per piece the request named of a region whose file delivered rows,
+    /// carrying the greatest sequence that piece delivered, or the piece's own cursor when it
+    /// delivered nothing.
+    ///
+    /// A request that names no piece of a region reads it as one whole domain, which is what the
+    /// rows of that region are then reported as.
     pub(crate) fn record_delivered_piece(
         &self,
         file: &FileHandle,
@@ -2225,32 +2235,83 @@ impl ScanInput {
         if !self.read_row_sequence {
             return Ok(());
         }
-        let Some(seq) = delivered_sequence(batch) else {
+        let creator = file.meta_ref().region_id.as_u64();
+        let shards = self
+            .creator_slice_cursors
+            .as_ref()
+            .and_then(|cursors| cursors.get(&creator))
+            .filter(|shards| !shards.is_empty());
+        let Some(shards) = shards else {
+            let Some(seq) = delivered_sequence(batch) else {
+                return Ok(());
+            };
+            let partition_expr = self.holder_partition_identity()?;
+            self.piece_watermarks
+                .record(creator, partition_expr.as_deref(), seq);
             return Ok(());
         };
-        let partition_expr = self.holder_partition_identity()?;
-        self.piece_watermarks.record(
-            file.meta_ref().region_id.as_u64(),
-            partition_expr.as_deref(),
-            seq,
-        );
+
+        if shards.len() == 1 {
+            // One piece reads every row the file delivers, whichever region wrote it.
+            let Some(seq) = delivered_sequence(batch) else {
+                return Ok(());
+            };
+            self.piece_watermarks
+                .record(creator, shards[0].partition_expr.as_deref(), seq);
+            return Ok(());
+        }
+
+        self.record_delivered_shards(creator, shards, batch)
+    }
+
+    /// Reports the pieces of `creator` the request named, `batch` being the rows delivered from a
+    /// file of that region.
+    fn record_delivered_shards(
+        &self,
+        creator: u64,
+        shards: &[CursorShard],
+        batch: &RecordBatch,
+    ) -> Result<()> {
+        let Some(sequence_column) = delivered_sequences(batch) else {
+            return Ok(());
+        };
+        let selecting = piece_expression_masks(shards, batch)?;
+        let owed = shards
+            .iter()
+            .map(|shard| shard.rows_owed().filter(sequence_column))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .context(ComputeArrowSnafu)?;
+
+        let mut delivered: Vec<Option<u64>> = vec![None; shards.len()];
+        for row in 0..batch.num_rows() {
+            // A row no piece expression selects has no piece of its own: it was delivered by the
+            // range the candidate pieces agree on, so every piece that still owes it takes it.
+            let attributed = selecting
+                .iter()
+                .any(|mask| mask.as_ref().is_none_or(|mask| mask.value(row)));
+            for (index, mask) in selecting.iter().enumerate() {
+                let selects = mask.as_ref().is_none_or(|mask| mask.value(row));
+                let takes_the_row = (selects || !attributed) && owed[index].value(row);
+                if !takes_the_row {
+                    continue;
+                }
+                let seq = sequence_column.value(row);
+                delivered[index] = Some(delivered[index].map_or(seq, |current| current.max(seq)));
+            }
+        }
+
+        for (index, shard) in shards.iter().enumerate() {
+            let seq_h = delivered[index].unwrap_or(shard.seq);
+            self.piece_watermarks
+                .record(creator, shard.partition_expr.as_deref(), seq_h);
+        }
         Ok(())
     }
 
     /// This region's partition expression, in the identity form the report and the cursor shards
     /// name it: the domain the region is held in, `None` for a whole domain.
-    ///
-    /// An expression this build cannot write back is an error rather than an absent domain: a
-    /// delivered piece must never be reported as if the holder were not partitioned.
     fn holder_partition_identity(&self) -> Result<Option<String>> {
-        self.region_partition_expr
-            .as_ref()
-            .map(|expr| {
-                expr.as_json_str().context(InvalidPartitionExprSnafu {
-                    expr: expr.to_string(),
-                })
-            })
-            .transpose()
+        partition_identity(self.region_partition_expr.as_ref())
     }
 
     /// Whether `file` was created by another region, i.e. its rows carry a number this region
@@ -2401,19 +2462,89 @@ impl ScanInput {
     }
 }
 
-/// The greatest `__sequence` a flat batch carries, if it carries the column.
+/// `expr` in the identity form the report and the cursor shards name a piece by: `None` for a
+/// whole domain.
+///
+/// An expression this build cannot write back is an error rather than an absent domain: a
+/// delivered piece must never be reported as if its region were not partitioned.
+fn partition_identity(expr: Option<&PartitionExpr>) -> Result<Option<String>> {
+    expr.map(|expr| {
+        expr.as_json_str().context(InvalidPartitionExprSnafu {
+            expr: expr.to_string(),
+        })
+    })
+    .transpose()
+}
+
+/// The rows of `batch` each piece expression selects, in shard order: `None` for a piece that
+/// names no expression, which selects every row.
+fn piece_expression_masks(
+    shards: &[CursorShard],
+    batch: &RecordBatch,
+) -> Result<Vec<Option<BooleanBuffer>>> {
+    let mut masks = Vec::with_capacity(shards.len());
+    for shard in shards {
+        let Some(identity) = shard.partition_expr.as_deref() else {
+            masks.push(None);
+            continue;
+        };
+        let expr = PartitionExpr::from_json_str(identity).context(InvalidPartitionExprSnafu {
+            expr: identity.to_string(),
+        })?;
+        // An identity that names no expression reads back as the whole domain, the way the reader
+        // collapses such a piece.
+        let Some(expr) = expr else {
+            masks.push(None);
+            continue;
+        };
+        masks.push(Some(selected_rows(&expr, batch)?));
+    }
+    Ok(masks)
+}
+
+/// The rows of `batch` that `expr` selects, a null result counting as unselected the way the
+/// reader's own piece filter counts it.
+fn selected_rows(expr: &PartitionExpr, batch: &RecordBatch) -> Result<BooleanBuffer> {
+    let physical_expr =
+        expr.try_as_physical_expr(&batch.schema())
+            .context(InvalidPartitionExprSnafu {
+                expr: expr.to_string(),
+            })?;
+    let selected = physical_expr
+        .evaluate(batch)
+        .context(EvalPartitionFilterSnafu)?
+        .into_array(batch.num_rows())
+        .context(EvalPartitionFilterSnafu)?;
+    let selected = selected
+        .as_any()
+        .downcast_ref::<BooleanArray>()
+        .with_context(|| UnexpectedSnafu {
+            reason: format!("the piece expression {expr} does not select a boolean column"),
+        })?;
+    let mut mask = selected.values().clone();
+    if let Some(nulls) = selected.nulls() {
+        mask = mask.bitand(nulls.inner());
+    }
+    Ok(mask)
+}
+
+/// The `__sequence` column of a flat batch, one value per delivered row.
 ///
 /// The internal columns trail the flat format, so the sequence column is the second to last one.
-pub(crate) fn delivered_sequence(batch: &RecordBatch) -> Option<u64> {
+fn delivered_sequences(batch: &RecordBatch) -> Option<&UInt64Array> {
     let num_columns = batch.num_columns();
-    if num_columns < 2 {
+    if num_columns < 2 || batch.num_rows() == 0 {
         return None;
     }
-    let column = batch.column(sequence_column_index(num_columns));
-    column
+    batch
+        .column(sequence_column_index(num_columns))
         .as_any()
         .downcast_ref::<UInt64Array>()
-        .and_then(|sequences| sequences.values().iter().copied().max())
+}
+
+/// The greatest `__sequence` a flat batch carries, if it carries the column.
+pub(crate) fn delivered_sequence(batch: &RecordBatch) -> Option<u64> {
+    delivered_sequences(batch).and_then(|sequences| sequences.values().iter().copied().max())
 }
 
 #[cfg(feature = "enterprise")]
