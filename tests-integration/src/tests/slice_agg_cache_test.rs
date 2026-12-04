@@ -19,6 +19,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use common_time::Timezone;
 use frontend::instance::Instance;
 use servers::query_handler::sql::SqlQueryHandler;
 use session::context::QueryContext;
@@ -52,8 +53,20 @@ impl Rng {
 }
 
 async fn query(instance: &Arc<Instance>, sql: &str, cache: bool) -> String {
+    query_in(instance, sql, cache, None).await
+}
+
+async fn query_in(
+    instance: &Arc<Instance>,
+    sql: &str,
+    cache: bool,
+    timezone: Option<Timezone>,
+) -> String {
     let mut ctx = QueryContext::with_db_name(None);
     ctx.set_extension("query.experimental_slice_agg_cache", cache.to_string());
+    if let Some(timezone) = timezone {
+        ctx.set_timezone(timezone);
+    }
     let output = instance
         .do_query(sql, Arc::new(ctx))
         .await
@@ -323,6 +336,25 @@ async fn test_slice_agg_cache_matches_uncached_results() {
         );
         assert_eq!(expected, query(&instance, &other, true).await, "`{other}`");
     }
+
+    // `date_format` reads the session time zone when it runs, so a session in another
+    // time zone must not be served the states cached for this one.
+    let by_hour = format!(
+        "SELECT date_format(ts, '%H') AS h, count(*) FROM {TABLE} WHERE {range} \
+         GROUP BY h ORDER BY h"
+    );
+    query(&instance, &by_hour, true).await;
+    assert!(
+        slice_hits(&explain_cached(&instance, &by_hour).await).is_some_and(|h| h > 0),
+        "`{by_hour}`"
+    );
+    let shanghai = Timezone::from_tz_string("+08:00").unwrap();
+    let expected = query_in(&instance, &by_hour, false, Some(shanghai.clone())).await;
+    assert_ne!(query(&instance, &by_hour, false).await, expected);
+    assert_eq!(
+        expected,
+        query_in(&instance, &by_hour, true, Some(shanghai)).await
+    );
 
     for sql in [
         // A partial aggregation with a soft limit stops once it has enough groups, so
