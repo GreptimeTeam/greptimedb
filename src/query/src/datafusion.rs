@@ -212,6 +212,18 @@ impl DatafusionQueryEngine {
 
     /// Rewrites a join of two distributed inputs into a materialized broadcast join when the
     /// statistics of the query favor a broadcast build side.
+    ///
+    /// The rewritten join runs on the regions that own the probe side, each of them reading the
+    /// complete build side from the materialized data slot. That is only sound while every row
+    /// the join adds on its own, i.e. the unmatched rows of an outer join, comes from the probe
+    /// side: probe rows are the region-local ones, so each of them is null-extended by exactly
+    /// one region. An unmatched row of the build side would be appended by every probe region.
+    /// `INNER` joins add no such rows, and an outer join is only taken when its preserved side
+    /// is the probe side (see the orientation decision below).
+    ///
+    /// `FULL`, the semi/anti/mark variants and null-aware joins stay on the frontend: `FULL`
+    /// keeps the unmatched rows of both sides, the semi/anti/mark variants do not return both
+    /// sides, and the Substrait round trip of the payload drops the null-aware flag.
     async fn maybe_materialize_volatile_broadcast(
         &self,
         analyzed_plan: &LogicalPlan,
@@ -223,7 +235,7 @@ impl DatafusionQueryEngine {
             side_base_table_id,
         };
         use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRewriter};
-        use datafusion_expr::{Join, LogicalPlan as DfLogicalPlan};
+        use datafusion_expr::{Join, JoinType, LogicalPlan as DfLogicalPlan};
 
         // The query level fallback of a failed broadcast materialization replans with the switch
         // set, so its second plan is the frontend join instead of the same broadcast.
@@ -312,7 +324,16 @@ impl DatafusionQueryEngine {
             // Volatile expressions are safe here: the small side is materialized
             // once on the frontend, so every region sees the same values.
             if let DfLogicalPlan::Join(join) = plan
-                && join.join_type == datafusion_expr::JoinType::Inner
+                // The outer variants are the ones a partially replicated join can serve, see
+                // the orientation decision of the rewrite. `FULL` and the semi/anti/mark
+                // variants keep their frontend join.
+                && matches!(
+                    join.join_type,
+                    JoinType::Inner | JoinType::Left | JoinType::Right
+                )
+                // A null-aware join (ANSI `NOT IN`) loses its flag on the way through the
+                // Substrait payload of the regions, so it can never run remotely.
+                && !join.null_aware
                 // The pinned Substrait producer rejects `JoinConstraint::Using`, so a
                 // materialized payload containing such a join could not be encoded.
                 && join.join_constraint == datafusion_expr::JoinConstraint::On
@@ -382,6 +403,16 @@ impl DatafusionQueryEngine {
         // `favors_right_build(probe, build)` = probe_regions * build_bytes < probe_bytes.
         let materialize_right = stats.favors_right_build(left_table, right_table);
         let materialize_left = stats.favors_right_build(right_table, left_table);
+        // An outer join keeps the unmatched rows of one side, and only the probe side is
+        // region-partitioned: its unmatched rows are null-extended by the single region that
+        // holds them, while those of the broadcast copy would be appended by every probe
+        // region. An outer join may therefore only materialize the side opposite to the one it
+        // keeps, i.e. `LEFT` joins materialize their right input and `RIGHT` joins their left.
+        let (materialize_right, materialize_left) = match original_join.join_type {
+            JoinType::Left => (materialize_right, false),
+            JoinType::Right => (false, materialize_left),
+            _ => (materialize_right, materialize_left),
+        };
         if materialize_right == materialize_left {
             // Neither orientation favors a broadcast, or both do (degenerate equal stats):
             // keep the plan unchanged.
@@ -423,7 +454,13 @@ impl DatafusionQueryEngine {
         // The materialized side becomes the join's left input so DataFusion hashes it as
         // the build side. When the materialized side is the original right input, the
         // join keys swap with it; when it is the original left input, they keep their
-        // order.
+        // order. Swapping the inputs also swaps the side `LEFT` and `RIGHT` keep, so an outer
+        // join runs in the regions as `RIGHT`: the broadcast copy is the build side and the
+        // probe fragment, i.e. the region-local side, the preserved one.
+        let remote_join_type = match original_join.join_type {
+            JoinType::Left | JoinType::Right => JoinType::Right,
+            join_type => join_type,
+        };
         let swapped_join = Join::try_new(
             Arc::new(broadcast_slot.into_logical_plan()),
             Arc::new(probe.fragment),
@@ -437,7 +474,7 @@ impl DatafusionQueryEngine {
                 original_join.on.clone()
             },
             original_join.filter.clone(),
-            original_join.join_type,
+            remote_join_type,
             original_join.join_constraint,
             original_join.null_equality,
             original_join.null_aware,
@@ -3554,6 +3591,296 @@ mod tests {
             "the switch must keep the frontend join, got:\n{}",
             fallback.display_indent()
         );
+    }
+
+    /// The join of `plan`, i.e. the node the broadcast rewrite captures.
+    fn find_join(plan: &LogicalPlan) -> Option<&datafusion_expr::Join> {
+        let mut found = None;
+        let _ = plan.apply(|node| {
+            if let LogicalPlan::Join(join) = node {
+                found = Some(join);
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
+        found
+    }
+
+    /// The qualifier of the first column of `plan`, i.e. the side it reads.
+    fn side_qualifier(plan: &LogicalPlan) -> Option<String> {
+        plan.schema()
+            .iter()
+            .next()
+            .and_then(|(qualifier, _)| qualifier.cloned())
+            .map(|qualifier| qualifier.to_string())
+    }
+
+    /// The analyzed plan of `plan` with the statistics of the tests, and the join the broadcast
+    /// rewrite captures from it.
+    async fn analyzed_join(
+        ctx: &mut QueryEngineContext,
+        plan: &LogicalPlan,
+    ) -> (LogicalPlan, datafusion_expr::Join) {
+        ctx.state_mut()
+            .config_mut()
+            .options_mut()
+            .extensions
+            .insert(DistJoinStats {
+                tables: dist_join_test_stats(),
+            });
+
+        let state = ctx.state();
+        let analyzed = state
+            .analyzer()
+            .execute_and_check(plan.clone(), state.config_options(), |_, _| {})
+            .unwrap();
+        let join = find_join(&analyzed)
+            .unwrap_or_else(|| {
+                panic!(
+                    "the analyzed plan holds a join:\n{}",
+                    analyzed.display_indent()
+                )
+            })
+            .clone();
+        (analyzed, join)
+    }
+
+    /// An outer join keeps the unmatched rows of one side only. The broadcast copy is replicated
+    /// to every probe region, so only the region-partitioned probe side may keep them: `LEFT`
+    /// joins materialize their right input and `RIGHT` joins their left one, and both run as
+    /// `RIGHT` over (broadcast build, probe fragment) in the regions. The rewritten plan keeps the
+    /// columns, their order and their nullability of the join it replaces.
+    #[tokio::test]
+    async fn test_materialize_broadcast_outer_join_keeps_the_probe_side() {
+        common_telemetry::init_default_ut_logging();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let engine = dist_join_engine(dist_join_reports(), calls, true).await;
+        let query_engine = engine
+            .as_any()
+            .downcast_ref::<DatafusionQueryEngine>()
+            .unwrap();
+
+        let cases = [
+            // `probe LEFT JOIN build`: the left side is the preserved one, so the build side of
+            // the broadcast is the right one and the remote join swaps with it.
+            (
+                "left outer",
+                LogicalPlanBuilder::from(dist_join_test_scan("probe", PROBE_TABLE_ID, "probe"))
+                    .join_on(
+                        dist_join_test_scan("build", BUILD_TABLE_ID, "build"),
+                        JoinType::Left,
+                        vec![col("probe.number").eq(col("build.number"))],
+                    )
+                    .unwrap()
+                    .build()
+                    .unwrap(),
+                // The remote join swaps the two sides, so its columns are restored.
+                true,
+            ),
+            // `build RIGHT JOIN probe`: the right side is the preserved one, i.e. the left side
+            // of the join is the build side of the broadcast.
+            (
+                "right outer",
+                LogicalPlanBuilder::from(dist_join_test_scan("build", BUILD_TABLE_ID, "build"))
+                    .join_on(
+                        dist_join_test_scan("probe", PROBE_TABLE_ID, "probe"),
+                        JoinType::Right,
+                        vec![col("build.number").eq(col("probe.number"))],
+                    )
+                    .unwrap()
+                    .build()
+                    .unwrap(),
+                // The inputs keep their order, so the join already produces the final columns.
+                false,
+            ),
+        ];
+
+        for (name, plan, restores_columns) in cases {
+            let mut ctx = query_engine
+                .engine_context(dist_join_query_ctx(true))
+                .unwrap();
+            let (analyzed, original_join) = analyzed_join(&mut ctx, &plan).await;
+
+            let stats = query_engine.dist_join_stats(&ctx, &plan).await.unwrap();
+            assert_eq!(
+                dist_join_test_stats(),
+                stats.tables,
+                "{name}: both tables of an outer join must be priced"
+            );
+
+            let materialized = query_engine
+                .maybe_materialize_volatile_broadcast(&analyzed, &ctx)
+                .await
+                .unwrap();
+            let broadcast = assert_materialized_broadcast(&materialized);
+            assert_eq!(
+                original_join.schema.as_ref(),
+                broadcast.schema().as_ref(),
+                "{name}: the rewrite keeps the output columns of the join it replaces"
+            );
+            assert_eq!(
+                restores_columns,
+                matches!(broadcast.remote_input(), LogicalPlan::Projection(_)),
+                "{name}: only a swapped join needs the column restoration, got:\n{}",
+                broadcast.remote_input().display_indent()
+            );
+
+            // The regions run `RIGHT(broadcast slot, probe fragment)`: the materialized build
+            // side is the physical hash table of the region join, and the preserved rows come
+            // from the region-local probe fragment only.
+            let Some(remote_join) = find_join(broadcast.remote_input()) else {
+                panic!(
+                    "{name}: the remote plan is a join, got:\n{}",
+                    broadcast.remote_input().display_indent()
+                )
+            };
+            assert_eq!(
+                JoinType::Right,
+                remote_join.join_type,
+                "{name}: the remote join keeps the probe side"
+            );
+            assert_eq!(
+                vec![(col("build.number"), col("probe.number"))],
+                remote_join.on,
+                "{name}: the broadcast side is the left key of the remote join"
+            );
+            let LogicalPlan::Extension(slot_node) = &*remote_join.left else {
+                panic!(
+                    "{name}: the remote join builds from the data slot, got:\n{}",
+                    remote_join.left.display_indent()
+                )
+            };
+            let slot = slot_node
+                .node
+                .as_any()
+                .downcast_ref::<MaterializedInput>()
+                .unwrap_or_else(|| panic!("{name}: the left input of the remote join is a slot"));
+            assert!(
+                slot.batches().is_empty(),
+                "{name}: the frontend binds the build batches at execution time"
+            );
+            assert_eq!(
+                Some("build".to_string()),
+                side_qualifier(&remote_join.left),
+                "{name}: the data slot holds the build side"
+            );
+            assert_eq!(
+                Some("probe".to_string()),
+                side_qualifier(&remote_join.right),
+                "{name}: the region-local side is the probe fragment"
+            );
+        }
+    }
+
+    /// The join shapes the broadcast cannot serve keep the frontend join: `FULL` and the
+    /// semi/anti/mark variants, a null-aware join, and an outer join whose preserved side would
+    /// be the broadcast copy.
+    #[tokio::test]
+    async fn test_materialize_broadcast_rejects_unsupported_join_shapes() {
+        common_telemetry::init_default_ut_logging();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let engine = dist_join_engine(dist_join_reports(), calls, true).await;
+        let query_engine = engine
+            .as_any()
+            .downcast_ref::<DatafusionQueryEngine>()
+            .unwrap();
+
+        // `probe_alias <join_type> JOIN build_alias` on their `number` columns, with the flags
+        // the SQL planner leaves on the variants below.
+        let plan_of = |left: &str, right: &str, join_type: JoinType, null_aware: bool| {
+            let scan = |alias: &str| match alias {
+                "probe" => dist_join_test_scan("probe", PROBE_TABLE_ID, "probe"),
+                _ => dist_join_test_scan("build", BUILD_TABLE_ID, "build"),
+            };
+            LogicalPlan::Join(
+                datafusion_expr::Join::try_new(
+                    Arc::new(scan(left)),
+                    Arc::new(scan(right)),
+                    vec![(
+                        datafusion_expr::Expr::from(datafusion_common::Column::new(
+                            Some(left),
+                            "number",
+                        )),
+                        datafusion_expr::Expr::from(datafusion_common::Column::new(
+                            Some(right),
+                            "number",
+                        )),
+                    )],
+                    None,
+                    join_type,
+                    datafusion_expr::JoinConstraint::On,
+                    NullEquality::NullEqualsNothing,
+                    null_aware,
+                )
+                .unwrap(),
+            )
+        };
+
+        let cases = [
+            // `FULL` keeps the unmatched rows of both sides, and those of the broadcast copy
+            // would be appended by every probe region.
+            (
+                "full outer",
+                plan_of("probe", "build", JoinType::Full, false),
+            ),
+            // A null-aware join (ANSI `NOT IN`) loses its flag on the way through the Substrait
+            // payload, so the regions would run a plain outer join.
+            (
+                "null-aware",
+                plan_of("probe", "build", JoinType::Left, true),
+            ),
+            // The semi/anti/mark variants do not return both sides of the join.
+            (
+                "left semi",
+                plan_of("probe", "build", JoinType::LeftSemi, false),
+            ),
+            (
+                "left anti",
+                plan_of("probe", "build", JoinType::LeftAnti, false),
+            ),
+            (
+                "left mark",
+                plan_of("probe", "build", JoinType::LeftMark, false),
+            ),
+            (
+                "right semi",
+                plan_of("probe", "build", JoinType::RightSemi, false),
+            ),
+            // The heuristic favors the small table as the build side in both cases, but that
+            // table is the preserved side of the join: broadcasting it would append its
+            // unmatched rows once per probe region.
+            (
+                "right outer over the build side",
+                plan_of("probe", "build", JoinType::Right, false),
+            ),
+            (
+                "left outer over the build side",
+                plan_of("build", "probe", JoinType::Left, false),
+            ),
+        ];
+
+        for (name, plan) in cases {
+            let mut ctx = query_engine
+                .engine_context(dist_join_query_ctx(true))
+                .unwrap();
+            let (analyzed, _) = analyzed_join(&mut ctx, &plan).await;
+
+            let materialized = query_engine
+                .maybe_materialize_volatile_broadcast(&analyzed, &ctx)
+                .await
+                .unwrap();
+            assert!(
+                find_broadcast_join(&materialized).is_none(),
+                "{name}: the rewrite must keep the frontend join, got:\n{}",
+                materialized.display_indent()
+            );
+            assert_eq!(
+                analyzed, materialized,
+                "{name}: the rewrite must keep the plan as analyzed"
+            );
+        }
     }
 
     /// `schema` with a JSON2 column `j` appended, as `JsonSchemaConcretizeRule` leaves a boundary
