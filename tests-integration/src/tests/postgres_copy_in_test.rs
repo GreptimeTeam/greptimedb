@@ -16,12 +16,15 @@
 //! covering the full ingestion path (parser -> insert -> storage).
 
 use bytes::Bytes;
+use common_base::readable_size::ReadableSize;
 use common_telemetry::init_default_ut_logging;
 use datatypes::arrow;
+use frontend::service_config::PostgresOptions;
 use futures::SinkExt;
 use tokio_postgres::NoTls;
+use tokio_postgres::error::SqlState;
 
-use crate::test_util::{StorageType, setup_pg_server};
+use crate::test_util::{StorageType, setup_pg_server, setup_pg_server_with_postgres_options};
 
 async fn connect(port: u16) -> tokio_postgres::Client {
     let url = format!("host=127.0.0.1 port={port} dbname=public connect_timeout=5");
@@ -1069,7 +1072,10 @@ async fn test_postgres_copy_in_influxdb_multiline_quoted_field() {
     server.shutdown().await.unwrap();
 }
 
-/// The payload is bounded by the HTTP write endpoints' own body limit.
+/// A table-less payload is bounded by `postgres.max_copy_in_payload`,
+/// 64 MiB by default: one byte over fails as bad copy data naming the
+/// bound, before the buffered payload is handed to the line-protocol
+/// pipeline, and the connection stays usable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_postgres_copy_in_influxdb_payload_limit() {
     init_default_ut_logging();
@@ -1077,45 +1083,134 @@ async fn test_postgres_copy_in_influxdb_payload_limit() {
     let port = server.bind_addr().unwrap().port();
     let client = connect(port).await;
 
-    // The HTTP write endpoints' default body limit (64 MiB) — kept in
-    // sync with servers::http::DEFAULT_BODY_LIMIT.
+    // A seed row, so "nothing of the rejected payload was written" is
+    // observable on a table that exists.
+    feed_copy_in(
+        &client,
+        "COPY FROM STDIN WITH (FORMAT influxdb)",
+        vec![Bytes::from_static(b"m,host=seed v=0 1\n")],
+    )
+    .await
+    .unwrap();
+
+    // Several 1 MiB chunks over the default bound, none containing a
+    // record boundary.
     let limit = 64 * 1024 * 1024;
-    // Several chunks over the limit, none containing a record boundary.
-    let chunk = vec![b'x'; 1024 * 1024];
-    let mut sent = 0usize;
-    let mut sink = Box::pin(
-        client
-            .copy_in("COPY FROM STDIN WITH (FORMAT influxdb)")
-            .await
-            .unwrap(),
-    );
-    while sent <= limit {
-        sink.as_mut()
-            .send(Bytes::from(chunk.clone()))
-            .await
-            .unwrap();
-        sent += chunk.len();
+    let chunk = Bytes::from(vec![b'x'; 1024 * 1024]);
+    let mut chunks = Vec::new();
+    while chunks.len() * chunk.len() <= limit {
+        chunks.push(chunk.clone());
     }
-    // The cap fires mid-stream; the error surfaces when the copy
+    // The bound fires mid-stream; the error surfaces when the copy
     // completes (the sink buffers sends locally).
-    let error = sink
-        .as_mut()
-        .finish()
+    let error = feed_copy_in(&client, "COPY FROM STDIN WITH (FORMAT influxdb)", chunks)
         .await
         .expect_err("expected the oversized payload to fail");
+    let db_error = error.as_db_error().expect("expected a db error");
+    assert_eq!(*db_error.code(), SqlState::BAD_COPY_FILE_FORMAT, "{error}");
     assert!(
-        error
-            .as_db_error()
-            .map(|d| d.message().contains("exceeds"))
-            .unwrap_or(false),
+        db_error
+            .message()
+            .contains("exceeds the 64.0MiB limit; split the import into multiple COPY statements"),
         "unexpected error: {error}"
     );
 
-    // The connection stays usable.
-    let messages = client.simple_query("SELECT 1").await.unwrap();
-    assert!(!messages.is_empty());
+    // Only the seed row exists, and the connection stays usable.
+    let rows = count_rows(&client, "SELECT count(*) FROM m").await;
+    assert_eq!(rows, 1);
 
     server.shutdown().await.unwrap();
+}
+
+/// `postgres.max_copy_in_payload` is honored end to end: a payload one
+/// byte over the configured bound is rejected whole, and 0 removes the
+/// bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_postgres_copy_in_influxdb_payload_bound_configurable() {
+    init_default_ut_logging();
+    const BOUND: usize = 1024 * 1024;
+    // Valid line protocol a little over the bound, sent in several chunks.
+    let mut lines = String::new();
+    let mut expected: i64 = 0;
+    while lines.len() <= BOUND {
+        lines.push_str(&format!(
+            "m,host=h{expected} v={expected} {}\n",
+            1_000 + expected
+        ));
+        expected += 1;
+    }
+    let payload = Bytes::from(lines);
+    let chunks: Vec<Bytes> = (0..payload.len())
+        .step_by(64 * 1024)
+        .map(|start| payload.slice(start..(start + 64 * 1024).min(payload.len())))
+        .collect();
+
+    let (_guard, server) = setup_pg_server_with_postgres_options(
+        StorageType::File,
+        "pg_copy_in_influxdb_cap_configured",
+        PostgresOptions {
+            max_copy_in_payload: ReadableSize::mb(1),
+            ..Default::default()
+        },
+    )
+    .await;
+    let port = server.bind_addr().unwrap().port();
+    let client = connect(port).await;
+    let error = feed_copy_in(
+        &client,
+        "COPY FROM STDIN WITH (FORMAT influxdb)",
+        chunks.clone(),
+    )
+    .await
+    .expect_err("expected the configured bound to reject the payload");
+    let db_error = error.as_db_error().expect("expected a db error");
+    assert_eq!(*db_error.code(), SqlState::BAD_COPY_FILE_FORMAT, "{error}");
+    assert!(
+        db_error.message().contains("exceeds the 1.0MiB limit"),
+        "unexpected error: {error}"
+    );
+    // The same connection is usable, and the rejected COPY never created m.
+    assert_eq!(
+        count_rows(&client, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'm'").await,
+        0
+    );
+    server.shutdown().await.unwrap();
+
+    let (_guard, server) = setup_pg_server_with_postgres_options(
+        StorageType::File,
+        "pg_copy_in_influxdb_cap_unbounded",
+        PostgresOptions {
+            max_copy_in_payload: ReadableSize(0),
+            ..Default::default()
+        },
+    )
+    .await;
+    let port = server.bind_addr().unwrap().port();
+    let client = connect(port).await;
+    let rows = feed_copy_in(&client, "COPY FROM STDIN WITH (FORMAT influxdb)", chunks)
+        .await
+        .unwrap();
+    assert_eq!(rows, expected as u64);
+    assert_eq!(
+        count_rows(&client, "SELECT count(*) FROM m").await,
+        expected
+    );
+    server.shutdown().await.unwrap();
+}
+
+/// Runs a `count(*)` query and returns the single resulting value.
+async fn count_rows(client: &tokio_postgres::Client, sql: &str) -> i64 {
+    let messages = client.simple_query(sql).await.unwrap();
+    let mut counts = messages.iter().filter_map(|message| match message {
+        tokio_postgres::SimpleQueryMessage::Row(row) => row.get(0).map(str::parse::<i64>),
+        _ => None,
+    });
+    let count = counts
+        .next()
+        .expect("one count row")
+        .expect("a valid count");
+    assert!(counts.next().is_none(), "exactly one count row");
+    count
 }
 
 /// The regression for the retired line-splitter's failure mode: with
@@ -1777,6 +1872,7 @@ async fn test_postgres_copy_in_prom_write_batching_parity() {
             _: auth::UserInfoRef,
             req: auth::PermissionReq,
             targets: auth::PermissionTableTargets,
+            _current_schema: Option<&str>,
         ) -> auth::error::Result<auth::PermissionResp> {
             if matches!(req, auth::PermissionReq::Action(auth::PROM_STORE_WRITE)) {
                 assert!(
@@ -2379,11 +2475,254 @@ async fn test_postgres_copy_in_prom_write_shared_receive_quota() {
     server.shutdown().await.unwrap();
 }
 
+/// CSV and JSONL reserve their decoder working set, including incomplete
+/// records, and release it on quota/parse errors, CopyFail and disconnect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_postgres_copy_in_table_memory_quota() {
+    use servers::request_memory_limiter::ServerMemoryLimiter;
+    use std::time::Duration;
+
+    init_default_ut_logging();
+    let limiter = ServerMemoryLimiter::new(
+        32 * 1024 * 1024,
+        common_memory_manager::OnExhaustedPolicy::Fail,
+    );
+    let server = quota_test_server_with_limiter("pg_copy_table_quota", limiter.clone()).await;
+    let port = server.bind_addr().unwrap().port();
+    let client = connect(port).await;
+    client
+        .simple_query("CREATE TABLE copy_quota (host STRING, ts TIMESTAMP TIME INDEX)")
+        .await
+        .unwrap();
+
+    for (format, prefix, valid, invalid) in [
+        ("csv", "\"", "a,2024-01-01\n", "a,not-a-timestamp\n"),
+        (
+            "jsonl",
+            "{\"host\":\"",
+            "{\"host\":\"a\",\"ts\":\"2024-01-01\"}\n",
+            "{\"host\":\"a\",\"ts\":\"not-a-timestamp\"}\n",
+        ),
+    ] {
+        let sql = format!("COPY copy_quota FROM STDIN WITH (FORMAT {format})");
+        // One unfinished field across many messages used to grow uncharged.
+        // Newlines in a quoted CSV field, like spaces in a JSON string, are data.
+        let retained = if format == "csv" { "\n" } else { " " };
+        let payload = format!("{prefix}{}", retained.repeat(2 * 1024 * 1024));
+        let error = feed_copy_in(
+            &client,
+            &sql,
+            payload
+                .as_bytes()
+                .chunks(4096)
+                .map(Bytes::copy_from_slice)
+                .collect(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error
+                .as_db_error()
+                .unwrap()
+                .message()
+                .to_lowercase()
+                .contains("memory"),
+            "{error}"
+        );
+        assert_eq!(error.as_db_error().unwrap().code().code(), "54000");
+        client.simple_query("SELECT 1").await.unwrap();
+        assert_eq!(limiter.used_bytes(), 0, "quota error: {format}");
+
+        let blank = if format == "csv" {
+            "\r\n\r\n"
+        } else {
+            " \t\r\n"
+        };
+        let padded = format!("{valid}{}{valid}", blank.repeat(512 * 1024));
+        assert_eq!(
+            feed_copy_in(&client, &sql, vec![Bytes::from(padded)])
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(limiter.used_bytes(), 0);
+
+        let error = feed_copy_in(
+            &client,
+            &sql,
+            vec![Bytes::copy_from_slice(invalid.as_bytes())],
+        )
+        .await
+        .unwrap_err();
+        assert!(error.as_db_error().is_some());
+        client.simple_query("SELECT 1").await.unwrap();
+        assert_eq!(limiter.used_bytes(), 0, "parse error: {format}");
+
+        // A large partial record remains charged between CopyData messages.
+        let mut first = Box::pin(client.copy_in(&sql).await.unwrap());
+        let baseline = limiter.used_bytes();
+        assert!(baseline > 0);
+        first
+            .as_mut()
+            .send(Bytes::from(format!("{prefix}{}", "x".repeat(1024 * 1024))))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while limiter.used_bytes() <= limiter.limit_bytes() - baseline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let second_client = connect(port).await;
+        let error = match second_client.copy_in::<_, Bytes>(&sql).await {
+            Ok(_) => panic!("concurrent {format} COPY must exceed the shared quota"),
+            Err(error) => error,
+        };
+        assert!(
+            error
+                .as_db_error()
+                .unwrap()
+                .message()
+                .to_lowercase()
+                .contains("memory"),
+            "{error}"
+        );
+        assert_eq!(error.as_db_error().unwrap().code().code(), "54000");
+        drop(first); // CopyFail
+        client.simple_query("SELECT 1").await.unwrap();
+        assert_eq!(limiter.used_bytes(), 0, "CopyFail: {format}");
+
+        assert_eq!(
+            feed_copy_in(
+                &client,
+                &sql,
+                vec![Bytes::copy_from_slice(valid.as_bytes())]
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        assert_eq!(limiter.used_bytes(), 0, "success: {format}");
+
+        // Abort the transport rather than sending CopyFail.
+        let (disconnect_client, connection) =
+            tokio_postgres::connect(&format!("host=127.0.0.1 port={port} dbname=public"), NoTls)
+                .await
+                .unwrap();
+        let connection = tokio::spawn(connection);
+        let sink = disconnect_client.copy_in::<_, Bytes>(&sql).await.unwrap();
+        assert!(limiter.used_bytes() > 0);
+        connection.abort();
+        let _ = connection.await;
+        drop(sink);
+        drop(disconnect_client);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while limiter.used_bytes() != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    server.shutdown().await.unwrap();
+}
+
+/// A second connection waiting to start must leave the available permits for
+/// the first connection's frame and decoder growth.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_postgres_copy_in_table_memory_waiting_connection() {
+    use common_memory_manager::OnExhaustedPolicy;
+    use servers::request_memory_limiter::ServerMemoryLimiter;
+    use std::time::Duration;
+
+    let limiter = ServerMemoryLimiter::new(32 * 1024 * 1024, OnExhaustedPolicy::default());
+    let server = quota_test_server_with_limiter("pg_copy_table_wait", limiter.clone()).await;
+    let port = server.bind_addr().unwrap().port();
+    let a = connect(port).await;
+    let b = connect(port).await;
+    a.simple_query("CREATE TABLE copy_wait (host STRING, ts TIMESTAMP TIME INDEX)")
+        .await
+        .unwrap();
+    let sql = "COPY copy_wait FROM STDIN WITH (FORMAT csv)";
+    let mut first = Box::pin(a.copy_in(sql).await.unwrap());
+    let other = limiter
+        .acquire(limiter.limit_bytes() - limiter.used_bytes() - 2 * 1024)
+        .await
+        .unwrap();
+    let second = b.copy_in::<_, Bytes>(sql);
+    tokio::pin!(second);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut second)
+            .await
+            .is_err()
+    );
+    first
+        .as_mut()
+        .send(Bytes::from_static(b"ok,2024-01-01\n"))
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), first.as_mut().finish())
+            .await
+            .unwrap()
+            .unwrap(),
+        1
+    );
+    drop(second.await.unwrap());
+    b.simple_query("SELECT 1").await.unwrap();
+    drop(other);
+    assert_eq!(limiter.used_bytes(), 0);
+    server.shutdown().await.unwrap();
+}
+
+/// A single frame can contain several batches. Admission follows the peak
+/// batch, and successful completion releases even retained decoder capacity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_postgres_copy_in_table_memory_multi_batch() {
+    use servers::request_memory_limiter::ServerMemoryLimiter;
+
+    let limiter = ServerMemoryLimiter::new(
+        64 * 1024 * 1024,
+        common_memory_manager::OnExhaustedPolicy::Fail,
+    );
+    let server = quota_test_server_with_limiter("pg_copy_table_batches", limiter.clone()).await;
+    let client = connect(server.bind_addr().unwrap().port()).await;
+    client
+        .simple_query("CREATE TABLE copy_batches (host STRING, ts TIMESTAMP TIME INDEX)")
+        .await
+        .unwrap();
+    for (format, record) in [
+        ("csv", "a,2024-01-01\n"),
+        ("jsonl", "{\"host\":\"a\",\"ts\":\"2024-01-01\"}\n"),
+    ] {
+        let sql = format!("COPY copy_batches FROM STDIN WITH (FORMAT {format})");
+        let count = 3 * 32768 + 1;
+        let rows = feed_copy_in(&client, &sql, vec![Bytes::from(record.repeat(count))])
+            .await
+            .unwrap();
+        assert_eq!(rows, count as u64);
+        assert_eq!(limiter.used_bytes(), 0);
+    }
+    server.shutdown().await.unwrap();
+}
+
 /// A pg server with a tiny shared request-memory limiter carrying the
 /// given policy, wired like the frontend does.
 async fn quota_test_server(
     name: &str,
     policy: common_memory_manager::OnExhaustedPolicy,
+) -> std::sync::Arc<Box<dyn servers::server::Server>> {
+    quota_test_server_with_limiter(
+        name,
+        servers::request_memory_limiter::ServerMemoryLimiter::new(64 * 1024, policy),
+    )
+    .await
+}
+
+async fn quota_test_server_with_limiter(
+    name: &str,
+    limiter: servers::request_memory_limiter::ServerMemoryLimiter,
 ) -> std::sync::Arc<Box<dyn servers::server::Server>> {
     let instance = crate::standalone::GreptimeDbStandaloneBuilder::new(name)
         .build()
@@ -2416,10 +2755,7 @@ async fn quota_test_server(
     )
     .with_influxdb_handler(fe.clone())
     .with_otlp_handler(fe.clone(), true)
-    .with_memory_limiter(servers::request_memory_limiter::ServerMemoryLimiter::new(
-        64 * 1024,
-        policy,
-    ))
+    .with_memory_limiter(limiter)
     .with_prom_remote_write(fe.clone(), Some(fe.clone()), true, Default::default(), None);
     use servers::server::Server;
     let mut pg_server = Box::new(pg_server) as Box<dyn Server>;
@@ -2435,7 +2771,6 @@ async fn quota_test_server(
 /// are rejected over COPY too, not silently ingested without the
 /// pipeline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "Exemplar writes require pre-encoded keys: https://github.com/GreptimeTeam/greptimedb/issues/10598"]
 async fn test_postgres_copy_in_prom_write_v2_pipeline_exemplar_rejection() {
     use api::greptime_proto::io::prometheus::write::v2::{Exemplar, Request, Sample, TimeSeries};
     use prost::Message;

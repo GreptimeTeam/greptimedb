@@ -29,11 +29,9 @@ use common_query::native_histogram::{
 use common_query::series_frame::label_decode_spec;
 use common_recordbatch::filter;
 use datafusion::physical_plan::PhysicalExpr;
-use datatypes::arrow::array::{
-    Array, BinaryArray, Float64Array, StructArray, TimestampMillisecondArray,
-};
+use datatypes::arrow::array::{Array, BinaryArray, BooleanArray, Float64Array, StructArray};
 use datatypes::arrow::buffer::Buffer;
-use datatypes::arrow::compute::{cast, concat_batches};
+use datatypes::arrow::compute::{self, cast, concat_batches};
 use datatypes::arrow::datatypes::ArrowNativeType;
 use datatypes::arrow::datatypes::DataType;
 use datatypes::arrow::record_batch::RecordBatch;
@@ -42,6 +40,7 @@ use datatypes::series::SeriesOrdering;
 use datatypes::series::frame::LabelDecodeSpec;
 use datatypes::series::raw::{RawSeriesChunk, RawTimestamps};
 use datatypes::series::samples::{Samples, SeriesFields, SeriesSchema};
+use datatypes::timestamp::timestamp_array_to_primitive;
 use futures::stream::BoxStream;
 use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
 use snafu::Location;
@@ -78,11 +77,10 @@ fn chunk(
     schema: &SeriesSchema,
     fields: &[(usize, ConcreteDataType)],
 ) -> Result<RawSeriesChunk, BoxedError> {
-    let timestamp = batch
-        .column(time_index_column_index(batch.num_columns()))
-        .as_any()
-        .downcast_ref::<TimestampMillisecondArray>()
-        .ok_or_else(|| invalid("non-millisecond timestamp array"))?;
+    // The ticks are handed over in the time index's own unit; the consumer is bound to that unit.
+    let (timestamp, _) =
+        timestamp_array_to_primitive(batch.column(time_index_column_index(batch.num_columns())))
+            .ok_or_else(|| invalid("non-timestamp time index array"))?;
     if (start..end).any(|row| !timestamp.is_valid(row)) {
         return Err(invalid("null timestamp"));
     }
@@ -256,6 +254,80 @@ struct IncomingRecord {
     ends_package: bool,
 }
 
+/// The last kept `(primary key, timestamp tick)`, carried across records so a tie split by a
+/// boundary collapses.
+type LastKeptRow = Option<(Buffer, i64)>;
+
+/// Drops a row that repeats the `(primary key, timestamp)` an earlier row of its series kept: an
+/// append-mode tie keeps its first row, the one written last, which is also the row the existing
+/// PromQL plan reads.
+fn collapse_repeated_samples(
+    record: RecordBatch,
+    last_kept: &mut LastKeptRow,
+) -> Result<RecordBatch, BoxedError> {
+    let num_columns = record.num_columns();
+    let primary_key = record
+        .column(primary_key_column_index(num_columns))
+        .as_any()
+        .downcast_ref::<PrimaryKeyArray>()
+        .ok_or_else(|| invalid("invalid primary-key array"))?;
+    let values = primary_key
+        .values()
+        .as_any()
+        .downcast_ref::<BinaryArray>()
+        .ok_or_else(|| invalid("invalid primary-key dictionary"))?;
+    let time_column = record.column(time_index_column_index(num_columns));
+    if !matches!(time_column.data_type(), DataType::Timestamp(..)) {
+        return Err(invalid("non-timestamp time index array"));
+    }
+    // The comparison stays on the stored ticks, in whatever unit the table's time index uses: a
+    // tie is an exact repeat of a tick, so converting the column to a coarser unit first would
+    // fuse the distinct samples written at the other ticks of that unit.
+    let timestamps = crate::read::timestamp_array_to_i64_slice(time_column);
+    if time_column.null_count() > 0 {
+        // A row without a timestamp takes part in no tie, and the chunk loop below reports it.
+        return Ok(record);
+    }
+    let mut keep = Vec::with_capacity(record.num_rows());
+    let mut dropped = false;
+    for (row, timestamp) in timestamps.iter().enumerate() {
+        let index = if primary_key.keys().is_valid(row) {
+            primary_key.keys().value(row).as_usize()
+        } else {
+            return Err(invalid("null primary key"));
+        };
+        if index >= values.len() || !values.is_valid(index) {
+            return Err(invalid("invalid primary-key dictionary value"));
+        }
+        let key = values.value(index);
+        let timestamp = *timestamp;
+        let repeated = last_kept.as_ref().is_some_and(|(kept, kept_timestamp)| {
+            kept.as_slice() == key && *kept_timestamp == timestamp
+        });
+        if !repeated {
+            match &mut *last_kept {
+                Some((kept, kept_timestamp)) if kept.as_slice() == key => {
+                    *kept_timestamp = timestamp;
+                }
+                // A new series never repeats the row before it, whatever its timestamp: rows arrive
+                // sorted by `(primary key, timestamp)`, so the single slot suffices.
+                slot => {
+                    *slot = Some((Buffer::from(key), timestamp));
+                }
+            }
+        }
+        dropped |= repeated;
+        keep.push(!repeated);
+    }
+    if !dropped {
+        return Ok(record);
+    }
+    compute::filter_record_batch(&record, &BooleanArray::from(keep))
+        .context(ComputeArrowSnafu)
+        .map_err(boxed)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn make_stream(
     inner: ScanBatchStream,
     schema: Arc<SeriesSchema>,
@@ -264,6 +336,7 @@ pub(crate) fn make_stream(
     metrics: PartitionMetrics,
     predicates: Vec<Arc<dyn PhysicalExpr>>,
     ordering: SeriesOrdering,
+    append_mode: bool,
 ) -> SendableRawSeriesStream {
     let output_schema = schema.clone();
     let label_decode_spec = label_decode_spec(&label_source);
@@ -282,6 +355,7 @@ pub(crate) fn make_stream(
         let mut incoming: VecDeque<IncomingRecord> = VecDeque::new();
         let mut held: Option<IncomingRecord> = None;
         let mut exhausted = false;
+        let mut last_kept: LastKeptRow = None;
         // An upstream error is reported only after the records buffered before it are processed,
         // so the chunks that precede it are still yielded first.
         let mut upstream_error: Option<Error> = None;
@@ -410,6 +484,13 @@ pub(crate) fn make_stream(
                     break;
                 }
             }
+            // After the predicates, so the row kept is the first row of the tie that survives them.
+            if append_mode {
+                record = match collapse_repeated_samples(record, &mut last_kept) {
+                    Ok(record) => record,
+                    Err(error) => { yield Err(error); return; }
+                };
+            }
             // An emptied group contributes no chunk, and the chunk loop below yields nothing for it.
             if record.num_rows() > 0 {
                 let pk_column = record.column(primary_key_column_index(record.num_columns()));
@@ -441,9 +522,7 @@ pub(crate) fn make_stream(
                         if next_index >= values.len() || !values.is_valid(next_index) {
                             yield Err(invalid("invalid primary-key dictionary value")); return;
                         }
-                        if super::primary_key_at(primary_key, values, end)
-                            == super::primary_key_at(primary_key, values, start)
-                        {
+                        if next_index == index || values.value(next_index) == values.value(index) {
                             end += 1;
                         } else {
                             break;

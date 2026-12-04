@@ -32,6 +32,7 @@ use super::{
     AXIS_ROWS_READ, InstantCandidateSpan, info_sample_times, instant_candidate_span,
     select_instants, timestamp_of_evaluated, timestamp_of_selection,
 };
+use crate::golden::blocks;
 use crate::grid_series::GridSeriesBuilder;
 use crate::grid_series::reference::{Labels, labels_of, metric_of};
 
@@ -219,10 +220,8 @@ fn offset_extreme_timestamps_are_checked_without_large_fixture() {
         (vec![0], vec![110])
     );
 
-    // A grid of a million and one points used to be refused by a point limit of the kernel's own.
-    // The kernel decides it now, and the reservation its caller grows before the call is what
-    // stands in for that limit; the stale marker still suppresses the points row zero would answer,
-    // so only the one sample after it is selected.
+    // A million-point grid has no kernel-side limit; the stale marker at row zero suppresses
+    // every point before the second sample.
     let fields = SeriesFields::one(Samples::from_float(Float64Array::from(vec![
         Some(f64::from_bits(
             common_query::prometheus::PROMETHEUS_STALE_NAN_BITS,
@@ -234,13 +233,7 @@ fn offset_extreme_timestamps_are_checked_without_large_fixture() {
     assert_eq!(times, [1_000_000]);
 }
 
-/// A selection walks its axis once, whatever the grid it selects onto.
-///
-/// The strictly increasing order of the timestamps is `RawTimestamps`' guarantee, checked when the
-/// axis is built, so the selector has nothing left to validate: the rows it reads are the rows of
-/// the axis, once each, and a second pass over them -- such as a re-check of their order -- would
-/// show up here as twice as many. The selection itself is the same either way, which is why the
-/// count has to be what the test reads.
+/// A second pass over the axis would select the same rows, so the read count is what is checked.
 #[test]
 fn a_selection_reads_its_axis_once() {
     let rows = 5_000;
@@ -252,14 +245,11 @@ fn a_selection_reads_its_axis_once() {
         assert!(!selected.is_empty(), "the selection is what reads the axis");
         AXIS_ROWS_READ.load(Ordering::Relaxed)
     };
-    // Every row is selected: one pass, no more.
     assert_eq!(
         read(0..=rows as i64 - 1, 1),
         rows as u64,
         "the axis was walked more than once"
     );
-    // Fewer points over the whole axis read it once as well: the pass follows the samples, not the
-    // points, so it never exceeds the rows of the axis however many points the grid holds.
     for step in [10, 499] {
         let visited = read(0..=rows as i64 - 1, step);
         assert!(
@@ -272,8 +262,7 @@ fn a_selection_reads_its_axis_once() {
 
 #[test]
 fn instant_candidate_span_preserves_unaligned_and_wide_ranges() {
-    // The query end is not on the start's lattice. The scan bound is 125, but stepping from 100
-    // visits only 100, 110 and 120, as it did before clipping was shared.
+    // The query end is off the start's lattice: the scan bound is 125, the points 100, 110, 120.
     let span = instant_candidate_span(Some((100, 120)), 100..=125, 10, 1, 0);
     assert_eq!(
         span,
@@ -288,8 +277,7 @@ fn instant_candidate_span_preserves_unaligned_and_wide_ranges() {
     assert_eq!(rows, [0, 1, 2]);
     assert_eq!(timestamps, [100, 110, 120]);
 
-    // This count exceeds usize on 64-bit platforms. Computing the bound must neither allocate nor
-    // truncate it; each caller retains its own existing conversion when consuming the result.
+    // The count exceeds u64; it must not be truncated.
     let wide = instant_candidate_span(Some((i64::MIN, i64::MAX)), i64::MIN..=i64::MAX, 1, 0, 0);
     assert_eq!(wide.start, i64::MIN as i128);
     assert_eq!(wide.end, i64::MAX as i128);
@@ -302,8 +290,7 @@ fn invalid_manual_inputs_are_rejected() {
         Some(1.0),
         Some(2.0),
     ])));
-    // `RawTimestamps` validates at construction, so duplicate or descending axes are
-    // rejected before `select_instants` can receive them.
+    // Duplicate or descending axes cannot reach `select_instants`.
     assert!(RawTimestamps::try_new(ScalarBuffer::from(vec![10, 10])).is_err());
     assert!(RawTimestamps::try_new(ScalarBuffer::from(vec![20, 10])).is_err());
 
@@ -362,48 +349,26 @@ fn values_by_position(series: &Series) -> Vec<(usize, Vec<Option<u64>>)> {
 fn timestamp_matches_prometheus() {
     const LOOKBACK_MS: i64 = 25_000;
     let mut checked = 0;
-    for case in include_str!("timestamp_cases.txt")
-        .split("end\n")
-        .filter(|case| case.contains("case "))
-    {
-        let lines: Vec<&str> = case.lines().filter(|line| !line.starts_with('#')).collect();
-        let spec: Vec<&str> = lines[0].split_whitespace().skip(1).collect();
+    for case in blocks(include_str!("timestamp_cases.txt")) {
+        assert!(case.error.is_none(), "{}: expects no errors", case.header);
+        let spec: Vec<&str> = case.header.split_whitespace().collect();
         let offset: i64 = spec[1].parse().unwrap();
-        let grid: Vec<i64> = lines[2]
-            .split_whitespace()
-            .skip(1)
-            .map(|value| value.parse().unwrap())
-            .collect();
-        let (start, step, points) = (grid[0], grid[1], grid[2] as u64);
+        let (start, step, points) = (case.grid.start_ms, case.grid.step_ms, case.grid.len);
         let schema = grid_schema(1, start, step, points);
         let end = start + (points as i64 - 1) * step;
         let mut actual = BTreeMap::new();
         let mut expected = BTreeMap::new();
-        for line in &lines[3..] {
-            let (kind, rest) = line.split_once(' ').unwrap();
-            let (labels, values) = rest.split_once(" ;").unwrap();
-            let labels: Labels = labels
-                .split(',')
-                .filter(|pair| *pair != "-")
-                .map(|pair| {
-                    let (name, value) = pair.split_once('=').unwrap();
-                    (name.to_string(), value.to_string())
-                })
-                .collect();
-            let points: Vec<(i64, u64)> = values
-                .split_whitespace()
-                .map(|point| {
-                    let (at, bits) = point.split_once(':').unwrap();
-                    (at.parse().unwrap(), u64::from_str_radix(bits, 16).unwrap())
-                })
-                .collect();
-            match kind {
+        for line in &case.lines {
+            let labels = line.labels(',');
+            match line.kind {
                 "raw" => {
-                    let times: Vec<i64> = points.iter().map(|(at, _)| *at).collect();
+                    let times: Vec<i64> = line.points.iter().map(|&(at, _)| at).collect();
                     let fields = SeriesFields::one(Samples::from_float(Float64Array::from(
-                        points
+                        line.points
                             .iter()
-                            .map(|(_, bits)| f64::from_bits(*bits))
+                            .map(|&(_, bits)| {
+                                f64::from_bits(u64::from_str_radix(bits, 16).unwrap())
+                            })
                             .collect::<Vec<_>>(),
                     )));
                     let time = axis(&times);
@@ -421,8 +386,7 @@ fn timestamp_matches_prometheus() {
                             &timestamps,
                         )
                     } else {
-                        // Any evaluated series holding the selected points: only where it holds
-                        // values matters to `timestamp`.
+                        // `timestamp` reads only where the series holds values.
                         let mut builder = GridSeriesBuilder::try_new(schema.clone()).unwrap();
                         for at in &timestamps {
                             builder
@@ -440,19 +404,20 @@ fn timestamp_matches_prometheus() {
                     }
                 }
                 "result" => {
-                    let values = points
+                    let values = line
+                        .float_points()
                         .into_iter()
-                        .map(|(position, bits)| (position as usize, vec![Some(bits)]))
+                        .map(|(position, bits)| (position, vec![Some(bits)]))
                         .collect::<Vec<_>>();
                     expected.insert(labels, values);
                 }
                 other => panic!("unexpected line {other}"),
             }
         }
-        assert_eq!(actual, expected, "{case}");
+        assert_eq!(actual, expected, "{}", case.expr.unwrap());
         checked += 1;
     }
-    assert!(checked > 40, "{checked}");
+    assert_eq!(checked, 44);
 }
 
 /// The series `info()` reads holds the original time in milliseconds, keeps its labels, and

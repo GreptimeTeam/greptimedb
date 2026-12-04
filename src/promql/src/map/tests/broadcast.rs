@@ -307,7 +307,7 @@ fn time_varying_scalar_preflight_rejects_unsupported_data_even_outside_overlap()
     }
 }
 
-/// F: a vector–scalar operation between two sparse operands aligns by shared runs, not by
+/// A vector–scalar operation between two sparse operands aligns by shared runs, not by
 /// subtracting first positions, and reports the surviving positions as their own runs.
 ///
 /// Vector positions 1, 5 and 9; scalar positions 5 and 9. Only 5 and 9 are evaluated, and the
@@ -442,39 +442,11 @@ fn parameterized_math_matches_prometheus() {
 
     use crate::grid_series::reference::{Labels, Points, labels_of, points_of};
 
-    let parse = |line: &str| -> (Labels, Points) {
-        let (labels, points) = line.split_once(" ;").unwrap();
-        let labels = labels
-            .split(',')
-            .filter(|pair| *pair != "-")
-            .map(|pair| {
-                let (name, value) = pair.split_once('=').unwrap();
-                (name.to_string(), value.to_string())
-            })
-            .collect();
-        let points = points
-            .split_whitespace()
-            .map(|point| {
-                let (index, bits) = point.split_once(':').unwrap();
-                (
-                    index.parse().unwrap(),
-                    u64::from_str_radix(bits, 16).unwrap(),
-                )
-            })
-            .collect();
-        (labels, points)
-    };
     let mut checked = 0;
-    for case in include_str!("../scalar_parameter_cases.txt")
-        .split("end\n")
-        .filter(|case| case.contains("case "))
-    {
-        let lines: Vec<&str> = case.lines().filter(|line| !line.starts_with('#')).collect();
-        let name = lines[0].strip_prefix("case ").unwrap();
-        let points: u64 = lines[2].split_whitespace().nth(3).unwrap().parse().unwrap();
-        let grid = Arc::new(
-            EvalGrid::try_new(GridSpec::try_new(100_000, 10_000, points).unwrap()).unwrap(),
-        );
+    for case in crate::golden::blocks(include_str!("../scalar_parameter_cases.txt")) {
+        assert!(case.error.is_none(), "{}: expects no errors", case.header);
+        let name = case.header;
+        let grid = Arc::new(EvalGrid::try_new(case.grid).unwrap());
         let input_schema = Arc::new(SeriesSchema {
             fields: vec![FieldSpec {
                 name: "value".into(),
@@ -484,10 +456,9 @@ fn parameterized_math_matches_prometheus() {
         });
         let sparse_series = crate::grid_series::reference::sparse_series;
         let (mut inputs, mut parameters, mut expected) = (Vec::new(), Vec::new(), BTreeMap::new());
-        for line in &lines[3..] {
-            let (kind, rest) = line.split_once(' ').unwrap();
-            let (labels, values) = parse(rest);
-            match kind {
+        for line in &case.lines {
+            let (labels, values) = (line.labels(','), line.float_points());
+            match line.kind {
                 "series" => inputs.extend(sparse_series(&input_schema, &labels, &values)),
                 // A parameter is `scalar(p)`: unlabelled, with a value at every point.
                 "param" => parameters.push(
@@ -532,10 +503,15 @@ fn parameterized_math_matches_prometheus() {
                 })
                 .collect()
         };
-        assert_eq!(canonical(actual), canonical(expected), "{case}");
+        assert_eq!(
+            canonical(actual),
+            canonical(expected),
+            "{}",
+            case.expr.unwrap()
+        );
         checked += 1;
     }
-    assert!(checked >= 40, "{checked}");
+    assert_eq!(checked, 41);
 }
 
 /// Parameters are read at each point of the input, whether they cover the grid or not: a point

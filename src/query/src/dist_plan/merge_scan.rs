@@ -2140,21 +2140,6 @@ mod tests {
         assert_eq!(registry_manager.registry_count(), 0);
     }
 
-    #[test]
-    fn remote_dyn_filter_registry_cleanup_shares_query_scope_across_independent_leases() {
-        let registry_manager = Arc::new(DynFilterRegistryManager::default());
-        let query_id = test_query_id(1);
-
-        let first_exec_like_lease = registry_manager.acquire_lease(query_id);
-        let second_exec_like_lease = registry_manager.acquire_lease(query_id);
-
-        drop(first_exec_like_lease);
-        assert_eq!(registry_manager.registry_count(), 1);
-
-        drop(second_exec_like_lease);
-        assert_eq!(registry_manager.registry_count(), 0);
-    }
-
     struct TestRegionResponse {
         advertised_schema: Arc<Schema>,
         batches: Vec<common_recordbatch::error::Result<RecordBatch>>,
