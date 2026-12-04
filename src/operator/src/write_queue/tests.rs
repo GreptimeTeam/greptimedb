@@ -343,16 +343,31 @@ fn test_entry_id_exhaustion_rejects_without_leaking_charge() {
     let ledger = MemoryLedger::new(10_000, 10);
     let admission = Admission::with_next_entry_id(ledger.clone(), EntryId::MAX - 1);
 
-    let admitted = admission.publish(record(10)).unwrap();
-    assert_eq!(admitted.record().entry_id(), Some(EntryId::MAX - 1));
-    drop(admitted);
-    assert_eq!(ledger.retained_bytes(), 0);
-    assert_eq!(ledger.retained_records(), 0);
+    let first = admission.publish(record(10)).unwrap();
+    assert_eq!(first.record().entry_id(), Some(EntryId::MAX - 1));
+    let second = admission.publish(record(10)).unwrap();
+    assert_eq!(second.record().entry_id(), Some(EntryId::MAX));
+
+    let retained = 2 * expected_record_bytes(10);
+    assert_eq!(ledger.retained_bytes(), retained);
+    assert_eq!(ledger.retained_records(), 2);
 
     // The counter stops instead of wrapping to zero.
     match admission.publish(record(10)) {
         Err(reason) => assert_eq!(reason, RejectReason::IdExhausted),
         Ok(_) => panic!("expected entry id exhaustion to reject admission"),
+    }
+    assert_eq!(ledger.retained_bytes(), retained);
+    assert_eq!(ledger.retained_records(), 2);
+
+    drop(first);
+    drop(second);
+    assert_eq!(ledger.retained_bytes(), 0);
+    assert_eq!(ledger.retained_records(), 0);
+
+    match admission.publish(record(10)) {
+        Err(reason) => assert_eq!(reason, RejectReason::IdExhausted),
+        Ok(_) => panic!("expected exhausted admission to stay exhausted"),
     }
     assert_eq!(ledger.retained_bytes(), 0);
     assert_eq!(ledger.retained_records(), 0);

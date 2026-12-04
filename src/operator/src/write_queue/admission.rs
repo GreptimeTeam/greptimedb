@@ -62,18 +62,19 @@ struct AdmissionInner {
 
 struct AdmissionState {
     queue: QueueState,
-    /// Unique only within this admission and its clones; see
+    /// The next entry id to assign, unique only within this admission and its
+    /// clones; `None` once the id space is exhausted. See
     /// [`EntryId`](crate::write_queue::record::EntryId).
-    next_entry_id: EntryId,
+    next_entry_id: Option<EntryId>,
 }
 
 impl Admission {
     /// Creates an open admission boundary over the given ledger.
     pub fn new(ledger: MemoryLedger) -> Self {
-        Self::with_id_counter(ledger, 0)
+        Self::with_id_counter(ledger, Some(0))
     }
 
-    fn with_id_counter(ledger: MemoryLedger, next_entry_id: EntryId) -> Self {
+    fn with_id_counter(ledger: MemoryLedger, next_entry_id: Option<EntryId>) -> Self {
         Self {
             inner: Arc::new(AdmissionInner {
                 state: Mutex::new(AdmissionState {
@@ -88,7 +89,7 @@ impl Admission {
     /// Creates an admission whose entry-id counter starts at `next_entry_id`.
     #[cfg(test)]
     pub(crate) fn with_next_entry_id(ledger: MemoryLedger, next_entry_id: EntryId) -> Self {
-        Self::with_id_counter(ledger, next_entry_id)
+        Self::with_id_counter(ledger, Some(next_entry_id))
     }
 
     /// Applies one queue lifecycle transition to the state shared by all clones.
@@ -150,10 +151,10 @@ impl Admission {
         {
             return Err(RejectReason::ForeignCharge);
         }
-        // Entry ids are finite; check availability before taking any reservation,
-        // but commit the counter only after every fallible step succeeds.
-        let entry_id = state.next_entry_id;
-        let next_entry_id = entry_id.checked_add(1).ok_or(RejectReason::IdExhausted)?;
+        // Entry ids are finite: the next id is read without consuming the
+        // counter; its successor is committed only after every fallible step
+        // succeeds.
+        let entry_id = state.next_entry_id.ok_or(RejectReason::IdExhausted)?;
 
         let charges = self.inner.ledger.reserve_admission(exclusive_bytes)?;
         // Sample the retry window only after the reservation succeeds, so time
@@ -161,7 +162,8 @@ impl Admission {
         record
             .start_admission_window(Instant::now())
             .map_err(|_| RejectReason::DeadlineOverflow)?;
-        state.next_entry_id = next_entry_id;
+        // `u64::MAX` is assignable; its successor is the exhausted state.
+        state.next_entry_id = entry_id.checked_add(1);
 
         record.assign_entry_id(entry_id);
         // This transition is the publication linearization point: the retry
@@ -332,7 +334,7 @@ mod tests {
             .unwrap_or_else(|error| error.into_inner());
         // Inspect the guarded value without clearing the poison marker.
         assert_eq!(state.queue, QueueState::Open);
-        assert_eq!(state.next_entry_id, 0);
+        assert_eq!(state.next_entry_id, Some(0));
         drop(state);
         assert!(admission.inner.state.is_poisoned());
     }
