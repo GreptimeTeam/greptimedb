@@ -211,6 +211,62 @@ WHERE p.p_id < 200
 GROUP BY b.b_id
 ORDER BY b.b_id;
 
+
+
+-- A left outer join keeps the rows of the probe table, i.e. of the side the regions hold, so the
+-- build table is the side that is materialized and broadcast. The probe rows of key 30 and of the
+-- NULL key have no build partner: the region that holds them null-extends them exactly once,
+-- while no row of the build table is appended once per region.
+-- SQLNESS PROTOCOL MYSQL
+-- SQLNESS REPLACE (-+) -
+-- SQLNESS REPLACE (\s\s+) _
+-- SQLNESS REPLACE (RoundRobinBatch.*) REDACTED
+-- SQLNESS REPLACE (Hash.*) REDACTED
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (SeqScan:.*) SeqScan
+-- SQLNESS REPLACE (metrics=.*) REDACTED
+EXPLAIN ANALYZE VERBOSE SELECT p.p_id, p.p_key, p.p_val, b.b_id, b.b_key, b.b_val
+FROM dist_join_probe p LEFT JOIN dist_join_build b
+ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
+WHERE p.p_id < 200
+ORDER BY p.p_val, p.p_id, b.b_val, b.b_id;
+
+-- The rewritten left outer join returns every probe row of the query once.
+-- SQLNESS PROTOCOL MYSQL
+SELECT p.p_id, p.p_key, p.p_val, b.b_id, b.b_key, b.b_val
+FROM dist_join_probe p LEFT JOIN dist_join_build b
+ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
+WHERE p.p_id < 200
+ORDER BY p.p_val, p.p_id, b.b_val, b.b_id;
+
+-- A right outer join keeps the rows of its right side, so the probe table has to be that side and
+-- the small build table the left, materialized one. The result is the mirror image of the left
+-- outer join above: the same probe rows once, with the unmatched ones null-extended on the build
+-- side.
+-- SQLNESS PROTOCOL MYSQL
+-- SQLNESS REPLACE (-+) -
+-- SQLNESS REPLACE (\s\s+) _
+-- SQLNESS REPLACE (RoundRobinBatch.*) REDACTED
+-- SQLNESS REPLACE (Hash.*) REDACTED
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (SeqScan:.*) SeqScan
+-- SQLNESS REPLACE (metrics=.*) REDACTED
+EXPLAIN ANALYZE VERBOSE SELECT p.p_id, p.p_key, p.p_val, b.b_id, b.b_key, b.b_val
+FROM dist_join_build b RIGHT JOIN dist_join_probe p
+ON b.b_key = p.p_key AND p.p_val + b.b_val > 105
+WHERE p.p_id < 200
+ORDER BY p.p_val, p.p_id, b.b_val, b.b_id;
+
+-- The rewritten right outer join returns the rows of the plain right outer join.
+-- SQLNESS PROTOCOL MYSQL
+SELECT p.p_id, p.p_key, p.p_val, b.b_id, b.b_key, b.b_val
+FROM dist_join_build b RIGHT JOIN dist_join_probe p
+ON b.b_key = p.p_key AND p.p_val + b.b_val > 105
+WHERE p.p_id < 200
+ORDER BY p.p_val, p.p_id, b.b_val, b.b_id;
+
+DROP TABLE dist_join_probe;
+
 DROP TABLE dist_join_probe;
 
 DROP TABLE dist_join_build;

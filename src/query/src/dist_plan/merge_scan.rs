@@ -1717,6 +1717,7 @@ mod tests {
     use common_error::ext::{ErrorExt, PlainError};
     use common_error::status_code::StatusCode;
     use common_meta::peer::Peer;
+    use common_query::logical_plan::SubstraitPlanDecoder;
     use common_query::request::{
         INITIAL_REMOTE_DYN_FILTER_REGISTRATIONS_EXTENSION_KEY, InitialDynFilterRegs,
     };
@@ -1760,7 +1761,7 @@ mod tests {
     use crate::dist_plan::materialize_exec::test_support::CountingBuild;
     use crate::dist_plan::materialized_input::find_slot;
     use crate::options::QueryOptions;
-    use crate::query_engine::{QueryEngineContext, QueryEngineState};
+    use crate::query_engine::{DefaultPlanDecoder, QueryEngineContext, QueryEngineState};
     use crate::region_query::RegionQueryHandler;
 
     fn test_target(id: u64) -> crate::region_query::RegionQueryTarget {
@@ -2433,6 +2434,360 @@ mod tests {
                 "iteration {iteration} encodes the batches it materialized"
             );
         }
+    }
+
+    /// Runs the shipped remote join of a broadcast stage for its own region: the join is the one
+    /// the region decodes from the payload of the stage, its build side comes from the batches the
+    /// frontend bound into the data slot, and its probe side from the rows of this region.
+    struct OuterJoinRegionQueryHandler {
+        probe_schema: arrow_schema::SchemaRef,
+        probe_rows: StdHashMap<RegionId, Vec<DfRecordBatch>>,
+        requests: Mutex<Vec<common_query::request::QueryRequest>>,
+    }
+
+    impl OuterJoinRegionQueryHandler {
+        fn new(
+            probe_schema: arrow_schema::SchemaRef,
+            probe_rows: impl IntoIterator<Item = (RegionId, Vec<DfRecordBatch>)>,
+        ) -> Self {
+            Self {
+                probe_schema,
+                probe_rows: probe_rows.into_iter().collect(),
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl RegionQueryHandler for OuterJoinRegionQueryHandler {
+        async fn select_target(
+            &self,
+            _read_preference: ReadPreference,
+            _region_id: RegionId,
+        ) -> crate::error::Result<crate::region_query::RegionQueryTarget> {
+            Ok(test_target(1))
+        }
+
+        async fn do_get(
+            &self,
+            _target: &crate::region_query::RegionQueryTarget,
+            request: common_query::request::QueryRequest,
+        ) -> crate::error::Result<common_recordbatch::SendableRecordBatchStream> {
+            use datafusion::datasource::{DefaultTableSource, MemTable};
+            use datafusion::physical_plan::collect;
+            use datafusion::prelude::SessionContext;
+
+            // The region plans the payload the stage encoded, not the logical plan the frontend
+            // built: a payload the consumer cannot decode must fail here.
+            let prepared = request
+                .prepared_plan
+                .clone()
+                .expect("a broadcast stage ships its remote join encoded");
+            let decoding = SessionContext::new();
+            let probe_table = MemTable::try_new(self.probe_schema.clone(), vec![Vec::new()])
+                .expect("the probe fragment of the region scans as a table");
+            decoding
+                .register_table("probe", Arc::new(probe_table))
+                .expect("the region resolves the probe table of the payload");
+            let decoder = DefaultPlanDecoder::new(decoding.state().clone(), &QueryContext::arc())
+                .expect("the state of the region decodes a plan");
+            let decoded = decoder
+                .decode(prepared, decoding.state().catalog_list().clone(), false)
+                .await
+                .expect("the region decodes the shipped join");
+            let LogicalPlan::Join(join) = &decoded else {
+                panic!(
+                    "the remote template of a broadcast join is a join, got:\n{}",
+                    decoded.display_indent()
+                );
+            };
+            // The region only holds its own rows of the probe fragment.
+            let probe_rows = self
+                .probe_rows
+                .get(&request.region_id)
+                .cloned()
+                .unwrap_or_default();
+            let side = |alias: &str, schema: &DFSchema, batches: Vec<DfRecordBatch>| {
+                let table = MemTable::try_new(Arc::new(schema.as_arrow().clone()), vec![batches])
+                    .expect("the rows of a side match its schema");
+                LogicalPlanBuilder::scan(
+                    alias,
+                    Arc::new(DefaultTableSource::new(Arc::new(table))),
+                    None,
+                )
+                .expect("a memory stage scans as a table")
+                .build()
+                .expect("a scan is a plan")
+            };
+            let build = side("build", join.left.schema(), slot_batches(&join.left));
+            let probe = side("probe", join.right.schema(), probe_rows);
+            let plan = LogicalPlan::Join(
+                datafusion_expr::Join::try_new(
+                    Arc::new(build),
+                    Arc::new(probe),
+                    join.on.clone(),
+                    join.filter.clone(),
+                    join.join_type,
+                    join.join_constraint,
+                    join.null_equality,
+                    join.null_aware,
+                )
+                .expect("the shipped join rebuilds over the rows of this region"),
+            );
+            self.requests.lock().unwrap().push(request);
+
+            let state = SessionStateBuilder::new().build();
+            let physical = state
+                .create_physical_plan(&plan)
+                .await
+                .expect("the shipped join plans for the rows of this region");
+            let batches = collect(physical, state.task_ctx())
+                .await
+                .expect("the shipped join runs on the rows of this region");
+            let schema = Arc::new(
+                Schema::try_from(plan.schema().as_arrow().clone())
+                    .expect("the join schema converts to a record batch schema"),
+            );
+            Ok(Box::pin(TestRecordBatchStream {
+                schema: schema.clone(),
+                batches: batches
+                    .into_iter()
+                    .map(|batch| Ok(RecordBatch::from_df_record_batch(schema.clone(), batch)))
+                    .collect(),
+            }))
+        }
+
+        async fn handle_remote_dyn_filter_update(
+            &self,
+            _target: &crate::region_query::RegionQueryTarget,
+            _query_id: String,
+            _update: api::v1::region::RemoteDynFilterUpdate,
+        ) -> crate::error::Result<()> {
+            unimplemented!("test only")
+        }
+
+        async fn handle_remote_dyn_filter_unregister(
+            &self,
+            _target: &crate::region_query::RegionQueryTarget,
+            _query_id: String,
+            _unregister: api::v1::region::RemoteDynFilterUnregister,
+        ) -> crate::error::Result<()> {
+            unimplemented!("test only")
+        }
+    }
+
+    /// The build rows the frontend bound into the data slot of `plan`.
+    fn slot_batches(plan: &LogicalPlan) -> Vec<DfRecordBatch> {
+        find_slot(plan)
+            .expect("the plan carries the data slot")
+            .batches()
+            .to_vec()
+    }
+
+    /// The rows `(build key, probe key)` the broadcast outer join `join_type` returns over two
+    /// probe regions, with the build side on the left of the remote join.
+    async fn broadcast_outer_join_rows(
+        join_type: datafusion_expr::JoinType,
+        build_rows: &[(i64, i64)],
+    ) -> Vec<(Option<i64>, Option<i64>)> {
+        use arrow::array::Int64Array;
+        use datafusion::datasource::{DefaultTableSource, MemTable};
+        use futures_util::TryStreamExt;
+
+        let build_schema = int64_schema(&["b_key", "b_val"]);
+        let probe_schema = int64_schema(&["p_key", "p_val"]);
+        let build_batches = if build_rows.is_empty() {
+            Vec::new()
+        } else {
+            vec![
+                record_batch(
+                    build_schema.clone(),
+                    vec![
+                        Arc::new(Int64Vector::from_slice(
+                            build_rows.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
+                        )) as _,
+                        Arc::new(Int64Vector::from_slice(
+                            build_rows.iter().map(|(_, val)| *val).collect::<Vec<_>>(),
+                        )) as _,
+                    ],
+                )
+                .into_df_record_batch(),
+            ]
+        };
+        // Each region holds one probe row with a build partner and one without.
+        let probe_batches = [
+            (
+                RegionId::new(1024, 1),
+                vec![
+                    record_batch(
+                        probe_schema.clone(),
+                        vec![
+                            Arc::new(Int64Vector::from_slice([1, 9])) as _,
+                            Arc::new(Int64Vector::from_slice([100, 900])) as _,
+                        ],
+                    )
+                    .into_df_record_batch(),
+                ],
+            ),
+            (
+                RegionId::new(1024, 2),
+                vec![
+                    record_batch(
+                        probe_schema.clone(),
+                        vec![
+                            Arc::new(Int64Vector::from_slice([2, 8])) as _,
+                            Arc::new(Int64Vector::from_slice([200, 800])) as _,
+                        ],
+                    )
+                    .into_df_record_batch(),
+                ],
+            ),
+        ];
+
+        let slot = MaterializedInput::new(
+            Arc::new(
+                DFSchema::try_from_qualified_schema("build", build_schema.arrow_schema().as_ref())
+                    .unwrap(),
+            ),
+            Vec::new(),
+        );
+        let probe_table =
+            MemTable::try_new(probe_schema.arrow_schema().clone(), vec![Vec::new()]).unwrap();
+        let probe_scan = LogicalPlanBuilder::scan(
+            "probe",
+            Arc::new(DefaultTableSource::new(Arc::new(probe_table))),
+            None,
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        let template = LogicalPlan::Join(
+            datafusion_expr::Join::try_new(
+                Arc::new(slot.into_logical_plan()),
+                Arc::new(probe_scan),
+                vec![(col("build.b_key"), col("probe.p_key"))],
+                None,
+                join_type,
+                datafusion_expr::JoinConstraint::On,
+                datafusion_common::NullEquality::NullEqualsNothing,
+                false,
+            )
+            .unwrap(),
+        );
+
+        let (build, _executions) =
+            CountingBuild::new(build_batches, build_schema.arrow_schema().clone());
+        let handler = Arc::new(OuterJoinRegionQueryHandler::new(
+            probe_schema.arrow_schema().clone(),
+            probe_batches,
+        ));
+        let exec = MergeScanExec::new(
+            &SessionStateBuilder::new().build(),
+            TableName::new("catalog", "schema", "table"),
+            vec![RegionId::new(1024, 1), RegionId::new(1024, 2)],
+            template.clone(),
+            template.schema().as_arrow(),
+            handler.clone(),
+            QueryContext::arc(),
+            1,
+            None,
+            false,
+        )
+        .unwrap()
+        .with_broadcast(MergeScanBroadcast::new(Arc::new(MaterializeExec::new(
+            build,
+        ))));
+
+        let batches = exec
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(
+            2,
+            handler.requests.lock().unwrap().len(),
+            "one request per probe region"
+        );
+
+        let mut rows = Vec::new();
+        for batch in &batches {
+            assert_eq!(
+                template.schema().as_arrow(),
+                batch.schema().as_ref(),
+                "every region returns the columns of the broadcast stage"
+            );
+            let build_key = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let probe_key = batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            for row in 0..batch.num_rows() {
+                rows.push((
+                    (!build_key.is_null(row)).then(|| build_key.value(row)),
+                    (!probe_key.is_null(row)).then(|| probe_key.value(row)),
+                ));
+            }
+        }
+        rows.sort();
+
+        rows
+    }
+
+    /// The build rows of the tests below: keys 1 and 2 have a probe partner, key 3 holds no
+    /// probe row at all.
+    const BUILD_ROWS: [(i64, i64); 3] = [(1, 10), (2, 20), (3, 30)];
+
+    /// An outer join over a broadcast stage keeps its row counts over several regions: the
+    /// unmatched rows of the preserved probe side are appended by the one region that holds them,
+    /// while the broadcast copy must never append its own.
+    #[tokio::test]
+    async fn merge_scan_broadcast_outer_join_keeps_row_counts() {
+        // The remote join is `RIGHT(broadcast build, probe fragment)`: the probe rows of key 1
+        // and 2 match, those of key 9 and 8 do not and are null-extended once, and the build row
+        // of key 3 matches nothing and is dropped.
+        assert_eq!(
+            vec![
+                (None, Some(8)),
+                (None, Some(9)),
+                (Some(1), Some(1)),
+                (Some(2), Some(2)),
+            ],
+            broadcast_outer_join_rows(datafusion_expr::JoinType::Right, &BUILD_ROWS).await
+        );
+
+        // The counterfactual: `LEFT(broadcast build, probe fragment)` keeps the rows of the
+        // broadcast copy, so both regions append the build rows they did not match.
+        let wrong = broadcast_outer_join_rows(datafusion_expr::JoinType::Left, &BUILD_ROWS).await;
+        assert_eq!(
+            2,
+            wrong
+                .iter()
+                .filter(|(build_key, probe_key)| *build_key == Some(3) && probe_key.is_none())
+                .count(),
+            "the unmatched build row appears once per probe region, got: {wrong:?}"
+        );
+    }
+
+    /// An empty build side leaves every probe row unmatched: the preserved probe rows of both
+    /// regions are null-extended on the build columns, once each, and no row is appended for the
+    /// build side that holds none.
+    #[tokio::test]
+    async fn merge_scan_broadcast_outer_join_without_build_rows() {
+        assert_eq!(
+            vec![
+                (None, Some(1)),
+                (None, Some(2)),
+                (None, Some(8)),
+                (None, Some(9)),
+            ],
+            broadcast_outer_join_rows(datafusion_expr::JoinType::Right, &[]).await
+        );
     }
 
     /// The values of the data slot of a plan.

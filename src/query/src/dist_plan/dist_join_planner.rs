@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Cost statistics of the materialized broadcast join rewrite for `INNER` joins of two
-//! distributed scans.
+//! Materialized broadcast join rewrite for `INNER`, `LEFT` and `RIGHT` joins of two distributed
+//! scans.
 //!
 //! The rewrite itself lives in
 //! [`DatafusionQueryEngine::create_physical_plan`](crate::datafusion::DatafusionQueryEngine),
@@ -24,6 +24,11 @@
 //! `MAX_BROADCAST_BUILD_BYTES`. The plan it runs on already carries the `MergeScan` boundaries
 //! `DistPlannerAnalyzer` assigns; the broadcast stage the rewrite builds publishes no remote
 //! dynamic filter producer id.
+//!
+//! An outer join is only rewritten when the side it keeps is the probe side: the build side is
+//! replicated to every probe region, so the unmatched rows of the build side would be appended
+//! once per region instead of once per query. The heuristic prices both orientations of such a
+//! join and only materializes the side opposite to the one it keeps.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -88,6 +93,9 @@ impl DistJoinStats {
     /// approximate disk sizes the regions report, not a measured or predicted amount of network
     /// traffic.
     ///
+    /// The cost of a broadcast build side does not depend on the join type: an outer join only
+    /// constrains which of the two orientations the rewrite is allowed to take.
+    ///
     /// A missing table or an overflowing product means "no". A zero `total_bytes` never gets here:
     /// a table with a zero-sized region has no statistics at all.
     pub fn favors_right_build(&self, probe: TableId, build: TableId) -> bool {
@@ -105,6 +113,10 @@ impl DistJoinStats {
 }
 
 /// The base tables of one plausible candidate join of the cost heuristic.
+///
+/// Both orientations of the candidate are priced with the statistics of the two tables, and the
+/// rewrite takes the one whose resulting probe side keeps what the join returns: an outer join
+/// prices the left table as the build side when it keeps its right side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CandidateJoin {
     /// The base table of the left side, used as the candidate region-driving side.
@@ -113,9 +125,13 @@ pub(crate) struct CandidateJoin {
     pub build: TableId,
 }
 
-/// Returns the candidate joins of the analyzed `plan`: the `INNER` joins whose condition
-/// compares two sides that each resolve to a single physical base table, with two different
-/// tables on the two sides.
+/// Returns the candidate joins of the analyzed `plan`, i.e. of its `EXPLAIN`/`EXPLAIN ANALYZE`
+/// input: the `INNER`, `LEFT` and `RIGHT` joins whose condition compares two sides that each
+/// resolve to a single physical base table, with two different tables on the two sides.
+///
+/// Both orientations of a candidate are priced, and the rewrite then only takes the one that
+/// leaves the preserved side of an outer join on the probe side. A candidate therefore lists
+/// both tables of the outer join, whichever side each of them is materialized on.
 ///
 /// A join of one table with itself, e.g. under two aliases, can never satisfy `N * B < B`, so it
 /// is left out and its statistics are never fetched.
@@ -129,7 +145,10 @@ pub(crate) struct CandidateJoin {
 pub(crate) fn candidate_joins(plan: &LogicalPlan) -> Vec<CandidateJoin> {
     fn collect(plan: &LogicalPlan, candidates: &mut Vec<CandidateJoin>) {
         if let LogicalPlan::Join(join) = plan
-            && join.join_type == JoinType::Inner
+            && matches!(
+                join.join_type,
+                JoinType::Inner | JoinType::Left | JoinType::Right
+            )
             && join.join_constraint != JoinConstraint::Using
             && has_join_equality(join)
             && let (Some(probe), Some(build)) = (
@@ -765,17 +784,47 @@ mod tests {
             .unwrap();
         assert!(candidate_joins(&cross).is_empty());
 
-        // Only `INNER` joins are candidates.
-        let left = LogicalPlanBuilder::from(table_scan("t1", 1, "t1"))
-            .join_on(
-                table_scan("t2", 2, "t2"),
-                JoinType::Left,
-                vec![col("t1.number").eq(col("t2.number"))],
-            )
-            .unwrap()
-            .build()
-            .unwrap();
-        assert!(candidate_joins(&left).is_empty());
+        // `LEFT` and `RIGHT` joins are candidates too: the rewrite materializes the side
+        // opposite to the one the join keeps, so both tables of the pair are priced.
+        for join_type in [JoinType::Left, JoinType::Right] {
+            let outer = LogicalPlanBuilder::from(table_scan("t1", 1, "t1"))
+                .join_on(
+                    table_scan("t2", 2, "t2"),
+                    join_type,
+                    vec![col("t1.number").eq(col("t2.number"))],
+                )
+                .unwrap()
+                .build()
+                .unwrap();
+            assert_eq!(
+                vec![CandidateJoin { probe: 1, build: 2 }],
+                candidate_joins(&outer),
+                "case: {join_type:?}"
+            );
+        }
+
+        // The joins a broadcast cannot serve are no candidates either.
+        for join_type in [
+            JoinType::Full,
+            JoinType::LeftSemi,
+            JoinType::LeftAnti,
+            JoinType::RightSemi,
+            JoinType::RightAnti,
+        ] {
+            let unsupported = LogicalPlanBuilder::from(table_scan("t1", 1, "t1"))
+                .join_on(
+                    table_scan("t2", 2, "t2"),
+                    join_type,
+                    vec![col("t1.number").eq(col("t2.number"))],
+                )
+                .unwrap()
+                .build()
+                .unwrap();
+            assert!(
+                candidate_joins(&unsupported).is_empty(),
+                "case: {join_type:?}"
+            );
+        }
 
         // The join of two joins is no candidate itself (its sides are not base tables), while the
         // candidates of its inputs are collected: the rewrite applies at every join node.
