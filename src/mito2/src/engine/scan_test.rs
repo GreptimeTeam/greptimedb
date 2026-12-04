@@ -28,11 +28,11 @@ use common_error::status_code::StatusCode;
 use common_recordbatch::{DfRecordBatch, RecordBatches};
 use common_test_util::flight::encode_to_flight_data;
 use common_time::Timestamp;
-use datafusion::physical_plan::VerboseDisplay;
 use datafusion::physical_plan::expressions::{
     BinaryExpr, Column, DynamicFilterPhysicalExpr, lit as physical_lit,
 };
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
+use datafusion::physical_plan::{VerboseDisplay, displayable};
 use datafusion_common::ScalarValue;
 use datafusion_expr::{Operator, col, lit};
 use datatypes::arrow::array::{
@@ -63,6 +63,7 @@ use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
 use store_api::storage::{
     FileId, RegionId, ScanRequest, TimeSeriesDistribution, TimeSeriesRowSelector,
 };
+use table::table::scan::RegionScanExec;
 
 use crate::config::MitoConfig;
 use crate::error::Error;
@@ -2938,6 +2939,78 @@ async fn test_max_concurrent_scan_files_with_format(flat_format: bool, estimated
         let error = scanner.check_scan_limit().unwrap_err();
         assert_eq!(StatusCode::RateLimited, error.status_code());
     }
+}
+
+#[tokio::test]
+async fn test_scan_tree_render() -> Result<(), Box<dyn std::error::Error>> {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    for (id, append_mode, distribution, expected) in [
+        (
+            1,
+            false,
+            None,
+            "\
+┌───────────────────────────┐
+│       RegionScanExec      │
+│    --------------------   │
+│          SeqScan          │
+│                           │
+│       partitions: 1       │
+│      region: 1(0, 1)      │
+└───────────────────────────┘
+",
+        ),
+        (
+            2,
+            true,
+            None,
+            "\
+┌───────────────────────────┐
+│       RegionScanExec      │
+│    --------------------   │
+│       UnorderedScan       │
+│                           │
+│       partitions: 1       │
+│      region: 2(0, 2)      │
+└───────────────────────────┘
+",
+        ),
+        (
+            3,
+            false,
+            Some(TimeSeriesDistribution::PerSeries),
+            "\
+┌───────────────────────────┐
+│       RegionScanExec      │
+│    --------------------   │
+│         SeriesScan        │
+│                           │
+│        mode: legacy       │
+│       partitions: 1       │
+│      region: 3(0, 3)      │
+└───────────────────────────┘
+",
+        ),
+    ] {
+        let region_id = RegionId::new(0, id);
+        let create = CreateRequestBuilder::new()
+            .insert_option("append_mode", &append_mode.to_string())
+            .build();
+        engine
+            .handle_request(region_id, RegionRequest::Create(create))
+            .await?;
+
+        let request = ScanRequest {
+            distribution,
+            ..Default::default()
+        };
+        let scanner = engine.handle_query(region_id, request.clone()).await?;
+        let plan = RegionScanExec::new(scanner, request, None)?;
+        let tree = displayable(&plan).tree_render().to_string();
+        assert_eq!(expected, tree, "Expected:\n{expected}Actual:\n{tree}");
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -6555,7 +6628,6 @@ async fn test_mito_handle_query_raw_series_candidate_projection_and_mvcc() {
     use common_query::series_frame::{series_frame_ordering, unpack_raw_series};
     use datafusion::execution::TaskContext;
     use datafusion::physical_plan::ExecutionPlan;
-    use table::table::scan::RegionScanExec;
     let native_scanner = engine
         .handle_query(region_id, request.clone())
         .await
@@ -7430,7 +7502,6 @@ async fn test_mito_raw_series_int64_predicate_uses_original_precision() {
     use datafusion::execution::TaskContext;
     use datafusion::physical_plan::ExecutionPlan;
     use datatypes::series::SeriesOrdering;
-    use table::table::scan::RegionScanExec;
     let native_request = ScanRequest {
         projection: Some(vec![2, 3]),
         filters: vec![
@@ -7763,7 +7834,6 @@ async fn test_mito_raw_series_invalid_binding_before_legacy_read() {
     // wrappers installed after planning must be caught at execute time.
     use datafusion::execution::TaskContext;
     use datafusion::physical_plan::ExecutionPlan;
-    use table::table::scan::RegionScanExec;
     let dynamic_request = ScanRequest {
         distribution: Some(TimeSeriesDistribution::PerSeries),
         preserve_pk_dictionary_encoding: true,

@@ -35,6 +35,7 @@ use common_telemetry::{debug, error, tracing, warn};
 use common_time::Timestamp;
 use common_time::range::TimestampRange;
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
+use datafusion::physical_plan::DisplayFormatType;
 use datafusion::physical_plan::expressions::DynamicFilterPhysicalExpr;
 use datafusion_common::pruning::PruningStatistics;
 use datafusion_common::{Column, ScalarValue, ToDFSchema};
@@ -54,7 +55,7 @@ use smallvec::SmallVec;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataRef};
 use store_api::region_engine::{
-    PartitionRange, RegionScannerRef, ScannerProperties, TimeRangeFingerprint,
+    PartitionRange, RegionScanner, RegionScannerRef, ScannerProperties, TimeRangeFingerprint,
 };
 use store_api::storage::{
     ColumnId, RegionId, ScanRequest, SequenceNumber, SequenceRange, TimeSeriesDistribution,
@@ -80,6 +81,7 @@ use crate::read::flat_projection::FlatProjectionMapper;
 use crate::read::range::{FileRangeBuilder, MemRangeBuilder, RangeMeta, RowGroupIndex};
 use crate::read::range_cache::{ScanRequestFingerprint, implied_time_range_from_exprs};
 use crate::read::read_columns::ReadColumns;
+use crate::read::scan_util::PartitionMetricsList;
 use crate::read::seq_scan::SeqScan;
 use crate::read::series_scan::SeriesScan;
 use crate::read::stream::ScanBatchStream;
@@ -178,7 +180,7 @@ impl Scanner {
 
     /// Sets the target partitions for the scanner. It can controls the parallelism of the scanner.
     pub(crate) fn set_target_partitions(&mut self, target_partitions: usize) {
-        use store_api::region_engine::{PrepareRequest, RegionScanner};
+        use store_api::region_engine::PrepareRequest;
 
         let request = PrepareRequest::default().with_target_partitions(target_partitions);
         match self {
@@ -2415,8 +2417,42 @@ impl StreamContext {
             .collect()
     }
 
+    /// Formats a region scanner for an EXPLAIN plan.
+    pub(crate) fn format_scan(
+        &self,
+        scanner: &dyn RegionScanner,
+        metrics: &PartitionMetricsList,
+        mode: Option<&str>,
+        format: DisplayFormatType,
+        f: &mut fmt::Formatter,
+    ) -> fmt::Result {
+        let name = scanner.name();
+        let region = self.input.mapper.metadata().region_id;
+        match format {
+            DisplayFormatType::TreeRender => {
+                let partitions = scanner.properties().num_partitions();
+                write!(f, "{name}\nregion={region}\npartitions={partitions}")?;
+                if let Some(mode) = mode {
+                    write!(f, "\nmode={mode}")?;
+                }
+            }
+            DisplayFormatType::Default | DisplayFormatType::Verbose => {
+                let verbose = matches!(format, DisplayFormatType::Verbose);
+                write!(f, "{name}: region={region}, ")?;
+                self.format_for_explain(verbose, f)?;
+                if let Some(mode) = mode {
+                    write!(f, r#", "mode":"{mode}""#)?;
+                }
+                if verbose {
+                    metrics.format_verbose_metrics(f)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Format the context for explain.
-    pub(crate) fn format_for_explain(&self, verbose: bool, f: &mut fmt::Formatter) -> fmt::Result {
+    fn format_for_explain(&self, verbose: bool, f: &mut fmt::Formatter) -> fmt::Result {
         let (mut num_mem_ranges, mut num_file_ranges, mut num_other_ranges) = (0, 0, 0);
         for range_meta in &self.ranges {
             for idx in &range_meta.row_group_indices {
