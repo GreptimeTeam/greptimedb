@@ -14,21 +14,32 @@
 
 //! Lossless, bounded sample column encodings. Nulls never become NaNs.
 
+use std::sync::LazyLock;
+
+use datatypes::arrow::array::UInt8Array;
+
 use crate::error::Result;
 pub(super) use crate::series_index::columnar::codec::{
-    Cursor, PayloadDecoder, checksum, decompress, put_u32, put_u64, put_varint,
+    Cursor, PayloadDecoder, decompress, put_u32, put_u64, put_varint,
 };
 use crate::series_index::samples::{MAX_ROWS, require, unsupported};
 
-fn zig(x: i64) -> u64 {
+pub(super) fn zig(x: i64) -> u64 {
     ((x as u64) << 1) ^ ((x >> 63) as u64)
 }
-fn unzig(x: u64) -> u64 {
+pub(super) fn unzig(x: u64) -> u64 {
     (x >> 1) ^ (0u64.wrapping_sub(x & 1))
 }
 
+#[cfg(test)]
 pub(super) fn encode_time(values: &[i64]) -> (u16, Vec<u8>) {
-    let mut out = values[0].to_le_bytes().to_vec();
+    let mut out = Vec::new();
+    let encoding = append_time(values, &mut out);
+    (encoding, out)
+}
+
+pub(super) fn append_time(values: &[i64], out: &mut Vec<u8>) -> u16 {
+    out.extend_from_slice(&values[0].to_le_bytes());
     let step = if values.len() == 1 {
         Some(0)
     } else {
@@ -40,14 +51,14 @@ pub(super) fn encode_time(values: &[i64]) -> (u16, Vec<u8>) {
                 .windows(2)
                 .all(|v| v[1].checked_sub(v[0]) == Some(step))
     }) {
-        put_u64(&mut out, step as u64);
-        (1, out)
+        put_u64(out, step as u64);
+        1
     } else {
         let mut prior = 0u64;
         for (i, pair) in values.windows(2).enumerate() {
             let delta = (pair[1] as u64).wrapping_sub(pair[0] as u64);
             put_varint(
-                &mut out,
+                out,
                 zig(if i == 0 {
                     delta
                 } else {
@@ -56,18 +67,25 @@ pub(super) fn encode_time(values: &[i64]) -> (u16, Vec<u8>) {
             );
             prior = delta;
         }
-        (2, out)
+        2
     }
 }
+#[cfg(test)]
 pub(super) fn encode_sequence(values: &[u64]) -> (u16, Vec<u8>) {
-    let mut out = values[0].to_le_bytes().to_vec();
+    let mut out = Vec::new();
+    let encoding = append_sequence(values, &mut out);
+    (encoding, out)
+}
+
+pub(super) fn append_sequence(values: &[u64], out: &mut Vec<u8>) -> u16 {
+    out.extend_from_slice(&values[0].to_le_bytes());
     if values.iter().all(|v| *v == values[0]) {
-        return (3, out);
+        return 3;
     }
     for pair in values.windows(2) {
-        put_varint(&mut out, zig(pair[1].wrapping_sub(pair[0]) as i64));
+        put_varint(out, zig(pair[1].wrapping_sub(pair[0]) as i64));
     }
-    (4, out)
+    4
 }
 pub(super) fn decode_numbers(bytes: &[u8], encoding: u16, rows: usize) -> Result<Vec<u64>> {
     require(
@@ -124,33 +142,76 @@ pub(super) fn decode_numbers(bytes: &[u8], encoding: u16, rows: usize) -> Result
     Ok(values)
 }
 
+/// Appends a null-free block as eight consecutive byte planes in little-endian order.
+pub(crate) fn append_shuffled_float(values: &[Option<u64>], out: &mut Vec<u8>) {
+    out.reserve(values.len() * 8);
+    for byte in 0..8 {
+        out.extend(
+            values
+                .iter()
+                .flatten()
+                .map(|value| value.to_le_bytes()[byte]),
+        );
+    }
+}
+
+/// Reconstructs the selected Float64 values from the byte planes.
+pub(crate) fn decode_shuffled_float(
+    bytes: &[u8],
+    rows: usize,
+    selected: impl Iterator<Item = usize>,
+) -> Result<Vec<f64>> {
+    require(
+        (1..=MAX_ROWS).contains(&rows) && bytes.len() == rows * 8,
+        "invalid shuffled samples float body",
+    )?;
+    let planes: [&[u8]; 8] = std::array::from_fn(|byte| &bytes[byte * rows..(byte + 1) * rows]);
+    Ok(selected
+        .map(|row| f64::from_le_bytes(std::array::from_fn(|byte| planes[byte][row])))
+        .collect())
+}
+
 pub(super) fn encode_float(values: &[Option<u64>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    append_float(values, &mut out);
+    out
+}
+
+pub(super) fn append_float(values: &[Option<u64>], out: &mut Vec<u8>) {
     let nullable = values.iter().any(Option::is_none);
-    let mut out = vec![u8::from(nullable)];
+    let bitmap_start = out.len() + 1;
+    out.push(u8::from(nullable));
     if nullable {
-        out.resize(1 + values.len().div_ceil(8), 0);
+        out.resize(bitmap_start + values.len().div_ceil(8), 0);
         for (i, value) in values.iter().enumerate() {
             if value.is_some() {
-                out[1 + i / 8] |= 1 << (i % 8);
+                out[bitmap_start + i / 8] |= 1 << (i % 8);
             }
         }
     }
     let mut previous = None;
     for &value in values.iter().flatten() {
         if let Some(last) = previous {
-            put_varint(&mut out, value ^ last);
+            put_varint(out, value ^ last);
         } else {
-            put_u64(&mut out, value);
+            put_u64(out, value);
         }
         previous = Some(value);
     }
-    out
 }
 pub(super) fn decode_float(bytes: &[u8], rows: usize, nulls: u32) -> Result<Vec<Option<u64>>> {
     require(
         (1..=MAX_ROWS).contains(&rows) && (nulls as usize) < rows,
         "invalid samples float count",
     )?;
+    decode_xor(bytes, rows, nulls as usize)
+}
+/// Decodes an [`encode_float`] body of `rows` values without the block row cap.
+///
+/// The caller bounds `rows`; allocation is still bounded by `bytes`, because every value takes
+/// at least one bitmap bit and every present value at least one byte.
+pub(super) fn decode_xor(bytes: &[u8], rows: usize, nulls: usize) -> Result<Vec<Option<u64>>> {
+    require(nulls < rows, "invalid samples value count")?;
     let mut c = Cursor::new(bytes);
     let bitmap = match c.u8()? {
         0 => {
@@ -168,7 +229,7 @@ pub(super) fn decode_float(bytes: &[u8], rows: usize, nulls: u32) -> Result<Vec<
             }
             let present: u32 = bitmap.iter().map(|b| b.count_ones()).sum();
             require(
-                present as usize + nulls as usize == rows,
+                present as usize + nulls == rows,
                 "samples validity count mismatch",
             )?;
             Some(bitmap)
@@ -177,7 +238,7 @@ pub(super) fn decode_float(bytes: &[u8], rows: usize, nulls: u32) -> Result<Vec<
     };
     let first = c.u64()?;
     require(
-        rows - nulls as usize - 1 <= c.remaining(),
+        rows - nulls - 1 <= c.remaining(),
         "sample float count exceeds bytes",
     )?;
     let mut previous = None;
@@ -197,29 +258,51 @@ pub(super) fn decode_float(bytes: &[u8], rows: usize, nulls: u32) -> Result<Vec<
     c.end()?;
     Ok(out)
 }
+#[cfg(test)]
 pub(super) fn encode_operations(values: &[u8]) -> (u16, Vec<u8>) {
+    let mut out = Vec::new();
+    let encoding = append_operations(values, &mut out);
+    (encoding, out)
+}
+
+pub(super) fn append_operations(values: &[u8], out: &mut Vec<u8>) -> u16 {
     if values.iter().all(|v| *v == values[0]) {
-        (6, vec![values[0]])
+        out.push(values[0]);
+        6
     } else {
-        (7, values.to_vec())
+        out.extend_from_slice(values);
+        7
     }
 }
-pub(super) fn decode_operations(bytes: &[u8], encoding: u16, rows: usize) -> Result<Vec<u8>> {
+/// Decodes operations, sharing immutable buffers for uniform Put and Delete blocks.
+pub(crate) fn decode_operations(bytes: &[u8], encoding: u16, rows: usize) -> Result<UInt8Array> {
     require(
         (1..=MAX_ROWS).contains(&rows),
         "invalid samples operation count",
     )?;
-    let values = match encoding {
+    match encoding {
         6 => {
             require(bytes.len() == 1, "invalid constant sample operation")?;
-            vec![bytes[0]; rows]
+            let operation = usize::from(bytes[0]);
+            require(operation <= 1, "unknown sample operation")?;
+
+            // Bucket sizes keep the shared buffer capacity proportional to the block size.
+            const BUCKETS: usize = MAX_ROWS.ilog2() as usize + 1;
+            static CONSTANT: LazyLock<[[UInt8Array; BUCKETS]; 2]> = LazyLock::new(|| {
+                std::array::from_fn(|operation| {
+                    std::array::from_fn(|bucket| {
+                        UInt8Array::from_value(operation as u8, 1 << bucket)
+                    })
+                })
+            });
+            let bucket = rows.next_power_of_two().trailing_zeros() as usize;
+            Ok(CONSTANT[operation][bucket].slice(0, rows))
         }
         7 => {
             require(bytes.len() == rows, "invalid sample operation length")?;
-            bytes.to_vec()
+            require(bytes.iter().all(|&v| v <= 1), "unknown sample operation")?;
+            Ok(UInt8Array::from(bytes.to_vec()))
         }
-        _ => return Err(unsupported("samples operation encoding")),
-    };
-    require(values.iter().all(|v| *v <= 1), "unknown sample operation")?;
-    Ok(values)
+        _ => Err(unsupported("samples operation encoding")),
+    }
 }

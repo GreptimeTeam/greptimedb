@@ -44,7 +44,11 @@ use pgwire::messages::data::DataRow;
 use query::dist_analyze_output_schema;
 use query::planner::DfLogicalPlanner;
 use query::query_engine::DescribeResult;
-use query::sql::DESCRIBE_TABLE_OUTPUT_SCHEMA;
+use query::sql::{
+    DESCRIBE_TABLE_OUTPUT_SCHEMA, SHOW_CREATE_DATABASE_OUTPUT_SCHEMA,
+    SHOW_CREATE_FLOW_OUTPUT_SCHEMA, SHOW_CREATE_TABLE_OUTPUT_SCHEMA,
+    SHOW_CREATE_VIEW_OUTPUT_SCHEMA, show_variable_column_name,
+};
 use session::Session;
 use session::context::QueryContextRef;
 use snafu::ResultExt;
@@ -109,45 +113,70 @@ impl SimpleQueryHandler for PostgresServerHandlerInner {
             return Err(copy_in::copy_in_must_run_alone_error());
         }
 
-        let query = if let Ok(statements) = &parsed_query {
-            // Comments, whitespace and empty statements also require EmptyQueryResponse.
-            if statements.is_empty() {
-                return Ok(vec![Response::EmptyQuery]);
+        let queries = match &parsed_query {
+            Ok(statements) => {
+                // Comments, whitespace and empty statements also require EmptyQueryResponse.
+                if statements.is_empty() {
+                    return Ok(vec![Response::EmptyQuery]);
+                }
+                statements
+                    .iter()
+                    .map(|statement| (statement_to_query(statement), Some(statement)))
+                    .collect::<Vec<_>>()
             }
-            statements
-                .iter()
-                .map(statement_to_query)
-                .collect::<Vec<_>>()
-                .join(";")
-        } else {
-            query.to_string()
+            Err(_) => vec![(query.to_string(), None)],
         };
 
-        if let Some(resps) = fixtures::process(&query, query_ctx.clone()) {
-            send_warning_opt(client, query_ctx).await?;
-            Ok(resps)
-        } else {
-            let outputs = self.query_handler.do_query(&query, query_ctx.clone()).await;
-
-            let mut results = Vec::with_capacity(outputs.len());
-
-            let statements = parsed_query.ok();
-            for (idx, output) in outputs.into_iter().enumerate() {
-                let copy_format = statements
-                    .as_ref()
-                    .and_then(|stmts| stmts.get(idx))
-                    .and_then(check_copy_to_stdout);
-                let resp = if let Some(format) = &copy_format {
-                    output_to_copy_response(query_ctx.clone(), output, format)?
-                } else {
-                    output_to_query_response(query_ctx.clone(), output, &Format::UnifiedText)?
-                };
-                results.push(resp);
+        // Fixture statements are answered one by one; the statements between
+        // them run as one batch, so a fixture never swallows its neighbours.
+        let mut results = Vec::with_capacity(queries.len());
+        let mut batch = Vec::new();
+        for (query, statement) in queries {
+            if let Some(resps) = fixtures::process(&query, query_ctx.clone()) {
+                self.run_simple_batch(std::mem::take(&mut batch), &query_ctx, &mut results)
+                    .await?;
+                results.extend(resps);
+            } else {
+                batch.push((query, statement));
             }
-
-            send_warning_opt(client, query_ctx).await?;
-            Ok(results)
         }
+        self.run_simple_batch(batch, &query_ctx, &mut results)
+            .await?;
+
+        send_warning_opt(client, query_ctx).await?;
+        Ok(results)
+    }
+}
+
+impl PostgresServerHandlerInner {
+    async fn run_simple_batch(
+        &self,
+        batch: Vec<(String, Option<&SqlParserStatement>)>,
+        query_ctx: &QueryContextRef,
+        results: &mut Vec<Response>,
+    ) -> PgWireResult<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let query = batch
+            .iter()
+            .map(|(query, _)| query.as_str())
+            .collect::<Vec<_>>()
+            .join(";");
+        let outputs = self.query_handler.do_query(&query, query_ctx.clone()).await;
+        for (idx, output) in outputs.into_iter().enumerate() {
+            let copy_format = batch
+                .get(idx)
+                .and_then(|(_, statement)| *statement)
+                .and_then(check_copy_to_stdout);
+            let resp = if let Some(format) = &copy_format {
+                output_to_copy_response(query_ctx.clone(), output, format)?
+            } else {
+                output_to_query_response(query_ctx.clone(), output, &Format::UnifiedText)?
+            };
+            results.push(resp);
+        }
+        Ok(())
     }
 }
 
@@ -433,6 +462,13 @@ impl QueryParser for DefaultQueryParser {
             if statements.is_empty() {
                 return Ok(None);
             }
+            if statements.len() > 1 {
+                return Err(PgWireError::UserError(Box::new(
+                    PgErrorCode::Ec42601.to_err_info(
+                        "cannot insert multiple commands into a prepared statement".to_string(),
+                    ),
+                )));
+            }
             let first_stmt = statements.remove(0);
             let format = check_copy_to_stdout(&first_stmt);
             (first_stmt.to_string(), format)
@@ -674,30 +710,18 @@ fn describe_fields(
             let schema: Schema = plan.schema().clone().try_into().map_err(convert_err)?;
             schema_to_pg(&schema, format, None).map_err(convert_err)
         }
-        // We can cover only part of show statements
-        // these show create statements will return 2 columns
-        SqlPlan::Statement(
-            Statement::ShowCreateDatabase(_)
-            | Statement::ShowCreateTable(_)
-            | Statement::ShowCreateFlow(_)
-            | Statement::ShowCreateView(_),
-            _,
-        ) => Ok(vec![
-            FieldInfo::new(
-                "name".to_string(),
-                None,
-                None,
-                Type::TEXT,
-                format.format_for(0),
-            ),
-            FieldInfo::new(
-                "create_statement".to_string(),
-                None,
-                None,
-                Type::TEXT,
-                format.format_for(1),
-            ),
-        ]),
+        SqlPlan::Statement(Statement::ShowCreateDatabase(_), _) => {
+            schema_to_pg(&SHOW_CREATE_DATABASE_OUTPUT_SCHEMA, format, None).map_err(convert_err)
+        }
+        SqlPlan::Statement(Statement::ShowCreateTable(_), _) => {
+            schema_to_pg(&SHOW_CREATE_TABLE_OUTPUT_SCHEMA, format, None).map_err(convert_err)
+        }
+        SqlPlan::Statement(Statement::ShowCreateFlow(_), _) => {
+            schema_to_pg(&SHOW_CREATE_FLOW_OUTPUT_SCHEMA, format, None).map_err(convert_err)
+        }
+        SqlPlan::Statement(Statement::ShowCreateView(_), _) => {
+            schema_to_pg(&SHOW_CREATE_VIEW_OUTPUT_SCHEMA, format, None).map_err(convert_err)
+        }
         #[cfg(feature = "enterprise")]
         SqlPlan::Statement(Statement::ShowCreateTrigger(_), _) => Ok(vec![
             FieldInfo::new(
@@ -761,15 +785,6 @@ fn describe_fields(
                 format.format_for(5),
             ),
         ]),
-
-        #[cfg(feature = "enterprise")]
-        SqlPlan::Statement(Statement::ShowTriggers(_), _) => Ok(vec![FieldInfo::new(
-            "name".to_string(),
-            None,
-            None,
-            Type::TEXT,
-            format.format_for(0),
-        )]),
         // we will not support other show statements for extended query protocol at least for now.
         // because the return columns is not predictable at this stage
         SqlPlan::Shortcut(query) => {
@@ -783,9 +798,8 @@ fn describe_fields(
                 Ok(vec![])
             }
         }
-        // Single column named after the variable (see `query::sql::show_variable`).
         SqlPlan::Statement(Statement::ShowVariables(show), _) => Ok(vec![FieldInfo::new(
-            show.variable.to_string().to_uppercase(),
+            show_variable_column_name(&show.variable),
             None,
             None,
             Type::TEXT,

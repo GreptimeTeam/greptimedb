@@ -74,16 +74,6 @@ pub const PHYSICAL_TABLE_LABEL_ALT_BYTES: &[u8] = b"__physical_table__";
 /// The same as `FIELD_COLUMN_MATCHER` in `promql` crate
 pub const FIELD_NAME_LABEL: &str = "__field__";
 
-/// Check if given label is a special label for remote write
-#[allow(deprecated)]
-pub fn is_remote_write_special_label(label: &str) -> bool {
-    label == DATABASE_LABEL
-        || label == DATABASE_LABEL_ALT
-        || label == PHYSICAL_TABLE_LABEL
-        || label == PHYSICAL_TABLE_LABEL_ALT
-        || label == SCHEMA_LABEL
-}
-
 #[allow(deprecated)]
 pub fn is_remote_read_special_label(label: &str) -> bool {
     label == METRIC_NAME_LABEL
@@ -96,11 +86,6 @@ pub fn is_remote_read_special_label(label: &str) -> bool {
 #[allow(deprecated)]
 pub fn is_database_selection_label(label: &str) -> bool {
     label == DATABASE_LABEL || label == DATABASE_LABEL_ALT || label == SCHEMA_LABEL
-}
-
-/// Check if given label is a physical table selection label
-pub fn is_physical_table_selection_label(label: &str) -> bool {
-    label == PHYSICAL_TABLE_LABEL || label == PHYSICAL_TABLE_LABEL_ALT
 }
 
 /// Get table name from remote query

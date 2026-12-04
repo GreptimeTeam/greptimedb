@@ -24,7 +24,7 @@ use crate::grid_series::reference::{canonical_bits, golden_cases, points_by_labe
 fn label_functions_match_prometheus() {
     let cases = golden_cases(include_str!("prometheus_cases.txt"));
     assert_eq!(cases.len(), 200);
-    let (mut matched, mut merged, mut failed) = (0, 0, 0);
+    let (mut answers, mut merged, mut errors) = (0, 0, 0);
     for case in cases {
         let schema = Arc::new(SeriesSchema {
             fields: vec![FieldSpec {
@@ -64,22 +64,19 @@ fn label_functions_match_prometheus() {
                     })
                     .collect();
                 assert_eq!(actual, expected, "case {spec:?}");
-                matched += 1;
+                answers += 1;
             }
             (Err(actual), Err(expected)) => {
                 assert!(
                     actual.to_string().contains(&expected),
                     "case {spec:?}: {actual} is not {expected}"
                 );
-                failed += 1;
+                errors += 1;
             }
             (actual, expected) => panic!("case {spec:?}: {actual:?} is not {expected:?}"),
         }
     }
-    assert!(
-        matched > 150 && merged > 2 && failed > 20,
-        "{matched} matched, {merged} merged, {failed} failed"
-    );
+    assert_eq!((answers, merged, errors), (176, 4, 24));
 }
 
 /// Replacement templates expand as Go's `regexp.Expand` does; expectations come from Go.
@@ -111,7 +108,7 @@ fn replacements_expand_like_go() {
     }
 }
 
-/// F: a label function over a series of several runs rewrites the labels and leaves the rows and
+/// A label function over a series of several runs rewrites the labels and leaves the rows and
 /// their positions untouched.
 ///
 /// A label function has no kernel at all, so the only thing that can go wrong is the axis: it must

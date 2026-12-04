@@ -23,10 +23,10 @@
             "sequence": 7,
             "format": {
               "narthex_samples": {
-                "manifest_size": 10,
                 "parts": [
                   {
-                    "file_size": 20
+                    "file_size": 30,
+                    "tail_size": 10
                   }
                 ]
               }
@@ -52,10 +52,10 @@
             "sequence": 7,
             "format": {
               "narthex_samples": {
-                "manifest_size": 10,
                 "parts": [
                   {
-                    "file_size": 20
+                    "file_size": 30,
+                    "tail_size": 10
                   }
                 ]
               }
