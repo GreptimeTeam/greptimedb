@@ -216,30 +216,32 @@ impl ObjectStoreElection {
     fn with_live_term<T>(&self, f: impl FnOnce(&mut Term) -> T) -> Option<T> {
         let mut terms = self.terms();
         let term = terms.active.as_mut()?;
-        self.authority
-            .is_active_epoch(term.token.epoch())
-            .then(|| f(term))
+        let epoch = term.token.epoch();
+        self.authority.if_active_epoch(epoch, || f(term))
     }
 
     fn publish(&self, token: FencingToken) -> Option<PublishedTerm<'_>> {
         let mut terms = self.terms();
+        let terms = &mut *terms;
         let epoch = token.epoch();
         let Some(events) = &terms.events else {
             self.authority.retire_leader(epoch);
             return None;
         };
-        if terms.active.is_some() || !self.authority.is_active_epoch(epoch) {
+        if terms.active.is_some() {
             self.authority.retire_leader(epoch);
             return None;
         }
-        let _ = events.send(ElectionEvent::Elected(token));
-        terms.active = Some(Term {
-            token,
-            infancy: true,
-        });
-        Some(PublishedTerm {
-            election: self,
-            epoch,
+        self.authority.if_active_epoch(epoch, || {
+            terms.active = Some(Term {
+                token,
+                infancy: true,
+            });
+            let _ = events.send(ElectionEvent::Elected(token));
+            PublishedTerm {
+                election: self,
+                epoch,
+            }
         })
     }
 
@@ -356,9 +358,10 @@ mod tests {
         AuthorityStatus, ElectionEvent, FencingToken, HeadStore, NodeIdentity, ObjectStoreElection,
         TakeoverOutcome,
     };
-    use crate::election::MetasrvNodeInfo;
     use crate::election::object_store::AuthorityHead;
-    use crate::election::object_store::test_util::{Backend, Call, CandidateLayer, TestClock};
+    use crate::election::object_store::test_util::{
+        Backend, Call, CandidateLayer, TestClock, node_info,
+    };
     use crate::error::{Error, Result};
 
     const SECOND_NS: i64 = 1_000_000_000;
@@ -877,18 +880,38 @@ mod tests {
         election.shutdown().await;
     }
 
-    fn candidate_info(addr: &str, start_time_ms: u64) -> MetasrvNodeInfo {
-        MetasrvNodeInfo {
-            addr: addr.into(),
-            start_time_ms,
-            version: "1.0".into(),
-            git_commit: "test".into(),
-            total_cpu_millicores: 0,
-            total_memory_bytes: 0,
-            cpu_usage_millicores: 0,
-            memory_usage_bytes: 0,
-            hostname: String::new(),
-        }
+    #[tokio::test(start_paused = true)]
+    async fn test_publish_skips_elected_when_term_already_retired_or_closed() {
+        let fixture = Fixture::new().await;
+        let election = fixture.node("a");
+        let mut events = election.subscribe_leader_change();
+
+        let TakeoverOutcome::Acquired(first) = election.authority.takeover().await.unwrap() else {
+            panic!("expected Acquired");
+        };
+        election.authority.retire_leader(first.epoch());
+        assert_eq!(election.authority.status(), AuthorityStatus::Follower);
+        assert!(election.publish(first).is_none());
+        no_event(&mut events);
+        assert!(!election.is_leader());
+        assert_eq!(election.current_token(), None);
+        assert!(!election.in_leader_infancy());
+
+        fixture.set_wall(12 * SECOND_NS + 1);
+        let TakeoverOutcome::Acquired(second) = election.authority.takeover().await.unwrap() else {
+            panic!("expected Acquired");
+        };
+        assert_eq!(second.epoch(), 2);
+        election.authority.shutdown().await;
+        assert_eq!(election.authority.status(), AuthorityStatus::Closed);
+        assert!(election.publish(second).is_none());
+        no_event(&mut events);
+        assert!(!election.is_leader());
+        assert_eq!(election.current_token(), None);
+        assert!(!election.in_leader_infancy());
+
+        election.shutdown().await;
+        assert!(matches!(events.try_recv(), Err(TryRecvError::Closed)));
     }
 
     #[tokio::test(start_paused = true)]
@@ -899,7 +922,7 @@ mod tests {
         let stale = fixture.node("stale");
         let stale_registration = tokio::spawn({
             let stale = stale.clone();
-            async move { stale.register_candidate(&candidate_info("stale", 1)).await }
+            async move { stale.register_candidate(&node_info("stale", 1)).await }
         });
         let stale_write = writes.recv().await.unwrap();
         assert_eq!(stale_write.path, "cluster/candidates/c3RhbGU.json");
@@ -917,7 +940,7 @@ mod tests {
         let attempt_start = tokio::time::Instant::now();
         let registration = tokio::spawn({
             let election = election.clone();
-            async move { election.register_candidate(&candidate_info("a", 1)).await }
+            async move { election.register_candidate(&node_info("a", 1)).await }
         });
         let failed_write = writes.recv().await.unwrap();
         assert_eq!(failed_write.path, "cluster/candidates/YQ.json");
@@ -998,7 +1021,7 @@ mod tests {
         let restarted = fixture.node("a");
         let restarted_registration = tokio::spawn({
             let restarted = restarted.clone();
-            async move { restarted.register_candidate(&candidate_info("a", 2)).await }
+            async move { restarted.register_candidate(&node_info("a", 2)).await }
         });
         let restarted_write = writes.recv().await.unwrap();
         assert!(restarted_write.succeeded);

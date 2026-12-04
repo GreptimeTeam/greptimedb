@@ -218,13 +218,14 @@ impl Authority {
         self.inner.update(|control, _| control.status)
     }
 
-    /// Returns `true` if `epoch` is the active local leader term before its deadline.
-    pub(crate) fn is_active_epoch(&self, epoch: u64) -> bool {
+    /// Runs `f` while `epoch` remains the active local leader term before its deadline.
+    pub(crate) fn if_active_epoch<T>(&self, epoch: u64, f: impl FnOnce() -> T) -> Option<T> {
         self.inner.update(|control, _| {
             matches!(
                 control.status,
                 AuthorityStatus::Leader { epoch: current, .. } if current == epoch
             )
+            .then(f)
         })
     }
 

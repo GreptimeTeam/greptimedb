@@ -244,8 +244,7 @@ mod tests {
     use tokio::time::advance;
 
     use super::{CandidateRecord, CandidateStore, PutCandidateOutcome};
-    use crate::election::MetasrvNodeInfo;
-    use crate::election::object_store::test_util::{CandidateLayer, TestClock, denied};
+    use crate::election::object_store::test_util::{CandidateLayer, TestClock, denied, node_info};
     use crate::error::Error;
 
     struct Fixture {
@@ -278,20 +277,6 @@ mod tests {
 
         fn record(&self, path: &str) -> CandidateRecord {
             serde_json::from_slice(&self.layer.body(path)).unwrap()
-        }
-    }
-
-    fn node_info(addr: &str, start_time_ms: u64) -> MetasrvNodeInfo {
-        MetasrvNodeInfo {
-            addr: addr.into(),
-            start_time_ms,
-            version: "1.0".into(),
-            git_commit: "test".into(),
-            total_cpu_millicores: 0,
-            total_memory_bytes: 0,
-            cpu_usage_millicores: 0,
-            memory_usage_bytes: 0,
-            hostname: String::new(),
         }
     }
 
