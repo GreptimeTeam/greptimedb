@@ -44,8 +44,8 @@ use store_api::region_engine::{
 };
 use store_api::region_request::{
     ApplyStagingManifestRequest, EnterStagingRequest, RegionAlterRequest, RegionBulkInsertsRequest,
-    RegionCloseRequest, RegionFlushReason, RegionFlushRequest, RegionPutRequest, RegionRequest,
-    RegionTruncateRequest, StagingPartitionDirective,
+    RegionCloseRequest, RegionDropRequest, RegionFlushReason, RegionFlushRequest, RegionPutRequest,
+    RegionRequest, RegionTruncateRequest, StagingPartitionDirective,
 };
 use store_api::storage::{FileId, RegionId, ScanRequest};
 
@@ -71,6 +71,7 @@ use crate::test_util::{
     reopen_region, rows_schema,
 };
 use crate::time_provider::mock::MockTimeProvider;
+use crate::worker::DROPPING_MARKER_FILE;
 use crate::worker::MAX_INITIAL_CHECK_DELAY_SECS;
 
 fn range_expr(col_name: &str, start: i64, end: i64) -> PartitionExpr {
@@ -1380,20 +1381,21 @@ impl List for MockLister {
     }
 }
 
-/// Fails closing Parquet files while `fail_parquet` is set.
-struct ParquetFailWriter {
+/// Fails closing the files whose path ends with `suffix` while `fail` is set.
+struct SuffixFailWriter {
     path: String,
+    suffix: &'static str,
     inner: Writer,
-    fail_parquet: Arc<AtomicBool>,
+    fail: Arc<AtomicBool>,
 }
 
-impl Write for ParquetFailWriter {
+impl Write for SuffixFailWriter {
     async fn write(&mut self, bs: Buffer) -> MockResult<()> {
         self.inner.write(bs).await
     }
 
     async fn close(&mut self) -> MockResult<Metadata> {
-        if self.fail_parquet.load(Ordering::Relaxed) && self.path.ends_with(".parquet") {
+        if self.fail.load(Ordering::Relaxed) && self.path.ends_with(self.suffix) {
             return Err(MockError::new(ErrorKind::Unexpected, "mock error"));
         }
         self.inner.close().await
@@ -1402,6 +1404,46 @@ impl Write for ParquetFailWriter {
     async fn abort(&mut self) -> MockResult<()> {
         self.inner.abort().await
     }
+}
+
+#[tokio::test]
+async fn test_failed_drop_keeps_staging_session() {
+    let fail = Arc::new(AtomicBool::new(true));
+    let writer_flag = fail.clone();
+    let mock_layer = MockLayerBuilder::default()
+        .writer_factory(Arc::new(move |path, _args, inner| {
+            Box::new(SuffixFailWriter {
+                path: path.to_string(),
+                suffix: DROPPING_MARKER_FILE,
+                inner,
+                fail: writer_flag.clone(),
+            })
+        }))
+        .build()
+        .unwrap();
+    let mut env = TestEnv::new().await.with_mock_layer(mock_layer);
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1024, 2);
+    create_staging_region(&engine, region_id).await;
+    let drop = || {
+        RegionRequest::Drop(RegionDropRequest {
+            fast_path: false,
+            force: false,
+            partial_drop: false,
+        })
+    };
+
+    engine.handle_request(region_id, drop()).await.unwrap_err();
+    let region = engine.get_region(region_id).unwrap();
+    assert_eq!(
+        RegionRoleState::Leader(RegionLeaderState::Staging),
+        region.state()
+    );
+    assert!(region.manifest_ctx.staging_partition_info().is_some());
+
+    fail.store(false, Ordering::Relaxed);
+    engine.handle_request(region_id, drop()).await.unwrap();
+    assert!(engine.get_region(region_id).is_none());
 }
 
 struct MockDeleter {
@@ -2213,10 +2255,11 @@ async fn test_stale_staging_edit_rejected_after_close_time_flush_fails() {
     let writer_flag = fail_parquet.clone();
     let mock_layer = MockLayerBuilder::default()
         .writer_factory(Arc::new(move |path, _args, inner| {
-            Box::new(ParquetFailWriter {
+            Box::new(SuffixFailWriter {
                 path: path.to_string(),
+                suffix: ".parquet",
                 inner,
-                fail_parquet: writer_flag.clone(),
+                fail: writer_flag.clone(),
             })
         }))
         .build()

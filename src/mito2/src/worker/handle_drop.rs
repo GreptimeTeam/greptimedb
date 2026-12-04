@@ -106,9 +106,14 @@ where
             .inspect_err(|e| {
                 error!(e; "Failed to write the drop marker file for region {}", region_id);
 
-                // Sets the state back to writable. It's possible that the marker file has been written.
-                // We set the state back to writable so we can retry the drop operation.
-                region.switch_state_to_writable(RegionLeaderState::Dropping);
+                // Returns to the state the drop started from, so a retry can drop it again and a
+                // failed drop inside a staging session keeps the session. The marker file may
+                // have been written.
+                if is_staging {
+                    region.switch_state_to_staging(RegionLeaderState::Dropping);
+                } else {
+                    region.switch_state_to_writable(RegionLeaderState::Dropping);
+                }
             })?;
 
         region.stop().await;
