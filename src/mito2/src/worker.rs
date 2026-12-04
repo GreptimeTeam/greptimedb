@@ -35,6 +35,8 @@ mod handle_table_compaction;
 mod handle_tail_replay;
 mod handle_truncate;
 mod handle_write;
+#[cfg(test)]
+pub(crate) mod staging_binding_pause;
 
 #[cfg(test)]
 pub(crate) use handle_catchup::persist_backfilled_metadata_and_notify_if_fenced;
