@@ -69,9 +69,15 @@ AggregateExec (Final)                     (unchanged)
 
 A physical optimizer rule looks for a `Partial` aggregation that reads a region scan through row-wise operators only (filter and projection), where the scan request bounds the time index on both ends. The rule splits the time range into slices aligned to a width chosen from the window span (see [Slice width](#slice-width)) and places `SliceAggregateExec` above the partial aggregation.
 
-If the aggregation already groups by a time bucket that lies within one slice, the slice of each group follows from its bucket. Otherwise, the rule adds the slice of each row as an extra grouping key.
+If the aggregation already groups by a time bucket that lies within one slice, the slice of each group follows from its bucket. The rule accepts only buckets it can prove to lie within one slice: the time index itself, and `date_bin` with the default epoch origin whose stride divides the slice width, since slices are also aligned to the epoch. A width multiple alone is not enough: with an origin two minutes off, a 5-minute bucket `[12:12, 12:17)` crosses the 15-minute slice boundary at 12:15. For any other bucket, including those with an origin or a calendar interval, the rule adds the slice of each row as an extra grouping key.
 
-When the query runs, `SliceAggregateExec` asks the scan for the fingerprint of each slice. Slices whose cached entry has the same fingerprint are emitted from the cache, and a dynamic filter lets the scan skip their rows. The remaining slices are computed by the original scan in one pass, and an extra grouping key is removed from their states before they are emitted. Once every partition of the scan has finished, their states are merged across partitions and cached per slice, without delaying the query. The final aggregation merges partial states regardless of how the input rows were split, so its output does not change.
+When the query runs, `SliceAggregateExec` asks the scan for the fingerprint of each slice. Slices whose cached entry has the same fingerprint are emitted from the cache. The remaining slices are computed by the original scan in one pass, and an extra grouping key is removed from their states before they are emitted. Once every partition of the scan has finished, their states are merged across partitions and cached per slice, without delaying the query.
+
+Each input row contributes once, through either the cache or the scan:
+
+- The hit slices and their states are fixed when the execution starts and held until it ends, so an eviction during the query does not lose them. Partition 0 emits them once.
+- A dynamic filter lets the scan skip the rows of hit slices, but it may only prune files or row groups. Exclusion is exact one step later: every group of the partial aggregation belongs to one slice, through the added key or the bucket, and `SliceAggregateExec` drops the groups of hit slices before they reach the final aggregation.
+- States are cached only when every partition reached its end. A partition that fails or is cancelled never reports completion, so its execution caches nothing. The final aggregation merges partial states regardless of how the input rows were split, so its output does not change.
 
 The rule runs where the partial aggregation reads the region scan: in-process in standalone mode, and on the datanode in distributed mode:
 
@@ -89,9 +95,9 @@ In distributed mode, the datanode does all the cache work: it computes fingerpri
 
 Each datanode caches the regions it hosts. A recomputed slice replaces its entry as a whole; states are never appended to an entry. After a region moves to another datanode, the new datanode starts without entries for it, and the old datanode evicts them once they are idle.
 
-A row written while a query runs may or may not be seen by a plain scan, with or without the cache. The cache keeps that visibility and does not add another outcome. A slice computed with such a row is cached under a fingerprint that does not match again, because the row stays in a memtable or moves to a new file.
+A row written while a query runs may or may not be seen by a plain scan. The fingerprint must still describe every row the scan feeds into a slice it vouches for: if a late row reached such a slice, the cached states would hold a row the listed files do not, and a truncate could later restore the same file set. Mito rules this out. A slice that overlaps a scan range reading a memtable gets no fingerprint, and a memtable read yields no rows outside its scan range: bulk memtables read the parts captured when the scan opens, and time series memtables are cut to the range's time span. A late row in a vouched slice therefore never reaches the scan, so the cache keeps the visibility of a plain scan without fencing it.
 
-Results are not bit-identical to those of an uncached run: merging states in a different order can change the last digits of a floating-point `sum` or `avg`, as a different partition count already does.
+Results of exact aggregates over integers, such as `count`, are identical to those of an uncached run. Floating-point `sum` and `avg` are computed in a different association order, so they can differ as with a different partition count: usually in the last digits, and arbitrarily under cancellation, as `2^54 + (-2^54 + 1)` against `(2^54 - 2^54) + 1` shows. Approximate aggregates stay within their own error bounds.
 
 ## Data fingerprint
 
@@ -106,7 +112,13 @@ trait RegionScanner {
 }
 ```
 
-Equal fingerprints from two scanners built from the same request must imply that they read the same rows in the range. `TimeRangeFingerprint` is opaque to the query engine, which keeps its SHA-256 digest rather than a truncated hash, so the engine can change what it contains. A fingerprint grows with the files overlapping its range, and a query holds one for every slice it misses, so the digest also bounds that memory. The fingerprint describes the version the scanner was built on, not the state of the region when it is called. The states a scan computes therefore always match the fingerprint it reports. The contract covers only requests that read the current version. Requests bound to a sequence or a snapshot, such as those issued by Flow and by snapshot reads, are never rewritten. The scanner returns `None` when it cannot vouch for the range. This includes scans that read rows from sources other than memtables and SST files, such as a follower region that reads unflushed rows from its leader, and scans with a series row selector such as `LastRow`, where a newer row outside the range changes which rows are selected inside it. The default implementation returns `None`, which disables caching for scanners that do not implement it.
+Equal fingerprints from two scanners built from the same request must imply that they read the same rows in the range. `TimeRangeFingerprint` is opaque to the query engine, which keeps its SHA-256 digest rather than a truncated hash, so the engine can change what it contains. A fingerprint grows with the files overlapping its range, and a query holds one for every slice it misses, so the digest also bounds that memory. The fingerprint describes the version the scanner was built on, not the state of the region when it is called. The states a scan computes therefore always match the fingerprint it reports. The contract covers only requests that read the current version. Requests bound to a sequence or a snapshot, such as those issued by Flow and by snapshot reads, are never rewritten. The scanner returns `None` when it cannot vouch for the range. It returns `None` for:
+
+- ranges that its memtable reads can add rows to, including rows written while it runs;
+- scans that read rows from sources other than memtables and SST files, such as a follower region that reads unflushed rows from its leader;
+- scans with a series row selector such as `LastRow`, where a newer row outside the range changes which rows are selected inside it.
+
+The default implementation returns `None`, which disables caching for scanners that do not implement it.
 
 Mito implements the method from the version the scan was built on:
 
@@ -140,7 +152,7 @@ A window that would need more than 10,000 slices takes the first wider width tha
 
 These widths were the fastest of 1 minute to 6 hours on sliding windows of 1 hour, 6 hours, 24 hours, and 7 days, with the newest 10 minutes unflushed and one minute of new rows per slide. Windows of 10 and 30 minutes were within 7% of uncached runs at every width. Mimir's range-vector splitting uses a fixed 2-hour block, and OpenObserve picks 5 minutes to 1 day from the span.
 
-If the aggregation groups by a bucket whose stride does not divide the width, the rule uses the first wider width that is a multiple of the stride and still fits four times in the window, so the slice still follows from the bucket. Otherwise it adds the slice key. The width is part of the plan digest, so entries of different widths never mix. A configuration option fixes the width for all plans.
+If the aggregation groups by an epoch-aligned bucket whose stride does not divide the width, the rule uses the first wider width that is a multiple of the stride and still fits four times in the window, so the slice still follows from the bucket. Otherwise it adds the slice key. The width is part of the plan digest, so entries of different widths never mix. A configuration option fixes the width for all plans.
 
 ## Worked example
 
@@ -221,8 +233,7 @@ Drawbacks:
 1. **Slice width.** The span tiers were measured on one standalone dataset and windows up to 7 days. Group cardinality also matters: P99 states over 24 hours took about 110 MB at every width, while counts took a few MB.
 2. **Plan identity.** The prototype identifies the plan by the debug form of its expressions plus the session settings. This relies on the debug form of every expression covering everything that affects its result. A stable serialization of physical expressions would remove that reliance.
 3. **Cost of a full hit.** A 30-day window with hourly slices still takes about 18 ms when every slice hits. Where that time goes has not been measured.
-4. **Sequence fence.** Bounding the memtable reads of rewritten scans by a sequence would make each query read exactly one version, at the cost of behaving differently from uncached scans.
-5. **Leaving experimental.** The cache stays off by default until there is evidence from real dashboards: the hit rate by query shape, the reasons queries are not rewritten, the bytes held by the cache, and the first-run overhead on larger clusters with object storage. Distributed mode has so far been measured on two datanodes with a local MinIO only.
+4. **Leaving experimental.** The cache stays off by default until there is evidence from real dashboards: the hit rate by query shape, the reasons queries are not rewritten, the bytes held by the cache, and the first-run overhead on larger clusters with object storage. Distributed mode has so far been measured on two datanodes with a local MinIO only.
 
 # Future Work
 
