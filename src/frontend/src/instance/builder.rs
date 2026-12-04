@@ -459,7 +459,6 @@ impl FrontendBuilder {
                 })?;
                 info!(
                     max_bytes = config.max_bytes(),
-                    chunk = ?config.chunk(),
                     tail = ?config.tail(),
                     ttl = ?config.ttl(),
                     "PromQL rollup cache enabled"

@@ -14,16 +14,17 @@
 
 //! Cache-aware execution of one PromQL range query.
 //!
-//! [`PromqlRollupCache::plan`] splits the statement into canonical chunks and direct
-//! spans. A hit serves the stored rows; a miss executes the chunk's subwindow
-//! ([`windowed_eval_stmt`]), reads it to the end, and inserts it; a direct span (the
-//! partial chunks at either edge and the tail) is executed and never inserted. There
-//! is no single-flight: concurrent misses on one chunk each execute it.
+//! [`PromqlRollupCache::plan`] splits the statement into the points that may be stored and
+//! the tail, which never is. Every resident span that may answer part of the cacheable
+//! region becomes a candidate; a coverage cursor then cuts the region into the slices the
+//! candidates answer and the gaps between them. A gap executes one subwindow
+//! ([`windowed_eval_stmt`]) covering the whole gap, reads it to the end, and is published
+//! under the span it read once the whole request has joined the merge. There is no
+//! single-flight: concurrent requests for one span each execute it.
 //!
-//! Annotations are recorded per window read, not per chunk: a run of consecutive misses
-//! is one read, so every chunk of the run carries that read's warnings and infos
-//! ([`CachedAnnotations`]). A hit replays the messages of the read behind it, which may
-//! mention points outside the chunk it serves.
+//! Annotations are recorded per window read, not per span: a gap is one read, so its entry
+//! carries that read's warnings and infos ([`CachedAnnotations`]). A hit replays the
+//! messages of the read behind it, which may mention points outside the span it serves.
 //!
 //! [`windowed_eval_stmt`]: query::promql::window::windowed_eval_stmt
 
@@ -38,12 +39,15 @@ use common_query::promql_annotations::{PromqlAnnotationCollector, promql_annotat
 use common_recordbatch::{RecordBatch, RecordBatches};
 use common_time::timestamp::TimeUnit;
 use datafusion::logical_expr::LogicalPlan;
+use datatypes::arrow::array::BooleanBuilder;
 use datatypes::arrow::datatypes::DataType as ArrowDataType;
 use datatypes::schema::{Schema, SchemaRef};
 use promql_parser::parser::EvalStmt;
 use query::parser::{PromQuery, QueryStatement};
 use query::promql::planner::plan_is_native;
-use query::promql::window::{WindowGrid, windowed_eval_stmt, windowed_source_table};
+use query::promql::window::{
+    WindowGrid, max_input_range_ms, windowed_eval_stmt, windowed_source_table,
+};
 use servers::error::{self as server_error, ExecuteQuerySnafu, UnexpectedResultSnafu};
 use session::context::{QueryContextRef, REMOTE_QUERY_ID_EXTENSION_KEY, generate_remote_query_id};
 use snafu::ResultExt;
@@ -51,8 +55,8 @@ use table::metadata::TableId;
 
 use crate::instance::{Instance, map_query_output};
 use crate::promql_query_cache::{
-    CachedAnnotations, ChunkPlan, DirectSpan, Lookup, PlanSchema, PromqlRollupCache, QueryIdentity,
-    QueryRoute, TimeChunk, TimeChunkKey,
+    CachedAnnotations, Lookup, PlanOutcome, PlanSchema, PromqlRollupCache, QueryIdentity,
+    QueryRoute, SpanKey, TimeChunk,
 };
 
 impl Instance {
@@ -183,7 +187,7 @@ impl Instance {
     /// taken from the name: a table dropped and created again under the same name has
     /// another id, and that is what tells its chunks apart from the old ones.
     ///
-    /// [`None`] when the expression names no admitted table or the name resolves to
+    /// [`None`] when the expression names no cacheable table or the name resolves to
     /// nothing this context can read: a request whose table cannot be identified keeps
     /// its original plan, since its chunks could not be told apart from another
     /// table's either.
@@ -205,7 +209,7 @@ impl Instance {
     }
 
     /// The reusable half of this request, or [`None`] when the expression has no
-    /// admitted source table or a dimension does not fit the identity's integer fields,
+    /// source table or a dimension does not fit the identity's integer fields,
     /// because a narrowed value would key the same span under a different grid.
     ///
     /// `table_id` is the id [`Instance::promql_rollup_source_table_id`] resolved the
@@ -392,8 +396,8 @@ pub(crate) enum RangeOutcome {
     Bypassed,
 }
 
-/// Executes `stmt`, serving its chunks from `cache` and executing only the spans the
-/// plan says must be read. `now` places the tail.
+/// Executes `stmt`, serving its spans from `cache` and executing only the gaps the resident
+/// spans leave. `now` places the tail.
 pub(crate) async fn execute_range<E>(
     executor: &E,
     cache: &PromqlRollupCache,
@@ -404,254 +408,263 @@ pub(crate) async fn execute_range<E>(
 where
     E: WindowExecutor + ?Sized,
 {
-    let planned = match cache.plan(identity, stmt, now) {
-        ChunkPlan::Bypass(_) => return Ok(RangeOutcome::Bypassed),
-        ChunkPlan::Planned(planned) => planned,
+    // The history a span folds is recorded on its entry, so a plan that cannot bound it
+    // cannot say what a fill of it depends on: the whole request keeps its own plan.
+    let (Ok(input_range_ms), Ok(lookback_ms)) = (
+        max_input_range_ms(&stmt.expr),
+        i64::try_from(stmt.lookback_delta.as_millis()),
+    ) else {
+        return Ok(RangeOutcome::Bypassed);
     };
-    if planned.chunks().is_empty() {
-        // Everything would be read directly: splitting it would change nothing.
+    let dependency_history_ms = input_range_ms.max(lookback_ms);
+    let planned = match cache.plan(stmt, now) {
+        PlanOutcome::Bypass(_) => return Ok(RangeOutcome::Bypassed),
+        PlanOutcome::Planned(planned) => planned,
+    };
+    let cacheable = planned.cacheable();
+    if cacheable.is_empty() {
+        // Every point is recent enough that it must be read directly: that is the caller's
+        // own plan, and splitting it would change nothing.
         return Ok(RangeOutcome::Bypassed);
     }
     let grid = WindowGrid::of(stmt).map_err(|error| {
         UnexpectedResultSnafu {
-            reason: format!("the statement planned into chunks has no evaluation grid: {error}"),
+            reason: format!("the statement planned into spans has no evaluation grid: {error}"),
         }
         .build()
     })?;
+    let identity = Arc::new(identity);
 
-    // A lookup is local, so resolving every span first is what tells the misses that are
-    // adjacent apart from the hits between them.
-    let steps = resolve(cache, planned.chunks(), planned.direct());
+    // The index is a snapshot, and every candidate's span is cut to the cacheable region so
+    // that a hit can never answer a point the tail owns.
+    let mut hits = Vec::new();
+    for key in cache.candidates(&identity, cacheable) {
+        let Lookup::Hit {
+            payload,
+            annotations,
+        } = cache.lookup(&key)
+        else {
+            continue;
+        };
+        let span = TimeChunk::new(
+            key.start_ms().max(cacheable.start_ms()),
+            key.end_ms().min(cacheable.end_ms()),
+        );
+        if span.is_empty() {
+            continue;
+        }
+        hits.push(Hit {
+            span,
+            payload,
+            annotations,
+        });
+    }
+    hits.sort_by_key(|hit| (hit.span.start_ms(), hit.span.end_ms()));
+
     let mut merged = MergedRows::default();
     let mut warnings = Vec::new();
     let mut infos = Vec::new();
-    let mut next = 0;
-    while next < steps.len() {
-        let annotations = match &steps[next] {
-            Step::Hit {
-                payload,
-                annotations,
-            } => {
-                let rows = clone_rows(payload)?;
-                next += 1;
-                if !merged.push(rows) {
-                    return Ok(RangeOutcome::Bypassed);
-                }
-                annotations.clone()
+    let mut pending = Vec::new();
+    let mut cursor = cacheable.start_ms();
+    for hit in hits {
+        if hit.span.end_ms() <= cursor {
+            // Another span already answered this part of the coverage in full.
+            continue;
+        }
+        // Only the part the coverage cursor has not passed: an older span that reaches into
+        // the request answers its uncovered suffix, never the overlap.
+        let slice = TimeChunk::new(hit.span.start_ms().max(cursor), hit.span.end_ms());
+        if slice.start_ms() > cursor {
+            let gap = TimeChunk::new(cursor, slice.start_ms());
+            if !fill_gap(
+                executor,
+                &identity,
+                stmt,
+                &grid,
+                gap,
+                dependency_history_ms,
+                &mut merged,
+                &mut warnings,
+                &mut infos,
+                &mut pending,
+            )
+            .await?
+            {
+                return Ok(RangeOutcome::Bypassed);
             }
-            Step::Direct(direct) => {
-                let window = execute_span(executor, stmt, &grid, direct.span()).await?;
-                next += 1;
-                if !merged.push(window.rows) {
-                    return Ok(RangeOutcome::Bypassed);
-                }
-                Arc::new(window.annotations)
-            }
-            Step::Miss(_) => {
-                // Consecutive misses are one region of the coverage, so one window answers
-                // all of them: a cold request pays one planning and one scan for the run
-                // rather than one of each per chunk.
-                let mut keys = Vec::new();
-                while let Some(Step::Miss(key)) = steps.get(next) {
-                    keys.push(*key);
-                    next += 1;
-                }
-                let Some(annotations) =
-                    fill_misses(executor, cache, &keys, stmt, &grid, &mut merged).await?
-                else {
-                    return Ok(RangeOutcome::Bypassed);
-                };
-                annotations
-            }
-        };
-        warnings.extend(annotations.warnings().iter().cloned());
-        infos.extend(annotations.infos().iter().cloned());
+        }
+        // A hit is a read that already happened: its rows are sliced to the uncovered suffix
+        // and its messages replayed whole, because they describe the read, not the points.
+        let rows = slice_span(&hit.payload, slice)?;
+        cache.note_hit();
+        if !merged.push(rows) {
+            return Ok(RangeOutcome::Bypassed);
+        }
+        warnings.extend(hit.annotations.warnings().iter().cloned());
+        infos.extend(hit.annotations.infos().iter().cloned());
+        cursor = slice.end_ms();
+    }
+    if cursor < cacheable.end_ms() {
+        let gap = TimeChunk::new(cursor, cacheable.end_ms());
+        if !fill_gap(
+            executor,
+            &identity,
+            stmt,
+            &grid,
+            gap,
+            dependency_history_ms,
+            &mut merged,
+            &mut warnings,
+            &mut infos,
+            &mut pending,
+        )
+        .await?
+        {
+            return Ok(RangeOutcome::Bypassed);
+        }
+    }
+    // The tail is read on every request and never stored: its points may still be receiving
+    // data, and a stored one would answer a point that is not final yet.
+    if let Some(tail) = planned.tail() {
+        let window = execute_span(executor, stmt, &grid, tail).await?;
+        if !merged.push(window.rows) {
+            return Ok(RangeOutcome::Bypassed);
+        }
+        warnings.extend(window.annotations.warnings().iter().cloned());
+        infos.extend(window.annotations.infos().iter().cloned());
+    }
+    // Nothing is published before the whole request joined the merge: a schema that changed
+    // under the plan, or rows outside their window, must leave the cache untouched rather
+    // than half filled.
+    for (key, dependency, payload, annotations) in pending {
+        cache.insert(&key, dependency, payload, annotations);
     }
     merged.finish(CachedAnnotations::new(warnings, infos))
 }
 
-/// One span of the plan, resolved against the cache before anything is executed.
-#[derive(Debug)]
-enum Step<'a> {
-    /// A chunk that is resident: its rows and messages are served as they are.
-    Hit {
-        payload: Arc<RecordBatches>,
-        annotations: Arc<CachedAnnotations>,
-    },
-    /// A chunk that is not resident: it is read and, if the read joins the result,
-    /// stored.
-    Miss(&'a TimeChunkKey),
-    /// A span that must be read and must never be stored.
-    Direct(&'a DirectSpan),
+/// One resident span that answers part of the request.
+struct Hit {
+    /// The part of the span the request may serve, cut to the cacheable region.
+    span: TimeChunk,
+    payload: Arc<RecordBatches>,
+    annotations: Arc<CachedAnnotations>,
 }
 
-/// Every span of the plan in time order, each resolved to what serving it takes.
-fn resolve<'a>(
-    cache: &PromqlRollupCache,
-    chunks: &'a [TimeChunkKey],
-    direct: &'a [DirectSpan],
-) -> Vec<Step<'a>> {
-    ascending_spans(chunks, direct)
-        .into_iter()
-        .map(|span| match span {
-            Span::Chunk(key) => match cache.lookup(key) {
-                Lookup::Hit {
-                    payload,
-                    annotations,
-                } => Step::Hit {
-                    payload,
-                    annotations,
-                },
-                Lookup::Miss(_) => Step::Miss(key),
-            },
-            Span::Direct(direct) => Step::Direct(direct),
-        })
-        .collect()
-}
+/// One gap of the coverage, read, checked and buffered for publication.
+///
+/// It is buffered rather than inserted because the request may still bypass: the tail, or a
+/// later gap, can return a schema that does not join the merge, and then no span of this
+/// request may be published at all.
+type Pending = (
+    SpanKey,
+    TimeChunk,
+    Arc<RecordBatches>,
+    Arc<CachedAnnotations>,
+);
 
-/// Reads the consecutive chunks of `keys` as one window, stores what each of them read,
-/// and adds their rows to `merged`.
+/// Reads `gap`, checks that its rows are inside it, and buffers it for publication.
 ///
-/// The chunks of `keys` are adjacent, so one execution covers them all and the rows it
-/// returned are split back into the chunks they belong to: a chunk is the unit a lookup
-/// serves, so it is also the unit a fill stores. A chunk the window answered no row for is
-/// stored too, as the empty answer it is: the window was read to the end, so its emptiness
-/// is complete and re-reading it would repeat a read that already said so. Answers [`None`]
-/// when the rows do not join the result, in which case nothing was stored.
-///
-/// Annotations belong to the read, not to the chunk: one window answered the whole run, so
-/// every chunk of it stores the same [`CachedAnnotations`] and a hit of any one of them
-/// replays what that read said, including messages about points outside the chunk served.
-async fn fill_misses<E>(
+/// Answers whether the request may continue: a window whose rows do not join the merge makes
+/// the whole request bypass.
+#[allow(clippy::too_many_arguments)]
+async fn fill_gap<E>(
     executor: &E,
-    cache: &PromqlRollupCache,
-    keys: &[&TimeChunkKey],
+    identity: &Arc<QueryIdentity>,
     stmt: &EvalStmt,
     grid: &WindowGrid,
+    gap: TimeChunk,
+    dependency_history_ms: i64,
     merged: &mut MergedRows,
-) -> server_error::Result<Option<Arc<CachedAnnotations>>>
+    warnings: &mut Vec<String>,
+    infos: &mut Vec<String>,
+    pending: &mut Vec<Pending>,
+) -> server_error::Result<bool>
 where
     E: WindowExecutor + ?Sized,
 {
-    let chunks = keys.iter().map(|key| key.chunk()).collect::<Vec<_>>();
-    let window = match (chunks.first(), chunks.last()) {
-        (Some(first), Some(last)) => {
-            execute_span(
-                executor,
-                stmt,
-                grid,
-                TimeChunk::new(first.start_ms(), last.end_ms()),
-            )
-            .await?
-        }
-        // `keys` is the run of misses the caller found, so it is never empty.
-        _ => return Ok(None),
-    };
-    let parts = split_window(window.rows, &chunks)?;
-    // A chunk's payload is taken before its rows join the merge, which consumes them; it
-    // is stored only once the whole run joined it, so a schema that changed under the plan
-    // stores nothing.
-    let payloads = parts
-        .iter()
-        .map(clone_rows)
-        .collect::<server_error::Result<Vec<_>>>()?;
-    for rows in parts {
-        if !merged.push(rows) {
-            return Ok(None);
-        }
+    if gap.is_empty() {
+        return Ok(true);
     }
+    let window = execute_span(executor, stmt, grid, gap).await?;
+    if rows_outside(&window.rows, gap)? {
+        // A window that read a point outside its own span did not answer the span it was
+        // asked for: dropping those rows would look right and answer wrong, so nothing is
+        // stored and the whole request bypasses.
+        return Ok(false);
+    }
+    // The payload is snapshotted before the rows join the merge, which consumes them. The
+    // batches are reference counted, so this shares their buffers instead of copying them.
+    let payload = Arc::new(clone_rows(&window.rows)?);
     let annotations = Arc::new(window.annotations);
-    for (key, payload) in keys.iter().zip(payloads) {
-        cache.insert(key, Arc::new(payload), annotations.clone());
+    warnings.extend(annotations.warnings().iter().cloned());
+    infos.extend(annotations.infos().iter().cloned());
+    if !merged.push(window.rows) {
+        return Ok(false);
     }
-    Ok(Some(annotations))
+    // The entry keeps the span of source data the read folded: its output span extended back
+    // by the history its first point reaches.
+    let dependency = TimeChunk::new(
+        gap.start_ms().saturating_sub(dependency_history_ms),
+        gap.end_ms(),
+    );
+    pending.push((
+        SpanKey::from_shared(Arc::clone(identity), gap),
+        dependency,
+        payload,
+        annotations,
+    ));
+    Ok(true)
 }
 
-/// The rows of one executed window, split into the rows of each chunk of `chunks`.
+/// Whether any row of `rows` falls outside `span`.
 ///
-/// The chunks are consecutive, so a row's timestamp alone says which of them it belongs
-/// to and a window cannot produce a point outside them. The window's row order is
-/// preserved within every chunk, so merging the chunks in order keeps the whole result's
-/// order. A chunk the window produced no row for comes back empty.
-fn split_window(
-    rows: RecordBatches,
-    chunks: &[TimeChunk],
-) -> server_error::Result<Vec<RecordBatches>> {
-    let schema = rows.schema();
-    let mut parts = chunks.iter().map(|_| Vec::new()).collect::<Vec<_>>();
-    for batch in rows.take() {
+/// The bounds of a span are grid points and a window answers exactly its own points, so a row
+/// outside them is an inconsistency between what was planned and what was read.
+fn rows_outside(rows: &RecordBatches, span: TimeChunk) -> server_error::Result<bool> {
+    for batch in rows.iter() {
         if batch.num_rows() == 0 {
             continue;
         }
-        let column = timestamp_column(&batch)?;
-        let mut first = 0;
-        let mut current = chunk_of(chunks, timestamp_ms(&batch, column, 0)?)?;
-        for row in 1..batch.num_rows() {
-            let index = chunk_of(chunks, timestamp_ms(&batch, column, row)?)?;
-            if index != current {
-                parts[current].push(slice_batch(&batch, first, row - first)?);
-                first = row;
-                current = index;
+        let column = timestamp_column(batch)?;
+        for row in 0..batch.num_rows() {
+            let ms = timestamp_ms(batch, column, row)?;
+            if ms < span.start_ms() || ms >= span.end_ms() {
+                return Ok(true);
             }
         }
-        parts[current].push(slice_batch(&batch, first, batch.num_rows() - first)?);
     }
-    parts
-        .into_iter()
-        .map(|batches| {
-            let batches = match own_batch(&schema, batches)? {
-                Some(batch) => vec![batch],
-                None => Vec::new(),
-            };
-            RecordBatches::try_new(schema.clone(), batches)
-                .map_err(BoxedError::new)
-                .context(ExecuteQuerySnafu)
-        })
-        .collect()
+    Ok(false)
 }
 
-/// The rows of one chunk as a batch of its own, or [`None`] when it holds no rows.
+/// The rows of `rows` whose timestamp falls inside `span`.
 ///
-/// A slice shares the buffers of the batch it was cut from, and `buffer_memory_size` reports
-/// those buffers whole: a chunk cut from a window's batch would be charged the whole batch,
-/// and the batch would stay alive as long as any chunk holds a slice of it. Concatenating
-/// copies exactly the rows the chunk holds, so its weight is its own size and evicting it
-/// frees what it was charged.
-fn own_batch(
-    schema: &SchemaRef,
-    batches: Vec<RecordBatch>,
-) -> server_error::Result<Option<RecordBatch>> {
-    if batches.is_empty() {
-        return Ok(None);
-    }
-    // `concat` answers a lone input with a slice of itself, so the empty batch is what makes
-    // a chunk cut from a single batch take the copying path.
-    let empty = RecordBatch::new_empty(schema.clone());
-    let owned = datatypes::arrow::compute::concat_batches(
-        schema.arrow_schema(),
-        std::iter::once(empty.df_record_batch())
-            .chain(batches.iter().map(|batch| batch.df_record_batch())),
-    )
-    .map_err(|error| {
-        UnexpectedResultSnafu {
-            reason: format!("a chunk's rows cannot be copied into a batch of their own: {error}"),
+/// A hit is sliced, never stored: the span a hit answers is a sub-span of the one it was
+/// stored under, and the rows outside it belong to another span of the request.
+fn slice_span(rows: &RecordBatches, span: TimeChunk) -> server_error::Result<RecordBatches> {
+    let schema = rows.schema();
+    let mut kept = Vec::new();
+    for batch in rows.iter() {
+        if batch.num_rows() == 0 {
+            continue;
         }
-        .build()
-    })?;
-    Ok(Some(RecordBatch::from_df_record_batch(
-        schema.clone(),
-        owned,
-    )))
-}
-
-/// `count` rows of `batch`, starting at `first`.
-fn slice_batch(
-    batch: &RecordBatch,
-    first: usize,
-    count: usize,
-) -> server_error::Result<RecordBatch> {
-    batch
-        .slice(first, count)
+        let column = timestamp_column(batch)?;
+        let mut mask = BooleanBuilder::with_capacity(batch.num_rows());
+        for row in 0..batch.num_rows() {
+            let ms = timestamp_ms(batch, column, row)?;
+            mask.append_value(ms >= span.start_ms() && ms < span.end_ms());
+        }
+        let mask = mask.finish();
+        let filtered =
+            datatypes::arrow::compute::filter_record_batch(batch.df_record_batch(), &mask)
+                .map_err(|error| {
+                    UnexpectedResultSnafu {
+                        reason: format!("a hit's rows cannot be sliced to {span:?}: {error}"),
+                    }
+                    .build()
+                })?;
+        kept.push(RecordBatch::from_df_record_batch(schema.clone(), filtered));
+    }
+    RecordBatches::try_new(schema, kept)
         .map_err(BoxedError::new)
         .context(ExecuteQuerySnafu)
 }
@@ -694,21 +707,6 @@ fn timestamp_ms(batch: &RecordBatch, column: usize, row: usize) -> server_error:
             }
             .build()
         })
-}
-
-/// The index of the chunk of `chunks` that holds `ms`.
-///
-/// The chunks are consecutive and were cut from the statement's grid, so a point outside
-/// them is an internal inconsistency rather than a caller error.
-fn chunk_of(chunks: &[TimeChunk], ms: i64) -> server_error::Result<usize> {
-    let index = chunks.partition_point(|chunk| chunk.end_ms() <= ms);
-    match chunks.get(index) {
-        Some(chunk) if chunk.start_ms() <= ms => Ok(index),
-        _ => Err(UnexpectedResultSnafu {
-            reason: format!("a window read the point {ms}, which no chunk of its run covers"),
-        }
-        .build()),
-    }
 }
 
 /// A copy of `rows`, which the cache hands out by shared reference.
@@ -764,37 +762,6 @@ fn grid_index(grid: &WindowGrid, ms: i64) -> server_error::Result<usize> {
     })
 }
 
-/// One span of the statement, in the order the result must hold its rows.
-#[derive(Debug, Clone, Copy)]
-enum Span<'a> {
-    /// A cacheable chunk: served from memory or filled.
-    Chunk(&'a TimeChunkKey),
-    /// A span that must be read and must not be cached.
-    Direct(&'a DirectSpan),
-}
-
-/// The chunks and direct spans of a plan, interleaved in increasing time.
-fn ascending_spans<'a>(chunks: &'a [TimeChunkKey], direct: &'a [DirectSpan]) -> Vec<Span<'a>> {
-    let mut spans = Vec::with_capacity(chunks.len() + direct.len());
-    let (mut next_chunk, mut next_direct) = (0, 0);
-    while next_chunk < chunks.len() || next_direct < direct.len() {
-        let take_chunk = match (chunks.get(next_chunk), direct.get(next_direct)) {
-            (Some(chunk), Some(span)) => chunk.chunk().start_ms() <= span.span().start_ms(),
-            (Some(_), None) => true,
-            (None, Some(_)) => false,
-            (None, None) => break,
-        };
-        if take_chunk {
-            spans.push(Span::Chunk(&chunks[next_chunk]));
-            next_chunk += 1;
-        } else {
-            spans.push(Span::Direct(&direct[next_direct]));
-            next_direct += 1;
-        }
-    }
-    spans
-}
-
 /// The rows of every span of one statement, concatenated under one schema.
 #[derive(Default)]
 struct MergedRows {
@@ -846,21 +813,16 @@ mod tests {
     use datatypes::arrow::datatypes::{DataType as ArrowDataType, Field, Schema as ArrowSchema};
 
     use super::*;
-    use crate::promql_query_cache::{PromqlRollupCacheConfig, QueryRoute};
+    use crate::promql_query_cache::{Insert, PromqlRollupCacheConfig, QueryRoute};
 
     /// One minute, the step every test statement evaluates on.
     const STEP_MS: i64 = 60_000;
-    /// The fewest steps one chunk holds, and the width every test plans with.
-    const CHUNK_STEPS: usize = 20;
-    /// The twenty-step chunk the tests plan with.
-    const CHUNK_MS: i64 = CHUNK_STEPS as i64 * STEP_MS;
-    /// The five-minute chunk target the tests configure: shorter than the floor, so the
-    /// floor decides the width.
-    const CHUNK_TARGET: Duration = Duration::from_secs(300);
+    /// The points one fixed-width test span holds.
+    const SPAN_STEPS: usize = 20;
+    /// The width of one fixed-width test span.
+    const SPAN_MS: i64 = SPAN_STEPS as i64 * STEP_MS;
     /// A five-minute-aligned instant, standing in for 10:00.
     const HEAD_MS: i64 = 36_000_000;
-    /// The ttl every test configures.
-    const TTL: Duration = Duration::from_secs(3_600);
     /// The id the table every test reads resolves to.
     const CPU_TABLE_ID: u32 = 1024;
 
@@ -912,12 +874,33 @@ mod tests {
         }
     }
 
-    /// A cache whose tail is empty, so every point of a historical statement is
-    /// cacheable, and whose chunk is five steps of a one-minute grid.
+    /// A cache whose tail is empty, so every point of a historical statement is cacheable.
     fn test_cache() -> PromqlRollupCache {
-        let config = PromqlRollupCacheConfig::new(1 << 20, Duration::ZERO, CHUNK_TARGET, TTL)
-            .expect("the test configuration is valid");
+        let config =
+            PromqlRollupCacheConfig::new(1 << 20, Duration::ZERO, Duration::from_secs(3_600))
+                .expect("the test configuration is valid");
         PromqlRollupCache::new(config)
+    }
+
+    /// Rows the descriptor tests do not read: they only assert what the index remembers.
+    fn payload() -> Arc<RecordBatches> {
+        Arc::new(RecordBatches::empty())
+    }
+
+    /// An executor that answers one point past the end of every window it is asked for.
+    struct StrayRowExecutor;
+
+    #[async_trait]
+    impl WindowExecutor for StrayRowExecutor {
+        async fn execute_window(&self, stmt: EvalStmt) -> server_error::Result<WindowOutput> {
+            let mut points = grid_points(&stmt);
+            let past = points.last().copied().unwrap_or_default() + STEP_MS;
+            points.push(past);
+            Ok(WindowOutput {
+                rows: rows_at(&points),
+                annotations: CachedAnnotations::default(),
+            })
+        }
     }
 
     /// The points of `stmt`'s evaluation grid, in order.
@@ -984,7 +967,7 @@ mod tests {
     const WIDE_LABEL_BYTES: usize = 256;
 
     /// One row per grid point of `stmt` in one batch, under a label column wide enough
-    /// that a chunk's share of the batch dwarfs what an entry's key and overhead add.
+    /// that a span's share of the batch dwarfs what an entry's key and overhead add.
     fn wide_rows(stmt: &EvalStmt) -> RecordBatches {
         let points = grid_points(stmt);
         let labels = vec!["x".repeat(WIDE_LABEL_BYTES); points.len()];
@@ -1081,14 +1064,14 @@ mod tests {
     }
 
     /// An executor that fails the test if it is asked to execute anything: a warm
-    /// chunk must never reach it.
+    /// span must never reach it.
     struct ForbiddenExecutor;
 
     #[async_trait]
     impl WindowExecutor for ForbiddenExecutor {
         async fn execute_window(&self, stmt: EvalStmt) -> server_error::Result<WindowOutput> {
             panic!(
-                "a warm chunk was planned and executed: [{}, {}]",
+                "a warm span was planned and executed: [{}, {}]",
                 millis(stmt.start),
                 millis(stmt.end)
             );
@@ -1096,7 +1079,7 @@ mod tests {
     }
 
     /// An executor that answers every window with the one wide batch of [`wide_rows`],
-    /// so a chunk is always a slice of a batch larger than itself.
+    /// so a span is always a slice of a batch larger than itself.
     struct WideBatchExecutor;
 
     #[async_trait]
@@ -1110,15 +1093,15 @@ mod tests {
     }
 
     /// An executor that answers every point of its window but no row for the points of the
-    /// second of the three chunks the tests' statements cover.
-    struct EmptyMiddleChunkExecutor;
+    /// second of the three spans the tests' statements cover.
+    struct EmptyMiddleSpanExecutor;
 
     #[async_trait]
-    impl WindowExecutor for EmptyMiddleChunkExecutor {
+    impl WindowExecutor for EmptyMiddleSpanExecutor {
         async fn execute_window(&self, stmt: EvalStmt) -> server_error::Result<WindowOutput> {
             let points = grid_points(&stmt)
                 .into_iter()
-                .filter(|ms| !(HEAD_MS + CHUNK_MS..HEAD_MS + 2 * CHUNK_MS).contains(ms))
+                .filter(|ms| !(HEAD_MS + SPAN_MS..HEAD_MS + 2 * SPAN_MS).contains(ms))
                 .collect::<Vec<_>>();
             Ok(WindowOutput {
                 rows: rows_at(&points),
@@ -1156,48 +1139,58 @@ mod tests {
         query: &str,
     ) -> server_error::Result<RangeOutcome> {
         // The wall clock is the real one and the tail is empty, so every point of a
-        // historical statement is cacheable, and an entry is younger than the ttl
-        // unless a test says otherwise.
+        // historical statement is cacheable, and an entry is younger than the ttl unless a
+        // test says otherwise.
         execute_range(executor, cache, identity(query), stmt, SystemTime::now()).await
     }
 
     fn merged(outcome: RangeOutcome) -> RecordBatches {
         match outcome {
             RangeOutcome::Merged { rows, .. } => rows,
-            RangeOutcome::Bypassed => panic!("the statement was expected to be chunked"),
+            RangeOutcome::Bypassed => panic!("the statement was expected to be spanned"),
         }
     }
 
     fn recorded(outcome: &RangeOutcome) -> CachedAnnotations {
         match outcome {
             RangeOutcome::Merged { annotations, .. } => annotations.clone(),
-            RangeOutcome::Bypassed => panic!("the statement was expected to be chunked"),
+            RangeOutcome::Bypassed => panic!("the statement was expected to be spanned"),
         }
     }
 
     #[tokio::test]
     async fn a_cold_plan_reads_every_consecutive_miss_as_one_window() {
         let cache = test_cache();
-        // Sixty points are exactly three twenty-step chunks: no partial chunk at either
-        // end, so the cold request is all misses.
+        // Sixty points with nothing resident: the whole coverage is one gap, and one read
+        // answers all of it.
         let stmt = range_stmt("cpu", HEAD_MS, 60, STEP_MS);
         let cold = RecordingExecutor::default();
 
         let cold_rows = merged(run(&cold, &cache, &stmt, "cpu").await.unwrap());
 
         assert_eq!(
-            vec![(HEAD_MS, HEAD_MS + 3 * CHUNK_MS - STEP_MS)],
+            vec![(HEAD_MS, HEAD_MS + 59 * STEP_MS)],
             cold.windows(),
-            "the three missed chunks are executed as one window"
+            "the whole cold coverage is executed as one window"
         );
-        assert_eq!(3, cache.entry_count(), "each chunk is stored on its own");
+        assert_eq!(1, cache.entry_count(), "the read is stored as one span");
         assert_eq!(
             0,
             cache.hit_count(),
             "nothing was served, so the request was cold"
         );
+        // The entry records the span of source data the read folded: its output span, back to
+        // the history its first point reaches, which is the lookback this statement declares.
+        let key = SpanKey::new(
+            identity("cpu"),
+            TimeChunk::new(HEAD_MS, HEAD_MS + 60 * STEP_MS),
+        );
+        assert_eq!(
+            Some(TimeChunk::new(HEAD_MS - 300_000, HEAD_MS + 60 * STEP_MS)),
+            cache.entry_dependency(&key)
+        );
 
-        // The warm request executes nothing at all: every chunk it asked for is resident.
+        // The warm request executes nothing at all: the span it asked for is resident.
         let warm = RecordingExecutor::default();
         let warm_rows = merged(run(&warm, &cache, &stmt, "cpu").await.unwrap());
         assert!(
@@ -1205,20 +1198,20 @@ mod tests {
             "a warm request executes no window: {:?}",
             warm.windows()
         );
-        assert_eq!(3, cache.hit_count(), "all three chunks were served");
+        assert_eq!(1, cache.hit_count(), "the resident span was served");
         assert_eq!(points(&cold_rows), points(&warm_rows));
     }
 
     #[tokio::test]
-    async fn a_hit_reuses_the_payload_of_the_chunk_it_serves() {
+    async fn a_hit_reuses_the_payload_of_the_span_it_serves() {
         let cache = test_cache();
         let stmt = range_stmt("cpu", HEAD_MS, 40, STEP_MS);
         let cold = RecordingExecutor::default();
         let cold_rows = merged(run(&cold, &cache, &stmt, "cpu").await.unwrap());
 
-        // The same request one chunk later shares the second chunk only, which is
-        // what a sliding dashboard does.
-        let sliding = range_stmt("cpu", HEAD_MS + CHUNK_MS, 40, STEP_MS);
+        // The same window one span later is answered by the part of the resident span it
+        // shares, which is what a sliding dashboard does.
+        let sliding = range_stmt("cpu", HEAD_MS + SPAN_MS, 40, STEP_MS);
         let sliding_executor = RecordingExecutor::default();
         let slid = merged(
             run(&sliding_executor, &cache, &sliding, "cpu")
@@ -1227,9 +1220,9 @@ mod tests {
         );
 
         assert_eq!(
-            vec![(HEAD_MS + 2 * CHUNK_MS, HEAD_MS + 3 * CHUNK_MS - STEP_MS)],
+            vec![(HEAD_MS + 40 * STEP_MS, HEAD_MS + 59 * STEP_MS)],
             sliding_executor.windows(),
-            "only the chunk that was not cached reaches the executor"
+            "only the part the resident span does not answer reaches the executor"
         );
         let expected = (0..40)
             .map(|index| HEAD_MS + index * STEP_MS)
@@ -1239,20 +1232,20 @@ mod tests {
             expected
                 .iter()
                 .cloned()
-                .skip(CHUNK_STEPS)
+                .skip(SPAN_STEPS)
                 .chain((40..60).map(|index| HEAD_MS + index * STEP_MS))
                 .collect::<Vec<_>>(),
             points(&slid)
         );
-        assert_eq!(1, cache.hit_count(), "one chunk was served");
-        assert_eq!(3, cache.entry_count(), "the third chunk was filled");
+        assert_eq!(1, cache.hit_count(), "one resident span was served");
+        assert_eq!(2, cache.entry_count(), "the uncovered gap was filled");
     }
 
     #[tokio::test]
-    async fn a_split_chunk_is_charged_for_its_own_rows_not_the_window_batch() {
+    async fn a_stored_span_is_charged_the_rows_it_holds() {
         let cache = test_cache();
-        // Forty points are two whole chunks, and the window answers both out of one
-        // batch: every chunk is a slice of the same buffers.
+        // One read answers the whole coverage, and the entry is that read's own batch: it
+        // is charged what it holds, and nothing is cut out of a larger buffer.
         let stmt = range_stmt("cpu", HEAD_MS, 40, STEP_MS);
         let window_bytes = u64::try_from(
             wide_rows(&stmt)
@@ -1264,34 +1257,31 @@ mod tests {
 
         merged(run(&WideBatchExecutor, &cache, &stmt, "cpu").await.unwrap());
 
-        assert_eq!(2, cache.entry_count());
+        assert_eq!(1, cache.entry_count());
         assert!(
-            cache.byte_count() < 2 * window_bytes,
-            "a chunk is charged its own rows, not the batch it was cut from: {} bytes \
-             charged for one {window_bytes}-byte window",
+            cache.byte_count() >= window_bytes,
+            "the entry is charged the rows it holds: {} bytes charged for one \
+             {window_bytes}-byte window",
             cache.byte_count()
         );
     }
 
     #[tokio::test]
-    async fn a_direct_span_is_executed_but_not_inserted() {
+    async fn an_edge_is_stored_as_the_span_it_read() {
         let cache = test_cache();
-        // Forty-two points: two whole chunks and a two-point edge that may not be
-        // keyed as a chunk.
+        // Forty-two points: an unaligned two-point tail of a canonical grid is no longer a
+        // reason to keep the read out of the cache — the key is the span that was read.
         let stmt = range_stmt("cpu", HEAD_MS, 42, STEP_MS);
         let executor = RecordingExecutor::default();
 
         let rows = merged(run(&executor, &cache, &stmt, "cpu").await.unwrap());
 
         assert_eq!(
-            vec![
-                (HEAD_MS, HEAD_MS + 2 * CHUNK_MS - STEP_MS),
-                (HEAD_MS + 2 * CHUNK_MS, HEAD_MS + 2 * CHUNK_MS + STEP_MS),
-            ],
+            vec![(HEAD_MS, HEAD_MS + 41 * STEP_MS)],
             executor.windows(),
-            "the two missed chunks are one window and the edge span another"
+            "the whole coverage is one window"
         );
-        assert_eq!(2, cache.entry_count(), "the edge span is not an entry");
+        assert_eq!(1, cache.entry_count(), "the span that was read is an entry");
         // The merged rows are in time order and hold every point once.
         assert_eq!(
             (0..42)
@@ -1305,11 +1295,10 @@ mod tests {
     async fn the_tail_is_executed_directly_on_every_request() {
         let cache = test_cache();
         let stmt = range_stmt("cpu", HEAD_MS, 40, STEP_MS);
-        // The wall clock sits on a chunk boundary inside the coverage, so the last
-        // points are in the tail and may not be cached however often they are asked
-        // for. Forty points are two chunks; the tail starts where the second one does, so
-        // only the first is cacheable.
-        let now = at(HEAD_MS + CHUNK_MS);
+        // The wall clock sits inside the coverage, so the last points are in the tail and
+        // may not be cached however often they are asked for: only the part before the
+        // cutoff is cacheable.
+        let now = at(HEAD_MS + SPAN_MS);
         let expected = (0..40)
             .map(|index| HEAD_MS + index * STEP_MS)
             .collect::<Vec<_>>();
@@ -1327,41 +1316,28 @@ mod tests {
         assert_eq!(
             vec![
                 vec![
-                    (HEAD_MS, HEAD_MS + CHUNK_MS - STEP_MS),
-                    (HEAD_MS + CHUNK_MS, HEAD_MS + 39 * STEP_MS),
+                    (HEAD_MS, HEAD_MS + SPAN_MS - STEP_MS),
+                    (HEAD_MS + SPAN_MS, HEAD_MS + 39 * STEP_MS),
                 ],
-                // The second request is served the chunk and reads only the tail.
-                vec![(HEAD_MS + CHUNK_MS, HEAD_MS + 39 * STEP_MS)],
+                // The second request is served the cacheable span and reads only the tail.
+                vec![(HEAD_MS + SPAN_MS, HEAD_MS + 39 * STEP_MS)],
             ],
             readings,
-            "the cacheable chunk is read once and the tail on every request"
+            "the cacheable span is read once and the tail on every request"
         );
-        // The first chunk was filled once and served the second time; the tail is
+        // The cacheable span was filled once and served the second time; the tail is
         // never an entry.
         assert_eq!(1, cache.entry_count());
         assert_eq!(1, cache.hit_count());
     }
 
     #[tokio::test]
-    async fn contiguous_direct_spans_are_read_as_one_window() {
+    async fn a_gap_and_the_tail_are_two_reads_that_meet() {
         let cache = test_cache();
-        // Forty points are two whole chunks, and the cutoff sits five points into the
-        // second one: its edge and its tail are contiguous, so they are one span and one
-        // read rather than two that meet.
+        // Forty points, and the cutoff sits five points into the coverage: the gap ends on
+        // the first tail point, so the two reads meet there and neither overlaps the other.
         let stmt = range_stmt("cpu", HEAD_MS, 40, STEP_MS);
-        let now = at(HEAD_MS + CHUNK_MS + 5 * STEP_MS);
-        let ChunkPlan::Planned(planned) = cache.plan(identity("cpu"), &stmt, now) else {
-            panic!("the statement is planned into chunks");
-        };
-        assert_eq!(
-            vec![TimeChunk::new(HEAD_MS + CHUNK_MS, HEAD_MS + 40 * STEP_MS)],
-            planned
-                .direct()
-                .iter()
-                .map(|span| span.span())
-                .collect::<Vec<_>>(),
-            "the edge and the tail of the last region are one span"
-        );
+        let now = at(HEAD_MS + 5 * STEP_MS);
 
         let executor = RecordingExecutor::default();
         merged(
@@ -1371,51 +1347,140 @@ mod tests {
         );
         assert_eq!(
             vec![
-                (HEAD_MS, HEAD_MS + CHUNK_MS - STEP_MS),
-                (HEAD_MS + CHUNK_MS, HEAD_MS + 39 * STEP_MS),
+                (HEAD_MS, HEAD_MS + 4 * STEP_MS),
+                (HEAD_MS + 5 * STEP_MS, HEAD_MS + 39 * STEP_MS),
             ],
             executor.windows(),
-            "one window for the chunk and one for the whole direct span"
+            "one window for the gap and one for the whole tail"
+        );
+        assert_eq!(
+            1,
+            cache.entry_count(),
+            "only the gap is stored, and it is stored as the span it read"
         );
     }
 
     #[tokio::test]
-    async fn a_failed_fill_publishes_no_rows_and_inserts_no_partial_chunk() {
+    async fn a_tail_that_fails_publishes_nothing() {
         let cache = test_cache();
         let stmt = range_stmt("cpu", HEAD_MS, 40, STEP_MS);
-        // The first span fails, so nothing was consumed and nothing may be offered
-        // as a result or as an entry.
+        // The gap fails, so nothing was consumed and nothing may be offered as a result or
+        // as an entry.
         let failing = RecordingExecutor::failing_at(0);
         assert!(run(&failing, &cache, &stmt, "cpu").await.is_err());
         assert_eq!(0, cache.entry_count());
 
-        // Forty-two points are the two chunks and a two-point edge, so the edge is a window
-        // of its own: failing it leaves the answer an error rather than the first window,
-        // and the chunks that were read to the end stay as the complete entries they are.
+        // A cutoff inside the coverage makes the gap and the tail two reads. The gap reads
+        // to the end and its fill succeeds, but the tail fails: the request answers an error,
+        // and the gap that was read before it is not published either. Publishing per read
+        // instead would leave that entry behind.
         let cache = test_cache();
-        let edged = range_stmt("cpu", HEAD_MS, 42, STEP_MS);
+        let now = at(HEAD_MS + SPAN_MS);
         let failing = RecordingExecutor::failing_at(1);
-        assert!(run(&failing, &cache, &edged, "cpu").await.is_err());
-        assert_eq!(2, cache.entry_count());
+        assert!(
+            execute_range(&failing, &cache, identity("cpu"), &stmt, now)
+                .await
+                .is_err()
+        );
+        assert_eq!(0, cache.entry_count());
     }
 
     #[tokio::test]
     async fn a_schema_change_between_two_spans_bypasses_the_cache() {
         let cache = test_cache();
-        // Forty-two points: two whole chunks and a two-point edge, so the chunks and the
-        // edge are two windows and the ALTER can land between them.
+        // A cutoff inside the coverage makes the gap and the tail two reads, so the ALTER
+        // can land between them.
         let stmt = range_stmt("cpu", HEAD_MS, 42, STEP_MS);
+        let now = at(HEAD_MS + SPAN_MS);
         // The second window is read after the table's schema changed, so its rows cannot
         // be concatenated with the first's: the request runs its original plan instead of
-        // answering with a merge no plan produced.
+        // answering with a merge no plan produced, and the gap read before it is not
+        // published.
         let executor = SchemaChangingExecutor::default();
         assert!(
             matches!(
-                run(&executor, &cache, &stmt, "cpu").await.unwrap(),
+                execute_range(&executor, &cache, identity("cpu"), &stmt, now)
+                    .await
+                    .unwrap(),
                 RangeOutcome::Bypassed
             ),
             "a span of another schema bypasses the cache instead of merging"
         );
+        assert_eq!(
+            0,
+            cache.entry_count(),
+            "a request that bypasses publishes nothing, the read before the change included"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_short_request_inside_a_resident_span_executes_nothing() {
+        let cache = test_cache();
+        let wide = range_stmt("cpu", HEAD_MS, 40, STEP_MS);
+        merged(
+            run(&RecordingExecutor::default(), &cache, &wide, "cpu")
+                .await
+                .unwrap(),
+        );
+        assert_eq!(1, cache.entry_count());
+
+        // A five-point request inside the resident span is answered by a slice of it: a short
+        // query used to have to cover a whole chunk and never reached the cache at all.
+        let narrow = range_stmt("cpu", HEAD_MS + 7 * STEP_MS, 5, STEP_MS);
+        let rows = merged(
+            run(&ForbiddenExecutor, &cache, &narrow, "cpu")
+                .await
+                .unwrap(),
+        );
+
+        assert_eq!(
+            (7..12)
+                .map(|index| HEAD_MS + index * STEP_MS)
+                .collect::<Vec<_>>(),
+            points(&rows)
+        );
+        assert_eq!(1, cache.hit_count());
+        assert_eq!(1, cache.entry_count(), "a hit stores nothing new");
+    }
+
+    #[tokio::test]
+    async fn a_request_around_a_resident_span_reads_two_gaps() {
+        let cache = test_cache();
+        // Nineteen points in the middle of the range are resident, and the request around
+        // them is two gaps rather than one read over the whole range.
+        let middle = range_stmt("cpu", HEAD_MS + 20 * STEP_MS, 19, STEP_MS);
+        merged(
+            run(&RecordingExecutor::default(), &cache, &middle, "cpu")
+                .await
+                .unwrap(),
+        );
+        assert_eq!(1, cache.entry_count());
+
+        let stmt = range_stmt("cpu", HEAD_MS, 60, STEP_MS);
+        let executor = RecordingExecutor::default();
+        let rows = merged(run(&executor, &cache, &stmt, "cpu").await.unwrap());
+
+        assert_eq!(
+            vec![
+                (HEAD_MS, HEAD_MS + 19 * STEP_MS),
+                (HEAD_MS + 39 * STEP_MS, HEAD_MS + 59 * STEP_MS),
+            ],
+            executor.windows(),
+            "the two gaps are read, the resident span between them is served"
+        );
+        assert_eq!(
+            (0..60)
+                .map(|index| HEAD_MS + index * STEP_MS)
+                .collect::<Vec<_>>(),
+            points(&rows),
+            "the merge holds every point once, in time order"
+        );
+        assert_eq!(
+            3,
+            cache.entry_count(),
+            "each gap is stored as the span it read"
+        );
+        assert_eq!(1, cache.hit_count());
     }
 
     #[tokio::test]
@@ -1434,13 +1499,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_coverage_without_a_cacheable_chunk_bypasses_the_cache() {
+    async fn a_coverage_inside_the_tail_bypasses_the_cache() {
         let cache = test_cache();
-        // Nineteen points are shorter than one chunk, so every point is an edge span.
+        // Every point is at or after the cutoff, so nothing may be stored and the request is
+        // the caller's own plan.
         let stmt = range_stmt("cpu", HEAD_MS, 19, STEP_MS);
 
         assert!(matches!(
-            run(&ForbiddenExecutor, &cache, &stmt, "cpu").await.unwrap(),
+            execute_range(
+                &ForbiddenExecutor,
+                &cache,
+                identity("cpu"),
+                &stmt,
+                at(HEAD_MS - STEP_MS),
+            )
+            .await
+            .unwrap(),
             RangeOutcome::Bypassed
         ));
         assert_eq!(0, cache.entry_count());
@@ -1455,10 +1529,10 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        assert_eq!(2, cache.entry_count());
+        assert_eq!(1, cache.entry_count());
 
-        // The same series set on another step keys its chunks as spans of another
-        // grid, so the chunks of this one cannot answer it.
+        // The same series set on another step is another identity, so its spans are never
+        // looked up in this one's.
         let stepped = range_stmt("cpu", HEAD_MS, 40, 2 * STEP_MS);
         let mut stepped_identity = identity("cpu");
         stepped_identity.step_ms = 2 * STEP_MS;
@@ -1519,57 +1593,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_chunk_hit_replays_the_annotations_of_the_read_that_filled_it() {
+    async fn a_span_hit_replays_the_annotations_of_the_read_that_filled_it() {
         let cache = test_cache();
-        // Forty points are one run of two missed chunks, so one read filled both and
-        // recorded its warning once.
+        // Forty points are one gap, so one read filled them and recorded its warning once.
         let stmt = range_stmt("cpu", HEAD_MS, 40, STEP_MS);
         let cold =
             RecordingExecutor::warning("encountered a mix of float and native histogram samples");
         merged(run(&cold, &cache, &stmt, "cpu").await.unwrap());
-        assert_eq!(2, cache.entry_count());
+        assert_eq!(1, cache.entry_count());
 
-        // A request for the second chunk alone is served that chunk, and with it the
-        // messages of the read that filled the run it belonged to: annotations belong to
-        // the read, which covered points of both chunks.
-        let second = range_stmt("cpu", HEAD_MS + CHUNK_MS, CHUNK_STEPS as u64, STEP_MS);
+        // A request for the second half alone is served a slice of that span, and with it
+        // the messages of the read that filled it: annotations belong to the read, which
+        // covered points outside the slice.
+        let second = range_stmt("cpu", HEAD_MS + SPAN_MS, SPAN_STEPS as u64, STEP_MS);
         let warm = run(&ForbiddenExecutor, &cache, &second, "cpu")
             .await
             .unwrap();
         assert_eq!(
             vec!["encountered a mix of float and native histogram samples".to_string()],
             recorded(&warm).warnings(),
-            "the chunk replays the read that filled it, not its own attribution"
+            "the slice replays the read that filled it, not its own attribution"
         );
         assert_eq!(1, cache.hit_count());
     }
 
     #[tokio::test]
-    async fn a_direct_span_records_annotations_without_being_inserted() {
+    async fn an_edge_records_annotations_once() {
         let cache = test_cache();
-        // Forty-two points: two whole chunks and a two-point edge that may not be keyed
-        // as a chunk.
+        // Forty-two points are one unaligned span, stored as the span it read.
         let stmt = range_stmt("cpu", HEAD_MS, 42, STEP_MS);
         let executor = RecordingExecutor::warning("the edge span warned");
 
         let cold = run(&executor, &cache, &stmt, "cpu").await.unwrap();
-        assert_eq!(2, cache.entry_count(), "the edge span is not an entry");
+        assert_eq!(1, cache.entry_count());
         assert_eq!(
             vec!["the edge span warned".to_string()],
             recorded(&cold).warnings(),
-            "the three spans recorded one message between them"
+            "the read recorded one message"
         );
 
-        // The warm request reads only the edge span again, and still reports the
-        // message once rather than once per span.
-        let warm = run(
-            &RecordingExecutor::warning("the edge span warned"),
-            &cache,
-            &stmt,
-            "cpu",
-        )
-        .await
-        .unwrap();
+        // The warm request executes nothing and still reports the message once, from the
+        // read it is served.
+        let warm = run(&ForbiddenExecutor, &cache, &stmt, "cpu").await.unwrap();
         assert_eq!(
             vec!["the edge span warned".to_string()],
             recorded(&warm).warnings()
@@ -1577,36 +1642,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_empty_chunk_is_stored_as_the_complete_answer_it_is() {
+    async fn an_empty_span_is_stored_as_the_complete_answer_it_is() {
         let cache = test_cache();
-        // Sixty points are three whole chunks, and the read answers nothing for the middle
-        // one: it was still read to the end, so its emptiness is the answer.
+        // The read answers nothing for the middle twenty points: it was still read to the
+        // end, so their absence is part of the answer.
         let stmt = range_stmt("cpu", HEAD_MS, 60, STEP_MS);
         let expected = (0..60)
             .map(|index| HEAD_MS + index * STEP_MS)
-            .filter(|ms| !(HEAD_MS + CHUNK_MS..HEAD_MS + 2 * CHUNK_MS).contains(ms))
+            .filter(|ms| !(HEAD_MS + SPAN_MS..HEAD_MS + 2 * SPAN_MS).contains(ms))
             .collect::<Vec<_>>();
 
         let cold = merged(
-            run(&EmptyMiddleChunkExecutor, &cache, &stmt, "cpu")
+            run(&EmptyMiddleSpanExecutor, &cache, &stmt, "cpu")
                 .await
                 .unwrap(),
         );
         assert_eq!(expected, points(&cold));
         assert_eq!(
-            3,
+            1,
             cache.entry_count(),
-            "the chunk that read no rows is an entry too"
+            "the span that read no rows for its middle is an entry anyway"
         );
 
-        // The warm request executes nothing at all, the empty chunk included.
+        // The warm request executes nothing at all, the points without rows included.
         let warm = merged(run(&ForbiddenExecutor, &cache, &stmt, "cpu").await.unwrap());
         assert_eq!(expected, points(&warm));
-        assert_eq!(3, cache.hit_count(), "all three chunks were served");
+        assert_eq!(1, cache.hit_count(), "the resident span was served");
 
-        // A request that is the empty chunk alone is answered from the entry, under the
-        // schema of the read rather than as a batch without columns.
-        let empty = range_stmt("cpu", HEAD_MS + CHUNK_MS, CHUNK_STEPS as u64, STEP_MS);
+        // A request for the points the read answered nothing for is answered from the entry,
+        // under the schema of the read rather than as a batch without columns.
+        let empty = range_stmt("cpu", HEAD_MS + SPAN_MS, SPAN_STEPS as u64, STEP_MS);
         let rows = merged(
             run(&ForbiddenExecutor, &cache, &empty, "cpu")
                 .await
@@ -1616,7 +1681,7 @@ mod tests {
         assert_eq!(
             rows_of(&empty).schema().arrow_schema(),
             rows.schema().arrow_schema(),
-            "an empty chunk answers with the schema of the read behind it"
+            "an empty span answers with the schema of the read behind it"
         );
     }
 
@@ -1652,7 +1717,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_chunk_without_annotations_stays_empty_across_hits() {
+    async fn a_span_without_annotations_stays_empty_across_hits() {
         let cache = test_cache();
         let stmt = range_stmt("cpu", HEAD_MS, 40, STEP_MS);
         let filled = run(&RecordingExecutor::default(), &cache, &stmt, "cpu")
@@ -1662,5 +1727,205 @@ mod tests {
 
         let warm = run(&ForbiddenExecutor, &cache, &stmt, "cpu").await.unwrap();
         assert!(recorded(&warm).is_empty());
+    }
+
+    #[tokio::test]
+    async fn two_resident_spans_are_sliced_and_only_the_gap_is_read() {
+        let cache = test_cache();
+        // Two requests establish two adjacent resident spans, the second of them a single
+        // point: nothing about a span key needs a minimum width.
+        let first = range_stmt("cpu", HEAD_MS, SPAN_STEPS as u64, STEP_MS);
+        merged(
+            run(&RecordingExecutor::default(), &cache, &first, "cpu")
+                .await
+                .unwrap(),
+        );
+        let second = range_stmt("cpu", HEAD_MS + SPAN_MS, 1, STEP_MS);
+        merged(
+            run(&RecordingExecutor::default(), &cache, &second, "cpu")
+                .await
+                .unwrap(),
+        );
+        assert_eq!(2, cache.entry_count());
+
+        // The third request starts one point into the first span and ends one point past the
+        // second: one point is left over, and it is the only read.
+        let stmt = range_stmt("cpu", HEAD_MS + STEP_MS, SPAN_STEPS as u64 + 2, STEP_MS);
+        let executor = RecordingExecutor::default();
+        let rows = merged(run(&executor, &cache, &stmt, "cpu").await.unwrap());
+
+        assert_eq!(
+            vec![(HEAD_MS + 21 * STEP_MS, HEAD_MS + 22 * STEP_MS)],
+            executor.windows(),
+            "only the two points neither resident span covers reach the executor"
+        );
+        assert_eq!(
+            3,
+            cache.entry_count(),
+            "the only new span is the gap, not the merged answer"
+        );
+        assert_eq!(
+            2,
+            cache.hit_count(),
+            "both resident spans contributed a slice"
+        );
+        assert_eq!(
+            (0..SPAN_STEPS as i64 + 2)
+                .map(|index| HEAD_MS + (index + 1) * STEP_MS)
+                .collect::<Vec<_>>(),
+            points(&rows)
+        );
+    }
+
+    #[tokio::test]
+    async fn overlapping_resident_spans_answer_a_request_without_executing() {
+        let cache = test_cache();
+        // Two spans that overlap each other, the second reaching past the first: a request
+        // for the whole range is answered by the two of them and reads nothing.
+        let first = range_stmt("cpu", HEAD_MS, 50, STEP_MS);
+        merged(
+            run(&RecordingExecutor::default(), &cache, &first, "cpu")
+                .await
+                .unwrap(),
+        );
+        let second = range_stmt("cpu", HEAD_MS + 40 * STEP_MS, 60, STEP_MS);
+        merged(
+            run(&RecordingExecutor::default(), &cache, &second, "cpu")
+                .await
+                .unwrap(),
+        );
+        assert_eq!(2, cache.entry_count());
+
+        let stmt = range_stmt("cpu", HEAD_MS, 100, STEP_MS);
+        let hits_before = cache.hit_count();
+        let rows = merged(run(&ForbiddenExecutor, &cache, &stmt, "cpu").await.unwrap());
+
+        // The overlap is answered once: the second span only contributes the part the first
+        // does not cover, so no point is merged twice.
+        assert_eq!(
+            (0..100)
+                .map(|index| HEAD_MS + index * STEP_MS)
+                .collect::<Vec<_>>(),
+            points(&rows)
+        );
+        assert_eq!(
+            hits_before + 2,
+            cache.hit_count(),
+            "two slices, not three: the overlap is answered once"
+        );
+        assert_eq!(2, cache.entry_count());
+    }
+
+    #[tokio::test]
+    async fn another_phase_of_the_same_grid_is_never_served() {
+        let cache = test_cache();
+        let stmt = range_stmt("cpu", HEAD_MS, 40, STEP_MS);
+        merged(
+            run(&RecordingExecutor::default(), &cache, &stmt, "cpu")
+                .await
+                .unwrap(),
+        );
+
+        // The same step, but starting half a step later: its points are not the resident
+        // span's points, so nothing of it may answer this request.
+        let shifted = range_stmt("cpu", HEAD_MS + STEP_MS / 2, 40, STEP_MS);
+        let executor = RecordingExecutor::default();
+        merged(run(&executor, &cache, &shifted, "cpu").await.unwrap());
+
+        assert!(!executor.windows().is_empty(), "the other phase was read");
+        assert_eq!(0, cache.hit_count(), "no span crosses a phase");
+    }
+
+    #[tokio::test]
+    async fn rows_outside_their_window_are_never_published() {
+        let cache = test_cache();
+        let stmt = range_stmt("cpu", HEAD_MS, 40, STEP_MS);
+
+        // A window that answers a point past its own end did not answer the span it was
+        // asked for: dropping the row would look right and answer wrong.
+        let outcome = run(&StrayRowExecutor, &cache, &stmt, "cpu").await.unwrap();
+
+        assert!(
+            matches!(outcome, RangeOutcome::Bypassed),
+            "a window whose rows leave it bypasses the cache"
+        );
+        assert_eq!(0, cache.entry_count(), "nothing of it is published");
+        assert_eq!(
+            0,
+            cache.partition_count(),
+            "and no descriptor is left behind"
+        );
+    }
+
+    #[test]
+    fn a_descriptor_lives_and_dies_with_its_entry() {
+        let cache = test_cache();
+        let span = TimeChunk::new(HEAD_MS, HEAD_MS + SPAN_STEPS as i64 * STEP_MS);
+        let key = SpanKey::new(identity("cpu"), span);
+        let request = TimeChunk::new(HEAD_MS, HEAD_MS + SPAN_STEPS as i64 * STEP_MS);
+        let identity = Arc::new(identity("cpu"));
+
+        assert_eq!(
+            cache.insert(&key, span, payload(), Arc::default()),
+            Insert::Stored
+        );
+        assert_eq!(1, cache.candidates(&identity, request).len());
+        assert_eq!(
+            cache.descriptor_generation(&key),
+            cache.entry_generation(&key)
+        );
+
+        // Replacing the same key keeps exactly one descriptor, and it names the newer entry.
+        assert_eq!(
+            cache.insert(&key, span, payload(), Arc::default()),
+            Insert::Stored
+        );
+        assert_eq!(
+            1,
+            cache.candidates(&identity, request).len(),
+            "a replacement leaves one descriptor"
+        );
+        assert_eq!(
+            cache.descriptor_generation(&key),
+            cache.entry_generation(&key)
+        );
+
+        // Clearing the cache drops every descriptor with its entry.
+        cache.clear();
+        assert_eq!(0, cache.partition_count());
+        assert!(cache.candidates(&identity, request).is_empty());
+    }
+
+    #[test]
+    fn concurrent_inserts_of_one_key_leave_one_descriptor() {
+        let cache = Arc::new(test_cache());
+        let span = TimeChunk::new(HEAD_MS, HEAD_MS + SPAN_STEPS as i64 * STEP_MS);
+        let key = SpanKey::new(identity("cpu"), span);
+
+        // The hook sleeps between a writer's descriptor and its recheck, so both writers are
+        // inside that window at once and each has to judge the descriptor the other added.
+        cache.set_describe_hook(Some(Arc::new(|| {
+            std::thread::sleep(Duration::from_millis(50));
+        })));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let cache = Arc::clone(&cache);
+            let key = key.clone();
+            handles.push(std::thread::spawn(move || {
+                cache.insert(&key, span, payload(), Arc::default());
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("the writer thread finished");
+        }
+
+        // Whatever order the two writes reach moka in, the index describes exactly the entry
+        // that is resident, at the generation that entry was written with.
+        assert_eq!(1, cache.entry_count(), "the two writes are one entry");
+        assert_eq!(
+            cache.descriptor_generation(&key),
+            cache.entry_generation(&key),
+            "the descriptor names the entry that is resident"
+        );
     }
 }
