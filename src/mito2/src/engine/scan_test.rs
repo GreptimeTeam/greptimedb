@@ -835,6 +835,7 @@ async fn test_narthex_merge_existing_series_indexes() -> WhateverResult<()> {
         .create_engine(MitoConfig {
             num_workers: 1,
             experimental_enable_series_index: true,
+            experimental_series_index_maintenance_interval: Duration::from_secs(2),
             experimental_series_index_bucket_width: Duration::from_secs(10),
             experimental_series_index_min_files: 100,
             schedule_compaction_after_edit: false,
@@ -846,13 +847,6 @@ async fn test_narthex_merge_existing_series_indexes() -> WhateverResult<()> {
     let table_dir = request.table_dir.clone();
     engine
         .handle_request(id, RegionRequest::Create(request))
-        .await?;
-    // Opening a region wakes periodic maintenance on this worker.
-    let other = RegionId::new(1234, 1);
-    let other_request = sparse_metric_create_request("narthex");
-    let other_dir = other_request.table_dir.clone();
-    engine
-        .handle_request(other, RegionRequest::Create(other_request))
         .await?;
     let region = engine.get_region(id).unwrap();
     let pause = engine.pause_compaction(id).await?;
@@ -977,7 +971,6 @@ async fn test_narthex_merge_existing_series_indexes() -> WhateverResult<()> {
                 .handle_request(id, build_series_index_request())
                 .await?;
         } else {
-            reopen_region(&engine, other, other_dir.clone(), true, HashMap::new()).await;
             tokio::time::timeout(Duration::from_secs(10), async {
                 while region.version().ssts.series_indexes().len() != expected {
                     tokio::time::sleep(Duration::from_millis(10)).await;
