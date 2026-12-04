@@ -36,9 +36,11 @@ JSON stream values  -> LokiMiddleItem<VrlValue>
 protobuf entries    -> LokiMiddleItem<Vec<LabelPairAdapter>>
 ```
 
-Malformed inner streams or entries are warned and skipped. Invalid top-level
-payloads, unsupported content types, protobuf decode errors, and protobuf Snappy
-decode errors return request errors.
+Malformed inner streams or entries reject the push request with an invalid-argument
+error naming the bad stream and line or entry. The parsers yield `Result` items
+lazily, so conversion stops at the first malformed item before dispatch. Invalid
+top-level payloads, unsupported content types, protobuf decode errors, and protobuf
+Snappy decode errors also return request errors.
 
 ## Direct Ingestion
 
