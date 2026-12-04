@@ -31,7 +31,7 @@
 //! buffers that outlive the body stream itself).
 
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 
@@ -72,11 +72,8 @@ pub async fn memory_limit_middleware(
     let guard = match limiter.admit_stream(content_length).await {
         Ok(guard) => guard,
         Err(e) => {
-            return (
-                StatusCode::TOO_MANY_REQUESTS,
-                format!("Request body memory limit exceeded: {}", e),
-            )
-                .into_response();
+            let status = memory_limit_error_status(&e, None);
+            return (status, format!("Request body memory limit exceeded: {}", e)).into_response();
         }
     };
 
@@ -112,20 +109,40 @@ pub async fn memory_limit_middleware(
     quota_exceeded_response(&retained_accounting, response)
 }
 
+/// Maps a memory limit error (and optional total streamed body bytes) to the HTTP status code.
+fn memory_limit_error_status(err: &crate::error::Error, streamed_bytes: Option<u64>) -> StatusCode {
+    match err {
+        crate::error::Error::MemoryLimitExceeded {
+            source:
+                common_memory_manager::Error::MemoryLimitExceeded {
+                    requested_bytes,
+                    limit_bytes,
+                },
+            ..
+        } if *limit_bytes > 0
+            && (*requested_bytes > *limit_bytes
+                || streamed_bytes.is_some_and(|streamed| streamed > *limit_bytes)) =>
+        {
+            StatusCode::PAYLOAD_TOO_LARGE
+        }
+        crate::error::Error::MemoryLimitExceeded {
+            source: common_memory_manager::Error::MemoryAcquireTimeout { .. },
+            ..
+        } => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::TOO_MANY_REQUESTS,
+    }
+}
+
 /// Rewrites the response of a request whose body accounting hit the quota:
 /// the failure aborts the body mid-stream, so the extractors reject the
-/// request with a generic body error (mapped to 400). Quota exhaustion must
-/// surface as 429, matching the upfront admission path, so clients can tell
-/// backpressure apart from malformed input.
+/// request with a generic body error (mapped to 400). Preserving the limiter
+/// failure status (413, 429, or 503) lets clients distinguish oversized bodies
+/// from backpressure.
 fn quota_exceeded_response(accounting: &BodyMemoryAccounting, response: Response) -> Response {
-    // The flag can only be set when the body failed before the handler ran,
+    // The status can only be set when the body failed before the handler ran,
     // so the response is the extractor rejection and can be replaced.
-    if accounting.take_quota_exceeded() {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            "Request body memory limit exceeded",
-        )
-            .into_response();
+    if let Some(status) = accounting.take_failure_status() {
+        return (status, "Request body memory limit exceeded").into_response();
     }
     response
 }
@@ -185,9 +202,9 @@ pub async fn decoded_body_accounting_middleware(
 pub(crate) struct BodyMemoryAccounting {
     guards: Arc<Mutex<Vec<MemoryGuard<RequestMemoryMetrics>>>>,
     reserved_bytes: Arc<AtomicU64>,
-    /// Set when an incremental charge hit the quota, so the rejection can be
-    /// rewritten into a 429 after the middleware regains control.
-    quota_exceeded: Arc<AtomicBool>,
+    /// HTTP status code set when an incremental charge fails, so the rejection
+    /// can be rewritten after the middleware regains control (0 means unset).
+    failure_status: Arc<AtomicU16>,
 }
 
 impl BodyMemoryAccounting {
@@ -207,12 +224,18 @@ impl BodyMemoryAccounting {
         self.guards.lock().unwrap().push(guard);
     }
 
-    fn mark_quota_exceeded(&self) {
-        self.quota_exceeded.store(true, Ordering::Release);
+    fn mark_failure_status(&self, status: StatusCode) {
+        self.failure_status
+            .store(status.as_u16(), Ordering::Release);
     }
 
-    fn take_quota_exceeded(&self) -> bool {
-        self.quota_exceeded.swap(false, Ordering::AcqRel)
+    fn take_failure_status(&self) -> Option<StatusCode> {
+        let code = self.failure_status.swap(0, Ordering::AcqRel);
+        if code == 0 {
+            None
+        } else {
+            StatusCode::from_u16(code).ok()
+        }
     }
 }
 
@@ -222,7 +245,7 @@ type AcquireFuture =
 enum ChargeOutcome {
     Charged,
     Pending,
-    Failed,
+    Failed(StatusCode),
 }
 
 /// A request body wrapper that charges the shared limiter for every byte
@@ -309,9 +332,15 @@ impl AccountedBody {
                 self.incrementally_charged += bytes;
                 ChargeOutcome::Charged
             }
-            Poll::Ready(Err(_)) => {
+            Poll::Ready(Err(err)) => {
                 self.pending_acquire = None;
-                ChargeOutcome::Failed
+                let limit_bytes = self.limiter.limit_bytes();
+                let status = if limit_bytes > 0 && self.streamed > limit_bytes {
+                    StatusCode::PAYLOAD_TOO_LARGE
+                } else {
+                    memory_limit_error_status(&err, Some(self.streamed))
+                };
+                ChargeOutcome::Failed(status)
             }
             Poll::Pending => ChargeOutcome::Pending,
         }
@@ -334,8 +363,8 @@ impl AccountedBody {
                 self.pending = Some((frame, bytes));
                 Poll::Pending
             }
-            ChargeOutcome::Failed => {
-                self.accounting.mark_quota_exceeded();
+            ChargeOutcome::Failed(status) => {
+                self.accounting.mark_failure_status(status);
                 Poll::Ready(Some(Err(limit_exceeded_error())))
             }
         }
@@ -440,10 +469,41 @@ mod tests {
             .unwrap();
         assert_eq!(
             res.status(),
-            StatusCode::TOO_MANY_REQUESTS,
-            "a chunked body larger than the quota must be rejected with 429, not 400"
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "a chunked body larger than the total limit must be rejected with 413, not 429 or 400"
         );
         assert_eq!(0, limiter.used_bytes(), "guards must be released");
+    }
+
+    #[tokio::test]
+    async fn test_chunked_body_under_fail_policy_contention_returns_429() {
+        let limiter = ServerMemoryLimiter::new(8 * 1024, OnExhaustedPolicy::Fail);
+        let _held = limiter.acquire(6 * 1024).await.unwrap();
+        let app = counted_body_app(limiter.clone());
+
+        let res = app
+            .oneshot(chunked_request("/echo", vec![b'x'; 4 * 1024], 1024))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn test_chunked_body_wait_timeout_returns_503() {
+        let limiter = ServerMemoryLimiter::new(
+            8 * 1024,
+            OnExhaustedPolicy::Wait {
+                timeout: std::time::Duration::from_millis(5),
+            },
+        );
+        let _held = limiter.acquire(6 * 1024).await.unwrap();
+        let app = counted_body_app(limiter.clone());
+
+        let res = app
+            .oneshot(chunked_request("/echo", vec![b'x'; 4 * 1024], 1024))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[tokio::test]
@@ -462,9 +522,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_content_length_still_admitted_upfront() {
-        // A Content-Length larger than the quota is rejected before the body
-        // is read (429), unchanged from the previous behavior.
+    async fn test_content_length_larger_than_total_limit_returns_413() {
+        // A Content-Length larger than the total limit can never succeed, so it
+        // must be rejected with 413 Payload Too Large rather than 429.
         let limiter = ServerMemoryLimiter::new(1024, OnExhaustedPolicy::Fail);
         let app = counted_body_app(limiter);
 
@@ -475,7 +535,44 @@ mod tests {
             .body(Body::from(vec![b'x'; 4096]))
             .unwrap();
         let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn test_content_length_under_fail_policy_contention_returns_429() {
+        let limiter = ServerMemoryLimiter::new(4096, OnExhaustedPolicy::Fail);
+        let _held = limiter.acquire(3072).await.unwrap();
+        let app = counted_body_app(limiter.clone());
+
+        let req = Request::builder()
+            .uri("/echo")
+            .method("POST")
+            .header(header::CONTENT_LENGTH, "2048")
+            .body(Body::from(vec![b'x'; 2048]))
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn test_content_length_wait_timeout_returns_503() {
+        let limiter = ServerMemoryLimiter::new(
+            4096,
+            OnExhaustedPolicy::Wait {
+                timeout: std::time::Duration::from_millis(5),
+            },
+        );
+        let _held = limiter.acquire(3072).await.unwrap();
+        let app = counted_body_app(limiter.clone());
+
+        let req = Request::builder()
+            .uri("/echo")
+            .method("POST")
+            .header(header::CONTENT_LENGTH, "2048")
+            .body(Body::from(vec![b'x'; 2048]))
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[tokio::test]
@@ -495,7 +592,7 @@ mod tests {
             .body(Body::from_stream(stream))
             .unwrap();
         let res = app.oneshot(req).await.unwrap();
-        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(0, limiter.used_bytes());
     }
 
@@ -629,8 +726,8 @@ mod tests {
         let res = app.oneshot(req).await.unwrap();
         assert_eq!(
             res.status(),
-            StatusCode::TOO_MANY_REQUESTS,
-            "decoded body larger than the quota must be rejected with 429"
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "decoded body larger than the total limit must be rejected with 413"
         );
         assert_eq!(0, limiter.used_bytes(), "guards must be released");
     }
@@ -707,8 +804,8 @@ mod tests {
 
         assert_eq!(
             res.status(),
-            StatusCode::TOO_MANY_REQUESTS,
-            "frame B must wait for its own 8 KiB and time out, not borrow A's reservation"
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "frame B pushes total body past the 8 KiB limit and must be rejected with 413, not borrow A's reservation"
         );
     }
 

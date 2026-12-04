@@ -498,13 +498,16 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 fn rskafka_client_error_to_status_code(error: &rskafka::client::error::Error) -> StatusCode {
+    use rskafka::client::error::{Error as KafkaError, RequestError};
+
     match error {
-        rskafka::client::error::Error::Connection(_)
-        | rskafka::client::error::Error::Request(_)
-        | rskafka::client::error::Error::InvalidResponse(_)
-        | rskafka::client::error::Error::ServerError { .. }
-        | rskafka::client::error::Error::RetryFailed(_) => StatusCode::Internal,
-        rskafka::client::error::Error::Timeout => StatusCode::StorageUnavailable,
+        KafkaError::Connection(_)
+        | KafkaError::Request(RequestError::IO(_))
+        | KafkaError::RetryFailed(_)
+        | KafkaError::Timeout => StatusCode::StorageUnavailable,
+        KafkaError::Request(_)
+        | KafkaError::InvalidResponse(_)
+        | KafkaError::ServerError { .. } => StatusCode::Internal,
         _ => StatusCode::Internal,
     }
 }
@@ -600,5 +603,55 @@ impl ErrorExt for Error {
             | ConsumeRecord { error, .. } => rskafka_client_error_to_retry_hint(error),
             _ => RetryHint::NonRetryable,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_rskafka_client_error_to_status_code() {
+        use std::time::Duration;
+
+        use rskafka::client::error::{Error as KafkaError, RequestError};
+        use rskafka::{BackoffError, ConnectionError};
+
+        let backoff_err = BackoffError::DeadlineExceded {
+            deadline: Duration::from_secs(1),
+            source: Box::new(std::io::Error::other("retry failed")),
+        };
+
+        let conn_err = KafkaError::Connection(ConnectionError::RetryFailed(backoff_err));
+        assert_eq!(
+            rskafka_client_error_to_status_code(&conn_err),
+            StatusCode::StorageUnavailable
+        );
+
+        let req_err = KafkaError::Request(RequestError::IO(std::io::Error::other("io error")));
+        assert_eq!(
+            rskafka_client_error_to_status_code(&req_err),
+            StatusCode::StorageUnavailable
+        );
+
+        let invalid_resp_err = KafkaError::InvalidResponse("invalid".to_string());
+        assert_eq!(
+            rskafka_client_error_to_status_code(&invalid_resp_err),
+            StatusCode::Internal
+        );
+
+        let retry_err = KafkaError::RetryFailed(BackoffError::DeadlineExceded {
+            deadline: Duration::from_secs(1),
+            source: Box::new(std::io::Error::other("retry failed")),
+        });
+        assert_eq!(
+            rskafka_client_error_to_status_code(&retry_err),
+            StatusCode::StorageUnavailable
+        );
+
+        assert_eq!(
+            rskafka_client_error_to_status_code(&KafkaError::Timeout),
+            StatusCode::StorageUnavailable
+        );
     }
 }
