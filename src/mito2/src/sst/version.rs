@@ -106,7 +106,7 @@ impl SstVersion {
     /// it will be overwritten with the new file.
     ///
     /// # Panics
-    /// Panics if the level of [FileMeta] has no storage slot.
+    /// Panics if the level of [FileMeta] is outside the fixed level array.
     pub(crate) fn add_files(
         &mut self,
         file_purger: FilePurgerRef,
@@ -132,14 +132,7 @@ impl SstVersion {
             }
             // A trusted L0 adoption changes classification, not the physical object.
             // Detach the old handle without marking it deleted (old readers may hold it).
-            // Admission rejects an existing L1 reference; see `prepare_region_edit`.
-            if level == file::LEVEL_SHARED {
-                levels[0].files.remove(&file.file_id);
-            }
-            // Shared references use a sentinel wire level and live in their own slot.
-            let Some(slot) = file::level_slot(level) else {
-                panic!("Unsupported SST level {level}");
-            };
+            let slot = level as usize;
             levels[slot]
                 .files
                 .entry(file.file_id)
@@ -183,13 +176,11 @@ impl SstVersion {
     /// Remove files from the version.
     ///
     /// # Panics
-    /// Panics if the level of [FileMeta] has no storage slot.
+    /// Panics if the level of [FileMeta] is outside the fixed level array.
     pub(crate) fn remove_files(&mut self, files_to_remove: impl Iterator<Item = FileMeta>) {
         let levels = Arc::make_mut(&mut self.levels);
         for file in files_to_remove {
-            let Some(slot) = file::level_slot(file.level) else {
-                panic!("Unsupported SST level {}", file.level);
-            };
+            let slot = file.level as usize;
             if let Some(handle) = levels[slot].files.remove(&file.file_id) {
                 handle.mark_deleted();
             }
@@ -291,7 +282,7 @@ impl SstVersion {
 
 // We only has fixed number of level, so we use array to hold elements. This implementation
 // detail of LevelMetaArray should not be exposed to users of [LevelMetas].
-type LevelMetaArray = [LevelMeta; file::LEVEL_SLOT_COUNT];
+type LevelMetaArray = [LevelMeta; file::MAX_LEVEL as usize];
 
 /// Metadata of files in the same SST level.
 #[derive(Clone)]
@@ -345,12 +336,7 @@ impl fmt::Debug for LevelMeta {
 }
 
 fn new_level_meta_vec() -> LevelMetaArray {
-    // Slot 2 keeps the sentinel wire level so level-based filters still see shared files.
-    [
-        LevelMeta::new(0),
-        LevelMeta::new(1),
-        LevelMeta::new(file::LEVEL_SHARED),
-    ]
+    [LevelMeta::new(0), LevelMeta::new(1)]
 }
 
 #[cfg(test)]
