@@ -940,10 +940,8 @@ impl common_meta::node_manager::Flownode for FlowDualEngine {
                     .fail()
                     .map_err(to_meta_err(snafu::location!()));
                 };
-                // The one flow-admin route: the registry this deployment installed
-                // decides which functions exist and who answers them, so a new admin
-                // function needs no change here. Nothing on this path authenticates or
-                // authorizes the caller; the listener is internal to the cluster.
+                // Nothing on this path authenticates or authorizes the caller; the
+                // listener is internal to the cluster.
                 let args = decode_admin_args(args);
                 let result = serve_flow_admin(
                     &self.flow_metadata_manager,
@@ -1005,7 +1003,6 @@ fn decode_internal_eval_schedule(
     }
 }
 
-/// Serves one flow-admin call whose `flow_id` the name it carries still covers.
 async fn serve_flow_admin(
     flow_metadata_manager: &FlowMetadataManager,
     plugins: &Plugins,
@@ -1020,7 +1017,17 @@ async fn serve_flow_admin(
     )
     .await?;
 
-    dispatch_flow_admin(plugins, function, request).await
+    let Some(registry) = plugins.get::<FlowAdminRegistryRef>() else {
+        return UnsupportedSnafu {
+            reason: format!(
+                "flow admin function `{function}` is not supported: this flownode installs no \
+                 flow admin registry"
+            ),
+        }
+        .fail();
+    };
+
+    registry.dispatch(function, request).await
 }
 
 /// Refuses a call that names a flow id `catalog.flow` does not resolve to now.
@@ -1057,28 +1064,6 @@ async fn fence_flow_identity(
     );
 
     Ok(())
-}
-
-/// Serves one flow-admin call through the registry this deployment installed.
-///
-/// A deployment that installs no registry serves no flow-admin function, and the
-/// call is refused as unsupported rather than guessed at.
-async fn dispatch_flow_admin(
-    plugins: &Plugins,
-    function: &str,
-    request: FlowAdminRequest<'_>,
-) -> Result<String, Error> {
-    let Some(registry) = plugins.get::<FlowAdminRegistryRef>() else {
-        return UnsupportedSnafu {
-            reason: format!(
-                "flow admin function `{function}` is not supported: this flownode installs no \
-                 flow admin registry"
-            ),
-        }
-        .fail();
-    };
-
-    registry.dispatch(function, request).await
 }
 
 /// Decodes the arguments of one flow-admin call: a position is always present,
@@ -1162,9 +1147,7 @@ mod tests {
     use common_meta::kv_backend::memory::MemoryKvBackend;
     use table::table_name::TableName;
 
-    use super::{
-        decode_admin_args, decode_internal_eval_schedule, dispatch_flow_admin, serve_flow_admin,
-    };
+    use super::{decode_admin_args, decode_internal_eval_schedule, serve_flow_admin};
     use crate::error::Error;
     use crate::flow_admin::{
         AdminArg, FlowAdminHandler, FlowAdminRegistry, FlowAdminRegistryRef, FlowAdminRequest,
@@ -1209,17 +1192,17 @@ mod tests {
 
     #[tokio::test]
     async fn test_admin_refuses_a_function_this_flownode_does_not_serve() {
-        let plugins = Plugins::new();
+        let flow_metadata_manager = FlowMetadataManager::new(Arc::new(MemoryKvBackend::new()));
+        flow_metadata_manager
+            .create_flow_metadata(42, demo_flow_info(), vec![])
+            .await
+            .unwrap();
 
-        let err = dispatch_flow_admin(
-            &plugins,
+        let err = serve_flow_admin(
+            &flow_metadata_manager,
+            &Plugins::new(),
             "flow_demo",
-            FlowAdminRequest {
-                flow_id: 1,
-                catalog: "greptime",
-                flow: "demo",
-                args: &[],
-            },
+            demo_admin_request(42),
         )
         .await
         .unwrap_err();
@@ -1229,7 +1212,8 @@ mod tests {
         assert!(err.to_string().contains("no flow admin registry"), "{err}");
 
         let calls = Arc::new(AtomicUsize::new(0));
-        let err = dispatch_flow_admin(
+        let err = serve_flow_admin(
+            &flow_metadata_manager,
             &plugin_serving_flow_demo(&calls),
             "flow_other",
             demo_admin_request(42),
@@ -1327,8 +1311,6 @@ mod tests {
         .unwrap();
         assert_eq!("greptime.demo#42", answer);
 
-        // The name is dropped and created again as flow 43, so the call routed for
-        // the old flow must not reach the new one.
         flow_metadata_manager
             .destroy_flow_metadata(42, &info)
             .await

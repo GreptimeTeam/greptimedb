@@ -91,13 +91,10 @@ struct ResolvedAdminFunction {
     ret_type: ArrowDataType,
 }
 
-/// Modifiers the SQL parser accepts on any function call, which `ADMIN`
-/// executes as a bare call.
+/// Modifiers the SQL parser attaches to a function call; `ADMIN` executes a
+/// bare call and must not silently drop them.
 fn admin_function_modifiers(func: &Function) -> Vec<String> {
     let mut modifiers = Vec::new();
-    if func.uses_odbc_syntax {
-        modifiers.push("{fn ...}".to_string());
-    }
     if !matches!(&func.parameters, FunctionArguments::None) {
         modifiers.push(format!("parametric arguments `{}`", func.parameters));
     }
@@ -168,8 +165,7 @@ fn resolve_admin_function(
         .fail();
     };
     // A signed numeric literal is a unary expression in sqlparser: accept one
-    // leading sign per argument. Signed strings, nested signs, arithmetic and
-    // casts stay rejected, as does anything that is not a literal.
+    // leading sign per argument.
     let mut owned_args = Vec::with_capacity(args.args.len());
     for arg in &args.args {
         let value = match arg {

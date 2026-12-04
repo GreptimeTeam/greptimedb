@@ -19,8 +19,7 @@
 //! no function and no argument layout. Which functions a deployment serves, and
 //! who answers them, is decided here: a deployment installs a
 //! [`FlowAdminRegistry`] of [`FlowAdminHandler`]s, and the flownode looks the
-//! requested name up. Adding a function is one handler plus its registration;
-//! neither the route nor the request body changes.
+//! requested name up.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -39,9 +38,7 @@ pub use common_function::flow_admin_args::AdminArg;
 pub struct FlowAdminRequest<'a> {
     /// The flow id the request was routed with, already resolved by the caller.
     pub flow_id: u32,
-    /// The catalog of the flow the request names.
     pub catalog: &'a str,
-    /// The flow name the request names.
     pub flow: &'a str,
     /// The arguments of the function, decoded by the route and not interpreted by it.
     pub args: &'a [AdminArg],
@@ -49,16 +46,12 @@ pub struct FlowAdminRequest<'a> {
 
 /// One flow-admin function a deployment serves.
 ///
-/// A handler owns the argument validation and the answer of exactly one
-/// function, so a function's meaning lives with its implementation instead of
-/// in the route or in the wire format.
+/// A handler owns the argument validation and the answer of exactly one function.
 #[async_trait::async_trait]
 pub trait FlowAdminHandler: Send + Sync + 'static {
     /// The function name `ADMIN <name>(...)` routes with.
     fn name(&self) -> &'static str;
 
-    /// Serves one call of [`Self::name`].
-    ///
     /// The answer is the string the caller of the admin function receives.
     async fn handle(&self, request: FlowAdminRequest<'_>) -> Result<String>;
 }
@@ -68,11 +61,10 @@ pub struct FlowAdminRegistry {
     handlers: BTreeMap<&'static str, Arc<dyn FlowAdminHandler>>,
 }
 
-/// Shared handle to the [`FlowAdminRegistry`] a deployment installs.
 pub type FlowAdminRegistryRef = Arc<FlowAdminRegistry>;
 
 impl FlowAdminRegistry {
-    /// Builds a registry from `handlers`.
+    /// Builds a registry from `handlers`; a name repeated in `handlers` fails.
     pub fn try_new(handlers: Vec<Arc<dyn FlowAdminHandler>>) -> Result<Self> {
         let mut by_name = BTreeMap::new();
         for handler in handlers {
@@ -87,19 +79,16 @@ impl FlowAdminRegistry {
         Ok(Self { handlers: by_name })
     }
 
-    /// The function names this registry serves, in name order.
-    pub fn names(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.handlers.keys().copied()
-    }
-
     /// Serves one call of `function`.
+    ///
+    /// A name this deployment does not serve is refused as [`crate::Error::Unsupported`].
     pub async fn dispatch(&self, function: &str, request: FlowAdminRequest<'_>) -> Result<String> {
         let Some(handler) = self.handlers.get(function) else {
             return UnsupportedSnafu {
                 reason: format!(
                     "flow admin function `{function}` is not supported by this flownode; \
                      it serves {}",
-                    self.names().collect::<Vec<_>>().join(", ")
+                    self.handlers.keys().copied().collect::<Vec<_>>().join(", ")
                 ),
             }
             .fail();
@@ -117,8 +106,6 @@ mod tests {
     use super::{AdminArg, FlowAdminHandler, FlowAdminRegistry, FlowAdminRequest};
     use crate::error::Error;
 
-    /// A handler of one function that echoes what it was asked and counts how
-    /// often it was entered.
     struct EchoHandler {
         name: &'static str,
         calls: Arc<AtomicUsize>,
@@ -184,8 +171,6 @@ mod tests {
             .await
             .unwrap_err();
 
-        // One centralized refusal: it names the requested function and what the
-        // deployment does serve, and no handler is entered.
         assert!(matches!(err, Error::Unsupported { .. }), "{err}");
         assert!(err.to_string().contains("`missing`"), "{err}");
         assert!(err.to_string().contains("known"), "{err}");
@@ -214,9 +199,6 @@ mod tests {
             .await
             .unwrap();
 
-        // The route resolves the name and hands over the request unchanged: the
-        // flow id, both names and every argument reach the handler that owns the
-        // name, and only that one.
         assert_eq!("second:greptime.demo#9[0,5000]", answer);
         assert_eq!(1, calls.load(Ordering::SeqCst));
     }

@@ -131,8 +131,7 @@ impl ParserContext<'_> {
     ///
     /// [`Self::parse_table_name`] reads one object name and stops at the first token
     /// it cannot use, so `"a"."b" trailing` would otherwise resolve to `a.b` with the
-    /// rest silently dropped. The same parser setup is asked for the object name here
-    /// and has to be at its end afterwards.
+    /// rest silently dropped.
     pub fn parse_table_name_fully(sql: &str, dialect: &dyn Dialect) -> Result<ObjectName> {
         let parser = Parser::new(dialect)
             .with_options(ParserOptions::new().with_trailing_commas(true))

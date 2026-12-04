@@ -74,8 +74,6 @@ impl FlowServiceHandler for FlowServiceOperator {
         use api::v1::flow::{AdminFlow, FlowRequest, flow_request};
 
         let id = self.resolve_flow_id(catalog, flow).await?;
-        // An answer can come from process-local state of the execution that owns
-        // the flow, so the call goes to that one owner instead of being broadcast.
         let node = self.single_owner(id).await?;
         let request = FlowRequest {
             header: Some(FlowRequestHeader {
@@ -108,7 +106,6 @@ fn to_wire_arg(arg: AdminArg) -> api::v1::flow::AdminArg {
 }
 
 impl FlowServiceOperator {
-    /// Resolves `catalog.flow` to its flow id.
     async fn resolve_flow_id(&self, catalog: &str, flow: &str) -> Result<u32> {
         Ok(self
             .flow_metadata_manager
@@ -125,7 +122,6 @@ impl FlowServiceOperator {
             .flow_id())
     }
 
-    /// Returns the flownodes that own the flow `id`.
     async fn owning_flownodes(&self, id: u32) -> Result<Vec<FlownodeRef>> {
         let all_flownode_peers = self
             .flow_metadata_manager
@@ -145,8 +141,6 @@ impl FlowServiceOperator {
         .await)
     }
 
-    /// Returns the flownode that owns the flow `id`.
-    ///
     /// The partitions of one flow can be routed to the same flownode, and one
     /// flownode answers for all of them, so owners are counted by distinct peer id
     /// and not by route.
@@ -242,10 +236,8 @@ mod tests {
 
     use super::*;
 
-    /// The flow id the test flow `greptime.demo` resolves to.
     const FLOW_ID: u32 = 42;
 
-    /// Records the requests a routed call sends and answers with canned extensions.
     #[derive(Clone, Default)]
     struct RecordingFlownode {
         requests: Arc<Mutex<Vec<FlowRequest>>>,
@@ -325,7 +317,6 @@ mod tests {
         )
     }
 
-    /// Builds an operator over the flow `greptime.demo` routed to flownode 1.
     async fn new_operator(handler: RecordingFlownode) -> FlowServiceOperator {
         new_operator_with_routes(handler, vec![(1, Peer::empty(1))]).await
     }
@@ -400,7 +391,6 @@ mod tests {
     #[tokio::test]
     async fn test_admin_treats_partitions_of_one_flownode_as_one_owner() {
         let handler = RecordingFlownode::default();
-        // Two partitions of the flow, both owned by flownode 1.
         let operator = new_operator_with_routes(
             handler.clone(),
             vec![(1, Peer::empty(1)), (2, Peer::empty(1))],

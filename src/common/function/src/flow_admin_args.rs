@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The arguments of the generic flow-admin route.
-
 /// One argument of a flow-admin call, after the route has decoded it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdminArg {
@@ -24,7 +22,6 @@ pub enum AdminArg {
 }
 
 impl AdminArg {
-    /// A value argument.
     pub fn value(value: impl Into<String>) -> Self {
         Self::Value(value.into())
     }

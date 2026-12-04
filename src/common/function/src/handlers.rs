@@ -156,7 +156,6 @@ pub trait ProcedureServiceHandler: Send + Sync {
     ) -> Result<MetaGcResponse>;
 }
 
-/// This flow service handler is only used for flush and flow-admin calls for now.
 #[async_trait]
 pub trait FlowServiceHandler: Send + Sync {
     async fn flush(
