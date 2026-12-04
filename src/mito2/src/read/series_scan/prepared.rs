@@ -350,7 +350,7 @@ impl ColumnarPreparedSource {
         };
         let mut retained_rows = 0_usize;
         let mut candidates = BTreeMap::<ExactSeriesKey, Candidate>::new();
-        while let Some((reader, window)) = series.readers.pop_front() {
+        let prepare_reader = |reader: &dyn FormatReader| -> Result<_> {
             let started = Instant::now();
             let schema = reader.schema();
             format::validate_series_schema(&schema, metadata)?;
@@ -398,11 +398,53 @@ impl ColumnarPreparedSource {
                         .map_err(|error| invalid(error.to_string()))?,
                 );
             }
-            preparation_metrics.add_elapsed("columnar_prepare_compile", started.elapsed());
-            let mut batches = reader.read(request)?;
+            let elapsed = started.elapsed();
+            Ok((tags, filters, reader.read(request)?, elapsed))
+        };
+        let mut prefetched = None;
+        while let Some((reader, window)) = series.readers.pop_front() {
+            let ((tags, filters, mut batches, elapsed), mut head) = match prefetched.take() {
+                Some((prepared, task)) => (prepared?, task),
+                None => {
+                    let (tags, filters, stream, elapsed) = prepare_reader(reader.as_ref())?;
+                    ((tags, filters, Some(stream), elapsed), None)
+                }
+            };
+            preparation_metrics.add_elapsed("columnar_prepare_compile", elapsed);
+            if window.is_some()
+                && let Some((next, Some(_))) = series.readers.front()
+            {
+                let (prepared, task) = match prepare_reader(next.as_ref()) {
+                    Ok((next_tags, next_filters, mut next_batches, elapsed)) => {
+                        // The worker reads the next index's first batch while this index is
+                        // consumed. It retains only one prefetched batch.
+                        let task = common_runtime::spawn_query(async move {
+                            let batch = next_batches.try_next().await;
+                            (batch, next_batches)
+                        });
+                        let abort = crate::read::stream::AbortOnDrop(task.abort_handle());
+                        (
+                            Ok((next_tags, next_filters, None, elapsed)),
+                            Some((task, abort)),
+                        )
+                    }
+                    Err(error) => (Err(error), None),
+                };
+                prefetched = Some((prepared, task));
+            }
             loop {
                 let timer = preparation_metrics.timer("columnar_prepare_discovery_wall");
-                let batch = batches.try_next().await;
+                let batch = if let Some((task, _abort)) = head.take() {
+                    let (batch, stream) = task.await.context(crate::error::JoinSnafu)?;
+                    batches = Some(stream);
+                    batch
+                } else {
+                    batches
+                        .as_mut()
+                        .ok_or_else(|| invalid("missing prepared series stream"))?
+                        .try_next()
+                        .await
+                };
                 drop(timer);
                 let batch = match (batch, window) {
                     (Ok(batch), _) => batch,
@@ -412,6 +454,7 @@ impl ColumnarPreparedSource {
                             ?window,
                             "Series index read failed, discovering keys from samples"
                         );
+                        prefetched = None;
                         series.fallback_to_samples(window, &samples, metadata, &scan_pool)?;
                         break;
                     }
