@@ -1190,7 +1190,7 @@ async fn read_block(
     // The map keeps its allocation; the previous block's slices were already released.
     scratch.buffers.clear();
     for column in &columns {
-        if let Some(bytes) = prefetched.buffers.get(&column.payload.offset) {
+        if let Some(bytes) = prefetched.get(column.payload.offset) {
             scratch.buffers.insert(column.payload.offset, bytes.clone());
         }
     }
@@ -1566,7 +1566,7 @@ fn merge_read_ranges_into(ranges: &[std::ops::Range<u64>], merged: &mut Vec<std:
 /// block's slices are copied out first. The block's own reservation already covers them.
 fn release_read_ahead(prefetched: &mut PrefetchedBlocks, buffers: &mut HashMap<u64, bytes::Bytes>) {
     for (offset, bytes) in buffers.iter_mut() {
-        if prefetched.buffers.contains_key(offset) {
+        if prefetched.get(*offset).is_some() {
             *bytes = bytes::Bytes::copy_from_slice(bytes);
         }
     }
@@ -1581,8 +1581,28 @@ fn release_read_ahead(prefetched: &mut PrefetchedBlocks, buffers: &mut HashMap<u
 #[derive(Default)]
 struct PrefetchedBlocks {
     end: usize,
-    buffers: HashMap<u64, bytes::Bytes>,
+    buffers: Vec<(u64, bytes::Bytes)>,
+    next: usize,
     _reservation: Option<MemoryReservation>,
+}
+
+impl PrefetchedBlocks {
+    fn get(&mut self, offset: u64) -> Option<&bytes::Bytes> {
+        let next = self.next;
+        let index = if self
+            .buffers
+            .get(next)
+            .is_some_and(|entry| entry.0 == offset)
+        {
+            next
+        } else {
+            self.buffers
+                .binary_search_by_key(&offset, |entry| entry.0)
+                .ok()?
+        };
+        self.next = index + 1;
+        Some(&self.buffers[index].1)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1670,18 +1690,26 @@ async fn prefetch_blocks(
             ..Default::default()
         });
     }
-    let mut buffers = HashMap::new();
-    fetch_columns(
-        reader,
-        &columns,
-        &mut buffers,
-        reservation.as_ref(),
-        metrics,
-    )
-    .await?;
+    // The leaf validates nonempty payloads in offset order across its blocks.
+    // Selecting projected columns retains that order.
+    let ranges = columns
+        .into_iter()
+        .map(|column| Ok(column.payload.offset..column.payload.end()?))
+        .collect::<Result<Vec<_>>>()?;
+    let fetched = if ranges.is_empty() {
+        Vec::new()
+    } else {
+        fetch_ranges(reader, &ranges, reservation.as_ref(), metrics).await?
+    };
+    let buffers = ranges
+        .into_iter()
+        .map(|range| range.start)
+        .zip(fetched)
+        .collect();
     Ok(PrefetchedBlocks {
         end,
         buffers,
+        next: 0,
         _reservation: reservation,
     })
 }
