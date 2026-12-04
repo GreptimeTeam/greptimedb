@@ -42,6 +42,7 @@ use common_meta::key::datanode_table::RegionInfo;
 use common_meta::key::table_info::TableInfoValue;
 use common_meta::key::table_route::TableRouteValue;
 use common_meta::key::{DeserializedValueWithBytes, TableMetadataManagerRef};
+use common_meta::kv_backend::KvBackendRef;
 use common_meta::lock_key::{CatalogLock, SchemaLock, TableLock, TableNameLock};
 use common_meta::node_manager::NodeManagerRef;
 use common_meta::region_keeper::{MemoryRegionKeeperRef, OperatingRegionGuard};
@@ -157,6 +158,8 @@ pub struct Context {
     pub memory_region_keeper: MemoryRegionKeeperRef,
     pub node_manager: NodeManagerRef,
     pub leader_region_registry: LeaderRegionRegistryRef,
+    /// Metasrv's in-memory store, which holds datanode leases.
+    pub in_memory: KvBackendRef,
     pub mailbox: MailboxRef,
     pub server_addr: String,
     pub cache_invalidator: CacheInvalidatorRef,
@@ -246,6 +249,7 @@ impl Metrics {
 impl Context {
     pub fn new(
         ddl_ctx: &DdlContext,
+        in_memory: KvBackendRef,
         mailbox: MailboxRef,
         server_addr: String,
         persistent_ctx: PersistentContext,
@@ -258,6 +262,7 @@ impl Context {
             memory_region_keeper: ddl_ctx.memory_region_keeper.clone(),
             node_manager: ddl_ctx.node_manager.clone(),
             leader_region_registry: ddl_ctx.leader_region_registry.clone(),
+            in_memory,
             mailbox,
             server_addr,
             cache_invalidator: ddl_ctx.cache_invalidator.clone(),
@@ -843,6 +848,7 @@ impl Procedure for RepartitionProcedure {
 }
 
 pub struct DefaultRepartitionProcedureFactory {
+    in_memory: KvBackendRef,
     mailbox: MailboxRef,
     server_addr: String,
     gc_requirement_manager: RepartitionGcRequirementManagerRef,
@@ -850,11 +856,13 @@ pub struct DefaultRepartitionProcedureFactory {
 
 impl DefaultRepartitionProcedureFactory {
     pub fn new(
+        in_memory: KvBackendRef,
         mailbox: MailboxRef,
         server_addr: String,
         gc_requirement_manager: RepartitionGcRequirementManagerRef,
     ) -> Self {
         Self {
+            in_memory,
             mailbox,
             server_addr,
             gc_requirement_manager,
@@ -872,12 +880,14 @@ pub struct GcDisabledRepartitionProcedureFactory {
 
 impl GcDisabledRepartitionProcedureFactory {
     pub fn new(
+        in_memory: KvBackendRef,
         mailbox: MailboxRef,
         server_addr: String,
         gc_requirement_manager: RepartitionGcRequirementManagerRef,
     ) -> Self {
         Self {
             enabled_factory: DefaultRepartitionProcedureFactory::new(
+                in_memory,
                 mailbox,
                 server_addr,
                 gc_requirement_manager,
@@ -974,6 +984,7 @@ impl RepartitionProcedureFactory for DefaultRepartitionProcedureFactory {
             to_exprs,
             Context::new(
                 ddl_ctx,
+                self.in_memory.clone(),
                 self.mailbox.clone(),
                 self.server_addr.clone(),
                 persistent_ctx,
@@ -989,6 +1000,7 @@ impl RepartitionProcedureFactory for DefaultRepartitionProcedureFactory {
         procedure_manager: &ProcedureManagerRef,
     ) -> std::result::Result<(), BoxedError> {
         // Registers the repartition procedure loader.
+        let in_memory = self.in_memory.clone();
         let mailbox = self.mailbox.clone();
         let server_addr = self.server_addr.clone();
         let moved_ddl_ctx = ddl_ctx.clone();
@@ -996,11 +1008,12 @@ impl RepartitionProcedureFactory for DefaultRepartitionProcedureFactory {
             .register_loader(
                 RepartitionProcedure::TYPE_NAME,
                 Box::new(move |json| {
+                    let in_memory = in_memory.clone();
                     let mailbox = mailbox.clone();
                     let server_addr = server_addr.clone();
                     let ddl_ctx = moved_ddl_ctx.clone();
                     let factory = move |persistent_ctx| {
-                        Context::new(&ddl_ctx, mailbox, server_addr, persistent_ctx)
+                        Context::new(&ddl_ctx, in_memory, mailbox, server_addr, persistent_ctx)
                     };
                     RepartitionProcedure::from_json(json, factory).map(|p| Box::new(p) as _)
                 }),
@@ -1052,6 +1065,7 @@ mod tests {
         DatanodeWatcher, NaiveDatanodeHandler, UnexpectedErrorDatanodeHandler,
     };
     use common_meta::error;
+    use common_meta::kv_backend::memory::MemoryKvBackend;
     use common_meta::peer::Peer;
     use common_meta::region_keeper::MemoryRegionKeeper;
     use common_meta::rpc::router::{LeaderState, Region, RegionRoute};
@@ -1173,6 +1187,7 @@ mod tests {
 
         Context::new(
             &ddl_ctx,
+            Arc::new(MemoryKvBackend::new()),
             env.mailbox_ctx.mailbox().clone(),
             env.server_addr.clone(),
             persistent_ctx,
@@ -1185,6 +1200,7 @@ mod tests {
         let node_manager = Arc::new(MockDatanodeManager::new(UnexpectedErrorDatanodeHandler));
         let ddl_ctx = env.ddl_context(node_manager);
         let factory = GcDisabledRepartitionProcedureFactory::new(
+            Arc::new(MemoryKvBackend::new()),
             env.mailbox_ctx.mailbox().clone(),
             env.server_addr.clone(),
             Arc::new(RepartitionGcRequirementManager::new(env.kv_backend.clone())),
@@ -1524,6 +1540,7 @@ mod tests {
         }];
         let context = Context::new(
             &ddl_ctx,
+            Arc::new(MemoryKvBackend::new()),
             env.mailbox_ctx.mailbox().clone(),
             env.server_addr.clone(),
             persistent_ctx,
@@ -1576,6 +1593,7 @@ mod tests {
         persistent_ctx.plans = vec![test_plan(table_id)];
         let context = Context::new(
             &ddl_ctx,
+            Arc::new(MemoryKvBackend::new()),
             env.mailbox_ctx.mailbox().clone(),
             env.server_addr.clone(),
             persistent_ctx,
@@ -1673,6 +1691,7 @@ mod tests {
 
         let context = Context::new(
             &ddl_ctx,
+            Arc::new(MemoryKvBackend::new()),
             env.mailbox_ctx.mailbox().clone(),
             env.server_addr.clone(),
             persistent_ctx,
@@ -1768,6 +1787,7 @@ mod tests {
 
         let context = Context::new(
             &ddl_ctx,
+            Arc::new(MemoryKvBackend::new()),
             env.mailbox_ctx.mailbox().clone(),
             env.server_addr.clone(),
             persistent_ctx,
@@ -1877,6 +1897,7 @@ mod tests {
 
         let context = Context::new(
             &ddl_ctx,
+            Arc::new(MemoryKvBackend::new()),
             env.mailbox_ctx.mailbox().clone(),
             env.server_addr.clone(),
             persistent_ctx,
@@ -1946,6 +1967,7 @@ mod tests {
         }];
         let context = Context::new(
             &ddl_ctx,
+            Arc::new(MemoryKvBackend::new()),
             env.mailbox_ctx.mailbox().clone(),
             env.server_addr.clone(),
             persistent_ctx,
@@ -2066,6 +2088,7 @@ mod tests {
 
         let context = Context::new(
             &ddl_ctx,
+            Arc::new(MemoryKvBackend::new()),
             env.mailbox_ctx.mailbox().clone(),
             env.server_addr.clone(),
             persistent_ctx,

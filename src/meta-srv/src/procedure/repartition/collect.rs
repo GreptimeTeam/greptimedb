@@ -182,6 +182,7 @@ fn describe_failed_groups(errors: &[String]) -> String {
 mod tests {
     use std::sync::Arc;
 
+    use common_meta::kv_backend::memory::MemoryKvBackend;
     use common_meta::test_util::MockDatanodeManager;
     use common_procedure::{
         Context as ProcedureContext, ContextProvider, ProcedureId, ProcedureState,
@@ -242,6 +243,7 @@ mod tests {
         );
         let mut ctx = crate::procedure::repartition::Context::new(
             &ddl_ctx,
+            Arc::new(MemoryKvBackend::new()),
             env.mailbox_ctx.mailbox().clone(),
             env.server_addr.clone(),
             persistent_ctx,
@@ -277,6 +279,7 @@ mod tests {
         );
         let mut ctx = crate::procedure::repartition::Context::new(
             &ddl_ctx,
+            Arc::new(MemoryKvBackend::new()),
             env.mailbox_ctx.mailbox().clone(),
             env.server_addr.clone(),
             persistent_ctx,

@@ -226,6 +226,7 @@ pub fn new_parent_context(
 
     ParentContext::new(
         &ddl_ctx,
+        Arc::new(MemoryKvBackend::new()),
         env.mailbox_ctx.mailbox().clone(),
         env.server_addr.clone(),
         persistent_ctx,

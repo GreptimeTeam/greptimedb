@@ -16,12 +16,15 @@ use std::any::Any;
 use std::collections::{HashMap, HashSet};
 
 use common_meta::ddl::drop_table::executor::DropTableExecutor;
+use common_meta::distributed_time_constants::default_distributed_time_constants;
+use common_meta::kv_backend::KvBackendRef;
 use common_meta::lock_key::TableLock;
 use common_meta::node_manager::NodeManagerRef;
 use common_meta::region_registry::LeaderRegionRegistryRef;
 use common_meta::rpc::router::RegionRoute;
 use common_procedure::{Context as ProcedureContext, Status};
 use common_telemetry::{info, warn};
+use common_time::util::current_time_millis;
 use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 use store_api::storage::{RegionId, TableId};
@@ -29,6 +32,7 @@ use table::table_name::TableName;
 use table::table_reference::TableReference;
 use tokio::time::Instant;
 
+use crate::discovery::utils::{build_active_filter, find_datanode_lease_value};
 use crate::error::{self, Result};
 use crate::procedure::repartition::group::region_routes;
 use crate::procedure::repartition::repartition_end::RepartitionEnd;
@@ -90,14 +94,39 @@ impl State for DeallocateRegion {
         );
         // Memory guards are not required here,
         // because the table metadata still contains routes for the deallocating regions.
-        Self::deallocate_regions(
+        if let Err(err) = Self::deallocate_regions(
             &ctx.node_manager,
             &ctx.leader_region_registry,
             table_ref.into(),
             table_id,
             &deallocating_regions,
         )
-        .await?;
+        .await
+        {
+            let (reachable, unreachable) =
+                Self::split_by_datanode_lease(&ctx.in_memory, deallocating_regions).await?;
+            if unreachable.is_empty() {
+                return Err(err);
+            }
+            // A retiring source on a datanode whose lease expired can never be dropped there,
+            // and keeping its staging route would block failover forever. Its data was handed
+            // to the targets, it rejects all writes, and without a route it never gets a lease
+            // again, so the datanode closes it once it comes back.
+            warn!(
+                err;
+                "Skip dropping regions on datanodes whose lease expired, removing their routes, table_id: {}, regions: {:?}",
+                table_id,
+                unreachable.iter().map(|r| r.region.id).collect::<Vec<_>>()
+            );
+            Self::deallocate_regions(
+                &ctx.node_manager,
+                &ctx.leader_region_registry,
+                table_ref.into(),
+                table_id,
+                &reachable,
+            )
+            .await?;
+        }
 
         // Safety: the table route must be physical, so we can safely unwrap the region routes.
         let region_routes = table_route_value.region_routes().unwrap();
@@ -142,6 +171,47 @@ impl DeallocateRegion {
         Ok(())
     }
 
+    /// Splits `region_routes` into those whose leader datanode may still be alive and those
+    /// whose leader datanode lease has expired.
+    async fn split_by_datanode_lease(
+        in_memory: &KvBackendRef,
+        region_routes: Vec<RegionRoute>,
+    ) -> Result<(Vec<RegionRoute>, Vec<RegionRoute>)> {
+        // The datanode lease is as long as the region lease, and it is stamped when metasrv
+        // receives a heartbeat, before the region lease handler grants leases in reply. The
+        // datanode counts a granted lease from when it sent that heartbeat, so once the
+        // datanode lease expires, every region lease the datanode holds has expired too.
+        // A missing lease (e.g., the in-memory store was reset on leader change) proves
+        // nothing and counts as alive.
+        let is_alive = build_active_filter(default_distributed_time_constants().datanode_lease);
+        let now = current_time_millis();
+        let mut expired_by_peer = HashMap::new();
+        let mut reachable = Vec::with_capacity(region_routes.len());
+        let mut unreachable = Vec::new();
+        for route in region_routes {
+            let Some(peer_id) = route.leader_peer.as_ref().map(|p| p.id) else {
+                reachable.push(route);
+                continue;
+            };
+            let lease_expired = match expired_by_peer.get(&peer_id) {
+                Some(lease_expired) => *lease_expired,
+                None => {
+                    let lease_expired = find_datanode_lease_value(in_memory, peer_id)
+                        .await?
+                        .is_some_and(|lease| !is_alive(now, &lease));
+                    expired_by_peer.insert(peer_id, lease_expired);
+                    lease_expired
+                }
+            };
+            if lease_expired {
+                unreachable.push(route);
+            } else {
+                reachable.push(route);
+            }
+        }
+        Ok((reachable, unreachable))
+    }
+
     pub(crate) fn filter_deallocatable_region_routes(
         table_id: TableId,
         region_routes: &[RegionRoute],
@@ -184,17 +254,22 @@ mod tests {
     use std::collections::HashSet;
     use std::sync::Arc;
 
+    use api::region::RegionResponse;
+    use api::v1::meta::DatanodeWorkloads;
+    use api::v1::meta::heartbeat_request::NodeWorkloads;
     use api::v1::region::region_request::Body;
     use common_meta::ddl::test_util::datanode_handler::{
         DatanodeWatcher, RetryErrorDatanodeHandler,
     };
     use common_meta::peer::Peer;
     use common_meta::rpc::router::{Region, RegionRoute};
+    use common_meta::rpc::store::PutRequest;
     use common_meta::test_util::MockDatanodeManager;
     use store_api::storage::{RegionId, TableId};
     use tokio::sync::mpsc;
 
     use crate::error::Error;
+    use crate::key::{DatanodeLeaseKey, LeaseValue};
     use crate::procedure::repartition::State;
     use crate::procedure::repartition::deallocate_region::DeallocateRegion;
     use crate::procedure::repartition::plan::RepartitionPlanEntry;
@@ -321,5 +396,78 @@ mod tests {
         assert!(matches!(err, Error::DeallocateRegions { .. }));
         assert!(err.is_retryable());
         assert_eq!(current_parent_region_routes(&ctx).await, original_routes);
+    }
+
+    #[tokio::test]
+    async fn test_next_removes_routes_of_regions_on_lease_expired_datanodes() {
+        let env = TestingEnv::new();
+        let table_id = 1024;
+        let mut region_routes = test_region_routes(table_id);
+        let kept_route = RegionRoute {
+            region: Region {
+                id: RegionId::new(table_id, 3),
+                ..Default::default()
+            },
+            leader_peer: Some(Peer::empty(2)),
+            ..Default::default()
+        };
+        region_routes.push(kept_route.clone());
+        env.create_physical_table_metadata(table_id, region_routes)
+            .await;
+
+        let (tx, mut rx) = mpsc::channel(8);
+        let node_manager = Arc::new(MockDatanodeManager::new(
+            DatanodeWatcher::new(tx).with_handler(|peer, _| {
+                if peer.id == 1 {
+                    return common_meta::error::UnexpectedSnafu {
+                        err_msg: "datanode unreachable",
+                    }
+                    .fail();
+                }
+                Ok(RegionResponse::new(0))
+            }),
+        ));
+        let mut ctx = new_parent_context(&env, node_manager, table_id);
+        let expired_lease = LeaseValue {
+            timestamp_millis: 0,
+            node_addr: String::new(),
+            workloads: NodeWorkloads::Datanode(DatanodeWorkloads { types: vec![] }),
+        };
+        ctx.in_memory
+            .put(PutRequest {
+                key: DatanodeLeaseKey { node_id: 1 }.try_into().unwrap(),
+                value: expired_lease.try_into().unwrap(),
+                prev_kv: false,
+            })
+            .await
+            .unwrap();
+        ctx.persistent_ctx.plans = vec![RepartitionPlanEntry {
+            group_id: uuid::Uuid::new_v4(),
+            source_regions: vec![],
+            target_regions: vec![],
+            allocated_region_ids: vec![],
+            pending_deallocate_region_ids: vec![
+                RegionId::new(table_id, 1),
+                RegionId::new(table_id, 2),
+            ],
+            transition_map: vec![],
+            original_target_routes: vec![],
+        }];
+
+        DeallocateRegion
+            .next(&mut ctx, &TestingEnv::procedure_context())
+            .await
+            .unwrap();
+
+        assert_eq!(current_parent_region_routes(&ctx).await, vec![kept_route]);
+        // The region on the reachable datanode is still dropped.
+        let mut dropped_on_peer_2 = false;
+        while let Ok((peer, request)) = rx.try_recv() {
+            if let Some(Body::Drop(drop)) = request.body {
+                dropped_on_peer_2 |=
+                    peer.id == 2 && drop.region_id == RegionId::new(table_id, 2).as_u64();
+            }
+        }
+        assert!(dropped_on_peer_2);
     }
 }
