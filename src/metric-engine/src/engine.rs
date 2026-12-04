@@ -1475,6 +1475,60 @@ mod test {
     }
 
     #[tokio::test]
+    async fn test_recover_states_waits_for_uncached_logical_region_fill() {
+        let env = TestEnv::new().await;
+        env.init_metric_region().await;
+        let inner = env.metric().inner.clone();
+        let physical_region_id = env.default_physical_region_id();
+        let logical_region_id = env.default_logical_region_id();
+        let options = *inner
+            .state
+            .read()
+            .unwrap()
+            .physical_region_states()
+            .get(&physical_region_id)
+            .unwrap()
+            .options();
+        inner
+            .state
+            .write()
+            .unwrap()
+            .invalid_logical_regions_cache([logical_region_id]);
+
+        // A column load that has taken the read lock and is about to publish what it read.
+        let fill_guard = inner
+            .metadata_region
+            .read_lock_logical_region(logical_region_id)
+            .await
+            .unwrap();
+        let mut recovery = tokio::spawn({
+            let inner = inner.clone();
+            async move { inner.recover_states(physical_region_id, options).await }
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut recovery)
+                .await
+                .is_err()
+        );
+        inner
+            .state
+            .write()
+            .unwrap()
+            .set_logical_columns(logical_region_id, Arc::from([]));
+        drop(fill_guard);
+        recovery.await.unwrap().unwrap();
+
+        assert!(
+            !inner
+                .state
+                .read()
+                .unwrap()
+                .logical_columns()
+                .contains_key(&logical_region_id)
+        );
+    }
+
+    #[tokio::test]
     async fn test_role() {
         let env = TestEnv::new().await;
         env.init_metric_region().await;
