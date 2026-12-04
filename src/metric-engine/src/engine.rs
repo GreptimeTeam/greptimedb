@@ -610,6 +610,8 @@ impl MetricEngine {
                     mito: mito.clone(),
                 }),
             ),
+            #[cfg(test)]
+            create_install_pause: create::CreateInstallPause::default(),
         });
         inner
             .flush_task
@@ -723,6 +725,8 @@ struct MetricEngineInner {
     state: Arc<RwLock<MetricEngineState>>,
     row_modifier: RowModifier,
     flush_task: RepeatedTask<Error>,
+    #[cfg(test)]
+    create_install_pause: create::CreateInstallPause,
 }
 
 impl MetricEngineInner {

@@ -59,6 +59,46 @@ use crate::utils::{
 const DEFAULT_TABLE_ID_SKIPPING_INDEX_GRANULARITY: u32 = 1024;
 const DEFAULT_TABLE_ID_SKIPPING_INDEX_FALSE_POSITIVE_RATE: f64 = 0.01;
 
+/// Lets a test pause one logical region create at a named checkpoint, so that a
+/// concurrent request (e.g. a force drop) can interleave at an exact point.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct CreateInstallPause {
+    checkpoint: std::sync::Mutex<Option<&'static str>>,
+    reached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+impl CreateInstallPause {
+    /// Pauses the next create at `checkpoint`. The arm is consumed by that create.
+    pub(crate) fn arm(&self, checkpoint: &'static str) {
+        *self.checkpoint.lock().unwrap() = Some(checkpoint);
+    }
+
+    /// Resolves once a create paused at the armed checkpoint.
+    pub(crate) async fn reached(&self) {
+        self.reached.notified().await;
+    }
+
+    /// Resumes the paused create.
+    pub(crate) fn release(&self) {
+        self.release.notify_one();
+    }
+
+    async fn pause(&self, checkpoint: &str) {
+        {
+            let mut armed = self.checkpoint.lock().unwrap();
+            if armed.as_deref() != Some(checkpoint) {
+                return;
+            }
+            *armed = None;
+        }
+        self.reached.notify_one();
+        self.release.notified().await;
+    }
+}
+
 impl MetricEngineInner {
     pub async fn create_regions(
         &self,
@@ -314,6 +354,9 @@ impl MetricEngineInner {
             logical_region_columns.push((*region_id, column_metadata));
         }
 
+        #[cfg(test)]
+        self.create_install_pause.pause("before_column_cache").await;
+
         self.cache_new_physical_columns(&physical_metadata, new_column_indices.keys().copied())?;
 
         extension_return_value.insert(
@@ -327,10 +370,15 @@ impl MetricEngineInner {
             .add_logical_regions(physical_region_id, true, logical_region_columns.into_iter())
             .await?;
 
+        #[cfg(test)]
+        self.create_install_pause
+            .pause("before_state_install")
+            .await;
+
         self.state
             .write()
             .unwrap()
-            .add_logical_regions(physical_region_id, logical_regions.clone());
+            .add_logical_regions(physical_region_id, logical_regions.clone())?;
         for logical_region_id in logical_regions {
             self.metadata_region
                 .open_logical_region(logical_region_id)
@@ -657,17 +705,23 @@ pub(crate) fn region_options_for_metadata_region(
 
 #[cfg(test)]
 mod test {
+    use std::assert_matches;
+    use std::time::Duration;
+
+    use common_error::ext::ErrorExt;
     use common_meta::ddl::test_util::assert_column_name_and_id;
     use common_meta::ddl::utils::{parse_column_metadatas, parse_manifest_infos_from_extensions};
     use common_query::native_histogram::native_histogram_value_type;
     use common_query::prelude::{greptime_native_histogram, greptime_timestamp, greptime_value};
     use store_api::metric_engine_consts::{METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY};
-    use store_api::region_request::{BatchRegionDdlRequest, RegionRequirements};
+    use store_api::region_request::{BatchRegionDdlRequest, RegionDropRequest, RegionRequirements};
 
     use super::*;
     use crate::config::EngineConfig;
     use crate::engine::MetricEngine;
+    use crate::error::Error;
     use crate::test_util::{TestEnv, create_logical_region_request};
+    use crate::utils::to_data_region_id;
 
     #[test]
     fn test_internal_column_metadata() {
@@ -1155,5 +1209,98 @@ mod test {
                 ("job", 2),
             ],
         );
+    }
+
+    fn force_drop_request() -> RegionRequest {
+        RegionRequest::Drop(RegionDropRequest {
+            fast_path: false,
+            force: true,
+            partial_drop: false,
+        })
+    }
+
+    /// Runs a logical region create paused at `checkpoint`. When `force_drop` is set, the
+    /// physical region is force dropped while the create is paused, so the create must
+    /// return [`Error::PhysicalRegionNotFound`] instead of panicking.
+    async fn assert_create_at_checkpoint(checkpoint: &'static str, force_drop: bool) {
+        let env = TestEnv::new().await;
+        let engine = env.metric();
+        let physical_region_id = RegionId::new(1024, 0);
+        let logical_region_id = RegionId::new(1025, 0);
+        env.create_physical_region(physical_region_id, "/test_dir1", vec![])
+            .await;
+
+        engine.inner.create_install_pause.arm(checkpoint);
+        let reached = engine.inner.create_install_pause.reached();
+        let request = create_logical_region_request(&["job"], physical_region_id, "logical1");
+        let create = {
+            let engine = engine.clone();
+            tokio::spawn(async move {
+                engine
+                    .handle_request(logical_region_id, RegionRequest::Create(request))
+                    .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(10), reached)
+            .await
+            .expect("the create should reach the armed checkpoint");
+
+        if force_drop {
+            engine
+                .handle_request(physical_region_id, force_drop_request())
+                .await
+                .unwrap();
+        }
+        engine.inner.create_install_pause.release();
+
+        let result = tokio::time::timeout(Duration::from_secs(10), create)
+            .await
+            .expect("the create should finish once released")
+            .unwrap();
+        if force_drop {
+            let err = result.unwrap_err();
+            assert_matches!(
+                err.as_any().downcast_ref::<Error>().unwrap(),
+                Error::PhysicalRegionNotFound { region_id, .. }
+                    if *region_id == to_data_region_id(physical_region_id)
+            );
+            assert!(
+                engine
+                    .inner
+                    .state
+                    .read()
+                    .unwrap()
+                    .get_physical_region_id(logical_region_id)
+                    .is_none()
+            );
+        } else {
+            result.unwrap();
+            assert_eq!(
+                engine
+                    .inner
+                    .state
+                    .read()
+                    .unwrap()
+                    .get_physical_region_id(logical_region_id),
+                Some(to_data_region_id(physical_region_id))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_create_logical_region_force_dropped_before_column_cache() {
+        assert_create_at_checkpoint("before_column_cache", true).await;
+    }
+
+    #[tokio::test]
+    async fn test_create_logical_region_force_dropped_before_state_install() {
+        assert_create_at_checkpoint("before_state_install", true).await;
+    }
+
+    #[tokio::test]
+    async fn test_create_logical_region_paused_with_live_physical_region() {
+        for checkpoint in ["before_column_cache", "before_state_install"] {
+            assert_create_at_checkpoint(checkpoint, false).await;
+        }
     }
 }
