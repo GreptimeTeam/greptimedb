@@ -475,19 +475,15 @@ async fn test_flush_and_compaction_row_sequence_provenance(#[case] preserve_row_
             .iter()
             .all(|file| file.meta_ref().has_original_row_sequences() == preserve_row_sequence)
     );
-    // The published flush output states what the encoder did to the column: a uniform
-    // stamped sequence is a substitution covering every row, and a kept number is the
-    // allocator's own.
+    // Flush preserves A1's provenance: original row numbers are affirmative only when
+    // the encoder kept them. A stamped flush has no Original proof; routed compaction,
+    // not an ordinary flush of this region's own rows, is what states SubstitutedUpTo.
     for file in &flushed {
         let meta = file.meta_ref();
-        match meta.physical_row_sequence_proof() {
-            Some(RowSequenceProvenance::Original) => assert!(preserve_row_sequence),
-            Some(RowSequenceProvenance::SubstitutedUpTo { cut }) => {
-                assert!(!preserve_row_sequence);
-                assert_eq!(meta.sequence.map(|sequence| sequence.get()), Some(cut));
-            }
-            None => panic!("a flushed Parquet file states what its encoder did to the column"),
-        }
+        assert_eq!(
+            preserve_row_sequence.then_some(RowSequenceProvenance::Original),
+            meta.physical_row_sequence_proof()
+        );
     }
 
     engine
