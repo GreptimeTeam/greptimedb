@@ -1904,11 +1904,18 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         region_role_state: SettableRegionRoleState,
         mut sender: oneshot::Sender<SetRegionRoleStateResponse>,
     ) {
+        let downgrade = matches!(
+            region_role_state,
+            SettableRegionRoleState::Follower | SettableRegionRoleState::DowngradingLeader
+        );
+        // A downgrade whose caller gave up is dropped here, before it fences writes, or under the
+        // manifest lock, keeping the fence set here; the migration may have rolled back since.
+        if downgrade && sender.is_closed() {
+            info!("Region {region_id} drops a change to {region_role_state:?} nobody waits for");
+            return;
+        }
         if let Some(region) = self.regions.get_region(region_id) {
-            if matches!(
-                region_role_state,
-                SettableRegionRoleState::Follower | SettableRegionRoleState::DowngradingLeader
-            ) {
+            if downgrade {
                 // Fence writes here: writes the worker handles later see
                 // Downgrading, and earlier ones have finished. This only
                 // changes a writable or staging leader, but always fences
@@ -1928,10 +1935,18 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             // We need to do this in background as we need the manifest lock.
             common_runtime::spawn_global(async move {
                 let drain = drain_ended_staging(&request_sender, region_id);
-                let result = region
-                    .set_role_state_gracefully(region_role_state, drain)
+                let result = match region
+                    .set_role_state_gracefully(region_role_state, drain, || sender.is_closed())
                     .await
-                    .map(|()| region.version_control.current().last_entry_id);
+                {
+                    Ok(false) => {
+                        info!(
+                            "Region {region_id} drops a change to {region_role_state:?} nobody waits for"
+                        );
+                        return;
+                    }
+                    result => result.map(|_| region.version_control.current().last_entry_id),
+                };
                 if let Err(e) = &result {
                     error!(e; "Failed to set region {} role state to {:?}", region_id, region_role_state);
                 }
