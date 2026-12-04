@@ -51,7 +51,7 @@ This RFC follows the Druid and StarRocks approach, adapted to the GreptimeDB sto
 # Non-Goals
 
 - Caching final results or raw rows. Only partial aggregation states are cached.
-- PromQL. Range dashboards over metrics are evaluated by the windowed PromQL path in #10569.
+- PromQL. Range dashboards over metrics are evaluated by the windowed PromQL path in #10797, with its results cached in the frontend by #10798.
 - Metric engine tables. The rule does not rewrite scans of metric engine tables. These tables are queried mostly through PromQL and are handled together with it.
 - Sharing cache entries across nodes or persisting them. The cache is in memory and local to a node.
 - Caching slices that still have unflushed data. These slices are recomputed on every query.
@@ -129,7 +129,7 @@ SST files are immutable. Every operation that changes the persisted rows of a ra
 
 ## Cache key and entry
 
-- Key: the region ID, the partial aggregation and the operators below it, the scan request, the session settings, and the slice bounds. The plan part is stored as its SHA-256 digest, so a key has a fixed size however large the plan is, and two plans share an entry only by a SHA-256 collision. It leaves out only the time-index range predicates that the slice bounds provably imply, so two queries with different windows can share their interior slices. Any other predicate on the time index, such as `date_part('hour', ts) = 3`, stays in the key. Session settings are in the key because functions read some of them, such as the time zone, at execution time.
+- Key: the region ID, the partial aggregation and the operators below it, the scan request, the session settings, and the slice bounds. The plan part is stored as its SHA-256 digest, so a key has a fixed size however large the plan is. Two plans with different descriptions share an entry only by a SHA-256 collision; whether the description captures everything that affects the states is open question 2. It leaves out only the time-index range predicates that the slice bounds provably imply, so two queries with different windows can share their interior slices. Any other predicate on the time index, such as `date_part('hour', ts) = 3`, stays in the key. Session settings are in the key because functions read some of them, such as the time zone, at execution time.
 - Exclusions: dynamic filters change while a query runs, so the rule skips scans that hold one, such as a filter pushed down by a TopK or a join, and runs after filter pushdown to see them. Plans with expressions that are not immutable are skipped too, because their values can change between queries.
 - Entry: the fingerprint under which the entry was computed, and the partial state batches.
 - Capacity: one cache per node, bounded in bytes. Entries unused for an idle timeout are evicted. The states an aggregation collects count against the query memory limit, and an aggregation whose states exceed a per-aggregation bound caches nothing. The bound is per aggregation because it identifies plans whose states are too large to be worth caching; total memory is bounded by the query memory limit.
@@ -231,13 +231,14 @@ Drawbacks:
 # Open Questions
 
 1. **Slice width.** The span tiers were measured on one standalone dataset and windows up to 7 days. Group cardinality also matters: P99 states over 24 hours took about 110 MB at every width, while counts took a few MB.
-2. **Plan identity.** The prototype identifies the plan by the debug form of its expressions plus the session settings. This relies on the debug form of every expression covering everything that affects its result. A stable serialization of physical expressions would remove that reliance.
+2. **Plan identity.** The prototype identifies the plan by the debug form of its expressions plus the session settings. This relies on the debug form of every expression covering everything that affects its result. Functions appear by name only, which identifies the implementation because names are unique in the function registry and the cache does not outlive the process; the session state that functions read, such as the time zone, is in the key as a session setting. Where the description is known to be ambiguous, it is extended or the plan is not cached, as for literals that have no stable encoding. A stable serialization of physical expressions would remove the reliance.
 3. **Cost of a full hit.** A 30-day window with hourly slices still takes about 18 ms when every slice hits. Where that time goes has not been measured.
 4. **Leaving experimental.** The cache stays off by default until there is evidence from real dashboards: the hit rate by query shape, the reasons queries are not rewritten, the bytes held by the cache, and the first-run overhead on larger clusters with object storage. Distributed mode has so far been measured on two datanodes with a local MinIO only.
 
 # Future Work
 
-- A metric engine fingerprint, which the windowed PromQL evaluation in #10569 could use to cache results. Logical tables share one physical region, so a flush or compaction of the physical region invalidates slices of every logical table it covers.
+- A metric engine fingerprint, which the windowed PromQL evaluation in #10797 could use to cache results. Logical tables share one physical region, so a flush or compaction of the physical region invalidates slices of every logical table it covers.
+- Native PromQL evaluation on the datanode. Its partial aggregates are states over a series scan, like the ones cached here, so it could reuse slices once slice bounds follow its evaluation grid and the fingerprint covers everything it reads. This complements the frontend result cache of #10798 rather than replacing it.
 - Caching slices of the current hour once flushed data covers part of the hour, by splitting the slice at the memtable's minimum timestamp.
 - Incremental refresh, as StarRocks does for tablets: when a slice has only gained new files since its entry was computed, aggregate the new files and merge the result into the cached states instead of recomputing the slice.
 - Admission by estimated state size. When the grouping and aggregated columns have HLL sketches in their SSTs, merging the sketches of the files that overlap the window estimates the number of groups and distinct values, so the rule can skip plans whose states would exceed the per-aggregation bound before running them. High-cardinality top-N and exact distinct counts would then pay nothing on their first run, while low-cardinality distinct counts stay cached. Columns without sketches keep the current behavior.
