@@ -23,7 +23,9 @@ mod tablesuffix;
 pub use etl::ctx_req::{ContextOpt, ContextReq};
 pub use etl::processor::Processor;
 pub use etl::transform::GreptimeTransformer;
-pub use etl::transform::transformer::greptime::{GreptimePipelineParams, SchemaInfo};
+pub use etl::transform::transformer::greptime::{
+    GreptimePipelineParams, SchemaInfo, encode_f64_bits,
+};
 pub use etl::transform::transformer::identity_pipeline;
 pub use etl::{
     Content, DispatchedTo, Pipeline, PipelineExecOutput, PipelineProcessOutput, TransformedOutput,

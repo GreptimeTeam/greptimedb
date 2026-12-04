@@ -410,7 +410,7 @@ fn coerce_u64_value(n: u64, transform: &Transform) -> Result<Option<ValueData>> 
     Ok(Some(val))
 }
 
-fn coerce_f64_value(n: f64, transform: &Transform) -> Result<Option<ValueData>> {
+pub(crate) fn coerce_f64_value(n: f64, transform: &Transform) -> Result<Option<ValueData>> {
     let val = match transform.type_ {
         ColumnDataType::Int8 => ValueData::I8Value(n as i32),
         ColumnDataType::Int16 => ValueData::I16Value(n as i32),
