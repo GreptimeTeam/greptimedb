@@ -2911,12 +2911,11 @@ async fn native_promql_or_alternatives_read_their_own_fields() {
             vec![("a".to_string(), 2.0), ("c".to_string(), 8.0)],
         ),
         (
-            // A known gap, pinned to the written `or` rather than to what the query means: two
-            // groups whose fields differ but whose labels agree are one label set, and the union
-            // keeps a label set once per grid point, the left group's sample winning, so the right
-            // group's sample is dropped. A series' identity carries its metric name - the field
-            // here - so the two groups should each keep a sample; that gap is the binary `or`'s as
-            // well and is fixed elsewhere.
+            // Two groups whose fields differ but whose labels agree are one label set to the `or`
+            // they split into: its matching signature has no field name, so at a grid point where
+            // the left group holds a sample the right group's is dropped. That is what the written
+            // `or` answers here, and what a default `or` answers in Prometheus and VictoriaMetrics,
+            // whose matching signatures leave the metric name out the same way.
             r#"native_or_field{__field__="v", host="a" or __field__="w", host="a"}"#,
             r#"native_or_field{__field__="v", host="a"} or native_or_field{__field__="w", host="a"}"#,
             vec![("a".to_string(), 2.0)],

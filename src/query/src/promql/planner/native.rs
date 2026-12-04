@@ -2903,8 +2903,9 @@ fn join_with_or(selectors: Vec<VectorSelector>) -> PromExpr {
 /// A split group reads its own field of its own rows, in a scan of its own, and the `or` between the
 /// groups is the one a written `or` compiles to: the sides' series are unioned by label set and grid
 /// point, the left side's value winning. Two groups whose fields differ but whose labels agree are
-/// therefore one label set, and only the left group's sample survives: a known gap the written `or`
-/// shares, since a series' identity carries the field's name and both groups should keep a sample.
+/// therefore one label set, and only the left group's sample survives: the matching signature of an
+/// `or` carries no field name, here as in a written `or`, and as in the default `or` of Prometheus
+/// and VictoriaMetrics, whose signatures leave the metric name out.
 ///
 /// `answers_stored_rows` marks a range selector root, whose rows the one instant selection it
 /// compiles to answers; it is not followed into the statement, whose matrices are refused instead,
