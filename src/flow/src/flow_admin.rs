@@ -63,7 +63,7 @@ pub trait FlowAdminHandler: Send + Sync + 'static {
     async fn handle(&self, request: FlowAdminRequest<'_>) -> Result<String>;
 }
 
-/// The flow-admin functions one deployment serves, by name.
+/// The flow-admin functions one deployment serves.
 pub struct FlowAdminRegistry {
     handlers: BTreeMap<&'static str, Arc<dyn FlowAdminHandler>>,
 }
@@ -72,7 +72,7 @@ pub struct FlowAdminRegistry {
 pub type FlowAdminRegistryRef = Arc<FlowAdminRegistry>;
 
 impl FlowAdminRegistry {
-    /// Builds a registry from `handlers`; a name repeated in `handlers` fails.
+    /// Builds a registry from `handlers`.
     pub fn try_new(handlers: Vec<Arc<dyn FlowAdminHandler>>) -> Result<Self> {
         let mut by_name = BTreeMap::new();
         for handler in handlers {
@@ -93,9 +93,6 @@ impl FlowAdminRegistry {
     }
 
     /// Serves one call of `function`.
-    ///
-    /// A name this deployment does not serve is refused as [`crate::Error::Unsupported`],
-    /// naming the requested function and what this flownode serves.
     pub async fn dispatch(&self, function: &str, request: FlowAdminRequest<'_>) -> Result<String> {
         let Some(handler) = self.handlers.get(function) else {
             return UnsupportedSnafu {
