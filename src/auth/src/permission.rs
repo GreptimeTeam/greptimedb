@@ -199,6 +199,18 @@ pub enum PermissionReq<'a> {
     GrpcRequest(&'a Request),
     SqlStatement(&'a Statement),
     Action(PermissionAction),
+    /// Accesses a catalog-scoped pipeline management endpoint.
+    /// `name` is `None` for untargeted preflight checks such as inline `_dryrun`.
+    Pipeline {
+        action: PermissionAction,
+        name: Option<&'a str>,
+    },
+    /// Accesses a catalog-scoped dashboard management endpoint.
+    /// `name` is `None` for the initial list-endpoint gate before per-item filtering.
+    Dashboard {
+        action: PermissionAction,
+        name: Option<&'a str>,
+    },
     /// Enumerates a schema's metadata without accessing any table data.
     SchemaRead {
         catalog: &'a str,
@@ -219,7 +231,9 @@ impl<'a> PermissionReq<'a> {
                 !matches!(query_request.query, Some(Query::InsertIntoPlan(_)))
             }
             PermissionReq::SqlStatement(stmt) => stmt.is_readonly(),
-            PermissionReq::Action(action) => action.access_mode() == AccessMode::Read,
+            PermissionReq::Action(action)
+            | PermissionReq::Pipeline { action, .. }
+            | PermissionReq::Dashboard { action, .. } => action.access_mode() == AccessMode::Read,
             PermissionReq::SchemaRead { .. } => true,
 
             PermissionReq::GrpcRequest(_) | PermissionReq::BulkInsert { .. } => false,
