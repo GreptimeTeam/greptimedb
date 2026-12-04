@@ -658,6 +658,39 @@ impl QueryContext {
         Ok(snapshot)
     }
 
+    /// Re-reads the session's current `query.*` options into the snapshot.
+    ///
+    /// [`query_option_snapshot`](Self::query_option_snapshot) freezes the options
+    /// at planning time, which is what a plan must execute with. A diagnostic
+    /// table that describes the session cannot use that freeze: after
+    /// `PREPARE`, a `SET` before `EXECUTE` is invisible to the frozen copy, so
+    /// the table would report the value the session had when the statement was
+    /// prepared.
+    ///
+    /// The session's configuration is shared through an `Arc`, so the live
+    /// values are reachable from the frozen context. Options that came from the
+    /// request rather than the session are kept, since the session cannot
+    /// re-derive them; a session option for the same key wins, because that is
+    /// the value the session currently reports.
+    pub fn with_session_query_options(&self) -> Self {
+        let mut refreshed = self.clone();
+        let session_options = self.configuration_parameter.query_options();
+        // Drop the frozen value for every option the session now defines, so the
+        // session's value replaces it. Options the session does not define came
+        // from the request and cannot be re-derived here, so they stay. This also
+        // drops the legacy `query_parallelism` mirror the snapshot adds for older
+        // Datanodes, which would otherwise report a conflicting alias.
+        refreshed.extensions.retain(
+            |key, _| match crate::query_options::canonical_query_option_name(key) {
+                None => true,
+                Some(canonical) => !session_options.contains_key(&canonical),
+            },
+        );
+        refreshed.extensions.extend(session_options);
+        refreshed.query_options_snapshotted = true;
+        refreshed
+    }
+
     /// Default to double quote and fallback to back quote
     pub fn quote_style(&self) -> char {
         if self.sql_dialect().is_delimited_identifier_start('"') {
@@ -1043,6 +1076,84 @@ mod test {
                 .configuration_parameter()
                 .set_query_option("query.parallelism", "1024")
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn test_query_option_snapshot_freezes_session_options() {
+        let context = QueryContext::with(DEFAULT_CATALOG_NAME, "public");
+        context
+            .configuration_parameter()
+            .set_query_option("query.parallelism", "3")
+            .unwrap();
+
+        let snapshot = context.query_option_snapshot().unwrap();
+        assert_eq!(
+            snapshot
+                .effective_query_options()
+                .unwrap()
+                .get("query.parallelism"),
+            Some(&"3".to_string())
+        );
+
+        // The session moves on; the snapshot is what a plan executes with, so it
+        // must keep the value it was planned with.
+        context
+            .configuration_parameter()
+            .set_query_option("query.parallelism", "8")
+            .unwrap();
+        assert_eq!(
+            snapshot
+                .effective_query_options()
+                .unwrap()
+                .get("query.parallelism"),
+            Some(&"3".to_string())
+        );
+    }
+
+    #[test]
+    fn test_with_session_query_options_reads_the_live_session() {
+        let context = QueryContext::with(DEFAULT_CATALOG_NAME, "public");
+        context
+            .configuration_parameter()
+            .set_query_option("query.parallelism", "3")
+            .unwrap();
+        let snapshot = context.query_option_snapshot().unwrap();
+
+        context
+            .configuration_parameter()
+            .set_query_option("query.parallelism", "8")
+            .unwrap();
+
+        // The diagnostic view reports what the session says now, not what the
+        // plan froze.
+        assert_eq!(
+            snapshot
+                .with_session_query_options()
+                .effective_query_options()
+                .unwrap()
+                .get("query.parallelism"),
+            Some(&"8".to_string())
+        );
+    }
+
+    #[test]
+    fn test_with_session_query_options_keeps_request_overrides() {
+        // A per-request override never reaches the session configuration, so the
+        // refresh cannot re-derive it and must not drop it.
+        let context = QueryContext::with(DEFAULT_CATALOG_NAME, "public");
+        let context = QueryContextBuilder::default()
+            .set_extension("query.parallelism".to_string(), "6".to_string())
+            .configuration_parameter(context.configuration_parameter().clone().into())
+            .build();
+        let snapshot = context.query_option_snapshot().unwrap();
+        assert_eq!(
+            snapshot
+                .with_session_query_options()
+                .effective_query_options()
+                .unwrap()
+                .get("query.parallelism"),
+            Some(&"6".to_string())
         );
     }
 

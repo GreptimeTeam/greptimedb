@@ -30,6 +30,7 @@ mod otlp;
 pub mod prom_store;
 mod promql;
 mod promql_rollup_cache;
+mod query_option_value;
 mod region_query;
 mod schema_selection;
 
