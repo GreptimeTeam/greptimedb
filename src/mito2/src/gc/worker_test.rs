@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -2648,4 +2648,676 @@ async fn test_narthex_shared_samples_and_pinned_index_gc_after_owner_drop() {
         }
     }
     engine.stop().await.unwrap();
+}
+
+// ---- GC closure regression sequences --------------------------------------
+//
+// Sequence 1: `gc.rs:511-532` (full-listing skip) returns `needs_retry = false`
+// while the region's tracked `removed_files` stay unswept, so the meta-srv
+// tombstone replay at `src/meta-srv/src/gc/procedure.rs:542-556` removes the
+// mapping and nothing revisits the region.
+// Sequence 2: a shared artifact lives in its owner's region dir. A dropped owner
+// pass (`gc.rs:446-470`) protects it only through `file_refs[owner]`, which
+// `src/mito2/src/sst/file_ref.rs:141-151` de-duplicates against the owner manifest.
+// Sequence 3: an uncommitted artifact that GC sweeps can still be admitted under
+// the same FileId; admission validates metadata (`handle_manifest.rs:1200-1212`),
+// never object existence.
+
+/// Replays the meta-srv tombstone reconciliation
+/// (`src/meta-srv/src/gc/procedure.rs:542-556`) for one region and reports
+/// whether its `src_to_dst` entry survives the pass.
+fn replay_tombstone_cleanup(
+    file_refs: &FileRefsManifest,
+    needs_retry: bool,
+    region_id: RegionId,
+) -> bool {
+    let batch_src_regions: HashSet<RegionId> = HashSet::from([region_id]);
+    let cross_refs = &file_refs.cross_region_refs;
+    // `procedure.rs:477-487` only tracks regions whose tmp ref set is non-empty.
+    let tmp_refs: HashSet<RegionId> = file_refs
+        .file_refs
+        .iter()
+        .filter(|(_, refs)| !refs.is_empty())
+        .map(|(id, _)| *id)
+        .collect();
+    let need_retry: HashSet<RegionId> = if needs_retry {
+        HashSet::from([region_id])
+    } else {
+        HashSet::new()
+    };
+    // The region is only reachable through an existing tombstone entry.
+    let mut src_to_dst: BTreeMap<RegionId, BTreeSet<RegionId>> =
+        BTreeMap::from([(region_id, BTreeSet::new())]);
+    for src_region in &batch_src_regions {
+        let cross_dst = cross_refs.get(src_region);
+        let has_tmp_ref = tmp_refs.contains(src_region);
+        if let Some(dst_regions) = cross_dst {
+            let mut set = BTreeSet::new();
+            set.extend(dst_regions.iter().copied());
+            src_to_dst.insert(*src_region, set);
+        } else if has_tmp_ref || need_retry.contains(src_region) {
+            src_to_dst.insert(*src_region, BTreeSet::new());
+        } else {
+            src_to_dst.remove(src_region);
+        }
+    }
+    src_to_dst.contains_key(&region_id)
+}
+
+/// Runs one full-listing pass over `region` with a fresh snapshot and returns
+/// the outcome together with that snapshot.
+async fn full_round_for_region(
+    engine: &MitoEngine,
+    region: &MitoRegionRef,
+) -> (crate::gc::RegionGcOutcome, FileRefsManifest) {
+    let region_id = region.region_id();
+    let snapshot = FileRefsManifest {
+        file_refs: Default::default(),
+        manifest_version: [(region_id, region.manifest_ctx.manifest_version().await)].into(),
+        cross_region_refs: HashMap::new(),
+    };
+    let worker = create_gc_worker(
+        engine,
+        BTreeMap::from([(region_id, Some(region.clone()))]),
+        &snapshot,
+        true,
+    )
+    .await;
+    let outcome = worker
+        .do_region_gc(region_id, Some(region.clone()), &HashSet::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        Some(region.manifest_ctx.manifest_version().await),
+        snapshot.manifest_version.get(&region_id).copied(),
+        "snapshot must match the region version, or gc.rs:492-514 skips instead"
+    );
+    (outcome, snapshot)
+}
+
+/// Sequence 1 setup (`gc.rs:511-532`): a live region tracking one removed
+/// Parquet file whose object is still in the store.
+struct RemovedFileGcEnv {
+    engine: MitoEngine,
+    region: MitoRegionRef,
+    object_path: String,
+    fail_manifest_lists: Arc<AtomicBool>,
+    _env: TestEnv,
+}
+
+async fn removed_file_gc_env() -> RemovedFileGcEnv {
+    use crate::sst::file::RegionFileId;
+
+    let fail_manifest_lists = Arc::new(AtomicBool::new(false));
+    let fail = fail_manifest_lists.clone();
+    let mock_layer = MockLayerBuilder::default()
+        .lister_factory(Arc::new(move |path, _, inner| {
+            if fail.load(Ordering::Relaxed) && path.contains("/manifest/") {
+                Box::new(FailingLister)
+            } else {
+                inner
+            }
+        }))
+        .build()
+        .unwrap();
+    let mut env = TestEnv::new().await.with_mock_layer(mock_layer);
+    let engine = env
+        .create_engine(MitoConfig {
+            schedule_compaction_after_edit: false,
+            gc: GcConfig {
+                enable: true,
+                lingering_time: None,
+                unknown_file_lingering_time: std::time::Duration::ZERO,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(4, 1);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(CreateRequestBuilder::new().build()),
+        )
+        .await
+        .unwrap();
+    let region = engine.get_region(region_id).unwrap();
+    let layer = region.access_layer.clone();
+    let file_id = FileId::random();
+    let object_path = location::sst_file_path(
+        layer.table_dir(),
+        RegionFileId::new(region_id, file_id),
+        layer.path_type(),
+    );
+    let body = b"removed-parquet";
+    layer
+        .object_store()
+        .write(&object_path, body.as_slice())
+        .await
+        .unwrap();
+    let meta = FileMeta {
+        region_id,
+        file_id,
+        level: 0,
+        file_size: body.len() as u64,
+        num_rows: 1,
+        ..Default::default()
+    };
+    engine
+        .edit_region(
+            region_id,
+            RegionEdit {
+                files_to_add: vec![meta.clone()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    engine
+        .edit_region(
+            region_id,
+            RegionEdit {
+                files_to_remove: vec![meta],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        !region
+            .manifest_ctx
+            .manifest()
+            .await
+            .removed_files
+            .removed_files
+            .is_empty(),
+        "the removal must be tracked in removed_files"
+    );
+    RemovedFileGcEnv {
+        engine,
+        region,
+        object_path,
+        fail_manifest_lists,
+        _env: env,
+    }
+}
+
+/// Asserts that one skipped full-listing pass reports the region as settled and
+/// leaves the tracked removed file unswept, and that the tombstone is dropped.
+async fn assert_skipped_and_unswept(env: &RemovedFileGcEnv) {
+    let region_id = env.region.region_id();
+    let store = env.region.access_layer.object_store().clone();
+    let (outcome, snapshot) = full_round_for_region(&env.engine, &env.region).await;
+
+    assert!(outcome.removed_files.is_empty(), "the skip deletes nothing");
+    assert!(
+        !outcome.needs_retry,
+        "gc.rs:528-531 returns needs_retry = false on the skip"
+    );
+    assert!(
+        store.exists(&env.object_path).await.unwrap(),
+        "{} must survive the skipped pass",
+        env.object_path
+    );
+    assert!(
+        !env.region
+            .manifest_ctx
+            .manifest()
+            .await
+            .removed_files
+            .removed_files
+            .is_empty(),
+        "the skip never reaches update_manifest_removed_files"
+    );
+    let tombstone_kept = replay_tombstone_cleanup(&snapshot, outcome.needs_retry, region_id);
+    println!(
+        "seq1 needs_retry={} removed_files={:?} tombstone_kept={tombstone_kept}",
+        outcome.needs_retry, outcome.removed_files
+    );
+    assert!(
+        !tombstone_kept,
+        "a settled region without refs loses its meta tombstone entry"
+    );
+}
+
+/// A second pass with the skip cause gone proves the object was already eligible.
+async fn assert_swept_once_cause_is_gone(env: &RemovedFileGcEnv) {
+    let store = env.region.access_layer.object_store().clone();
+    let (swept, _) = full_round_for_region(&env.engine, &env.region).await;
+    println!("seq1 control removed_files={:?}", swept.removed_files);
+    assert!(
+        !swept.removed_files.is_empty(),
+        "the removed file was eligible all along"
+    );
+    assert!(!store.exists(&env.object_path).await.unwrap());
+}
+
+/// Sequence 1 / skip cause A: non-empty `pending_tails` (`gc.rs:517-518`).
+#[tokio::test]
+async fn test_gc_closure_seq1_skip_pending_tails_leaves_removed_file_unswept() {
+    init_default_ut_logging();
+    let env = removed_file_gc_env().await;
+    let region_id = env.region.region_id();
+    set_pending_tails(&env.engine, region_id, vec![tail(1, 0, 1)]).await;
+    assert!(
+        !env.region
+            .manifest_ctx
+            .manifest()
+            .await
+            .pending_tails
+            .is_empty(),
+        "the skip needs a non-empty pending tails list"
+    );
+
+    assert_skipped_and_unswept(&env).await;
+
+    set_pending_tails(&env.engine, region_id, vec![]).await;
+    assert_swept_once_cause_is_gone(&env).await;
+}
+
+/// Sequence 1 / skip cause B: the manifest probe fails, so `gc.rs:519-522`
+/// conservatively takes `has_update() == true`.
+#[tokio::test]
+async fn test_gc_closure_seq1_skip_manifest_probe_error_leaves_removed_file_unswept() {
+    init_default_ut_logging();
+    let env = removed_file_gc_env().await;
+    env.fail_manifest_lists.store(true, Ordering::Relaxed);
+
+    assert_skipped_and_unswept(&env).await;
+
+    env.fail_manifest_lists.store(false, Ordering::Relaxed);
+    assert_swept_once_cause_is_gone(&env).await;
+}
+
+/// Sequence 2: a shared artifact of a dropped source region.
+#[cfg(feature = "enterprise")]
+#[tokio::test]
+async fn test_gc_closure_seq2_shared_artifact_after_source_region_drop() {
+    use common_recordbatch::RecordBatches;
+    use store_api::codec::PrimaryKeyEncoding;
+    use store_api::region_request::RegionDropRequest;
+    use store_api::storage::ScanRequest;
+
+    use crate::sst::file::LEVEL_SHARED;
+    use crate::test_util::sst_util::sst_region_metadata_with_encoding;
+
+    let mut env = TestEnv::new().await;
+    env = env.with_file_ref_manager(Arc::new(
+        crate::sst::file_ref::FileReferenceManager::with_gc_enabled(None, true),
+    ));
+    let engine = env
+        .create_engine(MitoConfig {
+            schedule_compaction_after_edit: false,
+            gc: GcConfig {
+                enable: true,
+                lingering_time: None,
+                unknown_file_lingering_time: std::time::Duration::ZERO,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await;
+    let src = RegionId::new(5, 1);
+    let dst = RegionId::new(5, 2);
+    let mut request = CreateRequestBuilder::new()
+        .tag_num(1)
+        .field_num(1)
+        .insert_option("primary_key_encoding", "sparse")
+        .insert_option("sst_format", "narthex")
+        .insert_option("append_mode", "true")
+        .insert_option("preserve_row_sequence", "true")
+        .build();
+    let reserved = sst_region_metadata_with_encoding(PrimaryKeyEncoding::Sparse);
+    request
+        .column_metadatas
+        .extend(reserved.column_metadatas.into_iter().take(2));
+    request
+        .primary_key
+        .splice(0..0, reserved.primary_key.into_iter().take(2));
+    for region_id in [src, dst] {
+        engine
+            .handle_request(region_id, RegionRequest::Create(request.clone()))
+            .await
+            .unwrap();
+    }
+    let key = crate::test_util::sst_util::new_sparse_primary_key(
+        &["api"],
+        &engine.get_region(src).unwrap().metadata(),
+        src.table_id(),
+        7,
+    );
+    engine
+        .handle_request(
+            src,
+            crate::test_util::sparse_metric_put(key, 1000, Some(1.0)),
+        )
+        .await
+        .unwrap();
+    flush_region(&engine, src, None).await;
+
+    let src_region = engine.get_region(src).unwrap();
+    let source = src_region
+        .version()
+        .ssts
+        .levels()
+        .iter()
+        .flat_map(|level| level.files.values())
+        .next()
+        .expect("the flush must produce one SST")
+        .meta_ref()
+        .clone();
+    let shared = FileMeta {
+        level: LEVEL_SHARED,
+        ..source.clone()
+    };
+    engine
+        .edit_region(
+            dst,
+            RegionEdit {
+                files_to_add: vec![shared.clone()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let dst_region = engine.get_region(dst).unwrap();
+    assert!(
+        dst_region
+            .version()
+            .ssts
+            .levels()
+            .iter()
+            .any(|level| level.files.contains_key(&shared.file_id)),
+        "the shared import must be visible in dst"
+    );
+    let src_dir = src_region.access_layer.build_region_dir(src);
+    let inventory: Vec<String> = source
+        .narthex_objects(&src_dir)
+        .expect("a Narthex source owns artifact objects")
+        .iter()
+        .map(|object| object.path.clone())
+        .collect();
+    let store = src_region.access_layer.object_store().clone();
+    assert!(!inventory.is_empty());
+    for path in &inventory {
+        assert!(
+            store.exists(path).await.unwrap(),
+            "{path} exists before the drop"
+        );
+    }
+
+    // Control: dst reads the shared artifact while its objects exist.
+    let before = RecordBatches::try_collect(
+        engine
+            .scan_to_stream(dst, ScanRequest::default())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    let before_rows: usize = before.iter().map(|batch| batch.num_rows()).sum();
+    println!("seq2 control dst rows={before_rows}");
+    assert_eq!(1, before_rows, "dst reads the shared artifact");
+
+    // (a) the snapshot both regions report, with src -> dst related.
+    let snapshot = engine
+        .get_snapshot_of_file_refs([src, dst], HashMap::from([(src, HashSet::from([dst]))]))
+        .await
+        .unwrap();
+    println!(
+        "seq2(a) file_refs={:?} cross_region_refs={:?}",
+        snapshot.file_refs, snapshot.cross_region_refs
+    );
+
+    // (b) drop the source region for real.
+    engine
+        .handle_request(
+            src,
+            RegionRequest::Drop(RegionDropRequest {
+                partial_drop: true,
+                fast_path: false,
+                force: false,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(engine.find_region(src).is_none());
+    for path in &inventory {
+        assert!(
+            store.exists(path).await.unwrap(),
+            "{path} survives the drop"
+        );
+    }
+
+    // (c) one real full-listing round: dst still hosts the file, src is dropped.
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let worker = LocalGcWorker::try_new(
+        dst_region.access_layer.clone(),
+        Some(engine.cache_manager()),
+        BTreeMap::from([(src, None), (dst, Some(dst_region.clone()))]),
+        engine.mito_config().gc.clone(),
+        snapshot,
+        &engine.gc_limiter(),
+        true,
+        engine.region_hook(),
+    )
+    .await
+    .unwrap();
+    let report = worker.run().await.unwrap();
+    println!("seq2(c) report={report:?}");
+
+    // (d) the shared artifact's fate and whether dst can still read it.
+    let mut deleted = 0;
+    for path in &inventory {
+        if !store.exists(path).await.unwrap() {
+            deleted += 1;
+        }
+    }
+    println!("seq2(d) swept {deleted}/{} objects", inventory.len());
+    let read: Result<(), String> = match engine.scan_to_stream(dst, ScanRequest::default()).await {
+        Ok(stream) => RecordBatches::try_collect(stream)
+            .await
+            .map(|_| ())
+            .map_err(|err| err.to_string()),
+        Err(err) => Err(err.to_string()),
+    };
+    println!("seq2(d) dst scan={read:?}");
+    let open = match dst_region
+        .version()
+        .ssts
+        .levels()
+        .iter()
+        .find_map(|level| level.files.get(&shared.file_id))
+        .cloned()
+    {
+        Some(handle) => crate::series_index::samples::reader::SamplesReader::open(
+            store.clone(),
+            handle,
+            &dst_region.access_layer.build_region_dir(src),
+        )
+        .await
+        .map(|_| ())
+        .map_err(|err| err.to_string()),
+        None => Ok(()),
+    };
+    println!("seq2(d) dst open={open:?}");
+    assert_eq!(
+        deleted,
+        inventory.len(),
+        "the dropped owner pass sweeps the shared artifact: {report:?}"
+    );
+    assert!(
+        read.is_err(),
+        "dst still references the swept artifact, so its read must fail"
+    );
+    assert!(
+        open.is_err(),
+        "opening dst's shared artifact after the sweep must fail: {open:?}"
+    );
+}
+
+/// Sequence 3: an uncommitted Narthex artifact is swept, then committed under the
+/// same FileId.
+#[tokio::test]
+async fn test_gc_closure_seq3_uncommitted_artifact_swept_then_same_file_id_commit() {
+    use common_recordbatch::RecordBatches;
+    use smallvec::smallvec;
+    use store_api::codec::PrimaryKeyEncoding;
+    use store_api::storage::ScanRequest;
+
+    use crate::sst::file::{FileFormat, NarthexSamplePartMeta, NarthexSamplesMeta};
+    use crate::test_util::sst_util::sst_region_metadata_with_encoding;
+
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            schedule_compaction_after_edit: false,
+            gc: GcConfig {
+                enable: true,
+                lingering_time: None,
+                unknown_file_lingering_time: std::time::Duration::ZERO,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(6, 1);
+    let mut request = CreateRequestBuilder::new()
+        .tag_num(1)
+        .field_num(1)
+        .insert_option("primary_key_encoding", "sparse")
+        .insert_option("sst_format", "narthex")
+        .insert_option("append_mode", "true")
+        .insert_option("preserve_row_sequence", "true")
+        .build();
+    let reserved = sst_region_metadata_with_encoding(PrimaryKeyEncoding::Sparse);
+    request
+        .column_metadatas
+        .extend(reserved.column_metadatas.into_iter().take(2));
+    request
+        .primary_key
+        .splice(0..0, reserved.primary_key.into_iter().take(2));
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    let region = engine.get_region(region_id).unwrap();
+    let layer = region.access_layer.clone();
+    let file_id = FileId::random();
+    let dir = location::narthex_file_dir(&layer.build_region_dir(region_id), file_id);
+    let manifest_path = location::narthex_manifest_path(&dir);
+    let part_path = location::narthex_part_path(&dir, 0, "samples");
+    let store = layer.object_store().clone();
+    let part_body = b"partbody";
+    store
+        .write(&manifest_path, b"uncommitted".as_slice())
+        .await
+        .unwrap();
+    store.write(&part_path, part_body.as_slice()).await.unwrap();
+    // The pass deletes only objects older than `unknown_file_lingering_time`
+    // (zero here), so let these objects' mtime fall behind the pass' `now`.
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    // (a) a real full-listing round sweeps the uncommitted artifact.
+    let (outcome, _snapshot) = full_round_for_region(&engine, &region).await;
+    println!(
+        "seq3(a) needs_retry={} removed_files={:?}",
+        outcome.needs_retry, outcome.removed_files
+    );
+    assert!(
+        outcome
+            .removed_files
+            .contains(&RemovedFile::Narthex(file_id)),
+        "gc.rs:1144-1181 judges the whole artifact: {:?}",
+        outcome.removed_files
+    );
+    assert!(!outcome.needs_retry);
+    assert!(!store.exists(&part_path).await.unwrap(), "part is swept");
+    assert!(
+        !store.exists(&manifest_path).await.unwrap(),
+        "manifest is swept"
+    );
+    assert!(
+        !store.exists(&dir).await.unwrap(),
+        "the artifact dir is gone"
+    );
+
+    // (b) commit the same FileId through the real edit path.
+    let meta = FileMeta {
+        region_id,
+        file_id,
+        level: 0,
+        file_size: part_body.len() as u64,
+        num_rows: 1,
+        format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
+            parts: smallvec![NarthexSamplePartMeta {
+                file_size: part_body.len() as u64,
+                tail_size: 4,
+            }],
+        })),
+        ..Default::default()
+    };
+    let commit = engine
+        .edit_region(
+            region_id,
+            RegionEdit {
+                files_to_add: vec![meta],
+                ..Default::default()
+            },
+        )
+        .await;
+    println!("seq3(b) commit={commit:?}");
+    assert!(
+        commit.is_ok(),
+        "admission checks metadata only, never object existence: {commit:?}"
+    );
+    assert!(
+        region
+            .version()
+            .ssts
+            .levels()
+            .iter()
+            .any(|level| level.files.contains_key(&file_id)),
+        "the committed file is visible"
+    );
+
+    // (c) the committed file's only part is gone, so a read cannot open it.
+    let read: Result<(), String> = match engine
+        .scan_to_stream(region_id, ScanRequest::default())
+        .await
+    {
+        Ok(stream) => RecordBatches::try_collect(stream)
+            .await
+            .map(|_| ())
+            .map_err(|err| err.to_string()),
+        Err(err) => Err(err.to_string()),
+    };
+    println!("seq3(c) scan={read:?}");
+    let open = match region
+        .version()
+        .ssts
+        .levels()
+        .iter()
+        .find_map(|level| level.files.get(&file_id))
+        .cloned()
+    {
+        Some(handle) => crate::series_index::samples::reader::SamplesReader::open(
+            store.clone(),
+            handle,
+            &layer.build_region_dir(region_id),
+        )
+        .await
+        .map(|_| ())
+        .map_err(|err| err.to_string()),
+        None => Ok(()),
+    };
+    println!("seq3(c) open={open:?}");
+    assert!(
+        read.is_err(),
+        "a committed artifact whose parts were swept must fail to open: {read:?}"
+    );
+    assert!(
+        open.is_err(),
+        "opening the committed artifact must fail: {open:?}"
+    );
 }
