@@ -24,8 +24,6 @@ use datatypes::prelude::{ConcreteDataType, DataType};
 use datatypes::schema::ColumnSchema;
 use datatypes::types::TimestampType;
 use datatypes::value::{self, Value};
-#[cfg(test)]
-use itertools::Itertools;
 use opensrv_mysql::{ParamValue, ValueInner, to_naive_datetime};
 use snafu::ResultExt;
 use sql::ast::{Expr, Value as ValueExpr, ValueWithSpan, VisitMut, visit_expressions_mut};
@@ -47,29 +45,6 @@ pub(crate) struct PlaceholderSpan {
 /// Returns the placeholder string "$i".
 pub fn format_placeholder(i: usize) -> String {
     format!("${}", i)
-}
-
-/// Replace all the "?" placeholder into "$i" in SQL,
-/// returns the new SQL and the last placeholder index.
-#[cfg(test)]
-pub fn replace_placeholders(query: &str) -> (String, usize) {
-    let query_parts = query.split('?').collect::<Vec<_>>();
-    let parts_len = query_parts.len();
-    let mut index = 0;
-    let query = query_parts
-        .into_iter()
-        .enumerate()
-        .map(|(i, part)| {
-            if i == parts_len - 1 {
-                return part.to_string();
-            }
-
-            index += 1;
-            format!("{part}{}", format_placeholder(index))
-        })
-        .join("");
-
-    (query, index + 1)
 }
 
 /// Transform all the "?" placeholders into "$i" and return the number of
@@ -152,14 +127,14 @@ pub fn convert_value(
 
     match param.value.into_inner() {
         ValueInner::Int(i) => match t {
-            ConcreteDataType::Int8(_) => Ok(ScalarValue::Int8(Some(i as i8))),
-            ConcreteDataType::Int16(_) => Ok(ScalarValue::Int16(Some(i as i16))),
-            ConcreteDataType::Int32(_) => Ok(ScalarValue::Int32(Some(i as i32))),
+            ConcreteDataType::Int8(_) => Ok(ScalarValue::Int8(Some(narrow_int(i, t)?))),
+            ConcreteDataType::Int16(_) => Ok(ScalarValue::Int16(Some(narrow_int(i, t)?))),
+            ConcreteDataType::Int32(_) => Ok(ScalarValue::Int32(Some(narrow_int(i, t)?))),
             ConcreteDataType::Int64(_) => Ok(ScalarValue::Int64(Some(i))),
-            ConcreteDataType::UInt8(_) => Ok(ScalarValue::UInt8(Some(i as u8))),
-            ConcreteDataType::UInt16(_) => Ok(ScalarValue::UInt16(Some(i as u16))),
-            ConcreteDataType::UInt32(_) => Ok(ScalarValue::UInt32(Some(i as u32))),
-            ConcreteDataType::UInt64(_) => Ok(ScalarValue::UInt64(Some(i as u64))),
+            ConcreteDataType::UInt8(_) => Ok(ScalarValue::UInt8(Some(narrow_int(i, t)?))),
+            ConcreteDataType::UInt16(_) => Ok(ScalarValue::UInt16(Some(narrow_int(i, t)?))),
+            ConcreteDataType::UInt32(_) => Ok(ScalarValue::UInt32(Some(narrow_int(i, t)?))),
+            ConcreteDataType::UInt64(_) => Ok(ScalarValue::UInt64(Some(narrow_int(i, t)?))),
             ConcreteDataType::Float32(_) => Ok(ScalarValue::Float32(Some(i as f32))),
             ConcreteDataType::Float64(_) => Ok(ScalarValue::Float64(Some(i as f64))),
             ConcreteDataType::Boolean(_) => Ok(ScalarValue::Boolean(Some(i != 0))),
@@ -174,13 +149,13 @@ pub fn convert_value(
             .fail(),
         },
         ValueInner::UInt(u) => match t {
-            ConcreteDataType::Int8(_) => Ok(ScalarValue::Int8(Some(u as i8))),
-            ConcreteDataType::Int16(_) => Ok(ScalarValue::Int16(Some(u as i16))),
-            ConcreteDataType::Int32(_) => Ok(ScalarValue::Int32(Some(u as i32))),
-            ConcreteDataType::Int64(_) => Ok(ScalarValue::Int64(Some(u as i64))),
-            ConcreteDataType::UInt8(_) => Ok(ScalarValue::UInt8(Some(u as u8))),
-            ConcreteDataType::UInt16(_) => Ok(ScalarValue::UInt16(Some(u as u16))),
-            ConcreteDataType::UInt32(_) => Ok(ScalarValue::UInt32(Some(u as u32))),
+            ConcreteDataType::Int8(_) => Ok(ScalarValue::Int8(Some(narrow_int(u, t)?))),
+            ConcreteDataType::Int16(_) => Ok(ScalarValue::Int16(Some(narrow_int(u, t)?))),
+            ConcreteDataType::Int32(_) => Ok(ScalarValue::Int32(Some(narrow_int(u, t)?))),
+            ConcreteDataType::Int64(_) => Ok(ScalarValue::Int64(Some(narrow_int(u, t)?))),
+            ConcreteDataType::UInt8(_) => Ok(ScalarValue::UInt8(Some(narrow_int(u, t)?))),
+            ConcreteDataType::UInt16(_) => Ok(ScalarValue::UInt16(Some(narrow_int(u, t)?))),
+            ConcreteDataType::UInt32(_) => Ok(ScalarValue::UInt32(Some(narrow_int(u, t)?))),
             ConcreteDataType::UInt64(_) => Ok(ScalarValue::UInt64(Some(u))),
             ConcreteDataType::Float32(_) => Ok(ScalarValue::Float32(Some(u as f32))),
             ConcreteDataType::Float64(_) => Ok(ScalarValue::Float64(Some(u as f64))),
@@ -260,10 +235,24 @@ pub fn convert_value(
             }
             .fail(),
         },
-        ValueInner::Time(_) => Ok(ScalarValue::Time64Nanosecond(Some(
-            Duration::from(param.value).as_millis() as i64,
-        ))),
+        ValueInner::Time(_) => Ok(ScalarValue::Time64Nanosecond(Some(narrow_int(
+            Duration::from(param.value).as_nanos(),
+            t,
+        )?))),
     }
+}
+
+fn narrow_int<S, T>(value: S, t: &ConcreteDataType) -> Result<T>
+where
+    S: Copy + std::fmt::Display,
+    T: TryFrom<S>,
+{
+    T::try_from(value).map_err(|_| {
+        error::InvalidParameterSnafu {
+            reason: format!("parameter value {value} is out of range for {}", t.name()),
+        }
+        .build()
+    })
 }
 
 /// Convert an MySQL expression to a scalar value.
@@ -396,27 +385,6 @@ mod tests {
     fn test_format_placeholder() {
         assert_eq!("$1", format_placeholder(1));
         assert_eq!("$3", format_placeholder(3));
-    }
-
-    #[test]
-    fn test_replace_placeholders() {
-        let create = "create table demo(host string, ts timestamp time index)";
-        let (sql, index) = replace_placeholders(create);
-        assert_eq!(create, sql);
-        assert_eq!(1, index);
-
-        let insert = "insert into demo values(?,?,?)";
-        let (sql, index) = replace_placeholders(insert);
-        assert_eq!("insert into demo values($1,$2,$3)", sql);
-        assert_eq!(4, index);
-
-        let query = "select from demo where host=? and idc in (select idc from idcs where name=?) and cpu>?";
-        let (sql, index) = replace_placeholders(query);
-        assert_eq!(
-            "select from demo where host=$1 and idc in (select idc from idcs where name=$2) and cpu>$3",
-            sql
-        );
-        assert_eq!(4, index);
     }
 
     fn parse_sql(sql: &str) -> Statement {

@@ -359,6 +359,7 @@ impl ParquetbenchCommand {
                 primary_key_max: None,
                 preserve_row_sequence: false,
                 dedup_marker_trusted: false,
+                row_sequence_provenance: None,
                 format: Default::default(),
             },
             Arc::new(NoopFilePurger),

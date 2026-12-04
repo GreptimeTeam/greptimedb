@@ -17,7 +17,9 @@ mod function_plans;
 mod island;
 mod matching_filters;
 pub(crate) mod native;
-pub use native::{NATIVE_PROMQL_EXTENSION_KEY, discovers_metric_name, native_promql_resolved};
+pub use native::{
+    NATIVE_PROMQL_EXTENSION_KEY, discovers_metric_name, native_promql_resolved, plan_is_native,
+};
 
 mod set_operator;
 
@@ -721,7 +723,7 @@ impl PromPlanner {
             Some(step) => step.as_millis() as _,
             None => DEFAULT_SUBQUERY_STEP_MS,
         };
-        ensure!(self.ctx.interval > 0, ZeroRangeSelectorSnafu);
+        ensure!(self.ctx.interval > 0, ZeroSubqueryStepSnafu);
         let current_start = self.ctx.start;
         let current_end = self.ctx.end;
         // Reject an invalid parent window rather than treating it as empty.
@@ -1555,6 +1557,12 @@ impl PromPlanner {
                     &right_context.tag_columns,
                     &left_context.aggregation_field_labels,
                     &right_context.aggregation_field_labels,
+                    |label| {
+                        [&left_input, &right_input].into_iter().all(|plan| {
+                            Self::matcher_scan_schema(plan)
+                                .is_some_and(|schema| Self::scan_label_is_string(schema, label))
+                        })
+                    },
                 ) {
                     // A copied matcher belongs to the scan, not to the operand's identity:
                     // `absent()` turns `selector_matcher` into the labels it reports, so the
@@ -2749,6 +2757,73 @@ impl PromPlanner {
         Ok(Matchers::new(matchers))
     }
 
+    /// The field columns `field_matchers` select from `field_columns`, in the order `field_columns`
+    /// lists them, for both planner paths.
+    ///
+    /// `=` and `!=` must name a column the table carries, while `=~` and `!~` keep or drop what they
+    /// match; a selection without an `=` or `=~` starts from every column, so `!=` and `!~` only drop.
+    fn field_columns_selected_by(
+        field_matchers: &[Matcher],
+        field_columns: &[String],
+    ) -> Result<Vec<String>> {
+        let col_set = field_columns.iter().collect::<HashSet<_>>();
+        // opt-in set
+        let mut result_set = HashSet::new();
+        // opt-out set
+        let mut reverse_set = HashSet::new();
+        for matcher in field_matchers {
+            match &matcher.op {
+                MatchOp::Equal => {
+                    if col_set.contains(&matcher.value) {
+                        let _ = result_set.insert(matcher.value.clone());
+                    } else {
+                        return Err(ColumnNotFoundSnafu {
+                            col: matcher.value.clone(),
+                        }
+                        .build());
+                    }
+                }
+                MatchOp::NotEqual => {
+                    if col_set.contains(&matcher.value) {
+                        let _ = reverse_set.insert(matcher.value.clone());
+                    } else {
+                        return Err(ColumnNotFoundSnafu {
+                            col: matcher.value.clone(),
+                        }
+                        .build());
+                    }
+                }
+                MatchOp::Re(regex) => {
+                    for col in field_columns {
+                        if regex.is_match(col) {
+                            let _ = result_set.insert(col.clone());
+                        }
+                    }
+                }
+                MatchOp::NotRe(regex) => {
+                    for col in field_columns {
+                        if regex.is_match(col) {
+                            let _ = reverse_set.insert(col.clone());
+                        }
+                    }
+                }
+            }
+        }
+        // merge two set
+        if result_set.is_empty() {
+            result_set = col_set.into_iter().cloned().collect();
+        }
+        for col in reverse_set {
+            let _ = result_set.remove(&col);
+        }
+
+        Ok(field_columns
+            .iter()
+            .filter(|col| result_set.contains(*col))
+            .cloned()
+            .collect())
+    }
+
     async fn selector_to_series_normalize_plan(
         &mut self,
         offset_duration: Millisecond,
@@ -2777,68 +2852,12 @@ impl PromPlanner {
 
         // make a projection plan if there is any `__field__` matcher
         if let Some(field_matchers) = &self.ctx.field_column_matcher {
-            let col_set = self.ctx.field_columns.iter().collect::<HashSet<_>>();
-            // opt-in set
-            let mut result_set = HashSet::new();
-            // opt-out set
-            let mut reverse_set = HashSet::new();
-            for matcher in field_matchers {
-                match &matcher.op {
-                    MatchOp::Equal => {
-                        if col_set.contains(&matcher.value) {
-                            let _ = result_set.insert(matcher.value.clone());
-                        } else {
-                            return Err(ColumnNotFoundSnafu {
-                                col: matcher.value.clone(),
-                            }
-                            .build());
-                        }
-                    }
-                    MatchOp::NotEqual => {
-                        if col_set.contains(&matcher.value) {
-                            let _ = reverse_set.insert(matcher.value.clone());
-                        } else {
-                            return Err(ColumnNotFoundSnafu {
-                                col: matcher.value.clone(),
-                            }
-                            .build());
-                        }
-                    }
-                    MatchOp::Re(regex) => {
-                        for col in &self.ctx.field_columns {
-                            if regex.is_match(col) {
-                                let _ = result_set.insert(col.clone());
-                            }
-                        }
-                    }
-                    MatchOp::NotRe(regex) => {
-                        for col in &self.ctx.field_columns {
-                            if regex.is_match(col) {
-                                let _ = reverse_set.insert(col.clone());
-                            }
-                        }
-                    }
-                }
-            }
-            // merge two set
-            if result_set.is_empty() {
-                result_set = col_set.into_iter().cloned().collect();
-            }
-            for col in reverse_set {
-                let _ = result_set.remove(&col);
-            }
+            let field_columns =
+                Self::field_columns_selected_by(field_matchers, &self.ctx.field_columns)?;
 
-            // mask the field columns in context using computed result set
-            self.ctx.field_columns = self
-                .ctx
-                .field_columns
-                .drain(..)
-                .filter(|col| result_set.contains(col))
-                .collect();
-
-            let exprs = result_set
-                .into_iter()
-                .map(|col| DfExpr::Column(Column::new_unqualified(col)))
+            let exprs = field_columns
+                .iter()
+                .map(|col| DfExpr::Column(Column::new_unqualified(col.as_str())))
                 .chain(self.create_tag_column_exprs()?)
                 .chain(
                     self.ctx
@@ -2856,6 +2875,9 @@ impl PromPlanner {
                 .context(DataFusionPlanningSnafu)?
                 .build()
                 .context(DataFusionPlanningSnafu)?;
+
+            // mask the field columns in context using the computed selection
+            self.ctx.field_columns = field_columns;
         }
 
         // make sort plan
@@ -5757,6 +5779,23 @@ impl PromPlanner {
 
     fn native_histogram_arrow_type() -> ArrowDataType {
         native_histogram_value_type().as_arrow_type()
+    }
+
+    /// Matcher rewrites cover selectors beneath unary plans with one scan.
+    fn matcher_scan_schema(plan: &LogicalPlan) -> Option<&DFSchemaRef> {
+        match plan {
+            LogicalPlan::TableScan(_) => Some(plan.schema()),
+            _ => match plan.inputs().as_slice() {
+                [input] => Self::matcher_scan_schema(input),
+                _ => None,
+            },
+        }
+    }
+
+    fn scan_label_is_string(schema: &DFSchemaRef, name: &str) -> bool {
+        Self::field_column_type(schema, name)
+            .and_then(Self::string_value_data_type)
+            .is_some()
     }
 
     fn field_column_type<'a>(

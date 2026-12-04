@@ -22,6 +22,7 @@ use common_telemetry::info;
 use common_test_util::recordbatch::check_output_stream;
 use common_test_util::temp_dir::create_temp_dir;
 use common_wal::config::DatanodeWalConfig;
+use frontend::instance::Instance;
 use futures::TryStreamExt as _;
 use itertools::Itertools;
 use meta_srv::gc::{BatchGcProcedure, GcSchedulerOptions, Region2Peers};
@@ -132,43 +133,8 @@ async fn test_gc_basic(store_type: &StorageType) {
     let instance = test_context.frontend();
     let metasrv = test_context.metasrv();
 
-    // Step 1: Create table with append_mode to easily generate multiple files
-    let create_table_sql = r#"
-        CREATE TABLE test_gc_table (
-            ts TIMESTAMP TIME INDEX,
-            val DOUBLE,
-            host STRING
-        ) WITH (append_mode = 'true')
-    "#;
-    execute_sql(&instance, create_table_sql).await;
+    create_table_with_gc_garbage(&test_context, "test_gc_table").await;
 
-    // Step 2: Generate SST files by inserting data and flushing multiple times
-    for i in 0..4 {
-        let insert_sql = format!(
-            r#"
-            INSERT INTO test_gc_table (ts, val, host) VALUES
-            ('2023-01-0{} 10:00:00', {}, 'host{}'),
-            ('2023-01-0{} 11:00:00', {}, 'host{}'),
-            ('2023-01-0{} 12:00:00', {}, 'host{}')
-            "#,
-            i + 1,
-            10.0 + i as f64,
-            i,
-            i + 1,
-            20.0 + i as f64,
-            i,
-            i + 1,
-            30.0 + i as f64,
-            i
-        );
-        execute_sql(&instance, &insert_sql).await;
-
-        // Flush the table to create SST files
-        let flush_sql = "ADMIN FLUSH_TABLE('test_gc_table')";
-        execute_sql(&instance, flush_sql).await;
-    }
-
-    // Step 3: Get table information
     let table = instance
         .catalog_manager()
         .table("greptime", "public", "test_gc_table", None)
@@ -177,34 +143,9 @@ async fn test_gc_basic(store_type: &StorageType) {
         .unwrap();
     let table_id = table.table_info().table_id();
 
-    // List SST files before compaction (for verification)
-    let sst_files_before_compaction = list_sst_files(&test_context).await;
-    info!(
-        "SST files before compaction: {:?}",
-        sst_files_before_compaction
-    );
-    assert_eq!(sst_files_before_compaction.len(), 4); // 4 files from 4 flushes
-
-    // Step 4: Trigger compaction to create garbage SST files
-    let compact_sql = "ADMIN COMPACT_TABLE('test_gc_table')";
-    execute_sql(&instance, compact_sql).await;
-
-    // Wait for compaction to complete
-    tokio::time::sleep(Duration::from_secs(2)).await;
-
-    // List SST files after compaction (should have both old and new files)
-    let sst_files_after_compaction = list_sst_files(&test_context).await;
-    info!(
-        "SST files after compaction: {:?}",
-        sst_files_after_compaction
-    );
-    assert_eq!(sst_files_after_compaction.len(), 5); // 4 old + 1 new
-
-    // Step 5: Get table route information for GC procedure
     let (_region_routes, regions) =
         get_table_route(metasrv.table_metadata_manager(), table_id).await;
 
-    // Step 6: Create and execute BatchGcProcedure
     let procedure = BatchGcProcedure::new(
         metasrv.mailbox().clone(),
         metasrv.table_metadata_manager().clone(),
@@ -229,14 +170,26 @@ async fn test_gc_basic(store_type: &StorageType) {
     // Wait for the procedure to complete
     wait_procedure(metasrv.procedure_manager(), procedure_id).await;
 
-    // Step 7: Verify GC results
-    let sst_files_after_gc = list_sst_files(&test_context).await;
-    info!("SST files after GC: {:?}", sst_files_after_gc);
-    assert_eq!(sst_files_after_gc.len(), 1); // Only the compacted file should remain after gc
+    assert_gc_kept_compacted_rows(&test_context, "test_gc_table").await;
+}
 
-    // Verify that data is still accessible
-    let count_sql = "SELECT COUNT(*) FROM test_gc_table";
-    let count_output = execute_sql(&instance, count_sql).await;
+/// Creates `table` with four flushed SSTs and compacts them, leaving those four as garbage.
+pub(crate) async fn create_table_with_gc_garbage(test_context: &TestContext, table: &str) {
+    let instance = test_context.frontend();
+    create_append_table(&instance, table, None).await;
+    insert_and_flush(&instance, table, 4).await;
+    assert_eq!(list_sst_files(test_context).await.len(), 4);
+
+    execute_sql(&instance, &format!("ADMIN COMPACT_TABLE('{table}')")).await;
+    assert_eq!(list_sst_files(test_context).await.len(), 5);
+}
+
+/// Asserts that GC kept only the compacted SST of [create_table_with_gc_garbage] and its rows.
+pub(crate) async fn assert_gc_kept_compacted_rows(test_context: &TestContext, table: &str) {
+    assert_eq!(list_sst_files(test_context).await.len(), 1);
+
+    let instance = test_context.frontend();
+    let output = execute_sql(&instance, &format!("SELECT COUNT(*) FROM {table}")).await;
     let expected = r#"
 +----------+
 | count(*) |
@@ -244,10 +197,9 @@ async fn test_gc_basic(store_type: &StorageType) {
 | 12       |
 +----------+"#
         .trim();
-    check_output_stream(count_output.data, expected).await;
+    check_output_stream(output.data, expected).await;
 
-    let select_sql = "SELECT * FROM test_gc_table ORDER BY ts";
-    let select_output = execute_sql(&instance, select_sql).await;
+    let output = execute_sql(&instance, &format!("SELECT * FROM {table} ORDER BY ts")).await;
     let expected = r#"
 +---------------------+------+-------+
 | ts                  | val  | host  |
@@ -266,9 +218,48 @@ async fn test_gc_basic(store_type: &StorageType) {
 | 2023-01-04T12:00:00 | 33.0 | host3 |
 +---------------------+------+-------+"#
         .trim();
-    check_output_stream(select_output.data, expected).await;
+    check_output_stream(output.data, expected).await;
+}
 
-    // TODO: Add more specific assertions once we have proper file system access
-    // For now, the test passes if the procedure executes without errors
-    info!("GC test completed successfully");
+pub(crate) async fn create_append_table(
+    instance: &Arc<Instance>,
+    table_name: &str,
+    partition_clause: Option<&str>,
+) {
+    let partition_clause = partition_clause.unwrap_or("");
+    let create_table_sql = format!(
+        "\
+        CREATE TABLE {table_name} (\
+            ts TIMESTAMP TIME INDEX,\
+            val DOUBLE,\
+            host STRING\
+        ) {partition_clause} WITH (append_mode = 'true')\
+        "
+    );
+    execute_sql(instance, &create_table_sql).await;
+}
+
+pub(crate) async fn insert_and_flush(instance: &Arc<Instance>, table_name: &str, rounds: usize) {
+    for i in 0..rounds {
+        let insert_sql = format!(
+            "\
+            INSERT INTO {table_name} (ts, val, host) VALUES\
+            ('2023-01-0{} 10:00:00', {}, 'host{}'),\
+            ('2023-01-0{} 11:00:00', {}, 'host{}'),\
+            ('2023-01-0{} 12:00:00', {}, 'host{}')\
+            ",
+            i + 1,
+            10.0 + i as f64,
+            i,
+            i + 1,
+            20.0 + i as f64,
+            i,
+            i + 1,
+            30.0 + i as f64,
+            i
+        );
+        execute_sql(instance, &insert_sql).await;
+        let flush_sql = format!("ADMIN FLUSH_TABLE('{table_name}')");
+        execute_sql(instance, &flush_sql).await;
+    }
 }

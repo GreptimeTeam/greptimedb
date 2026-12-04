@@ -17,6 +17,7 @@
 pub(crate) mod bulk;
 mod codec;
 mod histogram;
+mod ipc_pages;
 mod key_pages;
 mod metadata;
 #[cfg(test)]
@@ -42,7 +43,7 @@ use crate::series_index::artifact::ArtifactFormat;
 use crate::series_index::columnar::{invalid, require, unsupported};
 use crate::series_index::identity::IdentityEncoding;
 use crate::series_index::{MetricSeriesId, TABLE_ID_COLUMN, TSID_COLUMN};
-use crate::sst::location;
+use crate::sst::file::NarthexSamplePartMeta;
 
 /// Reject unsupported narthex schemas before accepting mutations that cannot flush.
 pub(crate) fn validate_narthex_metadata(
@@ -117,7 +118,6 @@ pub(crate) fn check_histogram_batch(
         .try_for_each(histogram::check_array_sample_sizes)
 }
 
-const VERSION: u32 = 1;
 const MANIFEST_LIMIT: usize = 64 * 1024 * 1024;
 const MAX_ROWS: usize = 8192;
 const MAX_FIELDS: usize = 1024;
@@ -130,6 +130,7 @@ const PRIMARY_KEY: &str = store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
 /// Internal packing knobs; the backend is disabled unless selected explicitly.
 #[derive(Debug, Clone)]
 pub(crate) struct ColumnarSamplesFormat {
+    pub(crate) ipc_pages: bool,
     pub(crate) block_rows: usize,
     pub(crate) part_bytes: u64,
     pub(crate) metadata_bytes: usize,
@@ -139,6 +140,7 @@ pub(crate) struct ColumnarSamplesFormat {
 impl Default for ColumnarSamplesFormat {
     fn default() -> Self {
         Self {
+            ipc_pages: false,
             block_rows: MAX_ROWS,
             part_bytes: 512 * 1024 * 1024,
             metadata_bytes: 4 * 1024 * 1024,
@@ -148,13 +150,13 @@ impl Default for ColumnarSamplesFormat {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct TimestampColumn {
     column_id: u32,
     name: String,
     unit: TimestampUnit,
 }
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum TimestampUnit {
     Second,
@@ -180,7 +182,7 @@ impl TimestampUnit {
         }
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct ValueColumn {
     column_id: u32,
     name: String,
@@ -192,6 +194,8 @@ const FLOAT64_TYPE: &str = "float64";
 const NATIVE_HISTOGRAM_TYPE: &str = "native_histogram";
 /// Sample column encoding ID of a nullable Float64 field.
 const FLOAT64_ENCODING: u16 = 5;
+/// Sample column encoding ID for Float64 bits stored in eight byte planes.
+const SHUFFLED_FLOAT64_ENCODING: u16 = 9;
 impl ValueColumn {
     fn new(column: &store_api::metadata::ColumnMetadata) -> Result<Self> {
         let data_type = &column.column_schema.data_type;
@@ -216,7 +220,7 @@ impl ValueColumn {
         self.data_type == NATIVE_HISTOGRAM_TYPE
     }
 
-    /// The only column encoding a chunk of this field may carry.
+    /// The default column encoding for this field type.
     fn encoding(&self) -> Result<u16> {
         match self.data_type.as_str() {
             FLOAT64_TYPE => Ok(FLOAT64_ENCODING),
@@ -236,8 +240,6 @@ impl ValueColumn {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Part {
     part_id: u32,
-    directory_bytes: u64,
-    file_size: u64,
     num_rows: u64,
     num_blocks: u64,
     first: MetricSeriesId,
@@ -246,7 +248,7 @@ struct Part {
     max_timestamp: i64,
 }
 impl Part {
-    fn from_groups(part_id: u32, file_size: u64, groups: &[metadata::Group]) -> Result<Self> {
+    fn from_groups(part_id: u32, groups: &[metadata::Group]) -> Result<Self> {
         let mut bounds = groups
             .first()
             .ok_or_else(|| invalid("empty sample part"))?
@@ -265,8 +267,6 @@ impl Part {
         }
         Ok(Self {
             part_id,
-            file_size,
-            directory_bytes: (groups.len() * metadata::GROUP_BYTES) as u64,
             num_rows: rows,
             num_blocks: blocks,
             first: bounds.first,
@@ -276,16 +276,19 @@ impl Part {
         })
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SamplesLayout {
+    SeriesBlocks,
+    ArrowIpc,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Manifest {
-    /// Resolved from the owning file, not persisted in the codec manifest.
-    #[serde(skip)]
-    prefix: String,
     format: ArtifactFormat,
-    version: u32,
+    layout: SamplesLayout,
     /// Mandatory discriminator; see [`IdentityEncoding`]. Never defaulted on read.
     identity_encoding: IdentityEncoding,
-    region_id: u64,
     source_file_id: FileId,
     generation: FileId,
     timestamp: TimestampColumn,
@@ -293,10 +296,24 @@ struct Manifest {
     files: Vec<Part>,
 }
 #[derive(Debug)]
+pub(crate) struct MemorySamplePart {
+    pub(crate) bytes: Bytes,
+    pub(crate) tail_size: u64,
+}
+
+impl From<&MemorySamplePart> for NarthexSamplePartMeta {
+    fn from(part: &MemorySamplePart) -> Self {
+        Self {
+            file_size: part.bytes.len() as u64,
+            tail_size: part.tail_size,
+        }
+    }
+}
+
+#[derive(Debug)]
 struct MemoryArtifact {
     file_id: FileId,
-    manifest: Bytes,
-    parts: Vec<Bytes>,
+    parts: Vec<MemorySamplePart>,
     /// Decoded keys addressed by the resident block descriptors.
     keys: Bytes,
     blocks: Vec<(usize, metadata::Block)>,
@@ -306,7 +323,6 @@ struct MemoryArtifact {
 impl Manifest {
     fn retained_size(&self) -> usize {
         std::mem::size_of::<Self>()
-            + self.prefix.capacity()
             + self.timestamp.name.capacity()
             + self.files.capacity() * std::mem::size_of::<Part>()
             + self.fields.capacity() * std::mem::size_of::<ValueColumn>()
@@ -317,12 +333,6 @@ impl Manifest {
                 .sum::<usize>()
     }
 
-    fn path(&self) -> String {
-        location::narthex_manifest_path(&self.prefix)
-    }
-    fn part_path(&self, id: u32) -> String {
-        location::narthex_part_path(&self.prefix, id as usize, "samples")
-    }
     fn validate_schema(&self) -> Result<()> {
         require(
             (1..=MAX_FIELDS).contains(&self.fields.len()),

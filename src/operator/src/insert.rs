@@ -1849,7 +1849,10 @@ impl Inserter {
             .map(|hint| hint == Some(false))
     }
 
-    fn auto_create_disabled_reason(&self, ctx: &QueryContextRef) -> Result<Option<&'static str>> {
+    pub fn auto_create_disabled_reason(
+        &self,
+        ctx: &QueryContextRef,
+    ) -> Result<Option<&'static str>> {
         Ok(if !self.auto_create_table {
             Some("auto-create table is disabled by frontend config")
         } else if Self::auto_create_table_hint_disabled(ctx)? {
@@ -2458,7 +2461,9 @@ impl Inserter {
         })
     }
 
-    async fn create_physical_table_on_demand(
+    /// Returns the physical metric table in the context's schema, creating it
+    /// when missing and auto-create is enabled.
+    pub async fn create_physical_table_on_demand(
         &self,
         ctx: &QueryContextRef,
         physical_table: String,

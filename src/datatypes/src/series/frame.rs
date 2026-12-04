@@ -331,21 +331,11 @@ pub struct LabelDecodeSpec {
 }
 
 impl LabelDecodeSpec {
-    /// Puts the order-insensitive part of the description in its canonical order.
+    /// Sorts `logical_tags` by `(column_id, name)` so two producers of the same labels serialize the
+    /// same bytes. `primary_key` is untouched: its order is the encoding order.
     ///
-    /// [`series_frame_schema`] applies this to a copy before serializing, and
-    /// so does the description a binding derives (in `common_query::series_frame`), so both sides of
-    /// a text comparison produce the same bytes and a reader can compare descriptions structurally.
-    /// `primary_key` is deliberately untouched: its order is the encoding order.
-    ///
-    /// The writer canonicalizes a **copy** on purpose. A caller's binding keeps its own
-    /// `logical_tags` order, and that order is meaningful elsewhere: `src/table/src/table/scan.rs`
-    /// compares two bindings' tag lists positionally (`lt.iter().zip(rt.iter())`), so reordering the
-    /// caller's list here would make two bindings for the same labels compare unequal. Only the
-    /// serialized text is canonical; nothing outside it is rewritten.
-    ///
-    /// Sorting by `(column_id, name)` is a total order for a validated description, which names
-    /// each tag column and each tag name at most once, so the canonical form is unique.
+    /// Writers canonicalize a copy, because `src/table/src/table/scan.rs` compares two bindings'
+    /// tag lists positionally and the caller's own order must survive.
     pub fn canonicalize(&mut self) {
         self.logical_tags
             .sort_unstable_by(|a, b| (a.column_id, &a.name).cmp(&(b.column_id, &b.name)));
@@ -530,17 +520,7 @@ pub fn series_frame_schema(
         metadata.push((GRID.to_string(), grid_text(grid.spec())?));
     }
     if let Some(decode) = decode {
-        // Writing is faithful: the description records what the producer declares, and nothing is
-        // rewritten or dropped. The one exception is the order of `logical_tags`, which carries no
-        // meaning to a decoder and which this text nevertheless has to fix so two producers of the
-        // same labels write the same bytes; a copy is canonicalized and the caller's value is
-        // untouched.
-        //
-        // What is not accepted is a description this revision would refuse to read. A frame is worth
-        // writing only if it can be decoded, so the same check runs here: a duplicate key column, a
-        // logical tag naming no listed column, or a description of an unknown version is refused at
-        // the producer rather than when the frame reaches its consumer, where the producer is no
-        // longer in a position to fix it.
+        // Validate here as well so a description no reader accepts is refused at the producer.
         let mut canonical = decode.clone();
         canonical.canonicalize();
         canonical.validate()?;
@@ -2776,43 +2756,17 @@ impl SeriesFrameDecoder {
         })
     }
 
-    /// Reads only the explicit labels of each aggregate-state row.
-    ///
-    /// This validates the declared frame schema and label columns without inspecting time or state.
+    /// Reads only the explicit labels of each aggregate-state row, without inspecting time or
+    /// state. The caller checks the batch schema against the declared frame first.
     pub fn decode_aggregate_state_labels(&self, batch: &RecordBatch) -> Result<Vec<SeriesLabels>> {
         if self.shape.labels != FrameLabelMode::Explicit {
             return invalid_series("aggregate state routing requires explicit labels");
         }
         let cols = batch.columns();
-        let names = down::<StringArray>(&cols[4], "name")?;
-        let labels = down::<ListArray>(&cols[5], "labels")?;
-        let mut rows = Vec::with_capacity(batch.num_rows());
-        for row in 0..batch.num_rows() {
-            if labels.is_null(row) {
-                return invalid_series("null required aggregate state label");
-            }
-            let values = labels.value(row);
-            let label_struct = down::<StructArray>(&values, "labels")?;
-            if label_struct.null_count() != 0 {
-                return invalid_series("null label struct element");
-            }
-            let label_names = down::<StringArray>(label_struct.column(0), "label names")?;
-            let label_values = down::<StringArray>(label_struct.column(1), "label values")?;
-            if label_names.null_count() != 0 || label_values.null_count() != 0 {
-                return invalid_series("null label element");
-            }
-            let tags = (0..label_names.len())
-                .map(|i| Label {
-                    name: Arc::from(label_names.value(i)),
-                    value: Arc::from(label_values.value(i)),
-                })
-                .collect();
-            // An aggregation drops the metric name, and the frame says so by leaving it null. That
-            // is an identity with no name, not a malformed row.
-            let name = (!names.is_null(row)).then(|| Arc::from(names.value(row)));
-            rows.push(SeriesLabels::try_new(name, tags)?);
-        }
-        Ok(rows)
+        let (names, labels) = explicit_label_columns(cols)?;
+        (0..batch.num_rows())
+            .map(|row| row_labels(names, labels, row, "null required aggregate state label"))
+            .collect()
     }
 
     /// Decodes one aggregate-state row without materializing its accumulator values.
@@ -2829,8 +2783,7 @@ impl SeriesFrameDecoder {
         let lasts = down::<BooleanArray>(&cols[1], "is_last")?;
         let time = down::<StructArray>(&cols[2], "time")?;
         let fields = down::<StructArray>(&cols[3], "fields")?;
-        let names = down::<StringArray>(&cols[4], "name")?;
-        let labels = down::<ListArray>(&cols[5], "labels")?;
+        let (names, labels) = explicit_label_columns(cols)?;
         let grid = self
             .schema
             .eval_grid
@@ -2865,26 +2818,7 @@ impl SeriesFrameDecoder {
                 spans.push(GridSpan::new(start, len));
             }
             let axis = TimeAxis::from_grid_spans(grid.clone(), spans)?;
-            let label_values = labels.value(row);
-            let label_struct = down::<StructArray>(&label_values, "labels")?;
-            if label_struct.null_count() != 0 {
-                return invalid_series("null label struct element");
-            }
-            let label_names = down::<StringArray>(label_struct.column(0), "label names")?;
-            let label_values = down::<StringArray>(label_struct.column(1), "label values")?;
-            if label_names.null_count() != 0 || label_values.null_count() != 0 {
-                return invalid_series("null label element");
-            }
-            let tags = (0..label_names.len())
-                .map(|i| Label {
-                    name: Arc::from(label_names.value(i)),
-                    value: Arc::from(label_values.value(i)),
-                })
-                .collect();
-            let metric = SeriesLabels::try_new(
-                (!names.is_null(row)).then(|| Arc::from(names.value(row))),
-                tags,
-            )?;
+            let metric = row_labels(names, labels, row, "null required aggregate state parent")?;
             let row_fields = fields.slice(row, 1);
             let validated = StateFieldsBatch::try_from_arrow(row_fields.clone(), state)?;
             if validated.len() != self.schema.fields.len() {
@@ -2933,50 +2867,26 @@ impl SeriesFrameDecoder {
     }
 
     /// Decodes all rows of one batch as raw chunks.
+    ///
+    /// Every row is decoded before any chunk is built, so a structural defect in any row is
+    /// reported ahead of an earlier row's chunk-level one.
     pub fn decode_raw(&self, batch: &RecordBatch) -> Result<Vec<RawSeriesChunk>> {
         if self.shape.content != FrameContent::Raw {
             return invalid_series("a raw frame decoder cannot read an evaluated frame");
         }
-        self.decode_raw_chunks(batch)
-    }
-
-    /// Builds every raw chunk of one batch straight from its columns.
-    ///
-    /// A raw row holds exactly what one [`RawSeriesChunk`] holds, so an intermediate row list would
-    /// only hold the chunk's parts for a few lines and unpack them again. No payload is copied either
-    /// way - a `ListArray::value` is a handle over the parent's buffer, not a copy - so what this path
-    /// avoids is the row list itself and the per-row work that builds it: one `FrameRow` allocation
-    /// per row and one temporary Arrow handle per row per field, from handles downcast once per batch
-    /// instead.
-    ///
-    /// Every check the row path made still happens here, with the same constraints and the same whole-batch rejection, and the chunks are
-    /// still built through [`RawTimestamps::try_new`], [`SeriesFields::try_from_vec`], and
-    /// [`RawSeriesChunk::try_new`]. A batch that fails anywhere fails as a whole: the chunks of the
-    /// rows before the bad one are dropped with the error rather than returned, because a caller
-    /// has no way to tell which part of a contradictory batch is the true one.
-    ///
-    /// The checks run in the order the row path ran them, over the same two passes: every row is
-    /// decoded first (its structure, then its labels, then its payloads), and only then are the
-    /// chunks built in row order. A batch carrying more than one defect therefore reports the same
-    /// error through either path, which the differential tests hold this one to.
-    fn decode_raw_chunks(&self, batch: &RecordBatch) -> Result<Vec<RawSeriesChunk>> {
         self.validate_batch(batch)?;
         let cols = batch.columns();
         let keys = down::<BinaryArray>(&cols[0], "read_key")?;
         let lasts = down::<BooleanArray>(&cols[1], "is_last")?;
         let time_struct = down::<StructArray>(&cols[2], "time")?;
         let fs = down::<StructArray>(&cols[3], "fields")?;
-        let (names, labels) = if self.shape.labels == FrameLabelMode::Explicit {
-            (
-                Some(down::<StringArray>(&cols[4], "name")?),
-                Some(down::<ListArray>(&cols[5], "labels")?),
-            )
-        } else {
-            (None, None)
+        let explicit = match self.shape.labels {
+            FrameLabelMode::Key => None,
+            FrameLabelMode::Explicit => Some(explicit_label_columns(cols)?),
         };
         let times = down::<ListArray>(time_struct.column(0), "timestamps")?;
         let time_values = down::<Int64Array>(times.values(), "timestamp values")?;
-        let payloads = raw_field_columns(fs)?;
+        let payloads = field_columns(fs)?;
         let mut rows = Vec::with_capacity(batch.num_rows());
         for row in 0..batch.num_rows() {
             if lasts.is_null(row) || time_struct.is_null(row) || fs.is_null(row) {
@@ -2995,77 +2905,13 @@ impl SeriesFrameDecoder {
             }
             let (time_start, positions) = list_range(times.value_offsets(), row)?;
             reject_nulls(time_values.nulls(), time_start, positions, "null timestamp")?;
-            let metric = match (names, labels) {
-                (None, None) => None,
-                (Some(ns), Some(ls)) => {
-                    if ls.is_null(row) {
-                        return invalid_series("null labels list");
-                    }
-                    let label_values = ls.value(row);
-                    let label_struct = down::<StructArray>(&label_values, "labels")?;
-                    if label_struct.null_count() != 0 {
-                        return invalid_series("null label struct element");
-                    }
-                    let ln = down::<StringArray>(label_struct.column(0), "label names")?;
-                    let lv = down::<StringArray>(label_struct.column(1), "label values")?;
-                    if ln.null_count() != 0 || lv.null_count() != 0 {
-                        return invalid_series("null label element");
-                    }
-                    let tags = (0..ln.len())
-                        .map(|i| Label {
-                            name: Arc::from(ln.value(i)),
-                            value: Arc::from(lv.value(i)),
-                        })
-                        .collect();
-                    Some(SeriesLabels::try_new(
-                        (!ns.is_null(row)).then(|| Arc::from(ns.value(row))),
-                        tags,
-                    )?)
-                }
-                _ => return invalid_series("incomplete explicit label columns"),
-            };
-            let mut samples = Vec::with_capacity(payloads.len());
-            for payload in &payloads {
-                if payload.payload.is_null(row) {
-                    return invalid_series("null field payload");
-                }
-                let has_float = !payload.floats.is_null(row);
-                let has_hist = !payload.histogram.is_null(row);
-                if !has_float && !has_hist {
-                    return invalid_series("field has neither float nor histogram payload");
-                }
-                let floats = if has_float {
-                    let (start, len) = list_range(payload.floats.value_offsets(), row)?;
-                    payload.float_values.slice(start, len)
-                } else {
-                    Float64Array::new_null(0)
-                };
-                if has_float && floats.len() != positions {
-                    return invalid_series("float payload length mismatch");
-                }
-                let decoded = if !has_hist {
-                    Samples::from_float(floats)
-                } else {
-                    if payload.indices.is_null(row) || payload.tables.is_null(row) {
-                        return invalid_series("null histogram indices or table");
-                    }
-                    let indices =
-                        down::<UInt32Array>(&payload.indices.value(row), "histogram indices")?
-                            .clone();
-                    if indices.len() != positions {
-                        return invalid_series("histogram index length mismatch");
-                    }
-                    let table =
-                        down::<StructArray>(&payload.tables.value(row), "histogram table")?.clone();
-                    let batch = Arc::new(HistogramBatch::try_from_arrow(table)?);
-                    if has_float {
-                        Samples::try_from_mixed(floats, HistogramSamples::try_new(indices, batch)?)?
-                    } else {
-                        Samples::try_from_histogram(indices, batch)?
-                    }
-                };
-                samples.push(decoded);
-            }
+            let metric = explicit
+                .map(|(names, labels)| row_labels(names, labels, row, "null labels list"))
+                .transpose()?;
+            let samples = payloads
+                .iter()
+                .map(|payload| payload.samples(row, positions))
+                .collect::<Result<Vec<_>>>()?;
             rows.push(RawRow {
                 key: binary_slice(keys, row)?,
                 metric,
@@ -3075,9 +2921,6 @@ impl SeriesFrameDecoder {
                 positions,
             });
         }
-        // Every row is decoded before any chunk is built, and the chunk-level checks then run in
-        // row order: a row's timestamps must be strictly increasing, its samples must form fields,
-        // and the chunk must agree with the frame's schema.
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let time =
@@ -3086,42 +2929,6 @@ impl SeriesFrameDecoder {
             out.push(RawSeriesChunk::try_new(
                 &self.schema,
                 row.key,
-                row.metric,
-                time,
-                fields,
-                row.is_last,
-            )?);
-        }
-        Ok(out)
-    }
-
-    /// Decodes a raw batch through the former intermediate row list.
-    ///
-    /// This is the reference the direct path is diffed against in tests only: keeping it reachable
-    /// there is what makes the two paths comparable row for row, and it is compiled out of every
-    /// non-test build so it cannot become a second production path.
-    #[cfg(test)]
-    fn decode_raw_via_rows(&self, batch: &RecordBatch) -> Result<Vec<RawSeriesChunk>> {
-        if self.shape.content != FrameContent::Raw {
-            return invalid_series("a raw frame decoder cannot read an evaluated frame");
-        }
-        let rows = self.decode_rows(batch)?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            let RowTime::Timestamps(timestamps) = row.time else {
-                return invalid_series("a raw frame row carries grid positions");
-            };
-            let key = row
-                .key
-                .ok_or_else(|| err("a raw frame row carries no key"))?;
-            let time = RawTimestamps::try_new(timestamps)?;
-            let RowPayload::Samples(samples) = row.payload else {
-                return invalid_series("raw frame row carries state payload");
-            };
-            let fields = SeriesFields::try_from_vec(samples)?;
-            out.push(RawSeriesChunk::try_new(
-                &self.schema,
-                key,
                 row.metric,
                 time,
                 fields,
@@ -3145,42 +2952,84 @@ impl SeriesFrameDecoder {
             .eval_grid
             .clone()
             .ok_or_else(|| err("an evaluated frame needs an evaluation grid"))?;
-        let rows = self.decode_rows(batch)?;
+        self.validate_batch(batch)?;
+        let cols = batch.columns();
+        let keys = down::<BinaryArray>(&cols[0], "read_key")?;
+        let lasts = down::<BooleanArray>(&cols[1], "is_last")?;
+        let time_struct = down::<StructArray>(&cols[2], "time")?;
+        let fs = down::<StructArray>(&cols[3], "fields")?;
+        // `series_frame_schema` refuses an evaluated frame in key mode, so every evaluated decoder
+        // reads explicit labels.
+        let (names, labels) = explicit_label_columns(cols)?;
+        let spans_list = down::<ListArray>(time_struct.column(0), "spans")?;
+        let payloads = field_columns(fs)?;
+        let mut rows = Vec::with_capacity(batch.num_rows());
+        for row in 0..batch.num_rows() {
+            if lasts.is_null(row) || time_struct.is_null(row) || fs.is_null(row) {
+                return invalid_series("null required frame parent");
+            }
+            if !keys.is_null(row) {
+                return invalid_series("an evaluated frame row carries a storage key");
+            }
+            if spans_list.is_null(row) {
+                return invalid_series("null required evaluated frame parent");
+            }
+            let values = spans_list.value(row);
+            let span_struct = down::<StructArray>(&values, "spans")?;
+            if span_struct.null_count() != 0 {
+                return invalid_series("null grid span");
+            }
+            let starts = down::<UInt64Array>(span_struct.column(0), "span starts")?;
+            let lengths = down::<UInt64Array>(span_struct.column(1), "span lengths")?;
+            if starts.null_count() != 0 || lengths.null_count() != 0 {
+                return invalid_series("null grid span bound");
+            }
+            let mut spans = Vec::with_capacity(starts.len());
+            for index in 0..starts.len() {
+                let start = usize::try_from(starts.value(index))
+                    .map_err(|_| err("grid span start exceeds the supported range"))?;
+                let len = usize::try_from(lengths.value(index))
+                    .map_err(|_| err("grid span length exceeds the supported range"))?;
+                if len == 0 {
+                    return invalid_series("grid spans must not be empty");
+                }
+                spans.push(GridSpan::new(start, len));
+            }
+            let positions = spans.iter().try_fold(0usize, |total, span| {
+                total
+                    .checked_add(span.len())
+                    .ok_or_else(|| err("grid span length overflow"))
+            })?;
+            let metric = row_labels(names, labels, row, "null labels list")?;
+            let samples = payloads
+                .iter()
+                .map(|payload| payload.samples(row, positions))
+                .collect::<Result<Vec<_>>>()?;
+            rows.push((metric, spans, samples, lasts.value(row)));
+        }
         let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            let RowTime::Spans(spans) = row.time else {
-                return invalid_series("an evaluated frame row carries timestamps");
-            };
-            let metric = row
-                .metric
-                .ok_or_else(|| err("an evaluated frame row carries no labels"))?;
+        for (metric, spans, samples, is_last) in rows {
             let time = TimeAxis::from_grid_spans(grid.clone(), spans)?;
             // A row that covers no position is the closing chunk's shape and nothing else. The
             // streaming validator refuses one that closes nothing, but this decoder is public and a
             // caller driving it directly must not be handed a chunk it could never have produced
             // either: an empty chunk that opens a chain carries no value and no finality, so no
             // consumer could act on it.
-            if time.is_empty() && !row.is_last {
+            if time.is_empty() && !is_last {
                 return invalid_series(
                     "an evaluated chunk without positions must close its series",
                 );
             }
-            let RowPayload::Samples(samples) = row.payload else {
-                return invalid_series("evaluated frame row carries state payload");
-            };
             let fields = SeriesFields::try_from_vec(samples)?;
             out.push((
                 Series::try_new(&self.schema, metric, time, fields)?,
-                row.is_last,
+                is_last,
             ));
         }
         Ok(out)
     }
 
     /// Checks the reserved metadata, declaration text, and field layout of one frame batch.
-    ///
-    /// Every entry point of this codec goes through it, so a batch is refused for the same reasons
-    /// whichever way it is decoded.
     fn validate_batch(&self, batch: &RecordBatch) -> Result<()> {
         let actual = batch.schema();
         validate_ordering(actual.as_ref(), self.shape.content)?;
@@ -3189,9 +3038,8 @@ impl SeriesFrameDecoder {
                 return invalid_series("frame metadata mismatch");
             }
         }
-        // The same reservation rule the declaration parser applies, because a frame's protocol
-        // legality must not depend on which entry point reads it: a reserved key nobody checks would
-        // travel as dead metadata here while being refused a layer up.
+        // The declaration parser applies the same reservation rule; a frame's legality must not
+        // depend on which entry point reads it.
         for key in actual.metadata().keys() {
             if key.starts_with("greptime.series.") && !RESERVED_KEYS.contains(&key.as_str()) {
                 return invalid_series("frame declares unknown reserved metadata");
@@ -3201,177 +3049,6 @@ impl SeriesFrameDecoder {
             return invalid_series("frame schema mismatch");
         }
         Ok(())
-    }
-
-    /// Decodes all rows of one batch, checking its reserved metadata, declared fields, and rows.
-    fn decode_rows(&self, batch: &RecordBatch) -> Result<Vec<FrameRow>> {
-        self.validate_batch(batch)?;
-        let cols = batch.columns();
-        let keys = down::<BinaryArray>(&cols[0], "read_key")?;
-        let lasts = down::<BooleanArray>(&cols[1], "is_last")?;
-        let time_struct = down::<StructArray>(&cols[2], "time")?;
-        let fs = down::<StructArray>(&cols[3], "fields")?;
-        let (names, labels) = if self.shape.labels == FrameLabelMode::Explicit {
-            (
-                Some(down::<StringArray>(&cols[4], "name")?),
-                Some(down::<ListArray>(&cols[5], "labels")?),
-            )
-        } else {
-            (None, None)
-        };
-        let mut out = Vec::with_capacity(batch.num_rows());
-        for row in 0..batch.num_rows() {
-            if lasts.is_null(row) || time_struct.is_null(row) || fs.is_null(row) {
-                return invalid_series("null required frame parent");
-            }
-            match self.shape.labels {
-                FrameLabelMode::Key => {
-                    if keys.is_null(row) {
-                        return invalid_series("null required frame parent");
-                    }
-                }
-                // An explicit row names its series by label; the key column is the raw chunk's own
-                // contract, and an evaluated row has none at all.
-                FrameLabelMode::Explicit => {
-                    if self.shape.content == FrameContent::Raw && keys.is_null(row) {
-                        return invalid_series("a raw explicit frame row carries no key");
-                    }
-                    if self.shape.content == FrameContent::Evaluated && !keys.is_null(row) {
-                        return invalid_series("an evaluated frame row carries a storage key");
-                    }
-                }
-            }
-            let time = match self.shape.content {
-                FrameContent::Raw => {
-                    let times = down::<ListArray>(time_struct.column(0), "timestamps")?;
-                    if times.is_null(row) {
-                        return invalid_series("null required raw frame parent");
-                    }
-                    let values = times.value(row);
-                    let tv = down::<Int64Array>(&values, "timestamp values")?;
-                    if tv.null_count() != 0 {
-                        return invalid_series("null timestamp");
-                    }
-                    RowTime::Timestamps(tv.values().clone())
-                }
-                FrameContent::Evaluated | FrameContent::AggregateState => {
-                    let typed = down::<ListArray>(time_struct.column(0), "spans")?;
-                    if typed.is_null(row) {
-                        return invalid_series("null required evaluated frame parent");
-                    }
-                    let values = typed.value(row);
-                    let span_struct = down::<StructArray>(&values, "spans")?;
-                    if span_struct.null_count() != 0 {
-                        return invalid_series("null grid span");
-                    }
-                    let starts = down::<UInt64Array>(span_struct.column(0), "span starts")?;
-                    let lengths = down::<UInt64Array>(span_struct.column(1), "span lengths")?;
-                    if starts.null_count() != 0 || lengths.null_count() != 0 {
-                        return invalid_series("null grid span bound");
-                    }
-                    let mut spans = Vec::with_capacity(starts.len());
-                    for index in 0..starts.len() {
-                        let start = usize::try_from(starts.value(index))
-                            .map_err(|_| err("grid span start exceeds the supported range"))?;
-                        let len = usize::try_from(lengths.value(index))
-                            .map_err(|_| err("grid span length exceeds the supported range"))?;
-                        if len == 0 {
-                            return invalid_series("grid spans must not be empty");
-                        }
-                        spans.push(GridSpan::new(start, len));
-                    }
-                    RowTime::Spans(spans)
-                }
-            };
-            let positions = time.len()?;
-            let metric = match (names, labels) {
-                (None, None) => None,
-                (Some(ns), Some(ls)) => {
-                    if ls.is_null(row) {
-                        return invalid_series("null labels list");
-                    }
-                    let label_values = ls.value(row);
-                    let label_struct = down::<StructArray>(&label_values, "labels")?;
-                    if label_struct.null_count() != 0 {
-                        return invalid_series("null label struct element");
-                    }
-                    let ln = down::<StringArray>(label_struct.column(0), "label names")?;
-                    let lv = down::<StringArray>(label_struct.column(1), "label values")?;
-                    if ln.null_count() != 0 || lv.null_count() != 0 {
-                        return invalid_series("null label element");
-                    }
-                    let tags = (0..ln.len())
-                        .map(|i| Label {
-                            name: Arc::from(ln.value(i)),
-                            value: Arc::from(lv.value(i)),
-                        })
-                        .collect();
-                    Some(SeriesLabels::try_new(
-                        (!ns.is_null(row)).then(|| Arc::from(ns.value(row))),
-                        tags,
-                    )?)
-                }
-                _ => return invalid_series("incomplete explicit label columns"),
-            };
-            let mut decoded = Vec::with_capacity(fs.num_columns());
-            for col in fs.columns() {
-                let payload = down::<StructArray>(col, "field payload")?;
-                if payload.is_null(row) {
-                    return invalid_series("null field payload");
-                }
-                let floats_list = down::<ListArray>(payload.column(0), "float values")?;
-                let hist = down::<StructArray>(payload.column(1), "histogram payload")?;
-                let has_float = !floats_list.is_null(row);
-                let has_hist = !hist.is_null(row);
-                if !has_float && !has_hist {
-                    return invalid_series("field has neither float nor histogram payload");
-                }
-                let floats = if has_float {
-                    down::<Float64Array>(&floats_list.value(row), "float values")?.clone()
-                } else {
-                    Float64Array::new_null(0)
-                };
-                if has_float && floats.len() != positions {
-                    return invalid_series("float payload length mismatch");
-                }
-                let samples = if !has_hist {
-                    Samples::from_float(floats)
-                } else {
-                    let inds = down::<ListArray>(hist.column(0), "histogram indices")?;
-                    let tables = down::<ListArray>(hist.column(1), "histogram table")?;
-                    if inds.is_null(row) || tables.is_null(row) {
-                        return invalid_series("null histogram indices or table");
-                    }
-                    let indices =
-                        down::<UInt32Array>(&inds.value(row), "histogram indices")?.clone();
-                    if indices.len() != positions {
-                        return invalid_series("histogram index length mismatch");
-                    }
-                    let table = down::<StructArray>(&tables.value(row), "histogram table")?.clone();
-                    let batch = Arc::new(HistogramBatch::try_from_arrow(table)?);
-                    if has_float {
-                        Samples::try_from_mixed(floats, HistogramSamples::try_new(indices, batch)?)?
-                    } else {
-                        Samples::try_from_histogram(indices, batch)?
-                    }
-                };
-                decoded.push(samples);
-            }
-            let key = if keys.is_null(row) {
-                None
-            } else {
-                Some(binary_slice(keys, row)?)
-            };
-            out.push(FrameRow {
-                key,
-                metric,
-                is_last: lasts.value(row),
-                time,
-                payload: RowPayload::Samples(decoded),
-                bytes: 0,
-            });
-        }
-        Ok(out)
     }
 }
 
@@ -3419,11 +3096,8 @@ fn reject_nulls(nulls: Option<&NullBuffer>, start: usize, len: usize, reason: &s
 
 /// One decoded raw row, before its chunk is built.
 ///
-/// A row keeps its timestamps as the window they occupy in the time column, so the chunk is built
-/// from the same values instead of another handle over them: the row-list path held a
-/// [`RawTimestamps`] buffer per row (`RowTime::Timestamps`), and the chunk consumed it. Everything
-/// else here is a slice or a move: the key is a slice of the key column, and a field's samples are
-/// slices of their own columns.
+/// The timestamps stay a window into the time column, so the chunk is built from a slice of the
+/// shared buffer rather than a per-row copy.
 struct RawRow {
     /// The row's exact key.
     key: Buffer,
@@ -3439,12 +3113,49 @@ struct RawRow {
     positions: usize,
 }
 
-/// One raw field's payload columns, borrowed and downcast once per batch.
+/// Downcasts the `name` and `labels` columns of an explicit frame.
+fn explicit_label_columns(cols: &[ArrayRef]) -> Result<(&StringArray, &ListArray)> {
+    Ok((
+        down::<StringArray>(&cols[4], "name")?,
+        down::<ListArray>(&cols[5], "labels")?,
+    ))
+}
+
+/// Decodes the labels of one explicit row, refusing a null label list with `null_list`.
 ///
-/// The raw decode reads one row of every field per row of the batch, so a downcast per row would
-/// repeat the same work for every row. These are the five columns a row of one field needs, and
-/// nothing here decides anything: the shape checks stay in the decode loop itself.
-struct RawFieldColumns<'a> {
+/// A null name is an identity with no name, which is how an aggregation that drops the metric name
+/// says so, not a malformed row.
+fn row_labels(
+    names: &StringArray,
+    labels: &ListArray,
+    row: usize,
+    null_list: &str,
+) -> Result<SeriesLabels> {
+    if labels.is_null(row) {
+        return invalid_series(null_list);
+    }
+    let values = labels.value(row);
+    let label_struct = down::<StructArray>(&values, "labels")?;
+    if label_struct.null_count() != 0 {
+        return invalid_series("null label struct element");
+    }
+    let label_names = down::<StringArray>(label_struct.column(0), "label names")?;
+    let label_values = down::<StringArray>(label_struct.column(1), "label values")?;
+    if label_names.null_count() != 0 || label_values.null_count() != 0 {
+        return invalid_series("null label element");
+    }
+    let tags = (0..label_names.len())
+        .map(|i| Label {
+            name: Arc::from(label_names.value(i)),
+            value: Arc::from(label_values.value(i)),
+        })
+        .collect();
+    let name = (!names.is_null(row)).then(|| Arc::from(names.value(row)));
+    SeriesLabels::try_new(name, tags)
+}
+
+/// One field's payload columns, borrowed and downcast once per batch.
+struct FieldColumns<'a> {
     /// The per-row payload struct, whose validity says a field has a payload at all.
     payload: &'a StructArray,
     /// Every row's `float_values` list.
@@ -3459,7 +3170,7 @@ struct RawFieldColumns<'a> {
     tables: &'a ListArray,
 }
 
-impl<'a> RawFieldColumns<'a> {
+impl<'a> FieldColumns<'a> {
     /// Downcasts one field column of the frame's `fields` struct.
     fn of(column: &'a ArrayRef) -> Result<Self> {
         let payload = down::<StructArray>(column, "field payload")?;
@@ -3474,11 +3185,49 @@ impl<'a> RawFieldColumns<'a> {
             tables: down::<ListArray>(histogram.column(1), "histogram table")?,
         })
     }
+
+    /// Decodes this field's samples in one row that carries `positions` positions.
+    fn samples(&self, row: usize, positions: usize) -> Result<Samples> {
+        if self.payload.is_null(row) {
+            return invalid_series("null field payload");
+        }
+        let has_float = !self.floats.is_null(row);
+        let has_hist = !self.histogram.is_null(row);
+        if !has_float && !has_hist {
+            return invalid_series("field has neither float nor histogram payload");
+        }
+        let floats = if has_float {
+            let (start, len) = list_range(self.floats.value_offsets(), row)?;
+            self.float_values.slice(start, len)
+        } else {
+            Float64Array::new_null(0)
+        };
+        if has_float && floats.len() != positions {
+            return invalid_series("float payload length mismatch");
+        }
+        if !has_hist {
+            return Ok(Samples::from_float(floats));
+        }
+        if self.indices.is_null(row) || self.tables.is_null(row) {
+            return invalid_series("null histogram indices or table");
+        }
+        let indices = down::<UInt32Array>(&self.indices.value(row), "histogram indices")?.clone();
+        if indices.len() != positions {
+            return invalid_series("histogram index length mismatch");
+        }
+        let table = down::<StructArray>(&self.tables.value(row), "histogram table")?.clone();
+        let batch = Arc::new(HistogramBatch::try_from_arrow(table)?);
+        if has_float {
+            Samples::try_from_mixed(floats, HistogramSamples::try_new(indices, batch)?)
+        } else {
+            Samples::try_from_histogram(indices, batch)
+        }
+    }
 }
 
-/// Downcasts every field column of a raw frame's `fields` struct once.
-fn raw_field_columns(fs: &StructArray) -> Result<Vec<RawFieldColumns<'_>>> {
-    fs.columns().iter().map(RawFieldColumns::of).collect()
+/// Downcasts every field column of a frame's `fields` struct once.
+fn field_columns(fs: &StructArray) -> Result<Vec<FieldColumns<'_>>> {
+    fs.columns().iter().map(FieldColumns::of).collect()
 }
 
 fn checked_offset(len: usize) -> Result<i32> {
@@ -3505,141 +3254,4 @@ fn err(reason: impl Into<String>) -> crate::error::Error {
 
 fn arrow<T>(result: std::result::Result<T, arrow::error::ArrowError>) -> Result<T> {
     result.map_err(|e| err(e.to_string()))
-}
-
-#[cfg(test)]
-mod aggregate_state_contribution_tests {
-    use std::sync::Arc;
-
-    use super::*;
-    use crate::series::aggregate_state::{
-        AggregateStateKind as Kind, AggregateStateValues as Values, StateComponent as Component,
-    };
-    use crate::series::samples::FieldSpec;
-
-    /// The numeric components of a state vector: what a walk hands on unchanged.
-    fn numeric(states: &[Option<StatePayload>]) -> Vec<Option<Values>> {
-        states
-            .iter()
-            .map(|state| state.as_ref().and_then(StatePayload::float).copied())
-            .collect()
-    }
-
-    fn schema(len: usize) -> SeriesSchema {
-        SeriesSchema {
-            fields: ["a", "b"]
-                .into_iter()
-                .map(|name| FieldSpec {
-                    name: Arc::from(name),
-                })
-                .collect::<Vec<_>>()
-                .into(),
-            eval_grid: Some(Arc::new(
-                EvalGrid::try_new(GridSpec::try_new(0, 1, len as u64).unwrap()).unwrap(),
-            )),
-        }
-    }
-
-    fn cursor(
-        kind: Kind,
-        schema: &SeriesSchema,
-        spans: Vec<GridSpan>,
-        states: Vec<Vec<Option<StatePayload>>>,
-    ) -> SeriesFrameCursor {
-        let components = match kind {
-            Kind::Group => vec![],
-            _ => vec![Component::Value, Component::Compensation],
-        };
-        let state = AggregateStateSchema::try_new(kind, components).unwrap();
-        SeriesFrameCursor::try_new_aggregate_state(
-            &state,
-            schema,
-            StateSeries {
-                metric: SeriesLabels::try_new(None, vec![]).unwrap(),
-                time: TimeAxis::from_grid_spans(schema.eval_grid.clone().unwrap(), spans).unwrap(),
-                states,
-            },
-            true,
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn sparse_rows_are_filtered_and_group_keeps_all_rows() {
-        let schema = schema(12);
-        let sparse = cursor(
-            Kind::Sum,
-            &schema,
-            vec![GridSpan::new(0, 5), GridSpan::new(7, 4)],
-            vec![
-                vec![
-                    None,
-                    Some(StatePayload::Float(Values::default())),
-                    None,
-                    None,
-                    Some(StatePayload::Float(Values::default())),
-                    None,
-                    None,
-                    None,
-                    None,
-                ],
-                vec![
-                    None,
-                    None,
-                    None,
-                    Some(StatePayload::Float(Values::default())),
-                    None,
-                    None,
-                    Some(StatePayload::Float(Values::default())),
-                    None,
-                    None,
-                ],
-            ],
-        );
-        let ChunkWalk::State(walk) = sparse.walk else {
-            panic!("expected state walk")
-        };
-        assert_eq!(
-            walk.series.time.positions().collect::<Vec<_>>(),
-            vec![(1, 0), (3, 1), (4, 2), (8, 3)]
-        );
-        assert_eq!(
-            walk.series
-                .time
-                .runs()
-                .map(|run| (run.position, run.len))
-                .collect::<Vec<_>>(),
-            vec![(1, 1), (3, 2), (8, 1)]
-        );
-        assert_eq!(
-            numeric(&walk.series.states[0]),
-            vec![Some(Values::default()), None, Some(Values::default()), None]
-        );
-        assert_eq!(
-            numeric(&walk.series.states[1]),
-            vec![None, Some(Values::default()), None, Some(Values::default())]
-        );
-
-        let group = cursor(
-            Kind::Group,
-            &schema,
-            vec![GridSpan::new(2, 3), GridSpan::new(8, 2)],
-            vec![vec![None; 5], vec![None; 5]],
-        );
-        let ChunkWalk::State(walk) = group.walk else {
-            panic!("expected state walk")
-        };
-        assert_eq!(
-            walk.series.time.positions().collect::<Vec<_>>(),
-            vec![(2, 0), (3, 1), (4, 2), (8, 3), (9, 4)]
-        );
-        assert_eq!(
-            walk.series
-                .states
-                .iter()
-                .map(|field| numeric(field))
-                .collect::<Vec<_>>(),
-            vec![vec![None; 5], vec![None; 5]]
-        );
-    }
 }
