@@ -547,7 +547,8 @@ where
         // `keys` is the run of misses the caller found, so it is never empty.
         _ => return Ok(None),
     };
-    let parts = split_window(window.rows, &chunks)?;
+    let fill = validate_fill(window.rows, &chunks)?;
+    let parts = split_window(fill, &chunks)?;
     // A chunk's payload is taken before its rows join the merge, which consumes them; it
     // is stored only once the whole run joined it, so a schema that changed under the plan
     // stores nothing.
@@ -567,47 +568,251 @@ where
     Ok(Some(annotations))
 }
 
+/// What one scan of a batch proved about the points it holds.
+#[derive(Debug, Clone, Copy)]
+struct BatchBounds {
+    /// The index of the column the batch is timestamped by.
+    column: usize,
+    /// The earliest point of the batch.
+    min_ms: i64,
+    /// The latest point of the batch.
+    max_ms: i64,
+    /// Whether the points are non-decreasing in row order.
+    ascending: bool,
+}
+
+/// How far one scan of a batch says the batch can be split without reading it again.
+#[derive(Debug, Clone, Copy)]
+enum BatchProof {
+    /// The batch holds no rows.
+    Empty,
+    /// Every point of the batch was read, and all of them are inside the chunks.
+    Proven(BatchBounds),
+    /// The batch must be split row by row: a point of it is outside the chunks, or the
+    /// chunks are not adjacent, or the batch was never scanned.
+    Fallback,
+}
+
+/// A window's rows, with what one scan of each of their batches proved.
+struct ValidatedFill {
+    rows: RecordBatches,
+    proof: Vec<BatchProof>,
+}
+
+/// The share of one batch in one chunk of the window.
+enum Piece {
+    /// A batch whose every point belongs to this chunk, held as it is.
+    Whole(RecordBatch),
+    /// Rows cut out of a batch that spans more than this chunk.
+    Sliced(Vec<RecordBatch>),
+}
+
+/// The pieces of one chunk, in the order the window produced them.
+#[derive(Default)]
+struct Part {
+    pieces: Vec<Piece>,
+}
+
+/// Reads every batch of `rows` once and records what that read proved about where its
+/// points belong.
+///
+/// The proof is what keeps [`split_window`] from looking up a chunk for every point: a
+/// batch whose points all lie in one chunk is served as the batch it is, and only a batch
+/// that crosses a boundary costs a handful of binary searches. A batch holding a point
+/// outside the chunks, or a run of chunks that is not adjacent, is marked
+/// [`BatchProof::Fallback`] and split row by row, which is what reports the error a point
+/// outside the run is.
+fn validate_fill(rows: RecordBatches, chunks: &[TimeChunk]) -> server_error::Result<ValidatedFill> {
+    // `fill_misses` fills a run of adjacent chunks. A run that is not adjacent may hold
+    // points between its chunks that no chunk covers, so only a row-by-row walk can tell
+    // which of its rows are inside.
+    let adjacent = !chunks.is_empty()
+        && chunks
+            .windows(2)
+            .all(|pair| pair[0].end_ms() == pair[1].start_ms());
+    let (start_ms, end_ms) = match (chunks.first(), chunks.last()) {
+        (Some(first), Some(last)) => (first.start_ms(), last.end_ms()),
+        _ => (0, 0),
+    };
+    let mut proof = Vec::new();
+    for batch in rows.iter() {
+        if batch.num_rows() == 0 {
+            proof.push(BatchProof::Empty);
+            continue;
+        }
+        if !adjacent {
+            proof.push(BatchProof::Fallback);
+            continue;
+        }
+        let column = timestamp_column(batch)?;
+        let mut min_ms = i64::MAX;
+        let mut max_ms = i64::MIN;
+        let mut previous = None;
+        let mut ascending = true;
+        let mut inside = true;
+        for row in 0..batch.num_rows() {
+            let ms = timestamp_ms(batch, column, row)?;
+            if ms < start_ms || ms >= end_ms {
+                inside = false;
+                break;
+            }
+            min_ms = min_ms.min(ms);
+            max_ms = max_ms.max(ms);
+            if let Some(previous) = previous {
+                ascending &= previous <= ms;
+            }
+            previous = Some(ms);
+        }
+        proof.push(if inside {
+            BatchProof::Proven(BatchBounds {
+                column,
+                min_ms,
+                max_ms,
+                ascending,
+            })
+        } else {
+            BatchProof::Fallback
+        });
+    }
+    Ok(ValidatedFill { rows, proof })
+}
+
 /// The rows of one executed window, split into the rows of each chunk of `chunks`.
 ///
 /// The chunks are consecutive, so a row's timestamp alone says which of them it belongs
 /// to and a window cannot produce a point outside them. The window's row order is
 /// preserved within every chunk, so merging the chunks in order keeps the whole result's
 /// order. A chunk the window produced no row for comes back empty.
+///
+/// A batch the proof puts inside one chunk becomes that chunk's row rather than a copy of
+/// it; a batch that crosses a boundary while ascending is cut at the boundaries it
+/// crosses; any other batch is split row by row.
 fn split_window(
-    rows: RecordBatches,
+    fill: ValidatedFill,
     chunks: &[TimeChunk],
 ) -> server_error::Result<Vec<RecordBatches>> {
+    let ValidatedFill { rows, proof } = fill;
     let schema = rows.schema();
-    let mut parts = chunks.iter().map(|_| Vec::new()).collect::<Vec<_>>();
-    for batch in rows.take() {
-        if batch.num_rows() == 0 {
-            continue;
+    let mut parts = chunks.iter().map(|_| Part::default()).collect::<Vec<_>>();
+    for (batch, proof) in rows.take().into_iter().zip(proof) {
+        match proof {
+            BatchProof::Empty => {}
+            BatchProof::Proven(bounds) => split_batch_at_bounds(batch, bounds, chunks, &mut parts)?,
+            BatchProof::Fallback => split_batch_per_row(&batch, chunks, &mut parts)?,
         }
-        let column = timestamp_column(&batch)?;
-        let mut first = 0;
-        let mut current = chunk_of(chunks, timestamp_ms(&batch, column, 0)?)?;
-        for row in 1..batch.num_rows() {
-            let index = chunk_of(chunks, timestamp_ms(&batch, column, row)?)?;
-            if index != current {
-                parts[current].push(slice_batch(&batch, first, row - first)?);
-                first = row;
-                current = index;
-            }
-        }
-        parts[current].push(slice_batch(&batch, first, batch.num_rows() - first)?);
     }
     parts
         .into_iter()
-        .map(|batches| {
-            let batches = match own_batch(&schema, batches)? {
-                Some(batch) => vec![batch],
-                None => Vec::new(),
-            };
-            RecordBatches::try_new(schema.clone(), batches)
-                .map_err(BoxedError::new)
-                .context(ExecuteQuerySnafu)
-        })
+        .map(|part| own_part(&schema, part))
         .collect()
+}
+
+/// Gives every chunk of `chunks` the rows of `batch` that fall in it, as the bounds
+/// [`validate_fill`] proved say.
+fn split_batch_at_bounds(
+    batch: RecordBatch,
+    bounds: BatchBounds,
+    chunks: &[TimeChunk],
+    parts: &mut [Part],
+) -> server_error::Result<()> {
+    let first = chunk_of(chunks, bounds.min_ms)?;
+    let last = chunk_of(chunks, bounds.max_ms)?;
+    if first == last {
+        // Every point of the batch is in one chunk, so that chunk holds the batch instead
+        // of a copy of its rows, in the order the window produced them.
+        parts[first].pieces.push(Piece::Whole(batch));
+        return Ok(());
+    }
+    if !bounds.ascending {
+        // The points cross a boundary and go back in time, so only a row-by-row walk can
+        // say which chunk each of them belongs to.
+        return split_batch_per_row(&batch, chunks, parts);
+    }
+    for index in first..=last {
+        let left = lower_bound_ms(
+            &batch,
+            bounds.column,
+            bounds.min_ms.max(chunks[index].start_ms()),
+        )?;
+        let right = lower_bound_ms(&batch, bounds.column, chunks[index].end_ms())?;
+        if left < right {
+            parts[index].pieces.push(Piece::Sliced(vec![slice_batch(
+                &batch,
+                left,
+                right - left,
+            )?]));
+        }
+    }
+    Ok(())
+}
+
+/// The index of the first row of the ascending `batch` whose point is at or after
+/// `target`.
+///
+/// A row exactly on a boundary belongs to the chunk that starts there, which is what
+/// [`chunk_of`] says of it as well.
+fn lower_bound_ms(batch: &RecordBatch, column: usize, target: i64) -> server_error::Result<usize> {
+    let (mut low, mut high) = (0, batch.num_rows());
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if timestamp_ms(batch, column, middle)? < target {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    Ok(low)
+}
+
+/// Gives every chunk of `chunks` the rows of `batch` that fall in it, one row at a time.
+///
+/// This is the path of a batch the proof cannot vouch for. It keeps the window's row
+/// order, and a point no chunk covers is the error [`chunk_of`] answers.
+fn split_batch_per_row(
+    batch: &RecordBatch,
+    chunks: &[TimeChunk],
+    parts: &mut [Part],
+) -> server_error::Result<()> {
+    let column = timestamp_column(batch)?;
+    let mut first = 0;
+    let mut current = chunk_of(chunks, timestamp_ms(batch, column, 0)?)?;
+    for row in 1..batch.num_rows() {
+        let index = chunk_of(chunks, timestamp_ms(batch, column, row)?)?;
+        if index != current {
+            parts[current].pieces.push(Piece::Sliced(vec![slice_batch(
+                batch,
+                first,
+                row - first,
+            )?]));
+            first = row;
+            current = index;
+        }
+    }
+    parts[current].pieces.push(Piece::Sliced(vec![slice_batch(
+        batch,
+        first,
+        batch.num_rows() - first,
+    )?]));
+    Ok(())
+}
+
+/// One chunk's pieces as the batches its payload holds, in the order the window produced
+/// them.
+fn own_part(schema: &SchemaRef, part: Part) -> server_error::Result<RecordBatches> {
+    let mut batches = Vec::with_capacity(part.pieces.len());
+    for piece in part.pieces {
+        match piece {
+            Piece::Whole(batch) => batches.push(batch),
+            Piece::Sliced(slices) => {
+                if let Some(batch) = own_batch(schema, slices)? {
+                    batches.push(batch);
+                }
+            }
+        }
+    }
+    RecordBatches::try_new(schema.clone(), batches)
+        .map_err(BoxedError::new)
+        .context(ExecuteQuerySnafu)
 }
 
 /// The rows of one chunk as a batch of its own, or [`None`] when it holds no rows.
@@ -839,7 +1044,9 @@ mod tests {
     use common_recordbatch::RecordBatch;
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::{ColumnSchema, Schema};
-    use datatypes::vectors::{Int64Vector, StringVector, TimestampMillisecondVector, VectorRef};
+    use datatypes::vectors::{
+        Int64Vector, StringVector, TimestampMillisecondVector, TimestampSecondVector, VectorRef,
+    };
     use promql_parser::parser::parse;
 
     use datatypes::arrow::array::Int64Array;
@@ -1022,6 +1229,64 @@ mod tests {
         points
     }
 
+    /// One batch of one row per point of `points`, under the [`rows_at`] schema.
+    fn batch_of(points: &[i64]) -> RecordBatch {
+        let mut batches = rows_at(points).take();
+        assert_eq!(1, batches.len(), "the helper builds one batch");
+        batches.remove(0)
+    }
+
+    /// One batch of one row per point of `points`, timestamped in whole seconds.
+    fn seconds_batch_of(points: &[i64]) -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![
+            ColumnSchema::new(
+                "greptime_timestamp",
+                ConcreteDataType::timestamp_second_datatype(),
+                false,
+            ),
+            ColumnSchema::new("point", ConcreteDataType::int64_datatype(), false),
+        ]));
+        let seconds = points
+            .iter()
+            .map(|ms| ms.div_euclid(1_000))
+            .collect::<Vec<_>>();
+        let columns: Vec<VectorRef> = vec![
+            Arc::new(TimestampSecondVector::from_vec(seconds)),
+            Arc::new(Int64Vector::from_vec(points.to_vec())),
+        ];
+        RecordBatch::new(schema, columns).unwrap()
+    }
+
+    /// `batches` as the rows of one window.
+    fn fill_of(batches: Vec<RecordBatch>) -> RecordBatches {
+        let schema = batches
+            .first()
+            .map(|batch| batch.schema.clone())
+            .expect("a window holds at least one batch");
+        RecordBatches::try_new(schema, batches).expect("the batches share their schema")
+    }
+
+    /// Three adjacent chunks of [`CHUNK_MS`], the first starting at `start_ms`.
+    fn adjacent_chunks(start_ms: i64) -> Vec<TimeChunk> {
+        (0..3)
+            .map(|index| {
+                let start = start_ms + index * CHUNK_MS;
+                TimeChunk::new(start, start + CHUNK_MS)
+            })
+            .collect()
+    }
+
+    /// The address of the buffer the timestamp column of `batch` reads, which tells the
+    /// batch itself from a copy of its rows.
+    fn timestamp_buffer(batch: &RecordBatch) -> *const u8 {
+        batch.column(0).to_data().buffers()[0].as_ptr()
+    }
+
+    /// The points of every chunk of `parts`, in chunk order.
+    fn all_points(parts: &[RecordBatches]) -> Vec<Vec<i64>> {
+        parts.iter().map(points).collect()
+    }
+
     /// An executor that records the windows it was asked to plan and execute.
     #[derive(Default)]
     struct RecordingExecutor {
@@ -1092,6 +1357,54 @@ mod tests {
                 millis(stmt.start),
                 millis(stmt.end)
             );
+        }
+    }
+
+    /// An executor that answers its window with one batch per [`CHUNK_STEPS`] points
+    /// and records the batches it returned.
+    #[derive(Default)]
+    struct PerChunkBatchExecutor {
+        batches: Mutex<Vec<RecordBatch>>,
+    }
+
+    impl PerChunkBatchExecutor {
+        /// The batches the executor returned, in window order.
+        fn batches(&self) -> Vec<RecordBatch> {
+            self.batches.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl WindowExecutor for PerChunkBatchExecutor {
+        async fn execute_window(&self, stmt: EvalStmt) -> server_error::Result<WindowOutput> {
+            let batches = grid_points(&stmt)
+                .chunks(CHUNK_STEPS)
+                .map(batch_of)
+                .collect::<Vec<_>>();
+            self.batches.lock().unwrap().extend(batches.iter().cloned());
+            Ok(WindowOutput {
+                rows: RecordBatches::try_new(batches[0].schema.clone(), batches).unwrap(),
+                annotations: CachedAnnotations::default(),
+            })
+        }
+    }
+
+    /// An executor that answers one point past the last point of its window, as a read
+    /// that ran past the chunks it was asked for does.
+    struct StrayRowExecutor {
+        stray_ms: i64,
+    }
+
+    #[async_trait]
+    impl WindowExecutor for StrayRowExecutor {
+        async fn execute_window(&self, stmt: EvalStmt) -> server_error::Result<WindowOutput> {
+            let mut points = grid_points(&stmt);
+            let last = points.last().copied().unwrap_or_default();
+            points.push(last + self.stray_ms);
+            Ok(WindowOutput {
+                rows: rows_at(&points),
+                annotations: CachedAnnotations::default(),
+            })
         }
     }
 
@@ -1618,6 +1931,288 @@ mod tests {
             rows.schema().arrow_schema(),
             "an empty chunk answers with the schema of the read behind it"
         );
+    }
+
+    #[test]
+    fn a_batch_inside_one_chunk_is_shared_not_copied() {
+        let chunks = adjacent_chunks(HEAD_MS);
+        let batch = batch_of(&[HEAD_MS + 5 * STEP_MS, HEAD_MS + 7 * STEP_MS]);
+        let window_buffer = timestamp_buffer(&batch);
+
+        let parts = split_window(
+            validate_fill(fill_of(vec![batch]), &chunks).unwrap(),
+            &chunks,
+        )
+        .unwrap();
+
+        assert_eq!(
+            vec![
+                vec![HEAD_MS + 5 * STEP_MS, HEAD_MS + 7 * STEP_MS],
+                vec![],
+                vec![],
+            ],
+            all_points(&parts)
+        );
+        let stored = parts[0].iter().collect::<Vec<_>>();
+        assert_eq!(
+            1,
+            stored.len(),
+            "the chunk holds the one batch it was given"
+        );
+        assert_eq!(
+            window_buffer,
+            timestamp_buffer(stored[0]),
+            "a batch that belongs to one chunk is stored by reference, not copied"
+        );
+    }
+
+    #[test]
+    fn a_crossing_sorted_batch_is_split_at_the_boundary() {
+        let chunks = adjacent_chunks(HEAD_MS);
+        let boundary = HEAD_MS + CHUNK_MS;
+        // The batch ascends across the first two chunks, and the boundary instant appears
+        // twice: a point exactly on a boundary belongs to the chunk that starts there.
+        let batch = batch_of(&[boundary - STEP_MS, boundary, boundary, boundary + STEP_MS]);
+
+        let parts = split_window(
+            validate_fill(fill_of(vec![batch]), &chunks).unwrap(),
+            &chunks,
+        )
+        .unwrap();
+
+        assert_eq!(
+            vec![
+                vec![boundary - STEP_MS],
+                vec![boundary, boundary, boundary + STEP_MS],
+                vec![],
+            ],
+            all_points(&parts),
+            "the batch is cut at the boundary it crosses, keeping every row and its order"
+        );
+    }
+
+    #[test]
+    fn an_unsorted_crossing_batch_falls_back_row_by_row() {
+        let chunks = adjacent_chunks(HEAD_MS);
+        let boundary = HEAD_MS + CHUNK_MS;
+        // The points cross the boundary and go back in time, so cutting the batch at the
+        // boundary would have to sort it, which the row path does not do.
+        let batch = batch_of(&[
+            boundary + 2 * STEP_MS,
+            boundary + STEP_MS,
+            HEAD_MS + STEP_MS,
+            HEAD_MS + 2 * STEP_MS,
+        ]);
+
+        let parts = split_window(
+            validate_fill(fill_of(vec![batch]), &chunks).unwrap(),
+            &chunks,
+        )
+        .unwrap();
+
+        assert_eq!(
+            vec![
+                vec![HEAD_MS + STEP_MS, HEAD_MS + 2 * STEP_MS],
+                vec![boundary + 2 * STEP_MS, boundary + STEP_MS],
+                vec![],
+            ],
+            all_points(&parts),
+            "a batch that goes back in time is split row by row, not reordered"
+        );
+    }
+
+    #[test]
+    fn a_non_monotonic_batch_inside_one_chunk_is_kept_whole() {
+        let chunks = adjacent_chunks(HEAD_MS);
+        // The points of one evaluation step come from different series, so their times go
+        // back and forth inside the chunk.
+        let batch = batch_of(&[
+            HEAD_MS + 2 * STEP_MS,
+            HEAD_MS,
+            HEAD_MS + 3 * STEP_MS,
+            HEAD_MS + STEP_MS,
+        ]);
+        let window_buffer = timestamp_buffer(&batch);
+
+        let parts = split_window(
+            validate_fill(fill_of(vec![batch]), &chunks).unwrap(),
+            &chunks,
+        )
+        .unwrap();
+
+        assert_eq!(
+            vec![
+                vec![
+                    HEAD_MS + 2 * STEP_MS,
+                    HEAD_MS,
+                    HEAD_MS + 3 * STEP_MS,
+                    HEAD_MS + STEP_MS,
+                ],
+                vec![],
+                vec![],
+            ],
+            all_points(&parts),
+            "a chunk that holds every point of the batch keeps the order it has"
+        );
+        assert_eq!(
+            window_buffer,
+            timestamp_buffer(parts[0].iter().next().unwrap())
+        );
+    }
+
+    #[test]
+    fn an_empty_batch_is_skipped() {
+        let chunks = adjacent_chunks(HEAD_MS);
+        let first = batch_of(&[HEAD_MS + STEP_MS, HEAD_MS + 2 * STEP_MS]);
+        let empty = batch_of(&[]);
+        let last = batch_of(&[HEAD_MS + 2 * CHUNK_MS + STEP_MS]);
+
+        let parts = split_window(
+            validate_fill(fill_of(vec![first, empty, last]), &chunks).unwrap(),
+            &chunks,
+        )
+        .unwrap();
+
+        assert_eq!(
+            vec![
+                vec![HEAD_MS + STEP_MS, HEAD_MS + 2 * STEP_MS],
+                vec![],
+                vec![HEAD_MS + 2 * CHUNK_MS + STEP_MS],
+            ],
+            all_points(&parts)
+        );
+        assert_eq!(1, parts[0].iter().count(), "an empty batch adds no batch");
+        assert_eq!(1, parts[2].iter().count());
+    }
+
+    #[test]
+    fn a_fill_with_non_contiguous_chunks_uses_the_row_path() {
+        // Two chunks with a hole between them, which is what a fill of two chunks that are
+        // not neighbours would cover.
+        let chunks = vec![
+            TimeChunk::new(HEAD_MS, HEAD_MS + CHUNK_MS),
+            TimeChunk::new(HEAD_MS + 2 * CHUNK_MS, HEAD_MS + 3 * CHUNK_MS),
+        ];
+        // Both points are inside the run and would be bisected if the chunks were
+        // adjacent; a hole can hold points that no chunk covers, so the rows are walked.
+        let batch = batch_of(&[HEAD_MS + STEP_MS, HEAD_MS + 2 * CHUNK_MS + STEP_MS]);
+        let parts = split_window(
+            validate_fill(fill_of(vec![batch]), &chunks).unwrap(),
+            &chunks,
+        )
+        .unwrap();
+        assert_eq!(
+            vec![
+                vec![HEAD_MS + STEP_MS],
+                vec![HEAD_MS + 2 * CHUNK_MS + STEP_MS],
+            ],
+            all_points(&parts)
+        );
+
+        // A point in the hole belongs to no chunk, so the walk reports it.
+        let in_the_hole = batch_of(&[HEAD_MS + CHUNK_MS + STEP_MS]);
+        let fill = validate_fill(fill_of(vec![in_the_hole]), &chunks).unwrap();
+        assert!(split_window(fill, &chunks).is_err());
+    }
+
+    #[test]
+    fn points_before_the_epoch_are_split_like_any_other() {
+        let chunks = adjacent_chunks(-3 * CHUNK_MS);
+        let boundary = -2 * CHUNK_MS;
+        let batch = batch_of(&[boundary - STEP_MS, boundary, boundary + STEP_MS]);
+
+        let parts = split_window(
+            validate_fill(fill_of(vec![batch]), &chunks).unwrap(),
+            &chunks,
+        )
+        .unwrap();
+
+        assert_eq!(
+            vec![
+                vec![boundary - STEP_MS],
+                vec![boundary, boundary + STEP_MS],
+                vec![],
+            ],
+            all_points(&parts)
+        );
+    }
+
+    #[test]
+    fn a_batch_in_seconds_is_split_by_its_milliseconds() {
+        let chunks = adjacent_chunks(HEAD_MS);
+        let boundary = HEAD_MS + CHUNK_MS;
+        let batch = seconds_batch_of(&[boundary - 2 * STEP_MS, boundary, boundary + 2 * STEP_MS]);
+
+        let parts = split_window(
+            validate_fill(fill_of(vec![batch]), &chunks).unwrap(),
+            &chunks,
+        )
+        .unwrap();
+
+        assert_eq!(
+            vec![
+                vec![boundary - 2 * STEP_MS],
+                vec![boundary, boundary + 2 * STEP_MS],
+                vec![],
+            ],
+            all_points(parts.as_slice()),
+            "the chunk a point belongs to is its instant, whatever unit its column is in"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_row_outside_the_run_is_an_error_and_stores_nothing() {
+        let cache = test_cache();
+        // Forty points are two whole chunks, and the read answers one point well past the
+        // second one: no chunk of the run covers it.
+        let stmt = range_stmt("cpu", HEAD_MS, 40, STEP_MS);
+        let executor = StrayRowExecutor {
+            stray_ms: 10 * CHUNK_MS,
+        };
+
+        assert!(run(&executor, &cache, &stmt, "cpu").await.is_err());
+        assert_eq!(0, cache.entry_count(), "a failed fill stores nothing");
+        assert_eq!(0, cache.hit_count());
+    }
+
+    #[tokio::test]
+    async fn a_filled_chunk_holds_the_batch_the_window_returned() {
+        let cache = test_cache();
+        // Forty points are two whole chunks, and the window answers each of them with a
+        // batch of its own, so neither chunk needs a copy of its rows.
+        let stmt = range_stmt("cpu", HEAD_MS, 40, STEP_MS);
+        let executor = PerChunkBatchExecutor::default();
+
+        merged(run(&executor, &cache, &stmt, "cpu").await.unwrap());
+
+        let window_batches = executor.batches();
+        assert_eq!(2, window_batches.len(), "one batch per chunk of the window");
+        let ChunkPlan::Planned(planned) = cache.plan(identity("cpu"), &stmt, SystemTime::now())
+        else {
+            panic!("the statement is planned into chunks");
+        };
+        let stored = planned
+            .chunks()
+            .iter()
+            .map(|key| match cache.lookup(key) {
+                Lookup::Hit { payload, .. } => payload,
+                Lookup::Miss(reason) => panic!("the chunk was filled: {reason:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(2, stored.len());
+        for (index, (stored, window)) in stored.iter().zip(&window_batches).enumerate() {
+            let batches = stored.iter().collect::<Vec<_>>();
+            assert_eq!(
+                1,
+                batches.len(),
+                "chunk {index} holds the batch it was given"
+            );
+            assert_eq!(
+                timestamp_buffer(window),
+                timestamp_buffer(batches[0]),
+                "chunk {index} shares the window's batch instead of copying its rows"
+            );
+        }
     }
 
     #[test]
