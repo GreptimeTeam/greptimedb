@@ -250,9 +250,15 @@ impl RemotePublication {
     ) -> Result<()> {
         let region_id = region.region_id;
         let options = &region.current_version.options;
+        // ALTER may change the schema while the unit runs. Its output still belongs
+        // to the region if the captured partition matches the current partition.
+        let captured = &region.region_metadata;
+        let current = &manifest.metadata;
         ensure!(
-            manifest.metadata.region_id == region_id
-                && manifest.metadata == region.region_metadata
+            current.region_id == region_id
+                && captured.region_id == current.region_id
+                && captured.partition_expr_version == current.partition_expr_version
+                && captured.partition_expr == current.partition_expr
                 && manifest.pending_tails.is_empty()
                 && manifest
                     .append_mode
