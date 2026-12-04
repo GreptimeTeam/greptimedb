@@ -230,7 +230,8 @@ impl KvBackend for LeaderCachedKvBackend {
         let res = match res {
             Ok(res) => res,
             Err(err) => {
-                // The put may have committed even though the backend returned an error.
+                // A backend write may commit even when it returns an error, so every
+                // write path invalidates on error.
                 let _ = self.invalid_key(req.key).await;
                 return Err(err);
             }
@@ -253,7 +254,6 @@ impl KvBackend for LeaderCachedKvBackend {
         let res = match res {
             Ok(res) => res,
             Err(err) => {
-                // The put may have committed even though the backend returned an error.
                 let keys = req.kvs.into_iter().map(|kv| kv.key).collect::<Vec<_>>();
                 let _ = self.invalid_keys(keys).await;
                 return Err(err);
@@ -330,7 +330,6 @@ impl KvBackend for LeaderCachedKvBackend {
         let _ = self.create_new_version();
 
         let key = req.key.clone();
-        // The CAS may commit even if the backend returns an error.
         let res = self.store.compare_and_put(req).await;
         self.create_new_version();
         // Delete key in the cache.
@@ -346,7 +345,6 @@ impl KvBackend for LeaderCachedKvBackend {
     async fn delete_range(&self, req: DeleteRangeRequest) -> Result<DeleteRangeResponse> {
         let _ = self.create_new_version();
 
-        // The delete may commit even if the backend returns an error.
         let res = self.store.delete_range(req.clone()).await;
         self.create_new_version();
         let invalidation = self.cache.delete_range(req).await;
@@ -358,7 +356,6 @@ impl KvBackend for LeaderCachedKvBackend {
     async fn batch_delete(&self, req: BatchDeleteRequest) -> Result<BatchDeleteResponse> {
         let _ = self.create_new_version();
 
-        // The delete may commit even if the backend returns an error.
         let res = self.store.batch_delete(req.clone()).await;
         self.create_new_version();
         let invalidation = self.cache.batch_delete(req).await;
@@ -375,7 +372,6 @@ impl TxnService for LeaderCachedKvBackend {
     async fn txn(&self, txn: Txn) -> Result<TxnResponse> {
         let _ = self.create_new_version();
 
-        // A transaction may commit even if the backend returns an error.
         let res = self.store.txn(txn.clone()).await;
         self.create_new_version();
         let TxnRequest {
