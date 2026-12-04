@@ -392,9 +392,26 @@ impl Memtable for TimeSeriesMemtable {
             sequence,
             batch_to_record_batch,
         });
-        let context = Arc::new(MemtableRangeContext::new(self.id, builder, predicate));
+        let is_frozen_unbounded = self.alloc_tracker.is_done_allocating() && sequence.is_none();
+        let has_fixed_rows = !self.dedup && is_frozen_unbounded;
+        let context = Arc::new(MemtableRangeContext::new(
+            self.id,
+            builder,
+            predicate.clone(),
+        ));
         let range_stats = self.stats();
-        let range = MemtableRange::new(context, range_stats);
+        let captured = range_stats.time_range();
+        let matches_region_partition = has_fixed_rows
+            && predicate.region_partition_expr().is_some_and(|expr| {
+                crate::memtable::region_partition_holds(expr, &self.region_metadata, captured, None)
+            });
+        let range = MemtableRange::new(context, range_stats)
+            .with_has_fixed_rows(has_fixed_rows)
+            .with_matches_region_partition(matches_region_partition);
+        let range = match (is_frozen_unbounded, captured) {
+            (true, Some(time_range)) => range.with_captured_time_range(time_range),
+            _ => range,
+        };
         Ok(MemtableRanges {
             ranges: [(0, range)].into(),
         })

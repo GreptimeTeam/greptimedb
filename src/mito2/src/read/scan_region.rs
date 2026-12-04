@@ -648,7 +648,11 @@ impl ScanRegion {
         };
         let mut input = input.build();
         input.row_preserving_request = request_preserves_rows(&self.request);
-        if self.experimental_metadata_aggr
+        if input.allows_exact_row_count() && input.files.is_empty() && input.memtables.is_empty() {
+            input.exact_num_rows = Some(0);
+        }
+        if input.exact_num_rows.is_none()
+            && self.experimental_metadata_aggr
             && self.request.metadata_aggr_hint
             && !(input.append_mode
                 && input.predicate_group().predicate_without_region().is_none()
@@ -1933,6 +1937,10 @@ impl ScanInput {
                     // Historical SSTs can be shared and still need partition filtering.
                     && (self.region_partition_expr.is_none()
                         || self.should_skip_region_partition(file))
+            })
+            && self.memtables.iter().all(|memtable| {
+                memtable.has_fixed_rows()
+                    && (self.region_partition_expr.is_none() || memtable.matches_region_partition())
             })
     }
 

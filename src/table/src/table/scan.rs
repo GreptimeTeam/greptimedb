@@ -1028,7 +1028,7 @@ impl ExecutionPlan for RegionScanExec {
         _input_stats: &[Arc<Statistics>],
         args: &StatisticsArgs,
     ) -> DfResult<Arc<Statistics>> {
-        if args.partition().is_some() {
+        if args.partition().is_some() || !self.pushed_dyn_filters.lock().unwrap().is_empty() {
             return Ok(Arc::new(Statistics::new_unknown(self.schema().as_ref())));
         }
 
@@ -1110,14 +1110,16 @@ impl ExecutionPlan for RegionScanExec {
             }
         }
 
-        // Release the exact-filter lock before calling into the scanner.
-        let scanner_supported = self.add_dyn_filters_to_predicate(scanner_filters);
-        for (index, is_supported) in scanner_filter_indices.into_iter().zip(scanner_supported) {
-            if parent_filters[index]
-                .downcast_ref::<DynamicFilterPhysicalExpr>()
-                .is_none()
-            {
-                supported[index] = is_supported;
+        if !scanner_filters.is_empty() {
+            // Release the exact-filter lock before calling into the scanner.
+            let scanner_supported = self.add_dyn_filters_to_predicate(scanner_filters);
+            for (index, is_supported) in scanner_filter_indices.into_iter().zip(scanner_supported) {
+                if parent_filters[index]
+                    .downcast_ref::<DynamicFilterPhysicalExpr>()
+                    .is_none()
+                {
+                    supported[index] = is_supported;
+                }
             }
         }
 
@@ -2470,5 +2472,190 @@ mod test {
 
         let result = plan.execute(0, ctx.task_ctx());
         assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_region_scan_exec_dyn_filter_mask_and_reset_state() {
+        #[derive(Debug)]
+        struct StreamFilteredExactScanner {
+            schema: SchemaRef,
+            metadata: store_api::metadata::RegionMetadataRef,
+            properties: ScannerProperties,
+        }
+
+        impl DisplayAs for StreamFilteredExactScanner {
+            fn fmt_as(
+                &self,
+                _t: DisplayFormatType,
+                f: &mut std::fmt::Formatter,
+            ) -> std::fmt::Result {
+                write!(f, "StreamFilteredExactScanner")
+            }
+        }
+
+        impl RegionScanner for StreamFilteredExactScanner {
+            fn name(&self) -> &str {
+                "StreamFilteredExactScanner"
+            }
+
+            fn properties(&self) -> &ScannerProperties {
+                &self.properties
+            }
+
+            fn schema(&self) -> SchemaRef {
+                self.schema.clone()
+            }
+
+            fn metadata(&self) -> store_api::metadata::RegionMetadataRef {
+                self.metadata.clone()
+            }
+
+            fn prepare(&mut self, request: PrepareRequest) -> Result<(), BoxedError> {
+                self.properties.prepare(request);
+                Ok(())
+            }
+
+            fn scan_partition(
+                &self,
+                _ctx: &QueryScanContext,
+                _metrics_set: &ExecutionPlanMetricsSet,
+                _partition: usize,
+            ) -> Result<SendableRecordBatchStream, BoxedError> {
+                Ok(RecordBatches::try_new(self.schema.clone(), vec![])
+                    .unwrap()
+                    .as_stream())
+            }
+
+            fn has_predicate_without_region(&self) -> bool {
+                false
+            }
+
+            fn add_dyn_filter_to_predicate(
+                &mut self,
+                filters: Vec<Arc<dyn PhysicalExpr>>,
+            ) -> Vec<bool> {
+                // Reject scanner pushdown so only `pushed_dyn_filters` guards the stream.
+                vec![false; filters.len()]
+            }
+
+            fn set_logical_region(&mut self, logical_region: bool) {
+                self.properties.set_logical_region(logical_region);
+            }
+
+            fn set_query_load_region_id(&mut self, region_id: RegionId) {
+                self.properties.set_query_load_region_id(region_id);
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![
+            ColumnSchema::new("a", ConcreteDataType::int32_datatype(), false),
+            ColumnSchema::new(
+                "ts",
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            ),
+        ]));
+        let mut builder = RegionMetadataBuilder::new(RegionId::new(99, 1));
+        builder
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new("a", ConcreteDataType::int32_datatype(), false),
+                semantic_type: SemanticType::Tag,
+                column_id: 1,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 2,
+            })
+            .primary_key(vec![1]);
+        let metadata = Arc::new(builder.build().unwrap());
+
+        let r0 = PartitionRange {
+            start: common_time::Timestamp::new_millisecond(0),
+            end: common_time::Timestamp::new_millisecond(50),
+            num_rows: 2,
+            identifier: 0,
+        };
+        let r1 = PartitionRange {
+            start: common_time::Timestamp::new_millisecond(50),
+            end: common_time::Timestamp::new_millisecond(100),
+            num_rows: 1,
+            identifier: 1,
+        };
+        let properties =
+            ScannerProperties::new(vec![vec![r0, r1]], true, 3).with_total_rows_is_exact(true);
+        let scanner = Box::new(StreamFilteredExactScanner {
+            schema,
+            metadata,
+            properties,
+        });
+        let plan = Arc::new(RegionScanExec::new(scanner, ScanRequest::default(), None).unwrap());
+
+        let num_rows = |exec: &dyn ExecutionPlan| {
+            datafusion::physical_plan::StatisticsContext::new()
+                .compute(exec, &StatisticsArgs::new())
+                .unwrap()
+                .num_rows
+        };
+        let pushdown = |exec: &RegionScanExec, filters: Vec<Arc<dyn PhysicalExpr>>| {
+            exec.handle_child_pushdown_result(
+                FilterPushdownPhase::Post,
+                ChildPushdownResult {
+                    parent_filters: filters
+                        .into_iter()
+                        .map(|filter| ChildFilterPushdownResult {
+                            filter,
+                            child_results: vec![PushedDown::No],
+                        })
+                        .collect(),
+                    self_filters: vec![],
+                },
+                &datafusion::config::ConfigOptions::default(),
+            )
+            .unwrap()
+        };
+
+        assert_eq!(num_rows(plan.as_ref()), Precision::Exact(3));
+
+        // Empty FilterPushdown and rejected static filters preserve exact statistics.
+        pushdown(&plan, vec![]);
+        assert_eq!(num_rows(plan.as_ref()), Precision::Exact(3));
+        let rejected = pushdown(&plan, vec![lit(true)]);
+        assert!(matches!(rejected.filters.as_slice(), [PushedDown::No]));
+        assert_eq!(num_rows(plan.as_ref()), Precision::Exact(3));
+
+        // Stream-wrapper dynamic filter masks statistics to Absent even when scanner returns false.
+        let dyn_filter = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::new(Column::new("a", 0))],
+            lit(true),
+        ));
+        let accepted = pushdown(&plan, vec![dyn_filter.clone()]);
+        assert!(matches!(accepted.filters.as_slice(), [PushedDown::Yes]));
+        assert_eq!(num_rows(plan.as_ref()), Precision::Absent);
+
+        // Subsequent empty or rejected pushdown calls must not clear the active mask.
+        pushdown(&plan, vec![]);
+        pushdown(&plan, vec![lit(true)]);
+        assert_eq!(num_rows(plan.as_ref()), Precision::Absent);
+
+        // Reordering whole-scan ranges and resetting restores Exact(3).
+        let reordered = Arc::new(
+            plan.with_new_partitions(vec![vec![r1], vec![r0]], 2)
+                .unwrap(),
+        );
+        assert_eq!(num_rows(reordered.as_ref()), Precision::Absent);
+        let reset = Arc::clone(&reordered).reset_state().unwrap();
+        assert_eq!(num_rows(reset.as_ref()), Precision::Exact(3));
+
+        // Subsetting ranges while filtered leaves reset_state() permanently Absent.
+        pushdown(&reordered, vec![dyn_filter]);
+        assert_eq!(num_rows(reordered.as_ref()), Precision::Absent);
+        let narrowed = Arc::new(reordered.with_new_partitions(vec![vec![r0]], 1).unwrap());
+        let reset_narrowed = narrowed.reset_state().unwrap();
+        assert_eq!(num_rows(reset_narrowed.as_ref()), Precision::Absent);
     }
 }

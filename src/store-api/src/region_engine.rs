@@ -340,6 +340,10 @@ pub struct ScannerProperties {
     /// read view. Unknown unless an engine has proved all visibility conditions.
     exact_num_rows: Option<usize>,
 
+    /// Whether an accepted dynamic filter masks base exact row statistics until
+    /// `reset_state` clears dynamic filters.
+    has_dyn_filters: bool,
+
     /// Whether to yield an empty batch to distinguish partition ranges.
     pub distinguish_partition_range: bool,
 
@@ -381,14 +385,24 @@ impl ScannerProperties {
         self
     }
 
-    /// Returns the prepared exact count after all static scan predicates.
+    /// Returns the prepared exact count after all static scan predicates, unless
+    /// masked by an active dynamic filter.
     pub fn exact_num_rows(&self) -> Option<usize> {
-        self.exact_num_rows
+        if self.has_dyn_filters {
+            None
+        } else {
+            self.exact_num_rows
+        }
     }
 
-    /// Invalidates prepared statistics when the scan gains a dynamic predicate.
-    pub fn clear_exact_num_rows(&mut self) {
-        self.exact_num_rows = None;
+    /// Masks exact row statistics while at least one accepted dynamic filter is active.
+    pub fn mask_for_dyn_filters(&mut self) {
+        self.has_dyn_filters = true;
+    }
+
+    /// Clears the dynamic-filter statistics mask when resetting execution state.
+    pub fn clear_dyn_filters_mask(&mut self) {
+        self.has_dyn_filters = false;
     }
 
     /// Creates a new [`ScannerProperties`] with the given partitioning.
@@ -399,6 +413,7 @@ impl ScannerProperties {
             total_rows,
             total_rows_is_exact: false,
             exact_num_rows: None,
+            has_dyn_filters: false,
             distinguish_partition_range: false,
             target_partitions: 0,
             logical_region: false,
@@ -439,9 +454,10 @@ impl ScannerProperties {
         self.total_rows
     }
 
-    /// Returns whether the source row count is exact before query predicates.
+    /// Returns whether the source row count is exact before query predicates,
+    /// unless masked by an active dynamic filter.
     pub fn total_rows_is_exact(&self) -> bool {
-        self.total_rows_is_exact
+        !self.has_dyn_filters && self.total_rows_is_exact
     }
 
     /// Returns whether the scanner reads one logical metric region, including a
@@ -1133,6 +1149,47 @@ mod tests {
             assert_eq!(properties.exact_num_rows(), exact.then_some(10));
             assert_eq!(properties.total_rows_is_exact(), exact);
         }
+    }
+
+    #[test]
+    fn test_scanner_properties_dyn_filter_mask_and_range_subset() {
+        let range = PartitionRange {
+            start: Timestamp::new_millisecond(0),
+            end: Timestamp::new_millisecond(1),
+            num_rows: 5,
+            identifier: 0,
+        };
+        let later = PartitionRange {
+            start: range.end,
+            end: Timestamp::new_millisecond(2),
+            identifier: 1,
+            ..range
+        };
+
+        let mut properties = ScannerProperties::new(vec![vec![range, later]], true, 10)
+            .with_exact_num_rows(Some(10))
+            .with_total_rows_is_exact(true);
+        assert_eq!(properties.exact_num_rows(), Some(10));
+        assert!(properties.total_rows_is_exact());
+
+        // Dynamic-filter masking hides both exact row paths without erasing base state.
+        properties.mask_for_dyn_filters();
+        assert_eq!(properties.exact_num_rows(), None);
+        assert!(!properties.total_rows_is_exact());
+
+        // Reordering whole-scan ranges while masked keeps base counts restorable.
+        properties.prepare(PrepareRequest::default().with_ranges(vec![vec![later], vec![range]]));
+        assert_eq!(properties.exact_num_rows(), None);
+        properties.clear_dyn_filters_mask();
+        assert_eq!(properties.exact_num_rows(), Some(10));
+        assert!(properties.total_rows_is_exact());
+
+        // Subsetting ranges while masked permanently invalidates base exactness across reset.
+        properties.mask_for_dyn_filters();
+        properties.prepare(PrepareRequest::default().with_ranges(vec![vec![later]]));
+        properties.clear_dyn_filters_mask();
+        assert_eq!(properties.exact_num_rows(), None);
+        assert!(!properties.total_rows_is_exact());
     }
 
     #[tokio::test]
