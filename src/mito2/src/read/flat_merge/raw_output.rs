@@ -14,6 +14,7 @@
 
 #[cfg(test)]
 use std::cell::Cell;
+use std::time::Instant;
 
 use async_stream::try_stream;
 use datatypes::arrow::array::{
@@ -32,9 +33,11 @@ use datatypes::timestamp::timestamp_array_to_primitive;
 use futures::TryStreamExt;
 
 use crate::error::{InvalidRecordBatchSnafu, Result};
+use crate::read::dedup::DedupMetrics;
 use crate::read::flat_merge::{
-    GenericNode, MergeAlgo, RowCursor, SortColumns, SortKeys, SortSequence,
+    GenericNode, MergeAlgo, MergeMetrics, RowCursor, SortColumns, SortKeys, SortSequence,
 };
+use crate::read::scan_util::PartitionMetrics;
 
 fn invalid(reason: impl Into<String>) -> crate::error::Error {
     InvalidRecordBatchSnafu {
@@ -254,8 +257,10 @@ fn select_run(algo: &mut MergeAlgo<RawNode>) -> Result<RawRun<'_>> {
 pub(crate) fn merge_raw_float(
     inputs: Vec<RawInputStream>,
     batch_size: usize,
+    partition_metrics: Option<PartitionMetrics>,
 ) -> futures::stream::BoxStream<'static, Result<datatypes::series::raw::RawSeriesChunk>> {
     Box::pin(try_stream! {
+        let mut metrics = RawMergeMetrics::new(partition_metrics);
         let batch_size = batch_size.max(1);
         let mut current_inputs: Vec<_> = (0..inputs.len()).map(|_| None).collect();
         let mut nodes = Vec::with_capacity(inputs.len());
@@ -281,7 +286,9 @@ pub(crate) fn merge_raw_float(
                     current.as_slice() != key.as_slice()
                 }) {
                     if let Some(chunk) = output.emit(true)? {
+                        metrics.pause();
                         yield chunk;
+                        metrics.resume();
                     }
                     output.key = Some(key);
                     output.last_timestamp = None;
@@ -301,7 +308,9 @@ pub(crate) fn merge_raw_float(
                     while next < end {
                         if output.timestamps.len() == batch_size {
                             if let Some(chunk) = output.emit(false)? {
+                                metrics.pause();
                                 yield chunk;
+                                metrics.resume();
                             }
                         }
                         let len = (end - next).min(batch_size - output.timestamps.len());
@@ -317,15 +326,20 @@ pub(crate) fn merge_raw_float(
                 for current in row..end {
                     let timestamp = time[current];
                     if output.last_timestamp == Some(timestamp) {
+                        metrics.dedup.num_unselected_rows += 1;
                         continue;
                     }
                     output.last_timestamp = Some(timestamp);
                     if operations.is_some_and(|rows| rows[current] != api::v1::OpType::Put as u8) {
+                        metrics.dedup.num_unselected_rows += 1;
+                        metrics.dedup.num_deleted_rows += 1;
                         continue;
                     }
                     if output.timestamps.len() == batch_size {
                         if let Some(chunk) = output.emit(false)? {
+                            metrics.pause();
                             yield chunk;
+                            metrics.resume();
                         }
                     }
                     output.timestamps.push(timestamp);
@@ -350,9 +364,49 @@ pub(crate) fn merge_raw_float(
             }
         }
         if let Some(chunk) = output.emit(true)? {
+            metrics.pause();
             yield chunk;
         }
     })
+}
+
+/// Reports fused merge time and dedup counts when the raw stream finishes or is dropped.
+struct RawMergeMetrics {
+    partition: Option<PartitionMetrics>,
+    started: Option<Instant>,
+    merge: MergeMetrics,
+    dedup: DedupMetrics,
+}
+
+impl RawMergeMetrics {
+    fn new(partition: Option<PartitionMetrics>) -> Self {
+        Self {
+            started: partition.as_ref().map(|_| Instant::now()),
+            partition,
+            merge: MergeMetrics::default(),
+            dedup: DedupMetrics::default(),
+        }
+    }
+
+    fn pause(&mut self) {
+        if let Some(started) = self.started.take() {
+            self.merge.scan_cost += started.elapsed();
+        }
+    }
+
+    fn resume(&mut self) {
+        self.started = self.partition.as_ref().map(|_| Instant::now());
+    }
+}
+
+impl Drop for RawMergeMetrics {
+    fn drop(&mut self) {
+        self.pause();
+        if let Some(partition) = &self.partition {
+            partition.merge_metrics_reporter().report(&mut self.merge);
+            partition.dedup_metrics_reporter().report(&mut self.dedup);
+        }
+    }
 }
 
 /// Latches LastRow visibility before dropping the operation and sequence columns.
@@ -426,7 +480,7 @@ mod tests {
         .into_iter()
         .map(|page| Box::pin(stream::iter([Ok(page)])) as RawInputStream)
         .collect();
-        let output = merge_raw_float(inputs, 1024)
+        let output = merge_raw_float(inputs, 1024, None)
             .try_collect::<Vec<_>>()
             .await
             .unwrap();
@@ -465,7 +519,10 @@ mod tests {
             key: Buffer::from(vec![b'a']),
             columns: [0, 1, 2, 3],
         })]));
-        let chunks: Vec<_> = merge_raw_float(vec![input], 8).try_collect().await.unwrap();
+        let chunks: Vec<_> = merge_raw_float(vec![input], 8, None)
+            .try_collect()
+            .await
+            .unwrap();
         assert_eq!(chunks.len(), 3);
         for (index, chunk) in chunks.iter().enumerate() {
             let range = index * 8..((index + 1) * 8).min(times.len());
@@ -534,7 +591,10 @@ mod tests {
             Box::pin(futures::stream::iter([Ok(dense)])),
             Box::pin(futures::stream::iter([Ok(flat)])),
         ];
-        let chunks: Vec<_> = merge_raw_float(inputs, 2).try_collect().await.unwrap();
+        let chunks: Vec<_> = merge_raw_float(inputs, 2, None)
+            .try_collect()
+            .await
+            .unwrap();
         assert_eq!(chunks.len(), 3);
         assert_eq!(chunks[0].primary_key.as_slice(), b"a");
         assert_eq!(chunks[0].time.as_buffer().as_ref(), &[10, 25]);

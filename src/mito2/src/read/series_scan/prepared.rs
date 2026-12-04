@@ -925,7 +925,8 @@ impl ColumnarPreparedSource {
                 }));
             }
             if direct_raw {
-                let mut merged = merge_raw_float(sources, context.input.batch_size());
+                let mut merged =
+                    merge_raw_float(sources, context.input.batch_size(), Some(metrics));
                 while let Some(chunk) = merged.try_next().await? {
                     yield PreparedOutput::Raw(chunk);
                 }
