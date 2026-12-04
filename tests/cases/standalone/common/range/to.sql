@@ -49,6 +49,11 @@ set time_zone='+23:00';
 ---- align to '+23:00' unix epoch 0 ----
 SELECT ts, host, min(val) RANGE '1d' FROM host ALIGN '1d' ORDER BY host, ts;
 
+set time_zone='Asia/Singapore';
+
+---- align to local midnight, Singapore was +07:30 in 1970 but is +08:00 now ----
+SELECT ts, host, min(val) RANGE '1d' FROM host ALIGN '1d' ORDER BY host, ts;
+
 set time_zone='UTC';
 
 DROP TABLE host;

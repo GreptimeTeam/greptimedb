@@ -14,7 +14,7 @@
 
 use std::fmt::Display;
 
-use chrono::{FixedOffset, TimeZone};
+use chrono::{DateTime, FixedOffset, TimeZone, Utc};
 use chrono_tz::{OffsetComponents, Tz};
 use once_cell::sync::OnceCell;
 use snafu::{OptionExt, ResultExt};
@@ -137,6 +137,17 @@ impl Timezone {
             }
         }
     }
+
+    /// Returns the zone's standard (non-DST) offset in seconds at `at`, as tzdata defines it.
+    pub fn standard_offset_at(&self, at: DateTime<Utc>) -> i64 {
+        match self {
+            Self::Offset(offset) => offset.local_minus_utc().into(),
+            Self::Named(tz) => tz
+                .offset_from_utc_datetime(&at.naive_utc())
+                .base_utc_offset()
+                .num_seconds(),
+        }
+    }
 }
 
 impl Display for Timezone {
@@ -157,6 +168,63 @@ pub fn system_timezone_name() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_standard_offset_at() {
+        let winter = Utc.with_ymd_and_hms(2026, 1, 15, 0, 0, 0).unwrap();
+        let summer = Utc.with_ymd_and_hms(2026, 7, 15, 0, 0, 0).unwrap();
+        let cases = [
+            ("Europe/London", 0),
+            // tzdata treats Irish summer time as standard and winter time as negative DST
+            ("Europe/Dublin", 3600),
+            ("Europe/Lisbon", 0),
+            ("Asia/Singapore", 8 * 3600),
+            ("Asia/Kathmandu", 5 * 3600 + 45 * 60),
+            ("Asia/Shanghai", 8 * 3600),
+            ("America/New_York", -5 * 3600),
+            ("Australia/Sydney", 10 * 3600),
+            ("Australia/Lord_Howe", 10 * 3600 + 30 * 60),
+            ("America/Santiago", -4 * 3600),
+            ("Africa/Casablanca", 3600),
+            ("+05:30", 5 * 3600 + 30 * 60),
+        ];
+        for (zone, expected) in cases {
+            let timezone = Timezone::from_tz_string(zone).unwrap();
+            assert_eq!(
+                expected,
+                timezone.standard_offset_at(winter),
+                "{zone} winter"
+            );
+            assert_eq!(
+                expected,
+                timezone.standard_offset_at(summer),
+                "{zone} summer"
+            );
+        }
+        // Ramadan time covers January 1 in Morocco
+        let ramadan = Utc.with_ymd_and_hms(2031, 1, 1, 0, 0, 0).unwrap();
+        assert_eq!(
+            3600,
+            Timezone::from_tz_string("Africa/Casablanca")
+                .unwrap()
+                .standard_offset_at(ramadan)
+        );
+        // Almaty moved permanently from +06:00 to +05:00 on 2024-03-01
+        let almaty = Timezone::from_tz_string("Asia/Almaty").unwrap();
+        for (month, day, expected) in [
+            (1, 15, 6 * 3600),
+            (2, 29, 6 * 3600),
+            (3, 1, 5 * 3600),
+            (7, 1, 5 * 3600),
+        ] {
+            let at = Utc.with_ymd_and_hms(2024, month, day, 0, 0, 0).unwrap();
+            assert_eq!(
+                expected,
+                almaty.standard_offset_at(at),
+                "Almaty 2024-{month}-{day}"
+            );
+        }
+    }
 
     #[test]
     fn test_local_minus_utc() {
