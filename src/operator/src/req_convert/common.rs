@@ -359,7 +359,7 @@ pub fn column_schema(
         .collect::<Result<Vec<_>>>()
 }
 
-pub(super) fn grpc_column_schema(
+fn grpc_column_schema(
     column_schema: &datatypes::schema::ColumnSchema,
     semantic_type: SemanticType,
 ) -> Result<ColumnSchema> {
@@ -393,7 +393,7 @@ fn semantic_type(table_info: &TableInfo, column: &str) -> Result<SemanticType> {
     Ok(semantic_type_at(&table_info.meta, column_index))
 }
 
-pub(super) fn semantic_type_at(table_meta: &TableMeta, column_index: usize) -> SemanticType {
+fn semantic_type_at(table_meta: &TableMeta, column_index: usize) -> SemanticType {
     if table_meta.schema.timestamp_index() == Some(column_index) {
         SemanticType::Timestamp
     } else if table_meta.primary_key_indices.contains(&column_index) {
