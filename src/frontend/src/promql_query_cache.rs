@@ -12,23 +12,24 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Frontend-local, read-through cache of PromQL range-query chunks.
+//! Frontend-local, read-through cache of PromQL range-query results.
 //!
-//! A key is the request's [`QueryIdentity`] plus a [`TimeChunk`] aligned to absolute
-//! time: with grid phase `p` and chunk length `c` (the configured `chunk` rounded down
-//! to whole steps, at least 20), chunk `k` is `[p + k*c, p + (k+1)*c)`, so a sliding
-//! window keeps its interior chunks. Only whole chunks older than `now - tail` are
-//! cached; the partial edges and the tail are [`DirectSpan`]s.
+//! A key is the request's [`QueryIdentity`] plus the half-open output span one completed
+//! execution actually covered: [`SpanKey`]. Nothing is aligned to a canonical grid, so a
+//! short query stores the span it read and a sliding window slices every resident span it
+//! overlaps instead of re-reading an aligned edge. The part of the request at or after
+//! `now - tail` is never stored.
 //!
 //! Freshness is the entry's age alone: an entry is served until `ttl`, so a late or
-//! backfilled row inside a cached chunk stays invisible for up to `ttl`. Entries are
+//! backfilled row inside a stored span stays invisible for up to `ttl`. Entries are
 //! weighted by payload, annotation and key bytes against `max_bytes`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::sync::Arc;
 #[cfg(any(test, feature = "testing"))]
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
 
 use common_recordbatch::RecordBatches;
@@ -49,6 +50,13 @@ const REDACTED_QUERY: &str = "<redacted>";
 /// unbounded entries.
 const ENTRY_OVERHEAD_BYTES: u64 = 256;
 
+/// What an entry is charged for the descriptor that makes it findable.
+///
+/// A descriptor is a key clone, a generation and its `BTreeMap` bucket slot, and a resident
+/// entry holds exactly one of them; charging it here keeps the index inside the byte budget
+/// instead of outside it.
+const DESCRIPTOR_BYTES: u64 = 192;
+
 /// The planner that evaluated a PromQL query.
 ///
 /// Both routes evaluate the same expression on the same grid but build different
@@ -64,7 +72,7 @@ pub enum QueryRoute {
 /// The output schema of the plan a request was cut from, as a key compares it.
 ///
 /// The schema is a key dimension because a table can change its schema while keeping its
-/// id: the metric engine alters a table in place when a new label appears, so a chunk
+/// id: the metric engine alters a table in place when a new label appears, so a span
 /// filled before the ALTER and one read after it hold different rows under the same
 /// `table_id`, and a hit of the first must never be merged with a fill of the second.
 ///
@@ -117,11 +125,11 @@ fn text_bytes(text: &str) -> u64 {
 }
 
 /// Every dimension two requests must agree on before one may reuse the other's
-/// chunks.
+/// spans.
 ///
 /// This is the reusable half of a request: it carries no window, so two requests
 /// that ask for overlapping windows of the same query produce the same identity
-/// and can share every canonical chunk they have in common. A missing dimension
+/// and can share every span they have in common. A missing dimension
 /// would let one request answer another's points, which is why the list is
 /// exhaustive rather than minimal.
 ///
@@ -143,12 +151,12 @@ pub struct QueryIdentity {
     /// The id of the table [`QueryIdentity::source_table`] resolved to.
     ///
     /// A name alone does not identify the data: a table dropped and created again
-    /// under the same name is a different table with different rows, so a chunk
+    /// under the same name is a different table with different rows, so a span
     /// keyed on the name would answer one table's points from another's rows.
     pub table_id: TableId,
     /// The evaluation step, in milliseconds.
     ///
-    /// A chunk keyed on one grid must never be served to another, so the step is a
+    /// A span keyed on one grid must never be served to another, so the step is a
     /// key dimension: two requests that evaluate on different grids are two
     /// identities. The caller reads it from the statement it evaluates, which is what
     /// makes a mismatch impossible rather than something planning has to reject.
@@ -159,17 +167,17 @@ pub struct QueryIdentity {
     /// no subquery is windowable, so this dimension currently separates no two requests
     /// and must stay anyway. The day the allowlist admits an expression that reads the
     /// delta — `deriv`, `predict_linear`, `holt_winters`, a subquery — two requests over
-    /// one chunk with different deltas answer different points, and a key without it would
+    /// one span with different deltas answer different points, and a key without it would
     /// serve one request's points to the other. Widening the allowlist has to keep this
     /// field; removing it is not a cleanup, it is a correctness bug waiting for that day.
     pub lookback_ms: i64,
     /// The planner that evaluated the query.
     pub route: QueryRoute,
-    /// The output schema of the plan that was cut into chunks.
+    /// The output schema of the plan the spans were read from.
     ///
     /// Two requests over one table can carry the same `table_id` and still answer
     /// differently shaped rows, because an ALTER changes the schema in place. The
-    /// dimension is what keeps the chunks of one shape from answering the other, and it
+    /// dimension is what keeps the spans of one shape from answering the other, and it
     /// is the plan's own output schema, so a request cannot declare a shape it does not
     /// produce.
     pub output_schema: PlanSchema,
@@ -265,69 +273,58 @@ impl TimeChunk {
     pub fn end_ms(&self) -> i64 {
         self.end_ms
     }
-}
 
-/// Why a span must be executed without the cache.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DirectReason {
-    /// A partial chunk at one end of the request, or the gaps around the cacheable
-    /// chunks. Its points are cacheable in principle but this request does not
-    /// cover a whole canonical chunk there.
-    Edge,
-    /// Points at or after `now - tail`, which may still be receiving data.
-    Tail,
-}
-
-/// A span the caller must execute directly, and why.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DirectSpan {
-    span: TimeChunk,
-    reason: DirectReason,
-}
-
-impl DirectSpan {
-    /// The span to execute without the cache.
-    pub fn span(&self) -> TimeChunk {
-        self.span
-    }
-
-    /// Why the span is not cacheable.
-    #[cfg(test)]
-    pub fn reason(&self) -> DirectReason {
-        self.reason
+    /// Whether the span holds no millisecond at all.
+    pub fn is_empty(&self) -> bool {
+        self.start_ms >= self.end_ms
     }
 }
 
-/// The cache key of one materialized chunk.
+/// The cache key of one materialized result: the request's identity plus the half-open
+/// output span that one completed execution actually covered.
 ///
-/// The identity is shared rather than copied: one request plans many chunks of the
-/// same identity, and a long query text would otherwise be duplicated once per key.
+/// The identity is shared rather than copied: one request keys several spans of the same
+/// identity, and a long query text would otherwise be duplicated once per key.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct TimeChunkKey {
+pub struct SpanKey {
     identity: Arc<QueryIdentity>,
-    chunk: TimeChunk,
+    start_ms: i64,
+    end_ms: i64,
 }
 
-impl TimeChunkKey {
-    /// The key of the canonical `chunk` of `identity`.
-    pub fn new(identity: QueryIdentity, chunk: TimeChunk) -> Self {
-        Self::from_shared(Arc::new(identity), chunk)
+impl SpanKey {
+    /// The key of the half-open output `span` of `identity`.
+    pub fn new(identity: QueryIdentity, span: TimeChunk) -> Self {
+        Self::from_shared(Arc::new(identity), span)
     }
 
-    /// The key of `chunk` of an identity the caller already shares.
-    fn from_shared(identity: Arc<QueryIdentity>, chunk: TimeChunk) -> Self {
-        Self { identity, chunk }
+    /// The key of `span` of an identity the caller already shares.
+    pub(crate) fn from_shared(identity: Arc<QueryIdentity>, span: TimeChunk) -> Self {
+        Self {
+            identity,
+            start_ms: span.start_ms(),
+            end_ms: span.end_ms(),
+        }
     }
 
-    /// The canonical span the chunk covers.
-    pub fn chunk(&self) -> TimeChunk {
-        self.chunk
+    /// The half-open output span the entry covers.
+    pub fn span(&self) -> TimeChunk {
+        TimeChunk::new(self.start_ms, self.end_ms)
     }
 
-    /// How many keys share this key's identity allocation, this one included.
-    #[cfg(test)]
-    pub fn identity_share_count(&self) -> usize {
-        Arc::strong_count(&self.identity)
+    /// The first millisecond of the span.
+    pub fn start_ms(&self) -> i64 {
+        self.start_ms
+    }
+
+    /// The millisecond just past the span.
+    pub fn end_ms(&self) -> i64 {
+        self.end_ms
+    }
+
+    /// The grid phase of the span.
+    fn phase_ms(&self) -> i64 {
+        phase_of(&self.identity, self.start_ms)
     }
 
     /// The heap bytes the key's identity holds, which is what an entry is charged for
@@ -357,15 +354,125 @@ impl TimeChunkKey {
     }
 }
 
-/// Why a statement or a chunk must not be cached.
+/// The evaluation-grid phase of a span that starts at `start_ms`.
+///
+/// One helper derives it for every path — keying, indexing and the eviction listener — so no
+/// path can place a span in another partition than the one it is looked up in.
+fn phase_of(identity: &QueryIdentity, start_ms: i64) -> i64 {
+    if identity.step_ms <= 0 {
+        // Planning refuses a non-positive step; this only keeps a key constructible.
+        return 0;
+    }
+    start_ms.rem_euclid(identity.step_ms)
+}
+
+/// The partition key of the secondary index: one identity on one grid phase.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct IdentityPhase {
+    identity: Arc<QueryIdentity>,
+    phase_ms: i64,
+}
+
+/// The resident spans of one `(identity, phase)`, ordered by start.
+///
+/// Only descriptors live here: the payloads are moka's, and the index says which spans can
+/// answer a request. Spans may overlap, and several may start at the same millisecond.
+#[derive(Debug, Default)]
+struct SpanIndex {
+    spans: BTreeMap<i64, Vec<SpanDescriptor>>,
+}
+
+/// One resident span, as the index remembers it.
+///
+/// The bounds are the key's, so a descriptor's bounds are its key's bounds by construction: a
+/// stale descriptor can only cause a miss, never a wrong answer, and every candidate is
+/// re-read from moka before it is served.
+#[derive(Debug, Clone)]
+struct SpanDescriptor {
+    key: SpanKey,
+    /// The generation of the entry this descriptor describes. A descriptor is upserted only
+    /// by a larger generation, and the listener deletes it only when the generation of the
+    /// removed entry is this one, so it always names the newest resident entry.
+    generation: u64,
+}
+
+impl SpanDescriptor {
+    /// The millisecond just past the span.
+    fn end_ms(&self) -> i64 {
+        self.key.end_ms()
+    }
+}
+
+/// Adds `key` at `generation` to `index`, replacing an older descriptor of the same span.
+///
+/// A descriptor is only ever replaced by a newer write, so a late rollback of an older one
+/// finds a generation that is not its own and leaves the newer descriptor alone.
+fn add_descriptor(index: &mut HashMap<IdentityPhase, SpanIndex>, key: &SpanKey, generation: u64) {
+    let partition = index
+        .entry(IdentityPhase {
+            identity: Arc::clone(&key.identity),
+            phase_ms: key.phase_ms(),
+        })
+        .or_default();
+    let bucket = partition.spans.entry(key.start_ms).or_default();
+    match bucket
+        .iter_mut()
+        .find(|descriptor| descriptor.end_ms() == key.end_ms())
+    {
+        Some(descriptor) if descriptor.generation < generation => {
+            descriptor.key = key.clone();
+            descriptor.generation = generation;
+        }
+        Some(_) => {}
+        None => bucket.push(SpanDescriptor {
+            key: key.clone(),
+            generation,
+        }),
+    }
+}
+
+/// Removes `key` from `index`, but only while `generation` is `None` or still the
+/// descriptor's.
+///
+/// The guard is what keeps a late rollback from deleting the descriptor a newer write
+/// installed for the same span. A bucket or a partition that empties out is dropped, so the
+/// index holds no state for a span that is gone.
+fn remove_descriptor(
+    index: &mut HashMap<IdentityPhase, SpanIndex>,
+    key: &SpanKey,
+    generation: Option<u64>,
+) {
+    let partition_key = IdentityPhase {
+        identity: Arc::clone(&key.identity),
+        phase_ms: key.phase_ms(),
+    };
+    let Some(partition) = index.get_mut(&partition_key) else {
+        return;
+    };
+    let Some(bucket) = partition.spans.get_mut(&key.start_ms) else {
+        return;
+    };
+    bucket.retain(|descriptor| {
+        descriptor.end_ms() != key.end_ms()
+            || matches!(generation, Some(generation) if descriptor.generation != generation)
+    });
+    if bucket.is_empty() {
+        partition.spans.remove(&key.start_ms);
+    }
+    if partition.spans.is_empty() {
+        index.remove(&partition_key);
+    }
+}
+
+/// Why a statement must not be cached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BypassReason {
     /// The expression is outside the windowable allowlist
     /// ([`query::promql::window::is_windowable`]).
     NotWindowable,
-    /// The statement's span or its step cannot be planned into chunks.
+    /// The statement's span or its step cannot be planned.
     InvalidSpan,
-    /// The grid arithmetic, or a chunk bound, cannot be represented.
+    /// The grid arithmetic cannot be represented.
     Overflow,
 }
 
@@ -373,8 +480,8 @@ impl fmt::Display for BypassReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotWindowable => f.write_str("the expression is not windowable"),
-            Self::InvalidSpan => f.write_str("the statement cannot be split into chunks"),
-            Self::Overflow => f.write_str("a chunk bound overflows the time grid"),
+            Self::InvalidSpan => f.write_str("the statement cannot be split into spans"),
+            Self::Overflow => f.write_str("a span bound overflows the time grid"),
         }
     }
 }
@@ -391,134 +498,91 @@ impl From<WindowError> for BypassReason {
     }
 }
 
-/// The cacheable chunks and the direct spans of one statement.
+/// A statement planned against the cache: the coverage it asks for, the part of that
+/// coverage whose points are old enough to be stored, and the tail.
 ///
-/// The chunks and the direct spans partition the requested coverage exactly once
-/// each, in increasing order of time: the direct spans are disjoint, and together
-/// with the chunks they leave neither a gap nor an overlap.
+/// The cacheable region and the tail partition the coverage exactly once, and both bounds
+/// are grid points: the cacheable region is `[first point, first point at or after the
+/// cutoff)` and the tail is the rest.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChunkSpans {
+pub struct SpanPlan {
     span: QuerySpan,
-    chunks: Vec<TimeChunk>,
-    direct: Vec<DirectSpan>,
+    cacheable: TimeChunk,
     tail: Option<TimeChunk>,
 }
 
-impl ChunkSpans {
-    /// The coverage, chunks, direct spans, and tail.
-    pub fn into_parts(
-        self,
-    ) -> (
-        QuerySpan,
-        Vec<TimeChunk>,
-        Vec<DirectSpan>,
-        Option<TimeChunk>,
-    ) {
-        (self.span, self.chunks, self.direct, self.tail)
+impl SpanPlan {
+    /// The coverage every span below partitions.
+    #[cfg(test)]
+    pub fn span(&self) -> QuerySpan {
+        self.span
+    }
+
+    /// The points that may be stored, half-open: `[first point, first point at or after
+    /// `now - tail`)`.
+    ///
+    /// Empty when every point is recent enough to be read directly.
+    pub fn cacheable(&self) -> TimeChunk {
+        self.cacheable
+    }
+
+    /// The points at or after `now - tail`, which are read directly and never stored.
+    pub fn tail(&self) -> Option<TimeChunk> {
+        self.tail
     }
 }
 
-/// Plans the cacheable chunks and the direct spans of `stmt` as of `now`.
+/// The result of planning a statement against a cache.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanOutcome {
+    /// The statement must not use the cache at all.
+    Bypass(BypassReason),
+    /// The statement's coverage, split at the tail.
+    Planned(SpanPlan),
+}
+
+/// Plans what part of `stmt` may be stored as of `now`.
 ///
 /// The rule, in one place:
 ///
-/// - chunk bounds are canonical: the configured `chunk` is a target that is
-///   aligned down to a whole number of the statement's steps, floored at
-///   [`MIN_CHUNK_STEPS`], so with phase `p = start_ms.rem_euclid(step_ms)` and the
-///   aligned chunk length `c` a bound is `p + k * c`;
-/// - a chunk is cacheable only when every one of its points is requested and every
-///   one of them is older than `now - tail`;
-/// - everything else — the partial chunks at either end and the whole tail — is
-///   returned as [`DirectSpan`]s, because a partial chunk must never be keyed as a
-///   full one.
+/// - the expression has to be inside the windowable allowlist, because only there does one
+///   output point depend on nothing but its own window history — which is what makes the
+///   rows of a completed read reusable for exactly the span it read;
+/// - every point before `now - tail` is cacheable, and nothing at or after it is: those
+///   points may still be receiving data, so they are read directly on every request;
+/// - nothing is aligned to a canonical grid. A span key is the span an execution actually
+///   covered, so a short query stores the short span it read instead of bypassing.
 ///
-/// Chunking selects output points only: the evaluator still has to read the input
-/// history each point folds.
-pub fn plan_chunks(
+/// Planning selects output points only: the evaluator still has to read the input history
+/// each point folds.
+pub fn plan_spans(
     stmt: &EvalStmt,
     tail: Duration,
-    chunk: Duration,
     now: SystemTime,
-) -> Result<ChunkSpans, BypassReason> {
+) -> Result<SpanPlan, BypassReason> {
     if !is_windowable(&stmt.expr) {
         return Err(BypassReason::NotWindowable);
     }
     let grid = WindowGrid::of(stmt)?;
-    let chunk_in_steps = chunk_steps(chunk, grid.step_ms())?;
-    // The aligned chunk, not the configured target: `chunk_in_steps` whole steps.
-    let chunk_ms = i64::try_from(chunk_in_steps)
-        .ok()
-        .and_then(|steps| steps.checked_mul(grid.step_ms()))
-        .ok_or(BypassReason::Overflow)?;
+    if grid.step_ms() <= 0 || grid.points() == 0 {
+        return Err(BypassReason::InvalidSpan);
+    }
     let now_ms = signed_millis_since_epoch(now).map_err(|_| BypassReason::Overflow)?;
     let tail_ms = i64::try_from(tail.as_millis()).unwrap_or(i64::MAX);
     let cutoff_ms = now_ms.saturating_sub(tail_ms);
 
+    // The first requested point that must be read directly because of the tail. The point
+    // at the cutoff belongs to the tail: it is the first point `now - tail` may still move.
+    let eligible = first_index_at_or_after(&grid, cutoff_ms)?;
     let points = grid.points();
-    let span = QuerySpan::new(grid.start_ms(), grid.last_ms());
-    // The first requested point that must be read directly because of the tail.
-    let tail_start = first_index_at_or_after(&grid, cutoff_ms)?;
-
-    // The first canonical chunk bound at or after the coverage starts.
-    let first_chunk = first_canonical_chunk(&grid, chunk_ms)?;
-    // Chunks may only cover points before the tail cutoff.
-    let cacheable_end = points.min(tail_start);
-
-    let mut chunks = Vec::new();
-    let mut next = first_chunk;
-    while next.saturating_add(chunk_in_steps) <= cacheable_end {
-        let start_ms = grid.point_ms(next)?;
-        let end_ms = grid.point_ms(next + chunk_in_steps)?;
-        chunks.push(TimeChunk::new(start_ms, end_ms));
-        next += chunk_in_steps;
-    }
-
-    // What is left over: before the first chunk, and after the last one. With no
-    // cacheable chunk both ends collapse into one region covering the whole
-    // request.
-    let head_end = if chunks.is_empty() { 0 } else { first_chunk };
-    let tail_from = if chunks.is_empty() { 0 } else { next };
-    let mut direct = Vec::new();
-    let head_tail = push_direct_region(&grid, &mut direct, 0, head_end, tail_start)?;
-    let last_tail = push_direct_region(&grid, &mut direct, tail_from, points, tail_start)?;
-    // Merging folds a region's tail part into the edge span before it, and the merged span
-    // keeps the edge reason, so the tail is the one the region reported instead of the one
-    // a scan of reasons would find.
-    let tail = head_tail.or(last_tail);
-
-    Ok(ChunkSpans {
-        span,
-        chunks,
-        direct,
-        tail,
+    let start_ms = grid.start_ms();
+    let eligible_ms = grid.point_ms(eligible)?;
+    let end_ms = grid.point_ms(points)?;
+    Ok(SpanPlan {
+        span: QuerySpan::new(start_ms, grid.last_ms()),
+        cacheable: TimeChunk::new(start_ms, eligible_ms),
+        tail: (eligible < points).then(|| TimeChunk::new(eligible_ms, end_ms)),
     })
-}
-
-/// The fewest steps one chunk holds.
-///
-/// A chunk of a fixed duration degrades to a single point at a coarse step: seven days at
-/// ten-minute steps is a thousand points, so a five-minute target would key one chunk per
-/// point and pay the cache's per-entry cost a thousand times for no reuse. Sizing the
-/// chunk in steps instead makes the chunk count track the points a query asks for rather
-/// than the range it spans.
-const MIN_CHUNK_STEPS: u64 = 20;
-
-/// The configured target chunk as a whole number of steps of `step_ms`.
-///
-/// The target is global while the step belongs to the query, so it is rounded *down* to a
-/// whole number of steps and floored at [`MIN_CHUNK_STEPS`], and the result is the chunk
-/// planning uses. Every step therefore plans: no query bypasses merely because the target
-/// is not a multiple of its step, and none is cut into one-point chunks merely because its
-/// step is coarse. For one step the result is one fixed length, so the canonical bounds of
-/// a sliding window do not move.
-///
-/// Only an arithmetic that cannot be represented fails, with
-/// [`BypassReason::Overflow`]; `step_ms` is positive by construction
-/// ([`WindowGrid`] rejects anything else).
-fn chunk_steps(chunk: Duration, step_ms: i64) -> Result<u64, BypassReason> {
-    let chunk_ms = i64::try_from(chunk.as_millis()).map_err(|_| BypassReason::Overflow)?;
-    let steps = (i128::from(chunk_ms) / i128::from(step_ms)).max(i128::from(MIN_CHUNK_STEPS));
-    u64::try_from(steps).map_err(|_| BypassReason::Overflow)
 }
 
 /// `value / divisor` rounded towards positive infinity, for a positive `divisor`.
@@ -542,73 +606,10 @@ fn first_index_at_or_after(grid: &WindowGrid, ms: i64) -> Result<u64, BypassReas
     u64::try_from(index).map_err(|_| BypassReason::Overflow)
 }
 
-/// The grid index of the first canonical chunk bound at or after the grid starts.
-///
-/// Canonical bounds are `phase + k * chunk`, with the phase read from the grid, so
-/// this is the smallest such bound that is not before the grid's first point.
-fn first_canonical_chunk(grid: &WindowGrid, chunk_ms: i64) -> Result<u64, BypassReason> {
-    let phase = i128::from(grid.phase_ms());
-    let chunk = i128::from(chunk_ms);
-    let start = i128::from(grid.start_ms());
-    let bound = div_ceil(start - phase, chunk) * chunk + phase;
-    let index = (bound - start) / i128::from(grid.step_ms());
-    u64::try_from(index).map_err(|_| BypassReason::Overflow)
-}
-
-/// Appends the direct spans that the grid indexes `[from, to)` split into at
-/// `tail_start`, answering the tail part it covers.
-fn push_direct_region(
-    grid: &WindowGrid,
-    direct: &mut Vec<DirectSpan>,
-    from: u64,
-    to: u64,
-    tail_start: u64,
-) -> Result<Option<TimeChunk>, BypassReason> {
-    let tail_from = from.max(tail_start).min(to);
-    push_direct_span(grid, direct, from, tail_from, DirectReason::Edge)?;
-    if tail_from >= to {
-        return Ok(None);
-    }
-    push_direct_span(grid, direct, tail_from, to, DirectReason::Tail)?;
-    Ok(Some(TimeChunk::new(
-        grid.point_ms(tail_from)?,
-        grid.point_ms(to)?,
-    )))
-}
-
-/// Appends one direct span, merging it into the previous one when they are contiguous.
-///
-/// A merged span keeps the reason of its first part, so a span that an edge and a tail
-/// part both cover reads as the edge it starts with: both are read the same way.
-fn push_direct_span(
-    grid: &WindowGrid,
-    direct: &mut Vec<DirectSpan>,
-    from: u64,
-    to: u64,
-    reason: DirectReason,
-) -> Result<(), BypassReason> {
-    if from >= to {
-        return Ok(());
-    }
-    let start_ms = grid.point_ms(from)?;
-    let end_ms = grid.point_ms(to)?;
-    if let Some(last) = direct.last_mut()
-        && last.span.end_ms() == start_ms
-    {
-        last.span = TimeChunk::new(last.span.start_ms(), end_ms);
-        return Ok(());
-    }
-    direct.push(DirectSpan {
-        span: TimeChunk::new(start_ms, end_ms),
-        reason,
-    });
-    Ok(())
-}
-
 /// Why a lookup misses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MissReason {
-    /// No entry holds this chunk.
+    /// No entry holds this span.
     ///
     /// An entry that reached [`PromqlRollupCacheConfig::ttl`] is such an absence: moka
     /// drops it on its own clock, and the cache keeps no second one to report the
@@ -619,25 +620,25 @@ pub enum MissReason {
 /// The outcome of one [`PromqlRollupCache::lookup`].
 #[derive(Debug, PartialEq)]
 pub enum Lookup {
-    /// The whole materialized chunk.
+    /// The whole materialized span.
     Hit {
-        /// The complete result of the chunk.
+        /// The complete result of the span.
         payload: Arc<RecordBatches>,
         /// The warnings and infos the read behind `payload` recorded.
         annotations: Arc<CachedAnnotations>,
     },
-    /// The chunk cannot be served; execute storage and fill it.
+    /// The span cannot be served; execute storage and fill it.
     Miss(MissReason),
 }
 
 /// The outcome of one [`PromqlRollupCache::insert`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Insert {
-    /// The payload became the entry of the chunk.
+    /// The payload became the entry of the span.
     Stored,
-    /// The chunk weighs more than a cache weight can express, so it is not stored.
+    /// The span weighs more than a cache weight can express, so it is not stored.
     ///
-    /// A weight is a `u32`, and clamping such a chunk to the largest one would charge
+    /// A weight is a `u32`, and clamping such a span to the largest one would charge
     /// it a few bytes while it holds gigabytes. The read that produced it is served as
     /// usual; only the entry is refused.
     TooLarge,
@@ -648,8 +649,6 @@ pub enum Insert {
 pub enum ConfigError {
     /// The cache must be allowed some bytes.
     Bytes,
-    /// A chunk must cover at least one millisecond.
-    Chunk,
     /// An entry must live at least one millisecond, and no longer than the longest ttl
     /// moka accepts ([`MAX_TTL`]).
     Ttl,
@@ -659,7 +658,6 @@ impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Bytes => f.write_str("the cache byte budget must be positive"),
-            Self::Chunk => f.write_str("the chunk duration must be positive"),
             Self::Ttl => f.write_str("the ttl must be positive and no longer than 365000 days"),
         }
     }
@@ -676,34 +674,23 @@ pub const MAX_TTL: Duration = Duration::from_secs(365_000 * 86_400);
 /// The bounds a [`PromqlRollupCache`] enforces.
 ///
 /// `tail` is a [`Duration`], so it is non-negative by construction and needs no
-/// check; `max_bytes`, `chunk`, and `ttl` all have to be positive, and `ttl` also has
-/// to fit what moka's builder accepts ([`MAX_TTL`]).
+/// check; `max_bytes` and `ttl` both have to be positive, and `ttl` also has to fit
+/// what moka's builder accepts ([`MAX_TTL`]).
 ///
-/// `chunk` cannot be resolved into a chunk length here, because the length is the
-/// target aligned down to the query's steps and the step belongs to the query, not
-/// the cache: planning aligns it, so the cache never bypasses a query merely because
-/// the target is not a multiple of its step.
+/// There is no chunk length to resolve here: a span key is the span an execution
+/// covered, so the cache has no grid of its own to align anything to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromqlRollupCacheConfig {
     max_bytes: u64,
     tail: Duration,
-    chunk: Duration,
     ttl: Duration,
 }
 
 impl PromqlRollupCacheConfig {
     /// The validated configuration of a cache.
-    pub fn new(
-        max_bytes: u64,
-        tail: Duration,
-        chunk: Duration,
-        ttl: Duration,
-    ) -> Result<Self, ConfigError> {
+    pub fn new(max_bytes: u64, tail: Duration, ttl: Duration) -> Result<Self, ConfigError> {
         if max_bytes == 0 {
             return Err(ConfigError::Bytes);
-        }
-        if chunk.is_zero() {
-            return Err(ConfigError::Chunk);
         }
         if ttl.is_zero() || ttl > MAX_TTL {
             return Err(ConfigError::Ttl);
@@ -711,7 +698,6 @@ impl PromqlRollupCacheConfig {
         Ok(Self {
             max_bytes,
             tail,
-            chunk,
             ttl,
         })
     }
@@ -726,69 +712,17 @@ impl PromqlRollupCacheConfig {
         self.tail
     }
 
-    /// The target span of the grid one chunk covers.
-    ///
-    /// It is a target, not the length used: planning aligns it down to a whole
-    /// number of the statement's steps, at least one, so a query at a coarser step
-    /// than this target gets one step per chunk.
-    pub fn chunk(&self) -> Duration {
-        self.chunk
-    }
-
     /// How long an entry is served, counted from the instant it was filled.
     pub fn ttl(&self) -> Duration {
         self.ttl
     }
 }
 
-/// A statement planned into the chunk keys a lookup uses, plus what to read
-/// directly.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PlannedChunks {
-    span: QuerySpan,
-    chunks: Vec<TimeChunkKey>,
-    direct: Vec<DirectSpan>,
-    tail: Option<TimeChunk>,
-}
-
-impl PlannedChunks {
-    /// The coverage every span below partitions.
-    #[cfg(test)]
-    pub fn span(&self) -> QuerySpan {
-        self.span
-    }
-
-    /// The cacheable chunks of the statement, in time order.
-    pub fn chunks(&self) -> &[TimeChunkKey] {
-        &self.chunks
-    }
-
-    /// The spans to execute without the cache, in time order.
-    pub fn direct(&self) -> &[DirectSpan] {
-        &self.direct
-    }
-
-    /// The part of the coverage at or after `now - tail`.
-    #[cfg(test)]
-    pub fn tail(&self) -> Option<TimeChunk> {
-        self.tail
-    }
-}
-
-/// The result of planning a statement against a cache.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ChunkPlan {
-    /// The statement must not use the cache at all.
-    Bypass(BypassReason),
-    /// The statement's cacheable chunks and the spans to read directly.
-    Planned(PlannedChunks),
-}
-
-/// The PromQL annotations (warnings and infos) one chunk's read recorded.
+/// The PromQL annotations (warnings and infos) one span's read recorded.
 ///
 /// A hit serves the rows of a read that already happened, so it cannot re-run the
 /// code that observed what the read saw. Recording those observations beside the
-/// rows lets a served chunk report the same warnings and infos a fresh read of it
+/// rows lets a served span report the same warnings and infos a fresh read of it
 /// reported, instead of dropping them because the evaluation was skipped.
 ///
 /// Both lists are sorted and deduplicated, exactly as the collector a request
@@ -838,26 +772,42 @@ impl CachedAnnotations {
     }
 }
 
-/// One cached chunk: the complete materialized result and the read that made it.
+/// One cached span: the complete materialized result, the read that made it, and what the
+/// cache remembers about that read.
 #[derive(Debug, Clone)]
 struct Entry {
     payload: Arc<RecordBatches>,
     /// What the read that produced `payload` recorded, served with it.
     annotations: Arc<CachedAnnotations>,
-    /// The bytes this entry is charged: its key, its payload, its annotations, and a
-    /// fixed overhead.
+    /// The bytes this entry is charged: its key, its payload, its annotations, its
+    /// descriptor, and a fixed overhead.
     weight: u32,
+    /// The span of source data the payload was materialized from: the output span the
+    /// execution covered, extended back by the input history its first point folds.
+    ///
+    /// Nothing on the request path reads it. It is recorded for the probe the design
+    /// reserves — a later change invalidates the entries whose dependency a write reaches,
+    /// not the ones whose output span it overlaps — so the day that probe comes back it
+    /// finds the span every entry was read from already on the entry, and no rule of this
+    /// cache depends on it today.
+    #[allow(dead_code)]
+    dependency: TimeChunk,
+    /// Which write installed this entry, assigned as it is written and never reused.
+    ///
+    /// The index and the eviction listener are separate writers of the same descriptor, so
+    /// both have to tell the entry a descriptor describes from an older one a replacement
+    /// already took over: the generation is that identity.
+    generation: u64,
 }
 
 impl Entry {
     /// The bytes one entry is charged, or [`None`] when they do not fit a cache weight.
     ///
-    /// The key and the annotations count: a chunk whose read recorded a long message,
-    /// or one reached by a long selector, costs more to keep than the same rows under
-    /// a short key and no message, so eviction stays within the budget the
-    /// configuration names.
+    /// The key and the annotations count: a span whose read recorded a long message, or one
+    /// reached by a long selector, costs more to keep than the same rows under a short key
+    /// and no message, so eviction stays within the budget the configuration names.
     fn weigh(
-        key: &TimeChunkKey,
+        key: &SpanKey,
         payload: &RecordBatches,
         annotations: &CachedAnnotations,
     ) -> Option<u32> {
@@ -869,6 +819,7 @@ impl Entry {
             .unwrap_or(u64::MAX)
             .saturating_add(key.bytes())
             .saturating_add(annotations.bytes())
+            .saturating_add(DESCRIPTOR_BYTES)
             .saturating_add(ENTRY_OVERHEAD_BYTES);
         cache_weight(bytes)
     }
@@ -876,42 +827,73 @@ impl Entry {
 
 /// `bytes` as a cache weight, or [`None`] when it is larger than a weight can express.
 ///
-/// Clamping instead would charge a multi-gigabyte chunk a few bytes and let it stay
+/// Clamping instead would charge a multi-gigabyte span a few bytes and let it stay
 /// resident however small the budget is.
 fn cache_weight(bytes: u64) -> Option<u32> {
     u32::try_from(bytes).ok()
 }
 
-/// A bounded, frontend-local, read-through cache of whole PromQL chunks.
+/// A bounded, frontend-local, read-through cache of the spans PromQL range queries covered.
 ///
-/// The cache is read-through: [`PromqlRollupCache::lookup`] answers from memory or says
-/// why it cannot, and the caller executes storage and calls [`PromqlRollupCache::insert`].
-/// Entries leave for three reasons only — they reach
-/// [`PromqlRollupCacheConfig::ttl`], moka evicts them once the byte budget is spent, or the
-/// reset endpoint empties the cache ([`PromqlRollupCache::clear`]) — so nothing on the
-/// request path has to observe the source at all. The cache is a bounded-staleness
-/// one: `ttl` is the whole freshness rule, and the reset is its escape hatch.
+/// The cache is read-through: [`PromqlRollupCache::lookup`] answers from memory or says it
+/// cannot, and the caller executes storage and calls [`PromqlRollupCache::insert`]. Entries
+/// leave for three reasons only — they reach [`PromqlRollupCacheConfig::ttl`], moka evicts
+/// them once the byte budget is spent, or the reset endpoint empties the cache
+/// ([`PromqlRollupCache::clear`]) — so nothing on the request path has to observe the source
+/// at all. The cache is a bounded-staleness one: `ttl` is the whole freshness rule, and the
+/// reset is its escape hatch.
+///
+/// The entries are moka's; the index beside them answers the one question moka cannot, which
+/// is which resident spans reach into a request's coverage. It is a secondary index, never a
+/// second owner: a payload lives in moka only, and a descriptor goes when its entry does.
 pub struct PromqlRollupCache {
     config: PromqlRollupCacheConfig,
-    entries: Cache<TimeChunkKey, Entry>,
-    /// How many lookups were answered from an existing entry.
+    entries: Cache<SpanKey, Entry>,
+    /// The resident spans, as descriptors: which spans a request may find, and the generation
+    /// of the entry each one describes.
+    ///
+    /// It is a secondary index over `entries`, never a second owner: a payload lives in moka
+    /// only, and a descriptor is removed by the eviction listener that drops it. The lock is
+    /// shared with that listener, so it is never held across a call that could run one.
+    index: Arc<RwLock<HashMap<IdentityPhase, SpanIndex>>>,
+    /// The generation of the last entry written, which no write ever reuses.
+    generations: AtomicU64,
+    /// How many selected slices were served from an existing entry.
     #[cfg(any(test, feature = "testing"))]
     hits: AtomicU64,
+    /// A step a test can run between adding a descriptor and rechecking its generation, which
+    /// is the only way to hold two writers inside that window at will.
+    #[cfg(any(test, feature = "testing"))]
+    describe_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl PromqlRollupCache {
     /// A cache bounded by `config`.
     pub fn new(config: PromqlRollupCacheConfig) -> Self {
+        let index: Arc<RwLock<HashMap<IdentityPhase, SpanIndex>>> =
+            Arc::new(RwLock::new(HashMap::new()));
+        let evicted = Arc::clone(&index);
         let entries = Cache::builder()
             .max_capacity(config.max_bytes())
             .time_to_live(config.ttl())
-            .weigher(|_key: &TimeChunkKey, entry: &Entry| entry.weight)
+            .weigher(|_key: &SpanKey, entry: &Entry| entry.weight)
+            // The listener only takes the index lock, so a removal never runs while a writer
+            // holds it.
+            .eviction_listener(move |key: Arc<SpanKey>, entry: Entry, _cause| {
+                if let Ok(mut index) = evicted.write() {
+                    remove_descriptor(&mut index, &key, Some(entry.generation));
+                }
+            })
             .build();
         Self {
             config,
             entries,
+            index,
+            generations: AtomicU64::new(0),
             #[cfg(any(test, feature = "testing"))]
             hits: AtomicU64::new(0),
+            #[cfg(any(test, feature = "testing"))]
+            describe_hook: Mutex::new(None),
         }
     }
 
@@ -934,12 +916,22 @@ impl PromqlRollupCache {
         self.entries.weighted_size()
     }
 
-    /// How many lookups this cache has answered from an existing entry.
+    /// How many selected slices this cache has answered from an existing entry.
     ///
-    /// Only a served entry advances it: a miss and a fill never do.
+    /// Only a slice that joins the merged result advances it: a candidate the coverage
+    /// cursor discarded, a miss and a fill never do.
     #[cfg(any(test, feature = "testing"))]
     pub fn hit_count(&self) -> u64 {
         self.hits.load(Ordering::SeqCst)
+    }
+
+    /// Records that one selected slice is served from an existing entry.
+    ///
+    /// The caller counts what it merges, not what it looked up: a resident span can be a
+    /// candidate for a request whose coverage another span already answered.
+    pub fn note_hit(&self) {
+        #[cfg(any(test, feature = "testing"))]
+        self.hits.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Empties the cache, dropping every entry of every request.
@@ -949,74 +941,179 @@ impl PromqlRollupCache {
     pub fn clear(&self) {
         self.entries.invalidate_all();
         self.entries.run_pending_tasks();
+        // The listener has already dropped the descriptors of the removed entries; clearing
+        // here as well is what keeps the index empty even if a removal is still pending.
+        self.index.write().unwrap().clear();
     }
 
-    /// Plans `stmt` of `identity` into chunk keys and direct spans as of `now`.
+    /// Plans what part of `stmt` may be stored as of `now`.
     ///
-    /// The returned direct spans are the caller's to send to storage; their points
-    /// are never cached.
-    pub fn plan(&self, identity: QueryIdentity, stmt: &EvalStmt, now: SystemTime) -> ChunkPlan {
-        match plan_chunks(stmt, self.config.tail(), self.config.chunk(), now) {
-            Err(reason) => ChunkPlan::Bypass(reason),
-            Ok(spans) => {
-                let (span, chunks, direct, tail) = spans.into_parts();
-                // One allocation for every key of this request: a year of five-minute
-                // chunks is a hundred thousand keys, and none of them may copy the query.
-                let identity = Arc::new(identity);
-                let chunks = chunks
-                    .into_iter()
-                    .map(|chunk| TimeChunkKey::from_shared(identity.clone(), chunk))
-                    .collect();
-                ChunkPlan::Planned(PlannedChunks {
-                    span,
-                    chunks,
-                    direct,
-                    tail,
-                })
+    /// The tail the plan leaves is the caller's to send to storage; its points are never
+    /// cached.
+    pub fn plan(&self, stmt: &EvalStmt, now: SystemTime) -> PlanOutcome {
+        match plan_spans(stmt, self.config.tail(), now) {
+            Err(reason) => PlanOutcome::Bypass(reason),
+            Ok(plan) => PlanOutcome::Planned(plan),
+        }
+    }
+
+    /// The resident spans of `identity` that may answer part of `span`.
+    ///
+    /// The answer is a snapshot of the index, taken under the index lock and released before
+    /// anything else runs: a candidate is only a candidate, and every one of them still has
+    /// to be read from [`PromqlRollupCache::lookup`] before it answers anything. Nothing here
+    /// touches moka.
+    pub fn candidates(&self, identity: &Arc<QueryIdentity>, span: TimeChunk) -> Vec<SpanKey> {
+        if span.is_empty() {
+            return Vec::new();
+        }
+        let partition_key = IdentityPhase {
+            identity: Arc::clone(identity),
+            phase_ms: phase_of(identity, span.start_ms()),
+        };
+        let index = self.index.read().unwrap();
+        let Some(partition) = index.get(&partition_key) else {
+            return Vec::new();
+        };
+        // Every span that starts inside the request is a candidate too, so the scan runs to
+        // the request's end rather than to the only span whose start is the last one before
+        // it.
+        let mut candidates = Vec::new();
+        for descriptors in partition.spans.range(..span.end_ms()).map(|(_, d)| d) {
+            for descriptor in descriptors {
+                if descriptor.end_ms() <= span.start_ms() {
+                    continue;
+                }
+                candidates.push(descriptor.key.clone());
             }
         }
+        candidates
+    }
+
+    /// The generation of the entry `key` is resident under, once pending maintenance has run.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn entry_generation(&self, key: &SpanKey) -> Option<u64> {
+        self.entries.run_pending_tasks();
+        self.entries.get(key).map(|entry| entry.generation)
+    }
+
+    /// The generation the index describes `key` at, once pending maintenance has run.
+    ///
+    /// [`None`] when no descriptor names the key, which is the state a rolled-back or an
+    /// evicted entry leaves behind.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn descriptor_generation(&self, key: &SpanKey) -> Option<u64> {
+        let partition_key = IdentityPhase {
+            identity: Arc::clone(&key.identity),
+            phase_ms: key.phase_ms(),
+        };
+        let index = self.index.read().unwrap();
+        index
+            .get(&partition_key)?
+            .spans
+            .get(&key.start_ms)?
+            .iter()
+            .find(|descriptor| descriptor.end_ms() == key.end_ms())
+            .map(|descriptor| descriptor.generation)
+    }
+
+    /// The span of source data the entry of `key` was materialized from.
+    ///
+    /// Nothing on the request path asks: it is the record a probe reads, and the tests read
+    /// it to keep what a fill declares honest.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn entry_dependency(&self, key: &SpanKey) -> Option<TimeChunk> {
+        self.entries.get(key).map(|entry| entry.dependency)
+    }
+
+    /// How many partitions the index holds.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn partition_count(&self) -> usize {
+        self.index.read().unwrap().len()
+    }
+
+    /// Sets the step that runs between adding a descriptor and rechecking its generation.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_describe_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.describe_hook.lock().unwrap() = hook;
     }
 
     /// Tries to serve `key` from memory.
     ///
     /// An entry that reached [`PromqlRollupCacheConfig::ttl`] is simply absent: moka owns
-    /// that clock.
-    pub fn lookup(&self, key: &TimeChunkKey) -> Lookup {
+    /// that clock. Whether the entry is then served is the caller's coverage cursor to say,
+    /// which is why a hit is counted by [`PromqlRollupCache::note_hit`] and not here.
+    pub fn lookup(&self, key: &SpanKey) -> Lookup {
         let Some(entry) = self.entries.get(key) else {
             return Lookup::Miss(MissReason::NotFound);
         };
-        // The entry is served: nothing else in this cache counts as a hit.
-        #[cfg(any(test, feature = "testing"))]
-        self.hits.fetch_add(1, Ordering::SeqCst);
         Lookup::Hit {
             payload: entry.payload,
             annotations: entry.annotations,
         }
     }
 
-    /// Stores what a read of `key` produced.
+    /// Stores `payload` as the whole result of `key`, recording `dependency` as the span of
+    /// source data it was materialized from.
     ///
-    /// The chunk is stored as it is: the cache has no notion of a read being
-    /// un-publishable, so the caller's insert is the whole decision. The one exception is
-    /// a chunk that would weigh more than a cache weight can express
-    /// ([`Insert::TooLarge`]), because charging it anything less would let it outlive the
-    /// budget.
+    /// The span is stored as it is: the cache has no notion of a read being un-publishable,
+    /// so the caller's insert is the whole decision. The one exception is a span that would
+    /// weigh more than a cache weight can express ([`Insert::TooLarge`]), because charging it
+    /// anything less would let it outlive the budget.
     pub fn insert(
         &self,
-        key: &TimeChunkKey,
+        key: &SpanKey,
+        dependency: TimeChunk,
         payload: Arc<RecordBatches>,
         annotations: Arc<CachedAnnotations>,
     ) -> Insert {
         let Some(weight) = Entry::weigh(key, &payload, &annotations) else {
             return Insert::TooLarge;
         };
+        // The generation is taken as the entry is written, so the order of the generations is
+        // the order of the writes: a descriptor added by the older of two writers is replaced
+        // by the newer one's, and the older one's recheck sees a generation that is not its own.
+        let generation = self.generations.fetch_add(1, Ordering::SeqCst) + 1;
         let entry = Entry {
-            weight,
             payload,
             annotations,
+            weight,
+            dependency,
+            generation,
         };
         self.entries.insert(key.clone(), entry);
+        // `Stored` does not mean resident: moka may drop the entry at once, so every write
+        // describes and then checks what it described.
+        self.describe(key, generation);
         Insert::Stored
+    }
+
+    /// Adds `key` to the index at `generation`, and drops the descriptor again if the entry is
+    /// not the one it described.
+    ///
+    /// The index lock is released before moka is read: a `get` may run housekeeping, which
+    /// calls the eviction listener on this very thread, and the listener takes the same
+    /// non-reentrant write lock.
+    fn describe(&self, key: &SpanKey, generation: u64) {
+        {
+            let mut index = self.index.write().unwrap();
+            add_descriptor(&mut index, key, generation);
+        }
+        #[cfg(any(test, feature = "testing"))]
+        {
+            let hook = self.describe_hook.lock().unwrap().clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        if self.entries.get(key).map(|entry| entry.generation) == Some(generation) {
+            return;
+        }
+        // Another write replaced or evicted the entry between the store and the descriptor.
+        // Deleting by key alone would drop that write's descriptor and leave its entry
+        // unfindable, so the rollback only removes one that still carries this generation.
+        let mut index = self.index.write().unwrap();
+        remove_descriptor(&mut index, key, Some(generation));
     }
 }
 
@@ -1040,15 +1137,10 @@ mod tests {
 
     /// One minute, the step every clock-aligned test uses.
     const STEP_MS: i64 = 60_000;
-    /// The fewest steps a chunk of a one-minute grid may hold.
-    const CHUNK_STEPS: i64 = MIN_CHUNK_STEPS as i64;
-    /// The twenty-step chunk every clock-aligned test plans with.
-    const CHUNK_MS: i64 = CHUNK_STEPS * STEP_MS;
-    /// The chunk target every test configures: coarser than one step, so the floor is
-    /// what decides the width.
-    const CHUNK_TARGET: Duration = Duration::from_secs(300);
-    /// The same target as the chunk the aligned length comes out at.
-    const CHUNK: Duration = Duration::from_millis(CHUNK_MS as u64);
+    /// The points one fixed-width test span holds.
+    const SPAN_STEPS: i64 = 20;
+    /// The width of one fixed-width test span.
+    const SPAN_MS: i64 = SPAN_STEPS * STEP_MS;
     /// A five-minute-aligned instant, standing in for 10:00.
     const HEAD_MS: i64 = 36_000_000;
     /// A wall clock far enough past every test window that no point is in its tail.
@@ -1112,10 +1204,14 @@ mod tests {
         }
     }
 
-    /// The key of chunk `index` after [`HEAD_MS`], so `-1` ends where the first starts.
-    fn chunk_key_at(index: i64) -> TimeChunkKey {
-        let start = HEAD_MS + index * CHUNK_MS;
-        TimeChunkKey::new(identity(), TimeChunk::new(start, start + CHUNK_MS))
+    /// The key of the fixed-width test span that starts at `start_ms`.
+    fn span_key(start_ms: i64) -> SpanKey {
+        SpanKey::new(identity(), TimeChunk::new(start_ms, start_ms + SPAN_MS))
+    }
+
+    /// The key of test span `index` after [`HEAD_MS`], so `-1` ends where the first starts.
+    fn chunk_key_at(index: i64) -> SpanKey {
+        span_key(HEAD_MS + index * SPAN_MS)
     }
 
     fn payload() -> Arc<RecordBatches> {
@@ -1123,158 +1219,101 @@ mod tests {
     }
 
     fn config() -> PromqlRollupCacheConfig {
-        config_targeting(CHUNK_TARGET)
+        PromqlRollupCacheConfig::new(1 << 20, Duration::ZERO, TTL)
+            .expect("the test configuration is valid")
     }
 
-    /// The test configuration with `chunk` as its target chunk duration.
-    fn config_targeting(chunk: Duration) -> PromqlRollupCacheConfig {
-        PromqlRollupCacheConfig::new(1 << 20, Duration::ZERO, chunk, TTL)
-            .expect("the test configuration is valid")
+    /// One fill of `key`: the read covered the key's own span.
+    fn fill(cache: &PromqlRollupCache, key: &SpanKey) -> Insert {
+        cache.insert(key, key.span(), payload(), Arc::default())
     }
 
     fn cache() -> PromqlRollupCache {
         PromqlRollupCache::new(config())
     }
 
-    /// A cache whose target chunk is `chunk`, everything else as [`config`] has it.
-    fn cache_targeting(chunk: Duration) -> PromqlRollupCache {
-        PromqlRollupCache::new(config_targeting(chunk))
+    /// The plan of `stmt` as of `now`, or a panic when the statement bypasses.
+    fn planned(cache: &PromqlRollupCache, stmt: &EvalStmt, now: SystemTime) -> SpanPlan {
+        match cache.plan(stmt, now) {
+            PlanOutcome::Planned(plan) => plan,
+            PlanOutcome::Bypass(reason) => panic!("the statement should plan: {reason}"),
+        }
     }
 
-    fn planned(
-        cache: &PromqlRollupCache,
-        stmt: &EvalStmt,
-        now: SystemTime,
-    ) -> (
-        QuerySpan,
-        Vec<TimeChunk>,
-        Vec<DirectSpan>,
-        Option<TimeChunk>,
-    ) {
-        planned_for(identity(), cache, stmt, now)
-    }
-
-    #[allow(clippy::type_complexity)]
-    fn planned_for(
-        identity: QueryIdentity,
-        cache: &PromqlRollupCache,
-        stmt: &EvalStmt,
-        now: SystemTime,
-    ) -> (
-        QuerySpan,
-        Vec<TimeChunk>,
-        Vec<DirectSpan>,
-        Option<TimeChunk>,
-    ) {
-        match cache.plan(identity, stmt, now) {
-            ChunkPlan::Planned(planned) => (
-                planned.span(),
-                planned.chunks().iter().map(|key| key.chunk()).collect(),
-                planned.direct().to_vec(),
-                planned.tail(),
+    /// The cacheable region and the tail must partition the coverage exactly once, on grid
+    /// points.
+    fn assert_partition(span: QuerySpan, cacheable: TimeChunk, tail: Option<TimeChunk>) {
+        assert_eq!(span.start_ms(), cacheable.start_ms());
+        match tail {
+            Some(tail) => {
+                assert_eq!(
+                    cacheable.end_ms(),
+                    tail.start_ms(),
+                    "the cacheable region and the tail must meet"
+                );
+                assert!(
+                    tail.end_ms() > span.end_ms(),
+                    "the tail must reach past the last point of {span:?}"
+                );
+            }
+            None => assert!(
+                cacheable.end_ms() > span.end_ms(),
+                "without a tail the cacheable region must reach past the last point"
             ),
-            ChunkPlan::Bypass(reason) => panic!("the statement should plan: {reason}"),
         }
-    }
-
-    /// Every span a plan returns, in time order, must partition the coverage exactly
-    /// once.
-    fn assert_partition(span: QuerySpan, chunks: &[TimeChunk], direct: &[DirectSpan]) {
-        let mut spans: Vec<TimeChunk> = chunks
-            .iter()
-            .copied()
-            .chain(direct.iter().map(|span| span.span()))
-            .collect();
-        spans.sort_by_key(|span| span.start_ms());
-        assert_eq!(
-            spans.first().map(|span| span.start_ms()),
-            Some(span.start_ms())
-        );
-        let mut previous_end = span.start_ms();
-        for chunk in &spans {
-            assert_eq!(
-                chunk.start_ms(),
-                previous_end,
-                "gap or overlap at {chunk:?}"
-            );
-            assert!(chunk.start_ms() < chunk.end_ms(), "empty span {chunk:?}");
-            previous_end = chunk.end_ms();
-        }
-        assert!(
-            previous_end > span.end_ms(),
-            "the last span must reach past the last point of {span:?}"
-        );
+        assert!(cacheable.start_ms() < cacheable.end_ms());
     }
 
     #[test]
-    fn a_sliding_window_reuses_every_interior_chunk() {
+    fn a_short_span_is_cacheable_whole() {
+        // Twelve points, all older than the cutoff: the plan stores the whole span it asked
+        // for, with no minimum width and no alignment to reach. A short query used to have no
+        // whole chunk and bypassed the cache entirely.
         let cache = cache();
-        // Forty points one minute apart cover two whole chunks of twenty steps each.
-        let first = stmt_from("rate(http_requests_total[5m])", HEAD_MS, 40, STEP_MS);
-        let (_, chunks, direct, _) = planned(&cache, &first, at(LATER_MS));
+        let stmt = stmt_from("rate(http_requests_total[5m])", HEAD_MS, 12, STEP_MS);
+        let plan = planned(&cache, &stmt, at(LATER_MS));
         assert_eq!(
-            chunks,
-            vec![
-                TimeChunk::new(HEAD_MS, HEAD_MS + CHUNK_MS),
-                TimeChunk::new(HEAD_MS + CHUNK_MS, HEAD_MS + 2 * CHUNK_MS),
-            ]
+            TimeChunk::new(HEAD_MS, HEAD_MS + 12 * STEP_MS),
+            plan.cacheable()
         );
-        assert!(direct.is_empty());
-
-        // Sliding the window by one chunk keeps both chunks and moves the coverage.
-        let second = stmt_from(
-            "rate(http_requests_total[5m])",
-            HEAD_MS + CHUNK_MS,
-            40,
-            STEP_MS,
-        );
-        let (_, chunks, _, _) = planned(&cache, &second, at(LATER_MS));
-        assert_eq!(
-            chunks,
-            vec![
-                TimeChunk::new(HEAD_MS + CHUNK_MS, HEAD_MS + 2 * CHUNK_MS),
-                TimeChunk::new(HEAD_MS + 2 * CHUNK_MS, HEAD_MS + 3 * CHUNK_MS),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_plan_keys_every_one_of_its_chunks_with_one_identity() {
-        let cache = cache();
-        // Two chunks stand in for the hundred thousand a year of twenty-step ones would
-        // make: one allocation is the whole claim.
-        let stmt = stmt_from("rate(http_requests_total[5m])", HEAD_MS, 40, STEP_MS);
-        let ChunkPlan::Planned(planned) = cache.plan(identity(), &stmt, at(LATER_MS)) else {
-            panic!("the statement should plan");
-        };
-        let chunks = planned.chunks();
-        assert_eq!(chunks.len(), 2);
-        // `plan` drops the reference it made the keys with, so one count per key is a
-        // single shared allocation; a copy per key would count one for each.
-        assert!(
-            chunks
-                .iter()
-                .all(|key| key.identity_share_count() == chunks.len()),
-            "every key of a plan must share one identity allocation"
-        );
+        assert_eq!(None, plan.tail());
+        assert_partition(plan.span(), plan.cacheable(), plan.tail());
     }
 
     #[test]
     fn the_tail_is_measured_from_now_not_from_the_query_end() {
         let cache = cache();
         let stmt = stmt_from("rate(http_requests_total[5m])", HEAD_MS, 40, STEP_MS);
-        // A wall clock inside the statement's own coverage puts the last points in the
-        // tail even though the query asks for them.
-        let now_ms = HEAD_MS + CHUNK_MS;
-        let (span, chunks, direct, tail) = planned(&cache, &stmt, at(now_ms));
-        assert_partition(span, &chunks, &direct);
-        assert_eq!(chunks.len(), 1);
-        assert!(tail.is_some_and(|tail| tail.end_ms() > now_ms));
-        assert!(
-            direct
-                .iter()
-                .any(|span| span.reason() == DirectReason::Tail),
-            "the points at or after the cutoff are direct: {direct:?}"
+        // A wall clock inside the statement's own coverage puts the last points in the tail
+        // even though the query asks for them.
+        let now_ms = HEAD_MS + SPAN_MS;
+        let plan = planned(&cache, &stmt, at(now_ms));
+        assert_eq!(TimeChunk::new(HEAD_MS, now_ms), plan.cacheable());
+        assert!(plan.tail().is_some_and(|tail| tail.end_ms() > now_ms));
+        assert_partition(plan.span(), plan.cacheable(), plan.tail());
+    }
+
+    #[test]
+    fn the_cacheable_region_ends_at_the_first_point_at_the_cutoff() {
+        // A cutoff that falls between two grid points ends the cacheable region at the first
+        // point at or after it: the point on the cutoff itself is a tail point, because that
+        // is the first instant a write can still move.
+        let cache = cache();
+        let stmt = stmt_from("rate(http_requests_total[5m])", HEAD_MS, 10, STEP_MS);
+        let plan = planned(&cache, &stmt, at(HEAD_MS + 3 * STEP_MS + 1));
+        assert_eq!(
+            TimeChunk::new(HEAD_MS, HEAD_MS + 4 * STEP_MS),
+            plan.cacheable()
+        );
+        assert_partition(plan.span(), plan.cacheable(), plan.tail());
+
+        // A cutoff before the first point leaves nothing cacheable, so the whole request is a
+        // tail read.
+        let plan = planned(&cache, &stmt, at(HEAD_MS - 1));
+        assert!(plan.cacheable().is_empty());
+        assert_eq!(
+            Some(TimeChunk::new(HEAD_MS, HEAD_MS + 10 * STEP_MS)),
+            plan.tail()
         );
     }
 
@@ -1288,180 +1327,8 @@ mod tests {
         let mut stmt = stmt_from("rate(http_requests_total[5m])", HEAD_MS, 10, STEP_MS);
         stmt.interval = Duration::from_micros(500);
         assert_eq!(
-            cache.plan(identity(), &stmt, at(LATER_MS)),
-            ChunkPlan::Bypass(BypassReason::InvalidSpan)
-        );
-    }
-
-    #[test]
-    fn a_target_chunk_is_aligned_down_to_whole_steps() {
-        // 90 seconds against a 60-second step is one step, not one and a half: the query
-        // plans instead of bypassing, and every chunk is the twenty-step floor.
-        let cache = cache_targeting(Duration::from_secs(90));
-        let stmt = stmt_from("rate(http_requests_total[5m])", HEAD_MS, 40, STEP_MS);
-        let (span, chunks, direct, _) = planned(&cache, &stmt, at(LATER_MS));
-        assert_partition(span, &chunks, &direct);
-        assert!(direct.is_empty());
-        assert_eq!(2, chunks.len());
-        assert!(
-            chunks
-                .iter()
-                .all(|chunk| chunk.end_ms() - chunk.start_ms() == CHUNK_MS),
-            "every chunk is the floor: {chunks:?}"
-        );
-        assert_eq!(
-            chunks.first(),
-            Some(&TimeChunk::new(HEAD_MS, HEAD_MS + CHUNK_MS))
-        );
-
-        // A sliding window therefore keeps the same canonical bounds: one step later,
-        // the interior chunks are the very same spans.
-        let slid = stmt_from(
-            "rate(http_requests_total[5m])",
-            HEAD_MS + STEP_MS,
-            40,
-            STEP_MS,
-        );
-        let (_, slid_chunks, _, _) = planned(&cache, &slid, at(LATER_MS));
-        assert_eq!(&chunks[1..], &slid_chunks[..chunks.len() - 1]);
-
-        // A 5m target against a 2m step is above the floor: twenty steps of two minutes
-        // make 40m chunks.
-        let two_min = 2 * STEP_MS;
-        let cache = cache_targeting(CHUNK_TARGET);
-        let stmt = stmt_from("rate(http_requests_total[5m])", HEAD_MS, 40, two_min);
-        let (span, chunks, direct, _) = planned_for(
-            QueryIdentity {
-                step_ms: two_min,
-                ..identity()
-            },
-            &cache,
-            &stmt,
-            at(LATER_MS),
-        );
-        assert_partition(span, &chunks, &direct);
-        assert!(direct.is_empty());
-        assert_eq!(
-            chunks,
-            vec![
-                TimeChunk::new(HEAD_MS, HEAD_MS + CHUNK_STEPS * two_min),
-                TimeChunk::new(
-                    HEAD_MS + CHUNK_STEPS * two_min,
-                    HEAD_MS + 2 * CHUNK_STEPS * two_min
-                ),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_chunk_is_at_least_the_minimum_steps_wide() {
-        // A five-minute target against a ten-minute step cannot hold even one step, so
-        // the floor decides the width rather than the target.
-        assert_eq!(
-            Ok(MIN_CHUNK_STEPS),
-            chunk_steps(Duration::from_secs(300), 600_000)
-        );
-        // Fifteen seconds divide the same target into exactly the floor: the floor does
-        // not change a chunk it agrees with.
-        assert_eq!(
-            Ok(MIN_CHUNK_STEPS),
-            chunk_steps(Duration::from_secs(300), 15_000)
-        );
-        // Above the floor, the target is still aligned down to whole steps.
-        assert_eq!(Ok(30), chunk_steps(Duration::from_secs(300), 10_000));
-    }
-
-    #[test]
-    fn a_coarse_step_chunks_by_points_not_by_range() {
-        // Seven days at ten-minute steps is a thousand and eight points. One chunk per
-        // point would key all of them separately; twenty steps per chunk leaves fifty
-        // chunks and an eight-point remainder.
-        let cache = cache_targeting(CHUNK_TARGET);
-        let ten_min = 600_000;
-        let stmt = stmt_between(
-            "rate(http_requests_total[5m])",
-            HEAD_MS,
-            HEAD_MS + 1007 * ten_min,
-            ten_min,
-        );
-        let (span, chunks, direct, _) = planned_for(
-            QueryIdentity {
-                step_ms: ten_min,
-                ..identity()
-            },
-            &cache,
-            &stmt,
-            at(HEAD_MS + 8 * 24 * 3_600_000),
-        );
-        assert_partition(span, &chunks, &direct);
-        assert_eq!(50, chunks.len());
-        assert!(
-            chunks
-                .iter()
-                .all(|chunk| chunk.end_ms() - chunk.start_ms() == MIN_CHUNK_STEPS as i64 * ten_min),
-            "every chunk is the floor: {chunks:?}"
-        );
-        // The points that did not fill a whole chunk are read directly.
-        assert_eq!(
-            8,
-            direct
-                .iter()
-                .map(|span| (span.span().end_ms() - span.span().start_ms()) / ten_min)
-                .sum::<i64>()
-        );
-    }
-
-    #[test]
-    fn a_small_step_keeps_its_chunking() {
-        // Fifteen-second steps divide the five-minute target into exactly twenty steps,
-        // so six hours is still the seventy-two chunks it was before the floor.
-        let cache = cache_targeting(CHUNK_TARGET);
-        let stmt = stmt_between(
-            "rate(http_requests_total[5m])",
-            HEAD_MS,
-            HEAD_MS + 1440 * 15_000,
-            15_000,
-        );
-        let (span, chunks, direct, _) = planned_for(
-            QueryIdentity {
-                step_ms: 15_000,
-                ..identity()
-            },
-            &cache,
-            &stmt,
-            at(LATER_MS),
-        );
-        assert_partition(span, &chunks, &direct);
-        assert_eq!(72, chunks.len());
-        assert!(
-            chunks
-                .iter()
-                .all(|chunk| chunk.end_ms() - chunk.start_ms() == 300_000),
-            "every chunk is the five-minute target: {chunks:?}"
-        );
-    }
-
-    #[test]
-    fn a_target_coarser_than_the_step_chunks_the_minimum_steps() {
-        // A 1m target against a 2m step cannot hold even one step, so planning keeps the
-        // floor rather than an empty or one-point chunk.
-        let two_min = 2 * STEP_MS;
-        let cache = cache_targeting(Duration::from_secs(60));
-        let stmt = stmt_from("rate(http_requests_total[5m])", HEAD_MS, 20, two_min);
-        let (span, chunks, direct, _) = planned_for(
-            QueryIdentity {
-                step_ms: two_min,
-                ..identity()
-            },
-            &cache,
-            &stmt,
-            at(LATER_MS),
-        );
-        assert_partition(span, &chunks, &direct);
-        assert!(direct.is_empty());
-        assert_eq!(
-            chunks,
-            vec![TimeChunk::new(HEAD_MS, HEAD_MS + CHUNK_STEPS * two_min)]
+            cache.plan(&stmt, at(LATER_MS)),
+            PlanOutcome::Bypass(BypassReason::InvalidSpan)
         );
     }
 
@@ -1470,8 +1337,8 @@ mod tests {
         let cache = cache();
         let stmt = stmt_from("http_requests_total + 1", HEAD_MS, 10, STEP_MS);
         assert_eq!(
-            cache.plan(identity(), &stmt, at(LATER_MS)),
-            ChunkPlan::Bypass(BypassReason::NotWindowable)
+            cache.plan(&stmt, at(LATER_MS)),
+            PlanOutcome::Bypass(BypassReason::NotWindowable)
         );
     }
 
@@ -1489,45 +1356,81 @@ mod tests {
     }
 
     #[test]
-    fn a_chunk_is_never_served_to_another_table_of_the_same_name() {
+    fn candidates_include_every_span_that_reaches_into_the_request() {
         let cache = cache();
-        let key = chunk_key_at(0);
+        // A long span and a short one nested inside its start, plus one that ends before the
+        // request begins.
+        let long = SpanKey::new(identity(), TimeChunk::new(HEAD_MS, HEAD_MS + 100 * STEP_MS));
+        let nested = SpanKey::new(
+            identity(),
+            TimeChunk::new(HEAD_MS + 10 * STEP_MS, HEAD_MS + 12 * STEP_MS),
+        );
+        let early = SpanKey::new(
+            identity(),
+            TimeChunk::new(HEAD_MS - 10 * STEP_MS, HEAD_MS + 1),
+        );
+        for key in [&long, &nested, &early] {
+            assert_eq!(fill(&cache, key), Insert::Stored);
+        }
+
+        // The request starts after the nested span ends, so that one is not a candidate; the
+        // long span is, which only a scan of the whole start prefix finds.
+        let request = TimeChunk::new(HEAD_MS + 20 * STEP_MS, HEAD_MS + 30 * STEP_MS);
+        let identity = Arc::new(identity());
+        let mut candidates = cache.candidates(&identity, request);
+        candidates.sort_by_key(|key| key.start_ms());
         assert_eq!(
-            cache.insert(&key, payload(), Arc::default()),
-            Insert::Stored
+            vec![(HEAD_MS, HEAD_MS + 100 * STEP_MS)],
+            candidates
+                .iter()
+                .map(|key| (key.start_ms(), key.end_ms()))
+                .collect::<Vec<_>>()
         );
 
-        // Dropping the table and creating it again under the same name leaves the
-        // request otherwise identical and changes only the id the name resolves to.
-        let recreated = TimeChunkKey::new(
+        // A span that ends exactly where the request starts is not a candidate either.
+        let request = TimeChunk::new(HEAD_MS + 100 * STEP_MS, HEAD_MS + 110 * STEP_MS);
+        assert!(cache.candidates(&identity, request).is_empty());
+    }
+
+    #[test]
+    fn a_span_of_another_table_incarnation_is_another_entry() {
+        let cache = cache();
+        let key = chunk_key_at(0);
+        assert_eq!(fill(&cache, &key), Insert::Stored);
+
+        // Dropping the table and creating it again under the same name leaves the request
+        // otherwise identical and changes only the id the name resolves to.
+        let recreated = SpanKey::new(
             QueryIdentity {
                 table_id: RECREATED_TABLE_ID,
                 ..identity()
             },
-            key.chunk(),
+            TimeChunk::new(key.start_ms(), key.end_ms()),
         );
-        assert_eq!(cache.lookup(&recreated), Lookup::Miss(MissReason::NotFound));
+        assert_eq!(
+            cache.lookup(&recreated),
+            Lookup::Miss(MissReason::NotFound),
+            "the key is another incarnation's, so nothing answers it"
+        );
         assert_eq!(
             cache.entry_count(),
             1,
-            "the chunk of the table that still exists is untouched"
+            "the span of the table that still exists is untouched"
         );
+        assert!(matches!(cache.lookup(&key), Lookup::Hit { .. }));
     }
 
     #[test]
-    fn a_chunk_of_another_output_schema_is_another_entry() {
+    fn a_span_of_another_output_schema_is_another_entry() {
         let cache = cache();
         let key = chunk_key_at(0);
-        assert_eq!(
-            cache.insert(&key, payload(), Arc::default()),
-            Insert::Stored
-        );
+        assert_eq!(fill(&cache, &key), Insert::Stored);
 
         // The metric engine alters a table in place when a new label appears: the name,
         // the id it resolves to, and every other dimension stay the same, and only the
-        // shape of the rows changes, so a chunk of the table before the ALTER must not
+        // shape of the rows changes, so a span of the table before the ALTER must not
         // answer the request after it.
-        let altered = TimeChunkKey::new(
+        let altered = SpanKey::new(
             QueryIdentity {
                 output_schema: PlanSchema::of(&ArrowSchema::new(vec![
                     Field::new("greptime_value", ArrowDataType::Float64, true),
@@ -1535,7 +1438,7 @@ mod tests {
                 ])),
                 ..identity()
             },
-            key.chunk(),
+            TimeChunk::new(key.start_ms(), key.end_ms()),
         );
         assert_eq!(cache.lookup(&altered), Lookup::Miss(MissReason::NotFound));
         // ... while the shape that filled it is served.
@@ -1564,17 +1467,31 @@ mod tests {
     }
 
     #[test]
-    fn a_missed_chunk_is_filled_and_then_hit() {
+    fn a_missed_span_is_filled_and_then_hit() {
         let cache = cache();
         let key = chunk_key_at(0);
         assert_eq!(cache.lookup(&key), Lookup::Miss(MissReason::NotFound));
+        assert_eq!(fill(&cache, &key), Insert::Stored);
+        assert!(matches!(cache.lookup(&key), Lookup::Hit { .. }));
+        // A lookup answers the entry, it does not count a hit: only the caller's coverage
+        // cursor knows which of the candidates it merged.
+        assert_eq!(cache.hit_count(), 0);
+        assert_eq!(cache.entry_count(), 1);
+    }
+
+    #[test]
+    fn a_fill_records_the_span_of_source_data_it_read() {
+        // The record a probe would read: the span the fill declared, kept beside the payload
+        // and compared by nothing on the request path.
+        let cache = cache();
+        let key = chunk_key_at(0);
+        let dependency = TimeChunk::new(key.start_ms() - 5 * STEP_MS, key.end_ms());
         assert_eq!(
-            cache.insert(&key, payload(), Arc::default()),
+            cache.insert(&key, dependency, payload(), Arc::default()),
             Insert::Stored
         );
-        assert!(matches!(cache.lookup(&key), Lookup::Hit { .. }));
-        assert_eq!(cache.hit_count(), 1);
-        assert_eq!(cache.entry_count(), 1);
+        assert_eq!(Some(dependency), cache.entry_dependency(&key));
+        assert_eq!(None, cache.entry_dependency(&chunk_key_at(1)));
     }
 
     #[tokio::test]
@@ -1582,14 +1499,11 @@ mod tests {
         // A ttl short enough to wait out: the age moka counts is the cache's whole
         // freshness rule, so an entry leaves by reaching it and for no other reason.
         let config =
-            PromqlRollupCacheConfig::new(1 << 20, Duration::ZERO, CHUNK, Duration::from_millis(50))
+            PromqlRollupCacheConfig::new(1 << 20, Duration::ZERO, Duration::from_millis(50))
                 .expect("the test configuration is valid");
         let cache = PromqlRollupCache::new(config);
         let key = chunk_key_at(0);
-        assert_eq!(
-            cache.insert(&key, payload(), Arc::default()),
-            Insert::Stored
-        );
+        assert_eq!(fill(&cache, &key), Insert::Stored);
         assert!(matches!(cache.lookup(&key), Lookup::Hit { .. }));
 
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1607,12 +1521,12 @@ mod tests {
             Entry::weigh(&chunk_key_at(0), &payload(), &CachedAnnotations::default())
                 .expect("the test entry fits a weight"),
         );
-        let tiny = PromqlRollupCacheConfig::new(per_entry * 2, Duration::ZERO, CHUNK, TTL)
+        let tiny = PromqlRollupCacheConfig::new(per_entry * 2, Duration::ZERO, TTL)
             .expect("the test configuration is valid");
         let cache = PromqlRollupCache::new(tiny);
         for index in 0..6 {
             let key = chunk_key_at(index);
-            cache.insert(&key, payload(), Arc::default());
+            assert_eq!(fill(&cache, &key), Insert::Stored);
         }
         assert_eq!(cache.entry_count(), 2);
     }
@@ -1626,12 +1540,12 @@ mod tests {
             "rate(http_requests_total{{code=\"{}\"}}[5m])",
             "5".repeat(200)
         );
-        let long = TimeChunkKey::new(
+        let long = SpanKey::new(
             QueryIdentity {
                 query: selector.clone(),
                 ..identity()
             },
-            short.chunk(),
+            TimeChunk::new(short.start_ms(), short.end_ms()),
         );
         let empty = payload();
         let annotations = CachedAnnotations::default();
@@ -1642,7 +1556,10 @@ mod tests {
         let long_weight = u64::from(
             Entry::weigh(&long, &empty, &annotations).expect("the long key fits a weight"),
         );
-        assert_eq!(short_weight, ENTRY_OVERHEAD_BYTES + short.bytes());
+        assert_eq!(
+            short_weight,
+            ENTRY_OVERHEAD_BYTES + DESCRIPTOR_BYTES + short.bytes()
+        );
         assert_eq!(
             long_weight - short_weight,
             u64::try_from(selector.len() - identity().query.len()).unwrap(),
@@ -1651,8 +1568,8 @@ mod tests {
     }
 
     #[test]
-    fn a_chunk_too_large_for_a_weight_is_never_stored() {
-        // A weight is a `u32`: a chunk that does not fit one must be refused rather than
+    fn a_span_too_large_for_a_weight_is_never_stored() {
+        // A weight is a `u32`: a span that does not fit one must be refused rather than
         // clamped, which would charge it a few bytes and let it stay resident.
         assert_eq!(Some(42), cache_weight(42));
         assert_eq!(Some(u32::MAX), cache_weight(u64::from(u32::MAX)));
@@ -1663,28 +1580,27 @@ mod tests {
     #[test]
     fn configuration_validation_rejects_disabled_bounds() {
         assert_eq!(
-            PromqlRollupCacheConfig::new(0, Duration::ZERO, CHUNK, TTL),
+            PromqlRollupCacheConfig::new(0, Duration::ZERO, TTL),
             Err(ConfigError::Bytes)
         );
         assert_eq!(
-            PromqlRollupCacheConfig::new(1 << 20, Duration::ZERO, Duration::ZERO, TTL),
-            Err(ConfigError::Chunk)
-        );
-        assert_eq!(
-            PromqlRollupCacheConfig::new(1 << 20, Duration::ZERO, CHUNK, Duration::ZERO),
+            PromqlRollupCacheConfig::new(1 << 20, Duration::ZERO, Duration::ZERO),
             Err(ConfigError::Ttl)
         );
         // A zero tail is a valid configuration: it caches every point the query asks
         // for, which is what a test that runs at wall-clock time wants.
-        assert!(PromqlRollupCacheConfig::new(1 << 20, Duration::ZERO, CHUNK, TTL).is_ok());
+        let valid = PromqlRollupCacheConfig::new(1 << 20, Duration::ZERO, TTL)
+            .expect("a positive configuration is valid");
+        assert_eq!(valid.max_bytes(), 1 << 20);
+        assert_eq!(valid.tail(), Duration::ZERO);
+        assert_eq!(valid.ttl(), TTL);
         // The longest ttl moka accepts is valid, and a millisecond more is not: a longer
         // one would panic the builder instead of failing here.
-        assert!(PromqlRollupCacheConfig::new(1 << 20, Duration::ZERO, CHUNK, MAX_TTL).is_ok());
+        assert!(PromqlRollupCacheConfig::new(1 << 20, Duration::ZERO, MAX_TTL).is_ok());
         assert_eq!(
             PromqlRollupCacheConfig::new(
                 1 << 20,
                 Duration::ZERO,
-                CHUNK,
                 MAX_TTL + Duration::from_millis(1)
             ),
             Err(ConfigError::Ttl)
