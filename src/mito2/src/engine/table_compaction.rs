@@ -64,9 +64,7 @@ pub fn is_table_compaction_metadata_compatible(
     captured: &RegionMetadata,
     current: &RegionMetadata,
 ) -> bool {
-    captured.region_id == current.region_id
-        && captured.partition_expr_version == current.partition_expr_version
-        && captured.partition_expr == current.partition_expr
+    crate::compaction::compactor::same_compaction_partition(captured, current)
 }
 
 impl MitoEngine {
