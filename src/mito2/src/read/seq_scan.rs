@@ -744,13 +744,17 @@ impl RegionScanner for SeqScan {
             // rather than claiming pushdown that discovery cannot honor.
             return vec![false; filter_exprs.len()];
         }
-        // Prepared counts did not see the dynamic predicate.
-        self.properties.clear_exact_num_rows();
-        self.statistics_split = None;
-        self.stream_ctx.add_dyn_filter_to_predicate(filter_exprs)
+        let matched = self.stream_ctx.add_dyn_filter_to_predicate(filter_exprs);
+        if matched.iter().copied().any(std::convert::identity) {
+            // Prepared counts did not see the dynamic predicate.
+            self.properties.mask_for_dyn_filters();
+            self.statistics_split = None;
+        }
+        matched
     }
 
     fn reset_state(&mut self) {
+        self.properties.clear_dyn_filters_mask();
         self.stream_ctx.input.predicate.clear_dyn_filters();
         let num_workers = common_stat::get_total_cpu_cores().max(1);
         self.pruner = Arc::new(Pruner::new(self.stream_ctx.clone(), num_workers));
