@@ -50,9 +50,8 @@ use crate::tests::test_util::{
 
 /// One point per minute from 20 to 65 minutes past the epoch, in milliseconds.
 ///
-/// The window starts on a chunk bound because chunk bounds are canonical: a chunk
-/// is twenty steps, so its bounds are multiples of twenty minutes and a window
-/// that does not start on one holds no whole chunk.
+/// The window starts on a whole minute because it stands for a range query, and a span key is
+/// whatever span an execution covered, so no bound has to be aligned to anything.
 fn cache_ts_ms() -> Vec<i64> {
     (20..=65).map(|minute| minute * 60_000).collect()
 }
@@ -139,12 +138,11 @@ fn cache_range_query(query: &str) -> PromRangeQuery<'_> {
     PromRangeQuery::new(query, "1200", "3900", "60", "60")
 }
 
-/// A repeated range is served from memory, except the part inside the tail: the
-/// 20..39 minute points are one whole chunk, 40..43 the partial chunk that is never
-/// keyed as a whole one, and 44..65 the tail.
+/// A repeated range is served from memory, except the part inside the tail: the 20..43
+/// minute points are one stored span, and 44..65 are the tail.
 ///
 /// A row written after the fill separates the two paths: the tail re-reads storage
-/// and reports it, the cached chunk keeps answering what it read.
+/// and reports it, the stored span keeps answering what it read until it reaches the ttl.
 #[tokio::test]
 async fn test_rollup_cache_ttl_hit_and_tail_bypass() {
     let instance =
@@ -165,17 +163,17 @@ async fn test_rollup_cache_ttl_hit_and_tail_bypass() {
     assert_eq!(
         1,
         cache.entry_count(),
-        "the request filled the one whole chunk before the tail"
+        "the request filled the one span before the tail"
     );
 
-    // The same range again: the whole chunk is served from memory, and the spans
-    // outside it (the 40..43 minute edge and the 44..65 minute tail) are executed.
+    // The same range again: the stored span is served from memory and the 44..65 minute
+    // tail is executed.
     let warm = promql_range_points(&app, &query).await;
     assert_eq!(cache_answer(1.0, &[]), warm);
-    assert_eq!(1, cache.hit_count(), "the repeat hit the one chunk");
+    assert_eq!(1, cache.hit_count(), "the repeat hit the one span");
     assert_eq!(1, cache.entry_count(), "a hit stores nothing new");
 
-    // Two rows move: one inside the cached chunk, one inside the tail.
+    // Two rows move: one inside the stored span, one inside the tail.
     write_cache_point(&frontend, "cache_hit", 30, 2.5).await;
     write_cache_point(&frontend, "cache_hit", 44, 2.5).await;
     assert!(
@@ -189,13 +187,9 @@ async fn test_rollup_cache_ttl_hit_and_tail_bypass() {
     assert_eq!(
         cache_answer(1.0, &[(44, 2.5)]),
         after_write,
-        "the tail re-read storage, the cached chunk answered what it read"
+        "the tail re-read storage, the stored span answered what it read"
     );
-    assert_eq!(
-        2,
-        cache.hit_count(),
-        "the second repeat hit the chunk again"
-    );
+    assert_eq!(2, cache.hit_count(), "the second repeat hit the span again");
     assert_eq!(1, cache.entry_count(), "the tail filled nothing");
 }
 
@@ -214,24 +208,24 @@ async fn test_rollup_cache_reset_and_nocache() {
     let app = prometheus_http_app(&frontend);
     let query = cache_range_query("sum(cache_reset)");
 
-    // Two whole chunks cover 20..59 minutes, and the 60th minute starts a third
-    // one the request does not fill, so 60..65 are read directly.
-    let chunks = 2;
+    // Every point is older than the wall-clock tail, so one span covers the whole range
+    // and the cold request fills it.
+    let spans = 1;
     let cold = promql_range_points(&app, &query).await;
     assert_eq!(cache_answer(1.0, &[]), cold, "one point per minute");
     assert_eq!(0, cache.hit_count(), "a cold request serves nothing");
-    assert_eq!(chunks, cache.entry_count(), "and fills both chunks");
+    assert_eq!(spans, cache.entry_count(), "and fills the span it read");
 
     let warm = promql_range_points(&app, &query).await;
     assert_eq!(cache_answer(1.0, &[]), warm);
     assert_eq!(
-        chunks,
+        spans,
         cache.hit_count(),
-        "the repeat is served from both chunks"
+        "the repeat is served from the span"
     );
-    assert_eq!(chunks, cache.entry_count(), "a hit stores nothing new");
+    assert_eq!(spans, cache.entry_count(), "a hit stores nothing new");
 
-    // Move a row of the cached chunk, so a request that reads storage can be told
+    // Move a row of the stored span, so a request that reads storage can be told
     // apart from one that answers from memory.
     write_cache_point(&frontend, "cache_reset", 30, 2.5).await;
 
@@ -244,11 +238,11 @@ async fn test_rollup_cache_reset_and_nocache() {
         "the request after the reset reports what storage holds now"
     );
     assert_eq!(
-        chunks,
+        spans,
         cache.hit_count(),
         "that request served nothing from memory"
     );
-    assert_eq!(chunks, cache.entry_count(), "and filled the chunks again");
+    assert_eq!(spans, cache.entry_count(), "and filled the span again");
 
     write_cache_point(&frontend, "cache_reset", 30, 3.5).await;
     let bypassed =
@@ -258,8 +252,8 @@ async fn test_rollup_cache_reset_and_nocache() {
         bypassed,
         "nocache=1 reads storage instead of the entry"
     );
-    assert_eq!(chunks, cache.hit_count(), "nocache=1 hit neither chunk");
-    assert_eq!(chunks, cache.entry_count(), "and left both chunks in place");
+    assert_eq!(spans, cache.hit_count(), "nocache=1 hit no span");
+    assert_eq!(spans, cache.entry_count(), "and left the span in place");
 
     let served = promql_range_points(&app, &query).await;
     assert_eq!(
@@ -268,9 +262,9 @@ async fn test_rollup_cache_reset_and_nocache() {
         "the entry outlived the bypassing request"
     );
     assert_eq!(
-        2 * chunks,
+        2 * spans,
         cache.hit_count(),
-        "the request after it hit both chunks"
+        "the request after it hit the span again"
     );
 }
 
