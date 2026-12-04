@@ -28,7 +28,7 @@ use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
 use crate::error::Error;
 use crate::manifest::action::RegionEdit;
-use crate::request::{RegionEditRequest, WorkerRequest};
+use crate::request::{RegionEditKind, RegionEditRequest, WorkerRequest};
 use crate::test_util;
 use crate::test_util::{CreateRequestBuilder, TestEnv};
 
@@ -148,8 +148,9 @@ fn only_file(engine: &MitoEngine, region: RegionId) -> crate::sst::file::FileMet
 /// Adopts `source_file` into `target` the way a repartition publishes it: the bytes stay
 /// source-owned and the holder re-marks the handle at its own admission barrier.
 ///
-/// The edit takes the copy-reference lane the production copy path uses: it keeps whatever proof
-/// the source's flush stated, while an external edit would drop it.
+/// The edit takes an internal import: the object is not visible to the target yet, and an
+/// internal caller vouches that the bytes are the source's flush output, so the proof the
+/// source stated travels with the file. An external edit would drop it.
 async fn adopt_file(
     engine: &MitoEngine,
     target: RegionId,
@@ -157,7 +158,7 @@ async fn adopt_file(
 ) {
     let provenance = source_file.row_sequence_provenance;
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let request = RegionEditRequest::new(
+    let mut request = RegionEditRequest::new(
         target,
         RegionEdit {
             files_to_add: vec![source_file],
@@ -165,8 +166,10 @@ async fn adopt_file(
         },
         false,
         tx,
-    )
-    .for_copy_region();
+    );
+    // An internal import keeps the proof a not-yet-visible object states; `new` alone marks
+    // the caller external, which is the lane that must prove nothing.
+    request.kind = RegionEditKind::Import { external: false };
     engine
         .inner
         .workers

@@ -1599,11 +1599,7 @@ impl Waiters {
 /// Transient execution semantics; this is never serialized into the manifest.
 #[derive(Debug)]
 pub(crate) enum RegionEditKind {
-    Import {
-        external: bool,
-    },
-    #[cfg(feature = "enterprise")]
-    Compaction(Box<crate::engine::table_compaction::PublicationContext>),
+    Import { external: bool },
 }
 
 /// Request to edit a region directly.
@@ -1644,20 +1640,12 @@ impl RegionEditRequest {
         self.staging_partition_expr = Some(partition_expr);
         self
     }
-
-    /// Preserves the provenance of SSTs copied from a source region's manifest.
-    pub(crate) fn for_copy_region(mut self) -> Self {
-        self.kind = RegionEditKind::Import { external: false };
-        self
-    }
 }
 
 /// Whether the worker needs to install the edit in the in-memory version.
 #[derive(Debug)]
 pub(crate) enum RegionEditOutcome {
     Written,
-    #[cfg(feature = "enterprise")]
-    AlreadyApplied,
 }
 
 /// Notifies the region of the result of editing its manifest.

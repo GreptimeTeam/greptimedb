@@ -69,6 +69,7 @@ use crate::schedule::CancellableTaskState;
 use crate::schedule::scheduler::{Job, SchedulerRef};
 use crate::sst::file::{FileMeta, RowSequenceProvenance, UncommittedSsts};
 use crate::sst::parquet::metadata::{extract_primary_key_range, has_deduped_sst_marker};
+use crate::sst::parquet::writer::SstWriteContext;
 use crate::sst::parquet::{
     DEFAULT_READ_BATCH_SIZE, DEFAULT_ROW_GROUP_SIZE, SstInfo, WriteOptions, flat_format,
     row_group_size_for,
@@ -932,8 +933,14 @@ impl MemtableSstWriter {
             let task = common_runtime::spawn_global(async move {
                 let _permit = semaphore.acquire().await.unwrap();
                 let mut metrics = Metrics::new(write_type);
+                // A cancellation can abort the write after a file exists, so each file is tracked
+                // before it is created.
+                let context = SstWriteContext {
+                    guard: Some(Arc::new(uncommitted.clone())),
+                    ..Default::default()
+                };
                 let ssts = access_layer
-                    .write_sst(write_request, &write_opts, &mut metrics)
+                    .write_sst_with_context(write_request, &write_opts, &mut metrics, context)
                     .await?;
                 uncommitted.track(&ssts);
                 file_total.inc_by(ssts.len() as u64);
@@ -1903,15 +1910,22 @@ impl FlushStatus {
 #[cfg(test)]
 mod tests {
     use api::v1::{OpType, Rows};
+    use common_base::readable_size::ReadableSize;
     use common_error::ext::{ErrorExt, RetryHint};
     use common_error::status_code::StatusCode;
     use datatypes::arrow::datatypes::Schema;
     use datatypes::arrow::record_batch::RecordBatch;
     use mito_codec::row_converter::build_primary_key_codec;
+    use object_store::ObjectStore;
+    use object_store::layers::mock::{
+        Buffer, Metadata, MockLayer, MockLayerBuilder, Result as MockResult, Write, Writer,
+    };
+    use object_store::services::Memory;
     use tokio::sync::oneshot;
 
     use super::*;
     use crate::cache::CacheManager;
+    use crate::cache::write_cache::{WriteCache, WriteCacheUploadStoreWrapper};
     use crate::error::InvalidSchedulerStateSnafu;
     use crate::memtable::bulk::part::BulkPartConverter;
     use crate::memtable::time_series::TimeSeriesMemtableBuilder;
@@ -1952,19 +1966,33 @@ mod tests {
             request_sender,
             listener: WorkerListener::default(),
             manifest_ctx,
-            sst_writer: MemtableSstWriter {
+            sst_writer: new_test_sst_writer(
+                env,
                 region_id,
-                kind: MemtableWriteKind::Flush(reason),
-                access_layer: env.access_layer.clone(),
-                engine_config: Arc::new(MitoConfig::default()),
-                row_group_size: None,
-                cache_manager: Arc::new(CacheManager::default()),
-                hook: None,
-                index_options: IndexOptions::default(),
-                write_semaphore: Arc::new(Semaphore::new(2)),
-                partition_expr: None,
-            },
+                reason,
+                Arc::new(CacheManager::default()),
+            ),
             durability_barrier: DurabilityBarrier::noop(),
+        }
+    }
+
+    fn new_test_sst_writer(
+        env: &SchedulerEnv,
+        region_id: RegionId,
+        reason: FlushReason,
+        cache_manager: CacheManagerRef,
+    ) -> MemtableSstWriter {
+        MemtableSstWriter {
+            region_id,
+            kind: MemtableWriteKind::Flush(reason),
+            access_layer: env.access_layer.clone(),
+            engine_config: Arc::new(MitoConfig::default()),
+            row_group_size: None,
+            cache_manager,
+            hook: None,
+            index_options: IndexOptions::default(),
+            write_semaphore: Arc::new(Semaphore::new(2)),
+            partition_expr: None,
         }
     }
 
@@ -2432,6 +2460,118 @@ mod tests {
             .await
             .unwrap();
         assert!(entries.iter().all(|entry| entry.path() != path));
+    }
+
+    /// Completes an upload, cancels `state`, then stalls, so the writing task is aborted after
+    /// its object exists.
+    struct StallAfterUploadWriter {
+        inner: Writer,
+        state: CancellableTaskState,
+    }
+
+    impl Write for StallAfterUploadWriter {
+        async fn write(&mut self, bs: Buffer) -> MockResult<()> {
+            self.inner.write(bs).await
+        }
+
+        async fn close(&mut self) -> MockResult<Metadata> {
+            self.inner.close().await?;
+            self.state.request_cancel();
+            std::future::pending().await
+        }
+
+        async fn abort(&mut self) -> MockResult<()> {
+            self.inner.abort().await
+        }
+    }
+
+    struct StallAfterUploadStoreWrapper(MockLayer);
+
+    impl WriteCacheUploadStoreWrapper for StallAfterUploadStoreWrapper {
+        fn wrap(&self, store: ObjectStore, _op_type: OperationType) -> ObjectStore {
+            store.layer(self.0.clone())
+        }
+    }
+
+    async fn count_parquet_files(store: &ObjectStore) -> usize {
+        let entries = store.list_with("/").recursive(true).await.unwrap();
+        entries
+            .iter()
+            .filter(|entry| entry.path().ends_with(".parquet"))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn test_cancelled_write_deletes_uploaded_sst() {
+        let env = SchedulerEnv::new().await;
+        let state = CancellableTaskState::new();
+        let writer_state = state.clone();
+        let layer = MockLayerBuilder::default()
+            .writer_factory(Arc::new(move |_, _, inner| {
+                Box::new(StallAfterUploadWriter {
+                    inner,
+                    state: writer_state.clone(),
+                })
+            }))
+            .build()
+            .unwrap();
+        let local_store = ObjectStore::new(Memory::default()).unwrap();
+        let write_cache = WriteCache::new(
+            local_store.clone(),
+            ReadableSize::mb(10),
+            None,
+            None,
+            false,
+            env.access_layer.puffin_manager_factory().clone(),
+            env.access_layer.intermediate_manager().clone(),
+            None,
+        )
+        .await
+        .unwrap()
+        .with_upload_store_wrapper(Some(Arc::new(StallAfterUploadStoreWrapper(layer))));
+        let cache_manager = Arc::new(
+            CacheManager::builder()
+                .write_cache(Some(Arc::new(write_cache)))
+                .build(),
+        );
+
+        let mut builder = VersionControlBuilder::new();
+        builder.set_memtable_builder(Arc::new(TimeSeriesMemtableBuilder::default()));
+        let version_control = builder.build();
+        write_rows_to_version(&version_control.current().version, "host0", 0, 10);
+        version_control.freeze_mutable().unwrap();
+        let version = version_control.current().version;
+        let writer = new_test_sst_writer(
+            &env,
+            builder.region_id(),
+            FlushReason::Manual,
+            cache_manager.clone(),
+        );
+        let uncommitted = UncommittedSsts::new(
+            builder.region_id(),
+            env.access_layer.clone(),
+            Some(cache_manager),
+        );
+
+        // The write returns once its task, cancelled after the parquet upload, is aborted.
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            writer.write_ssts(&version, &state, &uncommitted),
+        )
+        .await
+        .expect("cancelled write must return");
+        assert!(
+            matches!(result, Err(Error::FlushCancelled { .. })),
+            "{result:?}"
+        );
+        let remote_store = env.access_layer.object_store();
+        assert_eq!(1, count_parquet_files(remote_store).await);
+        assert_eq!(1, count_parquet_files(&local_store).await);
+        assert_eq!(1, uncommitted.num_tracked_files());
+
+        uncommitted.cleanup_for_test().await.unwrap();
+        assert_eq!(0, count_parquet_files(remote_store).await);
+        assert_eq!(0, count_parquet_files(&local_store).await);
     }
 
     #[tokio::test]

@@ -76,12 +76,19 @@ impl State for DowngradeLeaderRegion {
                     ctx.persistent_ctx.region_ids
                 );
             }
-            Err(error::Error::ExceededDeadline { .. }) => {
+            Err(err @ error::Error::ExceededDeadline { .. }) => {
                 info!(
                     "Downgrade region leader exceeded deadline, region: {:?}",
                     ctx.persistent_ctx.region_ids
                 );
                 // Rollbacks the metadata if procedure is timeout
+                ctx.volatile_ctx.rollback_reason = Some(err.to_string());
+                return Ok((Box::new(UpdateMetadata::Rollback), Status::executing(false)));
+            }
+            Err(err @ error::Error::LeaderHoldsSkipWalWrites { .. }) => {
+                warn!(err; "Rolling back the migration of regions {:?}", ctx.persistent_ctx.region_ids);
+                // The leader keeps the rows, since the candidate may not recover them.
+                ctx.volatile_ctx.rollback_reason = Some(err.to_string());
                 return Ok((Box::new(UpdateMetadata::Rollback), Status::executing(false)));
             }
             Err(err) => {
@@ -145,6 +152,7 @@ impl DowngradeLeaderRegion {
             metadata_last_entry_id,
             exists,
             error,
+            ..
         } = reply;
 
         if let Some(error) = error {
@@ -205,7 +213,7 @@ impl DowngradeLeaderRegion {
     ///
     /// Retry:
     /// - [MailboxTimeout](error::Error::MailboxTimeout), Timeout.
-    /// - The Datanode replies with a retryable error.
+    /// - The Datanode replies, without the `has_skip_wal_writes` flag, with a retryable error.
     /// - The Datanode replies, without an error, that the region doesn't exist. A closing
     ///   region leaves the region map while its manifest write may still be in flight.
     ///
@@ -216,6 +224,8 @@ impl DowngradeLeaderRegion {
     /// - [MailboxReceiver](error::Error::MailboxReceiver), The sender is dropped without sending (impossible).
     /// - [UnexpectedInstructionReply](error::Error::UnexpectedInstructionReply).
     /// - [ExceededDeadline](error::Error::ExceededDeadline)
+    /// - [LeaderHoldsSkipWalWrites](error::Error::LeaderHoldsSkipWalWrites), a reply carries the
+    ///   `has_skip_wal_writes` flag.
     /// - Invalid JSON.
     async fn downgrade_region(&self, ctx: &mut Context) -> Result<()> {
         let region_ids = &ctx.persistent_ctx.region_ids;
@@ -262,6 +272,13 @@ impl DowngradeLeaderRegion {
                     .fail();
                 };
 
+                if let Some(reply) = replies.iter().find(|reply| reply.has_skip_wal_writes) {
+                    return error::LeaderHoldsSkipWalWritesSnafu {
+                        region_id: reply.region_id,
+                        peer_id: leader.id,
+                    }
+                    .fail();
+                }
                 let mut result = Ok(());
                 for reply in replies {
                     let handled = self.handle_downgrade_region_reply(ctx, &reply, &now);
@@ -351,6 +368,7 @@ impl DowngradeLeaderRegion {
     ///
     /// Abort:
     /// - ExceededDeadline
+    /// - LeaderHoldsSkipWalWrites
     async fn downgrade_region_with_retry(&self, ctx: &mut Context) -> Result<()> {
         let mut retry = 0;
 
@@ -362,6 +380,8 @@ impl DowngradeLeaderRegion {
                 // Throws the error immediately if the procedure exceeded the deadline.
                 if matches!(err, error::Error::ExceededDeadline { .. }) {
                     error!(err; "Failed to downgrade region leader, regions: {:?}, exceeded deadline", ctx.persistent_ctx.region_ids);
+                    return Err(err);
+                } else if matches!(err, error::Error::LeaderHoldsSkipWalWrites { .. }) {
                     return Err(err);
                 } else if matches!(err, error::Error::PusherNotFound { .. }) {
                     // Throws the error immediately if the datanode is unreachable.
@@ -402,9 +422,10 @@ mod tests {
     use common_meta::key::table_route::TableRouteValue;
     use common_meta::key::test_utils::new_test_table_info;
     use common_meta::peer::Peer;
-    use common_meta::rpc::router::{Region, RegionRoute};
+    use common_meta::rpc::router::{LeaderState, Region, RegionRoute};
     use common_meta::wal_provider::RegionWalOptions;
     use store_api::storage::RegionId;
+    use tokio::sync::mpsc::error::TryRecvError;
     use tokio::time::Instant;
 
     use super::*;
@@ -430,14 +451,17 @@ mod tests {
     }
 
     async fn prepare_table_metadata(ctx: &Context, wal_options: RegionWalOptions) {
-        let region_id = ctx.persistent_ctx.region_ids[0];
-        let table_info = new_test_table_info(region_id.table_id());
-        let region_routes = vec![RegionRoute {
-            region: Region::new_test(region_id),
-            leader_peer: Some(ctx.persistent_ctx.from_peer.clone()),
-            follower_peers: vec![ctx.persistent_ctx.to_peer.clone()],
-            ..Default::default()
-        }];
+        let region_ids = &ctx.persistent_ctx.region_ids;
+        let table_info = new_test_table_info(region_ids[0].table_id());
+        let region_routes = region_ids
+            .iter()
+            .map(|region_id| RegionRoute {
+                region: Region::new_test(*region_id),
+                leader_peer: Some(ctx.persistent_ctx.from_peer.clone()),
+                follower_peers: vec![ctx.persistent_ctx.to_peer.clone()],
+                ..Default::default()
+            })
+            .collect();
         ctx.table_metadata_manager
             .create_table_metadata(
                 table_info,
@@ -488,7 +512,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_procedure_exceeded_deadline() {
-        let state = DowngradeLeaderRegion::default();
+        let mut state = DowngradeLeaderRegion::default();
         let persistent_context = new_persistent_context();
         let env = TestingEnv::new();
         let mut ctx = env.context_factory().new_context(persistent_context);
@@ -507,6 +531,12 @@ mod tests {
             .unwrap_err();
         assert_matches!(err, Error::ExceededDeadline { .. });
         assert!(!err.is_retryable());
+
+        let procedure_ctx = new_procedure_context();
+        let (mut rollback, _) = state.next(&mut ctx, &procedure_ctx).await.unwrap();
+        let (mut abort, _) = rollback.next(&mut ctx, &procedure_ctx).await.unwrap();
+        let error = abort.next(&mut ctx, &procedure_ctx).await.unwrap_err();
+        assert!(error.to_string().contains("Exceeded deadline"), "{error}");
     }
 
     #[tokio::test]
@@ -606,6 +636,7 @@ mod tests {
             metadata_last_entry_id: None,
             exists: false,
             error: None,
+            has_skip_wal_writes: false,
         };
         let failed = DowngradeRegionReply {
             region_id: RegionId::new(1024, 2),
@@ -617,6 +648,7 @@ mod tests {
                 "non retryable mocked",
                 RetryHint::NonRetryable,
             )),
+            has_skip_wal_writes: false,
         };
         let downgraded = DowngradeRegionReply {
             region_id: RegionId::new(1024, 3),
@@ -624,6 +656,7 @@ mod tests {
             metadata_last_entry_id: None,
             exists: true,
             error: None,
+            has_skip_wal_writes: false,
         };
 
         for (replies, retryable) in [
@@ -843,6 +876,7 @@ mod tests {
                     metadata_last_entry_id: None,
                     exists: false,
                     error: None,
+                    has_skip_wal_writes: false,
                 },
                 DowngradeRegionReply {
                     region_id: downgraded_region_id,
@@ -850,6 +884,7 @@ mod tests {
                     metadata_last_entry_id: Some(2),
                     exists: true,
                     error: None,
+                    has_skip_wal_writes: false,
                 },
             ];
             Ok(new_downgrade_regions_reply(id, replies))
@@ -907,5 +942,159 @@ mod tests {
         let (next, _) = state.next(&mut ctx, &procedure_ctx).await.unwrap();
         let update_metadata = next.as_any().downcast_ref::<UpdateMetadata>().unwrap();
         assert_matches!(update_metadata, UpdateMetadata::Rollback);
+    }
+
+    /// A leader that holds rows that are not in its WAL keeps the region: the procedure rolls the
+    /// whole batch back at once instead of retrying or taking the region over, whatever an
+    /// earlier reply of the batch says.
+    #[tokio::test]
+    async fn test_next_rolls_back_if_leader_holds_skip_wal_writes() {
+        for error in [
+            None,
+            Some(InstructionError::legacy_internal_retryable("flush failed")),
+        ] {
+            let mut state = Box::<DowngradeLeaderRegion>::default();
+            let region_ids = vec![RegionId::new(1024, 1), RegionId::new(1024, 2)];
+            let persistent_context = PersistentContext::new(
+                vec![("greptime".into(), "public".into())],
+                Peer::empty(1),
+                Peer::empty(2),
+                region_ids.clone(),
+                Duration::from_millis(1000),
+                RegionMigrationTriggerReason::Unknown,
+            );
+            let from_peer_id = persistent_context.from_peer.id;
+
+            let mut env = TestingEnv::new();
+            let mut ctx = env.context_factory().new_context(persistent_context);
+            prepare_table_metadata(&ctx, HashMap::default()).await;
+            let procedure_ctx = new_procedure_context();
+            UpdateMetadata::Downgrade
+                .downgrade_leader_region(&mut ctx, &procedure_ctx.provider)
+                .await
+                .unwrap();
+            let table_metadata_manager = env.table_metadata_manager().clone();
+            let leader_states = || async {
+                let table_route = table_metadata_manager
+                    .table_route_manager()
+                    .table_route_storage()
+                    .get(1024)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                table_route
+                    .region_routes()
+                    .unwrap()
+                    .iter()
+                    .map(|route| (route.region.id, route.leader_state))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                region_ids
+                    .iter()
+                    .map(|region_id| (*region_id, Some(LeaderState::Downgrading)))
+                    .collect::<Vec<_>>(),
+                leader_states().await
+            );
+            let mailbox_ctx = env.mailbox_context();
+            let mailbox = mailbox_ctx.mailbox().clone();
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            mailbox_ctx
+                .insert_heartbeat_response_receiver(Channel::Datanode(from_peer_id), tx)
+                .await;
+
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let attempts_moved = attempts.clone();
+            send_mock_reply(mailbox, rx, move |id| {
+                attempts_moved.fetch_add(1, Ordering::Relaxed);
+                let unflagged = DowngradeRegionReply {
+                    region_id: RegionId::new(1024, 1),
+                    last_entry_id: error.is_none().then_some(1),
+                    exists: true,
+                    error: error.clone(),
+                    ..Default::default()
+                };
+                // A follower reports the flag with its last entry id, a failed flush with its error.
+                let flagged = DowngradeRegionReply {
+                    region_id: RegionId::new(1024, 2),
+                    last_entry_id: error.is_none().then_some(1),
+                    exists: true,
+                    error: error.clone(),
+                    has_skip_wal_writes: true,
+                    ..Default::default()
+                };
+                Ok(new_downgrade_regions_reply(id, vec![unflagged, flagged]))
+            });
+
+            let (mut next, _) = state.next(&mut ctx, &procedure_ctx).await.unwrap();
+            let update_metadata = next.as_any().downcast_ref::<UpdateMetadata>().unwrap();
+            assert_matches!(update_metadata, UpdateMetadata::Rollback);
+            assert_eq!(attempts.load(Ordering::Relaxed), 1);
+            assert!(ctx.volatile_ctx.leader_region_last_entry_ids.is_empty());
+            let (mut abort, _) = next.next(&mut ctx, &procedure_ctx).await.unwrap();
+            assert_eq!(
+                region_ids
+                    .iter()
+                    .map(|region_id| (*region_id, None))
+                    .collect::<Vec<_>>(),
+                leader_states().await
+            );
+            let error = abort.next(&mut ctx, &procedure_ctx).await.unwrap_err();
+            assert!(
+                error.to_string().contains("cannot recover from the WAL"),
+                "{error}"
+            );
+        }
+    }
+
+    /// A last downgrade attempt that gets no reply until its mailbox expiry uses up the procedure's
+    /// time sends the migration through the slow path to the candidate upgrade, which then rolls
+    /// the migration back without sending the candidate anything and aborts as a failed upgrade.
+    #[tokio::test]
+    async fn test_downgrade_that_uses_up_the_deadline_rolls_back_without_upgrade() {
+        let mut state = Box::new(DowngradeLeaderRegion {
+            optimistic_retry: 1,
+            ..Default::default()
+        });
+        let persistent_context = new_persistent_context();
+        let from_peer_id = persistent_context.from_peer.id;
+        let to_peer_id = persistent_context.to_peer.id;
+
+        let mut env = TestingEnv::new();
+        let mut ctx = env.context_factory().new_context(persistent_context);
+        prepare_table_metadata(&ctx, HashMap::default()).await;
+        let mailbox_ctx = env.mailbox_context();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        mailbox_ctx
+            .insert_heartbeat_response_receiver(Channel::Datanode(from_peer_id), tx)
+            .await;
+        let (candidate_tx, mut candidate_rx) = tokio::sync::mpsc::channel(4);
+        mailbox_ctx
+            .insert_heartbeat_response_receiver(Channel::Datanode(to_peer_id), candidate_tx)
+            .await;
+        // The lease ends with the procedure's time, so once the mailbox expiry ends the only
+        // attempt the test does not wait for the lease.
+        ctx.volatile_ctx
+            .set_leader_region_lease_deadline(ctx.persistent_ctx.timeout);
+
+        let procedure_ctx = new_procedure_context();
+        let (mut next, status) = state.next(&mut ctx, &procedure_ctx).await.unwrap();
+        // The only request stayed in the leader's queue until its mailbox deadline expired.
+        assert_matches!(rx.try_recv(), Ok(Ok(_)));
+        assert_matches!(rx.try_recv(), Err(TryRecvError::Empty));
+        assert_matches!(status, Status::Executing { persist: false, .. });
+        assert!(ctx.next_operation_timeout().is_none());
+        assert!(next.as_any().is::<UpgradeCandidateRegion>());
+
+        let (mut next, _) = next.next(&mut ctx, &procedure_ctx).await.unwrap();
+        let update_metadata = next.as_any().downcast_ref::<UpdateMetadata>().unwrap();
+        assert_matches!(update_metadata, UpdateMetadata::Rollback);
+        assert_matches!(candidate_rx.try_recv(), Err(TryRecvError::Empty));
+        let (mut abort, _) = next.next(&mut ctx, &procedure_ctx).await.unwrap();
+        let error = abort.next(&mut ctx, &procedure_ctx).await.unwrap_err();
+        assert_matches!(
+            error,
+            Error::MigrationAbort { reason, .. } if reason == "Failed to upgrade the candidate region."
+        );
     }
 }

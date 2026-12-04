@@ -90,15 +90,11 @@ mod sequence_test;
 #[cfg(test)]
 mod set_role_state_test;
 #[cfg(test)]
-mod shared_file_test;
-#[cfg(test)]
 mod skip_wal_test;
 #[cfg(test)]
 mod staging_test;
 #[cfg(test)]
 mod sync_test;
-#[cfg(feature = "enterprise")]
-pub mod table_compaction;
 #[cfg(test)]
 mod tail_replay_test;
 #[cfg(test)]
@@ -720,6 +716,12 @@ impl MitoEngine {
             column_metadatas, region_id
         );
         Ok(())
+    }
+
+    /// Returns whether the memtables of the region hold no rows, or `None` if it is not found.
+    pub fn is_memtable_empty(&self, region_id: RegionId) -> Option<bool> {
+        self.find_region(region_id)
+            .map(|region| region.version().memtables.is_empty())
     }
 
     /// Find the current version's memtables and SSTs stats by region_id.
@@ -2055,6 +2057,11 @@ impl RegionEngine for MitoEngine {
     fn is_confirmed_leader(&self, region_id: RegionId) -> Option<bool> {
         self.find_region(region_id)
             .map(|region| region.is_confirmed_leader())
+    }
+
+    fn has_skip_wal_writes(&self, region_id: RegionId) -> bool {
+        self.find_region(region_id)
+            .is_some_and(|region| region.version().memtables.has_skip_wal_writes())
     }
 
     fn as_any(&self) -> &dyn Any {

@@ -34,6 +34,7 @@ use common_telemetry::tracing::Instrument;
 use common_telemetry::{debug, error, tracing, warn};
 use common_time::range::TimestampRange;
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
+use datafusion::physical_plan::DisplayFormatType;
 use datafusion::physical_plan::expressions::DynamicFilterPhysicalExpr;
 use datafusion_common::pruning::PruningStatistics;
 use datafusion_common::{Column, ScalarValue, ToDFSchema};
@@ -48,10 +49,13 @@ use datatypes::value::timestamp_to_scalar_value;
 use futures::{FutureExt, StreamExt};
 use mito_codec::row_converter::{SortField, build_primary_key_codec_with_fields};
 use partition::expr::PartitionExpr;
+use serde_json::{Value as JsonValue, json};
 use smallvec::SmallVec;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataRef};
-use store_api::region_engine::{PartitionRange, RegionScannerRef, ScannerProperties};
+use store_api::region_engine::{
+    PartitionRange, RegionScanner, RegionScannerRef, ScannerProperties,
+};
 use store_api::storage::{
     ColumnId, CreatorCursorShards, CursorShard, RegionId, ScanRequest, SequenceNumber,
     SequenceRange, TimeSeriesDistribution, TimeSeriesRowSelector,
@@ -76,6 +80,7 @@ use crate::read::flat_projection::FlatProjectionMapper;
 use crate::read::range::{FileRangeBuilder, MemRangeBuilder, RangeMeta, RowGroupIndex};
 use crate::read::range_cache::{ScanRequestFingerprint, implied_time_range_from_exprs};
 use crate::read::read_columns::ReadColumns;
+use crate::read::scan_util::PartitionMetricsList;
 use crate::read::seq_scan::SeqScan;
 use crate::read::series_scan::SeriesScan;
 use crate::read::stream::ScanBatchStream;
@@ -174,7 +179,7 @@ impl Scanner {
 
     /// Sets the target partitions for the scanner. It can controls the parallelism of the scanner.
     pub(crate) fn set_target_partitions(&mut self, target_partitions: usize) {
-        use store_api::region_engine::{PrepareRequest, RegionScanner};
+        use store_api::region_engine::PrepareRequest;
 
         let request = PrepareRequest::default().with_target_partitions(target_partitions);
         match self {
@@ -1199,8 +1204,6 @@ pub struct ScanInput {
     pub(crate) compaction_read_parallelism: usize,
     /// Compaction-only JSON2 physical rewrite targets.
     json2_rewrite_targets: Json2RewriteTargets,
-    /// Override for footer page-index loading. `None` uses the reader default.
-    page_index_policy: Option<parquet::file::metadata::PageIndexPolicy>,
     /// Counters that should receive query-load metrics.
     pub(crate) query_stat_counters: Option<RegionQueryStatCounters>,
     #[cfg(feature = "enterprise")]
@@ -1242,7 +1245,6 @@ impl ScanInput {
             exact_num_rows: None,
             row_preserving_request: self.row_preserving_request,
             statistics_split: None,
-            page_index_policy: self.page_index_policy,
             access_layer: self.access_layer.clone(),
             mapper: self.mapper.clone(),
             read_cols: self.read_cols.clone(),
@@ -1294,7 +1296,6 @@ impl ScanInput {
                 exact_num_rows: None,
                 row_preserving_request: true,
                 statistics_split: None,
-                page_index_policy: None,
                 access_layer,
                 read_cols: mapper.read_columns().clone(),
                 mapper: Arc::new(mapper),
@@ -1532,16 +1533,6 @@ impl ScanInputBuilder {
 
     pub(crate) fn with_files(mut self, files: Vec<FileHandle>) -> Self {
         self.input.files = files;
-        self
-    }
-
-    /// Selects footer page-index loading for maintenance readers.
-    #[cfg(feature = "enterprise")]
-    pub(crate) fn with_page_index_policy(
-        mut self,
-        policy: parquet::file::metadata::PageIndexPolicy,
-    ) -> Self {
-        self.input.page_index_policy = Some(policy);
         self
     }
 
@@ -1935,10 +1926,6 @@ impl ScanInput {
             .bloom_filter_index_appliers(self.bloom_filter_index_appliers.clone())
             .fulltext_index_appliers(self.fulltext_index_appliers.clone());
         let reader = reader.batch_size(self.batch_size);
-        let reader = match self.page_index_policy {
-            Some(policy) => reader.page_index_policy(policy),
-            None => reader,
-        };
         let reader = if !self.compaction && may_build_selective_row_selection {
             reader.deferred_optional_page_index()
         } else {
@@ -2616,6 +2603,21 @@ impl fmt::Debug for ExplainString<'_> {
     }
 }
 
+fn explain_json_type(target: &JsonNativeType) -> JsonValue {
+    match target {
+        JsonNativeType::Object(fields) => fields
+            .iter()
+            .map(|(name, ty)| (name.clone(), explain_json_type(ty)))
+            .collect(),
+        JsonNativeType::Array(item) => JsonValue::Array(vec![explain_json_type(item)]),
+        JsonNativeType::Number(number) => json!(number),
+        JsonNativeType::Null
+        | JsonNativeType::Bool
+        | JsonNativeType::String
+        | JsonNativeType::Variant => json!(target),
+    }
+}
+
 /// Context shared by different streams from a scanner.
 /// It contains the input and ranges to scan.
 pub struct StreamContext {
@@ -2676,8 +2678,42 @@ impl StreamContext {
             .collect()
     }
 
+    /// Formats a region scanner for an EXPLAIN plan.
+    pub(crate) fn format_scan(
+        &self,
+        scanner: &dyn RegionScanner,
+        metrics: &PartitionMetricsList,
+        mode: Option<&str>,
+        format: DisplayFormatType,
+        f: &mut fmt::Formatter,
+    ) -> fmt::Result {
+        let name = scanner.name();
+        let region = self.input.mapper.metadata().region_id;
+        match format {
+            DisplayFormatType::TreeRender => {
+                let partitions = scanner.properties().num_partitions();
+                write!(f, "{name}\nregion={region}\npartitions={partitions}")?;
+                if let Some(mode) = mode {
+                    write!(f, "\nmode={mode}")?;
+                }
+            }
+            DisplayFormatType::Default | DisplayFormatType::Verbose => {
+                let verbose = matches!(format, DisplayFormatType::Verbose);
+                write!(f, "{name}: region={region}, ")?;
+                self.format_for_explain(verbose, f)?;
+                if let Some(mode) = mode {
+                    write!(f, r#", "mode":"{mode}""#)?;
+                }
+                if verbose {
+                    metrics.format_verbose_metrics(f)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Format the context for explain.
-    pub(crate) fn format_for_explain(&self, verbose: bool, f: &mut fmt::Formatter) -> fmt::Result {
+    fn format_for_explain(&self, verbose: bool, f: &mut fmt::Formatter) -> fmt::Result {
         let (mut num_mem_ranges, mut num_file_ranges, mut num_other_ranges) = (0, 0, 0);
         for range_meta in &self.ranges {
             for idx in &range_meta.row_group_indices {
@@ -2715,6 +2751,20 @@ impl StreamContext {
 
         self.format_scan_details(f)?;
         if verbose {
+            let targets = self.input.read_cols.json_target_types();
+            if !targets.is_empty() {
+                let metadata = self.input.mapper.metadata();
+                let mut named_targets = BTreeMap::new();
+                for (&id, target) in targets.iter() {
+                    let column = metadata.column_by_id(id).ok_or(fmt::Error)?;
+                    named_targets.insert(&column.column_schema.name, explain_json_type(target));
+                }
+                write!(
+                    f,
+                    ", \"json_target_types\": {}",
+                    serde_json::to_string(&named_targets).map_err(|_| fmt::Error)?
+                )?;
+            }
             self.format_verbose_content(f)?;
         }
 
@@ -3068,6 +3118,19 @@ mod tests {
     use crate::sst::file::FileMeta;
     use crate::test_util::memtable_util::metadata_with_primary_key;
     use crate::test_util::scheduler_util::SchedulerEnv;
+
+    #[test]
+    fn test_explain_json_type_nested_array() {
+        let target =
+            JsonNativeType::Array(Box::new(JsonNativeType::Object(JsonObjectType::from([
+                ("Number".to_string(), JsonNativeType::u64()),
+                ("Object".to_string(), JsonNativeType::f64()),
+            ]))));
+        assert_eq!(
+            explain_json_type(&target),
+            json!([{"Number": "U64", "Object": "F64"}])
+        );
+    }
 
     async fn new_scan_input(metadata: RegionMetadataRef, filters: Vec<Expr>) -> ScanInputBuilder {
         let env = SchedulerEnv::new().await;

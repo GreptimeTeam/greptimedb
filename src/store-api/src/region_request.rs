@@ -1954,7 +1954,12 @@ pub enum RegionFlushReason {
     RemoteWalPrune,
     /// Flush region before closing region.
     Closing,
-    /// Flush region before downgrading region.
+    /// Flush region before downgrading region. The engine may skip the whole flush when the
+    /// region's next leader recovers the memtable's rows from this node's WAL (a handover from the
+    /// durable last entry the downgrade reports; a takeover only the entries already stored);
+    /// otherwise it flushes the whole memtable. Sent to a region already set to
+    /// DowngradingLeader; an engine may answer RegionBusy for a region in another state, such as
+    /// a staging region with unflushed rows.
     Downgrading,
 }
 
@@ -2007,9 +2012,6 @@ pub struct RegionBuildIndexRequest {
 #[derive(Debug)]
 pub enum RegionTruncateRequest {
     /// Truncate all data in the region.
-    ///
-    /// Mito2 also retires this region's shared SST references. Other regions and
-    /// existing readers may still retain the physical objects.
     All,
     /// Discard all unflushed data while preserving persisted SST files.
     ///
@@ -2021,8 +2023,7 @@ pub enum RegionTruncateRequest {
     /// WAL is obsoleted last. Retrying is safe: a request against a region with nothing
     /// left to discard only re-attempts the WAL obsoletion.
     Unflushed,
-    /// Retires fully contained SST references, including shared SSTs in Mito2.
-    /// Physical reclamation still waits for other references and readers.
+    /// Retires fully contained SST references.
     ByTimeRanges {
         /// Time ranges to truncate. Both bound are inclusive.
         /// only files that are fully contained in the time range will be truncated.
