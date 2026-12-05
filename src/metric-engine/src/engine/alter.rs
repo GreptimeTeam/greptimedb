@@ -17,6 +17,7 @@ mod validate;
 
 use std::collections::{BTreeSet, HashMap};
 
+use api::region::RegionResponse;
 use api::v1::SemanticType;
 use common_query::native_histogram::is_native_histogram_value_type;
 use extract_new_columns::extract_new_columns;
@@ -54,7 +55,14 @@ impl MetricEngineInner {
                 }
             );
             let (region_id, request) = requests.pop().unwrap();
-            self.alter_physical_region(region_id, request).await?;
+            let response = self.alter_physical_region(region_id, request).await?;
+            extension_return_value.extend(response.extensions);
+            // The physical table consists of data and metadata regions. Replace
+            // the underlying Mito manifest with their Metric manifest.
+            let mut manifest_infos = Vec::with_capacity(1);
+            append_manifest_info(&self.mito, region_id, &mut manifest_infos);
+            encode_manifest_info_to_extensions(&manifest_infos, extension_return_value)?;
+            return Ok(response.affected_rows);
         } else {
             // Fast path for single logical region alter request
             if requests.len() == 1 {
@@ -258,11 +266,10 @@ impl MetricEngineInner {
         &self,
         region_id: RegionId,
         request: RegionAlterRequest,
-    ) -> Result<()> {
+    ) -> Result<RegionResponse> {
         self.data_region
             .alter_region_options(region_id, request)
-            .await?;
-        Ok(())
+            .await
     }
 }
 
@@ -683,5 +690,123 @@ mod test {
             .unwrap()
             .physical_columns();
         assert!(physical_columns.contains_key("tag1"));
+    }
+
+    #[tokio::test]
+    async fn test_physical_alter_response_extensions() {
+        use store_api::metric_engine_consts::TABLE_COLUMN_METADATA_EXTENSION_KEY;
+        use store_api::region_engine::RegionManifestInfo;
+        use store_api::region_request::RegionRequest;
+
+        use crate::utils::to_metadata_region_id;
+
+        // The same response contract applies before and after logical CREATE
+        // publishes the full shared physical schema.
+        for with_logical in [false, true] {
+            let env = TestEnv::new().await;
+            let physical = env.default_physical_region_id();
+            if with_logical {
+                env.init_metric_region().await;
+            } else {
+                env.create_physical_region(physical, &TestEnv::default_table_dir(), vec![])
+                    .await;
+            }
+            let engine = env.metric();
+            let mut expected_columns = vec![
+                (greptime_timestamp(), 0),
+                (greptime_value(), 1),
+                ("__table_id", ReservedColumnId::table_id()),
+                ("__tsid", ReservedColumnId::tsid()),
+            ];
+            if with_logical {
+                expected_columns.push(("job", 2));
+            }
+
+            let mito = env.mito();
+            let assert_metric_alter_response = |response: &api::region::RegionResponse| {
+                assert_eq!(response.affected_rows, 0);
+                let columns = parse_column_metadatas(
+                    &response.extensions,
+                    TABLE_COLUMN_METADATA_EXTENSION_KEY,
+                )
+                .unwrap();
+                assert_column_name_and_id(&columns, &expected_columns);
+                let infos = parse_manifest_infos_from_extensions(&response.extensions).unwrap();
+                assert_eq!(infos.len(), 1);
+                assert_eq!(infos[0].0, physical);
+                let data = mito.region_statistic(to_data_region_id(physical)).unwrap();
+                let metadata = mito
+                    .region_statistic(to_metadata_region_id(physical))
+                    .unwrap();
+                match &infos[0].1 {
+                    RegionManifestInfo::Metric {
+                        data_manifest_version,
+                        data_flushed_entry_id,
+                        metadata_manifest_version,
+                        metadata_flushed_entry_id,
+                    } => {
+                        assert_eq!(
+                            *data_manifest_version,
+                            data.manifest.data_manifest_version()
+                        );
+                        assert_eq!(
+                            *data_flushed_entry_id,
+                            data.manifest.data_flushed_entry_id()
+                        );
+                        assert_eq!(
+                            *metadata_manifest_version,
+                            metadata.manifest.data_manifest_version()
+                        );
+                        assert_eq!(
+                            *metadata_flushed_entry_id,
+                            metadata.manifest.data_flushed_entry_id()
+                        );
+                    }
+                    other => panic!("physical Metric ALTER returned wrong manifest: {other:?}"),
+                }
+            };
+
+            let single_request = RegionAlterRequest {
+                kind: AlterKind::SetRegionOptions {
+                    options: vec![SetRegionOption::SkipWal(true)],
+                },
+            };
+            let single_response = engine
+                .handle_request(physical, RegionRequest::Alter(single_request))
+                .await
+                .unwrap();
+            assert_metric_alter_response(&single_response);
+
+            let batch_request = RegionAlterRequest {
+                kind: AlterKind::SetRegionOptions {
+                    options: vec![SetRegionOption::SkipWal(false)],
+                },
+            };
+            let batch_response = engine
+                .handle_batch_ddl_requests(BatchRegionDdlRequest::Alter(vec![(
+                    physical,
+                    batch_request,
+                )]))
+                .await
+                .unwrap();
+            assert_metric_alter_response(&batch_response);
+
+            let sync_columns = mito
+                .get_metadata(to_data_region_id(physical))
+                .await
+                .unwrap()
+                .column_metadatas
+                .clone();
+            let sync_request = RegionAlterRequest {
+                kind: AlterKind::SyncColumns {
+                    column_metadatas: sync_columns,
+                },
+            };
+            let sync_response = engine
+                .handle_request(physical, RegionRequest::Alter(sync_request))
+                .await
+                .unwrap();
+            assert_metric_alter_response(&sync_response);
+        }
     }
 }
