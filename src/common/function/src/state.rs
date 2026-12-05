@@ -47,6 +47,7 @@ impl FunctionState {
         use common_query::Output;
         use common_query::error::Result;
         use session::context::QueryContextRef;
+        use store_api::region_request::RegionCompactRequest;
         use store_api::storage::RegionId;
         use table::requests::{
             BuildIndexTableRequest, CompactTableRequest, DeleteRequest, FlushTableRequest,
@@ -182,6 +183,7 @@ impl FunctionState {
             async fn compact_region(
                 &self,
                 _region_id: RegionId,
+                _request: RegionCompactRequest,
                 _ctx: QueryContextRef,
             ) -> Result<AffectedRows> {
                 Ok(ROWS)
