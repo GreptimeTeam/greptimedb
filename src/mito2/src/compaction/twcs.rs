@@ -42,7 +42,7 @@ use crate::compaction::twcs::units::{ClosedMergeOptions, PickLimits};
 use crate::error::{JoinSnafu, Result};
 use crate::metrics::{TWCS_PICK_ELAPSED, TWCS_SCANNED_WINDOWS};
 use crate::region::options::{CompactionOptions, MergeMode};
-use crate::sst::file::{self, FileHandle, Level, RegionFileId, overlaps};
+use crate::sst::file::{FileHandle, Level, RegionFileId, overlaps};
 use crate::sst::primary_key::PrimaryKeyRangeMapper;
 use crate::sst::version::LevelMeta;
 
@@ -417,13 +417,9 @@ impl TwcsPicker {
             region_sequence,
             mapper,
         } = *context;
-        // Shared files remain in the window map for overlap/tombstone safety,
-        // but only the table executor may rewrite them.
-        let mut files: Vec<_> = window
-            .files()
-            .filter(|file| file.level() < file::LEVEL_SHARED)
-            .cloned()
-            .collect();
+        // Busy and expired peers remain in the window map for overlap/tombstone
+        // safety, but cannot be picked until they finish.
+        let mut files: Vec<_> = window.files().cloned().collect();
         let quiet = is_quiet_window(&files, region_sequence);
 
         // Filter out large files in append mode - they won't benefit from compaction
@@ -475,13 +471,11 @@ impl TwcsPicker {
                     pick.class == PickClass::L0Merge
                         || units::avoids_excluded_peers(
                             &pick.inputs,
-                            window
-                                .unavailable_files
-                                .iter()
-                                .chain(window.files().filter(|file| {
-                                    file.level() == file::LEVEL_SHARED
-                                        || !self.fits_append_size_limit(file)
-                                })),
+                            window.unavailable_files.iter().chain(
+                                window
+                                    .files()
+                                    .filter(|file| !self.fits_append_size_limit(file)),
+                            ),
                             mapper,
                         )
                 });
@@ -496,8 +490,8 @@ impl TwcsPicker {
             if needs_reduction
                 && self.merge_mode != MergeMode::LastNonNull
                 && num_l1_files >= self.inactive_window_l1_merge_trigger
-                // The small-file conflict index already includes shared and
-                // oversized peers, but busy and expired files aren't inputs.
+                // The small-file conflict index already includes oversized peers,
+                // but busy and expired files aren't inputs.
                 && let Some(pick) = units::pick_small_l1(&window.files, mapper, self.pick_limits())
                 && (window.unavailable_files.is_empty() || units::avoids_excluded_peers(
                     &pick.inputs, window.unavailable_files.iter(), mapper,
@@ -1368,8 +1362,7 @@ impl TwcsPicker {
                 );
                 // Peer-only files must not make an expired or busy window active.
                 let active_window = find_active_window_by_sequence(
-                    windows.values().flat_map(Window::files)
-                        .filter(|file| file.level() < file::LEVEL_SHARED),
+                    windows.values().flat_map(Window::files),
                     time_window_size,
                 )
                 .or_else(|| {

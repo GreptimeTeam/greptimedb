@@ -173,29 +173,6 @@ impl RegionEdit {
             || !self.series_indexes_to_add.is_empty()
             || !self.series_indexes_to_remove.is_empty()
     }
-
-    /// Shared reclassification must be add-only for a file ID: the manifest removes
-    /// by ID, while the in-memory Version removes from the specified level.
-    pub(crate) fn validate_shared_reclassification(&self, region_id: RegionId) -> Result<()> {
-        let shared_ids: HashSet<_> = self
-            .files_to_add
-            .iter()
-            .filter(|file| file.level == file::LEVEL_SHARED)
-            .map(|file| file.file_id)
-            .collect();
-        snafu::ensure!(
-            shared_ids.is_empty()
-                || self
-                    .files_to_remove
-                    .iter()
-                    .all(|file| !shared_ids.contains(&file.file_id)),
-            crate::error::InvalidRequestSnafu {
-                region_id,
-                reason: "Cannot add and remove the same shared SST in one edit",
-            }
-        );
-        Ok(())
-    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -337,10 +314,7 @@ impl PartialEq for RegionManifest {
 }
 
 impl RegionManifest {
-    /// Rejects prototype task state before deserializing, so callers cannot
-    /// silently drop recovery evidence that this build cannot interpret.
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
-        crate::manifest::compat::validate_manifest(bytes)?;
         serde_json::from_slice(bytes).context(SerdeJsonSnafu)
     }
 }
@@ -771,7 +745,6 @@ impl RegionCheckpoint {
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let data = std::str::from_utf8(bytes).context(Utf8Snafu)?;
-        crate::manifest::compat::validate_checkpoint(data)?;
         serde_json::from_str(data).context(SerdeJsonSnafu)
     }
 }
@@ -864,7 +837,6 @@ impl RegionMetaActionList {
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let data = std::str::from_utf8(bytes).context(Utf8Snafu)?;
-        crate::manifest::compat::validate_actions(data)?;
         serde_json::from_str(data).context(SerdeJsonSnafu)
     }
 }
@@ -1739,9 +1711,8 @@ mod tests {
         let restored = RegionManifest::decode(&serde_json::to_vec(&empty).unwrap()).unwrap();
         assert!(restored.series_indexes.is_empty());
         assert_eq!(Some(10), restored.series_window_seconds);
-        let legacy = include_bytes!(
-            "../../../../tests/compatibility/manifest/table_compaction/legacy-edit.json"
-        );
+        let legacy =
+            include_bytes!("../../../../tests/compatibility/manifest/region_edit/legacy-edit.json");
         let (_, _, legacy) = RegionMetaActionList::decode(legacy)
             .unwrap()
             .split_region_change_and_edit();

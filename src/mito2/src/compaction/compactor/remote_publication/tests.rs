@@ -293,7 +293,7 @@ async fn test_incomplete_or_mismatched_result_has_no_side_effects() {
         ),
         files(
             vec![FileMeta {
-                level: file::LEVEL_SHARED,
+                level: file::MAX_LEVEL,
                 ..out.clone()
             }],
             inputs.to_vec(),
