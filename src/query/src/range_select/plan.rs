@@ -25,6 +25,7 @@ use arrow::compute::{self, CastOptions, cast_with_options, take_arrays};
 use arrow_schema::{DataType, Field, Schema, SchemaRef, SortOptions, TimeUnit};
 use common_function::aggrs::aggr_wrapper::get_aggr_func;
 use common_recordbatch::DfSendableRecordBatchStream;
+use common_time::interval::NANOS_PER_MILLI;
 use datafusion::catalog::Session;
 use datafusion::common::Result as DataFusionResult;
 use datafusion::error::Result as DfResult;
@@ -49,9 +50,11 @@ use datafusion_physical_expr::{
     create_physical_expr, create_physical_sort_expr,
 };
 use datatypes::arrow::array::{
-    Array, ArrayRef, TimestampMillisecondArray, TimestampMillisecondBuilder, UInt32Builder,
+    Array, ArrayRef, AsArray, TimestampMillisecondArray, TimestampMillisecondBuilder, UInt32Builder,
 };
-use datatypes::arrow::datatypes::{ArrowPrimitiveType, TimestampMillisecondType};
+use datatypes::arrow::datatypes::{
+    ArrowPrimitiveType, TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
+};
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::arrow::row::{OwnedRow, RowConverter, SortField};
 use futures::{Stream, ready};
@@ -1012,16 +1015,27 @@ impl RangeSelectStream {
         let mut hashes = vec![0; num_rows];
         create_hashes(&by_arrays, &self.random_state, &mut hashes)?;
         let by_rows = self.row_converter.convert_columns(&by_arrays)?;
-        let mut ts_column = batch.column(self.time_index).clone();
-        if !matches!(
-            ts_column.data_type(),
-            DataType::Timestamp(TimeUnit::Millisecond, _)
-        ) {
-            ts_column = compute::cast(
+        let ts_column = batch.column(self.time_index);
+        // `compute::cast` divides toward zero, so a pre-1970 value with a sub-millisecond part
+        // moves up by 1ms, and one in the last millisecond before a slot start lands in the next
+        // slot. Floor them instead.
+        let ts_column: ArrayRef = match ts_column.data_type() {
+            DataType::Timestamp(TimeUnit::Millisecond, _) => ts_column.clone(),
+            DataType::Timestamp(TimeUnit::Microsecond, _) => Arc::new(
+                ts_column
+                    .as_primitive::<TimestampMicrosecondType>()
+                    .unary::<_, TimestampMillisecondType>(|v| v.div_euclid(1_000)),
+            ),
+            DataType::Timestamp(TimeUnit::Nanosecond, _) => Arc::new(
+                ts_column
+                    .as_primitive::<TimestampNanosecondType>()
+                    .unary::<_, TimestampMillisecondType>(|v| v.div_euclid(NANOS_PER_MILLI)),
+            ),
+            _ => compute::cast(
                 ts_column.as_ref(),
                 &DataType::Timestamp(TimeUnit::Millisecond, None),
-            )?;
-        }
+            )?,
+        };
         let ts_column_ref = ts_column
             .as_any()
             .downcast_ref::<TimestampMillisecondArray>()
@@ -1330,7 +1344,10 @@ mod test {
     use datafusion::prelude::SessionContext;
     use datafusion_physical_expr::PhysicalSortExpr;
     use datafusion_physical_expr::expressions::Column;
-    use datatypes::arrow::array::{Float64Array, Int64Array, TimestampMillisecondArray};
+    use datatypes::arrow::array::{
+        Float64Array, Int64Array, TimestampMicrosecondArray, TimestampMillisecondArray,
+        TimestampNanosecondArray, TimestampSecondArray,
+    };
     use datatypes::arrow_array::StringArray;
 
     use super::*;
@@ -1990,6 +2007,108 @@ mod test {
                 .unwrap();
 
         assert!(result.is_empty());
+    }
+
+    #[tokio::test]
+    async fn range_select_floors_time_index_before_epoch() {
+        // One row one time unit before the epoch and one row at the epoch, for every unit.
+        let time_index_columns: Vec<ArrayRef> = vec![
+            Arc::new(TimestampSecondArray::from(vec![-1, 0])),
+            Arc::new(TimestampMillisecondArray::from(vec![-1, 0])),
+            Arc::new(TimestampMicrosecondArray::from(vec![-1, 0])),
+            Arc::new(TimestampNanosecondArray::from(vec![-1, 0])),
+        ];
+        for time_index_column in time_index_columns {
+            let time_index_type = time_index_column.data_type().clone();
+            let input_schema = Arc::new(Schema::new(vec![
+                Field::new(TIME_INDEX_COLUMN, time_index_type.clone(), false),
+                Field::new("value", DataType::Int64, true),
+                Field::new("host", DataType::Utf8, true),
+            ]));
+            let data = RecordBatch::try_new(
+                input_schema.clone(),
+                vec![
+                    time_index_column,
+                    Arc::new(Int64Array::from(vec![1, 2])),
+                    Arc::new(StringArray::from(vec!["host1", "host1"])),
+                ],
+            )
+            .unwrap();
+            let memory_exec = Arc::new(DataSourceExec::new(Arc::new(
+                MemorySourceConfig::try_new(&[vec![data]], input_schema.clone(), None).unwrap(),
+            )));
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("MIN(value)", DataType::Int64, true),
+                Field::new(TIME_INDEX_COLUMN, time_index_type.clone(), false),
+                Field::new("host", DataType::Utf8, true),
+            ]));
+            let range_select_exec = Arc::new(RangeSelectExec {
+                input: memory_exec,
+                range_exec: vec![RangeFnExec {
+                    expr: Arc::new(
+                        AggregateExprBuilder::new(
+                            min_max::min_udaf(),
+                            vec![Arc::new(Column::new("value", 1))],
+                        )
+                        .schema(input_schema)
+                        .alias("MIN(value)")
+                        .build()
+                        .unwrap(),
+                    ),
+                    range: 1_000,
+                    fill: None,
+                    need_cast: None,
+                }],
+                align: 1_000,
+                align_to: 0,
+                by: vec![Arc::new(Column::new("host", 2))],
+                time_index: TIME_INDEX_COLUMN.to_string(),
+                schema: schema.clone(),
+                schema_before_project: schema.clone(),
+                schema_project: None,
+                by_schema: Arc::new(Schema::new(vec![Field::new("host", DataType::Utf8, true)])),
+                metric: ExecutionPlanMetricsSet::new(),
+                cache: Arc::new(PlanProperties::new(
+                    EquivalenceProperties::new(schema),
+                    Partitioning::UnknownPartitioning(1),
+                    EmissionType::Incremental,
+                    Boundedness::Bounded,
+                )),
+            });
+            let result = datafusion::physical_plan::collect(
+                range_select_exec,
+                SessionContext::new().task_ctx(),
+            )
+            .await
+            .unwrap();
+
+            let mut rows = Vec::new();
+            for batch in &result {
+                let min_values = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap();
+                let align_ts = compute::cast(
+                    batch.column(1),
+                    &DataType::Timestamp(TimeUnit::Millisecond, None),
+                )
+                .unwrap();
+                let align_ts = align_ts
+                    .as_any()
+                    .downcast_ref::<TimestampMillisecondArray>()
+                    .unwrap();
+                rows.extend(
+                    (0..batch.num_rows()).map(|i| (align_ts.value(i), min_values.value(i))),
+                );
+            }
+            // The row before the epoch belongs to the slot [-1000ms, 0ms).
+            assert_eq!(
+                rows,
+                vec![(-1_000, 1), (0, 2)],
+                "time index type {time_index_type}"
+            );
+        }
     }
 
     #[test]
