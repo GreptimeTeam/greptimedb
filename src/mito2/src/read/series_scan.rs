@@ -884,10 +884,13 @@ impl RegionScanner for SeriesScan {
         if self.stream_ctx.input.requires_narthex_preparation() {
             return vec![false; filter_exprs.len()];
         }
-        self.properties.clear_exact_num_rows();
         let matched = self.stream_ctx.add_dyn_filter_to_predicate(filter_exprs);
-        // The added filters change the predicate group the preflight inspects.
-        self.clear_preflight_cache();
+        if matched.iter().any(|&m| m) {
+            self.properties.clear_exact_num_rows();
+            self.properties.clear_estimated_num_rows();
+            // The added filters change the predicate group the preflight inspects.
+            self.clear_preflight_cache();
+        }
         matched
     }
 
