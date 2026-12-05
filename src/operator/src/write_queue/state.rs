@@ -50,7 +50,9 @@ pub enum QueueStateError {
 /// An invalid record lifecycle transition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecordStateError {
+    /// The state the record was in before the rejected transition.
     pub from: RecordState,
+    /// The requested next state for the rejected transition.
     pub to: RecordState,
 }
 

@@ -25,6 +25,8 @@ use crate::write_queue::settlement::FinalSettlement;
 /// A failure while settling a record or observing its completion state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompletionError {
+    /// A settlement was already published for the record; the published
+    /// settlement is unchanged.
     AlreadySettled,
     /// The completion state lock was poisoned by a panicking holder.
     Poisoned,
@@ -33,6 +35,11 @@ pub enum CompletionError {
 /// The result of waiting for a record settlement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompletionWait {
+    /// [`FinalSettlement::Applied`] was published before the completion
+    /// deadline.
+    ///
+    /// A published [`FinalSettlement::Applied`] is always reported as this
+    /// variant, never as [`Self::Settled`].
     Applied,
     /// A terminal settlement was published before the completion deadline.
     ///
