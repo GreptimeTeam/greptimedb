@@ -34,8 +34,6 @@ pub enum RecordState {
     Runnable,
     /// The record reached a terminal settlement.
     Settled,
-    /// The record was cancelled before it passed admission.
-    CancelledBeforePublication,
 }
 
 /// An invalid queue lifecycle transition.
@@ -48,8 +46,11 @@ pub enum QueueStateError {
 }
 
 /// An invalid record lifecycle transition.
+///
+/// Only the queue core itself applies record transitions; the type is not
+/// re-exported because no public API returns it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RecordStateError {
+pub(crate) struct RecordStateError {
     /// The state the record was in before the rejected transition.
     pub from: RecordState,
     /// The requested next state for the rejected transition.
@@ -76,20 +77,11 @@ impl QueueState {
 }
 
 impl RecordState {
-    /// Returns whether no transition can leave this state.
-    #[cfg(test)]
-    pub(crate) fn is_terminal(self) -> bool {
-        matches!(self, Self::Settled | Self::CancelledBeforePublication)
-    }
-
-    /// Applies one record lifecycle transition. An [`RecordState::Admitted`]
-    /// record may be cancelled instead of published.
+    /// Applies one record lifecycle transition.
     pub(crate) fn transition(self, next: Self) -> Result<Self, RecordStateError> {
         let allowed = matches!(
             (self, next),
-            (Self::Admitted, Self::Runnable)
-                | (Self::Admitted, Self::CancelledBeforePublication)
-                | (Self::Runnable, Self::Settled)
+            (Self::Admitted, Self::Runnable) | (Self::Runnable, Self::Settled)
         );
 
         if allowed {

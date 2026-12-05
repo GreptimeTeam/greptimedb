@@ -57,7 +57,8 @@ pub enum CompletionWait {
 /// Keeps one observer attached to a record's completion state.
 ///
 /// Settlement is published once by the queue owner; a handle only observes it.
-/// It never cancels or settles the record.
+/// It never cancels or settles the record. The handle is not `Clone`: multiple
+/// concurrent waiters share one handle by reference, or through an `Arc`.
 pub struct CompletionHandle {
     entry: Arc<CompletionEntry>,
     /// Keeps the record slot charged until the handle is dropped.

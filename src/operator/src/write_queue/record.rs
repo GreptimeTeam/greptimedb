@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -80,7 +79,8 @@ pub struct ReplayPolicy {
 pub struct ColumnCompatibility {
     /// The column id observed at planning time.
     pub column_id: ColumnId,
-    /// The planning-time column schema.
+    /// The planning-time column schema. Its `name` is the authoritative column
+    /// name.
     pub schema: ColumnSchema,
     /// The semantic type retained separately from [`ColumnSchema`].
     pub semantic_type: SemanticType,
@@ -97,8 +97,9 @@ pub struct CompatibilitySidecar {
     pub route_version: u64,
     /// The partition-expression version used at planning time.
     pub partition_expr_version: u64,
-    /// Planning-time column compatibility keyed by column name.
-    pub columns: BTreeMap<String, ColumnCompatibility>,
+    /// Planning-time column compatibility in the table schema's natural order.
+    /// The column name is stored once, in [`ColumnCompatibility::schema`].
+    pub columns: Vec<ColumnCompatibility>,
 }
 
 /// A charge reserved by the ledger and possibly shared by several records.
@@ -390,11 +391,6 @@ impl Record {
         self.state = self.state.transition(next)?;
         Ok(())
     }
-
-    /// Marks an unpublished record as cancelled.
-    pub fn cancel_before_publication(&mut self) -> Result<(), RecordStateError> {
-        self.transition(RecordState::CancelledBeforePublication)
-    }
 }
 
 #[cfg(test)]
@@ -427,7 +423,7 @@ mod tests {
                 },
                 route_version: 0,
                 partition_expr_version: 0,
-                columns: BTreeMap::new(),
+                columns: Vec::new(),
             },
             planned_policy: ReplayPolicy {
                 engine: "mito".to_string(),

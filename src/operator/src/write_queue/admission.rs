@@ -274,7 +274,6 @@ impl AdmittedRecord {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::time::Duration;
 
     use api::v1::region::RegionRequest;
@@ -311,7 +310,7 @@ mod tests {
                 },
                 route_version: 0,
                 partition_expr_version: 0,
-                columns: BTreeMap::new(),
+                columns: Vec::new(),
             },
             planned_policy: ReplayPolicy {
                 engine: "mito".to_string(),

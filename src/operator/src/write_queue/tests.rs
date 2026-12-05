@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::BTreeMap;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
@@ -150,7 +149,7 @@ fn record_init(charge: RecordCharge, retry_budget: Duration) -> RecordInit {
             },
             route_version: 1,
             partition_expr_version: 2,
-            columns: BTreeMap::new(),
+            columns: Vec::new(),
         },
         planned_policy: ReplayPolicy {
             engine: "mito".to_string(),
@@ -236,21 +235,15 @@ fn test_queue_state_transitions() {
 }
 
 #[test]
-fn test_record_state_transitions_and_cancellation() {
-    let mut runnable = record(10);
-    assert_eq!(runnable.state(), RecordState::Admitted);
-    assert!(runnable.entry_id().is_none());
-    assert!(runnable.transition(RecordState::Settled).is_err());
-    runnable.transition(RecordState::Runnable).unwrap();
-    assert!(runnable.cancel_before_publication().is_err());
-    runnable.transition(RecordState::Settled).unwrap();
-    assert!(runnable.state().is_terminal());
-    assert!(runnable.transition(RecordState::Runnable).is_err());
-
-    let mut cancelled = record(10);
-    cancelled.cancel_before_publication().unwrap();
-    assert_eq!(cancelled.state(), RecordState::CancelledBeforePublication);
-    assert!(cancelled.transition(RecordState::Runnable).is_err());
+fn test_record_state_transitions() {
+    let mut record = record(10);
+    assert_eq!(record.state(), RecordState::Admitted);
+    assert!(record.entry_id().is_none());
+    assert!(record.transition(RecordState::Settled).is_err());
+    record.transition(RecordState::Runnable).unwrap();
+    assert!(record.transition(RecordState::Admitted).is_err());
+    record.transition(RecordState::Settled).unwrap();
+    assert!(record.transition(RecordState::Runnable).is_err());
 }
 
 #[test]
@@ -475,15 +468,32 @@ fn test_publish_and_queue_transition_are_serialized() {
 }
 
 #[test]
-fn test_cancel_before_publication_is_charge_neutral() {
+fn test_unpublished_record_drop_releases_shared_charge() {
+    let ledger = MemoryLedger::new(u64::MAX, 10);
+    let shared = Arc::new(ledger.reserve(50).unwrap());
+    let record = record_with_shared(10, shared_guard_vec(&shared));
+    assert_eq!(Arc::strong_count(&shared), 2);
+
+    // The unpublished record holds the shared charge through its charge
+    // estimate; dropping the caller's reference is not enough to release it.
+    drop(shared);
+    assert_eq!(ledger.retained_bytes(), 50);
+
+    drop(record);
+    assert_eq!(ledger.retained_bytes(), 0);
+    assert_eq!(ledger.retained_records(), 0);
+}
+
+#[test]
+fn test_publishing_a_runnable_record_is_rejected_without_charging() {
     let ledger = MemoryLedger::new(10_000, 10);
     let admission = Admission::new(ledger.clone());
-    let mut cancelled = record(10);
-    cancelled.cancel_before_publication().unwrap();
+    let mut record = record(10);
+    record.transition(RecordState::Runnable).unwrap();
 
-    match admission.publish(cancelled) {
+    match admission.publish(record) {
         Err(reason) => assert_eq!(reason, RejectReason::InvalidRecord),
-        Ok(_) => panic!("expected a cancelled record to be rejected"),
+        Ok(_) => panic!("expected a non-admitted record to be rejected"),
     }
     assert_eq!(ledger.retained_bytes(), 0);
     assert_eq!(ledger.retained_records(), 0);
