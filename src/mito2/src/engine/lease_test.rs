@@ -425,6 +425,9 @@ async fn test_leader_grant_exits_staging() {
     common_telemetry::init_default_ut_logging();
     let mut env = TestEnv::with_prefix("staging-leader-grant").await;
     let (_listener, engine, _schema) = create_region(&mut env, None).await;
+    // Later than the region's creation, which ignores grants sent before it, and earlier than
+    // the staging entry below.
+    let sent_before = Instant::now();
     let request = EnterStagingRequest {
         partition_directive: StagingPartitionDirective::RejectAllWrites,
     };
@@ -435,10 +438,41 @@ async fn test_leader_grant_exits_staging() {
     let state = || engine.get_region(REGION_ID).unwrap().state();
     assert_eq!(RegionRoleState::Leader(RegionLeaderState::Staging), state());
 
+    // A grant for a heartbeat sent before staging began may predate the staging route.
+    assert!(!grant_at(&engine, RegionRole::Leader, sent_before, None));
+    assert_eq!(RegionRoleState::Leader(RegionLeaderState::Staging), state());
+
     grant(&engine, RegionRole::Leader, Instant::now() + LEASE);
     assert_eq!(
         RegionRoleState::Leader(RegionLeaderState::Writable),
         state()
+    );
+}
+
+/// The datanode finalizes a promotion from a Leader lease after applying the lease. A staging
+/// entry may finish in between; the finalization must not end it.
+#[tokio::test]
+async fn test_promotion_finalization_keeps_new_staging() {
+    common_telemetry::init_default_ut_logging();
+    let mut env = TestEnv::with_prefix("promotion-finalization-staging").await;
+    let (_listener, engine, _schema) = create_region(&mut env, None).await;
+    engine
+        .set_region_role_state_gracefully(REGION_ID, SettableRegionRoleState::Follower)
+        .await
+        .unwrap();
+    assert!(grant_at(&engine, RegionRole::Leader, Instant::now(), None));
+    let request = EnterStagingRequest {
+        partition_directive: StagingPartitionDirective::RejectAllWrites,
+    };
+    engine
+        .handle_request(REGION_ID, RegionRequest::EnterStaging(request))
+        .await
+        .unwrap();
+
+    engine.persist_backfilled_metadata(REGION_ID).await.unwrap();
+    assert_eq!(
+        RegionRoleState::Leader(RegionLeaderState::Staging),
+        engine.get_region(REGION_ID).unwrap().state()
     );
 }
 
