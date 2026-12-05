@@ -145,12 +145,12 @@ impl Admission {
             QueueState::Draining => return Err(RejectReason::Unavailable),
             QueueState::Closed => return Err(RejectReason::Closed),
         }
-        if record.region_id.table_id() != record.sidecar.table.table_id {
+        if record.region_id().table_id() != record.sidecar().table.table_id {
             return Err(RejectReason::InvalidRecord);
         }
         // The retained request is the replay input. Its own target must match
         // the record so replay cannot send it to a different region.
-        if record.request_region_id() != Some(record.region_id) {
+        if record.request_region_id() != Some(record.region_id()) {
             return Err(RejectReason::InvalidRecord);
         }
 

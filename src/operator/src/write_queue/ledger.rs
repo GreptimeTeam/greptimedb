@@ -37,9 +37,9 @@ pub enum RejectReason {
     Closed,
     /// The queue is draining, so new records are not admitted.
     Unavailable,
-    /// The record failed admission validation: it was not in the admitted
-    /// state, its table identities disagreed, or its retained request did not
-    /// target the record's region.
+    /// The record failed admission validation: its region id and planning-time
+    /// table identity disagreed, or its retained request did not target the
+    /// record's region.
     InvalidRecord,
     /// The record retained a shared charge owned by another ledger.
     ForeignCharge,
@@ -263,7 +263,7 @@ impl fmt::Display for RejectReason {
         let reason = match self {
             Self::Closed => "queue is closed",
             Self::Unavailable => "queue is draining",
-            Self::InvalidRecord => "record is not eligible for admission",
+            Self::InvalidRecord => "record failed structural admission validation",
             Self::ForeignCharge => "shared charge belongs to another ledger",
             Self::IdExhausted => "entry id space is exhausted",
             Self::DeadlineOverflow => "retry deadline is not representable",

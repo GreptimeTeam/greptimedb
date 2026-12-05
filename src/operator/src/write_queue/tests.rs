@@ -73,6 +73,20 @@ fn record_with_charge(charge: RecordCharge) -> Record {
     Record::new(record_init(charge, Duration::from_secs(60))).unwrap()
 }
 
+/// Builds a record from the standard fixture after applying `customize` to the
+/// public construction inputs.
+fn record_with(exclusive_bytes: u64, customize: impl FnOnce(&mut RecordInit)) -> Record {
+    let mut init = record_init(
+        RecordCharge::Estimated {
+            exclusive_bytes,
+            shared: Vec::new(),
+        },
+        Duration::from_secs(60),
+    );
+    customize(&mut init);
+    Record::new(init).unwrap()
+}
+
 fn insert_request(region_ids: &[RegionId]) -> Arc<RegionRequest> {
     Arc::new(RegionRequest {
         header: None,
@@ -534,12 +548,13 @@ fn test_admission_rejects_mismatched_table_identity_without_accounting_changes()
     let ledger = MemoryLedger::new(u64::MAX, 10);
     let admission = Admission::new(ledger.clone());
 
-    let mut mismatched = record(10);
-    let other_table = mismatched.region_id.table_id() + 1;
-    mismatched.sidecar.table = TableIdent {
-        table_id: other_table,
-        version: 0,
-    };
+    let other_table = TEST_TABLE_ID + 1;
+    let mismatched = record_with(10, |init| {
+        init.sidecar.table = TableIdent {
+            table_id: other_table,
+            version: 0,
+        };
+    });
 
     match admission.publish(mismatched) {
         Err(reason) => assert_eq!(reason, RejectReason::InvalidRecord),
@@ -556,8 +571,8 @@ fn test_admission_accepts_consistent_table_identity() {
 
     let admitted = admission.publish(record(10)).unwrap();
     assert_eq!(
-        admitted.record().region_id.table_id(),
-        admitted.record().sidecar.table.table_id
+        admitted.record().region_id().table_id(),
+        admitted.record().sidecar().table.table_id
     );
     assert_eq!(ledger.retained_records(), 1);
 
@@ -573,7 +588,7 @@ fn test_admission_structurally_accepts_single_region_insert_request() {
 
     let admitted = admission.publish(record(10)).unwrap();
     let published = admitted.record();
-    assert_eq!(published.request_region_id(), Some(published.region_id));
+    assert_eq!(published.request_region_id(), Some(published.region_id()));
     assert_eq!(ledger.retained_records(), 1);
 
     drop(admitted);
@@ -588,14 +603,13 @@ fn test_admission_structurally_accepts_single_target_delete_request() {
     let ledger = MemoryLedger::new(u64::MAX, 10);
     let admission = Admission::new(ledger.clone());
 
-    let mut candidate = record(10);
-    let target = candidate.region_id;
-    candidate.request = delete_request(&[target]);
+    let target = RegionId::new(TEST_TABLE_ID, 1);
+    let candidate = record_with(10, |init| init.request = delete_request(&[target]));
 
     let admitted = admission.publish(candidate).unwrap();
     assert_eq!(
         admitted.record().request_region_id(),
-        Some(admitted.record().region_id)
+        Some(admitted.record().region_id())
     );
     assert_eq!(ledger.retained_records(), 1);
 
@@ -611,14 +625,13 @@ fn test_admission_structurally_accepts_single_target_bulk_insert_request() {
     let ledger = MemoryLedger::new(u64::MAX, 10);
     let admission = Admission::new(ledger.clone());
 
-    let mut candidate = record(10);
-    let target = candidate.region_id;
-    candidate.request = bulk_insert_request(target);
+    let target = RegionId::new(TEST_TABLE_ID, 1);
+    let candidate = record_with(10, |init| init.request = bulk_insert_request(target));
 
     let admitted = admission.publish(candidate).unwrap();
     assert_eq!(
         admitted.record().request_region_id(),
-        Some(admitted.record().region_id)
+        Some(admitted.record().region_id())
     );
     assert_eq!(ledger.retained_records(), 1);
 
@@ -632,9 +645,10 @@ fn test_admission_rejects_multi_region_delete_request_without_accounting_changes
     let ledger = MemoryLedger::new(u64::MAX, 10);
     let admission = Admission::new(ledger.clone());
 
-    let mut multi = record(10);
-    let target = multi.region_id;
-    multi.request = delete_request(&[target, RegionId::new(target.table_id(), 2)]);
+    let target = RegionId::new(TEST_TABLE_ID, 1);
+    let multi = record_with(10, |init| {
+        init.request = delete_request(&[target, RegionId::new(target.table_id(), 2)]);
+    });
 
     match admission.publish(multi) {
         Err(reason) => assert_eq!(reason, RejectReason::InvalidRecord),
@@ -649,11 +663,12 @@ fn test_admission_rejects_request_region_mismatch_without_accounting_changes() {
     let ledger = MemoryLedger::new(u64::MAX, 10);
     let admission = Admission::new(ledger.clone());
 
-    let mut mismatched = record(10);
-    let target = mismatched.region_id;
+    let target = RegionId::new(TEST_TABLE_ID, 1);
     // The sidecar still matches the record's table; only the retained request
     // points at another region.
-    mismatched.request = insert_request(&[RegionId::new(target.table_id(), 2)]);
+    let mismatched = record_with(10, |init| {
+        init.request = insert_request(&[RegionId::new(target.table_id(), 2)]);
+    });
 
     match admission.publish(mismatched) {
         Err(reason) => assert_eq!(reason, RejectReason::InvalidRecord),
@@ -668,9 +683,10 @@ fn test_admission_rejects_multi_region_request_without_accounting_changes() {
     let ledger = MemoryLedger::new(u64::MAX, 10);
     let admission = Admission::new(ledger.clone());
 
-    let mut multi = record(10);
-    let target = multi.region_id;
-    multi.request = insert_request(&[target, RegionId::new(target.table_id(), 2)]);
+    let target = RegionId::new(TEST_TABLE_ID, 1);
+    let multi = record_with(10, |init| {
+        init.request = insert_request(&[target, RegionId::new(target.table_id(), 2)]);
+    });
 
     match admission.publish(multi) {
         Err(reason) => assert_eq!(reason, RejectReason::InvalidRecord),
@@ -685,10 +701,8 @@ fn test_admission_rejects_request_without_region_payload_without_accounting_chan
     let ledger = MemoryLedger::new(u64::MAX, 10);
     let admission = Admission::new(ledger.clone());
 
-    let mut empty = record(10);
-    empty.request = insert_request(&[]);
-    let mut bodyless = record(10);
-    bodyless.request = Arc::new(RegionRequest::default());
+    let empty = record_with(10, |init| init.request = insert_request(&[]));
+    let bodyless = record_with(10, |init| init.request = Arc::new(RegionRequest::default()));
 
     for candidate in [empty, bodyless] {
         match admission.publish(candidate) {
@@ -707,17 +721,18 @@ fn test_admission_accepts_same_table_with_different_version() {
 
     // Admission compares the table id only; a metadata version change is not a
     // rejection condition.
-    let mut versioned = record(10);
-    let original_version = versioned.sidecar.table.version;
-    versioned.sidecar.table.version = original_version + 1;
+    let original_version = 0;
+    let versioned = record_with(10, |init| {
+        init.sidecar.table.version = original_version + 1;
+    });
     assert_eq!(
-        versioned.region_id.table_id(),
-        versioned.sidecar.table.table_id
+        versioned.region_id().table_id(),
+        versioned.sidecar().table.table_id
     );
 
     let admitted = admission.publish(versioned).unwrap();
     assert_eq!(
-        admitted.record().sidecar.table.version,
+        admitted.record().sidecar().table.version,
         original_version + 1
     );
     assert_eq!(ledger.retained_bytes(), expected_record_bytes(10));

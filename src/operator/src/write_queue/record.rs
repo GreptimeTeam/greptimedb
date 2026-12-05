@@ -153,25 +153,25 @@ impl RecordCharge {
 /// One original region request and the state needed to replay it.
 pub struct Record {
     /// The region targeted by the retained request.
-    pub region_id: RegionId,
+    region_id: RegionId,
     /// The peer that received the original attempt.
-    pub first_peer: Peer,
+    first_peer: Peer,
     /// The ordinal of the original region attempt within the call.
-    pub first_round_ordinal: u32,
+    first_round_ordinal: u32,
     /// The slot of the original attempt within its peer batch.
-    pub peer_batch_slot: u32,
+    peer_batch_slot: u32,
     /// The immutable first-round outcome.
-    pub disposition: FirstRoundDisposition,
+    disposition: FirstRoundDisposition,
     /// The retry hint observed during the first round.
-    pub retry_hint: RetryHint,
+    retry_hint: RetryHint,
     /// Row ownership retained for replay acknowledgement.
-    pub attribution: WriteAttribution,
+    attribution: WriteAttribution,
     /// The original materialized region request.
-    pub request: Arc<RegionRequest>,
+    request: Arc<RegionRequest>,
     /// Planning-time identity used to validate same-region replay.
-    pub sidecar: CompatibilitySidecar,
+    sidecar: CompatibilitySidecar,
     /// Planning decisions that replay must not recompute.
-    pub planned_policy: ReplayPolicy,
+    planned_policy: ReplayPolicy,
     /// The absolute deadline after which no replay may be authorized. Derived
     /// from the publication instant and the retry budget, so publication
     /// restarts it together with the window.
@@ -336,6 +336,16 @@ impl Record {
     }
 
     /// Returns the region targeted by the retained request.
+    pub(crate) fn region_id(&self) -> RegionId {
+        self.region_id
+    }
+
+    /// Returns the planning-time identity used to validate same-region replay.
+    pub(crate) fn sidecar(&self) -> &CompatibilitySidecar {
+        &self.sidecar
+    }
+
+    /// Returns the region targeted by the retained request.
     ///
     /// The request must be a single-entry insert or delete, or a bulk insert.
     /// An absent body, an empty entry list, or a multi-entry request has no
@@ -357,7 +367,7 @@ impl Record {
         }
     }
 
-    /// Assigns the queue entry id before the record becomes runnable. Admission
+    /// Assigns the queue entry id during admission publication. Admission
     /// publication is its only intended caller.
     pub(crate) fn assign_entry_id(&mut self, entry_id: EntryId) {
         self.entry_id = Some(entry_id);
