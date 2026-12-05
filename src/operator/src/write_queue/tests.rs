@@ -377,16 +377,17 @@ fn test_entry_id_scope_is_one_admission_and_its_clones() {
 }
 
 #[test]
-fn test_admission_rejects_closed_and_draining() {
+fn test_admission_rejects_closed_and_draining_without_charging() {
     let ledger = MemoryLedger::new(10_000, 10);
     let admission = Admission::new(ledger.clone());
-    admission.transition(QueueState::Draining).unwrap();
 
+    admission.transition(QueueState::Draining).unwrap();
     match admission.publish(record(10)) {
         Err(reason) => assert_eq!(reason, RejectReason::Unavailable),
         Ok(_) => panic!("expected Draining to reject admission"),
     }
     assert_eq!(ledger.retained_bytes(), 0);
+    assert_eq!(ledger.retained_records(), 0);
 
     admission.transition(QueueState::Closed).unwrap();
     match admission.publish(record(10)) {
@@ -394,6 +395,7 @@ fn test_admission_rejects_closed_and_draining() {
         Ok(_) => panic!("expected Closed to reject admission"),
     }
     assert_eq!(ledger.retained_bytes(), 0);
+    assert_eq!(ledger.retained_records(), 0);
 }
 
 #[test]
@@ -413,20 +415,6 @@ fn test_publish_then_draining_rejects_later_publish() {
     assert_eq!(ledger.retained_records(), 1);
 
     drop(admitted);
-    assert_eq!(ledger.retained_bytes(), 0);
-    assert_eq!(ledger.retained_records(), 0);
-}
-
-#[test]
-fn test_draining_then_publish_rejects_without_charging() {
-    let ledger = MemoryLedger::new(10_000, 10);
-    let admission = Admission::new(ledger.clone());
-    admission.transition(QueueState::Draining).unwrap();
-
-    match admission.publish(record(10)) {
-        Err(reason) => assert_eq!(reason, RejectReason::Unavailable),
-        Ok(_) => panic!("expected Draining to reject publication"),
-    }
     assert_eq!(ledger.retained_bytes(), 0);
     assert_eq!(ledger.retained_records(), 0);
 }

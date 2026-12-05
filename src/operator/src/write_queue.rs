@@ -33,8 +33,6 @@ mod state;
 #[cfg(test)]
 mod tests;
 
-use std::sync::{LockResult, Mutex, MutexGuard};
-
 pub use admission::{Admission, AdmittedRecord};
 pub use completion::{CompletionError, CompletionHandle, CompletionWait};
 pub use ledger::{ChargeGuard, MemoryLedger, RejectReason};
@@ -44,13 +42,3 @@ pub use record::{
 };
 pub use settlement::{FinalSettlement, SettlementEvidence, final_settlement};
 pub use state::{QueueState, QueueStateError, RecordState, RecordStateError};
-
-/// Locks a queue mutex without recovering from poison.
-///
-/// A poisoned lock reports the panic through the returned error. Normal
-/// admission, ledger, transition and completion paths must fail closed and
-/// leave the poison marker in place; only release cleanup in [`ChargeGuard`]
-/// may recover a guard best-effort.
-fn lock<T>(mutex: &Mutex<T>) -> LockResult<MutexGuard<'_, T>> {
-    mutex.lock()
-}

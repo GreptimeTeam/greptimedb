@@ -20,7 +20,6 @@ use crate::write_queue::completion::{CompletionEntry, CompletionError, Completio
 use crate::write_queue::ledger::{
     AdmissionCharges, ChargeGuard, MemoryLedger, PER_RECORD_OVERHEAD, RejectReason,
 };
-use crate::write_queue::lock;
 use crate::write_queue::record::{EntryId, Record};
 use crate::write_queue::settlement::FinalSettlement;
 use crate::write_queue::state::{QueueState, QueueStateError, RecordState};
@@ -102,7 +101,11 @@ impl Admission {
 
     /// Applies one queue lifecycle transition to the state shared by all clones.
     pub fn transition(&self, next: QueueState) -> Result<(), QueueStateError> {
-        let mut state = lock(&self.inner.state).map_err(|_| QueueStateError::Poisoned)?;
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .map_err(|_| QueueStateError::Poisoned)?;
         let next = state.queue.transition(next)?;
         state.queue = next;
         Ok(())
@@ -120,8 +123,10 @@ impl Admission {
     /// owned by Task 2 and must run before the first write RPC; only calls that
     /// pass it may reach this boundary.
     ///
-    /// The transition to `Runnable` is the publication linearization point;
-    /// the retry window starts immediately before it.
+    /// The transition to `Runnable` is the publication linearization point.
+    /// The retry window starts immediately before it, and the completion
+    /// entry and its observer already exist when the record becomes
+    /// `Runnable`.
     ///
     /// A record whose region id and planning-time sidecar disagree on the
     /// owning table is rejected before any charge is taken, and every
@@ -131,7 +136,11 @@ impl Admission {
     pub fn publish(&self, mut record: Record) -> Result<AdmittedRecord, RejectReason> {
         // Held across the ledger charge: publication must not race a concurrent
         // close, and the ledger lock is the only nested lock.
-        let mut state = lock(&self.inner.state).map_err(|_| RejectReason::Poisoned)?;
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .map_err(|_| RejectReason::Poisoned)?;
         match state.queue {
             QueueState::Open => {}
             QueueState::Draining => return Err(RejectReason::Unavailable),
@@ -167,19 +176,14 @@ impl Admission {
         let charges = self.inner.ledger.reserve_admission(exclusive_bytes)?;
         // Sample the retry window only after the reservation succeeds, so time
         // spent waiting for the ledger lock does not consume the retry budget.
+        // Dropping `charges` on the error path releases the reservation.
         record
             .start_admission_window(Instant::now())
             .map_err(|_| RejectReason::DeadlineOverflow)?;
-        // `u64::MAX` is assignable; its successor is the exhausted state.
-        state.next_entry_id = entry_id.checked_add(1);
 
-        record.assign_entry_id(entry_id);
-        // This transition is the publication linearization point: the retry
-        // window starts immediately before it.
-        record
-            .transition(RecordState::Runnable)
-            .expect("admitted record must become runnable");
-
+        // Prepare the completion state and its observer before the record
+        // becomes `Runnable`, so publication never exposes a record whose
+        // completion entry is missing.
         let AdmissionCharges {
             payload,
             completion,
@@ -188,6 +192,17 @@ impl Admission {
         let entry = Arc::new(CompletionEntry::new(completion));
         let record_slot = Arc::new(record_slot);
         let handle = CompletionHandle::new(Arc::clone(&entry), Arc::clone(&record_slot));
+
+        record.assign_entry_id(entry_id);
+        // This transition is the publication linearization point: the retry
+        // window starts immediately before it, and the completion entry and
+        // handle above already exist.
+        record
+            .transition(RecordState::Runnable)
+            .expect("admitted record must become runnable");
+        // `u64::MAX` is assignable; its successor is the exhausted state. The
+        // counter is committed only after every fallible step has succeeded.
+        state.next_entry_id = entry_id.checked_add(1);
 
         Ok(AdmittedRecord {
             record,

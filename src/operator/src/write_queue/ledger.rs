@@ -15,8 +15,6 @@
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use crate::write_queue::lock;
-
 /// Estimated fixed overhead charged for the inline `AdmittedRecord` layout:
 /// the inline `Record`, the two `Arc` pointers, the payload `ChargeGuard` and
 /// the `Option<CompletionHandle>`. It excludes the heap allocations those
@@ -83,23 +81,11 @@ pub struct MemoryLedger {
     state: Arc<Mutex<LedgerState>>,
 }
 
-#[derive(Debug)]
-struct LedgerState {
-    retained_bytes: u64,
-    retained_records: u64,
-}
-
 /// Holds one reservation in a [`MemoryLedger`] and releases it when dropped.
 #[derive(Debug)]
 pub struct ChargeGuard {
     ledger: Arc<Mutex<LedgerState>>,
     charge: Charge,
-}
-
-#[derive(Debug, Clone, Copy)]
-enum Charge {
-    Bytes(u64),
-    Record,
 }
 
 /// Charges acquired atomically for one record publication.
@@ -110,6 +96,18 @@ pub(crate) struct AdmissionCharges {
     pub completion: ChargeGuard,
     /// The charge for one admitted record.
     pub record_slot: ChargeGuard,
+}
+
+#[derive(Debug)]
+struct LedgerState {
+    retained_bytes: u64,
+    retained_records: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Charge {
+    Bytes(u64),
+    Record,
 }
 
 impl MemoryLedger {
@@ -129,7 +127,7 @@ impl MemoryLedger {
     /// A caller creating a `SharedCharge` must include the `Arc<ChargeGuard>`
     /// wrapper in `bytes`; this method adds no wrapper overhead.
     pub fn reserve(&self, bytes: u64) -> Result<ChargeGuard, RejectReason> {
-        let mut state = lock(&self.state).map_err(|_| RejectReason::Poisoned)?;
+        let mut state = self.state.lock().map_err(|_| RejectReason::Poisoned)?;
         let retained_bytes = state
             .retained_bytes
             .checked_add(bytes)
@@ -161,7 +159,7 @@ impl MemoryLedger {
         let total_bytes = payload_bytes
             .checked_add(PER_COMPLETION_OVERHEAD)
             .ok_or(RejectReason::RecordTooLarge)?;
-        let mut state = lock(&self.state).map_err(|_| RejectReason::Poisoned)?;
+        let mut state = self.state.lock().map_err(|_| RejectReason::Poisoned)?;
         // A record that cannot fit in an empty ledger is too large; a record
         // that fits alone can only be rejected by the current retained usage.
         if total_bytes > self.max_bytes {
@@ -199,14 +197,14 @@ impl MemoryLedger {
     /// that every release path returns its charge.
     #[cfg(test)]
     pub(crate) fn retained_bytes(&self) -> u64 {
-        lock(&self.state).unwrap().retained_bytes
+        self.state.lock().unwrap().retained_bytes
     }
 
     /// Returns the currently retained record count. Tests use this to assert
     /// that every release path returns its slot.
     #[cfg(test)]
     pub(crate) fn retained_records(&self) -> u64 {
-        lock(&self.state).unwrap().retained_records
+        self.state.lock().unwrap().retained_records
     }
 
     /// Returns whether `guard` charges this ledger.

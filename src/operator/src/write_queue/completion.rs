@@ -19,7 +19,6 @@ use std::time::Instant;
 use tokio::sync::Notify;
 
 use crate::write_queue::ledger::ChargeGuard;
-use crate::write_queue::lock;
 use crate::write_queue::settlement::FinalSettlement;
 
 /// A failure while settling a record or observing its completion state.
@@ -55,16 +54,14 @@ pub enum CompletionWait {
     Poisoned,
 }
 
-/// The single terminal settlement observed by all waiters for one entry.
+/// Keeps one observer attached to a record's completion state.
 ///
-/// The time at which the settlement was published decides whether it counts as
-/// observed before a waiter's deadline; the time at which a waiter happens to
-/// be scheduled does not. The instant is sampled while the entry's state lock
-/// is held, so it is the logical linearization point of the settlement.
-#[derive(Debug, Clone, Copy)]
-struct CompletionState {
-    settlement: FinalSettlement,
-    settled_at: Instant,
+/// Settlement is published once by the queue owner; a handle only observes it.
+/// It never cancels or settles the record.
+pub struct CompletionHandle {
+    entry: Arc<CompletionEntry>,
+    /// Keeps the record slot charged until the handle is dropped.
+    _record_slot: Arc<ChargeGuard>,
 }
 
 /// The completion state shared by the queue owner and every observer of one
@@ -80,14 +77,16 @@ pub(crate) struct CompletionEntry {
     _completion_charge: ChargeGuard,
 }
 
-/// Keeps one observer attached to a record's completion state.
+/// The single terminal settlement observed by all waiters for one entry.
 ///
-/// Settlement is published once by the queue owner; a handle only observes it.
-/// It never cancels or settles the record.
-pub struct CompletionHandle {
-    entry: Arc<CompletionEntry>,
-    /// Keeps the record slot charged until the handle is dropped.
-    _record_slot: Arc<ChargeGuard>,
+/// The time at which the settlement was published decides whether it counts as
+/// observed before a waiter's deadline; the time at which a waiter happens to
+/// be scheduled does not. The instant is sampled while the entry's state lock
+/// is held, so it is the logical linearization point of the settlement.
+#[derive(Debug, Clone, Copy)]
+struct CompletionState {
+    settlement: FinalSettlement,
+    settled_at: Instant,
 }
 
 impl CompletionEntry {
@@ -126,7 +125,7 @@ impl CompletionEntry {
         settlement: FinalSettlement,
         settled_at: Option<Instant>,
     ) -> Result<(), CompletionError> {
-        let mut state = lock(&self.state).map_err(|_| CompletionError::Poisoned)?;
+        let mut state = self.state.lock().map_err(|_| CompletionError::Poisoned)?;
         if state.is_some() {
             return Err(CompletionError::AlreadySettled);
         }
@@ -152,7 +151,7 @@ impl CompletionEntry {
     /// classified by its publication time; a settlement published later samples
     /// its time after this check, so it cannot be mistaken for a timely one.
     fn observe(&self, completion_deadline: Instant) -> Option<CompletionWait> {
-        let state = match lock(&self.state) {
+        let state = match self.state.lock() {
             Ok(state) => state,
             Err(_) => return Some(CompletionWait::Poisoned),
         };
