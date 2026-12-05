@@ -26,10 +26,10 @@ use store_api::region_engine::RegionRole;
 use store_api::storage::RegionId;
 
 use crate::error::{self, Result};
-use crate::metasrv::SelectorContext;
+use crate::key::NodeSchedulingRole;
 use crate::procedure::drain_datanode::Context;
 use crate::procedure::region_migration::utils as migration_utils;
-use crate::selector::common;
+use crate::selector::{SelectorOptions, common};
 
 /// Returns the datanode's current role in the region.
 pub(super) fn region_role(route: &RegionRoute, node_id: DatanodeId) -> Option<RegionRole> {
@@ -93,20 +93,43 @@ pub(crate) fn ensure_drain_deadline(ctx: &Context) -> Result<()> {
     .fail()
 }
 
-/// Selects the pinned or lowest-ID schedulable datanode that does not host the region.
-pub(crate) async fn select_migration_target(
-    selector_ctx: &SelectorContext,
-    node_id: DatanodeId,
-    target_node_id: Option<DatanodeId>,
+/// Resolves a pinned target or asks the configured selector for a migration destination.
+pub(super) async fn select_migration_target(
+    ctx: &mut Context,
     route: &RegionRoute,
 ) -> Result<Peer> {
-    let target = common::active_schedulable_datanodes(selector_ctx, None)
-        .await?
-        .into_iter()
-        .map(|datanode| datanode.peer)
-        .filter(|peer| target_node_id.is_none_or(|target| peer.id == target))
-        .filter(|peer| !migration_utils::datanode_hosts_region(route, peer.id))
-        .min_by_key(|peer| peer.id);
+    let node_id = ctx.persistent_ctx.node_id;
+    let target = if let Some(target) = ctx.persistent_ctx.target_node_id {
+        common::active_schedulable_datanodes(&ctx.selector_ctx, None)
+            .await?
+            .into_iter()
+            .map(|datanode| datanode.peer)
+            .find(|peer| {
+                peer.id == target && !migration_utils::datanode_hosts_region(route, peer.id)
+            })
+    } else {
+        let mut exclude_peer_ids = ctx
+            .node_scheduling_manager
+            .list_unschedulable_node_ids(NodeSchedulingRole::Datanode)
+            .await?;
+        exclude_peer_ids.insert(node_id);
+        exclude_peer_ids.extend(
+            route
+                .leader_peer
+                .iter()
+                .chain(&route.follower_peers)
+                .map(|peer| peer.id),
+        );
+        let options = SelectorOptions {
+            exclude_peer_ids,
+            ..Default::default()
+        };
+        match ctx.selector.select(&ctx.selector_ctx, options).await {
+            Ok(peers) => peers.into_iter().next(),
+            Err(error::Error::NoEnoughAvailableNode { .. }) => None,
+            Err(error) => return Err(error),
+        }
+    };
 
     match target {
         Some(peer) => Ok(peer),
@@ -120,14 +143,61 @@ pub(crate) async fn select_migration_target(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    use common_meta::peer::Peer;
     use store_api::storage::RegionId;
 
     use crate::error;
     use crate::key::NodeSchedulingRole;
+    use crate::metasrv::SelectorContext;
     use crate::procedure::drain_datanode::test_util::{
         TestEnv, follower_region, leader_region, new_persistent_context,
     };
     use crate::procedure::drain_datanode::{DrainDatanodeStrategy, utils};
+    use crate::selector::{Selector, SelectorOptions};
+
+    #[tokio::test]
+    async fn test_automatic_migration_target_uses_configured_selector() {
+        struct ConfiguredSelector;
+
+        #[async_trait::async_trait]
+        impl Selector for ConfiguredSelector {
+            type Context = SelectorContext;
+            type Output = Vec<Peer>;
+
+            async fn select(
+                &self,
+                _ctx: &SelectorContext,
+                opts: SelectorOptions<'_>,
+            ) -> error::Result<Vec<Peer>> {
+                assert_eq!(HashSet::from([1, 3, 4]), opts.exclude_peer_ids);
+                Ok(vec![Peer {
+                    id: 5,
+                    addr: "dn5:3001".to_string(),
+                }])
+            }
+        }
+
+        let env = TestEnv::new().await;
+        env.node_scheduling_manager
+            .mark_unschedulable(NodeSchedulingRole::Datanode, 4)
+            .await
+            .unwrap();
+        let mut ctx = env.context(new_persistent_context(
+            None,
+            DrainDatanodeStrategy::FailFast,
+        ));
+        ctx.selector = Arc::new(ConfiguredSelector);
+
+        let route = follower_region(RegionId::new(1024, 1), 1, 3);
+        let peer = utils::select_migration_target(&mut ctx, &route)
+            .await
+            .unwrap();
+        assert_eq!(5, peer.id);
+        assert_eq!("dn5:3001", peer.addr);
+    }
 
     #[tokio::test]
     async fn test_select_migration_target() {
@@ -138,63 +208,43 @@ mod tests {
             None,
             DrainDatanodeStrategy::FailFast,
         ));
-        let peer = utils::select_migration_target(
-            &ctx.selector_ctx,
-            ctx.persistent_ctx.node_id,
-            ctx.persistent_ctx.target_node_id,
-            &leader_region(region_id, 1),
-        )
-        .await
-        .unwrap();
+        let peer = utils::select_migration_target(&mut ctx, &leader_region(region_id, 1))
+            .await
+            .unwrap();
         assert_eq!(2, peer.id);
 
+        let peer = utils::select_migration_target(&mut ctx, &leader_region(region_id, 1))
+            .await
+            .unwrap();
+        assert_eq!(3, peer.id);
+
         // The existing followers and the drained datanode are excluded.
-        let peer = utils::select_migration_target(
-            &ctx.selector_ctx,
-            ctx.persistent_ctx.node_id,
-            ctx.persistent_ctx.target_node_id,
-            &follower_region(region_id, 1, 2),
-        )
-        .await
-        .unwrap();
+        let peer = utils::select_migration_target(&mut ctx, &follower_region(region_id, 1, 2))
+            .await
+            .unwrap();
         assert_eq!(3, peer.id);
         assert_eq!("dn3:3001", peer.addr);
 
         // A pinned target is resolved to the active peer, so it carries its address.
         ctx.persistent_ctx.target_node_id = Some(2);
-        let peer = utils::select_migration_target(
-            &ctx.selector_ctx,
-            ctx.persistent_ctx.node_id,
-            ctx.persistent_ctx.target_node_id,
-            &leader_region(region_id, 1),
-        )
-        .await
-        .unwrap();
+        let peer = utils::select_migration_target(&mut ctx, &leader_region(region_id, 1))
+            .await
+            .unwrap();
         assert_eq!(2, peer.id);
         assert_eq!("dn2:3001", peer.addr);
 
         // A target that is already a follower, the drained datanode itself or an
         // unschedulable datanode is rejected.
         ctx.persistent_ctx.target_node_id = Some(2);
-        let error = utils::select_migration_target(
-            &ctx.selector_ctx,
-            ctx.persistent_ctx.node_id,
-            ctx.persistent_ctx.target_node_id,
-            &follower_region(region_id, 1, 2),
-        )
-        .await
-        .unwrap_err();
+        let error = utils::select_migration_target(&mut ctx, &follower_region(region_id, 1, 2))
+            .await
+            .unwrap_err();
         assert!(matches!(error, error::Error::DrainDatanodeAbort { .. }));
 
         ctx.persistent_ctx.target_node_id = Some(1);
-        let error = utils::select_migration_target(
-            &ctx.selector_ctx,
-            ctx.persistent_ctx.node_id,
-            ctx.persistent_ctx.target_node_id,
-            &leader_region(region_id, 1),
-        )
-        .await
-        .unwrap_err();
+        let error = utils::select_migration_target(&mut ctx, &leader_region(region_id, 1))
+            .await
+            .unwrap_err();
         assert!(matches!(error, error::Error::DrainDatanodeAbort { .. }));
 
         env.node_scheduling_manager
@@ -202,14 +252,9 @@ mod tests {
             .await
             .unwrap();
         ctx.persistent_ctx.target_node_id = Some(3);
-        let error = utils::select_migration_target(
-            &ctx.selector_ctx,
-            ctx.persistent_ctx.node_id,
-            ctx.persistent_ctx.target_node_id,
-            &leader_region(region_id, 1),
-        )
-        .await
-        .unwrap_err();
+        let error = utils::select_migration_target(&mut ctx, &leader_region(region_id, 1))
+            .await
+            .unwrap_err();
         assert!(matches!(error, error::Error::DrainDatanodeAbort { .. }));
     }
 }

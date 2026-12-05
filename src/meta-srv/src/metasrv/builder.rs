@@ -472,6 +472,7 @@ impl MetasrvBuilder {
             node_scheduling_manager.clone(),
             region_migration_manager.clone(),
             selector_ctx.clone(),
+            selector.clone(),
         ));
         drain_datanode_manager.try_start()?;
         let affinity_resolver = plugins

@@ -184,13 +184,7 @@ impl DrainDatanodeCursor {
         let Some(region_route) = utils::region_to_drain(ctx, region_id).await? else {
             return Ok(None);
         };
-        let to_peer = utils::select_migration_target(
-            &ctx.selector_ctx,
-            node_id,
-            ctx.persistent_ctx.target_node_id,
-            &region_route,
-        )
-        .await?;
+        let to_peer = utils::select_migration_target(ctx, &region_route).await?;
 
         Ok(Some(RegionMigrationProcedureTask::new(
             region_id,
