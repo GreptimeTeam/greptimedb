@@ -147,7 +147,7 @@ permutation.workspace = true
 rand.workspace = true
 rcgen.workspace = true
 reqwest = { workspace = true, features = ["http2"] }
-rustls = { workspace = true, default-features = false, features = ["aws_lc_rs", "logging", "std", "tls12"] }
+rustls.workspace = true
 rustls-pki-types.workspace = true
 serde_json.workspace = true
 servers = { workspace = true, features = ["testing"] }

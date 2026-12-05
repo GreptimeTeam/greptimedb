@@ -27,7 +27,8 @@ pub fn retry_hint_from_etcd_error(error: &etcd_client::Error) -> RetryHint {
         etcd_client::Error::InvalidArgs(_)
         | etcd_client::Error::InvalidUri(_)
         | etcd_client::Error::Utf8Error(_)
-        | etcd_client::Error::InvalidHeaderValue(_)
+        | etcd_client::Error::InvalidMetadataValue(_)
+        | etcd_client::Error::Internal(_)
         | etcd_client::Error::EndpointsNotManaged => RetryHint::NonRetryable,
     }
 }
