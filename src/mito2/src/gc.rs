@@ -344,6 +344,7 @@ impl LocalGcWorker {
             let RegionGcOutcome {
                 removed_files,
                 extension_cleanup_failed,
+                snapshot_changed,
             } = outcome;
             let index_files = removed_files
                 .iter()
@@ -357,8 +358,9 @@ impl LocalGcWorker {
                 })
                 .collect();
             // Don't acknowledge the region as processed until extension cleanup
-            // succeeds; retry it next pass instead.
-            if extension_cleanup_failed {
+            // succeeds and the snapshot recheck allows deletion; retry it next
+            // pass instead.
+            if extension_cleanup_failed || snapshot_changed {
                 need_retry_regions.insert(*region_id);
             } else {
                 deleted_files.insert(*region_id, data_files);
@@ -396,6 +398,9 @@ pub(crate) struct RegionGcOutcome {
     /// `true` if a registered extension's `on_region_gc` returned `Err`; the
     /// caller retries the region next pass.
     pub extension_cleanup_failed: bool,
+    /// `true` if the manifest snapshot or leadership changed before deletion;
+    /// the caller retries the region next pass.
+    pub snapshot_changed: bool,
 }
 
 impl LocalGcWorker {
@@ -472,6 +477,7 @@ impl LocalGcWorker {
                 return Ok(RegionGcOutcome {
                     removed_files: vec![],
                     extension_cleanup_failed: false,
+                    snapshot_changed: false,
                 });
             }
             // SSTs written for pending tails but not committed yet, and SSTs of a newer
@@ -490,6 +496,7 @@ impl LocalGcWorker {
                 return Ok(RegionGcOutcome {
                     removed_files: vec![],
                     extension_cleanup_failed: false,
+                    snapshot_changed: false,
                 });
             }
             Some(manifest)
@@ -547,7 +554,7 @@ impl LocalGcWorker {
             .map(|file_ref| (file_ref.file_id, file_ref.index_version))
             .collect::<HashSet<_>>();
 
-        let deletable_files = self
+        let mut deletable_files = self
             .list_to_be_deleted_files(
                 region_id,
                 is_region_dropped,
@@ -584,13 +591,34 @@ impl LocalGcWorker {
         let _delete_timer = GC_DURATION_SECONDS
             .with_label_values(&["delete_files"])
             .start_timer();
-        self.delete_files(region_id, &deletable_files).await?;
-
-        debug!(
-            "Successfully deleted {} unused files for region {}",
-            deletable_files.len(),
-            region_id
-        );
+        // The manifest snapshot is taken before the object listing, so an
+        // ingestion (for example `/v1/sst/ingest`) can commit an SST while we
+        // list. Recheck the snapshot once more without holding the manifest
+        // lock across remote deletion. An empty candidate set takes neither the
+        // lock nor the recheck.
+        let snapshot_changed = !deletable_files.is_empty()
+            && if let (Some(region), Some(snapshot)) = (&region, &manifest) {
+                let manifest_guard = region.manifest_ctx.manifest_manager.read().await;
+                manifest_guard.is_stopped()
+                    || manifest_guard.manifest().manifest_version != snapshot.manifest_version
+                    || !matches!(region.state(), RegionRoleState::Leader(_))
+            } else {
+                false
+            };
+        if snapshot_changed {
+            debug!(
+                "gc: region {} changed after the manifest snapshot, deferring deletion",
+                region_id
+            );
+            deletable_files.clear();
+        } else {
+            self.delete_files(region_id, &deletable_files).await?;
+            debug!(
+                "Successfully deleted {} unused files for region {}",
+                deletable_files.len(),
+                region_id
+            );
+        }
 
         // Notify extensions so they can clean up sidecar files. Fire when there
         // are removed files, or on a full-listing pass (lets extensions reconcile
@@ -640,6 +668,7 @@ impl LocalGcWorker {
         Ok(RegionGcOutcome {
             removed_files: deletable_files,
             extension_cleanup_failed,
+            snapshot_changed,
         })
     }
 
