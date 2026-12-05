@@ -119,7 +119,11 @@ impl DeallocateRegion {
         .await
         {
             // The context is created after this metasrv became leader and reset its in-memory
-            // store, so its age is a lower bound of how long this metasrv has been leader.
+            // store, so its age bounds how long this metasrv has been leader. On step-down the
+            // store is reset before the runners are aborted, so a running step may briefly see
+            // no leases with an old context. It may then skip dropping a live retired source,
+            // which only leaves its files behind: the source rejects all writes and its data
+            // was handed to the targets.
             let (reachable, unreachable) = Self::split_by_datanode_lease(
                 &ctx.in_memory,
                 deallocating_regions,

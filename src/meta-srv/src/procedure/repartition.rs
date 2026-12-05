@@ -745,10 +745,10 @@ impl RepartitionProcedure {
         let table_lock = TableLock::Write(table_id).into();
         let _guard = procedure_ctx.provider.acquire_lock(&table_lock).await;
 
-        if !retired_region_ids.is_empty() {
-            DeallocateRegion::deallocate(&self.context, &retired_region_ids).await?;
-        }
         if self.state.as_any().is::<DeallocateRegion>() {
+            if !retired_region_ids.is_empty() {
+                DeallocateRegion::deallocate(&self.context, &retired_region_ids).await?;
+            }
             return Ok(());
         }
 
@@ -802,6 +802,12 @@ impl RepartitionProcedure {
 
         if let Err(err) = self.context.invalidate_table_cache().await {
             warn!(err; "Failed to invalidate table cache during repartition rollback, table_id: {}", table_id);
+        }
+
+        // Last, so that a drop failing on every retry can't keep the failed groups from being
+        // restored. The steps above are idempotent when the rollback is retried.
+        if !retired_region_ids.is_empty() {
+            DeallocateRegion::deallocate(&self.context, &retired_region_ids).await?;
         }
 
         Ok(())
@@ -2213,11 +2219,13 @@ mod tests {
         dropped
     }
 
-    #[tokio::test]
-    async fn test_repartition_rollback_from_collect_deallocates_sources_retired_by_succeeded_groups()
-     {
-        let env = TestingEnv::new();
-        let table_id = 1024;
+    /// Returns a procedure rolling back from `Collect`, where the group merging regions 1 and 2
+    /// failed and the group merging regions 3 and 4 succeeded, and the original routes.
+    async fn new_rollback_with_succeeded_group(
+        env: &TestingEnv,
+        table_id: TableId,
+        datanode_handler: DatanodeWatcher,
+    ) -> (RepartitionProcedure, Vec<RegionRoute>) {
         let original_region_routes = (1..=4)
             .map(|number| {
                 let start = (number as i64 - 1) * 100;
@@ -2243,9 +2251,8 @@ mod tests {
         )
         .await;
 
-        let (tx, mut rx) = mpsc::channel(8);
-        let node_manager = Arc::new(MockDatanodeManager::new(DatanodeWatcher::new(tx)));
-        let mut context = new_parent_context(&env, node_manager, table_id);
+        let node_manager = Arc::new(MockDatanodeManager::new(datanode_handler));
+        let mut context = new_parent_context(env, node_manager, table_id);
         context.persistent_ctx.plans = vec![failed_plan, succeeded_plan];
         let procedure_meta = |plan_index: usize| ProcedureMeta {
             plan_index,
@@ -2255,10 +2262,21 @@ mod tests {
         let mut collect = Collect::new(vec![]);
         collect.succeeded_procedures = vec![procedure_meta(1)];
         context.persistent_ctx.failed_procedures = vec![procedure_meta(0)];
-        let mut procedure = RepartitionProcedure {
+        let procedure = RepartitionProcedure {
             state: Box::new(collect),
             context,
         };
+        (procedure, original_region_routes)
+    }
+
+    #[tokio::test]
+    async fn test_repartition_rollback_from_collect_deallocates_sources_retired_by_succeeded_groups()
+     {
+        let env = TestingEnv::new();
+        let table_id = 1024;
+        let (tx, mut rx) = mpsc::channel(8);
+        let (mut procedure, original_region_routes) =
+            new_rollback_with_succeeded_group(&env, table_id, DatanodeWatcher::new(tx)).await;
 
         procedure
             .rollback(&TestingEnv::procedure_context())
@@ -2282,6 +2300,31 @@ mod tests {
                 RegionId::new(table_id, 3),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn test_repartition_rollback_from_collect_restores_failed_groups_when_retired_drop_fails()
+    {
+        let env = TestingEnv::new();
+        let table_id = 1024;
+        let (tx, _rx) = mpsc::channel(8);
+        let datanode_handler = DatanodeWatcher::new(tx).with_handler(|_, _| {
+            error::UnexpectedSnafu {
+                err_msg: "drop failed",
+            }
+            .fail()
+        });
+        let (mut procedure, original_region_routes) =
+            new_rollback_with_succeeded_group(&env, table_id, datanode_handler).await;
+
+        procedure
+            .rollback(&TestingEnv::procedure_context())
+            .await
+            .unwrap_err();
+
+        let region_routes = current_parent_region_routes(&procedure.context).await;
+        assert_eq!(region_routes[..2], original_region_routes[..2]);
+        assert!(region_route_by_id(&region_routes, RegionId::new(table_id, 4)).is_leader_staging());
     }
 
     #[tokio::test]
