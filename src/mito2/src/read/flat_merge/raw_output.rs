@@ -306,12 +306,12 @@ pub(crate) fn merge_raw_float(
                     // the next source. Its rows need no scalar dedup or filtering.
                     let mut next = row;
                     while next < end {
-                        if output.timestamps.len() == batch_size {
-                            if let Some(chunk) = output.emit(false)? {
-                                metrics.pause();
-                                yield chunk;
-                                metrics.resume();
-                            }
+                        if output.timestamps.len() == batch_size
+                            && let Some(chunk) = output.emit(false)?
+                        {
+                            metrics.pause();
+                            yield chunk;
+                            metrics.resume();
                         }
                         let len = (end - next).min(batch_size - output.timestamps.len());
                         let last = next + len;
@@ -335,12 +335,12 @@ pub(crate) fn merge_raw_float(
                         metrics.dedup.num_deleted_rows += 1;
                         continue;
                     }
-                    if output.timestamps.len() == batch_size {
-                        if let Some(chunk) = output.emit(false)? {
-                            metrics.pause();
-                            yield chunk;
-                            metrics.resume();
-                        }
+                    if output.timestamps.len() == batch_size
+                        && let Some(chunk) = output.emit(false)?
+                    {
+                        metrics.pause();
+                        yield chunk;
+                        metrics.resume();
                     }
                     output.timestamps.push(timestamp);
                     output.values.append_option(nullable_values
