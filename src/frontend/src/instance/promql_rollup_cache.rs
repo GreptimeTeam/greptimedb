@@ -39,8 +39,9 @@ use common_query::promql_annotations::{PromqlAnnotationCollector, promql_annotat
 use common_recordbatch::{RecordBatch, RecordBatches};
 use common_time::timestamp::TimeUnit;
 use datafusion::logical_expr::LogicalPlan;
-use datatypes::arrow::array::BooleanBuilder;
-use datatypes::arrow::datatypes::DataType as ArrowDataType;
+use datatypes::arrow::array::{BooleanArray, BooleanBuilder, TimestampMillisecondArray};
+use datatypes::arrow::buffer::BooleanBuffer;
+use datatypes::arrow::datatypes::{DataType as ArrowDataType, TimeUnit as ArrowTimeUnit};
 use datatypes::schema::{Schema, SchemaRef};
 use promql_parser::parser::EvalStmt;
 use query::parser::{PromQuery, QueryStatement};
@@ -648,12 +649,7 @@ fn slice_span(rows: &RecordBatches, span: TimeChunk) -> server_error::Result<Rec
             continue;
         }
         let column = timestamp_column(batch)?;
-        let mut mask = BooleanBuilder::with_capacity(batch.num_rows());
-        for row in 0..batch.num_rows() {
-            let ms = timestamp_ms(batch, column, row)?;
-            mask.append_value(ms >= span.start_ms() && ms < span.end_ms());
-        }
-        let mask = mask.finish();
+        let mask = span_mask(batch, column, span)?;
         let filtered =
             datatypes::arrow::compute::filter_record_batch(batch.df_record_batch(), &mask)
                 .map_err(|error| {
@@ -667,6 +663,33 @@ fn slice_span(rows: &RecordBatches, span: TimeChunk) -> server_error::Result<Rec
     RecordBatches::try_new(schema, kept)
         .map_err(BoxedError::new)
         .context(ExecuteQuerySnafu)
+}
+
+/// The mask [`slice_span`] keeps the rows of `batch` inside `span` with.
+///
+/// A timezone-free millisecond column is already the unit of the span bounds and holds no
+/// null, so its values are the instants to compare directly; every other column is decoded
+/// and converted per row, which is what a table of another unit or with nulls needs.
+fn span_mask(
+    batch: &RecordBatch,
+    column: usize,
+    span: TimeChunk,
+) -> server_error::Result<BooleanArray> {
+    let inside = |ms: i64| ms >= span.start_ms() && ms < span.end_ms();
+    let array = batch.column(column);
+    if let ArrowDataType::Timestamp(ArrowTimeUnit::Millisecond, None) = array.data_type()
+        && array.null_count() == 0
+        && let Some(timestamps) = array.as_any().downcast_ref::<TimestampMillisecondArray>()
+    {
+        let values =
+            BooleanBuffer::collect_bool(timestamps.len(), |row| inside(timestamps.value(row)));
+        return Ok(BooleanArray::new(values, None));
+    }
+    let mut mask = BooleanBuilder::with_capacity(batch.num_rows());
+    for row in 0..batch.num_rows() {
+        mask.append_value(inside(timestamp_ms(batch, column, row)?));
+    }
+    Ok(mask.finish())
 }
 
 /// The index of the column a window's rows are timestamped by.
@@ -806,10 +829,13 @@ mod tests {
     use common_recordbatch::RecordBatch;
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::{ColumnSchema, Schema};
-    use datatypes::vectors::{Int64Vector, StringVector, TimestampMillisecondVector, VectorRef};
+    use datatypes::vectors::{
+        Int64Vector, StringVector, TimestampMicrosecondVector, TimestampMillisecondVector,
+        VectorRef,
+    };
     use promql_parser::parser::parse;
 
-    use datatypes::arrow::array::Int64Array;
+    use datatypes::arrow::array::{Int64Array, TimestampMillisecondArray};
     use datatypes::arrow::datatypes::{DataType as ArrowDataType, Field, Schema as ArrowSchema};
 
     use super::*;
@@ -1239,6 +1265,152 @@ mod tests {
         );
         assert_eq!(1, cache.hit_count(), "one resident span was served");
         assert_eq!(2, cache.entry_count(), "the uncovered gap was filled");
+    }
+
+    /// One row per element of `micros`, its point column repeating the value it holds, so a
+    /// kept row is identifiable after a slice.
+    fn rows_at_microseconds(micros: &[i64]) -> RecordBatches {
+        let schema = Arc::new(Schema::new(vec![
+            ColumnSchema::new(
+                "greptime_timestamp",
+                ConcreteDataType::timestamp_microsecond_datatype(),
+                false,
+            ),
+            ColumnSchema::new("point", ConcreteDataType::int64_datatype(), false),
+        ]));
+        let columns: Vec<VectorRef> = vec![
+            Arc::new(TimestampMicrosecondVector::from_vec(micros.to_vec())),
+            Arc::new(Int64Vector::from_vec(micros.to_vec())),
+        ];
+        RecordBatches::try_new(
+            schema.clone(),
+            vec![RecordBatch::new(schema, columns).unwrap()],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_millisecond_slice_keeps_the_rows_inside_its_span_in_order() {
+        // A stored span holds the rows a read answered: they need not be sorted and a point
+        // may repeat, so the mask keeps the read's order and every row of a repeated instant.
+        let span = TimeChunk::new(HEAD_MS, HEAD_MS + 5 * STEP_MS);
+        let rows = rows_at(&[
+            HEAD_MS + 3 * STEP_MS,
+            HEAD_MS,
+            HEAD_MS + 5 * STEP_MS,
+            HEAD_MS + STEP_MS,
+            HEAD_MS + 3 * STEP_MS,
+            HEAD_MS - 1,
+            HEAD_MS + 4 * STEP_MS,
+        ]);
+
+        let batch = rows.iter().next().expect("the rows are one batch");
+        let mask = span_mask(batch, 0, span).unwrap();
+        assert_eq!(
+            BooleanArray::from(vec![true, true, false, true, true, false, true]),
+            mask,
+            "the mask keeps the start and drops the end"
+        );
+
+        let sliced = slice_span(&rows, span).unwrap();
+        assert_eq!(
+            vec![
+                HEAD_MS + 3 * STEP_MS,
+                HEAD_MS,
+                HEAD_MS + STEP_MS,
+                HEAD_MS + 3 * STEP_MS,
+                HEAD_MS + 4 * STEP_MS,
+            ],
+            points(&sliced),
+            "a partial slice keeps the rows of its span in the order they were read"
+        );
+        assert_eq!(rows.schema().arrow_schema(), sliced.schema().arrow_schema());
+    }
+
+    #[test]
+    fn a_slice_below_the_epoch_keeps_the_same_bounds() {
+        let span = TimeChunk::new(-5 * STEP_MS, -STEP_MS);
+        let rows = rows_at(&[-6 * STEP_MS, -5 * STEP_MS, -3 * STEP_MS, -STEP_MS, 0]);
+
+        let sliced = slice_span(&rows, span).unwrap();
+
+        assert_eq!(vec![-5 * STEP_MS, -3 * STEP_MS], points(&sliced));
+    }
+
+    #[test]
+    fn a_millisecond_timestamp_is_its_own_instant() {
+        // The bounds are milliseconds, so a millisecond row needs no conversion at all: its
+        // value is the instant compared, at the extremes of i64 included.
+        let instants = [i64::MIN, -1, 0, STEP_MS, i64::MAX];
+        let rows = rows_at(&instants);
+        let batch = rows.iter().next().expect("the rows are one batch");
+        for (row, instant) in instants.iter().enumerate() {
+            assert_eq!(*instant, timestamp_ms(batch, 0, row).unwrap());
+        }
+
+        let sliced = slice_span(&rows, TimeChunk::new(i64::MIN, i64::MAX)).unwrap();
+
+        assert_eq!(
+            vec![i64::MIN, -1, 0, STEP_MS],
+            points(&sliced),
+            "the extremes are kept and the end stays exclusive"
+        );
+    }
+
+    #[test]
+    fn a_microsecond_column_is_converted_row_by_row() {
+        // Another unit is decoded and converted per row: a microsecond inside a millisecond
+        // of the start is kept, the one just before it is not.
+        let span = TimeChunk::new(HEAD_MS, HEAD_MS + 2 * STEP_MS);
+        let rows = rows_at_microseconds(&[
+            (HEAD_MS + 2 * STEP_MS) * 1_000,
+            HEAD_MS * 1_000 - 1,
+            HEAD_MS * 1_000,
+            HEAD_MS * 1_000 + 999,
+            (HEAD_MS + 2 * STEP_MS) * 1_000 - 1,
+            (HEAD_MS + 3 * STEP_MS) * 1_000,
+        ]);
+
+        let sliced = slice_span(&rows, span).unwrap();
+
+        assert_eq!(
+            vec![
+                HEAD_MS * 1_000,
+                HEAD_MS * 1_000 + 999,
+                (HEAD_MS + 2 * STEP_MS) * 1_000 - 1,
+            ],
+            points(&sliced),
+            "the end stays exclusive and a microsecond before the start is dropped"
+        );
+    }
+
+    #[test]
+    fn a_row_without_a_timestamp_is_still_an_error() {
+        let schema = Arc::new(Schema::new(vec![
+            ColumnSchema::new(
+                "greptime_timestamp",
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                true,
+            ),
+            ColumnSchema::new("point", ConcreteDataType::int64_datatype(), false),
+        ]));
+        let timestamps = TimestampMillisecondArray::from_iter([Some(HEAD_MS), None]);
+        let columns: Vec<VectorRef> = vec![
+            Arc::new(TimestampMillisecondVector::new(timestamps)),
+            Arc::new(Int64Vector::from_vec(vec![0, STEP_MS])),
+        ];
+        let rows = RecordBatches::try_new(
+            schema.clone(),
+            vec![RecordBatch::new(schema, columns).unwrap()],
+        )
+        .unwrap();
+
+        let error = slice_span(&rows, TimeChunk::new(HEAD_MS, HEAD_MS + SPAN_MS)).unwrap_err();
+
+        assert!(
+            error.to_string().contains("without a timestamp"),
+            "a row without a timestamp is an error, not a dropped row: {error}"
+        );
     }
 
     #[tokio::test]
