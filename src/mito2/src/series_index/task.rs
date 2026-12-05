@@ -87,10 +87,9 @@ impl SeriesIndexTaskState {
         if !self.is_running() {
             return;
         }
-        let was_empty = pending.is_empty();
         pending.insert(region_id);
-        if was_empty {
-            // A full queue already has a command that will wake the receiver.
+        // After handling any queued command, the receiver checks pending regions.
+        if self.sender.capacity() == self.sender.max_capacity() {
             let _ = self.sender.try_send(SeriesIndexCommand::Wake);
         }
     }
