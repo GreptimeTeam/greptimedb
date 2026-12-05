@@ -29,6 +29,7 @@ mod region_info;
 pub mod region_peers;
 mod region_statistics;
 pub mod schemata;
+mod session_variables;
 mod ssts;
 pub mod statistics;
 mod table_constraints;
@@ -73,6 +74,9 @@ pub use table_names::*;
 use views::InformationSchemaViews;
 
 use self::columns::InformationSchemaColumns;
+pub use self::session_variables::{
+    InformationSchemaSessionVariables, QueryOptionValueProvider, QueryOptionValueProviderRef,
+};
 use crate::CatalogManager;
 use crate::error::Error;
 use crate::process_manager::ProcessManagerRef;
@@ -136,6 +140,7 @@ lazy_static! {
         TABLE_PRIVILEGES,
         GLOBAL_STATUS,
         SESSION_STATUS,
+        SESSION_VARIABLES,
         PLUGINS,
         USER_PRIVILEGES,
         PROCESSLIST,
@@ -257,6 +262,7 @@ impl InformationSchemaProvider {
             TABLE_PRIVILEGES => setup_memory_table!(TABLE_PRIVILEGES, Global),
             GLOBAL_STATUS => setup_memory_table!(GLOBAL_STATUS, Global),
             SESSION_STATUS => setup_memory_table!(SESSION_STATUS, Global),
+            SESSION_VARIABLES => setup_memory_table!(SESSION_VARIABLES, Global),
             PLUGINS => setup_memory_table!(PLUGINS, Global),
             USER_PRIVILEGES => setup_memory_table!(USER_PRIVILEGES, Global),
             PROCESSLIST => setup_memory_table!(PROCESSLIST, Global),
@@ -422,23 +428,33 @@ impl InformationSchemaProvider {
             .into_iter()
             .map(|name| {
                 let table = self.information_table(name).expect(name);
-                let options = TableOptions {
-                    extra_options: HashMap::from([(
-                        SEMANTIC_TABLE_SCOPE.to_string(),
-                        table.scope().as_str().to_string(),
-                    )]),
-                    ..Default::default()
-                };
-                let table = build_system_table(
-                    self.catalog_name.clone(),
-                    INFORMATION_SCHEMA_NAME,
-                    table,
-                    options,
-                );
+                let table = build_information_table(&self.catalog_name, table);
                 (name.to_string(), table)
             })
             .collect();
     }
+}
+
+/// Wraps an information-schema table as a [`TableRef`], carrying its scope as a
+/// table option.
+///
+/// Both the provider's cached tables and the per-resolution tables the system
+/// catalog builds directly (see [`InformationSchemaSessionVariables`]) go
+/// through here, so the scope option cannot drift between them.
+pub(crate) fn build_information_table(catalog_name: &str, table: InformationTableRef) -> TableRef {
+    let options = TableOptions {
+        extra_options: HashMap::from([(
+            SEMANTIC_TABLE_SCOPE.to_string(),
+            table.scope().as_str().to_string(),
+        )]),
+        ..Default::default()
+    };
+    build_system_table(
+        catalog_name.to_string(),
+        INFORMATION_SCHEMA_NAME,
+        table,
+        options,
+    )
 }
 
 /// An information-schema table with an explicit visibility guarantee.
@@ -714,8 +730,13 @@ mod tests {
             }
             // An extension replacing a built-in supplies the replacement table's scope.
             let provider = provider.with_extra_table_factories(factories.clone());
+            // 46 = `MEMORY_TABLES` (22) + always-registered tables (12) + tables
+            // only in the default catalog (9) + the three `future_*` factories
+            // registered above. The two `usize::from` terms add `PROCESS_LIST`
+            // and, under the `enterprise` feature, `RECYCLE_BIN`; non-default
+            // catalogs miss the default-catalog-only nine.
             let expected_count =
-                45 + usize::from(with_process_manager) + usize::from(cfg!(feature = "enterprise"))
+                46 + usize::from(with_process_manager) + usize::from(cfg!(feature = "enterprise"))
                     - if catalog == DEFAULT_CATALOG_NAME {
                         0
                     } else {

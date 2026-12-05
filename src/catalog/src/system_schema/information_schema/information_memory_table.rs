@@ -383,6 +383,23 @@ pub(super) fn get_schema_columns(table_name: &str) -> (SchemaRef, Vec<VectorRef>
             vec![],
         ),
 
+        // The static registration carries the column shape only; the real rows
+        // are produced by the context-bound instance that the system catalog
+        // builds per resolution (see `session_variables.rs`).
+        //
+        // TiDB declares `variable_name varchar(64) NOT NULL` and
+        // `variable_value varchar(1024)` nullable. GreptimeDB strings carry no
+        // length bound, and this table always produces a value, so both columns
+        // are unbounded `string` and NOT NULL. The names match TiDB; the widths
+        // and the nullability of `variable_value` do not.
+        SESSION_VARIABLES => (
+            vec![
+                string_column("VARIABLE_NAME"),
+                string_column("VARIABLE_VALUE"),
+            ],
+            vec![],
+        ),
+
         // GreptimeDB has no pluggable components.
         PLUGINS => (
             string_columns(&[
