@@ -1115,6 +1115,68 @@ mod tests {
         );
     }
 
+    #[derive(Clone, Copy)]
+    pub(crate) enum SinkCreateMode {
+        Allow,
+        Deny,
+        InternalFailure,
+    }
+
+    pub(crate) struct ToggleSinkCreateChecker {
+        mode: std::sync::Mutex<SinkCreateMode>,
+    }
+
+    impl auth::PermissionChecker for ToggleSinkCreateChecker {
+        fn check_permission(
+            &self,
+            _user_info: auth::UserInfoRef,
+            _req: auth::PermissionReq,
+        ) -> auth::error::Result<auth::PermissionResp> {
+            Ok(auth::PermissionResp::Allow)
+        }
+
+        fn grpc_table_targets(
+            &self,
+            request: &api::v1::greptime_request::Request,
+            _catalog: &str,
+            _schema: &str,
+        ) -> auth::PermissionTableTargets {
+            match request {
+                api::v1::greptime_request::Request::Ddl(ddl)
+                    if matches!(ddl.expr, Some(api::v1::ddl_request::Expr::CreateFlow(_))) =>
+                {
+                    auth::PermissionTableTargets::resolved(vec![])
+                }
+                _ => auth::PermissionTableTargets::Unresolved,
+            }
+        }
+
+        fn check_permission_with_table_targets(
+            &self,
+            _user_info: auth::UserInfoRef,
+            req: auth::PermissionReq,
+            _targets: auth::PermissionTableTargets,
+            _current_schema: Option<&str>,
+        ) -> auth::error::Result<auth::PermissionResp> {
+            let auth::PermissionReq::GrpcRequest(api::v1::greptime_request::Request::Ddl(ddl)) =
+                req
+            else {
+                return Ok(auth::PermissionResp::Allow);
+            };
+            if !matches!(ddl.expr, Some(api::v1::ddl_request::Expr::CreateTable(_))) {
+                return Ok(auth::PermissionResp::Allow);
+            }
+            match *self.mode.lock().unwrap() {
+                SinkCreateMode::Allow => Ok(auth::PermissionResp::Allow),
+                SinkCreateMode::Deny => Ok(auth::PermissionResp::Reject),
+                SinkCreateMode::InternalFailure => auth::error::InternalStateSnafu {
+                    msg: "auth backend down",
+                }
+                .fail(),
+            }
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn test_create_flow_sink_denial_vs_checker_error() {
         use std::sync::Mutex;
@@ -1123,66 +1185,6 @@ mod tests {
         use servers::query_handler::grpc::GrpcQueryHandler;
 
         common_telemetry::init_default_ut_logging();
-
-        #[derive(Clone, Copy)]
-        enum SinkCreateMode {
-            Allow,
-            Deny,
-            InternalFailure,
-        }
-
-        struct ToggleSinkCreateChecker {
-            mode: Mutex<SinkCreateMode>,
-        }
-
-        impl auth::PermissionChecker for ToggleSinkCreateChecker {
-            fn check_permission(
-                &self,
-                _user_info: auth::UserInfoRef,
-                _req: auth::PermissionReq,
-            ) -> auth::error::Result<auth::PermissionResp> {
-                Ok(auth::PermissionResp::Allow)
-            }
-
-            fn grpc_table_targets(
-                &self,
-                request: &Request,
-                _catalog: &str,
-                _schema: &str,
-            ) -> auth::PermissionTableTargets {
-                match request {
-                    Request::Ddl(ddl)
-                        if matches!(ddl.expr, Some(api::v1::ddl_request::Expr::CreateFlow(_))) =>
-                    {
-                        auth::PermissionTableTargets::resolved(vec![])
-                    }
-                    _ => auth::PermissionTableTargets::Unresolved,
-                }
-            }
-
-            fn check_permission_with_table_targets(
-                &self,
-                _user_info: auth::UserInfoRef,
-                req: auth::PermissionReq,
-                _targets: auth::PermissionTableTargets,
-                _current_schema: Option<&str>,
-            ) -> auth::error::Result<auth::PermissionResp> {
-                let auth::PermissionReq::GrpcRequest(Request::Ddl(ddl)) = req else {
-                    return Ok(auth::PermissionResp::Allow);
-                };
-                if !matches!(ddl.expr, Some(api::v1::ddl_request::Expr::CreateTable(_))) {
-                    return Ok(auth::PermissionResp::Allow);
-                }
-                match *self.mode.lock().unwrap() {
-                    SinkCreateMode::Allow => Ok(auth::PermissionResp::Allow),
-                    SinkCreateMode::Deny => Ok(auth::PermissionResp::Reject),
-                    SinkCreateMode::InternalFailure => auth::error::InternalStateSnafu {
-                        msg: "auth backend down",
-                    }
-                    .fail(),
-                }
-            }
-        }
 
         let checker = Arc::new(ToggleSinkCreateChecker {
             mode: Mutex::new(SinkCreateMode::Allow),
@@ -1294,6 +1296,124 @@ mod tests {
         assert!(!pretty.contains("flow_missing_denied"), "{pretty}");
         assert!(!pretty.contains("flow_err_sql"), "{pretty}");
         assert!(!pretty.contains("flow_err_grpc"), "{pretty}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_streaming_flow_does_not_recreate_dropped_sink() {
+        use std::sync::Mutex;
+        use std::time::Duration;
+
+        common_telemetry::init_default_ut_logging();
+
+        let checker = Arc::new(ToggleSinkCreateChecker {
+            mode: Mutex::new(SinkCreateMode::Allow),
+        });
+        let plugins = Plugins::new();
+        plugins.insert::<auth::PermissionCheckerRef>(checker.clone());
+
+        let standalone =
+            GreptimeDbStandaloneBuilder::new("test_streaming_flow_does_not_recreate_dropped_sink")
+                .with_plugin(plugins)
+                .build()
+                .await;
+        let instance = standalone.fe_instance().clone();
+
+        create_table(
+            &instance,
+            "CREATE TABLE streaming_flow_source (val INT, ts TIMESTAMP TIME INDEX)",
+        )
+        .await;
+        create_table(
+            &instance,
+            "CREATE TABLE streaming_flow_sink (val INT, ts TIMESTAMP TIME INDEX)",
+        )
+        .await;
+        *checker.mode.lock().unwrap() = SinkCreateMode::Deny;
+        query(
+            &instance,
+            "CREATE FLOW streaming_flow_no_create SINK TO streaming_flow_sink AS SELECT val, ts FROM streaming_flow_source",
+        )
+        .await;
+        query(&instance, "DROP TABLE streaming_flow_sink").await;
+
+        let source_table = instance
+            .catalog_manager()
+            .table(
+                DEFAULT_CATALOG_NAME,
+                DEFAULT_SCHEMA_NAME,
+                "streaming_flow_source",
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let source_table_id = source_table.table_info().table_id();
+        standalone.flow_engine.set_done_recovering();
+        let insert = api::v1::region::InsertRequests {
+            requests: vec![api::v1::region::InsertRequest {
+                region_id: RegionId::new(source_table_id, 0).as_u64(),
+                rows: Some(api::v1::Rows {
+                    schema: vec![
+                        api::v1::ColumnSchema {
+                            column_name: "val".to_string(),
+                            datatype: api::v1::ColumnDataType::Int32 as i32,
+                            semantic_type: api::v1::SemanticType::Field as i32,
+                            ..Default::default()
+                        },
+                        api::v1::ColumnSchema {
+                            column_name: "ts".to_string(),
+                            datatype: api::v1::ColumnDataType::TimestampMillisecond as i32,
+                            semantic_type: api::v1::SemanticType::Timestamp as i32,
+                            ..Default::default()
+                        },
+                    ],
+                    rows: vec![api::v1::Row {
+                        values: vec![
+                            api::v1::Value {
+                                value_data: Some(api::v1::value::ValueData::I32Value(1)),
+                            },
+                            api::v1::Value {
+                                value_data: Some(
+                                    api::v1::value::ValueData::TimestampMillisecondValue(
+                                        1_672_531_200_000,
+                                    ),
+                                ),
+                            },
+                        ],
+                    }],
+                }),
+                ..Default::default()
+            }],
+        };
+        let err = flow::FlowEngine::handle_flow_inserts(standalone.flow_engine.as_ref(), insert)
+            .await
+            .unwrap_err();
+        let flow::Error::InsertIntoFlow { source, .. } = err else {
+            panic!("expected flow insert error, got {err:?}");
+        };
+        assert_eq!(StatusCode::PermissionDenied, source.status_code());
+
+        let mut recreated_rows = 0;
+        for _ in 0..20 {
+            let output = query(
+                &instance,
+                "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'streaming_flow_sink'",
+            )
+            .await;
+            let OutputData::Stream(s) = output.data else {
+                unreachable!()
+            };
+            let batches = common_recordbatch::util::collect_batches(s).await.unwrap();
+            recreated_rows = batches.iter().map(|batch| batch.num_rows()).sum();
+            if recreated_rows > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(
+            recreated_rows, 0,
+            "streaming flow recreated its dropped sink table"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

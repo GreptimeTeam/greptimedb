@@ -23,12 +23,11 @@ use api::v1::{CreateTableExpr, QueryRequest, RowInsertRequests};
 use client::{Client, DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, Database, OutputWithMetrics};
 use common_error::ext::BoxedError;
 use common_grpc::channel_manager::{ChannelConfig, ChannelManager, load_client_tls_config};
-use common_meta::peer::{Peer, PeerDiscovery};
+use common_meta::peer::{Peer, PeerDiscoveryRef};
 use common_query::{Output, OutputData};
 use common_telemetry::warn;
 use common_time::Timezone;
 use futures::stream::{FuturesUnordered, StreamExt};
-use meta_client::client::MetaClient;
 use query::datafusion::QUERY_PARALLELISM_HINT;
 use query::metrics::terminal_recordbatch_metrics_from_plan;
 use query::options::{FlowQueryExtensions, QueryOptions};
@@ -88,10 +87,10 @@ impl HandlerMutable {
 /// A simple frontend client able to execute sql using grpc protocol
 ///
 /// This is for computation-heavy query which need to offload computation to frontend, lifting the load from flownode
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum FrontendClient {
     Distributed {
-        meta_client: Arc<MetaClient>,
+        peer_discovery: PeerDiscoveryRef,
         query_channel_manager: ChannelManager,
         control_channel_manager: ChannelManager,
         query: QueryOptions,
@@ -103,6 +102,24 @@ pub enum FrontendClient {
         database_client: HandlerMutable,
         query: QueryOptions,
     },
+}
+
+impl std::fmt::Debug for FrontendClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Distributed {
+                query, batch_opts, ..
+            } => f
+                .debug_struct("Distributed")
+                .field("query", query)
+                .field("batch_opts", batch_opts)
+                .finish_non_exhaustive(),
+            Self::Standalone { query, .. } => f
+                .debug_struct("Standalone")
+                .field("query", query)
+                .finish_non_exhaustive(),
+        }
+    }
 }
 
 impl FrontendClient {
@@ -133,7 +150,7 @@ impl FrontendClient {
     }
 
     pub fn from_meta_client(
-        meta_client: Arc<MetaClient>,
+        peer_discovery: PeerDiscoveryRef,
         query: QueryOptions,
         batch_opts: BatchingModeOptions,
     ) -> Result<Self, Error> {
@@ -148,7 +165,7 @@ impl FrontendClient {
         let control_channel_manager = ChannelManager::with_config(cfg, tls_config);
 
         Ok(Self::Distributed {
-            meta_client,
+            peer_discovery,
             query_channel_manager,
             control_channel_manager,
             query,
@@ -209,11 +226,11 @@ impl DatabaseWithPeer {
 impl FrontendClient {
     /// scan for available frontend from metadata
     pub(crate) async fn scan_for_frontend(&self) -> Result<Vec<Peer>, Error> {
-        let Self::Distributed { meta_client, .. } = self else {
+        let Self::Distributed { peer_discovery, .. } = self else {
             return Ok(vec![]);
         };
 
-        meta_client
+        peer_discovery
             .active_frontends()
             .await
             .map(|nodes| nodes.into_iter().map(|node| node.peer).collect())
@@ -291,7 +308,7 @@ impl FrontendClient {
         schema: &str,
     ) -> Result<DatabaseWithPeer, Error> {
         let Self::Distributed {
-            meta_client: _,
+            peer_discovery: _,
             query_channel_manager,
             control_channel_manager,
             query: _,
@@ -593,9 +610,10 @@ impl FrontendClient {
     /// duplicate rows.
     pub(crate) async fn handle_insert_once(
         &self,
-        req: api::v1::greptime_request::Request,
+        requests: RowInsertRequests,
         catalog: &str,
         schema: &str,
+        hints: &[(&str, &str)],
         peer_desc: &mut Option<PeerDesc>,
     ) -> Result<u32, Error> {
         match self {
@@ -607,10 +625,10 @@ impl FrontendClient {
                 });
 
                 db.database
-                    .handle(req.clone())
+                    .row_inserts_with_hints(requests, hints)
                     .await
                     .with_context(|_| InvalidRequestSnafu {
-                        context: format!("Failed to handle request at {:?}: {:?}", db.peer, req),
+                        context: format!("Failed to handle row inserts at {:?}", db.peer),
                     })
             }
             FrontendClient::Standalone {
@@ -618,18 +636,22 @@ impl FrontendClient {
                 query,
                 ..
             } => {
+                let mut extensions = HashMap::from_iter(
+                    hints
+                        .iter()
+                        .map(|(key, value)| ((*key).to_string(), (*value).to_string())),
+                );
+                if query.parallelism > 0 {
+                    extensions.insert(
+                        QUERY_PARALLELISM_HINT.to_string(),
+                        query.parallelism.to_string(),
+                    );
+                }
                 let ctx = QueryContextBuilder::default()
                     .current_catalog(catalog.to_string())
                     .current_schema(schema.to_string())
                     .channel(Channel::Internal)
-                    .extensions(if query.parallelism > 0 {
-                        HashMap::from([(
-                            QUERY_PARALLELISM_HINT.to_string(),
-                            query.parallelism.to_string(),
-                        )])
-                    } else {
-                        HashMap::new()
-                    })
+                    .extensions(extensions)
                     .build();
                 let ctx = Arc::new(ctx);
                 let database_client = {
@@ -647,7 +669,7 @@ impl FrontendClient {
                         })?
                 };
                 let resp: common_query::Output = database_client
-                    .do_query(req, ctx)
+                    .do_query(Request::RowInserts(requests), ctx)
                     .await
                     .map_err(BoxedError::new)
                     .context(ExternalSnafu)?;
@@ -1093,6 +1115,165 @@ mod tests {
         (addr, server)
     }
 
+    struct EmptyFlight;
+
+    #[async_trait::async_trait]
+    impl FlightCraft for EmptyFlight {
+        async fn do_get(
+            &self,
+            _request: TonicRequest<Ticket>,
+        ) -> std::result::Result<TonicResponse<TonicStream<FlightData>>, Status> {
+            let schema = FlightEncoder::default().encode_schema(&ArrowSchema::empty());
+            let stream = futures::stream::iter([Ok(schema)]);
+            Ok(TonicResponse::new(Box::pin(stream)))
+        }
+    }
+
+    struct RecordingGreptimeDatabase {
+        hints: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl api::v1::greptime_database_server::GreptimeDatabase for RecordingGreptimeDatabase {
+        async fn handle(
+            &self,
+            request: TonicRequest<api::v1::GreptimeRequest>,
+        ) -> Result<TonicResponse<api::v1::GreptimeResponse>, Status> {
+            let hints = request
+                .metadata()
+                .get("x-greptime-hints")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            self.hints.lock().unwrap().push(hints);
+            Ok(TonicResponse::new(api::v1::GreptimeResponse {
+                header: Some(api::v1::ResponseHeader {
+                    status: Some(api::v1::Status {
+                        status_code: common_error::status_code::StatusCode::Success as u32,
+                        ..Default::default()
+                    }),
+                }),
+                response: Some(api::v1::greptime_response::Response::AffectedRows(
+                    api::v1::AffectedRows { value: 1 },
+                )),
+            }))
+        }
+
+        async fn handle_requests(
+            &self,
+            _request: TonicRequest<tonic::Streaming<api::v1::GreptimeRequest>>,
+        ) -> Result<TonicResponse<api::v1::GreptimeResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+    }
+
+    struct StaticPeerDiscovery {
+        frontends: Vec<common_meta::cluster::NodeInfo>,
+    }
+
+    #[async_trait::async_trait]
+    impl common_meta::peer::PeerDiscovery for StaticPeerDiscovery {
+        async fn active_frontends(
+            &self,
+        ) -> Result<Vec<common_meta::cluster::NodeInfo>, common_meta::error::Error> {
+            Ok(self.frontends.clone())
+        }
+
+        async fn active_datanodes(
+            &self,
+            _filter: Option<
+                for<'a> fn(&'a api::v1::meta::heartbeat_request::NodeWorkloads) -> bool,
+            >,
+        ) -> Result<Vec<common_meta::cluster::NodeInfo>, common_meta::error::Error> {
+            Ok(vec![])
+        }
+
+        async fn active_flownodes(
+            &self,
+            _filter: Option<
+                for<'a> fn(&'a api::v1::meta::heartbeat_request::NodeWorkloads) -> bool,
+            >,
+        ) -> Result<Vec<common_meta::cluster::NodeInfo>, common_meta::error::Error> {
+            Ok(vec![])
+        }
+    }
+
+    #[tokio::test]
+    async fn test_distributed_insert_once_sends_auto_create_hint_metadata() {
+        let hints = Arc::new(Mutex::new(Vec::new()));
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test database server");
+        let addr = listener.local_addr().expect("local addr").to_string();
+        let server = tokio::spawn({
+            let service = RecordingGreptimeDatabase {
+                hints: hints.clone(),
+            };
+            async move {
+                tonic::transport::Server::builder()
+                    .add_service(FlightServiceServer::new(FlightCraftWrapper(EmptyFlight)))
+                    .add_service(
+                        api::v1::greptime_database_server::GreptimeDatabaseServer::new(service),
+                    )
+                    .serve_with_incoming(TcpListenerStream::new(listener))
+                    .await
+                    .expect("serve test database server");
+            }
+        });
+        let peer = Peer {
+            id: 1,
+            addr: addr.clone(),
+        };
+        let node = common_meta::cluster::NodeInfo {
+            peer: peer.clone(),
+            last_activity_ts: 0,
+            status: common_meta::cluster::NodeStatus::Frontend(
+                common_meta::cluster::FrontendStatus::default(),
+            ),
+            version: String::new(),
+            git_commit: String::new(),
+            start_time_ms: 0,
+            total_cpu_millicores: 0,
+            total_memory_bytes: 0,
+            cpu_usage_millicores: 0,
+            memory_usage_bytes: 0,
+            hostname: String::new(),
+            env_vars: Default::default(),
+            schedulable: None,
+        };
+        let client = FrontendClient::from_meta_client(
+            Arc::new(StaticPeerDiscovery {
+                frontends: vec![node],
+            }),
+            QueryOptions::default(),
+            BatchingModeOptions::default(),
+        )
+        .unwrap();
+        let mut peer_desc = None;
+
+        let affected_rows = client
+            .handle_insert_once(
+                api::v1::RowInsertRequests { inserts: vec![] },
+                DEFAULT_CATALOG_NAME,
+                DEFAULT_SCHEMA_NAME,
+                crate::adapter::stateless::NO_AUTO_CREATE_TABLE_HINTS,
+                &mut peer_desc,
+            )
+            .await
+            .unwrap();
+        server.abort();
+
+        assert_eq!(affected_rows, 1);
+        assert!(matches!(
+            peer_desc,
+            Some(PeerDesc::Dist { peer: ref selected }) if *selected == peer
+        ));
+        assert_eq!(
+            hints.lock().unwrap().as_slice(),
+            ["auto_create_table=false,internal.disable_private_auto_create_exemption=true"]
+        );
+    }
+
     #[tokio::test]
     async fn test_sql_timezone_and_fresh_context() {
         struct ContextHandler {
@@ -1181,7 +1362,10 @@ mod tests {
                 .is_ok()
         );
 
-        let meta_client = Arc::new(MetaClient::new(0, api::v1::meta::Role::Frontend));
+        let meta_client = Arc::new(meta_client::client::MetaClient::new(
+            0,
+            api::v1::meta::Role::Frontend,
+        ));
         let client = FrontendClient::from_meta_client(
             meta_client,
             QueryOptions::default(),
@@ -1207,9 +1391,10 @@ mod tests {
 
         let affected_rows = client
             .handle_insert_once(
-                Request::RowInserts(api::v1::RowInsertRequests { inserts: vec![] }),
+                api::v1::RowInsertRequests { inserts: vec![] },
                 "greptime",
                 "public",
+                &[],
                 &mut peer_desc,
             )
             .await
@@ -1411,7 +1596,10 @@ mod tests {
     async fn test_check_all_frontends_without_auth_fails_fast_on_unauthenticated_frontend() {
         let (addr, server) = start_flight_server(RejectUnauthenticatedFlight).await;
         let client = FrontendClient::from_meta_client(
-            Arc::new(MetaClient::new(0, api::v1::meta::Role::Frontend)),
+            Arc::new(meta_client::client::MetaClient::new(
+                0,
+                api::v1::meta::Role::Frontend,
+            )),
             QueryOptions::default(),
             BatchingModeOptions::default(),
         )
@@ -1441,7 +1629,10 @@ mod tests {
     async fn test_check_all_frontends_without_auth_uses_grpc_connection_timeout() {
         let (addr, server) = start_flight_server(SlowFlight).await;
         let client = FrontendClient::from_meta_client(
-            Arc::new(MetaClient::new(0, api::v1::meta::Role::Frontend)),
+            Arc::new(meta_client::client::MetaClient::new(
+                0,
+                api::v1::meta::Role::Frontend,
+            )),
             QueryOptions::default(),
             BatchingModeOptions {
                 grpc_conn_timeout: Duration::from_millis(50),
@@ -1473,7 +1664,10 @@ mod tests {
         .await;
         let (addr2, server2) = start_flight_server(WaitForConcurrentFlight { barrier }).await;
         let client = FrontendClient::from_meta_client(
-            Arc::new(MetaClient::new(0, api::v1::meta::Role::Frontend)),
+            Arc::new(meta_client::client::MetaClient::new(
+                0,
+                api::v1::meta::Role::Frontend,
+            )),
             QueryOptions::default(),
             BatchingModeOptions {
                 grpc_conn_timeout: Duration::from_millis(500),
