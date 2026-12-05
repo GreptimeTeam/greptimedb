@@ -109,6 +109,22 @@ impl FromStr for RetryHint {
     }
 }
 
+/// Typed transport evidence about whether a failed request was submitted.
+///
+/// This is independent of [`RetryHint`]: retrying does not imply a request was
+/// not submitted, and a non-retryable error does not establish either outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmissionDisposition {
+    /// A typed transport error proves the request was not submitted, matching
+    /// the `not_submitted` contract in RFC #10045.
+    NotSubmitted,
+    /// There is insufficient evidence that the request was not submitted.
+    ///
+    /// This does not confirm that the request reached the server; it only
+    /// means the client cannot rule out submission.
+    PotentiallySubmitted,
+}
+
 /// Converts a [`std::io::Error`] into a conservative [`RetryHint`].
 ///
 /// This helper classifies known transient I/O conditions as retryable and treats
@@ -151,6 +167,16 @@ pub trait ErrorExt: StackError {
     /// must be refreshed before another attempt.
     fn retry_hint(&self) -> RetryHint {
         RetryHint::NonRetryable
+    }
+
+    /// Returns typed submission evidence carried by this error, or `None`
+    /// when it carries none.
+    ///
+    /// Implementations must not derive a disposition from status codes, error
+    /// messages, timeouts, or retry hints, and `None` does not mean either
+    /// outcome.
+    fn submission_disposition(&self) -> Option<SubmissionDisposition> {
+        None
     }
 
     /// Returns whether this error instance is marked retryable.
@@ -330,6 +356,10 @@ impl crate::ext::ErrorExt for BoxedError {
 
     fn retry_hint(&self) -> RetryHint {
         self.inner.retry_hint()
+    }
+
+    fn submission_disposition(&self) -> Option<SubmissionDisposition> {
+        self.inner.submission_disposition()
     }
 
     fn as_any(&self) -> &dyn std::any::Any {

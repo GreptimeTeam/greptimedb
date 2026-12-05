@@ -15,7 +15,7 @@
 use std::any::Any;
 
 use common_error::define_from_tonic_status;
-use common_error::ext::{BoxedError, ErrorExt, RetryHint};
+use common_error::ext::{BoxedError, ErrorExt, RetryHint, StackError, SubmissionDisposition};
 use common_error::status_code::StatusCode;
 use common_macro::stack_trace_debug;
 use snafu::{Location, OptionExt, Snafu, location};
@@ -170,6 +170,68 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Carries submission disposition inside `Error::RegionServer::source` without
+/// changing the public variant fields.
+pub(crate) struct RegionServerError {
+    source: Error,
+    submission_disposition: SubmissionDisposition,
+}
+
+impl RegionServerError {
+    pub(crate) fn new(source: Error, submission_disposition: SubmissionDisposition) -> Self {
+        Self {
+            source,
+            submission_disposition,
+        }
+    }
+}
+
+impl std::fmt::Display for RegionServerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.source, f)
+    }
+}
+
+impl std::fmt::Debug for RegionServerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.source, f)
+    }
+}
+
+impl std::error::Error for RegionServerError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source.source()
+    }
+}
+
+impl StackError for RegionServerError {
+    fn debug_fmt(&self, layer: usize, buf: &mut Vec<String>) {
+        self.source.debug_fmt(layer, buf)
+    }
+
+    fn next(&self) -> Option<&dyn StackError> {
+        self.source.next()
+    }
+}
+
+impl ErrorExt for RegionServerError {
+    fn status_code(&self) -> StatusCode {
+        self.source.status_code()
+    }
+
+    fn retry_hint(&self) -> RetryHint {
+        self.source.retry_hint()
+    }
+
+    fn submission_disposition(&self) -> Option<SubmissionDisposition> {
+        Some(self.submission_disposition)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self.source.as_any()
+    }
+}
+
 impl ErrorExt for Error {
     fn status_code(&self) -> StatusCode {
         match self {
@@ -226,6 +288,14 @@ impl ErrorExt for Error {
             | Error::CreateTlsChannel { source, .. } => source.retry_hint(),
             Error::ConvertSchema { source, .. } => source.retry_hint(),
             _ => RetryHint::NonRetryable,
+        }
+    }
+
+    fn submission_disposition(&self) -> Option<SubmissionDisposition> {
+        match self {
+            Error::RegionServer { source, .. } => source.submission_disposition(),
+            Error::External { source, .. } => source.submission_disposition(),
+            _ => None,
         }
     }
 }

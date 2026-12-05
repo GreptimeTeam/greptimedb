@@ -197,6 +197,15 @@ fn test_retry_hint_default() {
 }
 
 #[test]
+fn test_submission_disposition_default() {
+    let err = normal_error().unwrap_err();
+    assert_eq!(err.submission_disposition(), None);
+
+    let boxed = BoxedError::new(err);
+    assert_eq!(boxed.submission_disposition(), None);
+}
+
+#[test]
 fn test_boxed_error_retry_hint() {
     let err = BoxedError::new(RetryableError);
 

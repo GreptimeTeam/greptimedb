@@ -15,6 +15,7 @@
 mod codec;
 
 use std::borrow::Borrow;
+use std::error::Error as StdError;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -29,7 +30,7 @@ use arc_swap::ArcSwapOption;
 use arrow_flight::{FlightDescriptor, Ticket};
 use async_stream::stream;
 use async_trait::async_trait;
-use common_error::ext::{BoxedError, ErrorExt};
+use common_error::ext::{BoxedError, ErrorExt, SubmissionDisposition};
 use common_error::status_code::StatusCode;
 use common_grpc::flight::{FlightDecoder, FlightMessage};
 use common_meta::error::{self as meta_error, Result as MetaResult};
@@ -331,12 +332,34 @@ impl RegionRequester {
 }
 
 fn map_region_error(status: tonic::Status, addr: String) -> error::Error {
+    let submission_disposition = submission_disposition_from_status(&status);
     error::Error::RegionServer {
         addr,
         code: status.code(),
-        source: BoxedError::new(error::Error::from(status)),
+        source: BoxedError::new(error::RegionServerError::new(
+            error::Error::from(status),
+            submission_disposition,
+        )),
         location: location!(),
     }
+}
+
+/// Returns [`SubmissionDisposition::NotSubmitted`] only when the status source
+/// chain contains tonic's typed [`tonic::ConnectError`].
+///
+/// tonic maps a connect failure to `Unavailable` and reattaches the original
+/// error as the status source, so the type remains recoverable. Status codes
+/// and messages are never inspected: `Unavailable`, `Unknown`, deadlines and
+/// disconnects may all describe a request the server already received.
+fn submission_disposition_from_status(status: &tonic::Status) -> SubmissionDisposition {
+    let mut source = StdError::source(status);
+    while let Some(err) = source {
+        if err.downcast_ref::<tonic::ConnectError>().is_some() {
+            return SubmissionDisposition::NotSubmitted;
+        }
+        source = StdError::source(err);
+    }
+    SubmissionDisposition::PotentiallySubmitted
 }
 
 async fn recordbatches_from_flight_message_stream<S>(
@@ -619,6 +642,7 @@ fn decode_write_response(response: PbRegionResponse, entry_count: usize) -> Resu
 #[allow(deprecated)]
 mod tests {
     use std::collections::VecDeque;
+    use std::io;
     use std::sync::Mutex;
 
     use api::v1::ResponseHeader;
@@ -654,6 +678,7 @@ mod tests {
     struct RecordingRegionService {
         requests: Arc<Mutex<Vec<(RegionRequest, bool, bool)>>>,
         responses: Arc<Mutex<VecDeque<std::result::Result<PbRegionResponse, Status>>>>,
+        entered: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
     }
 
     #[tonic::async_trait]
@@ -662,6 +687,11 @@ mod tests {
             &self,
             request: Request<RegionRequest>,
         ) -> std::result::Result<Response<PbRegionResponse>, Status> {
+            let entered = self.entered.lock().unwrap().take();
+            if let Some(entered) = entered {
+                let _ = entered.send(());
+                std::future::pending::<()>().await;
+            }
             let metadata = request.metadata();
             let sends_zstd = metadata.get("grpc-encoding").is_some_and(|v| v == "zstd");
             let accepts_zstd = metadata
@@ -731,6 +761,294 @@ mod tests {
     impl Drop for RegionTestServer {
         fn drop(&mut self) {
             self.task.abort();
+        }
+    }
+
+    fn requester_for(addr: String, manager: ChannelManager) -> RegionRequester {
+        RegionRequester::new(Client::with_manager_and_urls(manager, [addr]), false, false)
+    }
+
+    #[tokio::test]
+    async fn test_closed_port_connect_error_is_not_submitted() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        drop(listener);
+
+        let manager = ChannelManager::with_config(ChannelConfig::default(), None);
+        let requester = requester_for(addr, manager);
+
+        // The lazy channel may report ready before the connection is attempted,
+        // so the refusal can surface from `unary` as a typed `ConnectError`.
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            requester.handle_request(Arc::new(build_insert_request())),
+        )
+        .await
+        .expect("request must fail promptly")
+        .unwrap_err();
+
+        let meta_error::Error::External { source, .. } = &error else {
+            panic!("expected an external error: {error:?}");
+        };
+        assert_eq!(
+            error.submission_disposition(),
+            Some(SubmissionDisposition::NotSubmitted)
+        );
+        assert_eq!(error.status_code(), StatusCode::StorageUnavailable);
+        assert_eq!(error.retry_hint(), RetryHint::Retryable);
+
+        let region_error = source
+            .as_any()
+            .downcast_ref::<Error>()
+            .expect("external source is the original client error");
+        assert_eq!(region_error.tonic_code(), Some(tonic::Code::Unavailable));
+        assert_eq!(
+            region_error.submission_disposition(),
+            Some(SubmissionDisposition::NotSubmitted)
+        );
+        assert_eq!(region_error.retry_hint(), RetryHint::Retryable);
+        let Error::RegionServer { source, .. } = region_error else {
+            panic!("expected a region server error: {region_error:?}");
+        };
+        assert_eq!(
+            source.submission_disposition(),
+            Some(SubmissionDisposition::NotSubmitted)
+        );
+
+        let batch_error = meta_error::Error::BatchRequest {
+            source: Arc::new(error),
+        };
+        assert_eq!(
+            batch_error.submission_disposition(),
+            Some(SubmissionDisposition::NotSubmitted)
+        );
+        assert_eq!(batch_error.status_code(), StatusCode::StorageUnavailable);
+        assert_eq!(batch_error.retry_hint(), RetryHint::Retryable);
+    }
+
+    #[tokio::test]
+    async fn test_tcp_close_after_accept_is_potentially_submitted() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        // Accepting then closing a TCP connection does not show whether the
+        // request reached the server and carries no typed `ConnectError`
+        // evidence of failure before submission, so the client must remain
+        // conservative. This says nothing about application-handler delivery.
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            drop(socket);
+        });
+        let requester = requester_for(
+            addr,
+            ChannelManager::with_config(ChannelConfig::default(), None),
+        );
+
+        // The timeout makes a stalled runtime fail the test instead of hanging.
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            requester.handle(build_insert_request()),
+        )
+        .await
+        .expect("request must fail promptly")
+        .unwrap_err();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server should accept the client connection")
+            .unwrap();
+
+        assert_eq!(
+            error.submission_disposition(),
+            Some(SubmissionDisposition::PotentiallySubmitted)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_timeout_after_handler_entry_is_potentially_submitted() {
+        let server = RegionTestServer::start().await;
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        *server.service.entered.lock().unwrap() = Some(entered_tx);
+        let requester = server.create_requester(
+            ChannelConfig {
+                timeout: Some(Duration::from_secs(1)),
+                ..Default::default()
+            },
+            false,
+            false,
+        );
+
+        // The timeout guards the test against hanging if the handler entry
+        // signal or the RPC stalls.
+        let error = tokio::time::timeout(Duration::from_secs(5), async {
+            let call = requester.handle(build_insert_request());
+            tokio::pin!(call);
+            tokio::select! {
+                entered = entered_rx => entered.expect("server handler must receive the request"),
+                result = &mut call => panic!("RPC settled before handler entry: {result:?}"),
+            }
+            call.await.unwrap_err()
+        })
+        .await
+        .expect("request must time out");
+
+        assert_eq!(error.tonic_code(), Some(tonic::Code::Cancelled));
+        assert_eq!(
+            error.submission_disposition(),
+            Some(SubmissionDisposition::PotentiallySubmitted)
+        );
+    }
+
+    #[test]
+    fn test_region_error_preserves_transport_semantics_and_propagates_disposition() {
+        let connect_io = io::Error::new(io::ErrorKind::ConnectionRefused, "refused");
+        let cases = [
+            (
+                Status::from_error(Box::new(tonic::ConnectError(Box::new(connect_io)))),
+                SubmissionDisposition::NotSubmitted,
+            ),
+            (
+                Status::unavailable("transport failed"),
+                SubmissionDisposition::PotentiallySubmitted,
+            ),
+        ];
+
+        for (status, expected) in cases {
+            let original = Error::from(status.clone());
+            let original_status_code = original.status_code();
+            let original_retry_hint = original.retry_hint();
+            let original_tonic_code = original.tonic_code();
+            let original_display = original.to_string();
+            let original_debug = format!("{original:?}");
+            let original_has_source = StdError::source(&original).is_some();
+
+            let region_error = map_region_error(status.clone(), "127.0.0.1:1".to_string());
+            let region_status_code = region_error.status_code();
+            let region_retry_hint = region_error.retry_hint();
+            assert_eq!(region_status_code, original_status_code);
+            assert_eq!(region_error.submission_disposition(), Some(expected));
+
+            let Error::RegionServer {
+                addr, code, source, ..
+            } = &region_error
+            else {
+                panic!("expected a region server error: {region_error:?}");
+            };
+            assert_eq!(addr, "127.0.0.1:1");
+            assert_eq!(Some(*code), original_tonic_code);
+            assert_eq!(source.submission_disposition(), Some(expected));
+            assert_eq!(source.status_code(), original_status_code);
+            assert_eq!(source.retry_hint(), original_retry_hint);
+            assert_eq!(source.to_string(), original_display);
+            assert_eq!(format!("{source:?}"), original_debug);
+            assert_eq!(StdError::source(source).is_some(), original_has_source);
+
+            let original_error = source
+                .as_any()
+                .downcast_ref::<Error>()
+                .expect("boxed source downcasts to the original client error");
+            assert_eq!(original_error.tonic_code(), original_tonic_code);
+            assert_eq!(original_error.status_code(), original_status_code);
+            assert_eq!(original_error.retry_hint(), original_retry_hint);
+
+            let external: meta_error::Error = region_error.into();
+            assert!(matches!(external, meta_error::Error::External { .. }));
+            assert_eq!(external.submission_disposition(), Some(expected));
+            assert_eq!(external.status_code(), region_status_code);
+            assert_eq!(external.retry_hint(), region_retry_hint);
+
+            let batch = meta_error::Error::BatchRequest {
+                source: Arc::new(external),
+            };
+            assert_eq!(batch.submission_disposition(), Some(expected));
+            assert_eq!(batch.status_code(), region_status_code);
+            assert_eq!(batch.retry_hint(), region_retry_hint);
+
+            let client_external = Error::External {
+                source: BoxedError::new(map_region_error(status, "127.0.0.1:1".to_string())),
+                location: location!(),
+            };
+            assert_eq!(client_external.submission_disposition(), Some(expected));
+            assert_eq!(client_external.status_code(), region_status_code);
+            assert_eq!(client_external.retry_hint(), region_retry_hint);
+        }
+    }
+
+    #[test]
+    fn test_error_without_evidence_keeps_disposition_none() {
+        let error = Error::from(Status::internal("boom"));
+        let status_code = error.status_code();
+        let retry_hint = error.retry_hint();
+        assert_eq!(error.submission_disposition(), None);
+
+        let external: meta_error::Error = error.into();
+        assert!(matches!(external, meta_error::Error::External { .. }));
+        assert_eq!(external.submission_disposition(), None);
+        assert_eq!(external.status_code(), status_code);
+        assert_eq!(external.retry_hint(), retry_hint);
+
+        let batch = meta_error::Error::BatchRequest {
+            source: Arc::new(external),
+        };
+        assert_eq!(batch.submission_disposition(), None);
+        assert_eq!(batch.status_code(), status_code);
+        assert_eq!(batch.retry_hint(), retry_hint);
+    }
+
+    #[tokio::test]
+    async fn test_server_unavailable_is_potentially_submitted() {
+        let server = RegionTestServer::start().await;
+        // The message is a decoy: only the typed status and metadata matter.
+        let mut status = Status::unavailable("connection refused");
+        status.metadata_mut().insert(
+            common_error::GREPTIME_DB_HEADER_ERROR_CODE,
+            (StatusCode::RegionNotReady as u32)
+                .to_string()
+                .parse()
+                .unwrap(),
+        );
+        status.metadata_mut().insert(
+            common_error::GREPTIME_DB_HEADER_ERROR_RETRY_HINT,
+            RetryHint::Retryable.as_str().parse().unwrap(),
+        );
+        server
+            .service
+            .responses
+            .lock()
+            .unwrap()
+            .push_back(Err(status));
+        let requester = server.create_requester(ChannelConfig::default(), false, false);
+
+        let error = requester.handle(build_insert_request()).await.unwrap_err();
+
+        assert_eq!(error.status_code(), StatusCode::RegionNotReady);
+        assert_eq!(error.tonic_code(), Some(tonic::Code::Unavailable));
+        assert_eq!(error.retry_hint(), RetryHint::Retryable);
+        assert_eq!(
+            error.submission_disposition(),
+            Some(SubmissionDisposition::PotentiallySubmitted)
+        );
+    }
+
+    #[test]
+    fn test_tonic_status_preserves_typed_connect_error() {
+        let io = io::Error::new(io::ErrorKind::ConnectionRefused, "refused");
+        let status = Status::from_error(Box::new(tonic::ConnectError(Box::new(io))));
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert_eq!(
+            submission_disposition_from_status(&status),
+            SubmissionDisposition::NotSubmitted
+        );
+
+        // No typed connect error: text, `Unavailable`, `Unknown` and deadline
+        // statuses must all stay potentially submitted.
+        for status in [
+            Status::unavailable("connection refused"),
+            Status::unknown("connect error"),
+            Status::deadline_exceeded("Timeout expired"),
+        ] {
+            assert_eq!(
+                submission_disposition_from_status(&status),
+                SubmissionDisposition::PotentiallySubmitted
+            );
         }
     }
 
