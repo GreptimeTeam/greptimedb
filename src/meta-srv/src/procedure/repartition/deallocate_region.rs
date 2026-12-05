@@ -80,14 +80,26 @@ impl State for DeallocateRegion {
 
         let table_lock = TableLock::Write(table_id).into();
         let _guard = procedure_ctx.provider.acquire_lock(&table_lock).await;
+        Self::deallocate(ctx, &pending_deallocate_region_ids).await?;
+
+        ctx.update_deallocate_region_elapsed(timer.elapsed());
+        Ok((Box::new(RepartitionEnd), Status::executing(true)))
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+impl DeallocateRegion {
+    /// Drops `region_ids` and removes their routes, skipping the drop of those on datanodes
+    /// whose lease expired. The caller holds the table lock.
+    pub(crate) async fn deallocate(ctx: &Context, region_ids: &HashSet<RegionId>) -> Result<()> {
+        let table_id = ctx.persistent_ctx.table_id;
         let table_route_value = ctx.get_table_route_value().await?;
         let deallocating_regions = {
             let region_routes = region_routes(table_id, &table_route_value)?;
-            Self::filter_deallocatable_region_routes(
-                table_id,
-                region_routes,
-                &pending_deallocate_region_ids,
-            )
+            Self::filter_deallocatable_region_routes(table_id, region_routes, region_ids)
         };
 
         let table_ref = TableReference::full(
@@ -139,22 +151,13 @@ impl State for DeallocateRegion {
 
         // Safety: the table route must be physical, so we can safely unwrap the region routes.
         let region_routes = table_route_value.region_routes().unwrap();
-        let new_region_routes =
-            Self::generate_region_routes(region_routes, &pending_deallocate_region_ids);
+        let new_region_routes = Self::generate_region_routes(region_routes, region_ids);
         ctx.update_table_route(&table_route_value, new_region_routes, HashMap::new())
             .await?;
         ctx.invalidate_table_cache().await?;
-
-        ctx.update_deallocate_region_elapsed(timer.elapsed());
-        Ok((Box::new(RepartitionEnd), Status::executing(true)))
+        Ok(())
     }
 
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
-impl DeallocateRegion {
     pub(crate) async fn deallocate_regions(
         node_manager: &NodeManagerRef,
         leader_region_registry: &LeaderRegionRegistryRef,
@@ -268,7 +271,7 @@ impl DeallocateRegion {
 mod tests {
     use std::collections::HashSet;
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use api::region::RegionResponse;
     use api::v1::meta::DatanodeWorkloads;
@@ -287,16 +290,15 @@ mod tests {
     use common_meta::test_util::MockDatanodeManager;
     use store_api::storage::{RegionId, TableId};
     use tokio::sync::mpsc;
-    use std::time::Instant;
 
     use crate::error::Error;
     use crate::key::{DatanodeLeaseKey, LeaseValue};
     use crate::procedure::repartition::deallocate_region::DeallocateRegion;
     use crate::procedure::repartition::plan::RepartitionPlanEntry;
-    use crate::procedure::repartition::{Context, State};
     use crate::procedure::repartition::test_util::{
         TestingEnv, current_parent_region_routes, new_parent_context,
     };
+    use crate::procedure::repartition::{Context, State};
 
     fn test_region_routes(table_id: TableId) -> Vec<RegionRoute> {
         vec![
@@ -473,8 +475,7 @@ mod tests {
         let env = TestingEnv::new();
         let table_id = 1024;
         let (tx, mut rx) = mpsc::channel(8);
-        let (mut ctx, kept_route) =
-            new_context_with_unreachable_datanode(&env, table_id, tx).await;
+        let (mut ctx, kept_route) = new_context_with_unreachable_datanode(&env, table_id, tx).await;
         let expired_lease = LeaseValue {
             timestamp_millis: 0,
             node_addr: String::new(),
