@@ -235,18 +235,6 @@ fn test_queue_state_transitions() {
 }
 
 #[test]
-fn test_record_state_transitions() {
-    let mut record = record(10);
-    assert_eq!(record.state(), RecordState::Admitted);
-    assert!(record.entry_id().is_none());
-    assert!(record.transition(RecordState::Settled).is_err());
-    record.transition(RecordState::Runnable).unwrap();
-    assert!(record.transition(RecordState::Admitted).is_err());
-    record.transition(RecordState::Settled).unwrap();
-    assert!(record.transition(RecordState::Runnable).is_err());
-}
-
-#[test]
 fn test_publication_starts_retry_window() {
     let ledger = MemoryLedger::new(10_000, 10);
     let admission = Admission::new(ledger);
@@ -254,26 +242,23 @@ fn test_publication_starts_retry_window() {
     // publication must restart it.
     let mut stale_record = record(10);
     let stale = Instant::now() - Duration::from_secs(3_600);
-    stale_record.set_retry_window(stale, stale);
+    stale_record.set_deadline(stale);
 
     let mut first = admission.publish(stale_record).unwrap();
     let first_id = {
         let published = first.record();
-        let (admitted_at, deadline) = published.retry_window();
-        assert!(admitted_at > stale);
+        let after_publish = Instant::now();
+        let deadline = published.deadline();
+        // The publication restarts a full retry window.
         assert!(deadline > stale);
-        assert_eq!(
-            deadline.duration_since(admitted_at),
-            Duration::from_secs(60)
-        );
-        assert_eq!(published.state(), RecordState::Runnable);
+        assert!(deadline > after_publish + Duration::from_secs(59));
+        assert!(deadline <= after_publish + Duration::from_secs(60));
         published
             .entry_id()
             .expect("published record has an entry id")
     };
 
     let second = admission.publish(record(10)).unwrap();
-    assert_eq!(second.record().state(), RecordState::Runnable);
     assert!(
         second
             .record()
@@ -300,16 +285,17 @@ fn test_zero_retry_budget_closes_window_at_publication() {
     let admitted = admission.publish(Record::new(init).unwrap()).unwrap();
 
     let record = admitted.record();
-    assert_eq!(record.state(), RecordState::Runnable);
-    let (admitted_at, deadline) = record.retry_window();
-    assert_eq!(deadline, admitted_at);
+    // A zero budget closes the window at publication: the deadline is not
+    // after the moment publication returns.
+    assert!(!record.is_before_deadline_at(Instant::now()));
+    assert!(record.deadline() <= Instant::now());
 }
 
 #[test]
 fn test_is_before_deadline_at_is_strict() {
     let mut record = record(10);
     let deadline = Instant::now() + Duration::from_secs(60);
-    record.set_retry_window(deadline - Duration::from_secs(1), deadline);
+    record.set_deadline(deadline);
 
     assert!(record.is_before_deadline_at(deadline - Duration::from_nanos(1)));
     assert!(!record.is_before_deadline_at(deadline));
@@ -485,21 +471,6 @@ fn test_unpublished_record_drop_releases_shared_charge() {
 }
 
 #[test]
-fn test_publishing_a_runnable_record_is_rejected_without_charging() {
-    let ledger = MemoryLedger::new(10_000, 10);
-    let admission = Admission::new(ledger.clone());
-    let mut record = record(10);
-    record.transition(RecordState::Runnable).unwrap();
-
-    match admission.publish(record) {
-        Err(reason) => assert_eq!(reason, RejectReason::InvalidRecord),
-        Ok(_) => panic!("expected a non-admitted record to be rejected"),
-    }
-    assert_eq!(ledger.retained_bytes(), 0);
-    assert_eq!(ledger.retained_records(), 0);
-}
-
-#[test]
 fn test_admission_rejects_unmeasurable_and_oversized_records() {
     let ledger = MemoryLedger::new(10_000, 10);
     let admission = Admission::new(ledger.clone());
@@ -588,7 +559,6 @@ fn test_admission_accepts_consistent_table_identity() {
         admitted.record().region_id.table_id(),
         admitted.record().sidecar.table.table_id
     );
-    assert_eq!(admitted.record().state(), RecordState::Runnable);
     assert_eq!(ledger.retained_records(), 1);
 
     drop(admitted);
@@ -604,7 +574,6 @@ fn test_admission_structurally_accepts_single_region_insert_request() {
     let admitted = admission.publish(record(10)).unwrap();
     let published = admitted.record();
     assert_eq!(published.request_region_id(), Some(published.region_id));
-    assert_eq!(published.state(), RecordState::Runnable);
     assert_eq!(ledger.retained_records(), 1);
 
     drop(admitted);
@@ -628,7 +597,6 @@ fn test_admission_structurally_accepts_single_target_delete_request() {
         admitted.record().request_region_id(),
         Some(admitted.record().region_id)
     );
-    assert_eq!(admitted.record().state(), RecordState::Runnable);
     assert_eq!(ledger.retained_records(), 1);
 
     drop(admitted);
@@ -652,7 +620,6 @@ fn test_admission_structurally_accepts_single_target_bulk_insert_request() {
         admitted.record().request_region_id(),
         Some(admitted.record().region_id)
     );
-    assert_eq!(admitted.record().state(), RecordState::Runnable);
     assert_eq!(ledger.retained_records(), 1);
 
     drop(admitted);
@@ -749,7 +716,6 @@ fn test_admission_accepts_same_table_with_different_version() {
     );
 
     let admitted = admission.publish(versioned).unwrap();
-    assert_eq!(admitted.record().state(), RecordState::Runnable);
     assert_eq!(
         admitted.record().sidecar.table.version,
         original_version + 1

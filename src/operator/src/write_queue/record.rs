@@ -27,7 +27,6 @@ use table::metadata::TableIdent;
 
 use crate::write_dispatcher::{WriteAttribution, write_region_id};
 use crate::write_queue::ledger::ChargeGuard;
-use crate::write_queue::state::{RecordState, RecordStateError};
 
 /// Identifies one queued record for the lifetime of the admission that
 /// assigned it and that admission's clones.
@@ -173,11 +172,8 @@ pub struct Record {
     pub sidecar: CompatibilitySidecar,
     /// Planning decisions that replay must not recompute.
     pub planned_policy: ReplayPolicy,
-    /// The monotonic time at which the retry window starts. `Record::new` writes
-    /// a provisional value; `Admission::publish` resets it at admission.
-    admitted_at: Instant,
     /// The absolute deadline after which no replay may be authorized. Derived
-    /// from [`Record::admitted_at`] and the retry budget, so publication
+    /// from the publication instant and the retry budget, so publication
     /// restarts it together with the window.
     deadline: Instant,
     /// The retained-charge estimate; taken by [`Record::take_charge`] at
@@ -187,7 +183,6 @@ pub struct Record {
     entry_id: Option<EntryId>,
     /// The retry lifetime used to derive the deadline.
     retry_budget: Duration,
-    state: RecordState,
 }
 
 impl fmt::Debug for Record {
@@ -202,11 +197,9 @@ impl fmt::Debug for Record {
             .field("attribution", &self.attribution)
             .field("sidecar", &self.sidecar)
             .field("planned_policy", &self.planned_policy)
-            .field("admitted_at", &self.admitted_at)
             .field("deadline", &self.deadline)
             .field("charge", &self.charge)
             .field("entry_id", &self.entry_id)
-            .field("state", &self.state)
             .field("request_retained", &true)
             .finish()
     }
@@ -246,7 +239,7 @@ pub struct RecordInit {
 /// A record cannot be created from its initial inputs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordInitError {
-    /// `admitted_at + retry_budget` is not representable as an [`Instant`].
+    /// `now + retry_budget` is not representable as an [`Instant`].
     DeadlineOverflow,
 }
 
@@ -267,11 +260,11 @@ fn try_deadline_after(now: Instant, budget: Duration) -> Result<Instant, RecordI
 }
 
 impl Record {
-    /// Creates a record in the admitted, not-yet-published state. The retry
-    /// window written here is provisional until publication restarts it.
+    /// Creates a record before it is published. The retry window written here
+    /// is provisional until publication restarts it.
     ///
     /// Returns [`RecordInitError::DeadlineOverflow`] without creating a record
-    /// when `admitted_at + retry_budget` is not representable.
+    /// when `now + retry_budget` is not representable.
     pub fn new(init: RecordInit) -> Result<Self, RecordInitError> {
         let RecordInit {
             region_id,
@@ -287,8 +280,7 @@ impl Record {
             retry_budget,
             charge,
         } = init;
-        let admitted_at = Instant::now();
-        let deadline = try_deadline_after(admitted_at, retry_budget)?;
+        let deadline = try_deadline_after(Instant::now(), retry_budget)?;
 
         Ok(Self {
             region_id,
@@ -301,43 +293,33 @@ impl Record {
             request,
             sidecar,
             planned_policy,
-            admitted_at,
             deadline,
             charge: Some(charge),
             entry_id: None,
             retry_budget,
-            state: RecordState::Admitted,
         })
     }
 
     /// Starts the retry window at publication, the queue's admission point.
     ///
-    /// Returns [`RecordInitError::DeadlineOverflow`] without changing either
-    /// window field when `now + retry_budget` is not representable.
+    /// Returns [`RecordInitError::DeadlineOverflow`] without changing the
+    /// deadline when `now + retry_budget` is not representable.
     pub(crate) fn start_admission_window(&mut self, now: Instant) -> Result<(), RecordInitError> {
         let deadline = try_deadline_after(now, self.retry_budget)?;
-        self.admitted_at = now;
         self.deadline = deadline;
         Ok(())
     }
 
-    /// Returns the retry window as `(admitted_at, deadline)`.
+    /// Returns the current absolute deadline.
     #[cfg(test)]
-    pub(crate) fn retry_window(&self) -> (Instant, Instant) {
-        (self.admitted_at, self.deadline)
+    pub(crate) fn deadline(&self) -> Instant {
+        self.deadline
     }
 
-    /// Overwrites the retry window, modelling a record whose planning-time
-    /// window has already expired.
+    /// Overwrites the deadline, modelling a window that has already expired.
     #[cfg(test)]
-    pub(crate) fn set_retry_window(&mut self, admitted_at: Instant, deadline: Instant) {
-        self.admitted_at = admitted_at;
+    pub(crate) fn set_deadline(&mut self, deadline: Instant) {
         self.deadline = deadline;
-    }
-
-    /// Returns the current record lifecycle state.
-    pub(crate) fn state(&self) -> RecordState {
-        self.state
     }
 
     /// Returns the queue entry id assigned at publication.
@@ -347,9 +329,8 @@ impl Record {
 
     /// Returns whether `now` is strictly before the record's absolute deadline.
     ///
-    /// This is a read-only deadline check: it does not inspect the record
-    /// state, and `true` does not mean the record is eligible to execute a
-    /// replay.
+    /// This is a read-only deadline check: it does not mean the record is
+    /// eligible to execute a replay.
     pub fn is_before_deadline_at(&self, now: Instant) -> bool {
         now < self.deadline
     }
@@ -386,12 +367,6 @@ impl Record {
     /// returned value releases the shared charges this record held.
     pub(crate) fn take_charge(&mut self) -> Option<RecordCharge> {
         self.charge.take()
-    }
-
-    /// Applies one lifecycle transition.
-    pub(crate) fn transition(&mut self, next: RecordState) -> Result<(), RecordStateError> {
-        self.state = self.state.transition(next)?;
-        Ok(())
     }
 }
 
@@ -465,13 +440,13 @@ mod tests {
     fn test_start_admission_window_overflow_leaves_window_unchanged() {
         let mut record = record();
         record.retry_budget = Duration::MAX;
-        let before = record.retry_window();
+        let before = record.deadline();
 
         assert_eq!(
             record.start_admission_window(Instant::now()),
             Err(RecordInitError::DeadlineOverflow)
         );
-        assert_eq!(record.retry_window(), before);
+        assert_eq!(record.deadline(), before);
     }
 
     #[test]

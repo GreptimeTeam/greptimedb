@@ -25,17 +25,6 @@ pub enum QueueState {
     Closed,
 }
 
-/// Lifecycle of one queued region request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RecordState {
-    /// The record exists but has not passed admission.
-    Admitted,
-    /// The record passed admission and is eligible for selection by replay.
-    Runnable,
-    /// The record reached a terminal settlement.
-    Settled,
-}
-
 /// An invalid queue lifecycle transition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueueStateError {
@@ -43,18 +32,6 @@ pub enum QueueStateError {
     Poisoned,
     /// The requested transition is not part of the queue lifecycle.
     InvalidTransition { from: QueueState, to: QueueState },
-}
-
-/// An invalid record lifecycle transition.
-///
-/// Only the queue core itself applies record transitions; the type is not
-/// re-exported because no public API returns it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RecordStateError {
-    /// The state the record was in before the rejected transition.
-    pub from: RecordState,
-    /// The requested next state for the rejected transition.
-    pub to: RecordState,
 }
 
 impl QueueState {
@@ -76,25 +53,6 @@ impl QueueState {
     }
 }
 
-impl RecordState {
-    /// Applies one record lifecycle transition.
-    pub(crate) fn transition(self, next: Self) -> Result<Self, RecordStateError> {
-        let allowed = matches!(
-            (self, next),
-            (Self::Admitted, Self::Runnable) | (Self::Runnable, Self::Settled)
-        );
-
-        if allowed {
-            Ok(next)
-        } else {
-            Err(RecordStateError {
-                from: self,
-                to: next,
-            })
-        }
-    }
-}
-
 impl fmt::Display for QueueStateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -107,15 +65,3 @@ impl fmt::Display for QueueStateError {
 }
 
 impl std::error::Error for QueueStateError {}
-
-impl fmt::Display for RecordStateError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "invalid record state transition: {:?} -> {:?}",
-            self.from, self.to
-        )
-    }
-}
-
-impl std::error::Error for RecordStateError {}

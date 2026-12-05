@@ -22,7 +22,7 @@ use crate::write_queue::ledger::{
 };
 use crate::write_queue::record::{EntryId, Record};
 use crate::write_queue::settlement::FinalSettlement;
-use crate::write_queue::state::{QueueState, QueueStateError, RecordState};
+use crate::write_queue::state::{QueueState, QueueStateError};
 
 /// The admission boundary for the process-local write queue.
 ///
@@ -112,8 +112,8 @@ impl Admission {
     }
 
     /// Atomically charges the ledger, allocates the entry id and admits the
-    /// record in the `Runnable` state. Publication only makes the record
-    /// eligible for replay; it does not start replay execution.
+    /// record. Publication only makes the record eligible for replay; it does
+    /// not start replay execution.
     ///
     /// This method performs structural validation, resource accounting and
     /// lifecycle publication only. It does not decide whether a request is
@@ -123,10 +123,9 @@ impl Admission {
     /// owned by Task 2 and must run before the first write RPC; only calls that
     /// pass it may reach this boundary.
     ///
-    /// The transition to `Runnable` is the publication linearization point.
-    /// The retry window starts immediately before it, and the completion
-    /// entry and its observer already exist when the record becomes
-    /// `Runnable`.
+    /// Publication is the linearization point. The retry window starts
+    /// immediately before it, and the completion entry and its observer
+    /// already exist when the record becomes published.
     ///
     /// A record whose region id and planning-time sidecar disagree on the
     /// owning table is rejected before any charge is taken, and every
@@ -145,9 +144,6 @@ impl Admission {
             QueueState::Open => {}
             QueueState::Draining => return Err(RejectReason::Unavailable),
             QueueState::Closed => return Err(RejectReason::Closed),
-        }
-        if record.state() != RecordState::Admitted {
-            return Err(RejectReason::InvalidRecord);
         }
         if record.region_id.table_id() != record.sidecar.table.table_id {
             return Err(RejectReason::InvalidRecord);
@@ -181,9 +177,9 @@ impl Admission {
             .start_admission_window(Instant::now())
             .map_err(|_| RejectReason::DeadlineOverflow)?;
 
-        // Prepare the completion state and its observer before the record
-        // becomes `Runnable`, so publication never exposes a record whose
-        // completion entry is missing.
+        // Prepare the completion state and its observer before the record is
+        // published, so publication never exposes a record whose completion
+        // entry is missing.
         let AdmissionCharges {
             payload,
             completion,
@@ -194,12 +190,6 @@ impl Admission {
         let handle = CompletionHandle::new(Arc::clone(&entry), Arc::clone(&record_slot));
 
         record.assign_entry_id(entry_id);
-        // This transition is the publication linearization point: the retry
-        // window starts immediately before it, and the completion entry and
-        // handle above already exist.
-        record
-            .transition(RecordState::Runnable)
-            .expect("admitted record must become runnable");
         // `u64::MAX` is assignable; its successor is the exhausted state. The
         // counter is committed only after every fallible step has succeeded.
         state.next_entry_id = entry_id.checked_add(1);
@@ -239,16 +229,11 @@ impl AdmittedRecord {
     ///
     /// Extract bounded metadata with [`Self::record`] before calling this method.
     /// The `Result` is defensive under the current publication contract: the
-    /// record is `Runnable` and this consuming method is its only settler. Any
+    /// record was admitted and this consuming method is its only settler. Any
     /// path that mutates a published record must preserve a single terminal
     /// completion outcome.
     pub fn settle(self, settlement: FinalSettlement) -> Result<(), CompletionError> {
         let mut this = self;
-        // The record was checked as `Runnable` at publication and this
-        // consuming method is its only later state change.
-        this.record
-            .transition(RecordState::Settled)
-            .expect("published record must be runnable before settlement");
         this.entry.settle(settlement)?;
         let charge = this.record.take_charge();
 

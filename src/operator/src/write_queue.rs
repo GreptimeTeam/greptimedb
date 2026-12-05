@@ -41,4 +41,4 @@ pub use record::{
     Record, RecordCharge, RecordInit, RecordInitError, ReplayPolicy, SharedCharge,
 };
 pub use settlement::{FinalSettlement, SettlementEvidence, final_settlement};
-pub use state::{QueueState, QueueStateError, RecordState};
+pub use state::{QueueState, QueueStateError};
