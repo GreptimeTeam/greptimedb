@@ -306,9 +306,7 @@ pub(crate) fn merge_raw_float(
                     // the next source. Its rows need no scalar dedup or filtering.
                     let mut next = row;
                     while next < end {
-                        if output.timestamps.len() == batch_size
-                            && let Some(chunk) = output.emit(false)?
-                        {
+                        if let Some(chunk) = output.emit_if_full(batch_size)? {
                             metrics.pause();
                             yield chunk;
                             metrics.resume();
@@ -335,9 +333,7 @@ pub(crate) fn merge_raw_float(
                         metrics.dedup.num_deleted_rows += 1;
                         continue;
                     }
-                    if output.timestamps.len() == batch_size
-                        && let Some(chunk) = output.emit(false)?
-                    {
+                    if let Some(chunk) = output.emit_if_full(batch_size)? {
                         metrics.pause();
                         yield chunk;
                         metrics.resume();
@@ -426,6 +422,14 @@ impl RawFloatOutput {
             timestamps: Vec::new(),
             values: Float64Builder::with_capacity(batch_rows),
         }
+    }
+
+    /// Emits a full batch when more rows follow for the current series.
+    fn emit_if_full(&mut self, batch_size: usize) -> Result<Option<RawSeriesChunk>> {
+        if self.timestamps.len() == batch_size {
+            return self.emit(false);
+        }
+        Ok(None)
     }
 
     /// Emits buffered rows. `is_last` marks the final chunk for the current series.
