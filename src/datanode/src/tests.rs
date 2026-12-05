@@ -136,6 +136,7 @@ pub struct MockRegionEngine {
     pub(crate) handle_stop_mock_fn: Option<MockStopHandler>,
     pub(crate) mock_role: Option<Option<RegionRole>>,
     pub(crate) mock_confirmed_leader: Option<bool>,
+    pub(crate) mock_skip_wal_writes: bool,
     /// The candidate lease ids of the leases the engine received.
     pub(crate) candidate_lease_ids: Mutex<Vec<Option<u64>>>,
     engine: String,
@@ -156,6 +157,7 @@ impl MockRegionEngine {
                 handle_stop_mock_fn: None,
                 mock_role: None,
                 mock_confirmed_leader: None,
+                mock_skip_wal_writes: false,
                 candidate_lease_ids: Mutex::default(),
                 engine: engine.to_string(),
             }),
@@ -180,6 +182,7 @@ impl MockRegionEngine {
                 handle_stop_mock_fn: None,
                 mock_role: None,
                 mock_confirmed_leader: None,
+                mock_skip_wal_writes: false,
                 candidate_lease_ids: Mutex::default(),
                 engine: engine.to_string(),
             }),
@@ -204,6 +207,7 @@ impl MockRegionEngine {
                 handle_stop_mock_fn: None,
                 mock_role: None,
                 mock_confirmed_leader: None,
+                mock_skip_wal_writes: false,
                 candidate_lease_ids: Mutex::default(),
                 engine: engine.to_string(),
             }),
@@ -229,6 +233,7 @@ impl MockRegionEngine {
             handle_stop_mock_fn: None,
             mock_role: None,
             mock_confirmed_leader: None,
+            mock_skip_wal_writes: false,
             candidate_lease_ids: Mutex::default(),
             engine: engine.to_string(),
         };
@@ -340,6 +345,10 @@ impl RegionEngine for MockRegionEngine {
             self.mock_confirmed_leader
                 .unwrap_or(role != RegionRole::Follower)
         })
+    }
+
+    fn has_skip_wal_writes(&self, _region_id: RegionId) -> bool {
+        self.mock_skip_wal_writes
     }
 
     async fn sync_region(

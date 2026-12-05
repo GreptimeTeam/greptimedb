@@ -43,6 +43,10 @@ use sqlx::Row;
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::metric_engine_consts::{DATA_SCHEMA_TABLE_ID_COLUMN_NAME, METRIC_DATA_REGION_GROUP};
 use store_api::storage::{RegionId, TableId};
+use tests_integration::cluster::partition::{
+    assert_partition_expression, check_partition_column_change, create_on_columns_test_table,
+    query_partitions_sql, repartition_on_columns_sql, split_on_columns_sql,
+};
 use tests_integration::cluster::{GreptimeDbCluster, GreptimeDbClusterBuilder};
 use tests_integration::test_util::{
     StorageType, get_test_store_config, setup_mysql_server_for_frontend_instance,
@@ -1725,18 +1729,16 @@ pub async fn test_repartition_on_columns_data_correctness_mito(store_type: Stora
     let query_ctx = QueryContext::arc();
     let instance = cluster.fe_instance();
 
-    assert_on_columns_data_correctness(
+    check_partition_column_change(
         instance,
         "repartition_on_columns_data_table",
         &repartition_on_columns_sql("repartition_on_columns_data_table"),
-        query_ctx.clone(),
     )
     .await;
-    assert_on_columns_data_correctness(
+    check_partition_column_change(
         instance,
         "split_on_columns_data_table",
         &split_on_columns_sql("split_on_columns_data_table"),
-        query_ctx.clone(),
     )
     .await;
 
@@ -2560,20 +2562,6 @@ async fn cluster_manifest_index_paths(cluster: &GreptimeDbCluster) -> BTreeSet<S
         .collect()
 }
 
-fn query_partitions_sql(table_name: &str) -> String {
-    // We query information_schema.partitions to assert repartition results across engines,
-    // rather than relying on SHOW CREATE TABLE formatting differences.
-    format!(
-        "\
-SELECT table_catalog, table_schema, table_name, partition_name, partition_expression, \
-partition_description, greptime_partition_id, partition_ordinal_position \
-FROM information_schema.partitions \
-WHERE table_name = '{}' \
-ORDER BY partition_ordinal_position;",
-        table_name
-    )
-}
-
 pub async fn test_repartition_mito(store_type: StorageType, flat_format: bool) {
     info!(
         "test_repartition_mito: store_type: {:?}, flat_format: {:?}",
@@ -3285,58 +3273,17 @@ pub async fn test_repartition_metric(
     .unwrap();
 }
 
-async fn create_on_columns_test_table(
-    instance: &Arc<Instance>,
-    table_name: &str,
-    query_ctx: QueryContextRef,
-) {
-    let sql = format!(
-        r#"
-        CREATE TABLE `{table_name}`(
-          `id` INT,
-          `city` STRING,
-          `ts` TIMESTAMP TIME INDEX,
-          PRIMARY KEY(`id`, `city`)
-        ) PARTITION ON COLUMNS (`id`) (
-          `id` < 10,
-          `id` >= 10 AND `id` < 20,
-          `id` >= 20
-        ) ENGINE = mito;
-        "#
-    );
-    run_sql(instance, &sql, query_ctx).await.unwrap();
-}
-
-async fn insert_on_columns_old_rows(
-    instance: &Arc<Instance>,
-    table_name: &str,
-    query_ctx: QueryContextRef,
-) {
-    let sql = format!(
-        r#"
-        INSERT INTO `{table_name}` VALUES
-          (1, 'London', '2022-01-01 00:00:00'),
-          (5, 'New York', '2022-01-01 00:00:00'),
-          (10, 'Paris', '2022-01-01 00:00:00'),
-          (15, 'Tokyo', '2022-01-01 00:00:00'),
-          (20, 'Beijing', '2022-01-01 00:00:00');
-        "#
-    );
-    run_sql(instance, &sql, query_ctx).await.unwrap();
-}
-
 async fn assert_on_columns_metadata_overwrite(
     instance: &Arc<Instance>,
     table_name: &str,
     alter_sql: &str,
     query_ctx: QueryContextRef,
 ) {
-    create_on_columns_test_table(instance, table_name, query_ctx.clone()).await;
+    create_on_columns_test_table(instance, table_name).await;
     run_sql(instance, alter_sql, query_ctx.clone())
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_partition_expression(instance, table_name, "id, city", query_ctx).await;
+    assert_partition_expression(instance, table_name, "id, city").await;
 }
 
 async fn assert_on_columns_rejects_removed_remaining_column(
@@ -3345,7 +3292,7 @@ async fn assert_on_columns_rejects_removed_remaining_column(
     alter_sql: &str,
     query_ctx: QueryContextRef,
 ) {
-    create_on_columns_test_table(instance, table_name, query_ctx.clone()).await;
+    create_on_columns_test_table(instance, table_name).await;
     assert_sql_err_eq(
         instance,
         alter_sql,
@@ -3353,97 +3300,6 @@ async fn assert_on_columns_rejects_removed_remaining_column(
         query_ctx,
     )
     .await;
-}
-
-async fn assert_on_columns_data_correctness(
-    instance: &Arc<Instance>,
-    table_name: &str,
-    alter_sql: &str,
-    query_ctx: QueryContextRef,
-) {
-    create_on_columns_test_table(instance, table_name, query_ctx.clone()).await;
-    insert_on_columns_old_rows(instance, table_name, query_ctx.clone()).await;
-    run_sql(instance, alter_sql, query_ctx.clone())
-        .await
-        .unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    let result = run_sql(
-        instance,
-        &format!("SELECT * FROM `{table_name}` ORDER BY `id`, `city`"),
-        query_ctx.clone(),
-    )
-    .await
-    .unwrap();
-    let expected = "\
-+----+----------+---------------------+
-| id | city     | ts                  |
-+----+----------+---------------------+
-| 1  | London   | 2022-01-01T00:00:00 |
-| 5  | New York | 2022-01-01T00:00:00 |
-| 10 | Paris    | 2022-01-01T00:00:00 |
-| 15 | Tokyo    | 2022-01-01T00:00:00 |
-| 20 | Beijing  | 2022-01-01T00:00:00 |
-+----+----------+---------------------+";
-    check_output_stream(result.data, expected).await;
-
-    let sql = format!(
-        r#"
-        INSERT INTO `{table_name}` VALUES
-          (2, 'Amsterdam', '2022-01-02 00:00:00'),
-          (7, 'Zurich', '2022-01-02 00:00:00'),
-          (12, 'Berlin', '2022-01-02 00:00:00');
-        "#
-    );
-    run_sql(instance, &sql, query_ctx.clone()).await.unwrap();
-
-    let result = run_sql(
-        instance,
-        &format!("SELECT * FROM `{table_name}` ORDER BY `id`, `city`"),
-        query_ctx,
-    )
-    .await
-    .unwrap();
-    let expected = "\
-+----+-----------+---------------------+
-| id | city      | ts                  |
-+----+-----------+---------------------+
-| 1  | London    | 2022-01-01T00:00:00 |
-| 2  | Amsterdam | 2022-01-02T00:00:00 |
-| 5  | New York  | 2022-01-01T00:00:00 |
-| 7  | Zurich    | 2022-01-02T00:00:00 |
-| 10 | Paris     | 2022-01-01T00:00:00 |
-| 12 | Berlin    | 2022-01-02T00:00:00 |
-| 15 | Tokyo     | 2022-01-01T00:00:00 |
-| 20 | Beijing   | 2022-01-01T00:00:00 |
-+----+-----------+---------------------+";
-    check_output_stream(result.data, expected).await;
-}
-
-fn repartition_on_columns_sql(table_name: &str) -> String {
-    format!(
-        r#"
-        ALTER TABLE `{table_name}` REPARTITION (
-          `id` < 10
-        ) ON COLUMNS (`id`, `city`) INTO (
-          `id` < 10 AND `city` < 'M',
-          `id` < 10 AND `city` >= 'M'
-        );
-        "#
-    )
-}
-
-fn split_on_columns_sql(table_name: &str) -> String {
-    format!(
-        r#"
-        ALTER TABLE `{table_name}` SPLIT PARTITION (
-          `id` < 10
-        ) ON COLUMNS (`id`, `city`) INTO (
-          `id` < 10 AND `city` < 'M',
-          `id` < 10 AND `city` >= 'M'
-        );
-        "#
-    )
 }
 
 fn repartition_on_columns_removed_column_sql(table_name: &str) -> String {
@@ -3470,32 +3326,6 @@ fn split_on_columns_removed_column_sql(table_name: &str) -> String {
         );
         "#
     )
-}
-
-async fn assert_partition_expression(
-    instance: &Arc<Instance>,
-    table_name: &str,
-    expected_partition_expression: &str,
-    query_ctx: QueryContextRef,
-) {
-    let result = run_sql(
-        instance,
-        &format!(
-            "SELECT DISTINCT partition_expression FROM information_schema.partitions WHERE table_name = '{table_name}' ORDER BY partition_expression"
-        ),
-        query_ctx,
-    )
-    .await
-    .unwrap();
-    let expected = format!(
-        "\
-+----------------------+
-| partition_expression |
-+----------------------+
-| {expected_partition_expression:<20} |
-+----------------------+"
-    );
-    check_output_stream(result.data, &expected).await;
 }
 
 async fn assert_sql_err_eq(

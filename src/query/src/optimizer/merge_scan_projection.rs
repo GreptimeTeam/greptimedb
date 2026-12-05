@@ -12,9 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use common_function::scalars::json::json_get::JsonGetWithType;
 use datafusion_common::Result;
 use datafusion_common::tree_node::Transformed;
-use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder};
+use datafusion_expr::{Expr, ExpressionPlacement, LogicalPlan, LogicalPlanBuilder};
 use datafusion_optimizer::optimizer::ApplyOrder;
 use datafusion_optimizer::{OptimizerConfig, OptimizerRule};
 
@@ -41,12 +42,7 @@ impl OptimizerRule for MergeScanProjection {
             return Ok(Transformed::no(plan));
         };
         // Remote batches do not yet preserve the row count of empty projections.
-        if projection.expr.is_empty()
-            || !projection
-                .expr
-                .iter()
-                .all(|expr| matches!(expr, Expr::Column(_)))
-        {
+        if projection.expr.is_empty() || !projection.expr.iter().all(can_project_remotely) {
             return Ok(Transformed::no(plan));
         }
         let LogicalPlan::Extension(extension) = projection.input.as_ref() else {
@@ -72,6 +68,18 @@ impl OptimizerRule for MergeScanProjection {
             projected = projected.with_remote_dyn_filter_producer_id(id);
         }
         Ok(Transformed::yes(projected.into_logical_plan()))
+    }
+}
+
+fn can_project_remotely(expr: &Expr) -> bool {
+    match expr {
+        Expr::Column(_) => true,
+        Expr::Alias(alias) => can_project_remotely(&alias.expr),
+        Expr::ScalarFunction(f) => {
+            f.name() == JsonGetWithType::NAME
+                && expr.placement() == ExpressionPlacement::MoveTowardsLeafNodes
+        }
+        _ => false,
     }
 }
 

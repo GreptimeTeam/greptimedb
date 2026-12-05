@@ -886,10 +886,8 @@ mod acceptance {
                 let mut original_cursor = original_field.cursor();
                 let mut sliced_cursor = sliced_field.cursor();
                 for row in 0..len {
-                    let want = original_cursor
-                        .at(offset + row)
-                        .expect("the original field is long enough");
-                    let got = sliced_cursor.at(row).expect("the slice is long enough");
+                    let want = original_cursor.at(offset + row);
+                    let got = sliced_cursor.at(row);
                     assert!(
                         same_reading(want, got),
                         "{context}: field {field_index} row {row} (original row {}) reads differently",

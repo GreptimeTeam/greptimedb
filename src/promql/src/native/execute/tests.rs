@@ -44,9 +44,9 @@ fn is_resources_exhausted(error: &DataFusionError) -> bool {
 
 use super::{
     BinaryRuntime, InputId, InputSlot, InstantRuntime, NativeChunk, NativeExecutionState,
-    NativeExecutor, NodeState, PairKernel, Reader, RetainedInput, RuntimeNode, RuntimeOp,
-    SourceFacts, buffered_fields, buffered_time, evaluated_bytes, grid_chunk_bytes, grid_end_ms,
-    grid_position, map_chunk, map_workspace_bytes, raw_bytes, vector_series_with_k,
+    NativeExecutor, NodeState, PairKernel, Reader, RetainedInput, RuntimeNode, RuntimeOp, Side,
+    SourceFacts, TreeBuilder, buffered_fields, buffered_time, evaluated_bytes, grid_chunk_bytes,
+    grid_end_ms, grid_position, map_chunk, map_workspace_bytes, raw_bytes, vector_series_with_k,
     vector_workspace_bytes,
 };
 use crate::evaluated::EvaluatedChunk;
@@ -416,18 +416,9 @@ fn window_and_limitk_collect_only_unified_contributions() {
 
     let build_with = |node: NativeNode, sources: &SourceFacts| {
         let tree = NativeTree::try_new(node).unwrap();
-        let mut inputs = Vec::new();
-        let mut binary_before = 0;
-        RuntimeNode::build(
-            tree.root(),
-            &pool(),
-            &mut inputs,
-            &mut binary_before,
-            "root".to_string(),
-            None,
-            sources,
-        )
-        .unwrap()
+        TreeBuilder::new(&pool(), None, sources)
+            .build(tree.root(), "root".to_string())
+            .unwrap()
     };
     let build = |node: NativeNode| build_with(node, &SourceFacts::none());
 
@@ -931,10 +922,18 @@ fn binary_charge(
 ) -> (usize, usize) {
     let (mut state, mut binary) = binary_runtime(&pool(), schema);
     state
-        .retain_binary(&mut binary, 0, NativeChunk::Evaluated(left.clone()))
+        .retain_binary(
+            &mut binary,
+            Side::Left,
+            NativeChunk::Evaluated(left.clone()),
+        )
         .unwrap();
     state
-        .retain_binary(&mut binary, 1, NativeChunk::Evaluated(right.clone()))
+        .retain_binary(
+            &mut binary,
+            Side::Right,
+            NativeChunk::Evaluated(right.clone()),
+        )
         .unwrap();
     let retained = state.buffer.reservation.size();
     let assembly = binary
@@ -1883,12 +1882,10 @@ fn histogram_starts(chunk: &EvaluatedChunk) -> Vec<Option<i64>> {
         .series
         .time
         .positions()
-        .filter_map(
-            |(_, row)| match cursor.at(row).expect("the axis and the fields are aligned") {
-                SampleRef::Histogram(view) => Some(view.start_timestamp),
-                _ => None,
-            },
-        )
+        .filter_map(|(_, row)| match cursor.at(row) {
+            SampleRef::Histogram(view) => Some(view.start_timestamp),
+            _ => None,
+        })
         .collect()
 }
 
@@ -2754,7 +2751,8 @@ fn a_binary_over_a_broadcast_registers_every_node_it_runs() {
     }
     assert_eq!(count(&metrics, "root", NodeMetric::OUTPUT_BATCHES), 1);
 
-    // Five nodes of 11 names each, the peak under the partition it belongs to.
+    // Five nodes, each registering every `NodeMetric` name, the peak under the partition it
+    // belongs to.
     let mut expected: Vec<String> = Vec::new();
     for node in [
         "root",
@@ -6377,7 +6375,13 @@ fn instant_candidate_span_covers_native_selection_at_boundaries() {
             .collect();
         assert_eq!(candidates, case.candidates, "{}", case.name);
         assert_eq!(span.count, case.candidates.len() as i128, "{}", case.name);
-        assert_eq!(estimate, case.candidates.len(), "{}", case.name);
+        // Without a lookback a point selects only a sample at it, so no more points than samples.
+        let reachable = if case.lookback == 0 {
+            case.candidates.len().min(case.times.len())
+        } else {
+            case.candidates.len()
+        };
+        assert_eq!(estimate, reachable, "{}", case.name);
 
         let (rows, selected) = select_instants(
             &time,
@@ -6839,12 +6843,10 @@ fn histogram_counts(chunk: &EvaluatedChunk) -> Vec<f64> {
         .series
         .time
         .positions()
-        .filter_map(
-            |(_, row)| match cursor.at(row).expect("the axis and the fields align") {
-                SampleRef::Histogram(view) => Some(view.count),
-                _ => None,
-            },
-        )
+        .filter_map(|(_, row)| match cursor.at(row) {
+            SampleRef::Histogram(view) => Some(view.count),
+            _ => None,
+        })
         .collect()
 }
 
@@ -7352,7 +7354,7 @@ fn binary_histogram_add_sub_payload_and_diagnostics() {
             } else {
                 assert_eq!(chunks.len(), 1);
                 let mut cursor = chunks[0].series.fields.as_slice()[0].cursor();
-                let SampleRef::Histogram(h) = cursor.at(0).unwrap() else {
+                let SampleRef::Histogram(h) = cursor.at(0) else {
                     panic!("expected histogram")
                 };
                 assert_eq!(
@@ -7433,7 +7435,7 @@ fn binary_histogram_add_sub_payload_and_diagnostics() {
                 }
                 assert_eq!(chunks.len(), 1);
                 let mut cursor = chunks[0].series.fields.as_slice()[0].cursor();
-                let SampleRef::Histogram(h) = cursor.at(0).unwrap() else {
+                let SampleRef::Histogram(h) = cursor.at(0) else {
                     panic!("expected histogram")
                 };
                 assert_eq!((h.count, h.sum), (5.0 + factor * 2.0, 10.0 + factor * 4.0));
@@ -7678,10 +7680,10 @@ fn a_binary_operand_reserves_what_it_retains() {
     let pool = bounded_pool(rows + descriptors);
     let (mut state, mut binary) = binary_runtime(&pool, &schema);
     state
-        .retain_binary(&mut binary, 0, NativeChunk::Evaluated(first))
+        .retain_binary(&mut binary, Side::Left, NativeChunk::Evaluated(first))
         .unwrap();
     state
-        .retain_binary(&mut binary, 0, NativeChunk::Evaluated(second))
+        .retain_binary(&mut binary, Side::Left, NativeChunk::Evaluated(second))
         .unwrap();
     assert!(
         state.buffer.reservation.size() >= rows,
@@ -7704,10 +7706,10 @@ fn a_binary_operand_reserves_what_it_retains() {
     // one reserved for and then retained leaves the operand exactly where the reservation put it.
     let own = evaluated_chunk(&schema, 0, vec![1.0, 2.0], true);
     let (mut own_state, mut own_binary) = binary_runtime(&pool, &schema);
-    let pending = own_binary.pending(0, &own).unwrap();
+    let pending = own_binary.pending(Side::Left, &own);
     let before = own_state.buffer.reservation.size();
     own_state
-        .retain_binary(&mut own_binary, 0, NativeChunk::Evaluated(own))
+        .retain_binary(&mut own_binary, Side::Left, NativeChunk::Evaluated(own))
         .unwrap();
     assert_eq!(
         own_state.buffer.reservation.size() - before,
@@ -7768,12 +7770,12 @@ fn a_binary_operand_bills_each_histogram_table_it_retains() {
     let (mut state, mut binary) = binary_runtime(&pool, &schema);
     let before = state.buffer.reservation.size();
     state
-        .retain_binary(&mut binary, 0, NativeChunk::Evaluated(first))
+        .retain_binary(&mut binary, Side::Left, NativeChunk::Evaluated(first))
         .unwrap();
     let first_cost = state.buffer.reservation.size() - before;
     let before = state.buffer.reservation.size();
     state
-        .retain_binary(&mut binary, 0, NativeChunk::Evaluated(second))
+        .retain_binary(&mut binary, Side::Left, NativeChunk::Evaluated(second))
         .unwrap();
     let second_cost = state.buffer.reservation.size() - before;
 
@@ -7821,12 +7823,12 @@ fn a_binary_operand_bills_a_shared_histogram_table_once() {
     let (mut state, mut binary) = binary_runtime(&pool, &schema);
     let before = state.buffer.reservation.size();
     state
-        .retain_binary(&mut binary, 0, NativeChunk::Evaluated(first))
+        .retain_binary(&mut binary, Side::Left, NativeChunk::Evaluated(first))
         .unwrap();
     let first_cost = state.buffer.reservation.size() - before;
     let before = state.buffer.reservation.size();
     state
-        .retain_binary(&mut binary, 0, NativeChunk::Evaluated(second))
+        .retain_binary(&mut binary, Side::Left, NativeChunk::Evaluated(second))
         .unwrap();
     let second_cost = state.buffer.reservation.size() - before;
 
@@ -7890,7 +7892,11 @@ fn a_pool_that_holds_one_histogram_table_refuses_a_second() {
     // anything; the pool below is sized from it and half a table.
     let (mut probe_state, mut probe_binary) = binary_runtime(&pool(), &schema);
     probe_state
-        .retain_binary(&mut probe_binary, 0, NativeChunk::Evaluated(first.clone()))
+        .retain_binary(
+            &mut probe_binary,
+            Side::Left,
+            NativeChunk::Evaluated(first.clone()),
+        )
         .unwrap();
     let one_chunk = probe_state.buffer.reservation.size();
     let budget = one_chunk + bytes / 2;
@@ -7901,12 +7907,16 @@ fn a_pool_that_holds_one_histogram_table_refuses_a_second() {
     refused_state
         .retain_binary(
             &mut refused_binary,
-            0,
+            Side::Left,
             NativeChunk::Evaluated(first.clone()),
         )
         .unwrap();
     let error = refused_state
-        .retain_binary(&mut refused_binary, 0, NativeChunk::Evaluated(second_own))
+        .retain_binary(
+            &mut refused_binary,
+            Side::Left,
+            NativeChunk::Evaluated(second_own),
+        )
         .unwrap_err();
     assert!(
         is_resources_exhausted(&error),
@@ -7921,10 +7931,18 @@ fn a_pool_that_holds_one_histogram_table_refuses_a_second() {
     // The second slice of the one table the operand holds does fit.
     let (mut shared_state, mut shared_binary) = binary_runtime(&bounded_pool(budget), &schema);
     shared_state
-        .retain_binary(&mut shared_binary, 0, NativeChunk::Evaluated(first))
+        .retain_binary(
+            &mut shared_binary,
+            Side::Left,
+            NativeChunk::Evaluated(first),
+        )
         .unwrap();
     shared_state
-        .retain_binary(&mut shared_binary, 0, NativeChunk::Evaluated(second_shared))
+        .retain_binary(
+            &mut shared_binary,
+            Side::Left,
+            NativeChunk::Evaluated(second_shared),
+        )
         .unwrap();
     assert!(
         shared_state.buffer.reservation.size() > one_chunk,
@@ -8199,11 +8217,11 @@ fn an_assembly_bound_covers_the_capacity_its_flatten_grows_to() {
     let (mut state, mut binary) = binary_runtime(&pool, &schema);
     for chunk in [first, second.clone()] {
         state
-            .retain_binary(&mut binary, 0, NativeChunk::Evaluated(chunk))
+            .retain_binary(&mut binary, Side::Left, NativeChunk::Evaluated(chunk))
             .unwrap();
     }
     state
-        .retain_binary(&mut binary, 1, NativeChunk::Evaluated(second))
+        .retain_binary(&mut binary, Side::Right, NativeChunk::Evaluated(second))
         .unwrap();
     let assembly = binary.assembly_bytes().unwrap();
     assert!(
@@ -8247,10 +8265,18 @@ fn an_assembly_the_pool_cannot_hold_is_refused_before_it_allocates() {
     let pool = bounded_pool(retained + assembly - 1);
     let (mut state, mut binary) = binary_runtime(&pool, &schema);
     state
-        .retain_binary(&mut binary, 0, NativeChunk::Evaluated(left.clone()))
+        .retain_binary(
+            &mut binary,
+            Side::Left,
+            NativeChunk::Evaluated(left.clone()),
+        )
         .unwrap();
     state
-        .retain_binary(&mut binary, 1, NativeChunk::Evaluated(right.clone()))
+        .retain_binary(
+            &mut binary,
+            Side::Right,
+            NativeChunk::Evaluated(right.clone()),
+        )
         .unwrap();
     assert_eq!(state.buffer.reservation.size(), retained);
     let error = state.compute_binary(&mut binary).unwrap_err();
@@ -8273,10 +8299,10 @@ fn an_assembly_the_pool_cannot_hold_is_refused_before_it_allocates() {
     let pool = bounded_pool(retained + assembly);
     let (mut state, mut binary) = binary_runtime(&pool, &schema);
     state
-        .retain_binary(&mut binary, 0, NativeChunk::Evaluated(left))
+        .retain_binary(&mut binary, Side::Left, NativeChunk::Evaluated(left))
         .unwrap();
     state
-        .retain_binary(&mut binary, 1, NativeChunk::Evaluated(right))
+        .retain_binary(&mut binary, Side::Right, NativeChunk::Evaluated(right))
         .unwrap();
     let assembled = binary.assemble().unwrap();
     assert_eq!(assembled[0].len(), 1, "one closed series is one series");
@@ -8352,7 +8378,11 @@ fn a_mixed_nested_operand_assembles_into_one_series_with_its_holes() {
     let (mut state, mut binary) = binary_runtime(&pool, &schema);
     for chunk in [&left_a, &left_b] {
         state
-            .retain_binary(&mut binary, 0, NativeChunk::Evaluated(chunk.clone()))
+            .retain_binary(
+                &mut binary,
+                Side::Left,
+                NativeChunk::Evaluated(chunk.clone()),
+            )
             .unwrap();
     }
     let assembled = binary.assemble().unwrap();
@@ -14714,4 +14744,159 @@ fn grid_position_reports_a_timestamp_whose_offset_overflows_and_misses_the_latti
     assert_eq!(0, grid_position(&grid, i64::MIN + 5).unwrap());
     let error = grid_position(&grid, i64::MAX).unwrap_err().to_string();
     assert!(error.contains("is not a point of"), "{error}");
+}
+
+/// While a dynamic scalar is pending, a broadcast, a parameterized map, a parameterized `topk` and
+/// a parameterized histogram function pull their vector input instead of leaving it queued at the
+/// source, where every slice of one allocation is billed that whole allocation.
+#[test]
+fn a_node_waiting_for_a_dynamic_scalar_bills_its_input_allocation_once() {
+    const POINTS: usize = 4096;
+    const SLICES: usize = 32;
+    const LEN: usize = POINTS / SLICES;
+    let grid = grid(0, 1_000, POINTS as u64);
+    let schema = evaluated_schema(Arc::clone(&grid));
+    let vector = || evaluated_input(Arc::clone(&grid));
+    let parameter = || scalar_of(evaluated_input_with_source_index(Arc::clone(&grid), 1));
+    let topk = {
+        let input = vector();
+        NativeNode {
+            output: input.output.clone(),
+            expr: NativeExpr::ParameterizedTopK {
+                input: Box::new(input),
+                op: BoundVectorOp::TopK {
+                    k: 0.0,
+                    top: true,
+                    group: Grouping::By(Arc::from([])),
+                },
+                parameter: Box::new(parameter()),
+            },
+        }
+    };
+    let histogram = {
+        let input = vector();
+        NativeNode {
+            output: input.output.clone(),
+            expr: NativeExpr::ParameterizedHistogram {
+                input: Box::new(input),
+                op: BoundVectorOp::Histogram(HistogramFunction::Quantile(0.0)),
+                parameters: vec![parameter()],
+            },
+        }
+    };
+    let answers = |answer: fn(f64) -> f64| {
+        Some(
+            (0..POINTS)
+                .map(|at| Some(answer(at as f64)))
+                .collect::<Vec<_>>(),
+        )
+    };
+    // `x * scalar(y)`, `clamp_min(x, scalar(y))`, `topk(scalar(y), x)` with `y` = 2, and
+    // `histogram_quantile(scalar(y), x)`, which has no histogram to answer from.
+    let cases = [
+        (
+            scalar_binary(vector(), parameter(), binary_matching(BinaryOp::Mul)),
+            answers(|x| x * 2.0),
+        ),
+        (
+            parameterized(vector(), ParameterizedOp::ClampMin, vec![parameter()]),
+            answers(|x| x.max(2.0)),
+        ),
+        (topk, answers(|x| x)),
+        (histogram, None),
+    ];
+    let values = Float64Array::from_iter_values((0..POINTS).map(|at| at as f64));
+    let allocation = POINTS * std::mem::size_of::<f64>();
+    for (root, expected) in cases {
+        let tree = NativeTree::try_new(root).unwrap();
+        let pool = bounded_pool(64 << 20);
+        let mut execution = executor(&tree, Arc::clone(&pool));
+        let x = execution.state().input_ids(0).next().unwrap();
+        let y = execution.state().input_ids(1).next().unwrap();
+        for slice in 0..SLICES {
+            let chunk = evaluated_array_chunk_of(
+                &schema,
+                named_metric("x", "a"),
+                slice * LEN,
+                values.slice(slice * LEN, LEN),
+                slice + 1 == SLICES,
+            );
+            execution.push_evaluated(x, chunk).unwrap();
+            assert!(execution.next_chunk().unwrap().is_none());
+        }
+        // One slice per queued chunk would hold `SLICES` allocations.
+        assert!(pool.reserved() < 4 * allocation, "{}", pool.reserved());
+        execution
+            .push_evaluated(
+                y,
+                evaluated_chunk_of(
+                    &schema,
+                    named_metric("y", "b"),
+                    0,
+                    vec![Some(2.0); POINTS],
+                    true,
+                ),
+            )
+            .unwrap();
+        let chunks = execution.finish().unwrap();
+        let answered: Vec<Option<f64>> = chunks.iter().flat_map(sample_values).collect();
+        match expected {
+            Some(expected) => assert_eq!(answered, expected),
+            None => assert!(answered.iter().all(Option::is_none), "{answered:?}"),
+        }
+        drop(execution);
+        assert_eq!(pool.reserved(), 0);
+    }
+}
+
+/// `sort(x * scalar(y))` over series in allocations of their own: a held chunk's allocation stops
+/// being billed once the broadcast hands it on, so the input and the sort's copy of the output are
+/// not both billed in full. Billing every held allocation until the last one is out needs about 76
+/// allocations here; the source queue releasing per chunk needed about 43.
+#[test]
+fn a_held_chunk_is_released_as_the_broadcast_hands_it_on() {
+    const SERIES: usize = 32;
+    const POINTS: usize = 1024;
+    let grid = grid(0, 1_000, POINTS as u64);
+    let schema = evaluated_schema(Arc::clone(&grid));
+    let root = vector_op(
+        scalar_binary(
+            evaluated_input(Arc::clone(&grid)),
+            scalar_of(evaluated_input_with_source_index(Arc::clone(&grid), 1)),
+            binary_matching(BinaryOp::Mul),
+        ),
+        BoundVectorOp::Sort(SortOrder::Desc),
+    );
+    let tree = NativeTree::try_new(root).unwrap();
+    let pool = bounded_pool(56 * POINTS * std::mem::size_of::<f64>());
+    let mut execution = executor(&tree, Arc::clone(&pool));
+    let x = execution.state().input_ids(0).next().unwrap();
+    let y = execution.state().input_ids(1).next().unwrap();
+    for series in 0..SERIES {
+        let chunk = evaluated_chunk_of(
+            &schema,
+            named_metric("x", &format!("j{series}")),
+            0,
+            vec![Some(series as f64); POINTS],
+            true,
+        );
+        execution.push_evaluated(x, chunk).unwrap();
+        assert!(execution.next_chunk().unwrap().is_none());
+    }
+    execution
+        .push_evaluated(
+            y,
+            evaluated_chunk_of(
+                &schema,
+                named_metric("y", "b"),
+                0,
+                vec![Some(2.0); POINTS],
+                true,
+            ),
+        )
+        .unwrap();
+    let chunks = execution.finish().unwrap();
+    assert_eq!(chunks.len(), SERIES);
+    drop(execution);
+    assert_eq!(pool.reserved(), 0);
 }

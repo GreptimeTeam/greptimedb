@@ -1959,7 +1959,12 @@ pub enum RegionFlushReason {
     RemoteWalPrune,
     /// Flush region before closing region.
     Closing,
-    /// Flush region before downgrading region.
+    /// Flush region before downgrading region. The engine may skip the whole flush when the
+    /// region's next leader recovers the memtable's rows from this node's WAL (a handover from the
+    /// durable last entry the downgrade reports; a takeover only the entries already stored);
+    /// otherwise it flushes the whole memtable. Sent to a region already set to
+    /// DowngradingLeader; an engine may answer RegionBusy for a region in another state, such as
+    /// a staging region with unflushed rows.
     Downgrading,
 }
 
@@ -2059,7 +2064,9 @@ pub struct RegionCatchupRequest {
     pub source_node_id: Option<u64>,
     /// The candidate lease id of the migration's registration of this region, which a takeover
     /// waits for before it commits: a catchup with `set_writable`, `source_node_id` and no
-    /// `entry_id`, of a region whose manifest is published conditionally.
+    /// `entry_id`, of a region whose manifest is published conditionally. Only a catchup with the
+    /// id of the catchup that promoted a region awaiting its Leader lease repeats it; a catchup
+    /// without an id never does.
     pub candidate_lease_id: Option<u64>,
 }
 

@@ -172,7 +172,7 @@ fn values_of(pieces: &[Series], field: usize, grid_len: usize) -> (usize, Vec<Op
             .unwrap_or_else(|| panic!("lost field {field}: {:?}", piece.metric))
             .cursor();
         for (position, row) in piece.time.positions() {
-            let value = match cursor.at(row).expect("the axis and the fields are aligned") {
+            let value = match cursor.at(row) {
                 SampleRef::Float(value) => Some(value),
                 SampleRef::Missing => None,
                 _ => panic!("unexpected histogram"),

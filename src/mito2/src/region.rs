@@ -183,6 +183,70 @@ impl RegionRoleState {
     }
 }
 
+/// What [ManifestContext::set_role] does to a region in a given state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoleTransition {
+    To(RegionRoleState),
+    /// The region already has the role, or the operation in progress keeps it.
+    Keep,
+    /// The state cannot take the role; logged as a warning.
+    Refuse,
+}
+
+/// The role transition table of [ManifestContext::set_role].
+fn next_state(current: RegionRoleState, role: RegionRole) -> RoleTransition {
+    match role {
+        RegionRole::Follower => match current {
+            RegionRoleState::Follower => RoleTransition::Keep,
+            // `leave_ending_staging` picks the next state from the commit result, the Leader
+            // lease and a downgrade begun meanwhile.
+            RegionRoleState::Leader(RegionLeaderState::EndingStaging) => RoleTransition::Refuse,
+            RegionRoleState::Leader(
+                RegionLeaderState::Writable
+                | RegionLeaderState::Staging
+                | RegionLeaderState::EnteringStaging
+                | RegionLeaderState::Altering
+                | RegionLeaderState::Dropping
+                | RegionLeaderState::Truncating
+                | RegionLeaderState::Editing
+                | RegionLeaderState::Downgrading,
+            ) => RoleTransition::To(RegionRoleState::Follower),
+        },
+        RegionRole::Leader => match current {
+            RegionRoleState::Follower
+            | RegionRoleState::Leader(
+                RegionLeaderState::Staging | RegionLeaderState::Downgrading,
+            ) => RoleTransition::To(RegionRoleState::Leader(RegionLeaderState::Writable)),
+            RegionRoleState::Leader(
+                RegionLeaderState::Writable
+                | RegionLeaderState::EnteringStaging
+                | RegionLeaderState::EndingStaging
+                | RegionLeaderState::Altering
+                | RegionLeaderState::Dropping
+                | RegionLeaderState::Truncating
+                | RegionLeaderState::Editing,
+            ) => RoleTransition::Keep,
+        },
+        RegionRole::DowngradingLeader => match current {
+            RegionRoleState::Leader(RegionLeaderState::Writable | RegionLeaderState::Staging) => {
+                RoleTransition::To(RegionRoleState::Leader(RegionLeaderState::Downgrading))
+            }
+            RegionRoleState::Leader(RegionLeaderState::Downgrading) => RoleTransition::Keep,
+            RegionRoleState::Follower
+            | RegionRoleState::Leader(
+                RegionLeaderState::EnteringStaging
+                | RegionLeaderState::EndingStaging
+                | RegionLeaderState::Altering
+                | RegionLeaderState::Dropping
+                | RegionLeaderState::Truncating
+                | RegionLeaderState::Editing,
+            ) => RoleTransition::Refuse,
+        },
+        // Staging is entered only through its own workflow.
+        RegionRole::StagingLeader => RoleTransition::Keep,
+    }
+}
+
 /// Metadata and runtime status of a region.
 ///
 /// Writing and reading a region follow a single-writer-multi-reader rule:
@@ -364,18 +428,21 @@ impl MitoRegion {
         memtables_to_remove: &[MemtableId],
     ) {
         let ssts = self.version().ssts.clone();
-        let conflicts = |file: &FileMeta| {
+        // A slot is keyed by bare `FileId`, but a handle names one physical object, so a
+        // different creator under the same `FileId` is not a newer view of the current handle.
+        let disagrees_with_visible = |file: &FileMeta| {
             ssts.levels()
                 .iter()
                 .filter_map(|level| level.files.get(&file.file_id))
                 .any(|visible| {
-                    visible.file_id() == file.file_id()
-                        && visible.dedup_marker_trusted() != file.dedup_marker_trusted
+                    visible.file_id() != file.file_id()
+                        || visible.dedup_marker_trusted() != file.dedup_marker_trusted
                 })
         };
-        // An edit can publish while an earlier writer is still firing its manifest hook.
-        // When their proof differs, install the current metadata under the manifest lock.
-        let manifest_guard = if edit.files_to_add.iter().any(&conflicts) {
+        // An edit can publish while an earlier writer, or a notification of another object, is
+        // still firing its manifest hook. Install what the manifest commits for the file ID
+        // instead, under the manifest lock.
+        let manifest_guard = if edit.files_to_add.iter().any(&disagrees_with_visible) {
             Some(self.manifest_ctx.manifest_manager.read().await)
         } else {
             None
@@ -383,13 +450,13 @@ impl MitoRegion {
         if let Some(manager) = &manifest_guard {
             let manifest = manager.manifest();
             edit.files_to_add.retain_mut(|file| {
-                if !conflicts(file) {
+                if !disagrees_with_visible(file) {
                     return true;
                 }
                 let Some(current) = manifest.files.get(&file.file_id) else {
                     return false;
                 };
-                if current.file_id() != file.file_id() || current.level != file.level {
+                if current.level != file.level {
                     return false;
                 }
                 *file = current.as_ref().clone();
@@ -483,6 +550,16 @@ impl MitoRegion {
     /// commit a flush yet.
     pub(crate) fn defers_background_flush(&self) -> bool {
         self.is_staging() || self.manifest_ctx.awaits_leader_lease()
+    }
+
+    /// Returns whether a downgrade's flush has to write the region's memtable. It may skip the
+    /// rows logged in this node's WAL only where the next leader's handover or takeover records a
+    /// tail of this node, as the catchup of a conditionally published region that names its
+    /// source does; a caller whose catchup names no source, such as the metric engine's metadata
+    /// region, asks for a full flush instead.
+    pub(crate) fn downgrade_needs_flush(&self) -> bool {
+        !self.manifest_ctx.is_conditional_publication()
+            || self.version().memtables.has_skip_wal_writes()
     }
 
     /// Returns whether the region is in a staging session: staging, ending staging, or in a
@@ -942,6 +1019,19 @@ impl MitoRegion {
         {
             error!(e; "failed to switch region state to staging, expect state is {:?}", expect);
         }
+    }
+
+    /// Publishes the partition info of a staging entry and switches the region from
+    /// EnteringStaging to Staging. The info goes first, so a staging region always has it.
+    /// A role change may have left EnteringStaging after it cleared the info; the info is then
+    /// cleared again, so it does not outlive the staging entry.
+    pub(crate) fn finish_entering_staging(&self, info: StagingPartitionInfo) -> Result<()> {
+        self.manifest_ctx.set_staging_partition_info(info);
+        self.compare_exchange_state(
+            RegionLeaderState::EnteringStaging,
+            RegionRoleState::Leader(RegionLeaderState::Staging),
+        )
+        .inspect_err(|_| self.manifest_ctx.clear_staging_partition_info())
     }
 
     /// Returns the current manifest byte count without computing other region statistics.
@@ -1592,6 +1682,7 @@ impl ManifestContext {
                 reload_pending: false,
                 catching_up: false,
                 stopped: false,
+                promoted_by: None,
             }),
             catchup_promoted_at: AtomicU64::new(0),
             replay_publication_uncertain: AtomicBool::new(false),
@@ -2539,13 +2630,23 @@ impl ManifestContext {
         }
     }
 
-    /// Promotes a region that caught up to a writable leader and ends its catchup. Returns false
-    /// if the region waits for a reload or was stopped.
-    pub(crate) fn promote_after_catchup(&self, region_id: RegionId) -> bool {
+    /// Promotes a region that caught up to a writable leader and ends its catchup, recording the
+    /// catchup's `candidate_lease_id`. Returns false if the region waits for a reload or was
+    /// stopped.
+    pub(crate) fn promote_after_catchup(
+        &self,
+        region_id: RegionId,
+        candidate_lease_id: Option<u64>,
+    ) -> bool {
         let mut fence = self.promotion_fence.lock().unwrap();
         fence.catching_up = false;
-        self.promote_unless_reload_pending(&fence, region_id, true)
-            .promoted
+        let promoted = self
+            .promote_unless_reload_pending(&fence, region_id, true)
+            .promoted;
+        if promoted {
+            fence.promoted_by = candidate_lease_id;
+        }
+        promoted
     }
 
     /// Returns whether the region was stopped, so no catchup promotes it.
@@ -2553,14 +2654,20 @@ impl ManifestContext {
         self.promotion_fence.lock().unwrap().stopped
     }
 
-    /// Begins a catchup unless the region is writable (a writable or staging leader, as
-    /// [MitoRegion::is_writable]) and does not [await its Leader lease](Self::awaits_leader_lease),
-    /// and returns whether the region awaits its Leader lease, None if it begins none. Until the
-    /// catchup ends, Leader leases do not promote the region and end no wait, see
-    /// [Self::promote_after_catchup] and [Self::end_catchup]; the caller ends it on every path. A
-    /// writable region is demoted to Follower and ignores the Leader leases sent before. A lease
-    /// that ends the wait of a writable region holds the same lock.
-    pub(crate) fn begin_catchup(&self, region_id: RegionId) -> Option<bool> {
+    /// Begins a catchup with `candidate_lease_id` unless the region is writable (a writable or
+    /// staging leader, as [MitoRegion::is_writable]) and does not
+    /// [await its Leader lease](Self::awaits_leader_lease), and returns whether the region awaits
+    /// its Leader lease and, if so, whether the catchup repeats the catchup that promoted it
+    /// ([AwaitedPromotion]), None if it begins none. Until the catchup ends, Leader leases do not
+    /// promote the region and end no wait, see [Self::promote_after_catchup] and
+    /// [Self::end_catchup]; the caller ends it on every path. A writable region is demoted to
+    /// Follower and ignores the Leader leases sent before. A lease that ends the wait of a writable
+    /// region holds the same lock.
+    pub(crate) fn begin_catchup(
+        &self,
+        region_id: RegionId,
+        candidate_lease_id: Option<u64>,
+    ) -> Option<AwaitedPromotion> {
         let mut fence = self.promotion_fence.lock().unwrap();
         let writable = matches!(
             self.state.load(),
@@ -2575,7 +2682,15 @@ impl ManifestContext {
             fence.downgrade_started_at = Instant::now();
             self.set_role(RegionRole::Follower, region_id);
         }
-        Some(awaits_leader_lease)
+        // Registration generates a random nonzero candidate lease id. A matching id signals a
+        // retry of the migration whose catchup promoted the region.
+        Some(if !awaits_leader_lease {
+            AwaitedPromotion::NoPendingPromotion
+        } else if candidate_lease_id.is_some() && candidate_lease_id == fence.promoted_by {
+            AwaitedPromotion::SameMigration
+        } else {
+            AwaitedPromotion::OtherOrUnknownMigration
+        })
     }
 
     /// Records a StagingLeader lease as [Self::record_leader_lease] does, unless a catchup runs on
@@ -2590,8 +2705,10 @@ impl ManifestContext {
 
     /// Demotes the region to a follower for a lease the metasrv granted to it as the candidate of
     /// a migration, unless the region [awaits its Leader lease](Self::awaits_leader_lease) (a
-    /// catchup of the migration promoted it, and the route switch that follows grants that lease).
-    /// Returns the state this call replaced, None if it left the state unchanged.
+    /// catchup of the migration promoted it, and the route switch that follows grants that lease;
+    /// after a rollback, the lease may belong to the next migration, whose catchup carries its
+    /// own candidate lease id, see [Self::begin_catchup]). Returns the state this call replaced,
+    /// None if it left the state unchanged.
     ///
     /// It holds the lock of [Self::promote_after_catchup], so a promotion is either seen or
     /// happens after the demotion.
@@ -2612,11 +2729,15 @@ impl ManifestContext {
     /// does, without a catchup: it keeps the memtable and enables the node lease the engine
     /// shares.
     #[cfg(test)]
-    pub(crate) fn start_leader_lease_wait_for_test(&self, region_id: RegionId) {
+    pub(crate) fn start_leader_lease_wait_for_test(
+        &self,
+        region_id: RegionId,
+        candidate_lease_id: Option<u64>,
+    ) {
         self.node_lease.enable();
         self.leader_deadline
             .extend(Instant::now() + Duration::from_secs(60));
-        assert!(self.promote_after_catchup(region_id));
+        assert!(self.promote_after_catchup(region_id, candidate_lease_id));
         assert!(self.awaits_leader_lease());
     }
 
@@ -2723,42 +2844,8 @@ impl ManifestContext {
             && self.state.load() != RegionRoleState::Leader(RegionLeaderState::Downgrading)
     }
 
-    /// Sets the [`RegionRole`].
-    ///
-    /// ```text
-    ///                  +---------------------+
-    ///                  |   Staging Leader    |
-    ///                  +----------+----------+
-    ///                             |
-    ///                             v
-    ///     +----------+     +------+-------+     +-------------+
-    ///     | Follower | <-> |    Leader    | <-> | Downgrading |
-    ///     +-----+----+     +------+-------+     +------+------+
-    ///           ^                 ^                    |
-    ///           +-----------------+--------------------+
-    ///
-    /// ```
-    ///
-    /// # State Transitions
-    ///
-    /// From `Follower`:
-    /// - `Follower -> Leader`
-    ///
-    /// From `Leader`:
-    /// - `Leader -> Follower`
-    /// - `Leader -> Downgrading Leader`
-    ///
-    /// From `Staging Leader`:
-    /// - `Staging Leader -> Leader`
-    /// - `Staging Leader -> Follower`
-    /// - `Staging Leader -> Downgrading Leader`
-    ///
-    /// From `Downgrading Leader`:
-    /// - `Downgrading Leader -> Leader`
-    /// - `Downgrading Leader -> Follower`
-    ///
-    /// A region that is ending staging keeps its state: the end of staging reads the Leader
-    /// deadline and the downgrade start when it leaves that state.
+    /// Sets the [`RegionRole`] following [next_state]. Leaving staging or becoming a follower
+    /// clears the staging partition info.
     ///
     /// Returns the state this call replaced, None if it left the state unchanged. It comes from
     /// the atomic operation that replaced it.
@@ -2767,147 +2854,40 @@ impl ManifestContext {
         next_role: RegionRole,
         region_id: RegionId,
     ) -> Option<RegionRoleState> {
-        match next_role {
-            RegionRole::Follower => {
-                if self
-                    .exit_staging(region_id, RegionRoleState::Follower)
-                    .is_ok()
+        let updated = self
+            .state
+            .fetch_update(|current| match next_state(current, next_role) {
+                RoleTransition::To(next) => Some(next),
+                RoleTransition::Keep | RoleTransition::Refuse => None,
+            });
+        match updated {
+            Ok(previous) => {
+                // A follower is in no staging session, including a staged edit or a staging
+                // entry that has already recorded its partition info.
+                if previous == RegionRoleState::Leader(RegionLeaderState::Staging)
+                    || next_role == RegionRole::Follower
                 {
-                    info!(
-                        "Convert region {} to follower, previous role state: {:?}",
-                        region_id,
-                        RegionRoleState::Leader(RegionLeaderState::Staging)
-                    );
-                    return Some(RegionRoleState::Leader(RegionLeaderState::Staging));
+                    self.clear_staging_partition_info();
                 }
-                match self.state.fetch_update(|state| {
-                    if !matches!(
-                        state,
-                        RegionRoleState::Follower
-                            | RegionRoleState::Leader(RegionLeaderState::EndingStaging)
-                    ) {
-                        Some(RegionRoleState::Follower)
-                    } else {
-                        None
-                    }
-                }) {
-                    Ok(state) => {
-                        info!(
-                            "Convert region {} to follower, previous role state: {:?}",
-                            region_id, state
-                        );
-                        Some(state)
-                    }
-                    Err(state) => {
-                        if state != RegionRoleState::Follower {
-                            warn!(
-                                "Failed to convert region {} to follower, current role state: {:?}",
-                                region_id, state
-                            )
-                        }
-                        None
-                    }
-                }
-            }
-            RegionRole::Leader => {
-                if self
-                    .exit_staging(
-                        region_id,
-                        RegionRoleState::Leader(RegionLeaderState::Writable),
-                    )
-                    .is_ok()
-                {
-                    info!(
-                        "Convert region {} to leader, previous role state: {:?}",
-                        region_id,
-                        RegionRoleState::Leader(RegionLeaderState::Staging)
-                    );
-                    return Some(RegionRoleState::Leader(RegionLeaderState::Staging));
-                }
-                match self.state.fetch_update(|state| {
-                    if matches!(
-                        state,
-                        RegionRoleState::Follower
-                            | RegionRoleState::Leader(RegionLeaderState::Downgrading)
-                    ) {
-                        Some(RegionRoleState::Leader(RegionLeaderState::Writable))
-                    } else {
-                        None
-                    }
-                }) {
-                    Ok(state) => {
-                        info!(
-                            "Convert region {} to leader, previous role state: {:?}",
-                            region_id, state
-                        );
-                        Some(state)
-                    }
-                    Err(state) => {
-                        // These states already have the leader role; keep their ongoing operation.
-                        if !matches!(
-                            state,
-                            RegionRoleState::Leader(
-                                RegionLeaderState::Writable
-                                    | RegionLeaderState::Altering
-                                    | RegionLeaderState::Dropping
-                                    | RegionLeaderState::Truncating
-                                    | RegionLeaderState::Editing
-                                    | RegionLeaderState::EnteringStaging
-                                    | RegionLeaderState::EndingStaging
-                            )
-                        ) {
-                            warn!(
-                                "Failed to convert region {} to leader, current role state: {:?}",
-                                region_id, state
-                            )
-                        }
-                        None
-                    }
-                }
-            }
-            RegionRole::StagingLeader => {
                 info!(
-                    "Ignore direct conversion of region {} to staging leader; staging requires the dedicated workflow",
-                    region_id
+                    "Convert region {} to {}, previous role state: {:?}",
+                    region_id, next_role, previous
                 );
-                None
+                Some(previous)
             }
-            RegionRole::DowngradingLeader => {
-                if self
-                    .exit_staging(
-                        region_id,
-                        RegionRoleState::Leader(RegionLeaderState::Downgrading),
-                    )
-                    .is_ok()
-                {
-                    info!(
-                        "Convert region {} to downgrading region, previous role state: {:?}",
-                        region_id,
-                        RegionRoleState::Leader(RegionLeaderState::Staging)
-                    );
-                    return Some(RegionRoleState::Leader(RegionLeaderState::Staging));
+            Err(current) => {
+                match next_state(current, next_role) {
+                    RoleTransition::Refuse => warn!(
+                        "Failed to convert region {} to {}, current role state: {:?}",
+                        region_id, next_role, current
+                    ),
+                    RoleTransition::Keep if next_role == RegionRole::StagingLeader => info!(
+                        "Ignore direct conversion of region {} to staging leader; staging requires the dedicated workflow",
+                        region_id
+                    ),
+                    _ => {}
                 }
-                match self.state.compare_exchange(
-                    RegionRoleState::Leader(RegionLeaderState::Writable),
-                    RegionRoleState::Leader(RegionLeaderState::Downgrading),
-                ) {
-                    Ok(state) => {
-                        info!(
-                            "Convert region {} to downgrading region, previous role state: {:?}",
-                            region_id, state
-                        );
-                        Some(state)
-                    }
-                    Err(state) => {
-                        if state != RegionRoleState::Leader(RegionLeaderState::Downgrading) {
-                            warn!(
-                                "Failed to convert region {} to downgrading leader, current role state: {:?}",
-                                region_id, state
-                            )
-                        }
-                        None
-                    }
-                }
+                None
             }
         }
     }
@@ -2951,6 +2931,23 @@ struct PromotionFence {
     /// Whether the region was stopped (closed, dropped or its worker cleaned up), so no promotion
     /// applies. The manifest manager also knows it, but a promotion decides under this lock only.
     stopped: bool,
+    /// The candidate lease id of the catchup that last promoted the region;
+    /// [ManifestContext::begin_catchup] reads it only while the region awaits that promotion's
+    /// Leader lease.
+    promoted_by: Option<u64>,
+}
+
+/// Whether a catchup that began on a region repeats the catchup whose promotion's Leader lease
+/// the region awaits, see [ManifestContext::begin_catchup].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AwaitedPromotion {
+    /// The region awaits no Leader lease.
+    NoPendingPromotion,
+    /// The catchup carries the candidate lease id recorded by the pending promotion.
+    SameMigration,
+    /// The catchup carries another id or none: one of a migration after a rolled-back one, or of
+    /// a migration recovered after a metasrv leader change, which registers a new id.
+    OtherOrUnknownMigration,
 }
 
 /// Regions indexed by ids.
@@ -3348,7 +3345,7 @@ mod tests {
     use crate::region::{
         IndexBuildSource, IndexPublication, IndexPublicationStale, ManifestContext, ManifestStats,
         MitoRegion, PromotionFence, RegionLeaderState, RegionRoleState, RegionStats,
-        StagingPartitionInfo, TailPublication, TailsEditor,
+        RoleTransition, StagingPartitionInfo, TailPublication, TailsEditor, next_state,
     };
     use crate::sst::FormatType;
     use crate::sst::index::intermediate::IntermediateManager;
@@ -3600,26 +3597,26 @@ mod tests {
         use futures::StreamExt;
 
         use super::ManifestSstProjection;
-        use crate::sst::file::{FileFormat, FileMeta, NarthexPartMeta, NarthexSamplesMeta};
+        use crate::sst::file::{FileFormat, FileMeta, NarthexSamplePartMeta, NarthexSamplesMeta};
 
         let env = SchedulerEnv::new().await;
         let region = build_test_region(&env).await;
         let id = FileId::random();
-        let path = format!(
-            "{}manifest.json",
-            crate::sst::location::narthex_file_dir(
-                &region.access_layer.build_region_dir(region.region_id),
-                id
-            )
+        let dir = crate::sst::location::narthex_file_dir(
+            &region.access_layer.build_region_dir(region.region_id),
+            id,
         );
+        let path = crate::sst::location::narthex_part_path(&dir, 0, "samples");
         let mut edit = empty_edit();
         edit.files_to_add.push(FileMeta {
             file_id: id,
             region_id: region.region_id,
             file_size: 2,
             format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
-                manifest_size: 1,
-                parts: smallvec::smallvec![NarthexPartMeta { file_size: 1 }],
+                parts: smallvec::smallvec![NarthexSamplePartMeta {
+                    file_size: 2,
+                    tail_size: 1
+                }],
             })),
             ..Default::default()
         });
@@ -3688,7 +3685,7 @@ mod tests {
             .leader_deadline
             .extend(std::time::Instant::now() + std::time::Duration::from_secs(60));
         region.set_role(RegionRole::Follower);
-        assert!(manifest_ctx.promote_after_catchup(region.region_id));
+        assert!(manifest_ctx.promote_after_catchup(region.region_id, None));
         assert!(region.is_writable());
         assert!(manifest_ctx.awaits_leader_lease());
     }
@@ -3811,12 +3808,19 @@ mod tests {
             .promote_unless_downgrade_started_after(std::time::Instant::now(), region.region_id);
         assert!(promotion.ended_wait.is_some());
         assert!(!region.manifest_ctx.awaits_leader_lease());
-        assert_eq!(region.manifest_ctx.begin_catchup(region.region_id), None);
+        assert_eq!(
+            region.manifest_ctx.begin_catchup(region.region_id, None),
+            None
+        );
         assert!(region.is_writable());
         region.set_role(RegionRole::Follower);
         region.stop().await;
         assert!(region.manifest_ctx.is_stopped());
-        assert!(!region.manifest_ctx.promote_after_catchup(region.region_id));
+        assert!(
+            !region
+                .manifest_ctx
+                .promote_after_catchup(region.region_id, None)
+        );
         assert!(region.is_follower());
     }
 
@@ -3832,7 +3836,7 @@ mod tests {
         assert!(!manifest_ctx.must_verify_commit());
 
         region.set_role(RegionRole::Follower);
-        assert!(manifest_ctx.promote_after_catchup(region.region_id));
+        assert!(manifest_ctx.promote_after_catchup(region.region_id, None));
         assert!(manifest_ctx.must_verify_commit());
 
         std::thread::sleep(std::time::Duration::from_millis(1));
@@ -3848,7 +3852,7 @@ mod tests {
         let sent_before = std::time::Instant::now();
         region.set_role(RegionRole::Follower);
         std::thread::sleep(std::time::Duration::from_millis(1));
-        assert!(manifest_ctx.promote_after_catchup(region.region_id));
+        assert!(manifest_ctx.promote_after_catchup(region.region_id, None));
 
         assert!(
             manifest_ctx
@@ -3874,7 +3878,7 @@ mod tests {
         let env = SchedulerEnv::new().await;
         let region = build_test_region_with_checkpoint_distance(&env, 1).await;
         let manifest_ctx = &region.manifest_ctx;
-        manifest_ctx.start_leader_lease_wait_for_test(region.region_id);
+        manifest_ctx.start_leader_lease_wait_for_test(region.region_id, None);
         let action_list =
             RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit::default()));
 
@@ -3895,7 +3899,7 @@ mod tests {
         let env = SchedulerEnv::new().await;
         let region = build_test_region(&env).await;
         let manifest_ctx = &region.manifest_ctx;
-        manifest_ctx.start_leader_lease_wait_for_test(region.region_id);
+        manifest_ctx.start_leader_lease_wait_for_test(region.region_id, None);
         // Two leases that read the same wait before either ends it.
         let promoted_at = manifest_ctx.catchup_promoted_at.load(Ordering::Relaxed);
 
@@ -3978,7 +3982,7 @@ mod tests {
             .await
             .unwrap();
         let manifest_ctx = &region.manifest_ctx;
-        manifest_ctx.start_leader_lease_wait_for_test(region.region_id);
+        manifest_ctx.start_leader_lease_wait_for_test(region.region_id, None);
         let index_source =
             IndexBuildSource::new(source.clone(), region.version().metadata.schema_version);
         let mut updated = source.clone();
@@ -4350,6 +4354,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_follower_clears_staging_partition_info() {
+        let env = SchedulerEnv::new().await;
+        let version_control = VersionControlBuilder::new().build();
+        let ctx = env
+            .mock_manifest_context(version_control.current().version.metadata.clone())
+            .await;
+        let region_id = RegionId::new(1024, 0);
+        for state in [
+            RegionLeaderState::Editing,
+            RegionLeaderState::EnteringStaging,
+        ] {
+            ctx.state.store(RegionRoleState::Leader(state));
+            ctx.set_staging_partition_info(StagingPartitionInfo::from_partition_directive(
+                StagingPartitionDirective::RejectAllWrites,
+            ));
+            ctx.set_role(RegionRole::Follower, region_id);
+            assert_eq!(ctx.state.load(), RegionRoleState::Follower, "{state:?}");
+            assert!(ctx.staging_partition_info().is_none(), "{state:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn test_ending_staging_holds_role_changes() {
         let env = SchedulerEnv::new().await;
         let version_control = VersionControlBuilder::new().build();
@@ -4410,6 +4436,67 @@ mod tests {
         ctx.node_lease.enable();
         assert_eq!(end(&committed, &|| {}), RegionRoleState::Follower);
         assert_eq!(end(&unknown, &|| {}), RegionRoleState::Follower);
+    }
+
+    #[test]
+    fn test_role_transition_table() {
+        use RoleTransition::{Keep, Refuse, To};
+
+        let leader = RegionRoleState::Leader;
+        let follower = To(RegionRoleState::Follower);
+        let writable = To(leader(RegionLeaderState::Writable));
+        let downgrading = To(leader(RegionLeaderState::Downgrading));
+        let roles = [
+            RegionRole::Follower,
+            RegionRole::Leader,
+            RegionRole::StagingLeader,
+            RegionRole::DowngradingLeader,
+        ];
+        // Expected transitions per state, in the order of `roles`.
+        let table = [
+            (RegionRoleState::Follower, [Keep, writable, Keep, Refuse]),
+            (
+                leader(RegionLeaderState::Writable),
+                [follower, Keep, Keep, downgrading],
+            ),
+            (
+                leader(RegionLeaderState::Staging),
+                [follower, writable, Keep, downgrading],
+            ),
+            (
+                leader(RegionLeaderState::EnteringStaging),
+                [follower, Keep, Keep, Refuse],
+            ),
+            (
+                leader(RegionLeaderState::EndingStaging),
+                [Refuse, Keep, Keep, Refuse],
+            ),
+            (
+                leader(RegionLeaderState::Altering),
+                [follower, Keep, Keep, Refuse],
+            ),
+            (
+                leader(RegionLeaderState::Dropping),
+                [follower, Keep, Keep, Refuse],
+            ),
+            (
+                leader(RegionLeaderState::Truncating),
+                [follower, Keep, Keep, Refuse],
+            ),
+            (
+                leader(RegionLeaderState::Editing),
+                [follower, Keep, Keep, Refuse],
+            ),
+            (
+                leader(RegionLeaderState::Downgrading),
+                [follower, writable, Keep, Keep],
+            ),
+        ];
+        for (current, expected) in table {
+            for (role, expected) in roles.into_iter().zip(expected) {
+                assert_eq!(next_state(current, role), expected, "{current:?} -> {role}");
+            }
+        }
     }
 
     #[tokio::test]

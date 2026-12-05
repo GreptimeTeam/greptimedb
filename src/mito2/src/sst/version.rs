@@ -117,6 +117,19 @@ impl SstVersion {
             let file = file.into();
             let level = file.level;
             let new_index_version = file.index_version;
+            // Slots are keyed by bare `FileId`, but a handle names one physical object. A file
+            // of another creator replaces that object in the region, so the stale handle leaves
+            // every slot instead of lending the new one its bounds, index, proof or lifetime.
+            // It is not marked deleted: a reader that still holds it keeps its object.
+            for level_meta in levels.iter_mut() {
+                if level_meta
+                    .files
+                    .get(&file.file_id)
+                    .is_some_and(|visible| visible.file_id() != file.file_id())
+                {
+                    level_meta.files.remove(&file.file_id);
+                }
+            }
             // A trusted L0 adoption changes classification, not the physical object.
             // Detach the old handle without marking it deleted (old readers may hold it).
             // Admission rejects an existing L1 reference; see `prepare_region_edit`.
@@ -514,6 +527,53 @@ mod tests {
         assert_eq!(!trusted, current.dedup_marker_trusted());
         assert_eq!(3, current.num_rows());
         assert_eq!(current.index_id(), old_reader.index_id());
+    }
+
+    /// A slot is keyed by bare `FileId`, but a handle names one physical object. Another
+    /// creator's file under the same `FileId` has its own bounds, index generation and proof, so
+    /// it replaces the handle instead of borrowing its view, and the previous object stays with
+    /// the readers that still hold it.
+    #[rstest::rstest]
+    fn test_file_meta_of_another_creator_replaces_the_handle(
+        #[values(1, 2)] incoming_index_version: u64,
+    ) {
+        let purger = new_noop_file_purger();
+        let region_id = RegionId::new(1, 1);
+        let other_region_id = RegionId::new(1, 2);
+        let file_id = FileId::random();
+        let current = FileMeta {
+            region_id,
+            file_id,
+            index_version: 2,
+            available_indexes: smallvec::smallvec![crate::sst::file::IndexType::InvertedIndex],
+            num_rows: 7,
+            ..Default::default()
+        };
+        let mut version = SstVersion::new(crate::test_util::memtable_util::metadata_for_test());
+        version.add_files(purger.clone(), [current.clone()].into_iter());
+        let old_reader = version.levels()[0].files[&file_id].clone();
+        let incoming = FileMeta {
+            region_id: other_region_id,
+            file_id,
+            index_version: incoming_index_version,
+            available_indexes: smallvec::smallvec![crate::sst::file::IndexType::BloomFilterIndex],
+            num_rows: 3,
+            time_range: (
+                Timestamp::new_millisecond(0),
+                Timestamp::new_millisecond(1_000),
+            ),
+            ..Default::default()
+        };
+        version.add_files(purger, [incoming.clone()].into_iter());
+
+        let installed = &version.levels()[0].files[&file_id];
+        assert_eq!(incoming.file_id(), installed.file_id());
+        assert_eq!(&incoming, installed.meta_ref());
+        assert_eq!(&current, old_reader.meta_ref());
+        assert!(
+            !old_reader.is_deleted(),
+            "a reader that still holds the replaced object keeps it"
+        );
     }
 
     #[test]

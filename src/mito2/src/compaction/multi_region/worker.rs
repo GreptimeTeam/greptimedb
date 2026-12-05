@@ -56,6 +56,7 @@ pub(crate) async fn execute(
         let schema = source.schema();
         let limits = source.limits.clone();
         let input_size = source.input_size;
+        let proved_row_sequences = source.proves_row_sequences(id);
         let index_plan =
             source
                 .index_plans
@@ -87,6 +88,7 @@ pub(crate) async fn execute(
                     plan.max_output_file_size,
                     input_size,
                     index_plan,
+                    proved_row_sequences,
                 )
                 .write(input)
                 .await?;
