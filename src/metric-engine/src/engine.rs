@@ -138,6 +138,21 @@ pub struct MetricEngine {
 
 #[async_trait]
 impl RegionEngine for MetricEngine {
+    fn index_snapshot(
+        &self,
+        region_id: RegionId,
+    ) -> Result<Box<dyn store_api::index_snapshot::RegionIndexSnapshot>, BoxedError> {
+        if !self.inner.is_physical_region(region_id) {
+            return Err(BoxedError::new(common_error::ext::PlainError::new(
+                format!("Index snapshots require a physical metric region: {region_id}"),
+                StatusCode::Unsupported,
+            )));
+        }
+        self.inner
+            .mito
+            .index_snapshot(utils::to_data_region_id(region_id))
+    }
+
     /// Name of this engine
     fn name(&self) -> &str {
         METRIC_ENGINE_NAME
