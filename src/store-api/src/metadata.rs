@@ -1382,6 +1382,37 @@ fn unset_column_fulltext_options(
     Ok(())
 }
 
+/// Returns whether a bulk write column described by `field` can be stored in a
+/// column of `data_type`. String tags accept any string encoding, which the
+/// memtables convert.
+pub fn bulk_field_matches_column_type(
+    data_type: &ConcreteDataType,
+    is_tag: bool,
+    field: &arrow::datatypes::Field,
+) -> bool {
+    use datatypes::data_type::DataType as _;
+    use datatypes::extension::json::{is_json2_extension_type, json2_remainder_field};
+    use datatypes::types::json_type::JsonNativeType;
+
+    let actual = field.data_type();
+    if is_tag && data_type.is_string() {
+        return match actual {
+            arrow::datatypes::DataType::Dictionary(key, value) => {
+                key.is_integer() && value.is_string()
+            }
+            actual => actual.is_string(),
+        };
+    }
+    if data_type.is_json2() && is_json2_extension_type(field) {
+        return matches!(
+            actual,
+            arrow::datatypes::DataType::Struct(_) | arrow::datatypes::DataType::Null
+        ) && json2_remainder_field(field).is_ok()
+            && JsonNativeType::try_from(actual).is_ok();
+    }
+    *actual == data_type.as_arrow_type()
+}
+
 #[cfg(test)]
 mod test {
     use datatypes::prelude::ConcreteDataType;
