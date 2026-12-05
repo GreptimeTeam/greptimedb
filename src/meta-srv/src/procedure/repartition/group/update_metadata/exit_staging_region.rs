@@ -18,6 +18,7 @@ use common_error::ext::BoxedError;
 use common_meta::rpc::router::RegionRoute;
 use common_telemetry::{error, info};
 use snafu::{OptionExt, ResultExt};
+use store_api::storage::RegionId;
 
 use crate::error::{self, Result};
 use crate::procedure::repartition::group::update_metadata::UpdateMetadata;
@@ -25,10 +26,16 @@ use crate::procedure::repartition::group::{Context, GroupId, region_routes};
 use crate::procedure::repartition::plan::{SourceRegionDescriptor, TargetRegionDescriptor};
 
 impl UpdateMetadata {
+    /// Clears the staging mark of the group's regions, except sources pending deallocation.
+    ///
+    /// Those keep it until the parent procedure deallocates them: a `Leader` lease would
+    /// end staging on the datanode, and with it the rejection of writes from frontends
+    /// with stale routes, which could then be acknowledged and dropped with the region.
     pub(crate) fn exit_staging_region_routes(
         group_id: GroupId,
         sources: &[SourceRegionDescriptor],
         targets: &[TargetRegionDescriptor],
+        pending_deallocate_region_ids: &[RegionId],
         current_region_routes: &[RegionRoute],
     ) -> Result<Vec<RegionRoute>> {
         let mut region_routes = current_region_routes.to_vec();
@@ -55,7 +62,9 @@ impl UpdateMetadata {
                     region_id,
                 },
             )?;
-            region_route.clear_leader_staging();
+            if !pending_deallocate_region_ids.contains(&region_id) {
+                region_route.clear_leader_staging();
+            }
         }
 
         Ok(region_routes)
@@ -78,6 +87,7 @@ impl UpdateMetadata {
             group_id,
             &ctx.persistent_ctx.sources,
             &ctx.persistent_ctx.targets,
+            &ctx.persistent_ctx.pending_deallocate_region_ids,
             region_routes,
         )?;
 
@@ -110,6 +120,7 @@ impl UpdateMetadata {
 mod tests {
     use common_meta::peer::Peer;
     use common_meta::rpc::router::{LeaderState, Region, RegionRoute};
+    use store_api::region_engine::RegionRole;
     use store_api::storage::RegionId;
     use uuid::Uuid;
 
@@ -118,21 +129,22 @@ mod tests {
     use crate::procedure::repartition::test_util::range_expr;
 
     #[test]
-    fn test_exit_staging_region_routes_keep_reject_all_writes() {
+    fn test_exit_staging_region_routes_keep_pending_deallocate_sources_staging() {
         let group_id = Uuid::new_v4();
         let table_id = 1024;
-        let source_region = SourceRegionDescriptor::partitioned(
-            RegionId::new(table_id, 1),
-            range_expr("x", 0, 100),
-        );
-        let source_region_id = source_region.region_id();
-        let target_region = TargetRegionDescriptor {
-            region_id: RegionId::new(table_id, 2),
-            partition_expr: range_expr("x", 0, 50),
-        };
-        let mut source_route = RegionRoute {
+        let kept_region_id = RegionId::new(table_id, 1);
+        let retiring_region_id = RegionId::new(table_id, 2);
+        let sources = [
+            SourceRegionDescriptor::partitioned(kept_region_id, range_expr("x", 0, 50)),
+            SourceRegionDescriptor::partitioned(retiring_region_id, range_expr("x", 50, 100)),
+        ];
+        let targets = [TargetRegionDescriptor {
+            region_id: kept_region_id,
+            partition_expr: range_expr("x", 0, 100),
+        }];
+        let kept_route = RegionRoute {
             region: Region {
-                id: source_region_id,
+                id: kept_region_id,
                 partition_expr: range_expr("x", 0, 100).as_json_str().unwrap(),
                 ..Default::default()
             },
@@ -140,32 +152,38 @@ mod tests {
             leader_state: Some(LeaderState::Staging),
             ..Default::default()
         };
-        source_route.set_ignore_all_writes();
-
-        let mut target_route = RegionRoute {
+        let mut retiring_route = RegionRoute {
             region: Region {
-                id: target_region.region_id,
-                partition_expr: range_expr("x", 0, 50).as_json_str().unwrap(),
+                id: retiring_region_id,
+                partition_expr: range_expr("x", 50, 100).as_json_str().unwrap(),
                 ..Default::default()
             },
             leader_peer: Some(Peer::empty(1)),
             leader_state: Some(LeaderState::Staging),
             ..Default::default()
         };
-        target_route.set_ignore_all_writes();
+        retiring_route.set_ignore_all_writes();
 
         let new_region_routes = UpdateMetadata::exit_staging_region_routes(
             group_id,
-            &[source_region],
-            &[target_region],
-            &[source_route, target_route],
+            &sources,
+            &targets,
+            &[retiring_region_id],
+            &[kept_route, retiring_route],
         )
         .unwrap();
 
         assert!(!new_region_routes[0].is_leader_staging());
-        assert!(new_region_routes[0].is_ignore_all_writes());
-        assert!(!new_region_routes[1].is_leader_staging());
+        assert_eq!(
+            new_region_routes[0].leader_region_role(),
+            Some(RegionRole::Leader)
+        );
+        assert!(new_region_routes[1].is_leader_staging());
         assert!(new_region_routes[1].is_ignore_all_writes());
+        assert_eq!(
+            new_region_routes[1].leader_region_role(),
+            Some(RegionRole::StagingLeader)
+        );
     }
 
     #[test]
@@ -196,6 +214,7 @@ mod tests {
             group_id,
             &[source_region],
             &[target_region],
+            &[],
             &[region_route],
         )
         .unwrap();
