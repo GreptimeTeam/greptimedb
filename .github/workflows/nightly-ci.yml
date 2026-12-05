@@ -9,6 +9,10 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
   cancel-in-progress: true
 
+# Least-privilege default for every job; jobs that need more grant it explicitly.
+permissions:
+  contents: read
+
 jobs:
   sqlness-test:
     name: Run sqlness test
@@ -122,7 +126,7 @@ jobs:
           GT_POSTGRES_ENDPOINTS: postgres://greptimedb:admin@127.0.0.1:5432/postgres
           GT_POSTGRES15_ENDPOINTS: postgres://test_user:test_password@127.0.0.1:5433/postgres
           GT_POSTGRES15_SCHEMA: test_schema
-          GT_MYSQL_ENDPOINTS: mysql://greptimedb:admin@127.0.0.1:3306/mysql
+          GT_MYSQL_ENDPOINTS: mysql://greptimedb:admin@127.0.0.1:3306/greptime_test
           GT_KAFKA_ENDPOINTS: 127.0.0.1:9092
           GT_KAFKA_SASL_ENDPOINTS: 127.0.0.1:9093
           UNITTEST_LOG_DIR: "__unittest_logs"
@@ -206,6 +210,9 @@ jobs:
     name: Send notification to Greptime team
     needs: [check-status]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write # cyborg report-ci-failure opens an issue with GITHUB_TOKEN.
     env:
       SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL_DEVELOP_CHANNEL }}
     steps:

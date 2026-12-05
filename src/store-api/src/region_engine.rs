@@ -15,15 +15,17 @@
 //! Region Engine's definition
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::{Debug, Display};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use api::greptime_proto::v1::meta::{GrantedRegion as PbGrantedRegion, RegionRole as PbRegionRole};
 use api::region::RegionResponse;
 use async_trait::async_trait;
-use common_error::ext::BoxedError;
+use common_error::ext::{BoxedError, PlainError};
+use common_error::status_code::StatusCode;
 use common_recordbatch::adapter::RegionQueryStatCounters;
 use common_recordbatch::{EmptyRecordBatchStream, QueryMemoryTracker, SendableRecordBatchStream};
 use common_time::Timestamp;
@@ -31,7 +33,12 @@ use datafusion_execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
 use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion_physical_plan::{DisplayAs, DisplayFormatType, PhysicalExpr};
 use datatypes::schema::SchemaRef;
+use datatypes::series::SeriesOrdering;
+use datatypes::series::frame::LabelDecodeSpec;
+use datatypes::series::raw::RawSeriesChunk;
+use datatypes::series::samples::SeriesSchema;
 use futures::FutureExt;
+use futures::Stream;
 use futures::future::{BoxFuture, join_all};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
@@ -41,7 +48,7 @@ use crate::metadata::RegionMetadataRef;
 use crate::region_request::{
     BatchRegionDdlRequest, RegionCatchupRequest, RegionOpenRequest, RegionPutRequest, RegionRequest,
 };
-use crate::storage::{FileId, RegionId, ScanRequest, SequenceNumber};
+use crate::storage::{ColumnId, FileId, RegionId, ScanRequest, SequenceNumber};
 
 /// The settable region role state.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -179,9 +186,12 @@ impl SetRegionRoleStateResponse {
 pub struct GrantedRegion {
     pub region_id: RegionId,
     pub region_role: RegionRole,
-    /// An opaque non-zero id the metadata plane attaches to some leases, `None` for a lease
-    /// without one. It reaches the engine through [`RegionEngine::set_region_role_with_lease`];
-    /// engines may keep it with the lease and must not interpret it.
+    /// A non-zero id the metadata plane attaches to the Follower leases of a region migration's
+    /// target before the route names that target, `None` for a lease without one. It reaches the
+    /// engine through [`RegionEngine::set_region_role_with_lease`]. An engine may keep it with the
+    /// lease, and may use its presence to keep such a lease from demoting a region that the
+    /// migration's catchup made writable and that still awaits a Leader or StagingLeader lease.
+    /// Engines must not interpret its value.
     pub candidate_lease_id: Option<u64>,
     pub extensions: HashMap<String, Vec<u8>>,
 }
@@ -326,6 +336,10 @@ pub struct ScannerProperties {
     /// Whether total_rows is exact before applying query predicates.
     total_rows_is_exact: bool,
 
+    /// Exact rows after static query predicates, prepared against the scanner's
+    /// read view. Unknown unless an engine has proved all visibility conditions.
+    exact_num_rows: Option<usize>,
+
     /// Whether to yield an empty batch to distinguish partition ranges.
     pub distinguish_partition_range: bool,
 
@@ -361,6 +375,22 @@ impl ScannerProperties {
         self
     }
 
+    /// Sets an exact count for the complete scan, including static predicates.
+    pub fn with_exact_num_rows(mut self, rows: Option<usize>) -> Self {
+        self.exact_num_rows = rows;
+        self
+    }
+
+    /// Returns the prepared exact count after all static scan predicates.
+    pub fn exact_num_rows(&self) -> Option<usize> {
+        self.exact_num_rows
+    }
+
+    /// Invalidates prepared statistics when the scan gains a dynamic predicate.
+    pub fn clear_exact_num_rows(&mut self) {
+        self.exact_num_rows = None;
+    }
+
     /// Creates a new [`ScannerProperties`] with the given partitioning.
     pub fn new(partitions: Vec<Vec<PartitionRange>>, append_mode: bool, total_rows: usize) -> Self {
         Self {
@@ -368,6 +398,7 @@ impl ScannerProperties {
             append_mode,
             total_rows,
             total_rows_is_exact: false,
+            exact_num_rows: None,
             distinguish_partition_range: false,
             target_partitions: 0,
             logical_region: false,
@@ -379,6 +410,12 @@ impl ScannerProperties {
     /// Updates the properties with the given [PrepareRequest].
     pub fn prepare(&mut self, request: PrepareRequest) {
         if let Some(ranges) = request.ranges {
+            if (self.exact_num_rows.is_some() || self.total_rows_is_exact)
+                && !same_partition_ranges(&self.partitions, &ranges)
+            {
+                self.exact_num_rows = None;
+                self.total_rows_is_exact = false;
+            }
             self.partitions = ranges;
         }
         if let Some(distinguish_partition_range) = request.distinguish_partition_range {
@@ -448,10 +485,24 @@ impl ScannerProperties {
     }
 }
 
+/// Checks that range assignment only reordered or regrouped the original ranges.
+fn same_partition_ranges(left: &[Vec<PartitionRange>], right: &[Vec<PartitionRange>]) -> bool {
+    let mut left: Vec<_> = left.iter().flatten().collect();
+    let mut right: Vec<_> = right.iter().flatten().collect();
+    if left.len() != right.len() {
+        return false;
+    }
+    let key = |range: &&PartitionRange| (range.identifier, range.start, range.end, range.num_rows);
+    left.sort_unstable_by_key(key);
+    right.sort_unstable_by_key(key);
+    left == right
+}
+
 /// Request to override the scanner properties.
 #[derive(Default)]
 pub struct PrepareRequest {
-    /// Assigned partition ranges.
+    /// Range assignment may reorder and regroup existing ranges. Exact row
+    /// counts require preserving each range unchanged with its original multiplicity.
     pub ranges: Option<Vec<Vec<PartitionRange>>>,
     /// Distringuishes partition range by empty batches.
     pub distinguish_partition_range: Option<bool>,
@@ -460,6 +511,13 @@ pub struct PrepareRequest {
 }
 
 impl PrepareRequest {
+    /// Returns whether this request preserves all ranges of the given layout.
+    pub fn preserves_ranges(&self, current: &[Vec<PartitionRange>]) -> bool {
+        self.ranges
+            .as_ref()
+            .is_none_or(|replacement| same_partition_ranges(current, replacement))
+    }
+
     /// Sets the ranges.
     pub fn with_ranges(mut self, ranges: Vec<Vec<PartitionRange>>) -> Self {
         self.ranges = Some(ranges);
@@ -499,12 +557,166 @@ impl Default for QueryScanContext {
     }
 }
 
+/// A tag bound to a physical column in the scan's metadata snapshot.
+#[derive(Clone, Debug)]
+pub struct BoundTag {
+    /// Physical region column identifier for this logical tag.
+    pub column_id: ColumnId,
+    /// Logical tag name visible to the query.
+    pub name: Arc<str>,
+}
+
+/// Bound source for materializing labels from raw series chunks.
+#[derive(Clone, Debug)]
+pub enum RawLabelSource {
+    /// Scan-bound metadata for labels. A producer may expose encoded keys or
+    /// complete explicit labels; its stream decode specification distinguishes them.
+    PrimaryKey {
+        /// Metric name associated with the bound logical source.
+        metric_name: Arc<str>,
+        /// Physical metadata snapshot used to decode primary-key values.
+        physical_metadata: RegionMetadataRef,
+        /// Logical tag names mapped to physical column identifiers.
+        logical_tags: Arc<[BoundTag]>,
+    },
+    /// The stream supplies a complete metric name and label set in each chunk, not a partial
+    /// label projection; `Some(metric)` is a complete name/label set (the name itself may be
+    /// absent), or, for a stream that has no identity at all, see
+    /// [`NO_BOUND_LABEL_SOURCE`].
+    Explicit,
+}
+
+/// The identity a stream reports when no scan-bound label source was established for it.
+///
+/// [`RawLabelSource`] has no "absent" variant, and [`RawLabelSource::Explicit`] is the only one that
+/// carries no physical region key layout, so it stands in for "no identity" here. It is not a claim
+/// that the chunks carry labels: [`RawSeriesStream::label_decode_spec`] answers that, and a stream
+/// reporting this value can still return `Some` description and leave `metric` as `None` in every
+/// chunk. Decoding therefore asks the description, and only an identity check asks this.
+pub const NO_BOUND_LABEL_SOURCE: RawLabelSource = RawLabelSource::Explicit;
+
+/// A stream of raw series chunks with stable schema, label binding, and ordering.
+///
+/// Every series has strictly increasing timestamps within and across chunks; timestamps are
+/// unique per series. `Interleaved` permits a series to resume after another series; `Contiguous`
+/// and `KeyThenTime` guarantee each series' chunks are contiguous. `KeyThenTime` uses the complete
+/// stream identity compatible with its label binding, not just a TSID or hash. These are
+/// per-stream guarantees, not query-global order, partition ownership, or finality. `is_last`
+/// marks the last chunk of that series in this stream only; merging requires recomputing
+/// per-input-series finalization across all related inputs, not aggregate-group finality.
+/// Label interpretation is carried by the stream: [`RawSeriesStream::label_source`] states the
+/// scan-bound identity a producer read under, and [`RawSeriesStream::label_decode_spec`] states the
+/// label layout the stream's own chunks declare. Stream finality applies to all related input
+/// series, not aggregate groups or vector-match state.
+pub trait RawSeriesStream: Stream<Item = Result<RawSeriesChunk, BoxedError>> + Send {
+    /// Returns the schema shared by all chunks; raw schemas have no evaluation grid.
+    fn schema(&self) -> &Arc<SeriesSchema>;
+    /// Returns scan-bound label metadata. The binding does not dictate representation:
+    /// chunks with a decode specification leave `metric` as `None`; otherwise they
+    /// supply the complete explicit label set. The metric name itself may be absent.
+    ///
+    /// A stream that was decoded from a raw frame has no scan-bound identity and reports
+    /// [`NO_BOUND_LABEL_SOURCE`], which reads as `Explicit` while its chunks may still carry no
+    /// labels at all. That value therefore answers "is this the region I read under", never "are
+    /// these labels complete": [`Self::label_decode_spec`] is the stream's statement about its
+    /// encoding, and every consumer that decides whether to decode reads that instead.
+    fn label_source(&self) -> &RawLabelSource;
+    /// Returns the label decode description this stream declares for key-encoded labels.
+    ///
+    /// Every stream whose chunks carry key-encoded labels declares the description here, whether
+    /// it is a storage producer or a stream reassembled from a raw frame. A consumer holding only
+    /// that description can therefore decode labels without a scan-bound [`RawLabelSource`]: the
+    /// description, not the binding, describes the encoding, and a receiver reporting
+    /// [`NO_BOUND_LABEL_SOURCE`] still states through this description that its chunks are
+    /// undecoded key chunks. A stream that carries complete labels instead answers `None`. This is
+    /// the description the stream declares, not an authenticated statement about where the values
+    /// came from.
+    fn label_decode_spec(&self) -> Option<&LabelDecodeSpec> {
+        None
+    }
+    /// Returns this stream's ordering guarantee.
+    fn ordering(&self) -> SeriesOrdering;
+}
+
+/// A pinned raw-series stream that can be sent between threads.
+pub type SendableRawSeriesStream = Pin<Box<dyn RawSeriesStream>>;
+
+/// Stable identity metadata for one ordinal in a prepared series source.
+#[derive(Clone, Debug)]
+pub struct SeriesInfo {
+    /// Complete source identity, not a TSID or hash alone. Every region holding a fragment of
+    /// one series reports the same identity, so it must not be qualified by region.
+    pub primary_key: datatypes::arrow::buffer::Buffer,
+    /// Complete explicit metric name and labels, not a partial label projection; or `None` for
+    /// primary-key label binding (undecoded, not nameless). The metric name itself may be absent.
+    pub metric: Option<datatypes::series::SeriesLabels>,
+}
+
+/// An immutable, finite selected set of series prepared for independent range reads.
+///
+/// The count may include series with no samples after filtering. Ordinals are stable local
+/// indexes, not protocol identifiers; each has exactly one complete identity returned by
+/// [`PreparedSeriesSource::series_info`], and that identity matches chunks for that ordinal.
+/// Every reader exposes the same fixed schema, label binding, and ordering before polling,
+/// including for an empty range, and describes labels independently of this source's lifetime.
+/// Key-encoded output has `metric: None`; explicit-label output has a complete
+/// `Some(metric)` matching each chunk, independently of its scan binding.
+/// Ordering describes the stream, not ordinal enumeration.
+///
+/// Preparation, identity lookup, and reader creation do not load sample payloads or perform
+/// hidden blocking I/O. The selected set is bound to the scanner's immutable MVCC view,
+/// predicates, authorization, projection, labels, and existing scan resources. Readers own
+/// resources needed to continue after this source or scanner is dropped. Dropping one reader
+/// does not cancel sibling readers; normal ownership cleanup applies without detached work.
+///
+/// A range must satisfy `start <= end <= num_series()`. Invalid ranges and invalid ordinals
+/// return errors; an empty in-bounds range returns an ordinary empty stream. Repeated and
+/// overlapping reads are independent and do not consume shared iteration state.
+pub trait PreparedSeriesSource: Send + Sync {
+    /// Returns the exact, stable number of selected local series ordinals.
+    fn num_series(&self) -> usize;
+
+    /// Returns label binding shared by series metadata and every reader, without opening or
+    /// polling a reader; the binding is self-contained for remote consumers.
+    fn label_source(&self) -> &RawLabelSource;
+
+    /// Returns identity metadata for an ordinal without polling sample data.
+    fn series_info(&self, ordinal: usize) -> Result<SeriesInfo, BoxedError>;
+
+    /// Creates an independent reader for the half-open ordinal range.
+    fn read_series(
+        &self,
+        range: std::ops::Range<usize>,
+    ) -> Result<SendableRawSeriesStream, BoxedError>;
+}
+
+/// A scan split into sources counted from metadata and a residual scan.
+///
+/// The two parts are source-disjoint: no row the residual scan yields is
+/// counted in `exact_rows`, so a scalar COUNT of the original scan is
+/// `exact_rows` plus the COUNT of the residual scan.
+#[derive(Debug)]
+pub struct StatisticsSplit {
+    /// Query-visible rows of the sources answered from metadata.
+    pub exact_rows: usize,
+    /// All remaining sources, merged and deduplicated together.
+    pub residual: RegionScannerRef,
+}
+
 /// A scanner that provides a way to scan the region concurrently.
 ///
 /// The scanner splits the region into partitions so that each partition can be scanned concurrently.
 /// You can use this trait to implement an [`ExecutionPlan`](datafusion_physical_plan::ExecutionPlan).
 pub trait RegionScanner: Debug + DisplayAs + Send {
     fn name(&self) -> &str;
+
+    /// Takes the source split an engine prepared for a scalar COUNT of a scan
+    /// hinted with `metadata_aggr_hint`. On success the caller must replace
+    /// this scanner with the residual scan and add the exact rows once.
+    /// Partition assignments must use the residual scanner's ranges.
+    fn take_statistics_split(&mut self) -> Option<StatisticsSplit> {
+        None
+    }
 
     /// Returns the properties of the scanner.
     fn properties(&self) -> &ScannerProperties;
@@ -530,6 +742,83 @@ pub trait RegionScanner: Debug + DisplayAs + Send {
         metrics_set: &ExecutionPlanMetricsSet,
         partition: usize,
     ) -> Result<SendableRecordBatchStream, BoxedError>;
+
+    /// Checks whether this scanner can provide a raw-series scan for the given labels.
+    ///
+    /// This is a non-consuming preflight: it must not start a scan or otherwise consume
+    /// scanner state. It checks immutable label binding, schema, and typed residual-predicate
+    /// eligibility. Returning `Some` requires overriding `scan_series_partition` and
+    /// promises that it can execute with this label source. `None` means the raw path is
+    /// unsupported and an ordinary scan remains available. Execution must revalidate and
+    /// return errors rather than falling back if the binding or schema changed since preflight.
+    fn raw_series_schema(
+        &self,
+        _label_source: &RawLabelSource,
+    ) -> Result<Option<Arc<SeriesSchema>>, BoxedError> {
+        Ok(None)
+    }
+
+    /// Whether raw chunks carry complete explicit labels under this scan binding.
+    /// This non-consuming declaration must agree with the stream before its first poll.
+    /// Returning true does not replace the immutable source binding or authorization checks.
+    fn raw_series_has_explicit_labels(&self, _labels: &RawLabelSource) -> Result<bool, BoxedError> {
+        Ok(false)
+    }
+
+    /// Returns the guarantee for subsequent raw scans without consuming scanner state.
+    ///
+    /// Legacy raw sources have no ordering declaration, so `Contiguous` is the conservative
+    /// default; `Interleaved` is not representable on the raw frame wire.
+    fn raw_series_ordering(&self) -> Result<SeriesOrdering, BoxedError> {
+        Ok(SeriesOrdering::Contiguous)
+    }
+
+    /// Scans a partition as raw series when this source supports that path.
+    ///
+    /// `None` means raw capability is absent before execution and permits a legacy scan instead.
+    /// `Some` selects this entrypoint, including for an empty successful stream. Errors propagate;
+    /// callers must not replay a failed raw scan through the legacy path. Use only one entrypoint
+    /// for a given scanner partition per execution. The explicit label source is owned by the
+    /// returned stream and must be bound to this scanner's metadata snapshot.
+    ///
+    /// Output preserves the ordinary storage reader's pushdown and MVCC semantics. Inexact
+    /// pushed-down predicates can leave false-positive candidates, just as in `scan_partition`.
+    /// Implementations must preserve typed residual-predicate semantics before any lossy value
+    /// conversion, or return `None` before execution when they cannot. Callers must retain
+    /// residual predicate columns until those predicates are evaluated and apply the final
+    /// projection afterward; raw capability does not mean filtering is complete.
+    ///
+    /// # Panics
+    ///
+    /// The default implementation panics. Implementations must override this method to support
+    /// raw series scanning.
+    fn scan_series_partition(
+        &self,
+        _ctx: &QueryScanContext,
+        _metrics_set: &ExecutionPlanMetricsSet,
+        _partition: usize,
+        _label_source: &RawLabelSource,
+    ) -> Result<Option<SendableRawSeriesStream>, BoxedError> {
+        todo!()
+    }
+
+    /// Prepares scanner-wide candidates once for independent ordinal-range reads.
+    ///
+    /// Metadata I/O is asynchronous; sample payloads are loaded only by polling readers.
+    /// The owned future does not borrow the scanner. `None` means unsupported before
+    /// execution; errors must propagate without replay through a different scan path.
+    /// Implementations may share preparation with their raw partition adapter.
+    fn prepare_series(
+        &self,
+        _ctx: &QueryScanContext,
+        _metrics_set: &ExecutionPlanMetricsSet,
+        _label_source: &RawLabelSource,
+    ) -> futures::future::BoxFuture<
+        'static,
+        Result<Option<Arc<dyn PreparedSeriesSource>>, BoxedError>,
+    > {
+        Box::pin(async { Ok(None) })
+    }
 
     /// Check if there is any predicate exclude region partition exprs that may be executed in this scanner.
     fn has_predicate_without_region(&self) -> bool;
@@ -642,6 +931,10 @@ pub struct RegionStatistic {
     pub data_topic_latest_entry_id: u64,
     #[serde(default)]
     pub metadata_topic_latest_entry_id: u64,
+    /// Whether the region still has WAL ranges to recover. Omitted from the serialized form
+    /// when false.
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub has_pending_tails: bool,
 }
 
 /// The manifest info of a region.
@@ -789,10 +1082,143 @@ impl RegionStatistic {
 }
 
 #[cfg(test)]
+#[path = "region_engine/prepared_series_tests.rs"]
+mod prepared_series_tests;
+
+#[cfg(test)]
 mod tests {
+    use common_recordbatch::{RecordBatch, RecordBatches};
+    use datatypes::prelude::ConcreteDataType;
+    use datatypes::schema::ColumnSchema;
+    use datatypes::vectors::{Int32Vector, TimestampMillisecondVector, VectorRef};
+    use futures::TryStreamExt;
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn test_metadata_aggr_partition_range_assignment() {
+        let range = PartitionRange {
+            start: Timestamp::new_millisecond(0),
+            end: Timestamp::new_millisecond(1),
+            num_rows: 5,
+            identifier: 0,
+        };
+        let later = PartitionRange {
+            start: range.end,
+            end: Timestamp::new_millisecond(2),
+            identifier: 1,
+            ..range
+        };
+        let original = vec![vec![range, later]];
+        for (replacement, exact) in [
+            (vec![vec![later], vec![range]], true),
+            (vec![vec![later]], false),
+            (vec![vec![range, range]], false),
+            (
+                vec![vec![
+                    PartitionRange {
+                        num_rows: 4,
+                        ..range
+                    },
+                    later,
+                ]],
+                false,
+            ),
+        ] {
+            let mut properties = ScannerProperties::new(original.clone(), true, 10)
+                .with_exact_num_rows(Some(10))
+                .with_total_rows_is_exact(true);
+            properties.prepare(PrepareRequest::default().with_ranges(replacement));
+            assert_eq!(properties.exact_num_rows(), exact.then_some(10));
+            assert_eq!(properties.total_rows_is_exact(), exact);
+        }
+    }
+
+    #[tokio::test]
+    async fn single_partition_scanner_raw_scan_panics_and_preserves_legacy_read() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        use api::v1::SemanticType;
+        use datatypes::arrow::array::Int32Array;
+        use datatypes::schema::Schema as ArrowSchema;
+
+        use crate::metadata::{ColumnMetadata, RegionMetadataBuilder};
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ColumnSchema::new("value", ConcreteDataType::int32_datatype(), false),
+            ColumnSchema::new(
+                "ts",
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            ),
+        ]));
+        let columns: Vec<VectorRef> = vec![
+            Arc::new(Int32Vector::from_slice([42])),
+            Arc::new(TimestampMillisecondVector::from_slice([7])),
+        ];
+        let batch = RecordBatch::new(schema.clone(), columns).unwrap();
+        let batches = RecordBatches::try_new(schema, vec![batch]).unwrap();
+        let mut metadata_builder = RegionMetadataBuilder::new(RegionId::new(1234, 1));
+        metadata_builder.push_column_metadata(ColumnMetadata {
+            column_schema: ColumnSchema::new("value", ConcreteDataType::int32_datatype(), false),
+            semantic_type: SemanticType::Field,
+            column_id: 1,
+        });
+        metadata_builder.push_column_metadata(ColumnMetadata {
+            column_schema: ColumnSchema::new(
+                "ts",
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            ),
+            semantic_type: SemanticType::Timestamp,
+            column_id: 2,
+        });
+        let metadata = Arc::new(metadata_builder.build().unwrap());
+        let scanner = SinglePartitionScanner::new(batches.as_stream(), false, metadata, None);
+        let ctx = QueryScanContext::default();
+        let metrics = ExecutionPlanMetricsSet::new();
+
+        // The default raw-scan preflight declines without consuming the legacy scan, and the
+        // prepared-series entrypoint reports unsupported before consumption as well.
+        assert!(
+            scanner
+                .raw_series_schema(&RawLabelSource::Explicit)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            scanner
+                .prepare_series(&ctx, &metrics, &RawLabelSource::Explicit)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            scanner.raw_series_ordering().unwrap(),
+            SeriesOrdering::Contiguous
+        );
+
+        // SinglePartitionScanner uses the default raw-scan implementation, which panics.
+        let raw_scan = catch_unwind(AssertUnwindSafe(|| {
+            scanner.scan_series_partition(&ctx, &metrics, 0, &RawLabelSource::Explicit)
+        }));
+        assert!(raw_scan.is_err());
+        let legacy = scanner.scan_partition(&ctx, &metrics, 0).unwrap();
+        let legacy_batches = legacy.try_collect::<Vec<_>>().await.unwrap();
+        assert_eq!(legacy_batches.len(), 1);
+        assert_eq!(legacy_batches[0].num_rows(), 1);
+        assert_eq!(
+            legacy_batches[0]
+                .column(0)
+                .as_ref()
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .value(0),
+            42
+        );
+    }
 
     #[test]
     fn test_legacy_granted_region_wire() {
@@ -1026,10 +1452,58 @@ impl SyncRegionFromResponse {
     }
 }
 
+/// The source regions that publish their files into a target region another source publishes
+/// into too.
+///
+/// This is the shape in which a repartition can publish one object twice: two distinct sources
+/// hand their file sets to the same target, so a shared object and a materialized copy of it can
+/// both become visible there. It is also the exact shape that the two ownership checks guard - the
+/// pre-publication check of the repartition procedure, which asks [`Self`] which sources to
+/// validate, and the remap-time guard
+/// (`mito2::remap_manifest::RemapManifest::is_split`), which exempts the other shapes.
+///
+/// The predicate is deliberately stated per *target*, not per source count: whether one source
+/// feeds one target or several says nothing about combining file sets. A one-to-many mapping
+/// hands each child its own part of every object, and a one-to-one mapping hands the object to
+/// the only target, so neither combines two sources' copies. Only a target fed by two or more
+/// distinct sources does.
+///
+/// Returned in ascending region id order, so a message that names them is stable.
+pub fn sources_sharing_a_target(mapping: &HashMap<RegionId, Vec<RegionId>>) -> Vec<RegionId> {
+    let mut sources_per_target: HashMap<RegionId, BTreeSet<RegionId>> = HashMap::new();
+    for (source, targets) in mapping {
+        for target in targets {
+            sources_per_target
+                .entry(*target)
+                .or_default()
+                .insert(*source);
+        }
+    }
+    let mut shared: BTreeSet<RegionId> = BTreeSet::new();
+    for sources in sources_per_target
+        .values()
+        .filter(|sources| sources.len() > 1)
+    {
+        shared.extend(sources.iter().copied());
+    }
+    shared.into_iter().collect()
+}
+
+/// Whether every target region receives files from at most one source region, i.e. whether
+/// no repartition in this mapping can publish an object twice.
+///
+/// The negation of [`sources_sharing_a_target`] being empty.
+pub fn every_target_has_a_single_source(mapping: &HashMap<RegionId, Vec<RegionId>>) -> bool {
+    sources_sharing_a_target(mapping).is_empty()
+}
+
 /// Request to remap manifests from old regions to new regions.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RemapManifestsRequest {
     /// The [`RegionId`] of a staging region used to obtain table directory and storage configuration for the remap operation.
+    ///
+    /// For a [`Self::validate_only`] request this is the region the check reads, which is an
+    /// ordinary (not staging) region.
     pub region_id: RegionId,
     /// Regions to remap manifests from.
     pub input_regions: Vec<RegionId>,
@@ -1037,6 +1511,13 @@ pub struct RemapManifestsRequest {
     pub region_mapping: HashMap<RegionId, Vec<RegionId>>,
     /// New partition expressions for the new regions.
     pub new_partition_exprs: HashMap<RegionId, String>,
+    /// Only verify that the request would be accepted, without remapping anything.
+    ///
+    /// A validate-only request reads the persisted manifest of [`Self::region_id`] and reports
+    /// whether the region holds a file it did not create itself; it does not require staging, does
+    /// not write and returns no manifest paths. `false` (the [`Default`]) keeps the ordinary
+    /// remapping behaviour, so an older caller is unaffected.
+    pub validate_only: bool,
 }
 
 /// Response to remap manifests from old regions to new regions.
@@ -1060,10 +1541,7 @@ pub struct MitoCopyRegionFromRequest {
 
 #[derive(Debug, Clone)]
 pub struct MitoCopyRegionFromResponse {
-    /// Source SST IDs installed in the target by this copy. Shared references may
-    /// be installed without copying their physical objects. If no new references
-    /// need installation, returns the source IDs already present in the target.
-    /// This is not a count or inventory of physical object transfers.
+    /// Source SST IDs installed in the target by this copy.
     pub copied_file_ids: Vec<FileId>,
 }
 
@@ -1215,13 +1693,16 @@ pub trait RegionEngine: Send + Sync {
 
     /// Sets [RegionRole] for a region from a lease the metasrv grants until `deadline`, in reply
     /// to a heartbeat sent at `sent_at`. Returns false if the engine ignores a Leader lease because
-    /// the region was downgraded or (re)opened after `sent_at`.
+    /// the region was downgraded or (re)opened after `sent_at`, a catchup runs on it, or it waits
+    /// for a reload.
     ///
     /// The region must not acknowledge a write whose WAL append completes at or after the
     /// deadline of its latest Leader or StagingLeader lease. Leases of other roles do not extend
     /// that deadline.
     ///
-    /// `candidate_lease_id` is the lease's [GrantedRegion::candidate_lease_id].
+    /// `candidate_lease_id` is the lease's [GrantedRegion::candidate_lease_id]. A Follower lease
+    /// that carries one may leave a region that a catchup made writable alone until its Leader or
+    /// StagingLeader lease, see [`is_confirmed_leader`](Self::is_confirmed_leader).
     fn set_region_role_with_lease(
         &self,
         region_id: RegionId,
@@ -1244,6 +1725,36 @@ pub trait RegionEngine: Send + Sync {
         request: RemapManifestsRequest,
     ) -> Result<RemapManifestsResponse, BoxedError>;
 
+    /// Returns the entry id through which this node may release the WAL of `region_id`:
+    /// `entry_id`, or less: the bound is below every entry of this node's WAL that the latest
+    /// persisted state of the region records as still needed. Returns `None` if no persisted
+    /// state exists where `request` locates it. `request` is the request that would open, on
+    /// this engine, the region whose WAL entries carry `region_id`; `region_id` need not be the
+    /// id `request` is opened under.
+    ///
+    /// The bound does not keep the entries this node would replay if it opened the region again.
+    /// The caller uses it only after this node has stopped writing the region and the caller knows
+    /// the new writer has recorded every entry still needed from this node in persisted state,
+    /// for example because its takeover completed. The caller bounds concurrency since each
+    /// call reads the persisted state.
+    ///
+    /// The implementor reads the latest persisted state rather than any opened or cached copy,
+    /// and changes no region state. The default reports that the engine has no such bound.
+    async fn wal_release_bound(
+        &self,
+        region_id: RegionId,
+        _request: RegionOpenRequest,
+        _entry_id: entry::Id,
+    ) -> Result<Option<entry::Id>, BoxedError> {
+        Err(BoxedError::new(PlainError::new(
+            format!(
+                "engine {} has no WAL release bound for region {region_id}",
+                self.name()
+            ),
+            StatusCode::Unsupported,
+        )))
+    }
+
     /// Sets region role state gracefully.
     ///
     /// After the call returns, the engine ensures no more write operations will succeed in the region.
@@ -1257,6 +1768,30 @@ pub trait RegionEngine: Send + Sync {
     ///
     /// Returns the `None` if the region is not found.
     fn role(&self, region_id: RegionId) -> Option<RegionRole>;
+
+    /// Returns whether the region is a leader that needs no catchup: `None` if the region is not
+    /// found, `Some(false)` if it is a follower or, on a node that requires leases to confirm its
+    /// leaders, a catchup made it a leader and no Leader or StagingLeader lease sent after that
+    /// catchup, nor a direct promotion to Leader, has applied since, and `Some(true)` otherwise.
+    /// The default answers from [`role`](Self::role) alone, which suits an engine that does not tie
+    /// its commits to leases.
+    ///
+    /// An upgrade reports a region that answers `Some(true)` ready without a catchup, sends one
+    /// that answers `Some(false)` a catchup with `set_writable`, and reports one that answers
+    /// `None` missing.
+    fn is_confirmed_leader(&self, region_id: RegionId) -> Option<bool> {
+        self.role(region_id)
+            .map(|role| role != RegionRole::Follower)
+    }
+
+    /// Returns whether the region may hold rows that only a flush persists: rows written with
+    /// `skip_wal`, or any row of a region without a WAL. True may be conservative; false means
+    /// exactly that the region holds no such unflushed rows. Whether another node can recover the
+    /// region's logged rows from its WAL, and up to which entry, is a separate condition. The
+    /// default returns false, which suits an engine that keeps no such rows.
+    fn has_skip_wal_writes(&self, _region_id: RegionId) -> bool {
+        false
+    }
 
     fn as_any(&self) -> &dyn Any;
 }

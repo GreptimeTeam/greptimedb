@@ -62,6 +62,7 @@
 //! | Enter staging                | ❌ (no SST files)       | ❌ (in memory)        |
 //! | Operations during staging    | N/A                    | ❌ (in memory)        |
 //! | Async index build            | ❌ (index files only)   | ✅ Yes                |
+//! | Writable catchup ³           | ❌ (no SST files)       | ✅ Yes                |
 //!
 //! ¹ Remote compaction runs on a dedicated compactor node via `CompactionRegionOpener::open()`;
 //!   pass plugins via `OpenCompactionRegionRequest` to enable hooks there. `sst_infos` is
@@ -71,9 +72,17 @@
 //!   all staged manifest actions (including the SST file additions) into the live manifest.
 //!   The intermediate staging `RegionEdit` is staged in memory and does not
 //!   fire the hook — its file list is included in the promote notification.
+//! ³ Only under conditional manifest publication: the catchup commits a `RegionEdit` while the
+//!   region is still a Follower. A catchup that replays the WAL commits an empty edit. A handover
+//!   records this node's handoff floor. If the source bound exceeds its replay start, it also records the
+//!   region's pending tails with the source's new tail appended, and the raised committed
+//!   sequence.
 //!
 //! The following paths do **not** trigger any hook:
-//! - Follower region sync / catchup (manifest read-only; followers don't author changes)
+//! - Follower region sync, and a catchup that does not make the region writable (manifest
+//!   read-only; followers don't author changes). A catchup that makes the region writable
+//!   under conditional manifest publication commits an edit (³) and fires
+//!   `on_manifest_updated` for it.
 //! - GC / checkpoint / remap (internal bookkeeping, not logical state changes)
 //!
 //! An explicit region **drop** does fire lifecycle hooks — see
@@ -121,14 +130,18 @@
 //! tail replay task), immediately after SST files are written but **before** the manifest
 //! is committed.
 //!
-//! `on_manifest_updated` is funneled through [`ManifestContext::update_locked`],
-//! which calls the low-level [`RegionManifestManager::update_with_verification`]
+//! `on_manifest_updated` is funneled through the shared write that
+//! [`ManifestContext::update_locked`] makes after it checks the Leader lease; the
+//! write calls the low-level [`RegionManifestManager::update_with_verification`]
 //! and packages each successful write into a [`PendingManifestHook`]. The caller
 //! owns the write lock, drops it, and *then* fires the receipt — the hook must
 //! never run under the lock. [`ManifestContext::update_manifest`] is the common
 //! case: it acquires the lock, delegates to `update_locked`, and fires the
-//! receipt in one go. Multi-step sequences (staging-exit, role-state backfill)
-//! call `update_locked` directly under their own held guard.
+//! receipt in one go. The role-state backfill calls `update_locked` directly
+//! under its own held guard; a replay of pending tails makes the same write
+//! without the Leader lease check, the end of staging builds its receipt in
+//! `commit_staged_locked`, and the edit of a catchup builds its receipt in
+//! [`ManifestContext::commit_catchup_locked`].
 //!
 //! Non-logical writes (GC, staging bookkeeping) call the manager's own methods
 //! directly and intentionally do not fire the hook.
@@ -153,25 +166,25 @@
 //! [`RegionManifestManager::update_with_verification`]: crate::manifest::manager::RegionManifestManager::update_with_verification
 //! [`ManifestContext::update_locked`]: crate::region::ManifestContext::update_locked
 //! [`ManifestContext::update_manifest`]: crate::region::ManifestContext::update_manifest
+//! [`ManifestContext::commit_catchup_locked`]: crate::region::ManifestContext::commit_catchup_locked
 
-use std::collections::HashSet;
 use std::fmt::Debug;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use parquet::file::metadata::ParquetMetaData;
 use store_api::ManifestVersion;
 use store_api::metadata::RegionMetadataRef;
 use store_api::storage::RegionId;
 
-use crate::access_layer::{AccessLayer, AccessLayerRef};
+use crate::access_layer::AccessLayerRef;
 use crate::error::Result;
 use crate::manifest::action::{RegionMetaActionList, RemovedFile};
-use crate::sst::file::{FileMeta, RegionFileId};
+use crate::sst::file::FileMeta;
 use crate::sst::parquet::SstInfo;
 
 /// A deferred [`RegionHook::on_manifest_updated`] notification produced by a
-/// logical manifest write via [`ManifestContext::update_locked`](crate::region::ManifestContext::update_locked).
+/// logical manifest write via [`ManifestContext::update_locked`](crate::region::ManifestContext::update_locked),
+/// a replay of pending tails or the end of staging.
 ///
 /// Must be [`fire`](Self::fire)d **after** the manifest write lock is released
 /// (the hook may read the manifest). `#[must_use]` so a forgotten receipt warns.
@@ -272,13 +285,6 @@ pub struct SstFileInfo<'a> {
     pub file_meta: &'a FileMeta,
 }
 
-/// Externally produced SST with its verified footer. Index-builder statistics
-/// are deliberately absent: they cannot be reconstructed from FileMeta.
-pub struct VerifiedSstFileInfo<'a> {
-    pub file_meta: &'a FileMeta,
-    pub footer: &'a Arc<ParquetMetaData>,
-}
-
 /// Hook for observing region mutations in mito2.
 ///
 /// Implementations can be registered via the `Plugins` system:
@@ -311,47 +317,21 @@ pub trait RegionHook: Send + Sync + Debug {
         let _ = (region_id, region_metadata, files);
     }
 
-    /// Queries durable file protections immediately before deletion. Implementations
-    /// must include pending uploads, inputs and undecided outputs, and fail on
-    /// unavailable/uncertain state. File identities are scoped by the access layer's
-    /// storage, table directory and PathType; protection covers all index generations.
-    /// GC rechecks the manifest after this await. This is not `on_region_gc`, which
-    /// is too late to protect anything. Calls must not retain a manifest lock.
-    async fn protected_sst_files(
-        &self,
-        access: &AccessLayer,
-        files: &[RegionFileId],
-    ) -> Result<HashSet<RegionFileId>> {
-        let _ = (access, files);
-        Ok(HashSet::new())
-    }
-
-    /// Called for verified table-compaction outputs before manifest publication.
-    /// Unlike `on_sst_files_written`, this carries actual remote footers without
-    /// fabricating unavailable index-builder statistics. Retries may repeat it;
-    /// no manifest lock is held and implementations must be idempotent. Publication
-    /// may still fail after this callback; it is not a publication acknowledgement.
-    /// Use `on_manifest_updated` to observe a successful manifest commit.
-    async fn on_sst_files_verified(
-        &self,
-        region_id: RegionId,
-        region_metadata: &RegionMetadataRef,
-        files: &[VerifiedSstFileInfo<'_>],
-    ) {
-        let _ = (region_id, region_metadata, files);
-    }
-
     /// Called after the region manifest is successfully committed to the **live**
     /// (normal) manifest directory.
     ///
     /// Fires for: flush, compaction, region edit, copy region, alter, truncate,
-    /// async index build, and apply-staging promote. Does **not** fire for actions
-    /// staged in memory (enter staging, operations during staging,
+    /// async index build, apply-staging promote, and a catchup that makes the
+    /// region writable under conditional manifest publication (a `RegionEdit`
+    /// committed while the region is still a Follower, whose contents the module
+    /// docs list). Does **not**
+    /// fire for actions staged in memory (enter staging, operations during staging,
     /// the intermediate apply-staging edit) — those are suppressed because their
     /// effects are accumulated and delivered in a single promote notification.
     ///
     /// Does **not** fire for:
-    /// - Manifest reads / follower sync (no write)
+    /// - Follower sync and a catchup that does not make the region writable
+    ///   (no write)
     /// - GC / checkpoint (internal bookkeeping)
     /// - Failed manifest updates
     async fn on_manifest_updated(

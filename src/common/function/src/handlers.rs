@@ -32,6 +32,8 @@ use table::requests::{
 };
 use table::table_name::TableName;
 
+use crate::flow_admin_args::AdminArg;
+
 /// A trait for handling table mutations in `QueryEngine`.
 #[async_trait]
 pub trait TableMutationHandler: Send + Sync {
@@ -91,6 +93,23 @@ pub trait TableMutationHandler: Send + Sync {
         table_name: TableName,
         ctx: QueryContextRef,
     ) -> Result<AffectedRows>;
+
+    /// Discards the pending WAL tails that datanode `node_id` wrote from a table region.
+    async fn discard_pending_tails(
+        &self,
+        region_id: RegionId,
+        node_id: u64,
+        ctx: QueryContextRef,
+    ) -> Result<AffectedRows>;
+
+    /// Discards the pending WAL tails that datanode `node_id` wrote from all regions of a
+    /// table.
+    async fn discard_pending_tails_by_table(
+        &self,
+        table_name: TableName,
+        node_id: u64,
+        ctx: QueryContextRef,
+    ) -> Result<AffectedRows>;
 }
 
 /// A trait for handling procedure service requests in `QueryEngine`.
@@ -137,13 +156,28 @@ pub trait ProcedureServiceHandler: Send + Sync {
     ) -> Result<MetaGcResponse>;
 }
 
-/// This flow service handler is only use for flush flow for now.
 #[async_trait]
 pub trait FlowServiceHandler: Send + Sync {
     async fn flush(
         &self,
         catalog: &str,
         flow: &str,
+        ctx: QueryContextRef,
+    ) -> Result<api::v1::flow::FlowResponse>;
+
+    /// Runs the flow-admin function `function` on the flownode that owns
+    /// `catalog.flow`, with the function's own `args` (in the order the function
+    /// documents).
+    ///
+    /// The route carries no per-function request: the flownode resolves
+    /// `function` itself and answers with its result in the
+    /// `flow_admin_result` extension of the response.
+    async fn admin(
+        &self,
+        catalog: &str,
+        flow: &str,
+        function: &str,
+        args: Vec<AdminArg>,
         ctx: QueryContextRef,
     ) -> Result<api::v1::flow::FlowResponse>;
 }

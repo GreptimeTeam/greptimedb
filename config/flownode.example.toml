@@ -71,6 +71,20 @@ timeout = "0s"
 ## Set to 0 to disable limit.
 body_limit = "64MB"
 
+## HTTP server TLS options, using the same mode semantics as gRPC.
+[http.tls]
+## TLS mode. `disable` and `prefer` serve plaintext; `require`, `verify_ca`, and
+## `verify_full` serve HTTPS only. As with gRPC, ca_cert_path is unused and client certificates are not verified.
+mode = "disable"
+## Certificate file path.
+## @toml2docs:none-default
+cert_path = ""
+## Private key file path.
+## @toml2docs:none-default
+key_path = ""
+## Certificate watching is not supported for HTTP, as with gRPC.
+watch = false
+
 ## The metasrv client options.
 [meta_client]
 ## The addresses of the metasrv.
@@ -126,6 +140,8 @@ max_log_files = 720
 
 ## The maximum total size of managed log files in `dir`.
 ## Old closed log files are removed before writing when necessary. Active files may exceed it. Set to `0B` to disable.
+## Requires symbolic links in the log directory; initialization fails if they cannot be created.
+## On Windows, enable Developer Mode or leave this at `0B`.
 max_log_dir_size = "0B"
 
 ## The OTLP tracing export protocol. Can be `grpc`/`http`.
@@ -151,6 +167,9 @@ default_ratio = 1.0
 #+ tokio_console_addr = "127.0.0.1"
 
 [query]
+## Experimental opt-in for shape-based AVG/SUM join aggregation; default false.
+experimental_enable_factorized_join_agg = false
+
 ## Parallelism of the query engine for query sent by flownode.
 ## Default to 1, so it won't use too much cpu or memory
 parallelism = 1

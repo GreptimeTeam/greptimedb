@@ -35,6 +35,7 @@ members = [
     "src/common/runtime",
     "src/common/session",
     "src/common/sql",
+    "src/common/sketch",
     "src/common/stat",
     "src/common/substrait",
     "src/common/telemetry",
@@ -119,6 +120,7 @@ axum-macros = "0.5"
 backon = "1"
 base64 = "0.22"
 bigdecimal = "0.4.2"
+bincode = "=1.3.3"
 bitflags = "2.4.1"
 bytemuck = "1.12"
 bytes = { version = "1.11", features = ["serde"] }
@@ -150,6 +152,10 @@ datafusion-proto = "=55.1.0"
 datafusion-sql = "=55.1.0"
 datafusion-substrait = "=55.1.0"
 datafusion_object_store = { package = "object_store", version = "0.13.2" }
+datasketches = { git = "https://github.com/apache/datasketches-rust.git", rev = "5143a1bff920fb59e1c6e59534560c33e4d5ea91", features = [
+    "frequencies",
+    "kll",
+] }
 deadpool = "0.12"
 deadpool-postgres = "0.14"
 derive_builder = "0.20"
@@ -164,7 +170,8 @@ fs2 = "0.4"
 fst = "0.4.7"
 futures = "0.3"
 futures-util = "0.3"
-greptime-proto = { git = "https://github.com/GreptimeTeam/greptime-proto.git", rev = "c46f7ee9c82ff90f5762ae192fcf8bb2b0d6046f" }
+fxhash = "0.2"
+greptime-proto = { git = "https://github.com/GreptimeTeam/greptime-proto.git", rev = "67dcc5efc2a87756401b7ad852cc59e340e5bf9f" }
 hdfs-native = "0.14.6"
 hex = "0.4"
 hostname = "0.4.0"
@@ -173,19 +180,23 @@ humantime = "2.1"
 humantime-serde = "1.1"
 hyper = "1.1"
 hyper-util = "0.1"
+hyperloglogplus = "0.4"
 icu_properties = "2.0.1"
 indicatif = "0.17"
 intern-arc = "0.6.2"
 itertools = "0.14"
-jsonb = { git = "https://github.com/GreptimeTeam/jsonb", rev = "5a6472858d860ac034075c17253f41617bdfa956", default-features = false, features = [
+jsonb = { git = "https://github.com/GreptimeTeam/jsonb", rev = "ae1ca9a26c65902dac9b53864bf502843c312ea5", default-features = false, features = [
     "databend",
 ] }
 lazy_static = "1.4"
 local-ip-address = "0.6"
 loki-proto = { git = "https://github.com/GreptimeTeam/loki-proto.git", rev = "f69c8924c4babe516373e26a4118be82d976629c" }
+# Keep in sync with Arrow IPC's decoder; COPY bounds its output before Arrow decoding.
+lz4_flex = { version = "=0.14.0", default-features = false, features = ["frame", "std"] }
 meter-core = { git = "https://github.com/GreptimeTeam/greptime-meter.git", rev = "f743c3a5fe8c1f57363eac5866c356b7d91f9b39" }
 mockall = "0.13"
 moka = "0.12"
+mysql_async = { version = "0.37", default-features = false, features = ["default-rustls"] }
 nalgebra = "0.33"
 nix = { version = "0.30.1", default-features = false, features = ["event", "fs", "process"] }
 notify = "8.0"
@@ -196,6 +207,8 @@ num_cpus = "1.16"
 # https://github.com/GreptimeTeam/greptimedb/issues/9240
 object_store_opendal = { git = "https://github.com/GreptimeTeam/opendal.git", rev = "c03e56802b47de3ccfc8fe028e59a459b278a0d2" }
 once_cell = "1.18"
+# Same version as `opendal` in src/object-store/Cargo.toml.
+opendal-service-azure-common = "0.59.4"
 opentelemetry-proto = { version = "0.32", features = [
     "gen-tonic",
     "metrics",
@@ -215,16 +228,19 @@ parquet-variant-json = "=59.2.0"
 paste = "1.0"
 percent-encoding = "2.3"
 pin-project = "1.0"
+postcard = { version = "1.1.3", default-features = false, features = ["alloc", "use-std"] }
 pretty_assertions = "1.4.0"
 prometheus = { version = "0.14", features = ["process"] }
 promql-parser = { version = "0.10.0", features = ["ser"] }
 prost = { version = "0.14", features = ["no-recursion-limit"] }
+prost-build = "0.14"
 prost-types = "0.14"
 protoc-bin-vendored = "3.2"
-protoc-rust = "2.28"
 raft-engine = { version = "0.4.1", default-features = false }
 rand = "0.9"
 ratelimit = "0.10"
+rcgen = "0.13.2"
+ref-cast = "1"
 regex = "1.12"
 regex-automata = "0.4"
 reqwest = { version = "0.13", default-features = false, features = [
@@ -262,6 +278,7 @@ sqlx = { version = "0.9", default-features = false, features = [
     "tls-rustls-aws-lc-rs",
     "rust_decimal",
 ] }
+stacker = "0.1.25"
 stringprep = "0.1"
 strum = { version = "0.27", features = ["derive"] }
 sysinfo = "0.33"
@@ -273,7 +290,7 @@ tokio-rustls = { version = "0.26.2", default-features = false }
 tokio-stream = "0.1"
 tokio-util = { version = "0.7", features = ["io-util", "compat"] }
 toml = "0.8.8"
-url = "2.3"
+url = "2.5.9"
 # Pin below 0.14.5 to avoid the `connection_timeout_future` "async fn resumed after
 # completion" panic (greptimedb#8265 / grpc-rust#2522). Remove once tonic ships a fix.
 tonic = { version = "0.14, <0.14.5", features = ["tls-aws-lc", "gzip", "zstd"] }
@@ -283,6 +300,7 @@ tracing = "0.1"
 tracing-appender = "0.2"
 tracing-opentelemetry = "0.33.0"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
+twox-hash = { version = "2.1", default-features = false, features = ["xxhash64"] }
 typetag = "0.2"
 uddsketch-rs = "0.1.0"
 uuid = { version = "1.17", features = ["serde", "v4", "v7", "fast-rng"] }
@@ -328,6 +346,7 @@ common-query = { path = "src/common/query" }
 common-recordbatch = { path = "src/common/recordbatch" }
 common-runtime = { path = "src/common/runtime" }
 common-session = { path = "src/common/session" }
+common-sketch = { path = "src/common/sketch" }
 common-sql = { path = "src/common/sql" }
 common-stat = { path = "src/common/stat" }
 common-telemetry = { path = "src/common/telemetry" }
@@ -371,6 +390,11 @@ git = "https://github.com/GreptimeTeam/greptime-meter.git"
 rev = "f743c3a5fe8c1f57363eac5866c356b7d91f9b39"
 
 [patch.crates-io]
+# Temporary: raft-engine 0.4.2 hard-depends on protobuf 2 (RUSTSEC-2024-0437, no patched 2.x)
+# and pins prometheus 0.13. The GreptimeTeam fork (branch v0.4.2-prost-0.14, tag 0.4.2 plus one
+# commit) switches its entry/message bound to prost and bumps prometheus to 0.14. Remove once
+# tikv/raft-engine ships a release without protobuf 2.
+raft-engine = { git = "https://github.com/GreptimeTeam/raft-engine.git", rev = "a049cf52bd6597417b60f4f6d9447e3f3839a5b7" }
 substrait = { git = "https://github.com/GreptimeTeam/substrait-rs.git", rev = "91ec978b0649417ad3da8390e7a515baec723b1b" }
 datafusion = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "638a77fb504e86f85ef6053c552bbee1ed814fb9" }
 datafusion-common = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "638a77fb504e86f85ef6053c552bbee1ed814fb9" }

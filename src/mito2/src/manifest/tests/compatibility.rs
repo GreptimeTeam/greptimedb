@@ -14,16 +14,13 @@
 
 use serde_json::json;
 
-use crate::manifest::action::{
-    RegionCheckpoint, RegionManifest, RegionMetaAction, RegionMetaActionList,
-};
+use crate::manifest::action::{RegionCheckpoint, RegionMetaAction, RegionMetaActionList};
 use crate::sst::file::FileMeta;
 
 const EDIT: &str =
-    include_str!("../../../../../tests/compatibility/manifest/table_compaction/legacy-edit.json");
-const MANIFEST: &str = include_str!(
-    "../../../../../tests/compatibility/manifest/table_compaction/legacy-manifest.json"
-);
+    include_str!("../../../../../tests/compatibility/manifest/region_edit/legacy-edit.json");
+const MANIFEST: &str =
+    include_str!("../../../../../tests/compatibility/manifest/region_edit/legacy-manifest.json");
 
 #[test]
 fn test_file_only_manifest_compatibility() {
@@ -48,8 +45,6 @@ fn test_file_only_manifest_compatibility() {
             .collect::<Vec<_>>()
     );
     assert_eq!(Some(8), edit.committed_sequence);
-    let encoded = String::from_utf8(actions.encode().unwrap()).unwrap();
-    assert!(!encoded.contains("table_compaction") && !encoded.contains("extensions"));
     let mut manifest: serde_json::Value = serde_json::from_str(MANIFEST).unwrap();
     manifest["future_core_option"] = json!(true);
     let checkpoint = json!({"last_version":12,"compacted_actions":1,"checkpoint":manifest});
@@ -58,51 +53,81 @@ fn test_file_only_manifest_compatibility() {
     assert_eq!(12, manifest.manifest_version);
     assert_eq!(5, manifest.flushed_entry_id);
     assert_eq!(8, manifest.flushed_sequence);
-    let encoded = String::from_utf8(decoded.encode().unwrap()).unwrap();
-    assert!(!encoded.contains("table_compaction") && !encoded.contains("extensions"));
-    for level in [0, 1, 2, 3, 255] {
+    for (level, supported) in [(0, true), (1, true), (2, false), (3, false), (255, false)] {
         let mut file = serde_json::to_value(&edit.files_to_add[0]).unwrap();
         file["level"] = level.into();
         assert_eq!(
-            crate::sst::file::is_supported_level(level),
+            supported,
             serde_json::from_value::<FileMeta>(file).is_ok(),
             "level {level}"
         );
     }
 }
 
-#[rstest::rstest]
-#[case("table_compaction")]
-#[case("extensions")]
 #[test]
-fn test_staging_manifest_prototype_state_is_rejected(#[case] field: &str) {
-    // Staging blobs are parsed as standalone manifests, so they need the same gate
-    // as checkpoints and deltas instead of silently dropping recovery evidence.
-    assert!(RegionManifest::decode(MANIFEST.as_bytes()).is_ok());
-    let mut manifest: serde_json::Value = serde_json::from_str(MANIFEST).unwrap();
-    manifest[field] = json!({"legacy_state": true});
-    assert!(matches!(
-        RegionManifest::decode(&serde_json::to_vec(&manifest).unwrap()),
-        Err(crate::error::Error::UnsupportedOperation { .. })
-    ));
+fn test_decoded_row_group_size_is_optional_in_manifests() {
+    let actions = RegionMetaActionList::decode(EDIT.as_bytes()).unwrap();
+    let RegionMetaAction::Edit(edit) = &actions.actions[0] else {
+        panic!("expected edit")
+    };
+    // Files written before the field read as unknown, and stay byte-identical when re-encoded.
+    let legacy = &edit.files_to_add[0];
+    assert_eq!(0, legacy.max_row_group_decoded_size);
+    let encoded = serde_json::to_value(legacy).unwrap();
+    assert!(encoded.get("max_row_group_decoded_size").is_none());
+
+    let file = FileMeta {
+        max_row_group_decoded_size: 128 << 20,
+        ..legacy.clone()
+    };
+    let encoded = serde_json::to_value(&file).unwrap();
+    assert_eq!(json!(128 << 20), encoded["max_row_group_decoded_size"]);
+    assert_eq!(file, serde_json::from_value::<FileMeta>(encoded).unwrap());
 }
 
-#[rstest::rstest]
-#[case("table_compaction")]
-#[case("extensions")]
 #[test]
-fn test_prototype_task_state_is_not_silently_discarded(#[case] field: &str) {
-    let mut actions: serde_json::Value = serde_json::from_str(EDIT).unwrap();
-    actions["actions"][0]["Edit"][field] = json!({"legacy_state":true});
-    assert!(matches!(
-        RegionMetaActionList::decode(&serde_json::to_vec(&actions).unwrap()),
-        Err(crate::error::Error::UnsupportedOperation { .. })
-    ));
-    let mut manifest: serde_json::Value = serde_json::from_str(MANIFEST).unwrap();
-    manifest[field] = json!({"legacy_state":true});
-    let checkpoint = json!({"last_version":12,"compacted_actions":1,"checkpoint":manifest});
-    assert!(matches!(
-        RegionCheckpoint::decode(&serde_json::to_vec(&checkpoint).unwrap()),
-        Err(crate::error::Error::UnsupportedOperation { .. })
-    ));
+fn test_file_meta_dedup_marker_trust_is_optional() {
+    let actions = RegionMetaActionList::decode(EDIT.as_bytes()).unwrap();
+    let RegionMetaAction::Edit(edit) = &actions.actions[0] else {
+        panic!("expected edit");
+    };
+    let legacy = &edit.files_to_add[0];
+    assert!(!legacy.dedup_marker_trusted);
+    assert!(
+        serde_json::to_value(legacy)
+            .unwrap()
+            .get("dedup_marker_trusted")
+            .is_none()
+    );
+
+    let trusted = FileMeta {
+        dedup_marker_trusted: true,
+        ..legacy.clone()
+    };
+    assert_ne!(legacy, &trusted);
+    let encoded = serde_json::to_value(&trusted).unwrap();
+    assert_eq!(json!(true), encoded["dedup_marker_trusted"]);
+    assert_eq!(
+        trusted,
+        serde_json::from_value::<FileMeta>(encoded).unwrap()
+    );
+}
+
+#[test]
+fn test_file_meta_row_sequence_provenance_is_optional() {
+    let actions = RegionMetaActionList::decode(EDIT.as_bytes()).unwrap();
+    let RegionMetaAction::Edit(edit) = &actions.actions[0] else {
+        panic!("expected edit");
+    };
+    // A manifest that predates the statement still decodes, and re-encoding
+    // does not invent the field.
+    let legacy = &edit.files_to_add[0];
+    assert!(legacy.row_sequence_provenance.is_none());
+    assert!(!legacy.has_original_row_sequences());
+    assert!(
+        serde_json::to_value(legacy)
+            .unwrap()
+            .get("row_sequence_provenance")
+            .is_none()
+    );
 }

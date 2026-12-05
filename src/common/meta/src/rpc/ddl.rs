@@ -16,6 +16,7 @@
 pub mod trigger;
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::result;
 use std::time::Duration;
 
@@ -759,11 +760,27 @@ impl From<DropTableTask> for PbDropTableTask {
     }
 }
 
-#[derive(Debug, PartialEq, Clone)]
+#[derive(PartialEq, Clone)]
 pub struct CreateTableTask {
     pub create_table: CreateTableExpr,
     pub partitions: Vec<Partition>,
     pub table_info: TableInfo,
+}
+
+impl fmt::Debug for CreateTableTask {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut create_table = self.create_table.clone();
+        for (key, value) in create_table.table_options.iter_mut() {
+            if let Some(redacted) = table::requests::redact_option_value(key, value.as_str()) {
+                *value = redacted;
+            }
+        }
+        f.debug_struct("CreateTableTask")
+            .field("create_table", &create_table)
+            .field("partitions", &self.partitions)
+            .field("table_info", &self.table_info)
+            .finish()
+    }
 }
 
 impl TryFrom<PbCreateTableTask> for CreateTableTask {
@@ -1315,6 +1332,14 @@ pub struct CreateFlowTask {
     /// defaults are resolved.
     #[serde(default)]
     pub eval_schedule: Option<crate::key::flow::flow_info::FlowScheduleConfig>,
+    /// Whether the flow creator was authorized to auto-create the sink table
+    /// (and incremental flow state table/result view) when missing.
+    #[serde(default = "default_allow_sink_create")]
+    pub allow_sink_create: bool,
+}
+
+fn default_allow_sink_create() -> bool {
+    true
 }
 
 impl TryFrom<PbCreateFlowTask> for CreateFlowTask {
@@ -1353,6 +1378,19 @@ impl TryFrom<PbCreateFlowTask> for CreateFlowTask {
                 None => None,
             };
 
+        let allow_sink_create =
+            match flow_options.remove(crate::ddl::create_flow::INTERNAL_ALLOW_SINK_CREATE_KEY) {
+                Some(value) => value.parse::<bool>().map_err(|_| {
+                    error::UnexpectedSnafu {
+                        err_msg: format!(
+                            "Invalid internal allow sink create payload '{value}': expected boolean"
+                        ),
+                    }
+                    .build()
+                })?,
+                None => true,
+            };
+
         Ok(CreateFlowTask {
             catalog_name,
             flow_name,
@@ -1371,6 +1409,7 @@ impl TryFrom<PbCreateFlowTask> for CreateFlowTask {
             sql,
             flow_options,
             eval_schedule: None,
+            allow_sink_create,
         })
     }
 }
@@ -1390,6 +1429,7 @@ impl From<CreateFlowTask> for PbCreateFlowTask {
             comment,
             sql,
             mut flow_options,
+            allow_sink_create,
             ..
         }: CreateFlowTask,
     ) -> Self {
@@ -1399,6 +1439,12 @@ impl From<CreateFlowTask> for PbCreateFlowTask {
             flow_options.insert(
                 crate::ddl::create_flow::INTERNAL_EVAL_OFFSET_KEY.to_string(),
                 offset_secs.to_string(),
+            );
+        }
+        if !allow_sink_create {
+            flow_options.insert(
+                crate::ddl::create_flow::INTERNAL_ALLOW_SINK_CREATE_KEY.to_string(),
+                "false".to_string(),
             );
         }
         PbCreateFlowTask {
@@ -1996,6 +2042,40 @@ mod tests {
 
         let de = serde_json::from_slice(&output).unwrap();
         assert_eq!(task, de);
+    }
+
+    #[test]
+    fn test_create_table_task_debug_redacts_connection() {
+        let schema = SchemaBuilder::default().build().unwrap();
+        let table_info = test_table_info(1025, "foo", "bar", "baz", Arc::new(schema));
+        let mut create_table = CreateTableExpr::default();
+        create_table.table_options.insert(
+            table::requests::RELATIONAL_META_KEY.to_string(),
+            "{\"connection\":\"mysql://user:secret@127.0.0.1:3306/db\",\"remote_table\":\"sample\"}"
+                .to_string(),
+        );
+        let task = CreateTableTask::new(create_table, Vec::new(), table_info);
+        let debug = format!("{task:?}");
+        assert!(!debug.contains("secret"));
+        assert!(debug.contains("mysql://user:******@127.0.0.1:3306/db"));
+    }
+
+    #[test]
+    fn test_create_table_task_debug_redacts_credential() {
+        let schema = SchemaBuilder::default().build().unwrap();
+        let table_info = test_table_info(1026, "foo", "bar", "baz", Arc::new(schema));
+        let mut create_table = CreateTableExpr::default();
+        create_table
+            .table_options
+            .insert("secret_access_key".to_string(), "my-secret".to_string());
+        create_table
+            .table_options
+            .insert("session_token".to_string(), "my-token".to_string());
+        let task = CreateTableTask::new(create_table, Vec::new(), table_info);
+        let debug = format!("{task:?}");
+        assert!(!debug.contains("my-secret"));
+        assert!(!debug.contains("my-token"));
+        assert!(debug.contains("******"));
     }
 
     #[test]

@@ -41,6 +41,10 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
   cancel-in-progress: true
 
+# Least-privilege default for every job; jobs that need more grant it explicitly.
+permissions:
+  contents: read
+
 jobs:
   github-script-tests:
     if: ${{ github.repository == 'GreptimeTeam/greptimedb' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false || github.run_attempt > 1) }}
@@ -243,7 +247,7 @@ jobs:
             mysql: false
           - name: "Metasrv on MySQL"
             id: "metasrv-mysql"
-            opts: "--setup-mysql mysql://greptimedb:admin@127.0.0.1:3306/mysql"
+            opts: "--setup-mysql mysql://greptimedb:admin@127.0.0.1:3306/greptime_test"
             postgres: false
             mysql: true
     timeout-minutes: 60

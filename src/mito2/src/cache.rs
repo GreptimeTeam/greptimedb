@@ -15,6 +15,7 @@
 //! Cache for the engine.
 
 pub(crate) mod cache_size;
+pub(crate) mod columnar;
 
 pub(crate) mod file_cache;
 pub(crate) mod index;
@@ -25,7 +26,8 @@ pub(crate) mod range_cache;
 pub(crate) mod test_util;
 pub(crate) mod write_cache;
 
-use std::sync::{Arc, Weak};
+use std::num::NonZeroUsize;
+use std::sync::{Arc, OnceLock, Weak};
 use std::{io, mem};
 
 use bytes::Bytes;
@@ -57,6 +59,7 @@ use store_api::storage::{ColumnId, ConcreteDataType, FileId, RegionId, TimeSerie
 pub use write_cache::{WriteCacheUploadStoreWrapper, WriteCacheUploadStoreWrapperRef};
 
 use crate::cache::cache_size::parquet_meta_size;
+use crate::cache::columnar::{COLUMNAR_META, DecodedValue, MetadataIdentity};
 use crate::cache::file_cache::{FileType, IndexKey};
 use crate::cache::index::inverted_index::{InvertedIndexCache, InvertedIndexCacheRef};
 use crate::cache::parquet_page::ParquetPageCache;
@@ -608,9 +611,17 @@ impl From<&RowSelector> for PrefilterRowSelector {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct NarthexPrefilterBlock {
+    part_id: u32,
+    offset: u64,
+    predicates: Arc<[datafusion::logical_expr::Expr]>,
+}
+
 /// Key for a cached prefilter result.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct PrefilterKey {
+    narthex_block: Option<NarthexPrefilterBlock>,
     file_id: FileId,
     row_group_idx: u32,
     row_selection: Option<Arc<Vec<PrefilterRowSelector>>>,
@@ -652,6 +663,7 @@ impl PrefilterKey {
         let expr_bytes = filter_exprs.iter().map(|s| s.capacity()).sum::<usize>();
 
         Self {
+            narthex_block: None,
             file_id,
             row_group_idx,
             row_selection,
@@ -665,7 +677,27 @@ impl PrefilterKey {
     }
 
     fn mem_usage(&self) -> usize {
-        self.mem_usage
+        use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+        use datafusion_expr::Expr;
+
+        let mut bytes = self.mem_usage;
+        if let Some(block) = &self.narthex_block {
+            for predicate in block.predicates.iter() {
+                predicate
+                    .apply(|node| {
+                        bytes += size_of::<Expr>()
+                            + match node {
+                                Expr::Literal(value, _) => value.size() - mem::size_of_val(value),
+                                Expr::Column(column) => column.name.capacity(),
+                                Expr::Cast(cast) => cast.field.size(),
+                                _ => 0,
+                            };
+                        Ok(TreeNodeRecursion::Continue)
+                    })
+                    .expect("size calculation is infallible");
+            }
+        }
+        bytes
     }
 }
 
@@ -688,7 +720,9 @@ fn new_prefilter_result_cache(capacity: u64) -> PrefilterResultCache {
 }
 
 fn prefilter_result_cache_weight(k: &PrefilterKey, v: &Arc<BooleanBuffer>) -> u32 {
-    (k.mem_usage() + mem::size_of::<BooleanBuffer>() + v.values().len()) as u32
+    (k.mem_usage() + mem::size_of::<BooleanBuffer>() + v.values().len())
+        .try_into()
+        .unwrap_or(u32::MAX)
 }
 
 /// Cache strategies that may only enable a subset of caches.
@@ -772,11 +806,12 @@ impl CacheStrategy {
                     resolution,
                 })?;
                 let value = SstMetaLoadResult::new(metadata, cache_miss, resolution);
-                Ok::<_, SstMetaLoadError>(value)
+                Ok::<_, SstMetaLoadError>(MetaValue::Parquet(value))
             })
             .await;
         match result {
-            Ok(value) => (
+            Ok(MetaValue::Narthex(_)) => unreachable!(),
+            Ok(MetaValue::Parquet(value)) => (
                 Ok((value.metadata.clone(), value.cache_miss)),
                 value.resolution,
             ),
@@ -1113,7 +1148,11 @@ pub struct CacheManager {
     /// Skips output metadata prewarming for caches used only by the current compaction.
     disable_sst_meta_cache_on_write: bool,
     /// Cache for decoded SST metadata, used only as an acceleration tier.
-    sst_decoded_meta_cache: Option<SstDecodedMetaCache>,
+    sst_decoded_meta_cache: Option<Arc<SstDecodedMetaCache>>,
+    /// Drives decoded metadata and page misses independently of query readers.
+    narthex_load_pool: OnceLock<common_cache::LoadPool>,
+    /// Physical loads elected for decoded Narthex metadata.
+    columnar_load_metrics: Option<Arc<common_cache::metrics::CacheMetrics>>,
     /// Cache for vectors.
     vector_cache: Option<VectorCache>,
     /// Cache for SST byte ranges.
@@ -1141,7 +1180,32 @@ pub struct CacheManager {
 
 pub type CacheManagerRef = Arc<CacheManager>;
 
+/// Internal override, read once when the engine starts its Narthex load pool.
+const NARTHEX_LOAD_WORKERS_ENV: &str = "GREPTIME_NARTHEX_CACHE_LOAD_WORKERS";
+
+fn narthex_load_workers(value: Option<&str>) -> NonZeroUsize {
+    if let Some(value) = value {
+        if let Ok(workers) = value.parse::<NonZeroUsize>()
+            && workers.get() <= tokio::sync::Semaphore::MAX_PERMITS
+        {
+            return workers;
+        }
+        warn!("Invalid {NARTHEX_LOAD_WORKERS_ENV}={value:?}; using the scan I/O default");
+    }
+    NonZeroUsize::new(crate::config::DEFAULT_MAX_CONCURRENT_SCAN_FILES).unwrap_or(NonZeroUsize::MIN)
+}
+
 impl CacheManager {
+    fn narthex_load_pool(&self) -> &common_cache::LoadPool {
+        self.narthex_load_pool.get_or_init(|| {
+            let value = std::env::var(NARTHEX_LOAD_WORKERS_ENV).ok();
+            common_cache::LoadPool::new(
+                narthex_load_workers(value.as_deref()),
+                common_runtime::spawn_global,
+            )
+        })
+    }
+
     /// Returns a builder to build the cache.
     pub fn builder() -> CacheManagerBuilder {
         CacheManagerBuilder::default()
@@ -1285,7 +1349,7 @@ impl CacheManager {
         if let Some(cache) = &self.sst_decoded_meta_cache {
             let key = SstDecodedMetaKey::new(file_id, metadata.page_index_policy);
             let value = SstMetaLoadResult::new(metadata, false, SstMetaResolution::default());
-            cache.insert(key, value).await;
+            cache.insert(key, MetaValue::Parquet(value)).await;
         }
     }
 
@@ -1318,7 +1382,8 @@ impl CacheManager {
         ] {
             // The key describes the loading request, while compact metadata may
             // already contain stronger page-index guarantees.
-            if let Some(value) = cache.get(&SstDecodedMetaKey::new(file_id, policy)).await
+            if let Some(MetaValue::Parquet(value)) =
+                cache.get(&SstDecodedMetaKey::new(file_id, policy)).await
                 && value.metadata.satisfies_page_index_policy(requested)
             {
                 return Some(value.metadata.clone());
@@ -1713,7 +1778,10 @@ impl CacheManagerBuilder {
             common_cache::Cache::new(
                 "sst_decoded_metadata",
                 decoded_meta_capacity,
-                decoded_meta_cache_weight,
+                |key, value| match value {
+                    MetaValue::Parquet(v) => decoded_meta_cache_weight(key, v),
+                    MetaValue::Narthex(v) => v.weight,
+                },
                 |_k, _v, cause| {
                     CACHE_EVICTION
                         .with_label_values(&[SST_META_DECODED_TYPE, cause.as_str()])
@@ -1723,6 +1791,8 @@ impl CacheManagerBuilder {
             .with_size_metric(CACHE_BYTES.bind(&[SST_META_DECODED_TYPE]))
             .with_metrics(crate::metrics::cache_loading_metrics(SST_META_DECODED_TYPE))
         });
+        let columnar_load_metrics = (decoded_meta_capacity > 0)
+            .then(|| crate::metrics::cache_loading_metrics(COLUMNAR_META));
         let vector_cache = (self.vector_cache_size != 0).then(|| {
             Cache::builder()
                 .max_capacity(self.vector_cache_size)
@@ -1779,7 +1849,9 @@ impl CacheManagerBuilder {
             sst_meta_cache,
             _sst_meta_size_registration: sst_meta_size_registration,
             disable_sst_meta_cache_on_write: self.disable_sst_meta_cache_on_write,
-            sst_decoded_meta_cache,
+            sst_decoded_meta_cache: sst_decoded_meta_cache.map(Arc::new),
+            narthex_load_pool: OnceLock::new(),
+            columnar_load_metrics,
             vector_cache,
             page_cache,
             write_cache: self.write_cache,
@@ -1832,7 +1904,7 @@ fn update_hit_miss<T>(value: Option<T>, cache_type: &str) -> Option<T> {
 
 /// Cache key (region id, file id) for SST meta.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct SstMetaKey(RegionId, FileId);
+pub(crate) struct SstMetaKey(RegionId, FileId);
 
 impl SstMetaKey {
     /// Returns memory used by the key (estimated).
@@ -1981,14 +2053,17 @@ impl SstMetaLoadResult {
 
 /// Separates loads that require different page-index guarantees.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct SstDecodedMetaKey {
-    file: SstMetaKey,
-    policy: mem::Discriminant<PageIndexPolicy>,
+enum SstDecodedMetaKey {
+    Parquet {
+        file: SstMetaKey,
+        policy: mem::Discriminant<PageIndexPolicy>,
+    },
+    Narthex(MetadataIdentity),
 }
 
 impl SstDecodedMetaKey {
     fn new(file: RegionFileId, policy: PageIndexPolicy) -> Self {
-        Self {
+        Self::Parquet {
             file: SstMetaKey(file.region_id(), file.file_id()),
             policy: mem::discriminant(&policy),
         }
@@ -1998,7 +2073,14 @@ impl SstDecodedMetaKey {
 /// Maps (region id, file id) to compact SST metadata.
 type SstMetaCache = Cache<SstMetaKey, Arc<CompactSstMeta>>;
 /// Maps (region id, file id) to decoded SST metadata retained as an acceleration tier.
-type SstDecodedMetaCache = common_cache::Cache<SstDecodedMetaKey, Arc<SstMetaLoadResult>>;
+type SstDecodedMetaCache = common_cache::Cache<SstDecodedMetaKey, MetaValue>;
+
+#[derive(Clone)]
+enum MetaValue {
+    Parquet(Arc<SstMetaLoadResult>),
+    Narthex(DecodedValue),
+}
+
 /// Maps [Value] to a vector that holds this value repeatedly.
 ///
 /// e.g. `"hello" => ["hello", "hello", "hello"]`
@@ -2030,6 +2112,16 @@ mod tests {
     use crate::read::range_cache::{RangeScanCacheKey, ScanRequestFingerprintBuilder};
     use crate::read::read_columns::ReadColumns;
     use crate::sst::parquet::row_selection::RowGroupSelection;
+
+    #[test]
+    fn test_narthex_load_workers() {
+        let default = crate::config::DEFAULT_MAX_CONCURRENT_SCAN_FILES;
+        assert_eq!(narthex_load_workers(None).get(), default);
+        assert_eq!(narthex_load_workers(Some("3")).get(), 3);
+        for invalid in ["0", "-1", "many", &usize::MAX.to_string()] {
+            assert_eq!(narthex_load_workers(Some(invalid)).get(), default);
+        }
+    }
 
     #[test]
     fn test_find_shared_page_source() {
@@ -2504,7 +2596,6 @@ mod tests {
     #[test]
     fn test_sst_meta_cache_splits_capacity() {
         let cache = CacheManager::builder().sst_meta_cache_size(101).build();
-
         assert_eq!(
             Some(51),
             cache
@@ -2518,6 +2609,7 @@ mod tests {
             50,
             cache.sst_decoded_meta_cache.as_ref().unwrap().capacity()
         );
+        assert!(cache.columnar_load_metrics.is_some());
     }
 
     #[tokio::test]
@@ -3210,7 +3302,7 @@ mod tests {
                 .index_metadata_size(index_metadata_size as u64)
                 .index_content_size(128)
                 .index_content_page_size(64)
-                .index_result_cache_size(128)
+                .index_result_cache_size(1024)
                 .puffin_metadata_size(puffin_metadata_size as u64)
                 .build(),
         );
@@ -3233,7 +3325,9 @@ mod tests {
             .await;
         let predicate = PredicateKey::new_bloom(Arc::new(BTreeMap::new()));
         let selection = Arc::new(RowGroupSelection::default());
-        result_cache.put(predicate.clone(), index_id.file_id(), selection);
+        result_cache
+            .put(predicate.clone(), index_id.file_id(), selection)
+            .await;
         let metadata = Arc::new(FileMetadata {
             blobs: Vec::new(),
             properties: HashMap::new(),
@@ -3249,7 +3343,12 @@ mod tests {
                 .await
                 .is_some()
         );
-        assert!(result_cache.get(&predicate, index_id.file_id()).is_some());
+        assert!(
+            result_cache
+                .get(&predicate, index_id.file_id())
+                .await
+                .is_some()
+        );
         assert!(
             puffin_metadata_cache
                 .get_metadata(&metadata_key)
@@ -3292,7 +3391,12 @@ mod tests {
                 .await
                 .is_none()
         );
-        assert!(result_cache.get(&predicate, index_id.file_id()).is_none());
+        assert!(
+            result_cache
+                .get(&predicate, index_id.file_id())
+                .await
+                .is_none()
+        );
         assert!(
             puffin_metadata_cache
                 .get_metadata(&metadata_key)
@@ -3307,11 +3411,13 @@ mod tests {
         inverted_cache
             .put_metadata(file_key.clone(), Arc::new(InvertedIndexMetas::default()))
             .await;
-        result_cache.put(
-            predicate.clone(),
-            index_id.file_id(),
-            Arc::new(RowGroupSelection::default()),
-        );
+        result_cache
+            .put(
+                predicate.clone(),
+                index_id.file_id(),
+                Arc::new(RowGroupSelection::default()),
+            )
+            .await;
         puffin_metadata_cache
             .put_metadata(
                 metadata_key.clone(),
@@ -3332,7 +3438,12 @@ mod tests {
                 .await
                 .is_none()
         );
-        assert!(result_cache.get(&predicate, index_id.file_id()).is_none());
+        assert!(
+            result_cache
+                .get(&predicate, index_id.file_id())
+                .await
+                .is_none()
+        );
         assert!(
             puffin_metadata_cache
                 .get_metadata(&metadata_key)

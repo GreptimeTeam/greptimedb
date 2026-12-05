@@ -611,7 +611,8 @@ impl CompactionScheduler {
             .fail();
         };
         units.retain(|unit| {
-            let estimated_bytes = unit.estimated_memory_bytes();
+            let estimated_bytes =
+compaction_region.estimated_memory_bytes(unit);
             let Some(limit_bytes) = self.exceeds_compaction_memory_limit(estimated_bytes) else { return true };
             COMPACTION_MEMORY_REJECTED
                 .with_label_values(&["oversized"])
@@ -629,7 +630,7 @@ impl CompactionScheduler {
             compaction_region,
             units,
             files,
-        )))
+        )?))
     }
 
     fn exceeds_compaction_memory_limit(&self, estimated_bytes: u64) -> Option<u64> {

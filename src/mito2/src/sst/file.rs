@@ -14,7 +14,7 @@
 
 //! Structures to describe metadata of files.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fmt::{Debug, Formatter};
 use std::hash::{Hash, Hasher};
@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use store_api::metadata::ColumnMetadata;
 use store_api::region_request::PathType;
-use store_api::storage::{ColumnId, FileId, IndexVersion, RegionId};
+use store_api::storage::{ColumnId, FileId, IndexVersion, RegionId, SequenceNumber};
 
 use crate::access_layer::AccessLayerRef;
 use crate::cache::CacheManagerRef;
@@ -119,26 +119,11 @@ where
 
 /// Type to store SST level.
 pub type Level = u8;
-/// Shared inputs owned by table compaction, not a deeper region-compaction level.
-/// This sentinel is persisted; L0=0 and L1=1 retain their original meanings, and
-/// taking the maximum value keeps every future ordinary level below it.
-pub const LEVEL_SHARED: Level = Level::MAX;
-/// Storage slot that holds shared references inside the fixed level array.
-pub(crate) const SHARED_LEVEL_SLOT: usize = 2;
-/// Number of level storage slots: L0, L1 and the shared slot.
-pub(crate) const LEVEL_SLOT_COUNT: usize = SHARED_LEVEL_SLOT + 1;
-
-/// Maps a persisted level to its storage slot, if the level is representable.
-pub(crate) const fn level_slot(level: Level) -> Option<usize> {
-    match level {
-        0 | 1 => Some(level as usize),
-        LEVEL_SHARED => Some(SHARED_LEVEL_SLOT),
-        _ => None,
-    }
-}
+/// Maximum level of SSTs.
+pub const MAX_LEVEL: Level = 2;
 
 pub(crate) const fn is_supported_level(level: Level) -> bool {
-    level <= 1 || (cfg!(feature = "enterprise") && level == LEVEL_SHARED)
+    level < MAX_LEVEL
 }
 
 fn deserialize_level<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Level, D::Error> {
@@ -157,7 +142,7 @@ pub type IndexTypes = SmallVec<[IndexType; 6]>;
 /// Cross-region file id.
 ///
 /// It contains a region id and a file id. The string representation is `{region_id}/{file_id}`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RegionFileId {
     /// The region that creates the file.
     region_id: RegionId,
@@ -242,6 +227,131 @@ pub type FileMetaRef = MetadataRef<FileMeta>;
 /// Shared immutable partition expression.
 pub type PartitionExprRef = MetadataRef<PartitionExpr>;
 
+/// Physical encoding of an immutable SST. Legacy manifests contain Parquet files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FileFormat {
+    #[default]
+    Parquet,
+    NarthexSamples(Box<NarthexSamplesMeta>),
+    NarthexSeriesIndex(Box<NarthexSeriesIndexMeta>),
+}
+
+impl FileFormat {
+    fn is_parquet(&self) -> bool {
+        matches!(self, Self::Parquet)
+    }
+}
+
+/// Region-manifest metadata for one immutable Narthex part.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NarthexPartMeta {
+    /// Encoded size of the part in bytes.
+    pub file_size: u64,
+}
+
+/// Sizes used to open a samples part and read its inline metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NarthexSamplePartMeta {
+    /// Total encoded size of the part.
+    pub file_size: u64,
+    /// Encoded size of the metadata range at the end of the part.
+    pub tail_size: u64,
+}
+
+/// Narthex samples objects owned by one immutable file ID.
+/// Common bounds, statistics and sequence semantics remain in [`FileMeta`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NarthexSamplesMeta {
+    /// Parts in part-ID order, starting at zero.
+    pub parts: SmallVec<[NarthexSamplePartMeta; 1]>,
+}
+
+/// Sequence summary of a half-open time window in Unix seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowSequence {
+    pub start: i64,
+    pub end: i64,
+    pub max_sequence: u64,
+}
+
+impl WindowSequence {
+    /// Every fixed window touched by the inclusive SST bounds, including pre-epoch timestamps.
+    pub(crate) fn starts(range: FileTimeRange, width: i64) -> impl Iterator<Item = i64> {
+        let first = range.0.split().0.div_euclid(width);
+        let last = range.1.split().0.div_euclid(width);
+        (first..=last).filter_map(move |n| {
+            n.checked_mul(width)
+                .filter(|s| s.checked_add(width).is_some())
+        })
+    }
+
+    pub(crate) fn intersects(&self, range: FileTimeRange) -> bool {
+        self.start <= range.1.split().0 && range.0.split().0 < self.end
+    }
+}
+
+/// Checks the collective watermark across every window spanned by a sample SST.
+pub(crate) fn series_windows_cover(
+    windows: &BTreeMap<i64, WindowSequence>,
+    file: &FileMeta,
+) -> bool {
+    let Some(seq) = file.sequence else {
+        return false;
+    };
+    let (first, last) = file.time_range;
+    let mut cursor = first.split().0;
+    let Some((&start, _)) = windows.range(..=cursor).next_back() else {
+        return false;
+    };
+    for (_, w) in windows.range(start..) {
+        if w.start > cursor || w.end <= cursor || w.max_sequence < seq.get() {
+            return false;
+        }
+        if last.split().0 < w.end {
+            return true;
+        }
+        cursor = w.end;
+    }
+    false
+}
+
+/// Immutable narthex series index. Coverage identifies samples; it does not own them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NarthexSeriesIndexMeta {
+    /// Encoded size of manifest.json.
+    pub manifest_size: u64,
+    /// Parts in part-ID order, starting at zero.
+    pub parts: SmallVec<[NarthexPartMeta; 1]>,
+    /// Fixed time window and sequence watermark covered by this index.
+    pub window: WindowSequence,
+}
+
+/// Provenance of the physical `__sequence` column of an immutable SST.
+///
+/// A statement about the encoded bytes, not a read guarantee. Absence means
+/// unproved, never "not original": a missing value states nothing.
+/// `FileMeta::has_original_row_sequences` is the predicate for [`Self::Original`],
+/// and [`FileMeta::preserve_row_sequence`] is the unrelated target-effective marker.
+///
+/// The statement is metadata of the file that carries it: admission keeps it for an object
+/// the region already shows, and an external caller states nothing about an unseen object,
+/// so relabelled bytes never carry one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RowSequenceProvenance {
+    /// Every encoded row keeps the sequence number that its region's allocator
+    /// assigned to it, so the file's numbers form one allocator domain.
+    Original,
+    /// Numbers above `cut` are the allocator's own; `cut` and below may be substituted:
+    /// a compaction may rewrite the column with one stamped number instead of the rows' own.
+    /// `cut == 0` is the widest bound.
+    SubstitutedUpTo {
+        /// Highest physical number a writer may have substituted.
+        cut: SequenceNumber,
+    },
+}
+
 /// Metadata of a SST file.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -260,6 +370,11 @@ pub struct FileMeta {
     pub file_size: u64,
     /// Maximum uncompressed row group size of the file. 0 means unknown.
     pub max_row_group_uncompressed_size: u64,
+    /// Maximum row group size of the file with string and binary values counted at their decoded
+    /// size, which dictionary encoding hides from `max_row_group_uncompressed_size`. 0 means
+    /// unknown (files written before this field), which is omitted from manifests.
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub max_row_group_decoded_size: u64,
     /// Available indexes of the file.
     pub available_indexes: IndexTypes,
     /// Created indexes of the file for each column.
@@ -338,10 +453,29 @@ pub struct FileMeta {
     /// restore this capability for untrusted inputs.
     #[serde(default, skip_serializing_if = "is_false")]
     pub preserve_row_sequence: bool,
+    /// Whether `greptimedb.deduped` in this file's Parquet footer was emitted
+    /// by an engine writer that folded row versions. Defaults to `false` so
+    /// legacy manifests and checkpoints rewritten across a downgrade fail closed.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dedup_marker_trusted: bool,
+    /// Provenance of the physical `__sequence` column, present only when a producer
+    /// proved it and omitted otherwise.
+    ///
+    /// Independent of [`Self::preserve_row_sequence`], which is a target-effective
+    /// read guarantee rather than a statement about the encoded bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_sequence_provenance: Option<RowSequenceProvenance>,
+    /// Physical encoding, omitted for legacy Parquet files.
+    #[serde(default, skip_serializing_if = "FileFormat::is_parquet")]
+    pub format: FileFormat,
 }
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }
 
 /// Formats a debug field with a custom closure, as a stable replacement for
@@ -366,6 +500,7 @@ impl Debug for FileMeta {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         let mut debug_struct = f.debug_struct("FileMeta");
         debug_struct
+            .field("format", &self.format)
             .field("region_id", &self.region_id)
             .field("file_id", &DebugFmt(|f| write!(f, "{} ", self.file_id)))
             .field(
@@ -384,6 +519,10 @@ impl Debug for FileMeta {
             .field(
                 "max_row_group_uncompressed_size",
                 &ReadableSize(self.max_row_group_uncompressed_size),
+            )
+            .field(
+                "max_row_group_decoded_size",
+                &ReadableSize(self.max_row_group_decoded_size),
             );
         if self.exists_index() {
             debug_struct
@@ -407,6 +546,12 @@ impl Debug for FileMeta {
             )
             .field("partition_expr", &self.partition_expr)
             .field("num_series", &self.num_series);
+        if self.dedup_marker_trusted {
+            debug_struct.field("dedup_marker_trusted", &self.dedup_marker_trusted);
+        }
+        if let Some(provenance) = &self.row_sequence_provenance {
+            debug_struct.field("row_sequence_provenance", provenance);
+        }
         if self.primary_key_min.is_some() || self.primary_key_max.is_some() {
             debug_struct
                 .field(
@@ -469,6 +614,103 @@ fn is_zero(version: &u8) -> bool {
 }
 
 impl FileMeta {
+    pub(crate) fn series_window(&self) -> Option<WindowSequence> {
+        match &self.format {
+            FileFormat::NarthexSeriesIndex(meta) => Some(meta.window),
+            _ => None,
+        }
+    }
+
+    /// Returns the authoritative object path, using the first part for Narthex samples.
+    pub fn file_path(&self, table_dir: &str, path_type: PathType) -> String {
+        match &self.format {
+            FileFormat::Parquet => location::sst_file_path(table_dir, self.file_id(), path_type),
+            format => {
+                let region_dir =
+                    location::region_dir_from_table_dir(table_dir, self.region_id, path_type);
+                let file_dir = location::narthex_file_dir(&region_dir, self.file_id);
+                if matches!(format, FileFormat::NarthexSamples(_)) {
+                    location::narthex_part_path(&file_dir, 0, "samples")
+                } else {
+                    location::narthex_manifest_path(&file_dir)
+                }
+            }
+        }
+    }
+
+    /// Resolves the ordered part inventory and manifest against the physical owner's directory.
+    pub(crate) fn narthex_objects(
+        &self,
+        region_dir: &str,
+    ) -> Option<Vec<crate::series_index::artifact::ArtifactObject>> {
+        use crate::series_index::artifact::ArtifactObject;
+        let part_object = |dir: &str, extension, id, file_size, tail_size| ArtifactObject {
+            path: location::narthex_part_path(dir, id, extension),
+            file_size,
+            tail_size,
+        };
+        match &self.format {
+            FileFormat::Parquet => None,
+            FileFormat::NarthexSamples(meta) => {
+                let dir = location::narthex_file_dir(region_dir, self.file_id);
+                Some(
+                    meta.parts
+                        .iter()
+                        .enumerate()
+                        .map(|(id, part)| {
+                            part_object(&dir, "samples", id, part.file_size, Some(part.tail_size))
+                        })
+                        .collect(),
+                )
+            }
+            FileFormat::NarthexSeriesIndex(meta) => {
+                let dir = location::narthex_file_dir(region_dir, self.file_id);
+                let mut objects = Vec::with_capacity(meta.parts.len() + 1);
+                objects.extend(
+                    meta.parts
+                        .iter()
+                        .enumerate()
+                        .map(|(id, part)| part_object(&dir, "series", id, part.file_size, None)),
+                );
+                objects.push(ArtifactObject {
+                    path: location::narthex_manifest_path(&dir),
+                    file_size: meta.manifest_size,
+                    tail_size: None,
+                });
+                Some(objects)
+            }
+        }
+    }
+
+    /// Checks that a Narthex inventory describes one complete immutable artifact.
+    pub(crate) fn valid_inventory(&self) -> bool {
+        let size = match &self.format {
+            FileFormat::Parquet => return true,
+            FileFormat::NarthexSamples(meta) => {
+                if meta.parts.is_empty() {
+                    return false;
+                }
+                meta.parts.iter().try_fold(0u64, |total, part| {
+                    if part.tail_size == 0 || part.tail_size >= part.file_size {
+                        return None;
+                    }
+                    total.checked_add(part.file_size)
+                })
+            }
+            FileFormat::NarthexSeriesIndex(meta) => {
+                if meta.parts.is_empty() {
+                    return false;
+                }
+                meta.parts
+                    .iter()
+                    .try_fold(meta.manifest_size, |total, part| {
+                        total.checked_add(part.file_size)
+                    })
+            }
+        };
+        size == Some(self.file_size)
+    }
+
     /// Returns whether this file's row sequences are trusted in the target region.
     ///
     /// Foreign files use their target-local sequence barrier; local files require
@@ -479,6 +721,20 @@ impl FileMeta {
         } else {
             self.preserve_row_sequence
         }
+    }
+
+    /// Returns whether this file's encoded rows carry the sequence numbers its own
+    /// region's allocator assigned to them.
+    ///
+    /// True only for an affirmative producer statement on a Parquet encoding. It is not
+    /// [`Self::preserve_row_sequence`] and must not be derived from the target
+    /// barrier, dedup markers, or footer statistics.
+    pub(crate) fn has_original_row_sequences(&self) -> bool {
+        matches!(self.format, FileFormat::Parquet)
+            && matches!(
+                self.row_sequence_provenance,
+                Some(RowSequenceProvenance::Original)
+            )
     }
 
     /// Returns the primary key range if both min and max are present.
@@ -719,7 +975,7 @@ impl FileHandle {
 
     /// Returns the complete file path of the file.
     pub fn file_path(&self, table_dir: &str, path_type: PathType) -> String {
-        location::sst_file_path(table_dir, self.file_id(), path_type)
+        self.meta_ref().file_path(table_dir, path_type)
     }
 
     /// Returns the time range of the file.
@@ -772,6 +1028,10 @@ impl FileHandle {
 
     pub fn num_rows(&self) -> usize {
         self.inner.meta.num_rows as usize
+    }
+
+    pub fn dedup_marker_trusted(&self) -> bool {
+        self.inner.meta.dedup_marker_trusted
     }
 
     pub fn level(&self) -> Level {
@@ -1043,6 +1303,12 @@ pub async fn delete_files(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum UncommittedFile {
+    Parquet { index_version: u64, has_index: bool },
+    Narthex { samples_parts: Option<usize> },
+}
+
 /// Tracks SSTs from creation until their manifest edit is committed.
 ///
 /// Flush and local compaction jobs use this to remove files that were written successfully but
@@ -1050,13 +1316,23 @@ pub async fn delete_files(
 #[derive(Clone)]
 pub(crate) struct UncommittedSsts {
     region_id: RegionId,
-    files: Arc<Mutex<HashMap<FileId, (u64, bool)>>>,
+    files: Arc<Mutex<HashMap<FileId, UncommittedFile>>>,
     access_layer: AccessLayerRef,
     cache_manager: Option<CacheManagerRef>,
 }
 
 #[async_trait::async_trait]
 impl SstWriteGuard for UncommittedSsts {
+    async fn before_create_narthex(&self, file_id: RegionFileId) -> crate::error::Result<()> {
+        self.files.lock().unwrap().insert(
+            file_id.file_id(),
+            UncommittedFile::Narthex {
+                samples_parts: None,
+            },
+        );
+        Ok(())
+    }
+
     async fn before_create(&self, file_id: RegionFileId) -> crate::error::Result<()> {
         // An index can be created before its final metadata is available.
         self.track_before_upload(file_id.file_id(), true);
@@ -1084,14 +1360,31 @@ impl UncommittedSsts {
         for sst in ssts {
             files.insert(
                 sst.file_id,
-                (sst.index_metadata.version, sst.index_metadata.file_size > 0),
+                match &sst.format {
+                    FileFormat::Parquet => UncommittedFile::Parquet {
+                        index_version: sst.index_metadata.version,
+                        has_index: sst.index_metadata.file_size > 0,
+                    },
+                    FileFormat::NarthexSamples(samples) => UncommittedFile::Narthex {
+                        samples_parts: Some(samples.parts.len()),
+                    },
+                    FileFormat::NarthexSeriesIndex(_) => UncommittedFile::Narthex {
+                        samples_parts: None,
+                    },
+                },
             );
         }
     }
 
     /// Tracks an SST before it is uploaded, so a cancelled upload is still removed.
     pub(crate) fn track_before_upload(&self, file_id: FileId, with_index: bool) {
-        self.files.lock().unwrap().insert(file_id, (0, with_index));
+        self.files.lock().unwrap().insert(
+            file_id,
+            UncommittedFile::Parquet {
+                index_version: 0,
+                has_index: with_index,
+            },
+        );
     }
 
     /// Disarms cleanup after the manifest edit has committed or may have committed.
@@ -1114,17 +1407,54 @@ impl UncommittedSsts {
         }
     }
 
+    /// Performs best-effort cleanup, draining tracked files without retaining failed deletions for retry.
     async fn try_cleanup(&self) -> crate::error::Result<()> {
         let files = std::mem::take(&mut *self.files.lock().unwrap());
         if files.is_empty() {
             return Ok(());
         }
 
-        let delete_index = files.values().any(|(_, exists_index)| *exists_index);
-        let file_ids = files
-            .into_iter()
-            .map(|(file_id, (index_version, _))| (file_id, index_version))
-            .collect::<Vec<_>>();
+        let mut delete_index = false;
+        let mut file_ids = Vec::new();
+        let mut failure = None;
+        for (id, file) in files {
+            match file {
+                UncommittedFile::Parquet {
+                    index_version,
+                    has_index,
+                } => {
+                    file_ids.push((id, index_version));
+                    delete_index |= has_index;
+                }
+                UncommittedFile::Narthex { samples_parts } => {
+                    if let Some(parts) = samples_parts
+                        && let Some(cache) =
+                            self.cache_manager.as_ref().and_then(|c| c.write_cache())
+                    {
+                        for part in (0..parts)
+                            .map(|i| Some(i as u32))
+                            .chain(std::iter::once(None))
+                        {
+                            cache
+                                .remove(IndexKey::new(self.region_id, id, FileType::Samples(part)))
+                                .await;
+                        }
+                    }
+
+                    if let Err(error) = self
+                        .access_layer
+                        .delete_narthex_artifact(self.region_id, id)
+                        .await
+                    {
+                        debug!(
+                            "Failed to clean uncommitted Narthex artifact {id} for region {}: {error}",
+                            self.region_id
+                        );
+                        failure = Some(error);
+                    }
+                }
+            }
+        }
         delete_files(
             self.region_id,
             &file_ids,
@@ -1132,7 +1462,8 @@ impl UncommittedSsts {
             &self.access_layer,
             &self.cache_manager,
         )
-        .await
+        .await?;
+        failure.map_or(Ok(()), Err)
     }
 
     #[cfg(test)]
@@ -1263,6 +1594,118 @@ mod tests {
     use partition::expr::{PartitionExpr, col};
 
     use super::*;
+
+    #[test]
+    fn fixed_windows_cover_spanning_samples() {
+        let file = FileMeta {
+            time_range: (Timestamp::new_millisecond(-1), Timestamp::new_second(10)),
+            sequence: NonZeroU64::new(8),
+            ..Default::default()
+        };
+        let starts = WindowSequence::starts(file.time_range, 10).collect::<Vec<_>>();
+        assert_eq!(starts, [-10, 0, 10]);
+        let mut windows = starts
+            .into_iter()
+            .map(|start| {
+                (
+                    start,
+                    WindowSequence {
+                        start,
+                        end: start + 10,
+                        max_sequence: 8,
+                    },
+                )
+            })
+            .collect();
+        assert!(series_windows_cover(&windows, &file));
+        windows.get_mut(&0).unwrap().max_sequence = 7;
+        assert!(!series_windows_cover(&windows, &file));
+        windows.remove(&0);
+        assert!(!series_windows_cover(&windows, &file));
+    }
+
+    #[test]
+    fn test_narthex_part_paths_follow_inventory_order() {
+        let samples = FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
+            parts: smallvec::smallvec![
+                NarthexSamplePartMeta {
+                    file_size: 11,
+                    tail_size: 5
+                },
+                NarthexSamplePartMeta {
+                    file_size: 7,
+                    tail_size: 3
+                },
+            ],
+        }));
+        let series = FileFormat::NarthexSeriesIndex(Box::new(NarthexSeriesIndexMeta {
+            window: WindowSequence {
+                start: 0,
+                end: 10,
+                max_sequence: 7,
+            },
+            manifest_size: 5,
+            parts: smallvec::smallvec![
+                NarthexPartMeta { file_size: 11 },
+                NarthexPartMeta { file_size: 7 }
+            ],
+        }));
+        for (format, extension, manifest_size) in
+            [(samples, "samples", None), (series, "series", Some(5))]
+        {
+            let meta = FileMeta {
+                file_size: 18 + manifest_size.unwrap_or(0),
+                format,
+                ..Default::default()
+            };
+            assert!(meta.valid_inventory());
+            let dir = format!("owner/{}/", meta.file_id);
+            let objects = meta.narthex_objects("owner/").unwrap();
+            let entries: Vec<_> = objects
+                .into_iter()
+                .map(|object| (object.path, object.file_size))
+                .collect();
+            let mut expected = vec![
+                (format!("{dir}part-0.{extension}"), 11),
+                (format!("{dir}part-1.{extension}"), 7),
+            ];
+            if let Some(size) = manifest_size {
+                expected.push((format!("{dir}manifest.json"), size));
+            }
+            assert_eq!(entries, expected);
+        }
+    }
+
+    #[test]
+    fn test_narthex_file_metadata_compatibility() {
+        let legacy = serde_json::to_value(FileMeta::default()).unwrap();
+        assert!(legacy.get("format").is_none());
+        assert_eq!(
+            serde_json::from_value::<FileMeta>(legacy).unwrap().format,
+            FileFormat::Parquet
+        );
+
+        let decode = |fixture: &str| {
+            let json: serde_json::Value = serde_json::from_str(fixture).unwrap();
+            let edit = &json["actions"][0]["Edit"];
+            ["files_to_add", "series_indexes_to_add"]
+                .map(|field| serde_json::from_value::<Vec<FileMeta>>(edit[field].clone()).unwrap())
+        };
+        let canonical = decode(include_str!(
+            "../../../../tests/compatibility/manifest/narthex/delta.json"
+        ));
+        for (files, name) in canonical
+            .iter()
+            .zip(["narthex_samples", "narthex_series_index"])
+        {
+            assert!(!files.is_empty());
+            for file in files {
+                let json = serde_json::to_value(file).unwrap();
+                assert!(json["format"].get(name).is_some());
+                assert_eq!(&serde_json::from_value::<FileMeta>(json).unwrap(), file);
+            }
+        }
+    }
 
     #[test]
     fn test_shared_metadata_keeps_independent_lifetimes() {
@@ -1657,6 +2100,74 @@ mod tests {
         let value_false: serde_json::Value = serde_json::from_str(&serialized_false).unwrap();
         assert!(value_false.get("preserve_row_sequence").is_none());
     }
+
+    #[test]
+    fn test_file_meta_row_sequence_provenance() {
+        let region_id = RegionId::from_u64(4294967297);
+        let file_id = FileId::from_str("4b220a70-2b03-4641-9687-b65d94641208").unwrap();
+        let file_meta = FileMeta {
+            region_id,
+            file_id,
+            row_sequence_provenance: Some(RowSequenceProvenance::Original),
+            ..Default::default()
+        };
+        assert!(file_meta.has_original_row_sequences());
+
+        let value = serde_json::to_value(&file_meta).unwrap();
+        assert_eq!(
+            serde_json::json!("original"),
+            value["row_sequence_provenance"]
+        );
+        assert_eq!(
+            file_meta,
+            serde_json::from_value::<FileMeta>(value).unwrap()
+        );
+
+        // A non-Parquet encoding has no sequence column this statement could describe.
+        let non_parquet = FileMeta {
+            format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
+                parts: Default::default(),
+            })),
+            ..file_meta.clone()
+        };
+        assert!(!non_parquet.has_original_row_sequences());
+
+        // Absence is omitted and never means "not original".
+        let unproved = FileMeta {
+            region_id,
+            file_id,
+            ..Default::default()
+        };
+        let value = serde_json::to_value(&unproved).unwrap();
+        assert!(value.get("row_sequence_provenance").is_none());
+        let decoded = serde_json::from_value::<FileMeta>(value).unwrap();
+        assert!(!decoded.has_original_row_sequences());
+        assert_eq!(unproved, decoded);
+    }
+
+    #[test]
+    fn test_file_meta_substituted_up_to_serde() {
+        let region_id = RegionId::from_u64(4294967297);
+        let file_id = FileId::from_str("4b220a70-2b03-4641-9687-b65d94641208").unwrap();
+        let file_meta = FileMeta {
+            region_id,
+            file_id,
+            row_sequence_provenance: Some(RowSequenceProvenance::SubstitutedUpTo { cut: 7 }),
+            ..Default::default()
+        };
+        assert!(!file_meta.has_original_row_sequences());
+
+        let value = serde_json::to_value(&file_meta).unwrap();
+        assert_eq!(
+            serde_json::json!({"substituted_up_to": {"cut": 7}}),
+            value["row_sequence_provenance"]
+        );
+        assert_eq!(
+            file_meta,
+            serde_json::from_value::<FileMeta>(value).unwrap()
+        );
+    }
+
     #[test]
     fn test_is_index_consistent_with_region() {
         fn new_column_meta(

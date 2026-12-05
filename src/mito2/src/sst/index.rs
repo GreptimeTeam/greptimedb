@@ -23,7 +23,7 @@ mod indexer;
 pub mod intermediate;
 pub(crate) mod inverted_index;
 pub mod kind;
-mod primary_key;
+pub mod primary_key;
 pub mod puffin_manager;
 pub mod registry;
 #[cfg(test)]
@@ -56,7 +56,7 @@ use strum::IntoStaticStr;
 use tokio::sync::mpsc::Sender;
 
 use crate::access_layer::{AccessLayerRef, FilePathProvider, OperationType, RegionFilePathFactory};
-use crate::batch_size::{estimate_batch_size, largest_row_group_statistic};
+use crate::batch_size::{estimate_batch_size, widest_row_group_statistic};
 use crate::cache::file_cache::{FileCacheRef, FileType, IndexKey};
 use crate::cache::write_cache::{UploadOptions, UploadTracker, WriteCacheRef};
 use crate::cache::{CacheManagerRef, CacheStrategy};
@@ -290,6 +290,11 @@ impl Indexer {
     /// Returns true if no index creator is active.
     pub(crate) fn is_empty(&self) -> bool {
         self.creators.is_empty()
+    }
+
+    /// Whether this output has an active extension creator.
+    pub(crate) fn has_extension_creators(&self) -> bool {
+        self.creators.iter().any(|active| !active.is_builtin())
     }
 
     #[cfg(test)]
@@ -672,7 +677,7 @@ pub(crate) async fn build_index_from_parquet_bytes(
         return IndexOutput::default();
     }
     // Follow the batch size the flush reads use, so wide rows are not decoded 8192 at a time.
-    let batch_size = estimate_batch_size(largest_row_group_statistic(reader_builder.metadata()));
+    let batch_size = estimate_batch_size(widest_row_group_statistic(reader_builder.metadata()));
 
     // TODO(dennis): decode only the columns the enabled indexers need, including the encoded
     // primary key for tag indexes. This needs the indexer to stop locating columns by position.
@@ -1099,29 +1104,10 @@ impl IndexBuildTask {
             .access_layer
             .read_sst(self.file.clone())
             .expected_metadata(Some(self.target_region_metadata.clone()));
-        let plan = self.indexer_builder.plan();
-        // Inverted segments must align with the actual SST row groups. Other
-        // creators can decide input reuse without opening the Parquet file.
-        let needs_row_group_size = plan
-            .entries()
-            .any(|entry| entry.kind.index_type() == IndexType::InvertedIndex);
-        let mut parquet_reader = if needs_row_group_size {
-            reader_builder.build().await?
-        } else {
-            None
-        };
-
-        let row_group_size = parquet_reader.as_ref().and_then(|reader| {
-            reader
-                .parquet_metadata()
-                .row_groups()
-                .first()
-                .map(|row_group| row_group.num_rows() as usize)
-                .filter(|size| *size > 0)
-        });
+        // Creators decide input reuse without opening the Parquet file.
         let mut indexer = self
             .indexer_builder
-            .build(region_file_id, new_index_version, row_group_size)
+            .build(region_file_id, new_index_version, None)
             .await;
         self.check_rebuild_indexer_or_abort(&mut indexer).await?;
         if indexer.is_empty() {
@@ -1131,18 +1117,18 @@ impl IndexBuildTask {
             return Ok(ControlFlow::Break(self.aborted("No index to build")));
         }
 
-        if indexer.requires_row_scan() && !needs_row_group_size {
-            parquet_reader = match reader_builder.build().await {
+        let parquet_reader = if indexer.requires_row_scan() {
+            match reader_builder.build().await {
                 Ok(reader) => reader,
                 Err(err) => {
                     indexer.abort().await;
                     return Err(err);
                 }
-            };
-        }
-        if indexer.requires_row_scan()
-            && let Some(mut reader) = parquet_reader.take()
-        {
+            }
+        } else {
+            None
+        };
+        if let Some(mut reader) = parquet_reader {
             while indexer.requires_row_scan() {
                 match reader.next_record_batch().await {
                     Ok(Some(batch)) => {
@@ -1890,7 +1876,7 @@ mod tests {
                     flushed_entry_id: None,
                     committed_sequence: None,
                     compaction_time_window: None,
-                    wal_recovery: Default::default(),
+                    ..Default::default()
                 })),
                 false,
             )
@@ -2800,6 +2786,9 @@ mod tests {
         );
         assert!(!first.is_empty());
         assert!(!second.is_empty());
+        // Deferring the built-in indexes must retain the sketch creator.
+        first.abort_builtin_creators().await;
+        assert!(!first.creators.is_empty());
         assert_eq!(first.creators[0].creator.memory_usage(), 17);
         first.abort().await;
         assert!(first.creators.is_empty());

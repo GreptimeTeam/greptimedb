@@ -46,12 +46,14 @@ use common_telemetry::logging::SlowQueryOptions;
 use common_test_util::find_workspace_path;
 use common_wal::config::DatanodeWalConfig;
 use datanode::datanode::{Datanode, DatanodeBuilder};
-use flow::{FlownodeBuilder, FrontendClient, GrpcQueryHandlerWithBoxedError};
+use flow::{FlowDualEngineRef, FlownodeBuilder, FrontendClient, GrpcQueryHandlerWithBoxedError};
 use frontend::frontend::Frontend;
 use frontend::instance::Instance;
 use frontend::instance::builder::FrontendBuilder;
 use frontend::server::Services;
-use frontend::service_config::{BatcherOptions, PendingRowsBatcherOptions};
+use frontend::service_config::{
+    BatcherOptions, PendingRowsBatcherOptions, PromqlRollupCacheOptions,
+};
 use meta_srv::metasrv::{FLOW_ID_SEQ, TABLE_ID_SEQ};
 use servers::grpc::GrpcOptions;
 use standalone::options::StandaloneOptions;
@@ -74,6 +76,10 @@ pub struct GreptimeDbStandalone {
     pub kv_backend: KvBackendRef,
     pub procedure_manager: ProcedureManagerRef,
     pub event_recorder_handle: EventRecorderHandle,
+    /// Its consistency-check task is not started: once started it holds the engine on the global
+    /// runtime until stopped, past this instance and any rebuild. A test that needs
+    /// `ADMIN FLUSH_FLOW` starts the task and stops it before returning.
+    pub flow_engine: FlowDualEngineRef,
 }
 
 impl GreptimeDbStandalone {
@@ -96,7 +102,9 @@ pub struct GreptimeDbStandaloneBuilder {
     table_batcher: BatcherOptions,
     max_in_flight_write_bytes: ReadableSize,
     mito_config: Option<mito2::config::MitoConfig>,
+    query_options: query::options::QueryOptions,
     pipeline_options: pipeline::PipelineOptions,
+    promql_rollup_cache: Option<PromqlRollupCacheOptions>,
 }
 
 impl GreptimeDbStandaloneBuilder {
@@ -120,8 +128,25 @@ impl GreptimeDbStandaloneBuilder {
             table_batcher: BatcherOptions::default(),
             max_in_flight_write_bytes: ReadableSize(0),
             mito_config: None,
+            query_options: query::options::QueryOptions::default(),
             pipeline_options: pipeline::PipelineOptions::default(),
+            promql_rollup_cache: None,
         }
+    }
+
+    /// Installs the frontend rollup cache with these options; it is disabled
+    /// unless this is called.
+    #[must_use]
+    pub fn with_promql_rollup_cache(mut self, options: PromqlRollupCacheOptions) -> Self {
+        self.promql_rollup_cache = Some(options);
+        self
+    }
+
+    /// Overrides query options for this standalone test instance.
+    #[must_use]
+    pub fn with_query_options(mut self, options: query::options::QueryOptions) -> Self {
+        self.query_options = options;
+        self
     }
 
     /// Overrides the Mito configuration for this test instance.
@@ -397,6 +422,7 @@ impl GreptimeDbStandaloneBuilder {
             kv_backend,
             procedure_manager,
             event_recorder_handle,
+            flow_engine: flownode.flow_engine(),
         }
     }
 
@@ -432,10 +458,12 @@ impl GreptimeDbStandaloneBuilder {
             slow_query: self.slow_query_options.clone(),
             event_recorder: self.event_recorder_options.clone(),
             auto_create_table: self.auto_create_table,
+            query: self.query_options.clone(),
             auto_create_physical_table_timestamp_unit: self
                 .auto_create_physical_table_timestamp_unit
                 .unwrap_or(common_time::timestamp::TimeUnit::Millisecond),
             pipeline: self.pipeline_options.clone(),
+            promql_rollup_cache: self.promql_rollup_cache.clone().unwrap_or_default(),
             max_in_flight_write_bytes: self.max_in_flight_write_bytes,
             pending_rows_batcher: PendingRowsBatcherOptions {
                 logical_table: self.logical_batcher.clone(),

@@ -35,6 +35,7 @@ use common_decimal::Decimal128;
 use common_error::ext::ErrorExt;
 use common_error::status_code::StatusCode;
 use common_query::native_histogram::is_native_histogram_value_type;
+use common_query::promql_annotations::promql_annotation_collector;
 use common_query::{Output, OutputData};
 use common_recordbatch::{RecordBatch, RecordBatches};
 use common_telemetry::{debug, tracing};
@@ -49,7 +50,7 @@ use futures::future::join_all;
 use futures::{StreamExt, TryStreamExt};
 use itertools::Itertools;
 use promql_parser::label::{METRIC_NAME, MatchOp, Matcher, Matchers};
-use promql_parser::parser::token::TokenType;
+use promql_parser::parser::token::{self, TokenType};
 use promql_parser::parser::value::ValueType;
 use promql_parser::parser::{
     AggregateExpr, BinModifier, BinaryExpr, Call, Expr as PromqlExpr, LabelModifier,
@@ -60,6 +61,7 @@ use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use session::context::{Channel, QueryContext, QueryContextRef};
+use session::hints::PROMQL_ROLLUP_CACHE_NOCACHE;
 use snafu::{Location, OptionExt, ResultExt, ensure};
 use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME, LOGICAL_TABLE_METADATA_KEY,
@@ -380,7 +382,7 @@ pub async fn metadata_query(
     let query_ctx = Arc::new(query_ctx);
 
     if let Err(err) = handler.check_query_permission(&[], &query_ctx).await {
-        return PrometheusJsonResponse::error(err.status_code(), err.to_string());
+        return PrometheusJsonResponse::error(err.status_code(), err.output_msg());
     }
     if let Some(metric) = &params.metric
         && let Err(err) = handler
@@ -390,17 +392,14 @@ pub async fn metadata_query(
             )
             .await
     {
-        return PrometheusJsonResponse::error(err.status_code(), err.to_string());
+        return PrometheusJsonResponse::error(err.status_code(), err.output_msg());
     }
 
     let mut metadata =
         match retrieve_metric_metadata(&query_ctx, handler.catalog_manager(), &params).await {
             Ok(metadata) => metadata,
             Err(err) => {
-                return PrometheusJsonResponse::error(
-                    StatusCode::InvalidArguments,
-                    err.to_string(),
-                );
+                return PrometheusJsonResponse::error(err.status_code(), err.output_msg());
             }
         };
     let allowed_metric_names = match handler
@@ -413,7 +412,7 @@ pub async fn metadata_query(
     {
         Ok(metric_names) => metric_names,
         Err(err) => {
-            return PrometheusJsonResponse::error(err.status_code(), err.to_string());
+            return PrometheusJsonResponse::error(err.status_code(), err.output_msg());
         }
     }
     .into_iter()
@@ -460,9 +459,7 @@ macro_rules! try_call_return_response {
         match $handle {
             Ok(res) => res,
             Err(err) => {
-                let status_code = err.status_code();
-                let msg = err.to_string();
-                return PrometheusJsonResponse::error(status_code, msg);
+                return PrometheusJsonResponse::error(err.status_code(), err.output_msg());
             }
         }
     };
@@ -593,10 +590,11 @@ async fn do_instant_query(
     query_ctx: QueryContextRef,
 ) -> PrometheusJsonResponse {
     let (metric_name, result_type) = retrieve_metric_name_and_result_type(prom_query.expr());
-    let query_id = query_ctx.remote_query_id().map(str::to_string);
+    // Create the collector here so one strong reference spans planning, execution and the response;
+    // the planner and executor find it by query id through the registry.
+    let collector = query_ctx.remote_query_id().map(promql_annotation_collector);
     let result = handler.do_query_parsed(prom_query, query_ctx).await;
-    PrometheusJsonResponse::from_query_result(result, metric_name, result_type, query_id.as_deref())
-        .await
+    PrometheusJsonResponse::from_query_result(result, metric_name, result_type, collector).await
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -608,6 +606,7 @@ pub struct RangeQuery {
     lookback: Option<String>,
     timeout: Option<String>,
     db: Option<String>,
+    nocache: Option<String>,
 }
 
 #[axum_macros::debug_handler]
@@ -633,6 +632,15 @@ pub async fn range_query(
             .unwrap_or_else(|| DEFAULT_LOOKBACK_STRING.to_string()),
         alias: None,
     };
+
+    if params
+        .nocache
+        .or(form_params.nocache)
+        .as_deref()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        query_ctx.set_extension(PROMQL_ROLLUP_CACHE_NOCACHE, "true");
+    }
 
     // update catalog and schema in query context if necessary
     if let Err(error) = select_database(
@@ -735,19 +743,16 @@ async fn do_range_query(
     query_ctx: QueryContextRef,
 ) -> PrometheusJsonResponse {
     let (metric_name, _) = retrieve_metric_name_and_result_type(prom_query.expr());
-    let query_id = query_ctx.remote_query_id().map(str::to_string);
+    // Create the collector here so one strong reference spans planning, execution and the response;
+    // the planner and executor find it by query id through the registry.
+    let collector = query_ctx.remote_query_id().map(promql_annotation_collector);
     // Matrix serialization sorts samples and series, so execution order never
     // reaches the response.
     let result = handler
         .do_query_parsed(prom_query.with_unordered_output(), query_ctx)
         .await;
-    PrometheusJsonResponse::from_query_result(
-        result,
-        metric_name,
-        ValueType::Matrix,
-        query_id.as_deref(),
-    )
-    .await
+    PrometheusJsonResponse::from_query_result(result, metric_name, ValueType::Matrix, collector)
+        .await
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -1545,21 +1550,19 @@ fn binary_metric_name_side<'a>(
 /// Recursively collect all metric names from a PromQL expression
 fn collect_metric_names(expr: &PromqlExpr, metric_names: &mut HashSet<String>) {
     match expr {
-        PromqlExpr::Aggregate(AggregateExpr { modifier, expr, .. }) => {
-            match modifier {
+        PromqlExpr::Aggregate(AggregateExpr {
+            op, modifier, expr, ..
+        }) => {
+            if !matches!(
+                op.id(),
+                token::T_TOPK | token::T_BOTTOMK | token::T_LIMITK | token::T_LIMIT_RATIO
+            ) && !matches!(
+                modifier,
                 Some(LabelModifier::Include(labels))
-                    if !labels.labels.contains(&METRIC_NAME.to_string()) =>
-                {
-                    metric_names.clear();
-                    return;
-                }
-                Some(LabelModifier::Exclude(labels))
-                    if labels.labels.contains(&METRIC_NAME.to_string()) =>
-                {
-                    metric_names.clear();
-                    return;
-                }
-                _ => {}
+                    if labels.labels.contains(&METRIC_NAME.to_string())
+            ) {
+                metric_names.clear();
+                return;
             }
             collect_metric_names(expr, metric_names)
         }
@@ -2737,6 +2740,8 @@ mod tests {
         label_lookups: Mutex<Vec<Vec<Matcher>>>,
         queries: Mutex<Vec<String>>,
         ordered_outputs: Mutex<Vec<bool>>,
+        /// Whether each executed query asked the rollup cache to stay out of it.
+        nocache: Mutex<Vec<bool>>,
     }
 
     #[async_trait::async_trait]
@@ -2764,12 +2769,16 @@ mod tests {
         async fn do_query_parsed(
             &self,
             query: ParsedPromQuery,
-            _: QueryContextRef,
+            query_ctx: QueryContextRef,
         ) -> Result<Output> {
             self.ordered_outputs
                 .lock()
                 .unwrap()
                 .push(query.requires_output_ordering());
+            self.nocache
+                .lock()
+                .unwrap()
+                .push(query_ctx.extension(PROMQL_ROLLUP_CACHE_NOCACHE).is_some());
             self.queries
                 .lock()
                 .unwrap()
@@ -2897,6 +2906,23 @@ mod tests {
     }
 
     #[test]
+    fn test_try_call_return_response_masks_internal_error() {
+        fn internal_error_response() -> PrometheusJsonResponse {
+            let result: crate::error::Result<()> = crate::error::InternalSnafu {
+                err_msg: "kv backend detail",
+            }
+            .fail();
+            try_call_return_response!(result);
+            unreachable!()
+        }
+
+        let response = internal_error_response();
+        assert_eq!(Some(StatusCode::Internal), response.status_code);
+        let error = response.error.unwrap();
+        assert!(!error.contains("kv backend detail"), "{error}");
+    }
+
+    #[test]
     fn test_try_call_return_response_preserves_error_source() {
         let response = invalid_promql_response();
         assert_eq!(Some(StatusCode::InvalidArguments), response.status_code);
@@ -2934,6 +2960,7 @@ mod tests {
                     label_lookups: Mutex::new(Vec::new()),
                     queries: Mutex::new(Vec::new()),
                     ordered_outputs: Mutex::new(Vec::new()),
+                    nocache: Mutex::new(Vec::new()),
                 });
                 let app = axum::Router::new()
                     .route(
@@ -3018,6 +3045,7 @@ mod tests {
                 label_lookups: Mutex::new(Vec::new()),
                 queries: Mutex::new(Vec::new()),
                 ordered_outputs: Mutex::new(Vec::new()),
+                nocache: Mutex::new(Vec::new()),
             });
             let ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
             if !explicit {
@@ -3043,6 +3071,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn range_query_honors_nocache_from_the_url_and_from_the_post_form() {
+        let handler = Arc::new(TestPrometheusHandler {
+            catalog_manager: MemoryCatalogManager::new(),
+            deny_operation: false,
+            denied_table: None,
+            metric_names: Vec::new(),
+            label_metric_names: Vec::new(),
+            label_lookups: Mutex::new(Vec::new()),
+            queries: Mutex::new(Vec::new()),
+            ordered_outputs: Mutex::new(Vec::new()),
+            nocache: Mutex::new(Vec::new()),
+        });
+        let state: PrometheusHandlerRef = handler.clone();
+
+        // A client that fills the whole request as a form puts the flag in the body,
+        // which is where every other field of such a request already comes from.
+        for (url_nocache, form_nocache, expected) in [
+            (None, Some("1"), true),
+            (None, Some("true"), true),
+            (None, None, false),
+            (Some("1"), None, true),
+            (Some("true"), None, true),
+            // The URL wins over the body, exactly as it does for the other fields.
+            (Some("0"), Some("1"), false),
+        ] {
+            range_query(
+                None,
+                State(state.clone()),
+                Query(RangeQuery {
+                    nocache: url_nocache.map(str::to_string),
+                    ..Default::default()
+                }),
+                Extension(QueryContext::with(
+                    DEFAULT_CATALOG_NAME,
+                    DEFAULT_SCHEMA_NAME,
+                )),
+                Form(RangeQuery {
+                    query: Some("sort(vector(1))".to_string()),
+                    start: Some("0".to_string()),
+                    end: Some("1".to_string()),
+                    step: Some("1s".to_string()),
+                    nocache: form_nocache.map(str::to_string),
+                    ..Default::default()
+                }),
+            )
+            .await;
+            let recorded = *handler.nocache.lock().unwrap().last().unwrap();
+            assert_eq!(
+                expected, recorded,
+                "url {url_nocache:?} against form {form_nocache:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn range_query_does_not_require_execution_output_ordering() {
         let handler = Arc::new(TestPrometheusHandler {
             catalog_manager: MemoryCatalogManager::new(),
@@ -3053,6 +3136,7 @@ mod tests {
             label_lookups: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
+            nocache: Mutex::new(Vec::new()),
         });
         let state: PrometheusHandlerRef = handler.clone();
         instant_query(
@@ -3110,6 +3194,7 @@ mod tests {
             label_lookups: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
+            nocache: Mutex::new(Vec::new()),
         });
         let response = range_query(
             None,
@@ -3150,6 +3235,7 @@ mod tests {
             label_lookups: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
+            nocache: Mutex::new(Vec::new()),
         });
         let query_ctx = QueryContext::with("promql_timer_test", "parse_error");
         let db = query_ctx.get_db_string();
@@ -3202,6 +3288,7 @@ mod tests {
             label_lookups: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
+            nocache: Mutex::new(Vec::new()),
         })
     }
 
@@ -3354,6 +3441,7 @@ mod tests {
             label_lookups: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
+            nocache: Mutex::new(Vec::new()),
         })
     }
 
@@ -3496,6 +3584,7 @@ mod tests {
             label_lookups: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
+            nocache: Mutex::new(Vec::new()),
         });
         let state: PrometheusHandlerRef = handler.clone();
         let query_ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
@@ -3584,9 +3673,121 @@ mod tests {
             },
             // Aggregation and function cases
             TestCase {
-                name: "metric with aggregation",
-                promql: "sum(cpu_usage)",
+                name: "topk preserves metric name",
+                promql: "topk(1, cpu_usage)",
                 expected_metric: Some("cpu_usage"),
+                expected_type: ValueType::Vector,
+                should_error: false,
+            },
+            TestCase {
+                name: "bottomk preserves metric name",
+                promql: "bottomk(1, cpu_usage)",
+                expected_metric: Some("cpu_usage"),
+                expected_type: ValueType::Vector,
+                should_error: false,
+            },
+            TestCase {
+                name: "topk without preserves metric name",
+                promql: "topk without(host) (1, cpu_usage)",
+                expected_metric: Some("cpu_usage"),
+                expected_type: ValueType::Vector,
+                should_error: false,
+            },
+            TestCase {
+                name: "topk by preserves metric name",
+                promql: "topk by(job) (1, cpu_usage)",
+                expected_metric: Some("cpu_usage"),
+                expected_type: ValueType::Vector,
+                should_error: false,
+            },
+            TestCase {
+                name: "limitk preserves metric name",
+                promql: "limitk(1, cpu_usage)",
+                expected_metric: Some("cpu_usage"),
+                expected_type: ValueType::Vector,
+                should_error: false,
+            },
+            TestCase {
+                name: "topk does not restore folded metric name",
+                promql: "topk(1, sum(cpu_usage))",
+                expected_metric: None,
+                expected_type: ValueType::Vector,
+                should_error: false,
+            },
+            TestCase {
+                name: "outer aggregate drops topk metric name",
+                promql: "sum(topk(1, cpu_usage))",
+                expected_metric: None,
+                expected_type: ValueType::Vector,
+                should_error: false,
+            },
+            TestCase {
+                name: "ungrouped aggregate drops metric name",
+                promql: "sum(cpu_usage)",
+                expected_metric: None,
+                expected_type: ValueType::Vector,
+                should_error: false,
+            },
+            TestCase {
+                name: "aggregate by non-name label drops metric name",
+                promql: "sum by (job) (cpu_usage)",
+                expected_metric: None,
+                expected_type: ValueType::Vector,
+                should_error: false,
+            },
+            TestCase {
+                name: "aggregate without non-name label drops metric name",
+                promql: "sum without (host) (cpu_usage)",
+                expected_metric: None,
+                expected_type: ValueType::Vector,
+                should_error: false,
+            },
+            TestCase {
+                name: "aggregate without empty label list drops metric name",
+                promql: "sum without () (cpu_usage)",
+                expected_metric: None,
+                expected_type: ValueType::Vector,
+                should_error: false,
+            },
+            TestCase {
+                name: "aggregate without nonexistent label drops metric name",
+                promql: "sum without (nonexistent) (cpu_usage)",
+                expected_metric: None,
+                expected_type: ValueType::Vector,
+                should_error: false,
+            },
+            TestCase {
+                name: "aggregate by name and job keeps metric name",
+                promql: "sum by (__name__, job) (cpu_usage)",
+                expected_metric: Some("cpu_usage"),
+                expected_type: ValueType::Vector,
+                should_error: false,
+            },
+            TestCase {
+                name: "minimum without host drops metric name",
+                promql: "min without (host) (cpu_usage)",
+                expected_metric: None,
+                expected_type: ValueType::Vector,
+                should_error: false,
+            },
+            TestCase {
+                name: "aggregate without name drops metric name",
+                promql: "sum without (__name__) (cpu_usage)",
+                expected_metric: None,
+                expected_type: ValueType::Vector,
+                should_error: false,
+            },
+            TestCase {
+                name: "ungrouped average drops metric name",
+                promql: "avg(cpu_usage)",
+                expected_metric: None,
+                expected_type: ValueType::Vector,
+                should_error: false,
+            },
+            TestCase {
+                name: "nested ungrouped aggregate drops metric name",
+                promql: "sum(sum by (job) (cpu_usage))",
+                expected_metric: None,
                 expected_type: ValueType::Vector,
                 should_error: false,
             },
@@ -3605,9 +3806,16 @@ mod tests {
                 should_error: false,
             },
             TestCase {
-                name: "complex aggregation",
+                name: "grouping by name preserves equality metric name",
+                promql: r#"sum by (__name__) ({__name__="alpha_total"})"#,
+                expected_metric: Some("alpha_total"),
+                expected_type: ValueType::Vector,
+                should_error: false,
+            },
+            TestCase {
+                name: "aggregate without instance drops metric name",
                 promql: r#"sum without (instance) (cpu_usage{job="node"})"#,
-                expected_metric: Some("cpu_usage"),
+                expected_metric: None,
                 expected_type: ValueType::Vector,
                 should_error: false,
             },
@@ -4097,6 +4305,7 @@ mod tests {
             label_lookups: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
+            nocache: Mutex::new(Vec::new()),
         });
         let ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
         let response = labels_query(
@@ -4616,6 +4825,7 @@ mod tests {
                 label_lookups: Mutex::new(Vec::new()),
                 queries: Mutex::new(Vec::new()),
                 ordered_outputs: Mutex::new(Vec::new()),
+                nocache: Mutex::new(Vec::new()),
             })),
             Query(MetadataQuery::default()),
             Extension(query_ctx.clone()),
@@ -4632,6 +4842,7 @@ mod tests {
             label_lookups: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
+            nocache: Mutex::new(Vec::new()),
         });
         let response = metadata_query(
             None,

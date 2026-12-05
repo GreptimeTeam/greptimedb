@@ -514,14 +514,6 @@ pub enum Error {
         error: regex::Error,
     },
 
-    #[snafu(display("Failed to insert value into table: {}", table_name))]
-    Insert {
-        table_name: String,
-        #[snafu(implicit)]
-        location: Location,
-        source: table::error::Error,
-    },
-
     #[snafu(display("Unsupported format: {:?}", format))]
     UnsupportedFormat {
         #[snafu(implicit)]
@@ -785,6 +777,14 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display(
+        "Retention TTL is not supported on metric logical tables; set `ttl` on the physical table instead"
+    ))]
+    RetentionTtlOnLogicalTable {
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Invalid partition rule: {}", reason))]
     InvalidPartitionRule {
         reason: String,
@@ -883,13 +883,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Failed to decode arrow flight data"))]
-    DecodeFlightData {
-        source: common_grpc::error::Error,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[snafu(display("Failed to perform arrow compute"))]
     ComputeArrow {
         #[snafu(source)]
@@ -954,6 +947,66 @@ pub enum Error {
     TooLargeDuration {
         #[snafu(source)]
         error: prost_types::DurationError,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Missing required option `{}` for relational external table", name))]
+    MissingRelationalOption {
+        name: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Failed to connect to remote database, connection: {}", connection))]
+    ConnectRemote {
+        connection: String,
+        #[snafu(implicit)]
+        location: Location,
+        source: BoxedError,
+    },
+
+    #[snafu(display("Failed to fetch column metadata from remote table `{}`", remote_table))]
+    FetchMetadata {
+        remote_table: String,
+        #[snafu(implicit)]
+        location: Location,
+        source: BoxedError,
+    },
+
+    #[snafu(display("Remote table not found: `{}`", table))]
+    RemoteTableNotFound {
+        table: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "Invalid `remote_table` value `{}`: the table name must not be empty",
+        remote_table
+    ))]
+    InvalidRemoteTable {
+        remote_table: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "Cannot determine the schema for remote table `{}`: specify a schema-qualified table name or set a default database in the connection",
+        remote_table
+    ))]
+    MissingRemoteSchema {
+        remote_table: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "Remote table already has a column named `{}`, which is reserved for the synthetic time index",
+        name
+    ))]
+    ReservedTimeIndexColumn {
+        name: String,
         #[snafu(implicit)]
         location: Location,
     },
@@ -1032,7 +1085,7 @@ impl ErrorExt for Error {
             Error::ParseFileFormat { source, .. } | Error::InferSchema { source, .. } => {
                 source.status_code()
             }
-            Error::Table { source, .. } | Error::Insert { source, .. } => source.status_code(),
+            Error::Table { source, .. } => source.status_code(),
             Error::ConvertColumnDefaultConstraint { source, .. }
             | Error::IntoVectors { source, .. } => source.status_code(),
             Error::RequestInserts { source, .. } | Error::FindViewInfo { source, .. } => {
@@ -1097,12 +1150,12 @@ impl ErrorExt for Error {
             Error::EmptyDdlExpr { .. }
             | Error::InvalidPartitionRule { .. }
             | Error::ParseSqlValue { .. }
-            | Error::InvalidTimestampRange { .. } => StatusCode::InvalidArguments,
+            | Error::InvalidTimestampRange { .. }
+            | Error::RetentionTtlOnLogicalTable { .. } => StatusCode::InvalidArguments,
             Error::CreateLogicalTables { .. } => StatusCode::Unexpected,
             Error::BuildRecordBatch { source, .. } => source.status_code(),
             Error::UpgradeCatalogManagerRef { .. } => StatusCode::Internal,
             Error::ColumnOptions { source, .. } => source.status_code(),
-            Error::DecodeFlightData { source, .. } => source.status_code(),
             Error::ComputeArrow { .. } => StatusCode::Internal,
             Error::InvalidTimeIndexType { .. } | Error::InvalidTimezone { .. } => {
                 StatusCode::InvalidArguments
@@ -1118,6 +1171,13 @@ impl ErrorExt for Error {
             Error::ProcessManagerMissing { .. } => StatusCode::Unexpected,
             Error::TimestampFormatNotSupported { .. } => StatusCode::InvalidArguments,
             Error::SqlCommon { source, .. } => source.status_code(),
+            Error::MissingRelationalOption { .. }
+            | Error::ConnectRemote { .. }
+            | Error::ReservedTimeIndexColumn { .. }
+            | Error::InvalidRemoteTable { .. }
+            | Error::MissingRemoteSchema { .. } => StatusCode::InvalidArguments,
+            Error::FetchMetadata { .. } => StatusCode::Internal,
+            Error::RemoteTableNotFound { .. } => StatusCode::TableNotFound,
             #[cfg(feature = "enterprise")]
             Error::InvalidTriggerName { .. } => StatusCode::InvalidArguments,
             #[cfg(feature = "enterprise")]
@@ -1175,9 +1235,9 @@ impl ErrorExt for Error {
             | Error::InvalidColumnDef { source, .. }
             | Error::ColumnOptions { source, .. } => source.retry_hint(),
 
-            Error::Table { source, .. }
-            | Error::Insert { source, .. }
-            | Error::MissingTimeIndexColumn { source, .. } => source.retry_hint(),
+            Error::Table { source, .. } | Error::MissingTimeIndexColumn { source, .. } => {
+                source.retry_hint()
+            }
 
             Error::Cast { source, .. } => source.retry_hint(),
             Error::ExecuteAdminFunction { error, .. } => admin_external_error(error)
@@ -1189,7 +1249,6 @@ impl ErrorExt for Error {
             Error::External { source, .. } => source.retry_hint(),
             Error::BatchFlush { source, .. } => source.retry_hint(),
             Error::BuildRecordBatch { source, .. } => source.retry_hint(),
-            Error::DecodeFlightData { source, .. } => source.retry_hint(),
             Error::SqlCommon { source, .. } => source.retry_hint(),
             Error::ConvertSchema { source, .. } => source.retry_hint(),
             Error::WriteStreamToFile { source, .. } => source.retry_hint(),

@@ -68,7 +68,9 @@ const LABEL_PRESERVING_RANGE_FUNCTIONS: [&str; 20] = [
 /// labels: filtering them before sample selection could replace the latest sample with an
 /// older one (#9242).
 ///
-/// Whether a matcher reaches a scan is decided per receiving operand ([`preserves_filter`]), so
+/// `is_string_tag` checks the column type on both scans.
+///
+/// Whether a matcher reaches a scan is decided per receiving operand ([`preserves_label`]), so
 /// propagation is one-way when only one of the two can take the filter.
 pub(super) fn propagate(
     binary: &BinaryExpr,
@@ -76,6 +78,7 @@ pub(super) fn propagate(
     right_tags: &[String],
     left_field_labels: &[String],
     right_field_labels: &[String],
+    is_string_tag: impl Fn(&str) -> bool,
 ) -> Option<BinaryExpr> {
     match try_propagate(
         binary,
@@ -83,6 +86,7 @@ pub(super) fn propagate(
         right_tags,
         left_field_labels,
         right_field_labels,
+        is_string_tag,
     ) {
         Ok(rewritten) => Some(rewritten),
         Err(reason) => {
@@ -92,6 +96,90 @@ pub(super) fn propagate(
     }
 }
 
+/// Finds scan-only matchers for a native tree with two selector occurrences.
+/// The outer aggregations are unaffected because the binary result is unchanged.
+pub(super) fn native_scan_matchers(
+    expr: &Expr,
+    left_source_tags: &[String],
+    right_source_tags: &[String],
+    is_string_tag: impl Fn(&str) -> bool,
+) -> Option<[Vec<Matcher>; 2]> {
+    let binary = match expr {
+        Expr::Paren(paren) => {
+            return native_scan_matchers(
+                &paren.expr,
+                left_source_tags,
+                right_source_tags,
+                is_string_tag,
+            );
+        }
+        Expr::Aggregate(aggregate)
+            if partitions_by_grouping_labels(aggregate) || ranks_by_grouping_labels(aggregate) =>
+        {
+            return native_scan_matchers(
+                &aggregate.expr,
+                left_source_tags,
+                right_source_tags,
+                is_string_tag,
+            );
+        }
+        Expr::Binary(binary) => binary,
+        _ => return None,
+    };
+    let modifier = binary.modifier.as_ref()?;
+    let Some(LabelModifier::Include(on)) = modifier.matching.as_ref() else {
+        return None;
+    };
+    let (tags, one_side) = match &modifier.card {
+        VectorMatchCardinality::OneToMany(_) => (left_source_tags, binary.lhs.as_ref()),
+        VectorMatchCardinality::ManyToOne(_) => (right_source_tags, binary.rhs.as_ref()),
+        _ => return None,
+    };
+    let one_tags = explicit_unique_output_labels(one_side)?;
+    if one_tags
+        .iter()
+        .any(|tag| !tags.contains(tag) || !on.labels.contains(tag))
+        || on.labels.iter().any(|tag| !one_tags.contains(tag))
+    {
+        return None;
+    }
+    let (left_tags, right_tags) = match &modifier.card {
+        VectorMatchCardinality::OneToMany(_) => (one_tags, right_source_tags),
+        _ => (left_source_tags, one_tags),
+    };
+    let mut original = binary.clone();
+    let mut rewritten = propagate(binary, left_tags, right_tags, &[], &[], |label| {
+        preserves_label(&binary.lhs, label, false)
+            && preserves_label(&binary.rhs, label, false)
+            && is_string_tag(label)
+    })?;
+    let additions = |before: &mut Expr, after: &mut Expr| {
+        let before = selector_matchers(before)?;
+        let after = selector_matchers(after)?;
+        Some(
+            after
+                .matchers
+                .iter()
+                .filter(|matcher| !before.matchers.contains(matcher))
+                .cloned()
+                .collect(),
+        )
+    };
+    Some([
+        additions(&mut original.lhs, &mut rewritten.lhs)?,
+        additions(&mut original.rhs, &mut rewritten.rhs)?,
+    ])
+}
+
+/// Proves that a grouped operand's output labels are exactly its explicit grouping set.
+fn explicit_unique_output_labels(expr: &Expr) -> Option<&[String]> {
+    let aggregate = unique_grouping_aggregate(expr)?;
+    let Some(LabelModifier::Include(labels)) = &aggregate.modifier else {
+        return None;
+    };
+    Some(&labels.labels)
+}
+
 /// `Err` carries why the rewrite does not apply, for [`propagate`] to log.
 fn try_propagate(
     binary: &BinaryExpr,
@@ -99,6 +187,7 @@ fn try_propagate(
     right_tags: &[String],
     left_field_labels: &[String],
     right_field_labels: &[String],
+    is_string_tag: impl Fn(&str) -> bool,
 ) -> Result<BinaryExpr, &'static str> {
     if !matches!(
         binary.op.id(),
@@ -132,7 +221,7 @@ fn try_propagate(
     };
     if let Some(modifier) = &binary.modifier {
         let unique_on_matching_labels = |expr: &Expr, tags: &[String]| {
-            has_unique_aggregate_output(expr) && tags.iter().all(&is_matching_label)
+            unique_grouping_aggregate(expr).is_some() && tags.iter().all(&is_matching_label)
         };
         let supported_cardinality = match &modifier.card {
             VectorMatchCardinality::OneToOne => true,
@@ -159,7 +248,11 @@ fn try_propagate(
         .matchers
         .iter()
         .chain(&right.matchers)
-        .filter(|matcher| is_matching_label(&matcher.name) && !matches_every_value(matcher))
+        .filter(|matcher| {
+            is_matching_label(&matcher.name)
+                && !matches_every_value(matcher)
+                && is_string_tag(&matcher.name)
+        })
         .cloned()
         .collect::<Vec<_>>();
 
@@ -169,7 +262,7 @@ fn try_propagate(
             (&mut left.matchers, &binary.lhs),
             (&mut right.matchers, &binary.rhs),
         ] {
-            if !target.contains(&matcher) && preserves_filter(operand, &matcher.name) {
+            if !target.contains(&matcher) && preserves_label(operand, &matcher.name, true) {
                 target.push(matcher.clone());
                 changed = true;
             }
@@ -210,18 +303,17 @@ fn ranks_by_grouping_labels(aggregate: &AggregateExpr) -> bool {
     matches!(aggregate.op.id(), token::T_TOPK | token::T_BOTTOMK)
 }
 
-/// Whether a partitioning aggregate proves the operand emits at most one series per combination
-/// of its output labels; ranking narrows its input, so it inherits the proof. Uniqueness per
-/// *match signature* additionally requires every output label to be a matching label, which the
-/// caller checks.
-fn has_unique_aggregate_output(expr: &Expr) -> bool {
+/// Finds the aggregate that proves uniqueness per combination of output labels. Ranking narrows
+/// its input, so it inherits the proof. The caller checks that every output label participates in
+/// matching.
+fn unique_grouping_aggregate(expr: &Expr) -> Option<&AggregateExpr> {
     match expr {
-        Expr::Paren(paren) => has_unique_aggregate_output(&paren.expr),
-        Expr::Aggregate(aggregate) if partitions_by_grouping_labels(aggregate) => true,
+        Expr::Paren(paren) => unique_grouping_aggregate(&paren.expr),
+        Expr::Aggregate(aggregate) if partitions_by_grouping_labels(aggregate) => Some(aggregate),
         Expr::Aggregate(aggregate) if ranks_by_grouping_labels(aggregate) => {
-            has_unique_aggregate_output(&aggregate.expr)
+            unique_grouping_aggregate(&aggregate.expr)
         }
-        _ => false,
+        _ => None,
     }
 }
 
@@ -242,25 +334,29 @@ fn vector_operand_is_lhs(binary: &BinaryExpr) -> Option<bool> {
     }
 }
 
-/// Whether adding a matcher on `label` to the scan [`selector_matchers`] finds leaves the
-/// operand's output equal to the subset of its unfiltered output that satisfies the matcher.
-/// A filter may cross an aggregate only when it removes whole groups: in particular, a label
-/// retained by topk is not necessarily one of its partitioning labels.
-fn preserves_filter(expr: &Expr, label: &str) -> bool {
+/// Whether the selector's label reaches the join. When pushing a filter down through a
+/// receiving operand, ranking must also partition by the label to keep the same candidates
+/// within every surviving group.
+fn preserves_label(expr: &Expr, label: &str, pushing_filter: bool) -> bool {
     match expr {
         Expr::VectorSelector(_) => true,
-        Expr::Paren(paren) => preserves_filter(&paren.expr, label),
+        Expr::Paren(paren) => preserves_label(&paren.expr, label, pushing_filter),
         Expr::Aggregate(aggregate) => {
-            let partition_label = match &aggregate.modifier {
-                Some(LabelModifier::Include(labels)) => labels.labels.iter().any(|x| x == label),
-                Some(LabelModifier::Exclude(labels)) => labels.labels.iter().all(|x| x != label),
-                None => false,
-            };
-            partition_label && preserves_filter(&aggregate.expr, label)
+            let preserves = (ranks_by_grouping_labels(aggregate) && !pushing_filter)
+                || match &aggregate.modifier {
+                    Some(LabelModifier::Include(labels)) => {
+                        labels.labels.iter().any(|x| x == label)
+                    }
+                    Some(LabelModifier::Exclude(labels)) => {
+                        labels.labels.iter().all(|x| x != label)
+                    }
+                    None => false,
+                };
+            preserves && preserves_label(&aggregate.expr, label, pushing_filter)
         }
         Expr::Binary(binary) => match vector_operand_is_lhs(binary) {
-            Some(true) => preserves_filter(&binary.lhs, label),
-            Some(false) => preserves_filter(&binary.rhs, label),
+            Some(true) => preserves_label(&binary.lhs, label, pushing_filter),
+            Some(false) => preserves_label(&binary.rhs, label, pushing_filter),
             None => false,
         },
         // A rollup emits at most one output series per input series and carries its labels.
@@ -340,6 +436,7 @@ mod tests {
             &owned(right_tags),
             &owned(left_field_labels),
             &owned(right_field_labels),
+            |_| true,
         )
         .map(Expr::Binary)
     }
@@ -353,6 +450,39 @@ mod tests {
         assert_eq!(rewrite(query).unwrap(), parse(expected).unwrap(), "{query}");
         // Re-running the rewrite must be a no-op, including one-way propagation.
         assert!(rewrite(expected).is_none(), "{expected}");
+    }
+
+    #[test]
+    fn native_grouped_join_adds_only_missing_scan_matchers() {
+        let expr = parse(
+            r#"sum by (pod) ((8 * rate(a{cluster="qa",namespace=~"app"}[5m])) * on (cluster, namespace, pod) group_left() topk by (cluster, namespace, pod) (1, max by (cluster, namespace, pod) (b{host_network="false"})))"#,
+        )
+        .unwrap();
+        let names = |tags: &[&str]| tags.iter().map(|tag| tag.to_string()).collect::<Vec<_>>();
+        let left = names(&["cluster", "namespace", "pod", "container"]);
+        let right = names(&["cluster", "namespace", "pod", "host_network"]);
+        let [left_extra, right_extra] =
+            native_scan_matchers(&expr, &left, &right, |_| true).unwrap();
+        assert!(left_extra.is_empty());
+        assert_eq!(
+            vec!["cluster", "namespace"],
+            right_extra
+                .iter()
+                .map(|matcher| matcher.name.as_str())
+                .collect::<Vec<_>>(),
+        );
+        assert!(
+            native_scan_matchers(&expr, &left, &names(&["cluster", "namespace"]), |_| true)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn native_does_not_copy_a_matcher_on_a_dropped_label() {
+        let expr = parse(r#"sum by (zone) (a{host="x"}) / on (host) group_left max by (host) (b)"#)
+            .unwrap();
+        let tags = ["host".to_string(), "zone".to_string()];
+        assert!(native_scan_matchers(&expr, &tags, &tags, |_| true).is_none());
     }
 
     #[test]

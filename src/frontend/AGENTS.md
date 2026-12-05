@@ -47,6 +47,11 @@ including caches owned by pipeline and protocol handlers.
   MySQL sessions without a selected database validate explicit scopes before
   planning or executing SQL, including prepared statements; unqualified targets
   fail without falling back to `public`.
+- **COPY DATABASE** (`instance.rs`, `instance/export_database.rs`): capture export
+  tables or prepare import requests, authorize the complete resolved target set,
+  then execute that same set. Export checks both SQL write permission and
+  `COPY_TO` read permission; import permission failures must not be swallowed by
+  `continue_on_error`.
 - **Exemplar query** (`instance/exemplar.rs`): authorize all selector branches
   before resolving logical schemas or calling
   `PromQueryInterceptor::pre_execute_exemplars`. Exact metric selectors project
@@ -74,6 +79,8 @@ including caches owned by pipeline and protocol handlers.
 - **Flight bulk insert** (`instance/grpc.rs`): initializes on the first batch after
   the lazy schema handshake; checks permissions and reconciles missing columns
   through `Inserter` once per stream, then reuses the refreshed table.
+  PostgreSQL Arrow COPY delegates to this same handler via `instance/copy_in.rs`;
+  keep bulk authorization, interceptors, schema-on-write, and writes shared.
 
 - **OTLP trace lookup tables** (`instance/otlp/trace_ingest.rs`): `Instance` owns
   a shared cache of confirmed service/operation writes, which bypass batching.

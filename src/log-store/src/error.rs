@@ -93,6 +93,12 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Object store WAL I/O permit is already installed"))]
+    WalIoPermitAlreadyInstalled {
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Log store not started yet"))]
     IllegalState {
         #[snafu(implicit)]
@@ -176,16 +182,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Failed to produce records to Kafka, topic: {}, size: {}", topic, size))]
-    ProduceRecord {
-        topic: String,
-        size: usize,
-        #[snafu(implicit)]
-        location: Location,
-        #[snafu(source)]
-        error: rskafka::client::producer::Error,
-    },
-
     #[snafu(display("Failed to produce batch records to Kafka"))]
     BatchProduce {
         #[snafu(implicit)]
@@ -210,12 +206,6 @@ pub enum Error {
         location: Location,
         #[snafu(source)]
         error: rskafka::client::error::Error,
-    },
-
-    #[snafu(display("Failed to do a cast"))]
-    Cast {
-        #[snafu(implicit)]
-        location: Location,
     },
 
     #[snafu(display("Failed to encode object into json"))]
@@ -482,6 +472,12 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Object store WAL node lease is unavailable or expired"))]
+    ObjectStoreWalLeaseExpired {
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Object store WAL operation failed"))]
     ObjectStoreWal {
         source: Arc<Error>,
@@ -540,7 +536,6 @@ impl ErrorExt for Error {
             | Join { .. }
             | IllegalState { .. }
             | NoMaxValue { .. }
-            | Cast { .. }
             | EncodeJson { .. }
             | DecodeJson { .. }
             | IllegalSequence { .. }
@@ -556,11 +551,14 @@ impl ErrorExt for Error {
             | WalObjectConflict { .. }
             | WalObjectSequenceExhausted { .. }
             | WalEntryPositionExhausted { .. } => StatusCode::Unexpected,
-            WalObjectSequenceUnsettled { .. } => StatusCode::IllegalState,
+            WalObjectSequenceUnsettled { .. } | WalIoPermitAlreadyInstalled { .. } => {
+                StatusCode::IllegalState
+            }
 
             InvalidWalObject { source, .. } => source.status_code(),
             ObjectStoreWal { source, .. } => source.status_code(),
             ObjectStoreWalFailing { .. } => StatusCode::StorageUnavailable,
+            ObjectStoreWalLeaseExpired { .. } => StatusCode::RegionNotReady,
 
             // Object store related errors
             WalObjectStore { .. }
@@ -572,14 +570,6 @@ impl ErrorExt for Error {
                 StatusCode::StorageUnavailable
             }
             // Kafka producer related errors
-            ProduceRecord { error, .. } => match error {
-                rskafka::client::producer::Error::Client(error) => {
-                    rskafka_client_error_to_status_code(error)
-                }
-                rskafka::client::producer::Error::Aggregator(_)
-                | rskafka::client::producer::Error::FlushError(_)
-                | rskafka::client::producer::Error::TooLarge => StatusCode::Internal,
-            },
             BuildClient { error, .. }
             | BuildPartitionClient { error, .. }
             | BatchProduce { error, .. }
@@ -602,14 +592,7 @@ impl ErrorExt for Error {
             | StaleWalObject { .. }
             | UnconfirmedWalEpochStart { .. }
             | ObjectStoreWalFailing { .. } => RetryHint::Retryable,
-            ProduceRecord { error, .. } => match error {
-                rskafka::client::producer::Error::Client(error) => {
-                    rskafka_client_error_to_retry_hint(error)
-                }
-                rskafka::client::producer::Error::Aggregator(_)
-                | rskafka::client::producer::Error::FlushError(_)
-                | rskafka::client::producer::Error::TooLarge => RetryHint::NonRetryable,
-            },
+            ObjectStoreWalLeaseExpired { .. } => RetryHint::RetryAfterRouteRefresh,
             BuildClient { error, .. }
             | BuildPartitionClient { error, .. }
             | BatchProduce { error, .. }

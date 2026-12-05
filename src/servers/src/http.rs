@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use auth::UserProviderRef;
+use auth::{PermissionCheckerRef, UserProviderRef};
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::StatusCode as HttpStatusCode;
 use axum::middleware::Next;
@@ -57,10 +57,11 @@ use crate::batcher::BatchingProtocol;
 use crate::batcher::logical_table::LogicalTablePendingRowsBatcher;
 use crate::elasticsearch;
 use crate::error::{
-    AddressBindSnafu, AlreadyStartedSnafu, Error, InternalIoSnafu, InvalidHeaderValueSnafu, Result,
+    AlreadyStartedSnafu, Error, InternalIoSnafu, InvalidHeaderValueSnafu, Result,
     status_code_to_http_status,
 };
 use crate::http::influxdb::{influxdb_health, influxdb_ping, influxdb_write_v1, influxdb_write_v2};
+use crate::http::listener::HttpListener;
 use crate::http::otlp::OtlpState;
 use crate::http::prom_store::PromStoreState;
 use crate::http::prometheus::{
@@ -86,6 +87,7 @@ use crate::query_handler::{
 };
 use crate::request_memory_limiter::ServerMemoryLimiter;
 use crate::server::Server;
+use crate::tls::TlsOption;
 
 pub mod authorize;
 #[cfg(feature = "dashboard")]
@@ -98,6 +100,7 @@ pub mod handler;
 pub mod header;
 pub mod influxdb;
 pub mod jaeger;
+mod listener;
 pub mod logs;
 pub mod loki;
 pub mod mem_prof;
@@ -114,6 +117,7 @@ pub mod utils;
 mod workload_scheduler;
 
 pub use memory_limit::decoded_body_accounting_middleware;
+pub(crate) use memory_limit::memory_limit_middleware;
 use result::HttpOutputWriter;
 pub(crate) use timeout::DynamicTimeoutLayer;
 
@@ -198,6 +202,7 @@ pub struct HttpServer {
     router: StdMutex<Router>,
     shutdown_tx: Mutex<Option<Sender<()>>>,
     user_provider: Option<UserProviderRef>,
+    admin_checker: Option<PermissionCheckerRef>,
     memory_limiter: ServerMemoryLimiter,
 
     // server configs
@@ -280,6 +285,9 @@ impl HttpServer {
 pub struct HttpOptions {
     pub addr: String,
 
+    /// TLS options, using the same mode semantics as gRPC.
+    pub tls: TlsOption,
+
     /// Request timeout; zero disables it. Frontend raises a nonzero timeout to at least
     /// the largest active synchronous Prom or shared table batch flush interval plus one second.
     #[serde(with = "humantime_serde")]
@@ -308,6 +316,7 @@ impl Default for HttpOptions {
     fn default() -> Self {
         Self {
             addr: "127.0.0.1:4000".to_string(),
+            tls: TlsOption::default(),
             timeout: Duration::from_secs(0),
             disable_dashboard: false,
             body_limit: DEFAULT_BODY_LIMIT,
@@ -671,6 +680,7 @@ pub struct HttpServerBuilder {
     batching_protocols: Vec<BatchingProtocol>,
     logical_batching_protocols: Vec<BatchingProtocol>,
     user_provider: Option<UserProviderRef>,
+    admin_checker: Option<PermissionCheckerRef>,
     router: Router,
     memory_limiter: ServerMemoryLimiter,
 }
@@ -682,6 +692,7 @@ impl HttpServerBuilder {
             batching_protocols: Vec::new(),
             logical_batching_protocols: Vec::new(),
             user_provider: None,
+            admin_checker: None,
             router: Router::new(),
             memory_limiter: ServerMemoryLimiter::default(),
         }
@@ -895,6 +906,12 @@ impl HttpServerBuilder {
         }
     }
 
+    /// Applies the metasrv admin policy to matched routes in the admin namespace.
+    pub fn with_admin_checker(mut self, checker: PermissionCheckerRef) -> Self {
+        self.admin_checker = Some(checker);
+        self
+    }
+
     pub fn with_extra_router(self, router: Router) -> Self {
         Self {
             router: self.router.merge(router),
@@ -922,6 +939,7 @@ impl HttpServerBuilder {
             batching_protocols: self.batching_protocols.clone(),
             logical_batching_protocols: self.logical_batching_protocols.clone(),
             user_provider: self.user_provider,
+            admin_checker: self.admin_checker,
             shutdown_tx: Mutex::new(None),
             router: StdMutex::new(self.router),
             bind_addr: None,
@@ -957,6 +975,7 @@ impl HttpServerBuilder {
             batching_protocols: self.batching_protocols.clone(),
             logical_batching_protocols: self.logical_batching_protocols.clone(),
             user_provider: self.user_provider.clone(),
+            admin_checker: self.admin_checker.clone(),
             shutdown_tx: Mutex::new(None),
             router: StdMutex::new(self.router.clone()),
             bind_addr: None,
@@ -976,6 +995,7 @@ impl HttpServerBuilder {
                 batching_protocols: self.batching_protocols,
                 logical_batching_protocols: self.logical_batching_protocols,
                 user_provider: self.user_provider.clone(),
+                admin_checker: self.admin_checker.clone(),
                 shutdown_tx: Mutex::new(None),
                 router: StdMutex::new(self.router),
                 bind_addr: None,
@@ -1056,6 +1076,15 @@ impl HttpServer {
             }
         }
 
+        if let Some(checker) = &self.admin_checker {
+            let state = AuthState::new(self.user_provider.clone())
+                .with_permission_checker(Some(checker.clone()));
+            router = router.route_layer(middleware::from_fn_with_state(
+                state,
+                authorize::check_admin_auth,
+            ));
+        }
+
         // Add a layer to collect HTTP metrics for axum.
         router = router.route_layer(middleware::from_fn(http_metrics_layer));
 
@@ -1109,7 +1138,7 @@ impl HttpServer {
                     // memory limit layer - must be before body is consumed
                     .layer(middleware::from_fn_with_state(
                         self.memory_limiter.clone(),
-                        memory_limit::memory_limit_middleware,
+                        memory_limit_middleware,
                     ))
                     // auth layer
                     .layer(middleware::from_fn_with_state(
@@ -1129,8 +1158,10 @@ impl HttpServer {
             );
 
         // Debug handlers are part of the complete router; the API listener hides
-        // them through the outer namespace guard applied below.
-        let router = router.nest(
+        // them through the outer namespace guard applied below. They are added
+        // after the middleware stack above, so they need their own auth layer,
+        // applied outside `nest` so that it sees the full `/debug/...` path.
+        let debug_router = Router::new().nest(
             "/debug",
             Router::new()
                 // handler for changing log level dynamically
@@ -1173,6 +1204,14 @@ impl HttpServer {
                         ),
                 ),
         );
+        // `merge` keeps the fallback of its argument, so merge the main router into
+        // the debug router to keep the middleware stack on unmatched paths.
+        let router = debug_router
+            .layer(middleware::from_fn_with_state(
+                AuthState::new(self.user_provider.clone()),
+                authorize::check_http_auth,
+            ))
+            .merge(router);
 
         // Seal the API listener last: this is the outermost layer, applied after
         // all middleware, debug routes and any caller/plugin routes, so that only
@@ -1696,14 +1735,10 @@ impl Server for HttpServer {
             );
 
             let app = self.build(self.make_app())?;
-            let listener = tokio::net::TcpListener::bind(listening)
-                .await
-                .context(AddressBindSnafu { addr: listening })?
-                .tap_io(|tcp_stream| {
-                    if let Err(e) = tcp_stream.set_nodelay(true) {
-                        error!(e; "Failed to set TCP_NODELAY on incoming connection");
-                    }
-                });
+            let listener = HttpListener::bind(listening, &self.options.tls)
+                .await?
+                // TapIo preserves SocketAddr connect-info for a custom listener.
+                .tap_io(|_| {});
             let serve = axum::serve(
                 listener,
                 app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -2011,6 +2046,97 @@ mod test {
         assert!(!is_api_listener_path("/metrics"));
         assert!(!is_api_listener_path("/status/plugin"));
         assert!(!is_api_listener_path("/health"));
+    }
+
+    #[tokio::test]
+    async fn debug_routes_require_auth_when_provider_is_configured() {
+        let server = HttpServerBuilder::new(HttpOptions::default()).build();
+        let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+        assert_eq!(
+            client
+                .get("/debug/workload_scheduler")
+                .send()
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        let response = client
+            .get("/no_such_path")
+            .header("Origin", "https://example.com")
+            .send()
+            .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(
+            response
+                .headers()
+                .contains_key(http::header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        );
+
+        let provider =
+            auth::static_user_provider_from_option("static_user_provider:cmd:user=password")
+                .unwrap();
+        let server = HttpServerBuilder::new(HttpOptions::default())
+            .with_user_provider(Arc::new(provider))
+            .build();
+        let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+        assert_eq!(
+            client
+                .get("/debug/workload_scheduler")
+                .send()
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .post("/debug/log_level")
+                .body("info")
+                .send()
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .get("/debug/workload_scheduler")
+                .header("Authorization", "Basic dXNlcjpwYXNzd29yZA==")
+                .send()
+                .await
+                .status(),
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_auth_is_independent_of_debug_database_access() {
+        let provider = auth::tests::MockUserProvider {
+            schema: "operations".to_string(),
+            ..Default::default()
+        };
+        let server = HttpServerBuilder::new(HttpOptions::default())
+            .with_user_provider(Arc::new(provider))
+            .with_admin_checker(auth::DefaultPermissionChecker::arc())
+            .with_extra_router(
+                Router::new().route("/admin/plugin", routing::get(|| async { StatusCode::OK })),
+            )
+            .build();
+        let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+        for (path, expected) in [
+            ("/admin/plugin", StatusCode::OK),
+            ("/debug/workload_scheduler", StatusCode::UNAUTHORIZED),
+            ("/debug/workload_scheduler?db=operations", StatusCode::OK),
+        ] {
+            assert_eq!(
+                client
+                    .get(path)
+                    .header("Authorization", "Basic Z3JlcHRpbWU6Z3JlcHRpbWU=")
+                    .send()
+                    .await
+                    .status(),
+                expected,
+                "{path}"
+            );
+        }
     }
 
     #[tokio::test]

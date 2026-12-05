@@ -17,9 +17,7 @@ use std::{fmt, mem};
 use snafu::ensure;
 use tokio::sync::{OwnedSemaphorePermit, TryAcquireError};
 
-use crate::error::{
-    MemoryAcquireTimeoutSnafu, MemoryLimitExceededSnafu, MemorySemaphoreClosedSnafu, Result,
-};
+use crate::error::{MemoryAcquireTimeoutSnafu, MemoryLimitExceededSnafu, Result};
 use crate::manager::{MemoryMetrics, MemoryQuota, UnlimitedMemoryQuota};
 use crate::policy::OnExhaustedPolicy;
 
@@ -122,12 +120,7 @@ impl<M: MemoryMetrics> MemoryGuard<M> {
                     }
                 );
 
-                let additional_permit = quota
-                    .semaphore
-                    .clone()
-                    .acquire_many_owned(additional_permits)
-                    .await
-                    .map_err(|_| MemorySemaphoreClosedSnafu.build())?;
+                let additional_permit = quota.acquire_permits(additional_permits).await?;
 
                 permit.merge(additional_permit);
                 quota.update_in_use_metric();
