@@ -104,9 +104,10 @@ pub struct CompatibilitySidecar {
 
 /// A charge reserved by the ledger and possibly shared by several records.
 ///
-/// The reservation must cover the shared data and the `Arc<ChargeGuard>`
-/// wrapper allocation; the wrapper is not free. Clones share one charge, and
-/// it is released only when the last reference is dropped.
+/// The reservation must cover the shared backing allocation and the
+/// `Arc<ChargeGuard>` wrapper allocation; the wrapper is not free. Cloning the
+/// `Arc` only increments its reference count and allocates nothing. The charge
+/// is counted once and released only when the last reference is dropped.
 pub type SharedCharge = Arc<ChargeGuard>;
 
 /// The retained-charge estimate supplied when a record is constructed.
@@ -118,19 +119,20 @@ pub type SharedCharge = Arc<ChargeGuard>;
 pub enum RecordCharge {
     /// The caller can account for every retained allocation of this record.
     Estimated {
-        /// Conservative estimate of every dynamic allocation this record owns
-        /// exclusively, whether held directly or through another owned object:
-        /// requests, sidecars, maps, buffers, nested objects, and `shared`'s
-        /// backing buffer. Containers are estimated by retained capacity, not
-        /// logical length. The inline `Record` fields and `Vec` header are
-        /// covered by fixed overhead; allocations charged through `shared` are
-        /// excluded.
+        /// Conservative estimate of the dynamic memory owned exclusively by
+        /// this record: the retained request, sidecar and other nested
+        /// allocations, their retained capacities, and the backing buffer of
+        /// the `shared` guard vector. It excludes every allocation represented
+        /// by a [`SharedCharge`], which is charged once through that shared
+        /// guard instead. The inline `Record` fields and `Vec` headers are
+        /// covered by fixed overhead.
         exclusive_bytes: u64,
         /// Guards for allocations shared with other queue records. Each guard
-        /// must belong to the admitting ledger. The reservation creating the
-        /// guard must include its `Arc<ChargeGuard>` wrapper in addition to the
-        /// shared data; the shared charge is counted once for all holders, not
-        /// in `exclusive_bytes`, and is released by the last reference.
+        /// must belong to the admitting ledger. The reservation that created
+        /// the guard covers the shared backing allocation and its
+        /// `Arc<ChargeGuard>` wrapper; the shared charge is counted once for
+        /// all holders, not in `exclusive_bytes`, and is released by the last
+        /// reference. Cloning a guard does not allocate.
         shared: Vec<SharedCharge>,
     },
     /// The caller cannot provide a safe estimate for the retained charge;

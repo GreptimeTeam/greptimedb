@@ -124,8 +124,9 @@ impl MemoryLedger {
     }
 
     /// Reserves exactly `bytes` for a shared or already-materialized allocation.
-    /// A caller creating a `SharedCharge` must include the `Arc<ChargeGuard>`
-    /// wrapper in `bytes`; this method adds no wrapper overhead.
+    /// A caller creating a `SharedCharge` must include the shared backing
+    /// allocation and the `Arc<ChargeGuard>` wrapper in `bytes`; this method
+    /// adds no wrapper overhead.
     pub fn reserve(&self, bytes: u64) -> Result<ChargeGuard, RejectReason> {
         let mut state = self.state.lock().map_err(|_| RejectReason::Poisoned)?;
         let retained_bytes = state
