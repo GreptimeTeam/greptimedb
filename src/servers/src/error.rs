@@ -556,7 +556,7 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Invalid Loki JSON request: {}", msg))]
+    #[snafu(display("Invalid Loki request: {}", msg))]
     InvalidLokiPayload {
         msg: String,
         #[snafu(implicit)]
