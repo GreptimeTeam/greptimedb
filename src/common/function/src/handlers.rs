@@ -26,6 +26,7 @@ use common_meta::rpc::procedure::{
 use common_query::Output;
 use common_query::error::Result;
 use session::context::QueryContextRef;
+use store_api::region_request::RegionCompactRequest;
 use store_api::storage::RegionId;
 use table::requests::{
     BuildIndexTableRequest, CompactTableRequest, DeleteRequest, FlushTableRequest, InsertRequest,
@@ -69,6 +70,7 @@ pub trait TableMutationHandler: Send + Sync {
     async fn compact_region(
         &self,
         region_id: RegionId,
+        request: RegionCompactRequest,
         ctx: QueryContextRef,
     ) -> Result<AffectedRows>;
 
