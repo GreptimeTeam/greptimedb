@@ -422,6 +422,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return RegionEditDispatch::Rejected;
         }
 
+        #[cfg(test)]
+        super::staging_binding_pause::pause_before_writability_check(region_id);
+
         if !region.is_writable() || self.scheduler_blocks_region_edits(region_id) {
             if matches!(
                 region.state(),
@@ -447,7 +450,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             mut edit,
             waiters,
             preload_sst_cache,
-            staging_partition_expr: _,
+            staging_partition_expr: staging_binding,
         } = request;
         let RegionEditKind::Import { external } = kind;
         let preparation = prepare_region_edit(&region, &mut edit, external);
@@ -457,8 +460,11 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return RegionEditDispatch::Rejected;
         }
 
+        // A bound edit belongs to the staging session it names: starting it must be a CAS from
+        // `Staging`, so a role cycle that ended that staging rejects the edit instead of
+        // committing it as an ordinary one.
         // Allow retrieving `is_staging` before spawn the edit region task.
-        let is_staging = region.is_staging();
+        let is_staging = staging_binding.is_some() || region.is_staging();
         let expect_state = if is_staging {
             RegionLeaderState::Staging
         } else {
