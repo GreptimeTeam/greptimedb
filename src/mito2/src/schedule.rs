@@ -42,6 +42,11 @@ impl CancellableTaskState {
         self.started.store(true, Ordering::Relaxed);
     }
 
+    /// A rejected remote submission is waiting for a local slot again.
+    pub(crate) fn mark_requeued(&self) {
+        self.started.store(false, Ordering::Relaxed);
+    }
+
     /// Returns whether the executor has started this task.
     pub(crate) fn started(&self) -> bool {
         self.started.load(Ordering::Relaxed)
