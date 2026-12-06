@@ -29,7 +29,6 @@ use axum::response::IntoResponse;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use common_base::regex_pattern::NAME_PATTERN_REG;
-use common_error::ext::ErrorExt;
 use common_query::prelude::greptime_timestamp;
 use common_telemetry::{debug, error};
 use operator::insert::SPLUNK_PK_METADATA_ORDER_KEY;
@@ -42,7 +41,7 @@ use serde_json::{Deserializer, json};
 use session::context::{Channel, QueryContext, QueryContextRef};
 use vrl::value::{KeyString, Value as VrlValue};
 
-use crate::error::{Result, status_code_to_http_status};
+use crate::error::{Result, error_to_http_status};
 use crate::http::HttpResponse;
 use crate::http::event::{
     LogIngesterQueryParams, LogState, PipelineIngestRequest, execute_log_context_req,
@@ -590,7 +589,7 @@ async fn resolve_pipeline_and_ingest(
         Err(e) => {
             error!(e; "failed to ingest splunk hec events");
             // client errors -> HEC code 6, else 8.
-            let status = status_code_to_http_status(&e.status_code());
+            let status = error_to_http_status(&e);
             let code = if status.is_client_error() { 6 } else { 8 };
             let msg = e.to_string();
             hec_response(status, code, &msg)

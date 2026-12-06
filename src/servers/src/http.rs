@@ -1207,11 +1207,46 @@ impl HttpServer {
     }
 
     fn request_timeout_status_code(request: &Request) -> HttpStatusCode {
-        if request.uri().path() == "/v1/prometheus/write" {
+        if Self::is_write_path(request.uri().path()) {
             HttpStatusCode::GATEWAY_TIMEOUT
         } else {
             HttpStatusCode::REQUEST_TIMEOUT
         }
+    }
+
+    fn is_write_path(path: &str) -> bool {
+        let Some(rest) = path
+            .strip_prefix('/')
+            .and_then(|p| p.strip_prefix(HTTP_API_VERSION))
+        else {
+            return false;
+        };
+
+        matches!(
+            rest,
+            "/prometheus/write"
+                | "/influxdb/write"
+                | "/influxdb/api/v2/write"
+                | "/opentsdb/api/put"
+                | "/loki/api/v1/push"
+                | "/events/logs"
+                | "/events/ingest"
+                | "/logs"
+                | "/ingest"
+                | "/splunk/services/collector"
+                | "/splunk/services/collector/event"
+                | "/splunk/services/collector/event/1.0"
+                | "/splunk/services/collector/raw"
+                | "/splunk/services/collector/raw/1.0"
+                | "/elasticsearch/_bulk"
+        ) || rest.starts_with("/otlp/v1/")
+            || Self::is_elasticsearch_index_bulk_path(rest)
+    }
+
+    fn is_elasticsearch_index_bulk_path(rest: &str) -> bool {
+        rest.strip_prefix("/elasticsearch/")
+            .and_then(|s| s.strip_suffix("/_bulk"))
+            .is_some_and(|index| !index.is_empty() && !index.contains('/'))
     }
 
     fn route_metrics<S>(metrics_handler: MetricsHandler) -> Router<S> {
@@ -2469,6 +2504,38 @@ mod test {
 
         let res = client.post("/v1/prometheus/write").send().await;
         assert_eq!(res.status(), StatusCode::GATEWAY_TIMEOUT);
+
+        assert!(HttpServer::is_write_path("/v1/prometheus/write"));
+        assert!(HttpServer::is_write_path("/v1/otlp/v1/metrics"));
+        assert!(HttpServer::is_write_path("/v1/otlp/v1/traces"));
+        assert!(HttpServer::is_write_path("/v1/otlp/v1/logs"));
+        assert!(HttpServer::is_write_path("/v1/influxdb/write"));
+        assert!(HttpServer::is_write_path("/v1/influxdb/api/v2/write"));
+        assert!(HttpServer::is_write_path("/v1/opentsdb/api/put"));
+        assert!(HttpServer::is_write_path("/v1/loki/api/v1/push"));
+        assert!(HttpServer::is_write_path("/v1/events/logs"));
+        assert!(HttpServer::is_write_path("/v1/ingest"));
+        assert!(HttpServer::is_write_path("/v1/splunk/services/collector"));
+        assert!(HttpServer::is_write_path(
+            "/v1/splunk/services/collector/event"
+        ));
+        assert!(HttpServer::is_write_path(
+            "/v1/splunk/services/collector/event/1.0"
+        ));
+        assert!(HttpServer::is_write_path(
+            "/v1/splunk/services/collector/raw"
+        ));
+        assert!(HttpServer::is_write_path(
+            "/v1/splunk/services/collector/raw/1.0"
+        ));
+        assert!(HttpServer::is_write_path("/v1/elasticsearch/_bulk"));
+        assert!(HttpServer::is_write_path(
+            "/v1/elasticsearch/my_index/_bulk"
+        ));
+        assert!(!HttpServer::is_write_path("/v1/elasticsearch/_license"));
+        assert!(!HttpServer::is_write_path("/v1/elasticsearch/"));
+        assert!(!HttpServer::is_write_path("/test/timeout"));
+        assert!(!HttpServer::is_write_path("/v1/sql"));
 
         let now = Instant::now();
         let res = client
