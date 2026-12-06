@@ -193,10 +193,12 @@ impl KeyValue<'_> {
 
 /// Decodes a value of rows that mito2 already validated: `WriteRequest::new` converts every column
 /// type, which checks its type extension, and decodes every list and struct value once, whatever
-/// the primary key encoding.
+/// the primary key encoding. WAL replay does the same for entries written by older releases,
+/// replacing a column type that doesn't convert with the region column's type.
 fn decode_validated_value<'a>(value: &'a api::v1::Value, column: &'a ColumnSchema) -> ValueRef<'a> {
-    api::helper::pb_value_to_value_ref(value, column.datatype_extension.as_ref())
-        .expect("column types and list/struct values are validated by WriteRequest::new")
+    api::helper::pb_value_to_value_ref(value, column.datatype_extension.as_ref()).expect(
+        "column types and list/struct values are validated by WriteRequest::new and WAL replay",
+    )
 }
 
 /// Helper to read rows in key, value order for sparse data.

@@ -20,11 +20,14 @@ use std::sync::atomic::{AtomicI64, AtomicU64};
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
-use api::v1::WalEntry;
+use api::helper::{ColumnDataTypeWrapper, pb_value_to_value_ref};
+use api::v1::value::ValueData;
+use api::v1::{Rows, WalEntry};
 use arrow_schema::extension::ExtensionType;
 use common_telemetry::{debug, error, info, warn};
 use common_wal::options::WalOptions;
 use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
+use datatypes::prelude::ConcreteDataType;
 use futures::StreamExt;
 use futures::future::BoxFuture;
 use log_store::kafka::log_store::KafkaLogStore;
@@ -53,8 +56,9 @@ use crate::config::MitoConfig;
 use crate::engine::region_hook::RegionHookRef;
 use crate::error;
 use crate::error::{
-    DataTypeMismatchSnafu, EmptyRegionDirSnafu, InvalidMetadataSnafu, InvalidRegionOptionsSnafu,
-    ObjectStoreNotFoundSnafu, RegionCorruptedSnafu, Result, StaleLogEntrySnafu,
+    ConvertColumnDataTypeSnafu, DataTypeMismatchSnafu, EmptyRegionDirSnafu, InvalidMetadataSnafu,
+    InvalidRegionOptionsSnafu, ObjectStoreNotFoundSnafu, RegionCorruptedSnafu, Result,
+    StaleLogEntrySnafu,
 };
 use crate::lease::NodeLease;
 use crate::manifest::action::{RegionManifest, cap_wal_release};
@@ -1079,7 +1083,11 @@ pub(crate) async fn replay_entry(
         None,
         WriteSource::WalReplay,
     );
-    for mutation in entry.mutations {
+    let region_metadata = region_write_ctx.version().metadata.clone();
+    for mut mutation in entry.mutations {
+        if let Some(rows) = &mut mutation.rows {
+            normalize_replayed_rows(region_id, &region_metadata, rows)?;
+        }
         rows_replayed += mutation
             .rows
             .as_ref()
@@ -1096,7 +1104,6 @@ pub(crate) async fn replay_entry(
         );
     }
 
-    let region_metadata = region_write_ctx.version().metadata.clone();
     for bulk_entry in entry.bulk_entries {
         let mut part = BulkPart::try_from(bulk_entry)?;
         // The entry may miss columns added by a concurrent alter if it was
@@ -1129,6 +1136,74 @@ pub(crate) async fn replay_entry(
     // parts) are installed, matching the write path ordering.
     region_write_ctx.write_memtables().await;
     Ok(rows_replayed)
+}
+
+/// Replaces each column type of a replayed mutation that doesn't convert with the type of the
+/// region column of the same name, then checks that the list and struct values decode.
+///
+/// Releases before gRPC column types were converted with `TryFrom` truncated a decimal precision
+/// or scale (`as u8`, `as i8`) when they compared a put with the region schema, and didn't compare
+/// sparse puts at all. Their WAL entries can carry type extensions that `WriteRequest::new` now
+/// refuses, while the memtable stored those rows with the region column's type, so the replay
+/// keeps that type. A column that still can't be decoded fails the replay with an error, since
+/// `KeyValues` decodes values that are known to be valid.
+fn normalize_replayed_rows(
+    region_id: RegionId,
+    metadata: &RegionMetadata,
+    rows: &mut Rows,
+) -> Result<()> {
+    for column in &mut rows.schema {
+        let is_valid_type =
+            ColumnDataTypeWrapper::try_new(column.datatype, column.datatype_extension.clone())
+                .and_then(ConcreteDataType::try_from)
+                .is_ok();
+        if is_valid_type {
+            continue;
+        }
+        let region_column = metadata
+            .column_by_name(&column.column_name)
+            .with_context(|| RegionCorruptedSnafu {
+                region_id,
+                reason: format!(
+                    "WAL column {} has an invalid type and is not in the region",
+                    column.column_name
+                ),
+            })?;
+        let region_type = &region_column.column_schema.data_type;
+        let (datatype, datatype_extension) = ColumnDataTypeWrapper::try_from(region_type.clone())
+            .with_context(|_| ConvertColumnDataTypeSnafu {
+                reason: format!(
+                    "no protobuf type for column {} ({region_type:?})",
+                    column.column_name
+                ),
+            })?
+            .into_parts();
+        warn!(
+            "Replaying WAL of region {}: column {} has an invalid type, using the region type {:?}",
+            region_id, column.column_name, region_type
+        );
+        column.datatype = datatype as i32;
+        column.datatype_extension = datatype_extension;
+    }
+
+    for row in &rows.rows {
+        for (value, column) in row.values.iter().zip(&rows.schema) {
+            if !matches!(
+                value.value_data,
+                Some(ValueData::ListValue(_) | ValueData::StructValue(_))
+            ) {
+                continue;
+            }
+            pb_value_to_value_ref(value, column.datatype_extension.as_ref()).map_err(|err| {
+                RegionCorruptedSnafu {
+                    region_id,
+                    reason: format!("invalid value in WAL column {}: {err}", column.column_name),
+                }
+                .build()
+            })?;
+        }
+    }
+    Ok(())
 }
 
 /// A task to load and fill the region file cache.
