@@ -37,9 +37,11 @@ use common_time::Timestamp;
 use datatypes::arrow::datatypes::SchemaRef;
 use datatypes::arrow::record_batch::RecordBatch;
 use mito_codec::key_values::KeyValue;
+use mito_codec::row_converter::{PrimaryKeyCodec, SortField, build_primary_key_codec_with_fields};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, serde_as};
+use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::RegionMetadataRef;
 use store_api::mito_engine_options::FloatFieldEncoding;
 use store_api::storage::{ColumnId, FileId, RegionId, SequenceNumber, SequenceRange};
@@ -62,7 +64,7 @@ use crate::memtable::{
     AllocTracker, BoxedBatchIterator, BoxedRecordBatchIterator, EncodedBulkPart, EncodedRange,
     IterBuilder, KeyValues, MemScanMetrics, MemoryCharge, Memtable, MemtableBuilder, MemtableId,
     MemtableRange, MemtableRangeContext, MemtableRanges, MemtableRef, MemtableStats, RangesOptions,
-    group_by_sequence,
+    group_by_sequence, partition_expr_references_column, region_partition_holds,
 };
 use crate::read::flat_dedup::{FlatDedupIterator, FlatLastNonNull, FlatLastRow};
 use crate::read::flat_merge::FlatMergeIterator;
@@ -577,6 +579,26 @@ impl Memtable for BulkMemtable {
         // Adds ranges for regular parts and encoded parts
         {
             let bulk_parts = self.parts.read().unwrap();
+            let has_fixed_rows = self.append_mode && sequence.is_none();
+            let pk_codec: Option<Arc<dyn PrimaryKeyCodec>> = (has_fixed_rows
+                && self.metadata.primary_key_encoding == PrimaryKeyEncoding::Dense)
+                .then(|| {
+                    let expr = predicate.region_partition_expr()?;
+                    let first_tag_id = *self.metadata.primary_key.first()?;
+                    let first_tag_col = self.metadata.column_by_id(first_tag_id)?;
+                    if !partition_expr_references_column(expr, &first_tag_col.column_schema.name) {
+                        return None;
+                    }
+                    Some(build_primary_key_codec_with_fields(
+                        PrimaryKeyEncoding::Dense,
+                        [(
+                            first_tag_id,
+                            SortField::new(first_tag_col.column_schema.data_type.clone()),
+                        )]
+                        .into_iter(),
+                    ))
+                })
+                .flatten();
 
             // Adds range for unordered part if not empty
             if !bulk_parts.unordered_part.is_empty()
@@ -585,6 +607,19 @@ impl Memtable for BulkMemtable {
             {
                 let part_stats = unordered_bulk_part.to_memtable_stats(&self.metadata);
                 let captured = part_stats.time_range;
+                let matches_region_partition = has_fixed_rows
+                    && predicate.region_partition_expr().is_some_and(|expr| {
+                        let pk_bounds = pk_codec.as_deref().and_then(|codec| {
+                            unordered_bulk_part
+                                .first_dense_pk_bounds_with_codec(&self.metadata, codec)
+                        });
+                        region_partition_holds(
+                            expr,
+                            &self.metadata,
+                            captured,
+                            pk_bounds.as_ref().map(|(l, h)| (l, h)),
+                        )
+                    });
                 let range = MemtableRange::new(
                     Arc::new(MemtableRangeContext::new(
                         self.id,
@@ -598,7 +633,9 @@ impl Memtable for BulkMemtable {
                         predicate.clone(),
                     )),
                     part_stats,
-                );
+                )
+                .with_has_fixed_rows(has_fixed_rows)
+                .with_matches_region_partition(matches_region_partition);
                 // The range reads a snapshot of the unordered part.
                 let range = match captured {
                     Some(time_range) => range.with_captured_time_range(time_range),
@@ -618,6 +655,20 @@ impl Memtable for BulkMemtable {
                 let part_stats = part_wrapper.part.to_memtable_stats(&self.metadata);
                 let charges = vec![part_wrapper.charge.clone()];
                 let captured = part_stats.time_range;
+                let matches_region_partition = has_fixed_rows
+                    && predicate.region_partition_expr().is_some_and(|expr| {
+                        let pk_bounds = pk_codec.as_deref().and_then(|codec| {
+                            part_wrapper
+                                .part
+                                .first_dense_pk_bounds_with_codec(&self.metadata, codec)
+                        });
+                        region_partition_holds(
+                            expr,
+                            &self.metadata,
+                            captured,
+                            pk_bounds.as_ref().map(|(l, h)| (l, h)),
+                        )
+                    });
                 let iter_builder: Box<dyn IterBuilder> = match &part_wrapper.part {
                     PartToMerge::Bulk { part, .. } => Box::new(BulkRangeIterBuilder {
                         part: part.clone(),
@@ -649,7 +700,9 @@ impl Memtable for BulkMemtable {
                         predicate.clone(),
                     )),
                     part_stats,
-                );
+                )
+                .with_has_fixed_rows(has_fixed_rows)
+                .with_matches_region_partition(matches_region_partition);
                 // Parts are immutable once added, and the range holds this one.
                 let range = match captured {
                     Some(time_range) => range.with_captured_time_range(time_range),
@@ -1236,6 +1289,25 @@ impl PartToMerge {
     /// Returns true if this is an encoded part.
     fn is_encoded(&self) -> bool {
         matches!(self, PartToMerge::Encoded { .. })
+    }
+
+    /// Extracts inclusive bounds of the leading dense primary key column.
+    fn first_dense_pk_bounds_with_codec(
+        &self,
+        metadata: &store_api::metadata::RegionMetadata,
+        converter: &dyn PrimaryKeyCodec,
+    ) -> Option<(datatypes::value::Value, datatypes::value::Value)> {
+        match self {
+            PartToMerge::Bulk { part, .. } => {
+                part.first_dense_pk_bounds_with_codec(metadata, converter)
+            }
+            PartToMerge::Multi { part, .. } => {
+                part.first_dense_pk_bounds_with_codec(metadata, converter)
+            }
+            PartToMerge::Encoded { part, .. } => {
+                part.first_dense_pk_bounds_with_codec(metadata, converter)
+            }
+        }
     }
 
     /// Gets the estimated size in bytes of this part.

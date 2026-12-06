@@ -208,6 +208,22 @@ impl BulkPart {
         }
     }
 
+    /// Extracts inclusive bounds of the leading dense primary key column using `converter`.
+    pub(crate) fn first_dense_pk_bounds_with_codec(
+        &self,
+        metadata: &RegionMetadata,
+        converter: &dyn PrimaryKeyCodec,
+    ) -> Option<(datatypes::value::Value, datatypes::value::Value)> {
+        if metadata.primary_key_encoding != PrimaryKeyEncoding::Dense {
+            return None;
+        }
+        let pk_index = primary_key_column_index(self.batch.num_columns());
+        let (low, high) = BatchStats::extract_first_tag_bounds(&self.batch, pk_index, converter)?;
+        crate::memtable::cmp_partition_values(&low, &high)?
+            .is_le()
+            .then_some((low, high))
+    }
+
     /// Fills missing columns in the BulkPart batch with default values.
     ///
     /// This function checks if the batch schema matches the region metadata schema,
@@ -1355,6 +1371,28 @@ impl EncodedBulkPart {
         }
     }
 
+    /// Extracts inclusive bounds of the leading dense primary key column from Parquet metadata.
+    pub(crate) fn first_dense_pk_bounds_with_codec(
+        &self,
+        metadata: &RegionMetadata,
+        converter: &dyn PrimaryKeyCodec,
+    ) -> Option<(datatypes::value::Value, datatypes::value::Value)> {
+        if metadata.primary_key_encoding != PrimaryKeyEncoding::Dense {
+            return None;
+        }
+        let parquet_meta = self.parquet_metadata()?;
+        let (min_bytes, max_bytes) =
+            crate::sst::parquet::metadata::extract_primary_key_range(parquet_meta, metadata)?;
+        if min_bytes > max_bytes {
+            return None;
+        }
+        let low = converter.decode_leftmost(&min_bytes).ok()??;
+        let high = converter.decode_leftmost(&max_bytes).ok()??;
+        crate::memtable::cmp_partition_values(&low, &high)?
+            .is_le()
+            .then_some((low, high))
+    }
+
     pub(crate) fn encoded_data(&self) -> EncodedData {
         match &self.payload {
             EncodedBulkPayload::Parquet(part) => EncodedData::Parquet(part.data.clone()),
@@ -1840,6 +1878,9 @@ impl BatchStats {
             .column(pk_index)
             .as_any()
             .downcast_ref::<PrimaryKeyArray>()?;
+        if pk_dict.logical_null_count() != 0 {
+            return None;
+        }
         let pk_values = pk_dict.values().as_any().downcast_ref::<BinaryArray>()?;
 
         let keys = pk_dict.keys();
@@ -1847,6 +1888,9 @@ impl BatchStats {
         let max_key = keys.value(batch.num_rows() - 1);
         let min_bytes = pk_values.value(min_key as usize);
         let max_bytes = pk_values.value(max_key as usize);
+        if min_bytes > max_bytes {
+            return None;
+        }
 
         Some((
             converter.decode_leftmost(min_bytes).ok()??,
@@ -2051,6 +2095,47 @@ impl MultiBulkPart {
     /// Returns the total number of rows across all batches.
     pub fn num_rows(&self) -> usize {
         self.total_rows
+    }
+
+    /// Extracts inclusive bounds of the leading dense primary key column across all batches.
+    pub(crate) fn first_dense_pk_bounds_with_codec(
+        &self,
+        metadata: &RegionMetadata,
+        converter: &dyn PrimaryKeyCodec,
+    ) -> Option<(datatypes::value::Value, datatypes::value::Value)> {
+        if metadata.primary_key_encoding != PrimaryKeyEncoding::Dense {
+            return None;
+        }
+        let mut bounds: Option<(datatypes::value::Value, datatypes::value::Value)> = None;
+        for batch in &self.batches {
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            let pk_index = primary_key_column_index(batch.num_columns());
+            let (low, high) = BatchStats::extract_first_tag_bounds(batch, pk_index, converter)?;
+            if !crate::memtable::cmp_partition_values(&low, &high)?.is_le() {
+                return None;
+            }
+            bounds = Some(match bounds {
+                Some((cur_low, cur_high)) => {
+                    let next_low = if crate::memtable::cmp_partition_values(&low, &cur_low)?.is_lt()
+                    {
+                        low
+                    } else {
+                        cur_low
+                    };
+                    let next_high =
+                        if crate::memtable::cmp_partition_values(&high, &cur_high)?.is_gt() {
+                            high
+                        } else {
+                            cur_high
+                        };
+                    (next_low, next_high)
+                }
+                None => (low, high),
+            });
+        }
+        bounds
     }
 
     pub(crate) fn schemas(&self) -> impl Iterator<Item = SchemaRef> + '_ {
@@ -3920,5 +4005,60 @@ mod tests {
         assert_eq!(part.sequence, replayed.min_sequence);
         assert_eq!(2, replayed.num_rows());
         assert!(replayed.batch.column_by_name("v1").is_some());
+    }
+
+    #[test]
+    fn test_extract_first_tag_bounds_rejects_null_dictionary_keys_before_indexing() {
+        let metadata = metadata_for_test();
+        let first_tag_id = metadata.primary_key[0];
+        let first_tag_col = metadata.column_by_id(first_tag_id).unwrap();
+        let converter = build_primary_key_codec_with_fields(
+            PrimaryKeyEncoding::Dense,
+            [(
+                first_tag_id,
+                SortField::new(first_tag_col.column_schema.data_type.clone()),
+            )]
+            .into_iter(),
+        );
+
+        let ts_array = Arc::new(TimestampMillisecondArray::from(vec![1000i64, 2000]));
+        let null_keys = UInt32Array::from(vec![None, None]);
+        let empty_values: ArrayRef = Arc::new(BinaryArray::from_vec(Vec::<&[u8]>::new()));
+        let pk_dict: ArrayRef = Arc::new(DictionaryArray::new(null_keys, empty_values));
+        let seq_array = Arc::new(UInt64Array::from(vec![1u64, 2]));
+        let op_array = Arc::new(UInt8Array::from(vec![1u8, 1]));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "ts",
+                ArrowDataType::Timestamp(arrow::datatypes::TimeUnit::Millisecond, None),
+                false,
+            ),
+            Field::new(
+                PRIMARY_KEY_COLUMN_NAME,
+                ArrowDataType::Dictionary(
+                    Box::new(ArrowDataType::UInt32),
+                    Box::new(ArrowDataType::Binary),
+                ),
+                true,
+            ),
+            Field::new("__sequence", ArrowDataType::UInt64, false),
+            Field::new("__op_type", ArrowDataType::UInt8, false),
+        ]));
+        let batch =
+            RecordBatch::try_new(schema, vec![ts_array, pk_dict, seq_array, op_array]).unwrap();
+        let part = BulkPart {
+            batch,
+            max_timestamp: 2000,
+            min_timestamp: 1000,
+            sequence: 2,
+            min_sequence: 1,
+            timestamp_index: 0,
+            raw_data: None,
+        };
+
+        assert_eq!(
+            part.first_dense_pk_bounds_with_codec(&metadata, &*converter),
+            None
+        );
     }
 }
