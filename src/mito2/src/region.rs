@@ -246,6 +246,15 @@ fn next_state(current: RegionRoleState, role: RegionRole) -> RoleTransition {
     }
 }
 
+/// Returns whether a drop can begin on a region in `state`, see [RegionMap::droppable_region].
+fn can_begin_drop(state: RegionRoleState, retired: bool) -> bool {
+    match state {
+        RegionRoleState::Leader(RegionLeaderState::Writable | RegionLeaderState::Staging) => true,
+        RegionRoleState::Follower => retired,
+        RegionRoleState::Leader(_) => false,
+    }
+}
+
 /// Metadata and runtime status of a region.
 ///
 /// Writing and reading a region follow a single-writer-multi-reader rule:
@@ -649,10 +658,40 @@ impl MitoRegion {
         )
     }
 
-    /// Sets the dropping state.
+    /// Sets the dropping state and returns the state it replaced: a writable leader, staging
+    /// included, or a follower if `retired` (see [RegionMap::droppable_region]). A Leader lease
+    /// or a catchup leaves a dropping region dropping, so a follower that this call moved is not
+    /// promoted before the drop stops it.
     /// You should call this method in the worker loop.
-    pub(crate) fn set_dropping(&self, expect: RegionLeaderState) -> Result<()> {
-        self.compare_exchange_state(expect, RegionRoleState::Leader(RegionLeaderState::Dropping))
+    pub(crate) fn set_dropping(&self, retired: bool) -> Result<RegionRoleState> {
+        self.manifest_ctx
+            .state
+            .fetch_update(|state| {
+                can_begin_drop(state, retired)
+                    .then_some(RegionRoleState::Leader(RegionLeaderState::Dropping))
+            })
+            .map_err(|actual| {
+                RegionStateSnafu {
+                    region_id: self.region_id,
+                    state: actual,
+                    expect: RegionRoleState::Leader(RegionLeaderState::Writable),
+                }
+                .build()
+            })
+    }
+
+    /// Returns a region whose drop failed to `previous`, the state [Self::set_dropping]
+    /// replaced, unless a role change moved it meanwhile.
+    pub(crate) fn abort_dropping(&self, previous: RegionRoleState) {
+        if let Err(actual) = self.manifest_ctx.state.compare_exchange(
+            RegionRoleState::Leader(RegionLeaderState::Dropping),
+            previous,
+        ) {
+            warn!(
+                "Region {} left the dropping state for {:?} before its drop failed",
+                self.region_id, actual
+            );
+        }
     }
 
     /// Sets the truncating state.
@@ -2910,6 +2949,30 @@ impl RegionMap {
             RegionStateSnafu {
                 region_id,
                 state: region.state(),
+                expect: RegionRoleState::Leader(RegionLeaderState::Writable),
+            }
+        );
+        Ok(region)
+    }
+
+    /// Gets a region that a drop can begin on: a writable region, or also a follower if
+    /// `retired` (`RegionDropRequest::partial_drop`). A source region retired by repartition
+    /// keeps StagingLeader leases until it is dropped, and they do not promote it once an
+    /// expired lease made it a follower.
+    pub(crate) fn droppable_region(
+        &self,
+        region_id: RegionId,
+        retired: bool,
+    ) -> Result<MitoRegionRef> {
+        let region = self
+            .get_region(region_id)
+            .context(RegionNotFoundSnafu { region_id })?;
+        let state = region.state();
+        ensure!(
+            can_begin_drop(state, retired),
+            RegionStateSnafu {
+                region_id,
+                state,
                 expect: RegionRoleState::Leader(RegionLeaderState::Writable),
             }
         );

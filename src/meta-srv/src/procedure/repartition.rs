@@ -42,6 +42,7 @@ use common_meta::key::datanode_table::RegionInfo;
 use common_meta::key::table_info::TableInfoValue;
 use common_meta::key::table_route::TableRouteValue;
 use common_meta::key::{DeserializedValueWithBytes, TableMetadataManagerRef};
+use common_meta::kv_backend::KvBackendRef;
 use common_meta::lock_key::{CatalogLock, SchemaLock, TableLock, TableNameLock};
 use common_meta::node_manager::NodeManagerRef;
 use common_meta::region_keeper::{MemoryRegionKeeperRef, OperatingRegionGuard};
@@ -157,6 +158,8 @@ pub struct Context {
     pub memory_region_keeper: MemoryRegionKeeperRef,
     pub node_manager: NodeManagerRef,
     pub leader_region_registry: LeaderRegionRegistryRef,
+    /// Metasrv's in-memory store, which holds datanode leases.
+    pub in_memory: KvBackendRef,
     pub mailbox: MailboxRef,
     pub server_addr: String,
     pub cache_invalidator: CacheInvalidatorRef,
@@ -246,6 +249,7 @@ impl Metrics {
 impl Context {
     pub fn new(
         ddl_ctx: &DdlContext,
+        in_memory: KvBackendRef,
         mailbox: MailboxRef,
         server_addr: String,
         persistent_ctx: PersistentContext,
@@ -258,6 +262,7 @@ impl Context {
             memory_region_keeper: ddl_ctx.memory_region_keeper.clone(),
             node_manager: ddl_ctx.node_manager.clone(),
             leader_region_registry: ddl_ctx.leader_region_registry.clone(),
+            in_memory,
             mailbox,
             server_addr,
             cache_invalidator: ddl_ctx.cache_invalidator.clone(),
@@ -581,8 +586,9 @@ impl RepartitionProcedure {
     /// - `RepartitionStart`: no-op, because no metadata has been updated yet.
     /// - `UpdatePartitionMetadata`: rollback table partition metadata.
     /// - `AllocateRegion` / `Dispatch` / `Collect`: rollback table partition metadata
-    ///   and allocated region metadata.
-    /// - `DeallocateRegion`: is not rollback-active.
+    ///   and allocated region metadata. In `Collect`, also deallocate the sources retired
+    ///   by the groups that succeeded.
+    /// - `DeallocateRegion`: deallocate the retired sources, nothing is rolled back.
     /// - `RepartitionEnd`: no-op.
     fn should_rollback(&self) -> bool {
         self.state
@@ -591,6 +597,34 @@ impl RepartitionProcedure {
             || self.state.as_any().is::<allocate_region::AllocateRegion>()
             || self.state.as_any().is::<dispatch::Dispatch>()
             || self.state.as_any().is::<collect::Collect>()
+            || self.state.as_any().is::<DeallocateRegion>()
+    }
+
+    /// Returns the sources retired by the groups that succeeded.
+    ///
+    /// Rollback does not restore these groups, so their retired sources stay staging until
+    /// they are deallocated.
+    fn retired_region_ids(&self) -> HashSet<store_api::storage::RegionId> {
+        let plans = &self.context.persistent_ctx.plans;
+        if self.state.as_any().is::<DeallocateRegion>() {
+            return plans
+                .iter()
+                .flat_map(|plan| plan.pending_deallocate_region_ids.iter().copied())
+                .collect();
+        }
+        let Some(collect) = self.state.as_any().downcast_ref::<collect::Collect>() else {
+            return HashSet::new();
+        };
+        collect
+            .succeeded_procedures
+            .iter()
+            .flat_map(|procedure_meta| {
+                plans[procedure_meta.plan_index]
+                    .pending_deallocate_region_ids
+                    .iter()
+                    .copied()
+            })
+            .collect()
     }
 
     fn rollback_plan_indices(&self) -> HashSet<usize> {
@@ -706,9 +740,17 @@ impl RepartitionProcedure {
 
         let table_id = self.context.persistent_ctx.table_id;
         let allocated_region_ids = self.rollback_allocated_region_ids();
+        let retired_region_ids = self.retired_region_ids();
 
         let table_lock = TableLock::Write(table_id).into();
         let _guard = procedure_ctx.provider.acquire_lock(&table_lock).await;
+
+        if self.state.as_any().is::<DeallocateRegion>() {
+            if !retired_region_ids.is_empty() {
+                DeallocateRegion::deallocate(&self.context, &retired_region_ids).await?;
+            }
+            return Ok(());
+        }
 
         self.rollback_partition_metadata().await?;
         let table_route_value = self.context.get_table_route_value().await?;
@@ -760,6 +802,12 @@ impl RepartitionProcedure {
 
         if let Err(err) = self.context.invalidate_table_cache().await {
             warn!(err; "Failed to invalidate table cache during repartition rollback, table_id: {}", table_id);
+        }
+
+        // Last, so that a drop failing on every retry can't keep the failed groups from being
+        // restored. The steps above are idempotent when the rollback is retried.
+        if !retired_region_ids.is_empty() {
+            DeallocateRegion::deallocate(&self.context, &retired_region_ids).await?;
         }
 
         Ok(())
@@ -843,6 +891,7 @@ impl Procedure for RepartitionProcedure {
 }
 
 pub struct DefaultRepartitionProcedureFactory {
+    in_memory: KvBackendRef,
     mailbox: MailboxRef,
     server_addr: String,
     gc_requirement_manager: RepartitionGcRequirementManagerRef,
@@ -850,11 +899,13 @@ pub struct DefaultRepartitionProcedureFactory {
 
 impl DefaultRepartitionProcedureFactory {
     pub fn new(
+        in_memory: KvBackendRef,
         mailbox: MailboxRef,
         server_addr: String,
         gc_requirement_manager: RepartitionGcRequirementManagerRef,
     ) -> Self {
         Self {
+            in_memory,
             mailbox,
             server_addr,
             gc_requirement_manager,
@@ -872,12 +923,14 @@ pub struct GcDisabledRepartitionProcedureFactory {
 
 impl GcDisabledRepartitionProcedureFactory {
     pub fn new(
+        in_memory: KvBackendRef,
         mailbox: MailboxRef,
         server_addr: String,
         gc_requirement_manager: RepartitionGcRequirementManagerRef,
     ) -> Self {
         Self {
             enabled_factory: DefaultRepartitionProcedureFactory::new(
+                in_memory,
                 mailbox,
                 server_addr,
                 gc_requirement_manager,
@@ -974,6 +1027,7 @@ impl RepartitionProcedureFactory for DefaultRepartitionProcedureFactory {
             to_exprs,
             Context::new(
                 ddl_ctx,
+                self.in_memory.clone(),
                 self.mailbox.clone(),
                 self.server_addr.clone(),
                 persistent_ctx,
@@ -989,6 +1043,7 @@ impl RepartitionProcedureFactory for DefaultRepartitionProcedureFactory {
         procedure_manager: &ProcedureManagerRef,
     ) -> std::result::Result<(), BoxedError> {
         // Registers the repartition procedure loader.
+        let in_memory = self.in_memory.clone();
         let mailbox = self.mailbox.clone();
         let server_addr = self.server_addr.clone();
         let moved_ddl_ctx = ddl_ctx.clone();
@@ -996,11 +1051,12 @@ impl RepartitionProcedureFactory for DefaultRepartitionProcedureFactory {
             .register_loader(
                 RepartitionProcedure::TYPE_NAME,
                 Box::new(move |json| {
+                    let in_memory = in_memory.clone();
                     let mailbox = mailbox.clone();
                     let server_addr = server_addr.clone();
                     let ddl_ctx = moved_ddl_ctx.clone();
                     let factory = move |persistent_ctx| {
-                        Context::new(&ddl_ctx, mailbox, server_addr, persistent_ctx)
+                        Context::new(&ddl_ctx, in_memory, mailbox, server_addr, persistent_ctx)
                     };
                     RepartitionProcedure::from_json(json, factory).map(|p| Box::new(p) as _)
                 }),
@@ -1044,6 +1100,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    use api::v1::region::{RegionRequest, region_request};
     use common_error::ext::{BoxedError, ErrorExt};
     use common_error::mock::MockError;
     use common_error::status_code::StatusCode;
@@ -1052,6 +1109,7 @@ mod tests {
         DatanodeWatcher, NaiveDatanodeHandler, UnexpectedErrorDatanodeHandler,
     };
     use common_meta::error;
+    use common_meta::kv_backend::memory::MemoryKvBackend;
     use common_meta::peer::Peer;
     use common_meta::region_keeper::MemoryRegionKeeper;
     use common_meta::rpc::router::{LeaderState, Region, RegionRoute};
@@ -1136,6 +1194,7 @@ mod tests {
             plan.group_id,
             &plan.source_regions,
             &plan.target_regions,
+            &plan.pending_deallocate_region_ids,
             current_region_routes,
         )
         .unwrap()
@@ -1172,6 +1231,7 @@ mod tests {
 
         Context::new(
             &ddl_ctx,
+            Arc::new(MemoryKvBackend::new()),
             env.mailbox_ctx.mailbox().clone(),
             env.server_addr.clone(),
             persistent_ctx,
@@ -1184,6 +1244,7 @@ mod tests {
         let node_manager = Arc::new(MockDatanodeManager::new(UnexpectedErrorDatanodeHandler));
         let ddl_ctx = env.ddl_context(node_manager);
         let factory = GcDisabledRepartitionProcedureFactory::new(
+            Arc::new(MemoryKvBackend::new()),
             env.mailbox_ctx.mailbox().clone(),
             env.server_addr.clone(),
             Arc::new(RepartitionGcRequirementManager::new(env.kv_backend.clone())),
@@ -1278,7 +1339,7 @@ mod tests {
         assert!(procedure.should_rollback());
 
         let procedure = test_procedure(Box::new(DeallocateRegion), test_context(&env, table_id));
-        assert!(!procedure.should_rollback());
+        assert!(procedure.should_rollback());
 
         let procedure = test_procedure(Box::new(RepartitionEnd), test_context(&env, table_id));
         assert!(!procedure.should_rollback());
@@ -1523,6 +1584,7 @@ mod tests {
         }];
         let context = Context::new(
             &ddl_ctx,
+            Arc::new(MemoryKvBackend::new()),
             env.mailbox_ctx.mailbox().clone(),
             env.server_addr.clone(),
             persistent_ctx,
@@ -1575,6 +1637,7 @@ mod tests {
         persistent_ctx.plans = vec![test_plan(table_id)];
         let context = Context::new(
             &ddl_ctx,
+            Arc::new(MemoryKvBackend::new()),
             env.mailbox_ctx.mailbox().clone(),
             env.server_addr.clone(),
             persistent_ctx,
@@ -1672,6 +1735,7 @@ mod tests {
 
         let context = Context::new(
             &ddl_ctx,
+            Arc::new(MemoryKvBackend::new()),
             env.mailbox_ctx.mailbox().clone(),
             env.server_addr.clone(),
             persistent_ctx,
@@ -1767,6 +1831,7 @@ mod tests {
 
         let context = Context::new(
             &ddl_ctx,
+            Arc::new(MemoryKvBackend::new()),
             env.mailbox_ctx.mailbox().clone(),
             env.server_addr.clone(),
             persistent_ctx,
@@ -1876,6 +1941,7 @@ mod tests {
 
         let context = Context::new(
             &ddl_ctx,
+            Arc::new(MemoryKvBackend::new()),
             env.mailbox_ctx.mailbox().clone(),
             env.server_addr.clone(),
             persistent_ctx,
@@ -1945,6 +2011,7 @@ mod tests {
         }];
         let context = Context::new(
             &ddl_ctx,
+            Arc::new(MemoryKvBackend::new()),
             env.mailbox_ctx.mailbox().clone(),
             env.server_addr.clone(),
             persistent_ctx,
@@ -2065,6 +2132,7 @@ mod tests {
 
         let context = Context::new(
             &ddl_ctx,
+            Arc::new(MemoryKvBackend::new()),
             env.mailbox_ctx.mailbox().clone(),
             env.server_addr.clone(),
             persistent_ctx,
@@ -2110,6 +2178,215 @@ mod tests {
                     ..Default::default()
                 },
             ]
+        );
+    }
+
+    fn merge_plan(table_id: TableId, first: u32, second: u32) -> RepartitionPlanEntry {
+        let start = (first as i64 - 1) * 100;
+        RepartitionPlanEntry {
+            group_id: Uuid::new_v4(),
+            source_regions: vec![
+                SourceRegionDescriptor::partitioned(
+                    RegionId::new(table_id, first),
+                    range_expr("x", start, start + 100),
+                ),
+                SourceRegionDescriptor::partitioned(
+                    RegionId::new(table_id, second),
+                    range_expr("x", start + 100, start + 200),
+                ),
+            ],
+            target_regions: vec![TargetRegionDescriptor {
+                region_id: RegionId::new(table_id, first),
+                partition_expr: range_expr("x", start, start + 200),
+            }],
+            allocated_region_ids: vec![],
+            pending_deallocate_region_ids: vec![RegionId::new(table_id, second)],
+            transition_map: vec![vec![0], vec![0]],
+            original_target_routes: vec![test_region_route(
+                RegionId::new(table_id, first),
+                &range_expr("x", start, start + 100).as_json_str().unwrap(),
+            )],
+        }
+    }
+
+    fn dropped_region_ids(rx: &mut mpsc::Receiver<(Peer, RegionRequest)>) -> Vec<RegionId> {
+        let mut dropped = vec![];
+        while let Ok((_, request)) = rx.try_recv() {
+            if let Some(region_request::Body::Drop(drop)) = request.body {
+                dropped.push(RegionId::from_u64(drop.region_id));
+            }
+        }
+        dropped
+    }
+
+    /// Returns a procedure rolling back from `Collect`, where the group merging regions 1 and 2
+    /// failed and the group merging regions 3 and 4 succeeded, and the original routes.
+    async fn new_rollback_with_succeeded_group(
+        env: &TestingEnv,
+        table_id: TableId,
+        datanode_handler: DatanodeWatcher,
+    ) -> (RepartitionProcedure, Vec<RegionRoute>) {
+        let original_region_routes = (1..=4)
+            .map(|number| {
+                let start = (number as i64 - 1) * 100;
+                test_region_route(
+                    RegionId::new(table_id, number),
+                    &range_expr("x", start, start + 100).as_json_str().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let failed_plan = merge_plan(table_id, 1, 2);
+        let succeeded_plan = merge_plan(table_id, 3, 4);
+        let current_region_routes = apply_group_staging(&failed_plan, &original_region_routes);
+        let current_region_routes = apply_group_staging(&succeeded_plan, &current_region_routes);
+        let current_region_routes = exit_group_staging(&succeeded_plan, &current_region_routes);
+        assert!(
+            region_route_by_id(&current_region_routes, RegionId::new(table_id, 4))
+                .is_leader_staging()
+        );
+        env.create_physical_table_metadata_with_wal_options(
+            table_id,
+            current_region_routes,
+            test_region_wal_options(&[1, 2, 3, 4]),
+        )
+        .await;
+
+        let node_manager = Arc::new(MockDatanodeManager::new(datanode_handler));
+        let mut context = new_parent_context(env, node_manager, table_id);
+        context.persistent_ctx.plans = vec![failed_plan, succeeded_plan];
+        let procedure_meta = |plan_index: usize| ProcedureMeta {
+            plan_index,
+            group_id: context.persistent_ctx.plans[plan_index].group_id,
+            procedure_id: ProcedureId::random(),
+        };
+        let mut collect = Collect::new(vec![]);
+        collect.succeeded_procedures = vec![procedure_meta(1)];
+        context.persistent_ctx.failed_procedures = vec![procedure_meta(0)];
+        let procedure = RepartitionProcedure {
+            state: Box::new(collect),
+            context,
+        };
+        (procedure, original_region_routes)
+    }
+
+    #[tokio::test]
+    async fn test_repartition_rollback_from_collect_deallocates_sources_retired_by_succeeded_groups()
+     {
+        let env = TestingEnv::new();
+        let table_id = 1024;
+        let (tx, mut rx) = mpsc::channel(8);
+        let (mut procedure, original_region_routes) =
+            new_rollback_with_succeeded_group(&env, table_id, DatanodeWatcher::new(tx)).await;
+
+        procedure
+            .rollback(&TestingEnv::procedure_context())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            dropped_region_ids(&mut rx),
+            vec![RegionId::new(table_id, 4)]
+        );
+        let region_routes = current_parent_region_routes(&procedure.context).await;
+        assert_eq!(region_routes[..2], original_region_routes[..2]);
+        assert_eq!(
+            region_routes
+                .iter()
+                .map(|route| route.region.id)
+                .collect::<Vec<_>>(),
+            vec![
+                RegionId::new(table_id, 1),
+                RegionId::new(table_id, 2),
+                RegionId::new(table_id, 3),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_repartition_rollback_from_collect_restores_failed_groups_when_retired_drop_fails()
+    {
+        let env = TestingEnv::new();
+        let table_id = 1024;
+        let (tx, _rx) = mpsc::channel(8);
+        let datanode_handler = DatanodeWatcher::new(tx).with_handler(|_, _| {
+            error::UnexpectedSnafu {
+                err_msg: "drop failed",
+            }
+            .fail()
+        });
+        let (mut procedure, original_region_routes) =
+            new_rollback_with_succeeded_group(&env, table_id, datanode_handler).await;
+
+        procedure
+            .rollback(&TestingEnv::procedure_context())
+            .await
+            .unwrap_err();
+
+        let region_routes = current_parent_region_routes(&procedure.context).await;
+        assert_eq!(region_routes[..2], original_region_routes[..2]);
+        assert!(region_route_by_id(&region_routes, RegionId::new(table_id, 4)).is_leader_staging());
+    }
+
+    #[tokio::test]
+    async fn test_repartition_rollback_from_deallocate_region_only_deallocates_retired_sources() {
+        let env = TestingEnv::new();
+        let table_id = 1024;
+        let original_region_routes = vec![
+            test_region_route(
+                RegionId::new(table_id, 1),
+                &range_expr("x", 0, 100).as_json_str().unwrap(),
+            ),
+            test_region_route(
+                RegionId::new(table_id, 2),
+                &range_expr("x", 100, 200).as_json_str().unwrap(),
+            ),
+        ];
+        let plan = merge_plan(table_id, 1, 2);
+        let current_region_routes = apply_group_staging(&plan, &original_region_routes);
+        let current_region_routes = exit_group_staging(&plan, &current_region_routes);
+        env.create_physical_table_metadata_for_repartition(
+            table_id,
+            current_region_routes.clone(),
+            test_region_wal_options(&[1, 2]),
+        )
+        .await;
+
+        let (tx, mut rx) = mpsc::channel(8);
+        let node_manager = Arc::new(MockDatanodeManager::new(DatanodeWatcher::new(tx)));
+        let mut context = new_parent_context(&env, node_manager, table_id);
+        let current = context.get_raw_table_info_value().await.unwrap();
+        let mut table_info = current.table_info.clone();
+        table_info.meta.partition_key_indices = vec![0, 1];
+        context
+            .update_table_info(&current, current.update(table_info))
+            .await
+            .unwrap();
+        context.persistent_ctx.partition_metadata_update = Some(
+            PartitionMetadataUpdate::from_partitioned(vec![1], vec![0, 1]),
+        );
+        context.persistent_ctx.plans = vec![plan];
+        let mut procedure = RepartitionProcedure {
+            state: Box::new(DeallocateRegion),
+            context,
+        };
+
+        procedure
+            .rollback(&TestingEnv::procedure_context())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            dropped_region_ids(&mut rx),
+            vec![RegionId::new(table_id, 2)]
+        );
+        assert_eq!(
+            current_parent_region_routes(&procedure.context).await,
+            current_region_routes[..1]
+        );
+        // Every group succeeded, so the partition metadata is kept.
+        assert_eq!(
+            table_partition_key_indices(&procedure.context).await,
+            vec![0, 1]
         );
     }
 

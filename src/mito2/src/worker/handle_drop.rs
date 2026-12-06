@@ -31,7 +31,7 @@ use tokio::time::sleep;
 use crate::cache::CacheManagerRef;
 use crate::engine::region_hook::RegionHookRef;
 use crate::error::{OpenDalSnafu, Result};
-use crate::region::{MitoRegionRef, RegionLeaderState, RegionMapRef};
+use crate::region::{MitoRegionRef, RegionMapRef};
 use crate::request::{DdlRequest, OptionOutputTx};
 use crate::sst::index::intermediate::IntermediateManager;
 use crate::worker::{DROPPING_MARKER_FILE, RegionWorkerLoop};
@@ -49,7 +49,7 @@ where
         req: RegionDropRequest,
         sender: OptionOutputTx,
     ) {
-        let region = match self.regions.writable_region(region_id) {
+        let region = match self.regions.droppable_region(region_id, req.partial_drop) {
             Ok(region) => region,
             Err(e) => {
                 sender.send(Err(e));
@@ -83,14 +83,8 @@ where
 
         info!("Try to drop region: {}, worker: {}", region_id, self.id);
 
-        let is_staging = region.is_staging();
-        let expect_state = if is_staging {
-            RegionLeaderState::Staging
-        } else {
-            RegionLeaderState::Writable
-        };
         // Marks the region as dropping.
-        region.set_dropping(expect_state)?;
+        let previous_state = region.set_dropping(partial_drop)?;
         // Writes dropping marker
         // We rarely drop a region so we still operate in the worker loop.
         let region_dir = region.access_layer.build_region_dir(region_id);
@@ -109,11 +103,7 @@ where
                 // Returns to the state the drop started from, so a retry can drop it again and a
                 // failed drop inside a staging session keeps the session. The marker file may
                 // have been written.
-                if is_staging {
-                    region.switch_state_to_staging(RegionLeaderState::Dropping);
-                } else {
-                    region.switch_state_to_writable(RegionLeaderState::Dropping);
-                }
+                region.abort_dropping(previous_state);
             })?;
 
         region.stop().await;
