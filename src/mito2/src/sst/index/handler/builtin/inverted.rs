@@ -127,7 +127,7 @@ impl PlannedIndex for InvertedPlan {
         let targets: Vec<_> = self
             .targets
             .iter()
-            .filter(|target| context.can_build_target(target))
+            .filter(|target| context.can_build_target(target, IndexKind::Inverted))
             .cloned()
             .collect();
         if targets.is_empty() {

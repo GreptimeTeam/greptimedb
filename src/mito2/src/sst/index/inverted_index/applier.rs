@@ -380,11 +380,7 @@ impl InvertedIndexApplier {
     /// Builds a per-SST apply plan.
     ///
     /// Returns `None` when no compatible predicate remains for this SST.
-    pub fn plan_for_sst(
-        &self,
-        sst_metadata: &RegionMetadataRef,
-        file: Option<&crate::sst::file::FileMeta>,
-    ) -> Result<Option<SstApplyPlan>> {
+    pub fn plan_for_sst(&self, sst_metadata: &RegionMetadataRef) -> Result<Option<SstApplyPlan>> {
         let mut compatible_predicates = BTreeMap::new();
         let mut has_type_mismatch = false;
 
@@ -393,12 +389,7 @@ impl InvertedIndexApplier {
                 has_type_mismatch = true;
                 continue;
             };
-            let actual = crate::sst::index::column::published_target_type(
-                file,
-                target,
-                crate::sst::file::IndexType::InvertedIndex,
-                || index_target_data_type(sst_metadata, target),
-            );
+            let actual = index_target_data_type(sst_metadata, target);
             // JSON paths require a matching type hint in this SST. Ordinary missing
             // columns retain the missing-index fallback for added columns with defaults.
             let compatible = match target {
@@ -522,7 +513,7 @@ mod tests {
         )
         .unwrap();
         let plan = sst_index_applier
-            .plan_for_sst(&mock_region_metadata(), None)
+            .plan_for_sst(&mock_region_metadata())
             .unwrap();
         assert!(plan.is_some());
     }
@@ -555,7 +546,7 @@ mod tests {
         )
         .unwrap();
         let plan = sst_index_applier
-            .plan_for_sst(&mock_region_metadata(), None)
+            .plan_for_sst(&mock_region_metadata())
             .unwrap();
         assert!(plan.is_none());
     }
@@ -607,7 +598,7 @@ mod tests {
         )
         .unwrap();
         let plan = sst_index_applier
-            .plan_for_sst(&mock_region_metadata(), None)
+            .plan_for_sst(&mock_region_metadata())
             .unwrap()
             .unwrap();
         let res = sst_index_applier

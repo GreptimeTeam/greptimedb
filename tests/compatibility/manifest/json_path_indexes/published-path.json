@@ -1,6 +1,0 @@
-{
-  "column_id": 7,
-  "json_path": ["a", "b"],
-  "json_path_options": {"data_type": {"Int64": {}}},
-  "created_indexes": ["InvertedIndex"]
-}

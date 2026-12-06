@@ -907,9 +907,7 @@ impl DefaultSstMerger {
                     max_row_group_decoded_size: sst_info.max_row_group_decoded_size,
                     json_path_index_skips: Vec::new(),
                     available_indexes: sst_info.index_metadata.build_available_indexes(),
-                    indexes: sst_info
-                        .index_metadata
-                        .build_region_indexes(&region_metadata)?,
+                    indexes: sst_info.index_metadata.build_indexes()?,
                     index_file_size: sst_info.index_metadata.file_size,
                     index_version: 0,
                     num_rows: sst_info.num_rows as u64,

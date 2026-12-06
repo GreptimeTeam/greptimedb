@@ -1,6 +1,0 @@
-{
-  "json_path_index_skips": [
-    {"column_id": 7, "path": ["a.b"], "reason": {"kind": "missing_field"}},
-    {"column_id": 7, "path": ["a", "b"], "reason": {"kind": "type_mismatch", "expected": {"Int64": {}}}}
-  ]
-}

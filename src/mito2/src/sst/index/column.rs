@@ -23,13 +23,13 @@ use datatypes::extension::json::Json2ExtensionType;
 use datatypes::json::JsonTypeHint;
 use datatypes::schema::{FulltextBackend, FulltextOptions};
 use datatypes::vectors::{Helper, VectorRef};
-use index::target::{IndexTarget, JsonPathTarget};
+use index::target::IndexTarget;
 use snafu::{OptionExt, ResultExt};
 use store_api::metadata::{ColumnMetadata, RegionMetadata};
 use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
 
 use crate::error::{ConvertVectorSnafu, IndexOptionsSnafu, InvalidRecordBatchSnafu, Result};
-use crate::sst::file::{JsonPathIndexSkip, JsonPathIndexSkipReason};
+use crate::sst::file::{IndexType, JsonPathIndexSkip};
 use crate::sst::index::IndexBuildType;
 use crate::sst::index::kind::IndexKind;
 use crate::sst::parquet::format::PrimaryKeyArray;
@@ -59,60 +59,6 @@ pub(crate) fn json_index_hints(
     Ok(current.metadata().json_settings().type_hints().to_vec())
 }
 
-pub(super) fn json_path_options(
-    column: &ColumnMetadata,
-) -> Result<std::collections::HashMap<Vec<String>, crate::sst::file::JsonPathIndexOptions>> {
-    let Some(extension) = json_extension(column)? else {
-        return Ok(Default::default());
-    };
-    Ok(extension
-        .metadata()
-        .json_settings()
-        .type_hints()
-        .iter()
-        .map(|hint| {
-            (
-                hint.path.clone(),
-                crate::sst::file::JsonPathIndexOptions {
-                    data_type: hint.data_type.clone(),
-                    fulltext: hint.fulltext_index.clone(),
-                    skipping: hint.skipping_index.clone(),
-                },
-            )
-        })
-        .collect())
-}
-
-/// Uses the published path descriptor for rebuilt SSTs and the footer for legacy SSTs.
-pub(super) fn published_target_type(
-    file: Option<&crate::sst::file::FileMeta>,
-    target: &IndexTarget,
-    kind: crate::sst::file::IndexType,
-    legacy: impl FnOnce() -> Option<datatypes::data_type::ConcreteDataType>,
-) -> Option<datatypes::data_type::ConcreteDataType> {
-    let (Some(file), IndexTarget::JsonPath(path)) = (file, target) else {
-        return legacy();
-    };
-    if file
-        .json_path_index_skips
-        .iter()
-        .any(|skip| skip.column_id == path.column_id() && skip.path == path.path())
-    {
-        return None;
-    }
-    if let Some(index) = file.indexes.iter().find(|index| {
-        index.column_id == path.column_id() && index.json_path.as_deref() == Some(path.path())
-    }) {
-        if !index.created_indexes.contains(&kind) {
-            return None;
-        }
-        if let Some(options) = &index.json_path_options {
-            return Some(options.data_type.clone());
-        }
-    }
-    legacy()
-}
-
 /// Determines physical limitations from the schema of a batch read without nested projection.
 pub(super) fn json_path_index_skips(
     metadata: &RegionMetadata,
@@ -123,7 +69,7 @@ pub(super) fn json_path_index_skips(
         if !column.column_schema.data_type.is_json2() {
             continue;
         }
-        // The planner already handles invalid hints according to the build mode.
+        // The planner handles malformed hints according to the build mode.
         let Ok(Some(extension)) = json_extension(column) else {
             continue;
         };
@@ -146,52 +92,24 @@ pub(super) fn json_path_index_skips(
                     fields.find(key).map(|(_, field)| field.data_type())
                 })
             });
-            let reason = match leaf {
-                None => JsonPathIndexSkipReason::MissingField,
+            let index_type = match leaf {
+                None => None,
                 Some(ty)
-                    if *ty == hint.data_type.as_arrow_type()
-                        || (ty.is_string() && hint.data_type.is_string()) =>
+                    if !ty.is_string()
+                        && hint.fulltext_index.as_ref().is_some_and(|o| o.enable) =>
                 {
-                    continue;
+                    Some(IndexType::FulltextIndex)
                 }
-                Some(_) => JsonPathIndexSkipReason::TypeMismatch {
-                    expected: hint.data_type.clone(),
-                },
+                Some(_) => continue,
             };
             skips.push(JsonPathIndexSkip {
                 column_id: column.column_id,
                 path: hint.path.clone(),
-                reason,
+                index_type,
             });
         }
     }
     skips
-}
-
-/// A type mismatch is evidence only for the type requested when the SST was scanned.
-pub(super) fn skip_applies(
-    skip: &JsonPathIndexSkip,
-    path: &JsonPathTarget,
-    metadata: &RegionMetadata,
-) -> bool {
-    if skip.column_id != path.column_id() || skip.path != path.path() {
-        return false;
-    }
-    let JsonPathIndexSkipReason::TypeMismatch { expected } = &skip.reason else {
-        return true;
-    };
-    let Some(column) = metadata.column_by_id(skip.column_id) else {
-        return false;
-    };
-    let Ok(Some(extension)) = json_extension(column) else {
-        return false;
-    };
-    extension
-        .metadata()
-        .json_settings()
-        .type_hints()
-        .iter()
-        .any(|hint| hint.path == skip.path && &hint.data_type == expected)
 }
 
 fn json_extension(column: &ColumnMetadata) -> Result<Option<Json2ExtensionType>> {
@@ -219,7 +137,7 @@ pub(super) fn compatible_fulltext_options(
 ///
 /// # Details
 ///
-/// The caller guarantees that the materialized leaf type matches the type hint.
+/// The returned vector retains the physical type of the materialized leaf.
 ///
 /// JSON2 builders propagate ancestor nulls to child arrays. SST reads and schema
 /// adaptation preserve this invariant, so no ancestor null bitmap merging is needed.
@@ -439,7 +357,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_rebuild_hints_require_a_matching_physical_leaf() {
+    fn test_rebuild_skips_only_absent_physical_paths() {
         use arrow_schema::{DataType as ArrowType, Schema};
         use datatypes::extension::json::JsonMetadata;
         use datatypes::json::JsonSettings;
@@ -472,13 +390,10 @@ mod tests {
             .into(),
         );
         let schema = Schema::new(vec![Field::new(&column.column_schema.name, root, true)]);
-        let skips = json_path_index_skips(&metadata, &schema);
-        assert_eq!(skips.len(), 3);
-        assert!(skips.iter().any(|s| s.path == path_hint("wrong_type").path
-            && matches!(
-                s.reason,
-                crate::sst::file::JsonPathIndexSkipReason::TypeMismatch { .. }
-            )));
+        let missing = json_path_index_skips(&metadata, &schema);
+        assert_eq!(missing.len(), 2);
+        assert_eq!(missing[0].path, path_hint("missing").path);
+        assert_eq!(missing[1].path, path_hint("scalar_parent").path);
     }
 
     #[test]

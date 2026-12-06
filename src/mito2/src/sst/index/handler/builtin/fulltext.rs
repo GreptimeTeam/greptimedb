@@ -113,7 +113,7 @@ impl PlannedIndex for FulltextPlan {
         let targets: Vec<_> = self
             .targets
             .iter()
-            .filter(|(_, _, target, _)| context.can_build_target(target))
+            .filter(|(_, _, target, _)| context.can_build_target(target, IndexKind::Fulltext))
             .cloned()
             .collect();
         if targets.is_empty() {

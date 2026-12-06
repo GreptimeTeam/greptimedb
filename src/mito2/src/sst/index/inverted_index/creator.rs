@@ -646,7 +646,7 @@ mod tests {
             .unwrap()
             .unwrap();
             let sst_metadata = Arc::new(region_metadata.clone());
-            let plan = applier.plan_for_sst(&sst_metadata, None).unwrap().unwrap();
+            let plan = applier.plan_for_sst(&sst_metadata).unwrap().unwrap();
             Box::pin(async move {
                 applier
                     .apply(index_id, None, &plan.index_applier, None)
@@ -836,7 +836,7 @@ mod tests {
                     BTreeMap::from([(target.clone(), ConcreteDataType::int64_datatype())]),
                 )
                 .unwrap();
-                let plan = applier.plan_for_sst(&metadata, None).unwrap().unwrap();
+                let plan = applier.plan_for_sst(&metadata).unwrap().unwrap();
                 let output = applier
                     .apply(index_id, None, &plan.index_applier, None)
                     .await

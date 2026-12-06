@@ -86,8 +86,9 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
   checks. Shared SSTs require Enterprise capability. Compatibility fixtures:
   `tests/compatibility/manifest/table_compaction/` and
   `tests/compatibility/manifest/pending_tails/`.
-- JSON path index skips belong to each immutable SST. Publish them under the same source
-  and schema checks as its index descriptors; a skip-only edit can retain the index version.
+- JSON path rebuilds encode materialized values using their Parquet types. A missing path skips all
+  index types; a non-string leaf skips only fulltext. Publish skips under the same source and
+  schema checks as the index descriptors. A skip-only edit can retain the index version.
 - **SST/Parquet layout** (`sst/`): readers must stay compatible with existing files.
 - **Index extensions**: shared contracts and provider validation live in `sst/index/registry.rs`;
   typed sketch options are enterprise-gated. Lifecycle and failure tests live in

@@ -1109,7 +1109,7 @@ impl ParquetReaderBuilder {
         };
         for index_applier in appliers.iter().flatten() {
             let Ok(Some(plan)) = index_applier
-                .plan_for_sst(sst_metadata, Some(self.file_handle.meta_ref()))
+                .plan_for_sst(sst_metadata)
                 .inspect_err(|e| warn!(e; "failed to build compatible plan for sst"))
             else {
                 continue;
@@ -1201,8 +1201,8 @@ impl ParquetReaderBuilder {
             &self.bloom_filter_index_appliers[..]
         };
         for index_applier in appliers.iter().flatten() {
-            let Some(compatible_predicates) = index_applier
-                .compatible_predicate_for_sst(sst_metadata, Some(self.file_handle.meta_ref()))
+            let Some(compatible_predicates) =
+                index_applier.compatible_predicate_for_sst(sst_metadata)
             else {
                 continue;
             };

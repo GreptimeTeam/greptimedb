@@ -1013,7 +1013,10 @@ async fn test_rebuild_preserves_materialized_json_indexes(
         changed_options.inverted_index = false;
         changed_options.skipping_index = None;
         changed_options.fulltext_index = None;
-        original_hints.extend([hint("changed_type"), changed_options]);
+        let mut number = hint("number");
+        number.data_type = ConcreteDataType::int64_datatype();
+        number.fulltext_index = None;
+        original_hints.extend([hint("changed_type"), changed_options, number]);
     }
     request.column_metadatas[1]
         .column_schema
@@ -1025,7 +1028,7 @@ async fn test_rebuild_preserves_materialized_json_indexes(
         .handle_request(region_id, RegionRequest::Create(request))
         .await
         .unwrap();
-    let json = serde_json::json!({"message":"hello","extra":"in remainder","changed_type":"42","changed_options":"test"});
+    let json = serde_json::json!({"message":"hello","extra":"in remainder","changed_type":"42","changed_options":"test","number":42});
     put_rows(
         &engine,
         region_id,
@@ -1078,6 +1081,7 @@ async fn test_rebuild_preserves_materialized_json_indexes(
             hint("extra"),
             changed_type,
             changed_options,
+            hint("number"),
         ]));
     if manual && !missing_path_index {
         columns[0].column_schema.set_inverted_index(true);
@@ -1138,7 +1142,7 @@ async fn test_rebuild_preserves_materialized_json_indexes(
             .iter()
             .filter(|idx| idx.json_path.is_some())
             .count(),
-        if missing_path_index { 1 } else { 2 }
+        if missing_path_index { 1 } else { 4 }
     );
 
     let manager = engine
@@ -1154,14 +1158,34 @@ async fn test_rebuild_preserves_materialized_json_indexes(
         .reader()
         .await
         .unwrap();
-    let meta = InvertedIndexBlobReader::new(inverted)
-        .metadata(None)
-        .await
+    let inverted_reader = InvertedIndexBlobReader::new(inverted);
+    let meta = inverted_reader.metadata(None).await.unwrap();
+    if !missing_path_index {
+        // The current hint is BIGINT, but the SST stores "42" as a string.
+        let target = IndexTarget::new_json_path(column_id, vec!["changed_type".into()]).unwrap();
+        let path_meta = &meta.metas[&target.encode()];
+        let fst = inverted_reader
+            .fst(
+                path_meta.base_offset + u64::from(path_meta.relative_fst_offset),
+                path_meta.fst_size,
+                None,
+            )
+            .await
+            .unwrap();
+        let mut key = Vec::new();
+        mito_codec::index::IndexValueCodec::encode_nonnull_value(
+            datatypes::value::ValueRef::String("42"),
+            &mito_codec::row_converter::SortField::new(ConcreteDataType::string_datatype()),
+            &mut key,
+        )
         .unwrap();
+        assert!(fst.get(&key).is_some());
+    }
     for (name, indexed, fulltext) in [
         ("message", true, true),
         ("extra", false, false),
-        ("changed_type", false, false),
+        ("changed_type", !missing_path_index, false),
+        ("number", !missing_path_index, false),
         ("changed_options", !missing_path_index, !missing_path_index),
     ] {
         let key = IndexTarget::new_json_path(column_id, vec![name.into()])
@@ -1207,22 +1231,30 @@ async fn test_rebuild_preserves_materialized_json_indexes(
         assert_eq!(footer_reads.load(Ordering::Relaxed), 1);
         let repeated = current_file_metas(&engine, region_id).await.remove(0);
         assert_eq!(repeated.index_version, after.index_version);
-        assert_eq!(repeated.json_path_index_skips.len(), 3);
-        footer_reads.store(0, Ordering::Relaxed);
-        engine
-            .handle_request(
-                region_id,
-                RegionRequest::BuildIndex(RegionBuildIndexRequest::default()),
-            )
-            .await
-            .unwrap();
-        assert_eq!(footer_reads.load(Ordering::Relaxed), 0);
+        assert_eq!(repeated.json_path_index_skips.len(), 4);
+    } else {
+        assert!(
+            after
+                .json_path_index_skips
+                .iter()
+                .any(|skip| skip.column_id == column_id
+                    && skip.path == ["number"]
+                    && skip.index_type == Some(IndexType::FulltextIndex))
+        );
     }
+    footer_reads.store(0, Ordering::Relaxed);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::BuildIndex(RegionBuildIndexRequest::default()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(footer_reads.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]
-async fn test_json_path_flush_retry_publishes_skips_without_a_puffin_file() {
-    use crate::sst::file::JsonPathIndexSkipReason;
+async fn test_json_path_flush_retry_indexes_physical_string_after_hint_change() {
     use api::helper::encode_json_value;
     use api::v1::{helper::row, value::ValueData};
     use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
@@ -1295,63 +1327,34 @@ async fn test_json_path_flush_retry_publishes_skips_without_a_puffin_file() {
         .unwrap();
     let initial = current_file_metas(&engine, region_id).await.remove(0);
     assert!(!initial.exists_index());
-    for expected in [
-        ConcreteDataType::int64_datatype(),
-        ConcreteDataType::string_datatype(),
-    ] {
-        columns[1]
-            .column_schema
-            .with_extension_type(&extension(expected.clone()));
-        engine
-            .handle_request(
-                region_id,
-                RegionRequest::Alter(RegionAlterRequest {
-                    kind: AlterKind::SyncColumns {
-                        column_metadatas: columns.clone(),
-                    },
-                }),
-            )
-            .await
-            .unwrap();
-        if expected == ConcreteDataType::int64_datatype() {
-            // Let the original flush observe the stale generation, then let its retry publish.
-            gate.release(2);
-            tokio::time::timeout(Duration::from_secs(10), gate.wait_finished(1))
-                .await
-                .unwrap();
-            assert_eq!(gate.abort_count.load(Ordering::Relaxed), 1);
-        } else {
-            gate.release(1);
-            engine
-                .handle_request(
-                    region_id,
-                    RegionRequest::BuildIndex(RegionBuildIndexRequest::default()),
-                )
-                .await
-                .unwrap();
-        }
-        let published = current_file_metas(&engine, region_id).await.remove(0);
-        if expected == ConcreteDataType::int64_datatype() {
-            assert!(!published.exists_index());
-            assert_eq!(initial.index_version, published.index_version);
-            assert_eq!(published.json_path_index_skips.len(), 1);
-            assert_eq!(
-                published.json_path_index_skips[0].reason,
-                JsonPathIndexSkipReason::TypeMismatch { expected }
-            );
-        } else {
-            assert!(published.json_path_index_skips.is_empty());
-            assert!(
-                published
-                    .indexes
-                    .iter()
-                    .any(
-                        |entry| entry.json_path.as_deref() == Some(&["value".into()])
-                            && entry.created_indexes.contains(&IndexType::InvertedIndex)
-                    )
-            );
-        }
-    }
+    columns[1]
+        .column_schema
+        .with_extension_type(&extension(ConcreteDataType::int64_datatype()));
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Alter(RegionAlterRequest {
+                kind: AlterKind::SyncColumns {
+                    column_metadatas: columns,
+                },
+            }),
+        )
+        .await
+        .unwrap();
+
+    gate.release(2);
+    tokio::time::timeout(Duration::from_secs(10), gate.wait_finished(1))
+        .await
+        .unwrap();
+    assert_eq!(gate.abort_count.load(Ordering::Relaxed), 1);
+    let published = current_file_metas(&engine, region_id).await.remove(0);
+    assert!(published.json_path_index_skips.is_empty());
+    assert!(
+        published.indexes.iter().any(
+            |entry| entry.json_path.as_deref() == Some(&["value".into()])
+                && entry.created_indexes.contains(&IndexType::InvertedIndex)
+        )
+    );
 }
 
 #[tokio::test]
@@ -1433,10 +1436,33 @@ async fn test_rebuilt_indexes_distinguish_nested_and_dotted_json_keys() {
         );
     }
 
-    // Only the analyzer changes. No unrelated index should be needed to trigger a rebuild.
     columns[1]
         .column_schema
         .with_extension_type(&extension(FulltextAnalyzer::Chinese));
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Alter(RegionAlterRequest {
+                kind: AlterKind::SyncColumns {
+                    column_metadatas: columns.clone(),
+                },
+            }),
+        )
+        .await
+        .unwrap();
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::BuildIndex(RegionBuildIndexRequest::default()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        current_file_metas(&engine, region_id).await[0].index_version,
+        before.index_version
+    );
+
+    columns[0].column_schema.set_inverted_index(true);
     engine
         .handle_request(
             region_id,
@@ -1497,10 +1523,7 @@ async fn test_rebuilt_indexes_distinguish_nested_and_dotted_json_keys() {
             .build(std::slice::from_ref(&filter))
             .unwrap()
             .unwrap();
-        let plan = applier
-            .plan_for_sst(&source_metadata, Some(&after))
-            .unwrap()
-            .unwrap();
+        let plan = applier.plan_for_sst(&source_metadata).unwrap().unwrap();
         let hits = applier
             .apply(
                 after.index_id(),

@@ -1,0 +1,12 @@
+{
+  "indexes": [
+    {"column_id": 7, "json_path": ["a", "b"], "created_indexes": ["InvertedIndex", "BloomFilterIndex"]},
+    {"column_id": 7, "json_path": ["a.b"], "created_indexes": ["FulltextIndex"], "fulltext_bloom_version": 2},
+    {"column_id": 7, "created_indexes": ["BloomFilterIndex"]}
+  ],
+  "json_path_index_skips": [
+    {"column_id": 7, "path": ["x.y"]},
+    {"column_id": 7, "path": ["x", "y"]},
+    {"column_id": 7, "path": ["a", "b"], "index_type": "FulltextIndex"}
+  ]
+}

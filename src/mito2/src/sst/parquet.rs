@@ -2207,7 +2207,7 @@ mod tests {
         let plan = inverted_index_applier
             .as_ref()
             .unwrap()
-            .plan_for_sst(&metadata, None)
+            .plan_for_sst(&metadata)
             .unwrap()
             .unwrap();
         let cached = index_result_cache
@@ -2263,7 +2263,7 @@ mod tests {
         let bloom_predicates = bloom_filter_applier
             .as_ref()
             .unwrap()
-            .compatible_predicate_for_sst(&metadata, None)
+            .compatible_predicate_for_sst(&metadata)
             .unwrap();
         let bloom_predicate_key = PredicateKey::new_bloom(bloom_predicates);
         let cached = index_result_cache
@@ -2336,7 +2336,7 @@ mod tests {
         let bloom_predicates = bloom_filter_applier
             .as_ref()
             .unwrap()
-            .compatible_predicate_for_sst(&metadata, None)
+            .compatible_predicate_for_sst(&metadata)
             .unwrap();
         let bloom_predicate_key = PredicateKey::new_bloom(bloom_predicates);
         let cached = index_result_cache

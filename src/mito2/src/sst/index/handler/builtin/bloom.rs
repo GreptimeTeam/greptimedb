@@ -107,7 +107,7 @@ impl PlannedIndex for BloomPlan {
         let targets: Vec<_> = self
             .targets
             .iter()
-            .filter(|(target, _)| context.can_build_target(target))
+            .filter(|(target, _)| context.can_build_target(target, IndexKind::Bloom))
             .cloned()
             .collect();
         if targets.is_empty() {

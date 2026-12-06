@@ -377,7 +377,7 @@ mod tests {
             }
             let applier = builder.build(&exprs).unwrap().unwrap();
             let plan = applier
-                .plan_for_sst(&Arc::new(metadata.clone()), None)
+                .plan_for_sst(&Arc::new(metadata.clone()))
                 .unwrap()
                 .unwrap();
             assert_eq!(plan.predicate_key, applier.default_plan.predicate_key);
@@ -407,7 +407,7 @@ mod tests {
                         JsonSettings::try_new(hints, Some(0)).unwrap(),
                     ))),
                 );
-                let plan = applier.plan_for_sst(&Arc::new(sst), None).unwrap();
+                let plan = applier.plan_for_sst(&Arc::new(sst)).unwrap();
                 if !include_column {
                     assert!(plan.is_none());
                     continue;

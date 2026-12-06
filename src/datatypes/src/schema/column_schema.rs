@@ -814,9 +814,7 @@ pub fn is_metric_name_field(field: &Field) -> bool {
 }
 
 /// Fulltext options for a column.
-#[derive(
-    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Visit, VisitMut,
-)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Visit, VisitMut)]
 #[serde(rename_all = "kebab-case")]
 pub struct FulltextOptions {
     /// Whether the fulltext index is enabled.
@@ -935,20 +933,7 @@ impl fmt::Display for FulltextOptions {
 }
 
 /// The backend of the fulltext index.
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    Serialize,
-    Deserialize,
-    Default,
-    Visit,
-    VisitMut,
-)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, Visit, VisitMut)]
 #[serde(rename_all = "kebab-case")]
 pub enum FulltextBackend {
     #[default]
@@ -1070,20 +1055,7 @@ impl TryFrom<HashMap<String, String>> for FulltextOptions {
 }
 
 /// Fulltext analyzer.
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    Serialize,
-    Deserialize,
-    Default,
-    Visit,
-    VisitMut,
-)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, Visit, VisitMut)]
 pub enum FulltextAnalyzer {
     #[default]
     English,
@@ -1100,9 +1072,7 @@ impl fmt::Display for FulltextAnalyzer {
 }
 
 /// Skipping options for a column.
-#[derive(
-    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Visit, VisitMut,
-)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Visit, VisitMut)]
 #[serde(rename_all = "kebab-case")]
 pub struct SkippingIndexOptions {
     /// The granularity of the skip index.
@@ -1182,20 +1152,7 @@ impl fmt::Display for SkippingIndexOptions {
 }
 
 /// Skip index types.
-#[derive(
-    Debug,
-    Default,
-    Clone,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    Serialize,
-    Deserialize,
-    Visit,
-    VisitMut,
-)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, Visit, VisitMut)]
 pub enum SkippingIndexType {
     #[default]
     BloomFilter,

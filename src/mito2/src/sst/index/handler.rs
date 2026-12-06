@@ -92,14 +92,14 @@ pub struct BuildContext<'a> {
 }
 
 impl BuildContext<'_> {
-    pub(super) fn can_build_target(&self, target: &IndexTarget) -> bool {
+    pub(super) fn can_build_target(&self, target: &IndexTarget, kind: IndexKind) -> bool {
         let IndexTarget::JsonPath(path) = target else {
             return true;
         };
         !self
             .json_path_index_skips
             .iter()
-            .any(|skip| skip.column_id == path.column_id() && skip.path == path.path())
+            .any(|skip| skip.applies_to(path.column_id(), path.path(), kind.index_type()))
     }
 }
 

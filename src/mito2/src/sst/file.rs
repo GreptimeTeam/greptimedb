@@ -514,31 +514,27 @@ pub enum IndexType {
     MgIndex,
 }
 
-/// A JSON path that could not be indexed from the physical fields in this SST.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// A physical limitation on indexing a path in this SST.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct JsonPathIndexSkip {
     pub column_id: ColumnId,
     pub path: Vec<String>,
-    pub reason: JsonPathIndexSkipReason,
+    /// Absent for missing paths, which exclude all index types.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index_type: Option<IndexType>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum JsonPathIndexSkipReason {
-    MissingField,
-    TypeMismatch {
-        expected: datatypes::data_type::ConcreteDataType,
-    },
-}
-
-/// Settings used to build a materialized JSON path's indexes.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct JsonPathIndexOptions {
-    pub data_type: datatypes::data_type::ConcreteDataType,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fulltext: Option<datatypes::schema::FulltextOptions>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub skipping: Option<datatypes::schema::SkippingIndexOptions>,
+impl JsonPathIndexSkip {
+    pub(crate) fn applies_to(
+        &self,
+        column_id: ColumnId,
+        path: &[String],
+        index_type: IndexType,
+    ) -> bool {
+        self.column_id == column_id
+            && self.path == path
+            && self.index_type.is_none_or(|ty| ty == index_type)
+    }
 }
 
 /// Metadata of indexes created for a specific column in an SST file.
@@ -558,9 +554,6 @@ pub struct ColumnIndexMetadata {
     /// Path segments within the root JSON column. Absent for a whole-column index.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub json_path: Option<Vec<String>>,
-    /// Absent in older manifests and for whole-column indexes.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub json_path_options: Option<Box<JsonPathIndexOptions>>,
     /// Index types successfully created for this column or path.
     pub created_indexes: IndexTypes,
     /// Version of the column's fulltext bloom index. `0` means not recorded: the column
@@ -1827,11 +1820,11 @@ mod tests {
         );
 
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../tests/compatibility/manifest/json_path_indexes/skips.json"
+            "../../../../tests/compatibility/manifest/json_path_indexes/file-meta.json"
         ))
         .unwrap();
         let file: FileMeta = serde_json::from_value(fixture.clone()).unwrap();
-        assert_eq!(file.json_path_index_skips.len(), 2);
+        assert_eq!(file.json_path_index_skips.len(), 3);
         assert_eq!(
             serde_json::to_value(file).unwrap()["json_path_index_skips"],
             fixture["json_path_index_skips"]
@@ -2017,7 +2010,6 @@ mod tests {
                 column_id: 1,
                 created_indexes: SmallVec::from_iter([IndexType::FulltextIndex]),
                 fulltext_bloom_version,
-                json_path_options: None,
                 json_path: None,
             }],
             ..Default::default()

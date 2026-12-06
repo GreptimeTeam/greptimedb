@@ -455,21 +455,12 @@ impl BloomFilterIndexApplier {
     pub fn compatible_predicate_for_sst(
         &self,
         sst_metadata: &RegionMetadataRef,
-        file: Option<&crate::sst::file::FileMeta>,
     ) -> Option<Arc<BTreeMap<IndexTarget, Vec<InListPredicate>>>> {
         let mut has_type_mismatch = false;
         let mut compatible_targets = Vec::new();
 
         for (target, expected) in &self.expected_predicate_target_types {
-            if crate::sst::index::column::published_target_type(
-                file,
-                target,
-                crate::sst::file::IndexType::BloomFilterIndex,
-                || skipping_target_data_type(sst_metadata, target),
-            )
-            .as_ref()
-                != Some(expected)
-            {
+            if skipping_target_data_type(sst_metadata, target).as_ref() != Some(expected) {
                 has_type_mismatch = true;
                 continue;
             }
@@ -660,9 +651,7 @@ mod tests {
                 .build(&[expr])
                 .unwrap()
                 .unwrap();
-                let predicates = applier
-                    .compatible_predicate_for_sst(&metadata, None)
-                    .unwrap();
+                let predicates = applier.compatible_predicate_for_sst(&metadata).unwrap();
                 assert!(predicates.contains_key(&target));
                 // Run twice to cover cold reads and cached index reads.
                 for _ in 0..2 {
@@ -674,7 +663,7 @@ mod tests {
                 }
                 assert!(
                     applier
-                        .compatible_predicate_for_sst(&mock_region_metadata(), None)
+                        .compatible_predicate_for_sst(&mock_region_metadata())
                         .is_none()
                 );
             }
@@ -688,9 +677,7 @@ mod tests {
             .build(&[json_expr("$.value", ScalarValue::Int64(None)).eq(lit(1_i64))])
             .unwrap()
             .unwrap();
-            let predicates = applier
-                .compatible_predicate_for_sst(&metadata, None)
-                .unwrap();
+            let predicates = applier.compatible_predicate_for_sst(&metadata).unwrap();
             let result = applier
                 .apply(index_id, None, &predicates, [(4, true)].into_iter(), None)
                 .await
@@ -743,7 +730,7 @@ mod tests {
             predicates,
             expected_predicate_target_types,
         );
-        let predicates = applier.compatible_predicate_for_sst(&mock_region_metadata(), None);
+        let predicates = applier.compatible_predicate_for_sst(&mock_region_metadata());
         assert!(predicates.is_some());
     }
 
@@ -771,7 +758,7 @@ mod tests {
             predicates,
             expected_predicate_target_types,
         );
-        let predicates = applier.compatible_predicate_for_sst(&mock_region_metadata(), None);
+        let predicates = applier.compatible_predicate_for_sst(&mock_region_metadata());
         assert!(predicates.is_none());
     }
 
@@ -814,7 +801,7 @@ mod tests {
             predicates,
             expected_predicate_target_types,
         );
-        let result = applier.compatible_predicate_for_sst(&mock_region_metadata(), None);
+        let result = applier.compatible_predicate_for_sst(&mock_region_metadata());
 
         // The subset containing only the compatible column must be returned.
         let result = result.expect("expected Some with compatible subset");
@@ -856,7 +843,7 @@ mod tests {
 
                 let applier = builder.build(&exprs).unwrap().unwrap();
                 let predicates = applier
-                    .compatible_predicate_for_sst(&Arc::new(metadata.clone()), None)
+                    .compatible_predicate_for_sst(&Arc::new(metadata.clone()))
                     .unwrap();
                 applier
                     .apply(file_id, None, &predicates, row_groups.into_iter(), None)
