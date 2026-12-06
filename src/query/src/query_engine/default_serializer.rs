@@ -42,7 +42,7 @@ use substrait::substrait_proto_df::proto::{
 };
 use substrait::{DFLogicalSubstraitConvertor, Extensions, SubstraitPlan};
 
-use crate::dist_plan::MergeScanLogicalPlan;
+use crate::dist_plan::{MaterializedInput, MergeScanLogicalPlan};
 use crate::query_engine::QueryEngineState;
 
 /// Extended [`substrait::extension_serializer::ExtensionSerializer`] but supports [`MergeScanLogicalPlan`] serialization.
@@ -51,7 +51,13 @@ pub struct DefaultSerializer;
 
 impl SerializerRegistry for DefaultSerializer {
     fn serialize_logical_plan(&self, node: &dyn UserDefinedLogicalNode) -> Result<Vec<u8>> {
-        if node.name() == MergeScanLogicalPlan::name() {
+        if node.name() == MaterializedInput::NAME {
+            let node = node
+                .as_any()
+                .downcast_ref::<MaterializedInput>()
+                .expect("Failed to downcast MaterializedInput");
+            node.encode_batches()
+        } else if node.name() == MergeScanLogicalPlan::name() {
             let merge_scan = node
                 .as_any()
                 .downcast_ref::<MergeScanLogicalPlan>()
@@ -196,6 +202,15 @@ impl SubstraitConsumer for MergeScanSubstraitConsumer<'_> {
         let Some(detail) = rel.detail.as_ref() else {
             return self.inner.consume_extension_leaf(rel).await;
         };
+        if detail.type_url == MaterializedInput::NAME {
+            let batches = MaterializedInput::decode_batches(detail.value.as_ref())?;
+            let schema = batches
+                .first()
+                .map(|b| b.schema())
+                .unwrap_or_else(|| Arc::new(arrow_schema::Schema::empty()));
+            let schema = DFSchema::try_from(schema.as_ref().clone())?;
+            return Ok(MaterializedInput::new(Arc::new(schema), batches).into_logical_plan());
+        }
         if detail.type_url != MergeScanLogicalPlan::name() {
             return self.inner.consume_extension_leaf(rel).await;
         }
@@ -382,8 +397,8 @@ mod tests {
     use futures::stream::BoxStream;
     use promql::extension_plan::{RangeManipulate, SeriesNormalize, UnionDistinctOn};
     use promql::functions::{
-        MixedRange, NativeHistogramAggAvg, NativeHistogramAggSum, NativeHistogramCount,
-        NativeHistogramDrop, PromqlFloatToString,
+        IeeeComparison, MixedRange, NativeHistogramAggAvg, NativeHistogramAggSum,
+        NativeHistogramCount, NativeHistogramDrop, PromqlFloatToString,
     };
     use session::context::QueryContext;
     use table::TableRef;
@@ -447,6 +462,59 @@ mod tests {
             "Filter: devices.k0 = Utf8(\"hello\")
   TableScan: devices",
             decode_plan.to_string(),
+        );
+    }
+
+    /// The decoder state carries the shared PromQL registration, so a request plan that encodes a
+    /// PromQL comparison (`prom_gt` of `IeeeComparison::all()`) or any other PromQL function
+    /// resolves on decode.
+    #[tokio::test]
+    async fn decoder_registers_promql_comparison_functions() {
+        let engine = QueryEngineFactory::new(
+            catalog::memory::new_memory_catalog_manager().unwrap(),
+            None,
+            None,
+            None,
+            None,
+            false,
+            QueryOptions::default(),
+        )
+        .query_engine();
+        let mut state = SessionStateBuilder::new_from_existing(
+            engine
+                .engine_context(QueryContext::arc())
+                .unwrap()
+                .state()
+                .clone(),
+        )
+        .with_serializer_registry(Arc::new(DefaultSerializer))
+        .build();
+        register_greptime_functions(&mut state, &QueryContext::arc()).unwrap();
+
+        for udf in IeeeComparison::all() {
+            assert!(
+                state.scalar_functions().contains_key(udf.name()),
+                "the decoder must register the PromQL comparison {}",
+                udf.name()
+            );
+        }
+        for name in [
+            "prom_sqrt",
+            "prom_idelta",
+            "prom_irate",
+            "prom_rate",
+            "prom_delta",
+            "prom_quantile_over_time",
+            "prom_holt_winters",
+        ] {
+            assert!(
+                state.scalar_functions().contains_key(name),
+                "the decoder must register {name}"
+            );
+        }
+        assert!(
+            state.aggregate_functions().contains_key("quantile"),
+            "the decoder must register the PromQL `quantile_udaf`"
         );
     }
 

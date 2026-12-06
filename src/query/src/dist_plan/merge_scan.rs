@@ -23,6 +23,7 @@ use arrow_schema::{
     SchemaRef as ArrowSchemaRef, SortOptions,
 };
 use async_stream::stream;
+use bytes::Bytes;
 use common_catalog::parse_catalog_and_schema_from_db_string;
 use common_error::ext::BoxedError;
 use common_plugins::GREPTIME_EXEC_READ_COST;
@@ -37,10 +38,12 @@ use datafusion::physical_plan::filter_pushdown::{
 use datafusion::physical_plan::metrics::{
     Count, ExecutionPlanMetricsSet, Gauge, MetricBuilder, MetricsSet, Time,
 };
+use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
-    DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
-    SendableRecordBatchStream, StatisticsArgs, apply_expression_roots,
+    ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning,
+    PlanProperties, ReplaceChildrenOptions, SendableRecordBatchStream, StatisticsArgs,
+    apply_expression_roots,
 };
 use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::TreeNodeRecursion;
@@ -60,7 +63,9 @@ use session::context::{
 };
 use store_api::metrics::{REGION_QUERY_CPU_TIME, REGION_QUERY_SCANNED_BYTES};
 use store_api::storage::RegionId;
+use substrait::{DFLogicalSubstraitConvertor, SubstraitPlan};
 use table::table_name::TableName;
+use tokio::sync::OnceCell;
 use tokio::time;
 use tokio::time::Instant;
 use tracing::{Instrument, Span};
@@ -73,11 +78,12 @@ use crate::dist_plan::dyn_filter_bridge::{
     resolve_scalar_subquery_dyn_filters,
 };
 use crate::dist_plan::{
-    FilterId, RemoteDynFilterProducerId, RemoteDynFilterRegistryLease, Subscriber,
+    FilterId, MaterializeExec, MaterializedInput, RemoteDynFilterProducerId,
+    RemoteDynFilterRegistryLease, Subscriber,
 };
 use crate::metrics::{MERGE_SCAN_ERRORS_TOTAL, MERGE_SCAN_POLL_ELAPSED, MERGE_SCAN_REGIONS};
 use crate::options::{FlowQueryExtensions, remote_dyn_filter_pushdown_enabled_from_extensions};
-use crate::query_engine::QueryEngineState;
+use crate::query_engine::{DefaultSerializer, QueryEngineState};
 use crate::region_query::{RegionQueryHandlerRef, RegionReadLimiter};
 
 fn query_engine_state_from_task_context(context: &TaskContext) -> Option<Arc<QueryEngineState>> {
@@ -518,6 +524,60 @@ impl MergeScanLogicalPlan {
     }
 }
 
+/// The local build side of a broadcast merge stage.
+///
+/// A physical `MergeScanExec` normally reads every region itself, so it has no children.
+/// The materialize stage of `child`, when `child` is the stage itself or a repartition of it.
+fn materialize_under_repartition(child: &Arc<dyn ExecutionPlan>) -> Option<Arc<MaterializeExec>> {
+    if let Some(stage) = child.downcast_ref::<MaterializeExec>() {
+        return Some(Arc::new(stage.clone()));
+    }
+    let repartition = child.downcast_ref::<RepartitionExec>()?;
+    let inner = repartition.children();
+    let [inner] = inner.as_slice() else {
+        return None;
+    };
+    let stage = inner.downcast_ref::<MaterializeExec>()?;
+    Some(Arc::new(stage.clone()))
+}
+
+/// The broadcast variant additionally owns the [`MaterializeExec`] that evaluates the build
+/// side on the frontend, and the shared payload of the bound remote join. Both are computed
+/// once and reused by every output partition.
+#[derive(Clone)]
+pub(crate) struct MergeScanBroadcast {
+    /// Evaluates the build side once; the batches become the data slot of the remote join.
+    materialize: Arc<MaterializeExec>,
+    /// The same stage as a plan node, so it can be exposed through `children()`.
+    materialize_plan: Arc<dyn ExecutionPlan>,
+    /// The encoded remote join with the data slot bound, shared by every region request.
+    prepared: Arc<OnceCell<Bytes>>,
+}
+
+impl MergeScanBroadcast {
+    pub(crate) fn new(materialize: Arc<MaterializeExec>) -> Self {
+        Self::with_prepared(materialize, Arc::new(OnceCell::new()))
+    }
+
+    fn with_prepared(materialize: Arc<MaterializeExec>, prepared: Arc<OnceCell<Bytes>>) -> Self {
+        let materialize_plan: Arc<dyn ExecutionPlan> = materialize.clone();
+        Self {
+            materialize,
+            materialize_plan,
+            prepared,
+        }
+    }
+}
+
+impl std::fmt::Debug for MergeScanBroadcast {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MergeScanBroadcast")
+            .field("materialize", &self.materialize)
+            .field("prepared", &self.prepared)
+            .finish()
+    }
+}
+
 #[derive(Clone)]
 pub struct MergeScanExec {
     table: TableName,
@@ -541,6 +601,8 @@ pub struct MergeScanExec {
     captured_remote_dyn_filters: Arc<Mutex<[Vec<CapturedDynFilter>; 2]>>,
     target_partition: usize,
     enable_per_region_metrics: bool,
+    /// The local build side when this stage is a materialized broadcast join.
+    broadcast: Option<MergeScanBroadcast>,
 }
 
 impl std::fmt::Debug for MergeScanExec {
@@ -549,6 +611,7 @@ impl std::fmt::Debug for MergeScanExec {
             .field("table", &self.table)
             .field("regions", &self.regions)
             .field("plan", &self.plan)
+            .field("broadcast", &self.broadcast)
             .finish()
     }
 }
@@ -626,7 +689,17 @@ impl MergeScanExec {
             captured_remote_dyn_filters: Arc::default(),
             target_partition,
             enable_per_region_metrics,
+            broadcast: None,
         })
+    }
+
+    /// Declares that this stage ships a materialized build side to its regions.
+    ///
+    /// The stage keeps owning the local [`MaterializeExec`], so it waits for the build side
+    /// and encodes the bound remote join instead of planning anything new.
+    pub(crate) fn with_broadcast(mut self, broadcast: MergeScanBroadcast) -> Self {
+        self.broadcast = Some(broadcast);
+        self
     }
 
     /// Redeclares only a direct raw source when its selected regions may split a key.
@@ -680,6 +753,13 @@ impl MergeScanExec {
         num_regions.max(1).min(target_partition.max(1))
     }
 
+    /// Encodes the remote join once per stage; every region request reuses the bytes.
+    fn encode_plan(plan: &LogicalPlan) -> Result<Bytes> {
+        DFLogicalSubstraitConvertor
+            .encode(plan, DefaultSerializer)
+            .map_err(|error| DataFusionError::External(Box::new(error)))
+    }
+
     pub fn to_stream(
         &self,
         context: Arc<TaskContext>,
@@ -695,6 +775,7 @@ impl MergeScanExec {
         let sub_stage_metrics_moved = self.sub_stage_metrics.clone();
         let partition_metrics_moved = self.partition_metrics.clone();
         let plan = self.plan.clone();
+        let broadcast = self.broadcast.clone();
         let target_partition =
             Self::output_partition_count(self.regions.len(), self.target_partition);
         let remote_dyn_filter_enabled = remote_dyn_filter_enabled(&self.query_ctx)?;
@@ -730,6 +811,26 @@ impl MergeScanExec {
             let _finish_timer = metric.finish_time().timer();
             let mut ready_timer = metric.ready_time().timer();
             let mut first_consume_timer = Some(metric.first_consume_time().timer());
+
+            // A broadcast stage waits for the local build side and encodes the remote join
+            // with the data slot bound. Both are shared by every partition, and this runs
+            // before any region-read permit is taken: a rejected build side must not hold
+            // the query's read slots or send a probe request. Binding replaces the data
+            // slot payload only, so the plan shape stays the one that was analyzed.
+            let (plan, prepared_plan) = match &broadcast {
+                Some(broadcast) => {
+                    let batches = broadcast.materialize.materialize(context.clone()).await?;
+                    let bound_plan = MaterializedInput::bind_batches(plan, batches)?;
+                    let encode_input = bound_plan.clone();
+                    let prepared = broadcast
+                        .prepared
+                        .get_or_try_init(move || async move { Self::encode_plan(&encode_input) })
+                        .await
+                        .cloned()?;
+                    (bound_plan, Some(prepared))
+                }
+                None => (plan, None),
+            };
 
             // Per-partition timings, scoped to this partition's stream for `EXPLAIN VERBOSE`.
             let partition_start = Instant::now();
@@ -797,7 +898,9 @@ impl MergeScanExec {
                     }),
                     region_id,
                     plan: plan.clone(),
-                    prepared_plan: None,
+                    // In-process routes inject sources into the logical form, remote routes
+                    // ship the bytes encoded once for this stage.
+                    prepared_plan: prepared_plan.clone(),
                 };
                 if explain_verbose {
                     common_telemetry::info!(
@@ -1158,8 +1261,13 @@ impl ExecutionPlan for MergeScanExec {
         &self.properties
     }
 
+    /// A plain merge scan reads the regions itself, so it is a leaf. The broadcast variant
+    /// also owns the local [`MaterializeExec`] it drives before talking to the regions.
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        vec![]
+        match &self.broadcast {
+            Some(broadcast) => vec![&broadcast.materialize_plan],
+            None => vec![],
+        }
     }
 
     fn apply_expressions(
@@ -1180,13 +1288,53 @@ impl ExecutionPlan for MergeScanExec {
         )
     }
 
-    // DataFusion will swap children unconditionally.
-    // But since this node is leaf node, it's safe to just return self.
+    fn replace_children(
+        self: Arc<Self>,
+        mut children: Vec<Arc<dyn ExecutionPlan>>,
+        _options: ReplaceChildrenOptions,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        // DataFusion will swap children unconditionally, but a plain merge scan is a leaf,
+        // so there is nothing to rebuild.
+        if self.broadcast.is_none() {
+            return Ok(self);
+        }
+        if children.len() != 1 {
+            return Err(DataFusionError::Internal(format!(
+                "MergeScanExec with a materialized build side expects exactly one child, got {}",
+                children.len()
+            )));
+        }
+        let child = children.swap_remove(0);
+        // The rewritten child is the authoritative stage: a reset recursive term hands over a
+        // fresh stage whose evaluation cell is empty, so the old one must not be kept. The
+        // physical optimizer wraps the stage in a repartition; that keeps the row set, and the
+        // stage consumes every partition of its input, so the wrapper is transparent here. Any
+        // other wrapper could change the rows and is rejected rather than bypassed.
+        let materialize = materialize_under_repartition(&child).ok_or_else(|| {
+            DataFusionError::Internal(format!(
+                "MergeScanExec with a materialized build side expects a MaterializeExec child, got {}",
+                child.name()
+            ))
+        })?;
+        // The batches and the encoded payload are two caches of one evaluation: binding the
+        // new stage must drop the payload of the previous one.
+        let mut broadcast = MergeScanBroadcast::new(materialize);
+        broadcast.materialize_plan = child;
+
+        let mut rebuilt = (*self).clone();
+        rebuilt.broadcast = Some(broadcast);
+        Ok(Arc::new(rebuilt))
+    }
+
+    #[allow(deprecated)]
     fn with_new_children(
         self: Arc<Self>,
-        _children: Vec<Arc<dyn ExecutionPlan>>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        Ok(self.clone())
+        self.replace_children(
+            children,
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )
     }
 
     fn handle_child_pushdown_result(
@@ -1439,6 +1587,7 @@ mod tests {
     use datafusion::physical_plan::filter_pushdown::ChildFilterPushdownResult;
     use datafusion::physical_plan::repartition::RepartitionExec;
     use datafusion::physical_plan::{StatisticsArgs, StatisticsContext};
+    use datafusion_common::DFSchema;
     use datafusion_expr::{LogicalPlanBuilder, col, lit};
     use datafusion_physical_expr::PhysicalExpr;
     use datafusion_physical_expr::expressions::{
@@ -1465,6 +1614,8 @@ mod tests {
 
     use super::*;
     use crate::dist_plan::DynFilterRegistryManager;
+    use crate::dist_plan::materialize_exec::test_support::CountingBuild;
+    use crate::dist_plan::materialized_input::find_slot;
     use crate::options::QueryOptions;
     use crate::query_engine::{QueryEngineContext, QueryEngineState};
     use crate::region_query::RegionQueryHandler;
@@ -1663,6 +1814,354 @@ mod tests {
                 exec.properties().output_partitioning(),
                 Partitioning::UnknownPartitioning(count) if *count == expected
             ));
+        }
+    }
+
+    /// The broadcast variant materializes the build side and encodes the bound remote join
+    /// once, no matter how many output partitions ask for it.
+    #[tokio::test]
+    async fn merge_scan_broadcast_shares_one_materialization_and_one_encoded_plan() {
+        let slot_schema = int64_schema(&["a", "b"]);
+        let slot = MaterializedInput::new(
+            Arc::new(DFSchema::try_from(slot_schema.arrow_schema().as_ref().clone()).unwrap()),
+            Vec::new(),
+        );
+        let remote_plan = slot.into_logical_plan();
+        let build_batch = record_batch(
+            slot_schema.clone(),
+            vec![
+                Arc::new(Int64Vector::from_slice([1, 2])) as _,
+                Arc::new(Int64Vector::from_slice([3, 4])) as _,
+            ],
+        );
+        let (build, executions) = CountingBuild::new(
+            vec![build_batch.into_df_record_batch()],
+            slot_schema.arrow_schema().clone(),
+        );
+        let materialize = Arc::new(MaterializeExec::new(build));
+
+        let regions = vec![RegionId::new(1024, 1), RegionId::new(1024, 2)];
+        let handler = Arc::new(TestRegionQueryHandler::new(vec![
+            (
+                RegionId::new(1024, 1),
+                record_batch(
+                    slot_schema.clone(),
+                    vec![
+                        Arc::new(Int64Vector::from_slice([10])) as _,
+                        Arc::new(Int64Vector::from_slice([11])) as _,
+                    ],
+                ),
+            ),
+            (
+                RegionId::new(1024, 2),
+                record_batch(
+                    slot_schema.clone(),
+                    vec![
+                        Arc::new(Int64Vector::from_slice([20])) as _,
+                        Arc::new(Int64Vector::from_slice([21])) as _,
+                    ],
+                ),
+            ),
+        ]));
+        let exec = MergeScanExec::new(
+            &SessionStateBuilder::new().build(),
+            TableName::new("catalog", "schema", "table"),
+            regions,
+            remote_plan,
+            slot_schema.arrow_schema().as_ref(),
+            handler.clone(),
+            QueryContext::arc(),
+            2,
+            None,
+            false,
+        )
+        .unwrap()
+        .with_broadcast(MergeScanBroadcast::new(materialize));
+
+        // The merge stage owns the local build side, so plan traversal sees it.
+        assert_eq!(1, exec.children().len());
+
+        let context = Arc::new(TaskContext::default());
+        let first: Vec<_> = exec
+            .execute(0, context.clone())
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let second: Vec<_> = exec
+            .execute(1, context)
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+
+        assert_int64_batch(&first[0], (10, 11));
+        assert_int64_batch(&second[0], (20, 21));
+        assert_eq!(
+            1,
+            executions.load(Ordering::SeqCst),
+            "two partitions must share one evaluation of the build side"
+        );
+
+        let requests = handler.requests.lock().unwrap();
+        assert_eq!(2, requests.len());
+        let payloads = requests
+            .iter()
+            .map(|request| {
+                let slot = find_slot(&request.plan)
+                    .expect("the shipped logical plan carries the bound data slot");
+                assert_eq!(
+                    2,
+                    slot.batches()[0].num_rows(),
+                    "the shipped logical plan carries the bound batches of the build side"
+                );
+                request
+                    .prepared_plan
+                    .clone()
+                    .expect("a broadcast stage ships the encoded join")
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            payloads
+                .windows(2)
+                .all(|pair| std::ptr::eq::<[u8]>(pair[0].as_ref(), pair[1].as_ref())),
+            "both partitions ship the same encoded payload"
+        );
+    }
+
+    /// The recursive executor resets the plan of the recursive term before every iteration, so a
+    /// broadcast stage inside the term has to adopt the reset build side. Keeping the stage the
+    /// plan was built with rebroadcasts the batches and the encoded payload of the first
+    /// iteration.
+    #[tokio::test]
+    async fn merge_scan_broadcast_rebinds_the_build_side_of_every_recursive_iteration() {
+        use datafusion::physical_plan::collect;
+        use datafusion::physical_plan::filter::FilterExec;
+        use datafusion::physical_plan::joins::CrossJoinExec;
+        use datafusion::physical_plan::projection::ProjectionExec;
+        use datafusion::physical_plan::recursive_query::RecursiveQueryExec;
+        use datafusion::physical_plan::work_table::WorkTableExec;
+        use datafusion_common::ScalarValue;
+        use datafusion_expr::Operator;
+        use datafusion_physical_expr::expressions::BinaryExpr;
+
+        use crate::dist_plan::materialize_exec::test_support::IncrementingBuild;
+
+        // `WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT t.n + 1 FROM t, probe WHERE t.n < 3)`.
+        let cte_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "n",
+            ArrowDataType::Int64,
+            false,
+        )]));
+        let slot_schema = int64_schema(&["slot"]);
+        let seed = DfRecordBatch::try_new(
+            cte_schema.clone(),
+            vec![Arc::new(Int64Array::from(vec![1]))],
+        )
+        .unwrap();
+        let (seed_exec, _seed_executions) = CountingBuild::new(vec![seed], cte_schema.clone());
+        let static_term: Arc<dyn ExecutionPlan> = seed_exec;
+
+        // The build side of the broadcast is the probe column, so every iteration reads a
+        // different value: the number of the execution of the build side.
+        let (build, build_executions) = IncrementingBuild::new(slot_schema.arrow_schema().clone());
+        let handler = Arc::new(SlotEchoRegionQueryHandler::default());
+        let merge_scan = MergeScanExec::new(
+            &SessionStateBuilder::new().build(),
+            TableName::new("catalog", "schema", "table"),
+            vec![RegionId::new(1024, 1)],
+            MaterializedInput::new(
+                Arc::new(DFSchema::try_from(slot_schema.arrow_schema().as_ref().clone()).unwrap()),
+                Vec::new(),
+            )
+            .into_logical_plan(),
+            slot_schema.arrow_schema().as_ref(),
+            handler.clone(),
+            QueryContext::arc(),
+            1,
+            None,
+            false,
+        )
+        .unwrap()
+        .with_broadcast(MergeScanBroadcast::new(Arc::new(MaterializeExec::new(
+            build,
+        ))));
+
+        let work_table: Arc<dyn ExecutionPlan> =
+            Arc::new(WorkTableExec::new("t".to_string(), cte_schema.clone(), None).unwrap());
+        let join: Arc<dyn ExecutionPlan> =
+            Arc::new(CrossJoinExec::new(work_table, Arc::new(merge_scan)));
+        let stop: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("n", 0)),
+            Operator::Lt,
+            physical_lit(ScalarValue::Int64(Some(3))),
+        ));
+        let filtered: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(stop, join).unwrap());
+        let next: Arc<dyn ExecutionPlan> = Arc::new(
+            ProjectionExec::try_new(
+                vec![(
+                    Arc::new(BinaryExpr::new(
+                        Arc::new(Column::new("n", 0)),
+                        Operator::Plus,
+                        physical_lit(ScalarValue::Int64(Some(1))),
+                    )) as Arc<dyn PhysicalExpr>,
+                    "n".to_string(),
+                )],
+                filtered,
+            )
+            .unwrap(),
+        );
+
+        let exec = Arc::new(
+            RecursiveQueryExec::try_new(
+                "t".to_string(),
+                cte_schema.clone(),
+                static_term,
+                next,
+                false,
+            )
+            .unwrap(),
+        );
+        let batches = collect(exec, Arc::new(TaskContext::default()))
+            .await
+            .unwrap();
+        assert_eq!(
+            vec![1, 2, 3],
+            int64_column_values(&batches),
+            "the recursive term counts up to the stop predicate"
+        );
+        assert_eq!(
+            3,
+            build_executions.load(Ordering::SeqCst),
+            "every iteration evaluates the build side again"
+        );
+
+        let requests = handler.requests.lock().unwrap();
+        assert_eq!(3, requests.len(), "one probe request per iteration");
+        for (iteration, request) in requests.iter().enumerate().take(2) {
+            let expected = vec![iteration as i64 + 1];
+            assert_eq!(
+                expected,
+                slot_values(&request.plan),
+                "iteration {iteration} ships the batches it materialized"
+            );
+            assert_eq!(
+                expected,
+                encoded_slot_values(
+                    request
+                        .prepared_plan
+                        .as_ref()
+                        .expect("a broadcast stage ships the encoded join")
+                ),
+                "iteration {iteration} encodes the batches it materialized"
+            );
+        }
+    }
+
+    /// The values of the data slot of a plan.
+    fn slot_values(plan: &LogicalPlan) -> Vec<i64> {
+        let slot = find_slot(plan).expect("the plan carries the data slot");
+        int64_column_values(slot.batches())
+    }
+
+    /// The values of the first column of arrow batches.
+    fn int64_column_values(batches: &[DfRecordBatch]) -> Vec<i64> {
+        batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("the batches of these tests hold one int64 column")
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect()
+    }
+
+    /// The values of the data slot of an encoded remote plan, as the region server reads them.
+    fn encoded_slot_values(prepared: &Bytes) -> Vec<i64> {
+        use prost::Message;
+        use substrait::substrait_proto_df::proto::plan_rel;
+        use substrait::substrait_proto_df::proto::rel::RelType;
+        use substrait::substrait_proto_df::proto::{Plan, RelRoot};
+
+        let plan = Plan::decode(prepared.as_ref()).expect("the payload is an encoded plan");
+        let relation = plan
+            .relations
+            .into_iter()
+            .next()
+            .expect("an encoded plan has a root relation");
+        let root = match relation.rel_type.expect("a relation kind") {
+            plan_rel::RelType::Root(root) => root,
+            plan_rel::RelType::Rel(rel) => RelRoot {
+                input: Some(rel),
+                names: Vec::new(),
+            },
+        };
+        let rel = root.input.expect("the root relation has an input");
+        let Some(RelType::ExtensionLeaf(leaf)) = rel.rel_type else {
+            panic!("the probe plan of these tests is a single data slot");
+        };
+        let detail = leaf.detail.expect("the data slot carries its batches");
+        assert_eq!(MaterializedInput::NAME, detail.type_url);
+        let batches = MaterializedInput::decode_batches(detail.value.as_ref()).unwrap();
+        int64_column_values(&batches)
+    }
+
+    /// Echoes the first value of the data slot the frontend shipped and records every request.
+    #[derive(Default)]
+    struct SlotEchoRegionQueryHandler {
+        requests: Mutex<Vec<common_query::request::QueryRequest>>,
+    }
+
+    #[async_trait]
+    impl RegionQueryHandler for SlotEchoRegionQueryHandler {
+        async fn select_target(
+            &self,
+            _read_preference: ReadPreference,
+            _region_id: RegionId,
+        ) -> crate::error::Result<crate::region_query::RegionQueryTarget> {
+            Ok(test_target(1))
+        }
+
+        async fn do_get(
+            &self,
+            _target: &crate::region_query::RegionQueryTarget,
+            request: common_query::request::QueryRequest,
+        ) -> crate::error::Result<common_recordbatch::SendableRecordBatchStream> {
+            let echoed = slot_values(&request.plan);
+            self.requests.lock().unwrap().push(request);
+
+            let schema = int64_schema(&["slot"]);
+            let batch = record_batch(
+                schema.clone(),
+                vec![Arc::new(Int64Vector::from_slice(echoed)) as _],
+            );
+            Ok(Box::pin(TestRecordBatchStream {
+                schema,
+                batches: vec![Ok(batch)],
+            }))
+        }
+
+        async fn handle_remote_dyn_filter_update(
+            &self,
+            _target: &crate::region_query::RegionQueryTarget,
+            _query_id: String,
+            _update: api::v1::region::RemoteDynFilterUpdate,
+        ) -> crate::error::Result<()> {
+            unimplemented!("test only")
+        }
+
+        async fn handle_remote_dyn_filter_unregister(
+            &self,
+            _target: &crate::region_query::RegionQueryTarget,
+            _query_id: String,
+            _unregister: api::v1::region::RemoteDynFilterUnregister,
+        ) -> crate::error::Result<()> {
+            unimplemented!("test only")
         }
     }
 
@@ -2152,6 +2651,7 @@ mod tests {
         select_target_calls: AtomicUsize,
         read_preferences: Mutex<Vec<ReadPreference>>,
         do_get_targets: Mutex<Vec<u64>>,
+        requests: Mutex<Vec<common_query::request::QueryRequest>>,
     }
 
     impl TestRegionQueryHandler {
@@ -2596,6 +3096,7 @@ mod tests {
             request: common_query::request::QueryRequest,
         ) -> crate::error::Result<common_recordbatch::SendableRecordBatchStream> {
             self.do_get_targets.lock().unwrap().push(target.peer().id);
+            self.requests.lock().unwrap().push(request.clone());
             let response = self
                 .responses
                 .get(&request.region_id)
