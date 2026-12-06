@@ -493,6 +493,17 @@ impl RegionEngine for MetricEngine {
             .map_err(BoxedError::new)
     }
 
+    async fn persist_backfilled_metadata(
+        &self,
+        region_id: RegionId,
+    ) -> std::result::Result<(), BoxedError> {
+        self.inner
+            .mito
+            .persist_backfilled_metadata(utils::to_metadata_region_id(region_id))
+            .await?;
+        self.inner.mito.persist_backfilled_metadata(region_id).await
+    }
+
     async fn set_region_role_state_gracefully(
         &self,
         region_id: RegionId,

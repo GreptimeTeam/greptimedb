@@ -687,12 +687,22 @@ impl MitoRegion {
         )
     }
 
-    /// Sets the entering staging state.
+    /// Sets the entering staging state. A Leader lease from a heartbeat sent before this point
+    /// may have been granted before the route marked the region staging, so it no longer ends
+    /// staging, see [ManifestContext::promote_unless_downgrade_started_after].
     pub(crate) fn set_entering_staging(&self) -> Result<()> {
         self.compare_exchange_state(
             RegionLeaderState::Writable,
             RegionRoleState::Leader(RegionLeaderState::EnteringStaging),
-        )
+        )?;
+        // A Leader lease keeps EnteringStaging, so raising the fence after the switch still
+        // precedes the Staging state.
+        self.manifest_ctx
+            .promotion_fence
+            .lock()
+            .unwrap()
+            .staging_started_at = Instant::now();
+        Ok(())
     }
 
     /// Exits the staging state back to writable.
@@ -1678,6 +1688,7 @@ impl ManifestContext {
             state: AtomicCell::new(state),
             promotion_fence: Mutex::new(PromotionFence {
                 downgrade_started_at: Instant::now(),
+                staging_started_at: Instant::now(),
                 reload_pending: false,
                 catching_up: false,
                 stopped: false,
@@ -2513,12 +2524,12 @@ impl ManifestContext {
         self.set_role(RegionRole::DowngradingLeader, region_id);
     }
 
-    /// Promotes the region to a writable leader unless a downgrade started after `issued_at`, a
-    /// catchup runs on it, it waits for a reload or it was stopped. `promoted` is false if the
-    /// promotion is ignored for one of these reasons; otherwise the role changes as
-    /// [`Self::set_role`] allows.
+    /// Promotes the region to a writable leader unless a downgrade or a staging entry started
+    /// after `issued_at`, a catchup runs on it, it waits for a reload or it was stopped.
+    /// `promoted` is false if the promotion is ignored for one of these reasons; otherwise the
+    /// role changes as [`Self::set_role`] allows.
     /// `ended_wait` tells whether this lease ended the region's wait for its Leader lease. A lease
-    /// ignored for a downgrade or a catchup ends no wait.
+    /// ignored for a downgrade, a staging entry or a catchup ends no wait.
     pub(crate) fn promote_unless_downgrade_started_after(
         &self,
         issued_at: Instant,
@@ -2537,7 +2548,10 @@ impl ManifestContext {
             };
         }
         let fence = self.promotion_fence.lock().unwrap();
-        if issued_at < fence.downgrade_started_at || fence.catching_up {
+        if issued_at < fence.downgrade_started_at
+            || issued_at < fence.staging_started_at
+            || fence.catching_up
+        {
             return LeaderLeasePromotion {
                 promoted: false,
                 ended_wait: None,
@@ -2845,6 +2859,10 @@ struct PromotionFence {
     /// its last downgrade began. A reloaded one is created while this one is still registered, so
     /// it raises the time when it replaces this one.
     downgrade_started_at: Instant,
+    /// When the region last began entering staging. A promotion issued before it does not apply:
+    /// metasrv marks the route staging before it asks the region to enter staging, so a Leader
+    /// lease from an earlier heartbeat may predate the staging route and would end staging.
+    staging_started_at: Instant,
     /// Whether another writer advanced the manifest, so this instance stays a Follower until a
     /// reload replaces it.
     reload_pending: bool,
