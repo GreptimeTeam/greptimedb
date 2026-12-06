@@ -1243,11 +1243,12 @@ impl SharedExecution {
         // of it has to be held to.
         let declared_ordering = series_frame_ordering(input.schema().as_ref())?;
         let partitions = input.properties().partitioning.partition_count();
-        // The child is asked for its chunks only when a reader of them claimed this read: the other
-        // claim publishes frames, and a chunk read would have to be packed again.
-        let hand_over = match read {
-            InputRead::Chunks => series_execution_plan(input.as_ref()),
-            InputRead::Frames => None,
+        // Raw frames can be packed from the merged chunks. Aggregate-state frame
+        // output forwards the child's state batches directly.
+        let hand_over = if read == InputRead::Chunks || content == FrameContent::Raw {
+            series_execution_plan(input.as_ref())
+        } else {
+            None
         };
         let mut streams = Vec::with_capacity(partitions);
         for child_partition in 0..partitions {

@@ -817,6 +817,62 @@ fn series_pushdown_preserves_predicate_semantics() {
 }
 
 #[tokio::test]
+async fn raw_merge_requires_scan_range_to_satisfy_residuals() {
+    use common_time::{Timestamp, range::TimestampRange};
+    use datafusion_common::ScalarValue;
+
+    let (_env, engine, region) = fixture().await;
+    build(&engine, &region).await;
+    let metadata = region.version().metadata.clone();
+    let time = col(&metadata.time_index_column().column_schema.name);
+    let range_start = Timestamp::new_millisecond(1000);
+    let range_end = Timestamp::new_millisecond(3000);
+    let timestamp = |value| lit(ScalarValue::TimestampMillisecond(Some(value), None));
+    let lower_bound = time.clone().gt_eq(timestamp(1000));
+    let upper_bound = time.lt(timestamp(3000));
+    let field = metadata
+        .column_metadatas
+        .iter()
+        .find(|column| column.semantic_type == api::v1::SemanticType::Field)
+        .unwrap();
+    let field_filter = col(&field.column_schema.name).gt(lit(0.0f64));
+    for (scan_start, residuals, covered) in [
+        (
+            range_start,
+            vec![lower_bound.clone(), upper_bound.clone()],
+            true,
+        ),
+        (
+            Timestamp::new_millisecond(999),
+            vec![lower_bound.clone(), upper_bound],
+            false,
+        ),
+        (range_start, vec![lower_bound, field_filter], false),
+    ] {
+        let mut input = scan_input(
+            &region,
+            true,
+            (0..metadata.column_metadatas.len()).collect(),
+        );
+        input.predicate = PredicateGroup::new(&metadata, &residuals).unwrap();
+        input.time_range = TimestampRange::new(scan_start, range_end);
+        let scan = SeriesScan::new(input);
+        scan.prepare_series(
+            &QueryScanContext::default(),
+            &ExecutionPlanMetricsSet::new(),
+            &labels(scan.metadata()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let source = scan.prepared.source.get().unwrap().as_ref().unwrap();
+        assert!(!source.raw.predicates.is_empty());
+        assert_eq!(source.scan_range_covers_residuals(), covered);
+    }
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn residual_conjuncts_still_filter_discovered_series() {
     let (_env, engine, region) = fixture().await;
     // The first series has `tag_1 = "x"` and fails the residual; the second (`"y"`) survives.
@@ -2503,10 +2559,25 @@ async fn narthex_prepared_raw_closes_each_series_at_its_last_chunk() {
     write(&engine, &region, 7, 1000, Some(1.0)).await;
     write(&engine, &region, 7, 2000, Some(2.0)).await;
     flush_region(&engine, region.region_id, None).await;
-    // One series is written twice, so the merge emits it as more than one chunk: the first part
-    // holds its head, this part holds its tail. The second series lives here entirely.
-    write(&engine, &region, 7, 3000, Some(3.0)).await;
-    write(&engine, &region, 7, 4000, Some(4.0)).await;
+    // Force a chunk boundary even when the raw merge coalesces the two SSTs.
+    let key = new_sparse_primary_key(&["a", "x"], &region.metadata(), 10, 7);
+    let RegionRequest::Put(mut put) = crate::test_util::sparse_metric_put(key, 3000, Some(3.0))
+    else {
+        unreachable!();
+    };
+    let template = put.rows.rows.pop().unwrap();
+    put.rows.rows.extend(
+        (0..crate::sst::parquet::DEFAULT_READ_BATCH_SIZE).map(|index| {
+            let mut row = template.clone();
+            row.values[1].value_data =
+                Some(ValueData::TimestampMillisecondValue(3000 + index as i64));
+            row
+        }),
+    );
+    engine
+        .handle_request(region.region_id, RegionRequest::Put(put))
+        .await
+        .unwrap();
     write_with_tags(&engine, &region, 8, 2500, Some(5.0), &["b", "x"]).await;
     write_with_tags(&engine, &region, 8, 3500, Some(6.0), &["b", "x"]).await;
     flush_region(&engine, region.region_id, None).await;
