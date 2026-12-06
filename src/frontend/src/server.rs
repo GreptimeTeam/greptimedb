@@ -1085,7 +1085,7 @@ mod tests {
         use datatypes::arrow::datatypes::Schema as ArrowSchema;
 
         use crate::promql_query_cache::{
-            Insert, PlanSchema, QueryIdentity, QueryRoute, TimeChunk, TimeChunkKey,
+            CachedAnnotations, Insert, PlanSchema, QueryIdentity, QueryRoute, SpanKey, TimeChunk,
         };
 
         let options = FrontendOptions {
@@ -1123,7 +1123,8 @@ mod tests {
             .promql_rollup_cache()
             .expect("enabling the cache installs one")
             .clone();
-        let key = TimeChunkKey::new(
+        let span = TimeChunk::new(0, 300_000);
+        let key = SpanKey::new(
             QueryIdentity {
                 tenant: "greptime".to_string(),
                 catalog: "greptime".to_string(),
@@ -1138,11 +1139,16 @@ mod tests {
                 alias: None,
                 read_preference: None,
             },
-            TimeChunk::new(0, 300_000),
+            span,
         );
         assert_eq!(
             Insert::Stored,
-            cache.insert(&key, Arc::new(RecordBatches::empty()), Arc::default())
+            cache.insert(
+                &key,
+                span,
+                Arc::new(RecordBatches::empty()),
+                Arc::new(CachedAnnotations::default())
+            )
         );
         assert_eq!(1, cache.entry_count());
 
