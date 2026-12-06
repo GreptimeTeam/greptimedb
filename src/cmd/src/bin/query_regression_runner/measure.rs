@@ -29,8 +29,9 @@ use sqlparser::ast::AnalyzeFormat;
 use crate::query_regression_runner::model::{Measurement, Query, QueryResult, Scenario, Table};
 use crate::query_regression_runner::plan::{load_plan, normalize_scenario};
 use crate::query_regression_runner::sql::{
-    http_post_prom_range_query, http_post_sql, http_post_sql_with_hints, plan_trees_from_response,
-    required_hints, sql_ident,
+    extract_rows, http_post_multi_statement_sql, http_post_prom_range_query, http_post_sql,
+    http_post_sql_with_hints, plan_trees_from_response, required_hints, row_u64, sql_ident,
+    sql_string,
 };
 use crate::query_regression_runner::{MeasureArgs, Result};
 
@@ -38,6 +39,19 @@ use crate::query_regression_runner::{MeasureArgs, Result};
 /// extension node and its physical form, the shape `src/query/src/planner.rs`
 /// asserts on.
 const NATIVE_PROMQL_OPERATORS: [&str; 2] = ["FusedSeries", "FusedSeriesExec"];
+
+/// How long a candidate run waits for the region statistics of the case tables when a query opts
+/// in with `require_region_statistics`.
+///
+/// Datanodes report the role and the size of their regions on every heartbeat (`interval` of the
+/// heartbeat options, three seconds by default) and a region is reported as a leader with a
+/// non-zero size only after the metasrv granted its lease and the datanode applied the reported
+/// role. A rewrite that prices tables by those statistics, like the materialized broadcast
+/// join, sees nothing before that, so a case would measure the un-rewritten plan without
+/// noticing.
+const REGION_STATS_TIMEOUT: Duration = Duration::from_secs(60);
+/// Poll interval of [`wait_for_region_statistics`].
+const REGION_STATS_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 pub(super) async fn run_measure(args: MeasureArgs) -> Result<()> {
     if !args.http_timeout.is_finite() || args.http_timeout < 0.0 {
@@ -67,6 +81,9 @@ pub(super) async fn run_measure(args: MeasureArgs) -> Result<()> {
     let client = Client::builder()
         .timeout(Duration::from_secs_f64(args.http_timeout))
         .build()?;
+    let direct_fixture = matches!(scenario_kind(&plan), Some("direct_readable_sst"));
+    // Both targets wait for region statistics when a query of the case opts in: the opt-in may
+    // apply to either build, and a case without such a query keeps measuring immediately.
     let base = run_target(
         "base",
         &case_path,
@@ -74,6 +91,8 @@ pub(super) async fn run_measure(args: MeasureArgs) -> Result<()> {
         &tables,
         &configured_queries,
         &client,
+        false,
+        waits_for_region_statistics(false, direct_fixture, &configured_queries),
     )
     .await;
     let candidate = run_target(
@@ -83,6 +102,8 @@ pub(super) async fn run_measure(args: MeasureArgs) -> Result<()> {
         &tables,
         &configured_queries,
         &client,
+        true,
+        waits_for_region_statistics(true, direct_fixture, &configured_queries),
     )
     .await;
     let thresholds = enforce_thresholds(&configured_queries, &base, &candidate)?;
@@ -137,27 +158,170 @@ fn target_report(name: &str, http_port: u16, result: QueryResult) -> Value {
 /// Routes a configured query to the right endpoint: `prom_http` queries hit
 /// the Prometheus HTTP range API (which exercises the Prometheus JSON response
 /// builder), everything else goes through `/v1/sql` (including `TQL ANALYZE`).
-async fn post_query(client: &Client, port: u16, query: &Query, db: &str) -> Value {
-    post_query_with_hints(client, port, query, db, required_hints(query).as_deref()).await
+async fn post_query(client: &Client, port: u16, query: &Query, db: &str, candidate: bool) -> Value {
+    post_query_with_hints(
+        client,
+        port,
+        query,
+        db,
+        candidate,
+        required_hints(query).as_deref(),
+    )
+    .await
 }
 
 /// Posts one configured query, stating `hints` on the wire when the caller has
-/// any. Every request the runner makes for a query goes through here, so a
-/// `require_native` query states its hint on both targets.
+/// any and the target's session statements ahead of the statement when it has
+/// them. Every request the runner makes for a query goes through here, so a
+/// `require_native` query states its hint on both targets and a session opt-in
+/// travels with the statement it affects.
 async fn post_query_with_hints(
     client: &Client,
     port: u16,
     query: &Query,
     db: &str,
+    candidate: bool,
     hints: Option<&str>,
 ) -> Value {
     if query.kind.as_deref() == Some("prom_http") {
         http_post_prom_range_query(client, port, query, db, hints).await
     } else {
-        http_post_sql_with_hints(client, port, &query.query, db, hints).await
+        let sql = query.request_sql(candidate);
+        if sql == query.query {
+            http_post_sql_with_hints(client, port, &sql, db, hints).await
+        } else {
+            // Statements of one request share the session context of that request, which is how
+            // a session setting such as `SET experimental_dist_join = true` reaches the query of
+            // the same request.
+            http_post_multi_statement_sql(client, port, &sql, db).await
+        }
     }
 }
 
+/// The scenario kind of the normalized plan, if it carries one.
+fn scenario_kind(plan: &Value) -> Option<&str> {
+    plan.get("scenario")?.get("kind")?.as_str()
+}
+
+/// Whether a run of `queries` on a target waits for the region statistics of the case tables
+/// before it measures anything.
+///
+/// Only direct-SST cases with an opted-in query wait; other cases do not wait. The flag applies
+/// to both targets so a base build that opts into the same rewrite sees the same statistics as
+/// the candidate.
+fn waits_for_region_statistics(_candidate: bool, direct_fixture: bool, queries: &[Query]) -> bool {
+    direct_fixture && queries.iter().any(|query| query.require_region_statistics)
+}
+
+/// The region statistics of `table`: `(regions, ready_regions)`, where a ready region has an
+/// ordinary leader report with a non-zero disk size.
+///
+/// This is the shape a rewrite that prices tables by region statistics needs, e.g. the cost
+/// heuristic of the materialized broadcast join: a region that has not reported, reports zero
+/// bytes, or is not served by a leader makes the statistics of its table unusable.
+async fn region_statistics(client: &Client, port: u16, db: &str, table: &str) -> Value {
+    let sql = format!(
+        "SELECT count(*) AS regions, \
+                sum(CASE WHEN region_role = 'Leader' AND disk_size > 0 THEN 1 ELSE 0 END) \
+                    AS ready_regions \
+         FROM information_schema.region_statistics \
+         WHERE table_id = (SELECT table_id FROM information_schema.tables \
+                           WHERE table_schema = {} AND table_name = {})",
+        sql_string(db),
+        sql_string(table)
+    );
+    http_post_sql(client, port, &sql, db).await
+}
+
+/// Waits until every table of the case has one leader report with a non-zero size per region, and
+/// returns the samples of the last round plus an error sample when the statistics did not settle
+/// in time.
+///
+/// The measurement of a query that depends on those statistics would otherwise start before the
+/// datanode reported them and silently measure the plan the case is not about.
+async fn wait_for_region_statistics(
+    client: &Client,
+    port: u16,
+    tables: &[Table],
+) -> (Vec<Value>, Option<Value>) {
+    let deadline = tokio::time::Instant::now() + REGION_STATS_TIMEOUT;
+    loop {
+        let mut samples = Vec::with_capacity(tables.len());
+        let mut pending = Vec::new();
+        for table in tables {
+            let sample = region_statistics(client, port, &table.database, &table.name).await;
+            match sample.get("response").and_then(parse_region_statistics) {
+                Some((regions, ready)) if regions > 0 && ready == regions => {}
+                Some((regions, ready)) => pending.push(json!({
+                    "table": table.name,
+                    "regions": regions,
+                    "ready_regions": ready,
+                })),
+                None => {
+                    return (
+                        samples,
+                        Some(json!({
+                            "sql": "information_schema.region_statistics",
+                            "phase": "region_statistics",
+                            "table": table.name,
+                            "error": "region statistics query failed",
+                            "response": sample.get("response"),
+                        })),
+                    );
+                }
+            }
+            samples.push(with_table(sample, table));
+        }
+        if pending.is_empty() {
+            return (samples, None);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return (
+                samples,
+                Some(json!({
+                    "sql": "information_schema.region_statistics",
+                    "phase": "region_statistics",
+                    "error": format!(
+                        "region statistics did not settle within {}s",
+                        REGION_STATS_TIMEOUT.as_secs()
+                    ),
+                    "pending": pending,
+                })),
+            );
+        }
+        tokio::time::sleep(REGION_STATS_POLL_INTERVAL).await;
+    }
+}
+
+fn with_table(mut sample: Value, table: &Table) -> Value {
+    if let Some(object) = sample.as_object_mut() {
+        object.insert("table".to_string(), Value::String(table.name.clone()));
+    }
+    sample
+}
+
+/// The `(regions, ready_regions)` row of a region statistics query.
+fn parse_region_statistics(body: &Value) -> Option<(u64, u64)> {
+    let rows = extract_rows(body);
+    let row = rows.first()?;
+    Some((
+        row_u64(row, 0, "regions").ok()?,
+        row_u64(row, 1, "ready_regions").ok()?,
+    ))
+}
+
+/// A target result that failed before its measurement loops: the validation samples so far and
+/// no measurement at all.
+fn failed_before_measurement(validation: Vec<Value>, validation_errors: Vec<Value>) -> QueryResult {
+    QueryResult {
+        validation,
+        validation_errors,
+        measurements: Vec::new(),
+        status: "failed".to_string(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_target(
     target: &str,
     case_path: &Path,
@@ -165,6 +329,8 @@ async fn run_target(
     tables: &[Table],
     configured_queries: &[Query],
     client: &Client,
+    candidate: bool,
+    wait_for_region_stats: bool,
 ) -> QueryResult {
     let mut queries = configured_queries.to_vec();
     if queries.is_empty() {
@@ -179,12 +345,24 @@ async fn run_target(
             iterations: 1,
             thresholds: Map::new(),
             require_native: false,
+            base_session_sql: Vec::new(),
+            candidate_session_sql: Vec::new(),
+            require_region_statistics: false,
         });
     }
 
     let db = &tables[0].database;
     let mut validation = Vec::new();
     let mut validation_errors = Vec::new();
+    if wait_for_region_stats {
+        let (stats, error) = wait_for_region_statistics(client, port, tables).await;
+        validation.extend(stats);
+        if let Some(error) = error {
+            // Measuring now would silently time the plan the case is not about.
+            validation_errors.push(error);
+            return failed_before_measurement(validation, validation_errors);
+        }
+    }
     for table in tables {
         let sql = format!("SHOW CREATE TABLE {}", sql_ident(&table.name));
         let sample = http_post_sql(client, port, &sql, &table.database).await;
@@ -205,7 +383,7 @@ async fn run_target(
         }
         validation.push(sample);
     }
-    let first = post_query(client, port, &queries[0], db).await;
+    let first = post_query(client, port, &queries[0], db, candidate).await;
     if !first["ok"].as_bool().unwrap_or(false) {
         validation_errors.push(json!({
             "sql": queries[0].query,
@@ -220,14 +398,14 @@ async fn run_target(
         if query.require_native {
             // Asserted once per target per query, before warmup: a case routed to
             // the legacy planner fails in seconds and reports no latency.
-            let outcome = probe_native_route(target, client, port, query, db).await;
+            let outcome = probe_native_route(target, client, port, query, db, candidate).await;
             if !record_native_route_check(case_path, target, query, outcome, &mut validation_errors)
             {
                 continue;
             }
         }
         for _ in 0..query.warmup {
-            let warmup = post_query(client, port, query, db).await;
+            let warmup = post_query(client, port, query, db, candidate).await;
             if !warmup["ok"].as_bool().unwrap_or(false) {
                 validation_errors.push(json!({
                     "sql": query.query,
@@ -240,7 +418,7 @@ async fn run_target(
         let mut samples = Vec::with_capacity(query.iterations);
         let mut good_latencies = Vec::with_capacity(query.iterations);
         for _ in 0..query.iterations {
-            let mut sample = post_query(client, port, query, db).await;
+            let mut sample = post_query(client, port, query, db, candidate).await;
             let execution_time = sample
                 .get("response")
                 .and_then(|response| {
@@ -386,9 +564,10 @@ async fn probe_native_route(
     port: u16,
     query: &Query,
     db: &str,
+    candidate: bool,
 ) -> std::result::Result<(), NativeRouteFailure> {
     let hints = required_hints(query);
-    let sample = post_query_with_hints(client, port, query, db, hints.as_deref()).await;
+    let sample = post_query_with_hints(client, port, query, db, candidate, hints.as_deref()).await;
     if !sample["ok"].as_bool().unwrap_or(false) {
         return Err(NativeRouteFailure {
             observed: sample
@@ -692,6 +871,32 @@ mod tests {
     }
 
     #[test]
+    fn parses_region_statistics_counts() {
+        let body = json!({
+            "output": [{
+                "records": {
+                    "schema": {"column_schemas": [
+                        {"name": "regions", "data_type": "UInt64"},
+                        {"name": "ready_regions", "data_type": "UInt64"}
+                    ]},
+                    "rows": [[1, 1]],
+                    "total_rows": 1
+                }
+            }]
+        });
+        assert_eq!(Some((1, 1)), parse_region_statistics(&body));
+        assert_eq!(
+            Some((2, 0)),
+            parse_region_statistics(&json!({"data": [[2, 0]]}))
+        );
+        // A round without a row describes no regions and never settles.
+        assert_eq!(
+            None,
+            parse_region_statistics(&json!({"output": [{"records": {"rows": []}}]}))
+        );
+    }
+
+    #[test]
     fn prom_http_does_not_extract_execution_time_from_response() {
         let response = json!({
             "data": {
@@ -710,6 +915,42 @@ mod tests {
     }
 
     #[test]
+    fn region_statistics_wait_is_query_opt_in() {
+        let plain: Query = serde_json::from_value(json!({"query": "SELECT 1"})).unwrap();
+        let opted_in: Query = serde_json::from_value(json!({
+            "query": "SELECT 1",
+            "require_region_statistics": true,
+        }))
+        .unwrap();
+        // The default query of a direct-SST case never waits.
+        assert!(!waits_for_region_statistics(
+            true,
+            true,
+            std::slice::from_ref(&plain)
+        ));
+        assert!(!waits_for_region_statistics(true, true, &[]));
+        // An opted-in query waits on both targets.
+        assert!(waits_for_region_statistics(
+            true,
+            true,
+            std::slice::from_ref(&opted_in)
+        ));
+        assert!(waits_for_region_statistics(
+            false,
+            true,
+            std::slice::from_ref(&opted_in)
+        ));
+        // No query can make a run of another scenario kind wait.
+        assert!(!waits_for_region_statistics(
+            true,
+            false,
+            std::slice::from_ref(&opted_in)
+        ));
+        // One opted-in query is enough when a case mixes queries.
+        assert!(waits_for_region_statistics(true, true, &[plain, opted_in]));
+    }
+
+    #[test]
     fn threshold_rejects_unknown_keys_and_zero_base() {
         let query = Query {
             name: Some("q".to_string()),
@@ -725,6 +966,9 @@ mod tests {
                 ("other".to_string(), json!(1)),
             ]),
             require_native: false,
+            base_session_sql: Vec::new(),
+            candidate_session_sql: Vec::new(),
+            require_region_statistics: false,
         };
         let measurement = |median| Measurement {
             name: Some("q".to_string()),
@@ -769,6 +1013,9 @@ mod tests {
             iterations: 1,
             thresholds: Map::new(),
             require_native: true,
+            base_session_sql: Vec::new(),
+            candidate_session_sql: Vec::new(),
+            require_region_statistics: false,
         }
     }
 
@@ -1064,6 +1311,21 @@ mod tests {
         assert_eq!(plan_excerpt("short"), "short");
     }
 
+    #[test]
+    fn failure_before_measurement_reports_no_measurement() {
+        let result = failed_before_measurement(
+            vec![json!({"sql": "SELECT count(*) FROM information_schema.region_statistics"})],
+            vec![json!({
+                "phase": "region_statistics",
+                "error": "region statistics did not settle within 60s",
+            })],
+        );
+        assert_eq!("failed", result.status);
+        assert!(result.measurements.is_empty());
+        assert_eq!(1, result.validation.len());
+        assert_eq!(1, result.validation_errors.len());
+    }
+
     fn speedup_query(limit: f64) -> Query {
         Query {
             name: Some("q".to_string()),
@@ -1079,6 +1341,9 @@ mod tests {
                 json!(limit),
             )]),
             require_native: false,
+            base_session_sql: Vec::new(),
+            candidate_session_sql: Vec::new(),
+            require_region_statistics: false,
         }
     }
 

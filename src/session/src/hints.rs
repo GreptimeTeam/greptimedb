@@ -30,12 +30,19 @@ pub const READ_PREFERENCE_HINT: &str = "read_preference";
 /// Extension key marking a query as not cacheable by the rollup cache.
 pub const PROMQL_ROLLUP_CACHE_NOCACHE: &str = "internal.promql_rollup_cache_nocache";
 pub const READ_PREFERENCE_EXTENSION_KEY: &str = "query.read_preference";
-pub const RESERVED_EXTENSION_KEYS: [&str; 5] = [
+pub const EXPERIMENTAL_DIST_JOIN_EXTENSION_KEY: &str = "query.experimental_dist_join";
+/// Internal switch of the query level fallback: it replans a query without the broadcast
+/// materialization, so that the second plan is the frontend join of the default planner. Clients
+/// cannot set it; the frontend sets it on the query context it replans with.
+pub const DISABLE_BROADCAST_MATERIALIZE_EXTENSION_KEY: &str = "query.disable_broadcast_materialize";
+pub const RESERVED_EXTENSION_KEYS: [&str; 7] = [
     REMOTE_QUERY_ID_EXTENSION_KEY,
     INITIAL_REMOTE_DYN_FILTER_REGISTRATIONS_EXTENSION_KEY,
     SUPPORT_FLIGHT_METRICS_BEFORE_BATCH_EXTENSION_KEY,
     LIVE_ANALYZE_METRICS_EXTENSION_KEY,
     READ_PREFERENCE_EXTENSION_KEY,
+    EXPERIMENTAL_DIST_JOIN_EXTENSION_KEY,
+    DISABLE_BROADCAST_MATERIALIZE_EXTENSION_KEY,
 ];
 
 /// Deprecated, use `HINTS_KEY` instead.
@@ -70,6 +77,9 @@ mod tests {
             LIVE_ANALYZE_METRICS_EXTENSION_KEY
         ));
         assert!(is_reserved_extension_key(READ_PREFERENCE_EXTENSION_KEY));
+        assert!(is_reserved_extension_key(
+            DISABLE_BROADCAST_MATERIALIZE_EXTENSION_KEY
+        ));
         assert!(!is_reserved_extension_key(READ_PREFERENCE_HINT));
     }
 }
