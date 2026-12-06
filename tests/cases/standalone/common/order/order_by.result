@@ -383,3 +383,62 @@ drop table test;
 
 Affected Rows: 0
 
+-- Subquery, CTE, and grouped TopK across multiple flushed SSTs (issue #10727)
+CREATE TABLE topn_repro (ts TIMESTAMP TIME INDEX, v BIGINT);
+
+Affected Rows: 0
+
+INSERT INTO topn_repro VALUES (0, 0), (1000, 1), (2000, 2), (3000, 3), (4000, 4);
+
+Affected Rows: 5
+
+ADMIN FLUSH_TABLE('topn_repro');
+
++---------------------------------+
+| ADMIN FLUSH_TABLE('topn_repro') |
++---------------------------------+
+| 0                               |
++---------------------------------+
+
+INSERT INTO topn_repro VALUES (100000, 100), (101000, 101), (102000, 102), (103000, 103), (104000, 104);
+
+Affected Rows: 5
+
+ADMIN FLUSH_TABLE('topn_repro');
+
++---------------------------------+
+| ADMIN FLUSH_TABLE('topn_repro') |
++---------------------------------+
+| 0                               |
++---------------------------------+
+
+SELECT ts, v FROM (SELECT ts, v FROM topn_repro ORDER BY ts DESC LIMIT 2) ORDER BY ts;
+
++---------------------+-----+
+| ts                  | v   |
++---------------------+-----+
+| 1970-01-01T00:01:43 | 103 |
+| 1970-01-01T00:01:44 | 104 |
++---------------------+-----+
+
+WITH latest AS (SELECT ts, v FROM topn_repro ORDER BY ts DESC LIMIT 2) SELECT count(*), sum(v) FROM latest;
+
++----------+---------------+
+| count(*) | sum(latest.v) |
++----------+---------------+
+| 2        | 207           |
++----------+---------------+
+
+SELECT * FROM (SELECT v, count(*) c FROM topn_repro GROUP BY v ORDER BY v DESC LIMIT 2) ORDER BY v;
+
++-----+---+
+| v   | c |
++-----+---+
+| 103 | 1 |
+| 104 | 1 |
++-----+---+
+
+DROP TABLE topn_repro;
+
+Affected Rows: 0
+
