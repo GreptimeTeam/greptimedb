@@ -265,17 +265,11 @@ impl BatchingEngine {
                             is_dirty = true;
                             continue;
                         };
-                        for timestamp in timestamps {
-                            let align_start = expr
-                                .eval(common_time::Timestamp::new(*timestamp, *unit))?
-                                .0
-                                .context(UnexpectedSnafu {
-                                    reason: format!(
-                                        "Failed to align dirty timestamp {timestamp}: missing window lower bound"
-                                    ),
-                                })?;
-                            all_dirty_windows.insert(align_start);
-                        }
+                        let timestamps = timestamps
+                            .iter()
+                            .map(|timestamp| common_time::Timestamp::new(*timestamp, *unit))
+                            .collect::<Vec<_>>();
+                        all_dirty_windows.extend(expr.eval_lower_bounds(&timestamps)?);
                         for time_range in time_ranges {
                             if time_range.end_exclusive <= time_range.start_inclusive {
                                 warn!(
