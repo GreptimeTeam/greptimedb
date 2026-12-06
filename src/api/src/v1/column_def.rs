@@ -18,7 +18,7 @@ use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_K
 use datatypes::schema::{
     COMMENT_KEY, COMPRESSION_KEY, ColumnDefaultConstraint, ColumnSchema, CompressionOptions,
     FULLTEXT_KEY, FulltextAnalyzer, FulltextBackend, FulltextOptions, INVERTED_INDEX_KEY, Metadata,
-    RELATIONAL_SYNTHETIC_KEY, SKIPPING_INDEX_KEY, SkippingIndexOptions, SkippingIndexType,
+    SKIPPING_INDEX_KEY, SkippingIndexOptions, SkippingIndexType,
 };
 use greptime_proto::v1::{
     Analyzer, FulltextBackend as PbFulltextBackend, SkippingIndexType as PbSkippingIndexType,
@@ -91,9 +91,6 @@ pub fn try_as_column_schema(column_def: &ColumnDef) -> Result<ColumnSchema> {
                 EXTENSION_TYPE_METADATA_KEY.to_string(),
                 extension_metadata.clone(),
             );
-        }
-        if let Some(synthetic) = options.options.get(RELATIONAL_SYNTHETIC_KEY) {
-            metadata.insert(RELATIONAL_SYNTHETIC_KEY.to_string(), synthetic.clone());
         }
     }
 
@@ -202,11 +199,6 @@ pub fn options_from_column_schema(column_schema: &ColumnSchema) -> Option<Column
             EXTENSION_TYPE_METADATA_KEY.to_string(),
             extension_metadata.clone(),
         );
-    }
-    if let Some(synthetic) = column_schema.metadata().get(RELATIONAL_SYNTHETIC_KEY) {
-        options
-            .options
-            .insert(RELATIONAL_SYNTHETIC_KEY.to_string(), synthetic.clone());
     }
 
     (!options.options.is_empty()).then_some(options)
@@ -440,28 +432,6 @@ mod tests {
 
         let metadata = collect_column_options(column_def.options.as_ref());
         assert!(metadata.contains_key(COMPRESSION_KEY));
-    }
-
-    #[test]
-    fn test_relational_synthetic_key_round_trip() {
-        let mut metadata = Metadata::new();
-        metadata.insert(RELATIONAL_SYNTHETIC_KEY.to_string(), "true".to_string());
-        let schema = ColumnSchema::new(
-            "greptime_timestamp",
-            ConcreteDataType::timestamp_millisecond_datatype(),
-            false,
-        )
-        .with_metadata(metadata);
-
-        let column_def = try_as_column_def(&schema, false).unwrap();
-        let schema = try_as_column_schema(&column_def).unwrap();
-        assert_eq!(
-            schema
-                .metadata()
-                .get(RELATIONAL_SYNTHETIC_KEY)
-                .map(String::as_str),
-            Some("true")
-        );
     }
 
     #[test]

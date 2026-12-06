@@ -34,19 +34,13 @@ use crate::error::{ConnectRemoteSnafu, InvalidRemoteTableSnafu, MissingRemoteSch
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Parses `host` as a literal IP address, stripping the URL-level brackets that
-/// wrap an IPv6 literal (e.g. `[::1]` → `::1`). Returns `None` when `host` is a
-/// hostname rather than a literal.
+/// Copied from `operator::relational`; keep in sync.
 fn parse_host_literal(host: &str) -> Option<IpAddr> {
     let stripped = host.trim_matches(|c| c == '[' || c == ']');
     stripped.parse::<IpAddr>().ok()
 }
 
-/// Resolves `host` to the full list of IP addresses the TCP dial should try, so
-/// a host backed by several A/AAAA records can fall back when one is unreachable.
-///
-/// A literal IP address is returned as a single-element list without a DNS
-/// lookup; otherwise the hostname is resolved to all of its addresses.
+/// Copied from `operator::relational`; keep in sync.
 async fn resolve_host_ips(connection: &str, host: &str) -> Result<Vec<IpAddr>> {
     if let Some(ip) = parse_host_literal(host) {
         return Ok(vec![ip]);
@@ -85,10 +79,7 @@ async fn resolve_host_ips(connection: &str, host: &str) -> Result<Vec<IpAddr>> {
     Ok(ips)
 }
 
-/// Parses the connection DSN and, for TCP connections, resolves the host to
-/// candidate IP addresses. When an explicit Unix socket is configured
-/// (`?socket=/path`), mysql_async dials the socket path directly, so the host
-/// is a placeholder and DNS resolution is skipped entirely.
+/// Copied from `operator::relational`; keep in sync.
 pub(crate) async fn build_mysql_opts(connection: &str) -> Result<mysql_async::Opts> {
     let opts = mysql_async::Opts::from_url(connection)
         .map_err(|e| box_foreign_error(e, connection))
@@ -112,9 +103,7 @@ pub(crate) async fn build_mysql_opts(connection: &str) -> Result<mysql_async::Op
     ))
 }
 
-/// Boxes a foreign driver error into a [`BoxedError`]. The message is scrubbed:
-/// if the driver echoes the connection DSN (which carries the password), it is
-/// replaced by its redacted form so credentials never leak.
+/// Copied from `operator::relational`; keep in sync.
 pub(crate) fn box_foreign_error(
     e: impl std::error::Error + Send + Sync + 'static,
     connection: &str,
@@ -133,8 +122,7 @@ pub(crate) fn box_timeout_error(what: &str, timeout: Duration) -> BoxedError {
     ))
 }
 
-/// Splits `remote_table` into an optional schema qualifier and the bare table
-/// name: `"schema.table"` → `(Some("schema"), "table")`, `"table"` → `(None, "table")`.
+/// Copied from `operator::relational`; keep in sync.
 fn split_remote_table(remote_table: &str) -> (Option<&str>, &str) {
     match remote_table.rfind('.') {
         Some(i) => (Some(&remote_table[..i]), &remote_table[i + 1..]),

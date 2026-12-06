@@ -1029,6 +1029,14 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display(
+        "Relational external tables do not support designating a remote column as TIME INDEX; the synthetic `greptime_timestamp` is added automatically"
+    ))]
+    RelationalTimeIndexNotSupported {
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[cfg(feature = "enterprise")]
     #[snafu(display("Not trigger querier is specified"))]
     MissingTriggerQuerier {
@@ -1193,6 +1201,7 @@ impl ErrorExt for Error {
             Error::MissingRelationalOption { .. }
             | Error::ConnectRemote { .. }
             | Error::ReservedTimeIndexColumn { .. }
+            | Error::RelationalTimeIndexNotSupported { .. }
             | Error::InvalidRemoteTable { .. }
             | Error::MissingRemoteSchema { .. } => StatusCode::InvalidArguments,
             Error::FetchMetadata { .. } => StatusCode::Internal,

@@ -28,58 +28,43 @@
 use mysql_async::prelude::Queryable;
 use sqlx::{AssertSqlSafe, Connection, MySqlConnection, Row};
 use tests_integration::test_util::{StorageType, setup_mysql_server};
-
-/// External MySQL source the relational engine connects to. This is the
-/// `mysql` service from `tests-integration/fixtures/docker-compose.yml`.
-const MYSQL_HOST: &str = "127.0.0.1";
-const MYSQL_PORT: u16 = 3306;
-const MYSQL_USER: &str = "greptimedb";
-const MYSQL_PASSWORD: &str = "admin";
-const MYSQL_DB: &str = "greptime_test";
-
-fn source_dsn() -> String {
-    format!("mysql://{MYSQL_USER}:{MYSQL_PASSWORD}@{MYSQL_HOST}:{MYSQL_PORT}/{MYSQL_DB}")
-}
+use uuid::Uuid;
 
 #[tokio::test(flavor = "multi_thread")]
 #[allow(clippy::print_stderr)]
 async fn test_relational_external_table_bin_collation() {
-    // --- 1. Seed the external MySQL source table. ---
-    let opts = mysql_async::Opts::from_url(&source_dsn()).unwrap();
-    let mut source = match mysql_async::Conn::new(opts).await {
-        Ok(conn) => conn,
-        Err(err) => {
-            // The external MySQL is an optional service; skip rather than fail
-            // when it is not running (e.g. local runs without docker-compose).
+    let source_dsn = match std::env::var("GT_MYSQL_ENDPOINTS") {
+        Ok(dsn) if !dsn.is_empty() => dsn,
+        _ => {
             eprintln!(
                 "skip test_relational_external_table_bin_collation: \
-                 external MySQL at {MYSQL_HOST}:{MYSQL_PORT} unavailable: {err}"
+                 GT_MYSQL_ENDPOINTS is not set"
             );
             return;
         }
     };
+
+    let remote_table = format!("bin_collation_{}", Uuid::new_v4().simple());
+
+    let opts = mysql_async::Opts::from_url(&source_dsn).unwrap();
+    let mut source = mysql_async::Conn::new(opts).await.unwrap();
     source
-        .query_drop("DROP TABLE IF EXISTS bin_collation")
-        .await
-        .unwrap();
-    source
-        .query_drop(
-            "CREATE TABLE bin_collation (\
+        .query_drop(format!(
+            "CREATE TABLE `{remote_table}` (\
                 id INT NOT NULL, \
                 name_bin VARCHAR(100) COLLATE utf8mb4_bin, \
-                raw VARBINARY(100))",
-        )
+                raw VARBINARY(100))"
+        ))
         .await
         .unwrap();
     source
-        .query_drop(
-            "INSERT INTO bin_collation VALUES \
+        .query_drop(format!(
+            "INSERT INTO `{remote_table}` VALUES \
                 (1, 'alice', X'DEADBEEF'), \
-                (2, 'bob', X'00FF')",
-        )
+                (2, 'bob', X'00FF')"
+        ))
         .await
         .unwrap();
-    drop(source);
 
     // --- 2. Start GreptimeDB and create the external table (inferred form). ---
     let (mut guard, server) = setup_mysql_server(
@@ -96,8 +81,8 @@ async fn test_relational_external_table_bin_collation() {
     // time-index column on top of the two remote columns.
     let ddl = format!(
         "CREATE EXTERNAL TABLE ext_bin_collation ENGINE=relational \
-         WITH (connection='{}', remote_table='bin_collation')",
-        source_dsn()
+         WITH (connection='{}', remote_table='{}')",
+        source_dsn, remote_table
     );
     sqlx::raw_sql(AssertSqlSafe(ddl))
         .execute(&mut conn)
@@ -138,4 +123,9 @@ async fn test_relational_external_table_bin_collation() {
 
     let _ = server.shutdown().await;
     guard.remove_all().await;
+
+    source
+        .query_drop(format!("DROP TABLE `{remote_table}`"))
+        .await
+        .unwrap();
 }

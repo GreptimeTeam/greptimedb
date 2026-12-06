@@ -55,7 +55,6 @@ pub(crate) fn from_column(column: &mysql_async::Column) -> Option<MySqlType> {
                 MySqlType::Text
             }
         }
-        ColumnType::MYSQL_TYPE_ENUM | ColumnType::MYSQL_TYPE_SET => MySqlType::Text,
         ColumnType::MYSQL_TYPE_TINY_BLOB
         | ColumnType::MYSQL_TYPE_BLOB
         | ColumnType::MYSQL_TYPE_MEDIUM_BLOB
@@ -170,15 +169,8 @@ mod tests {
             from_column(&col(ColumnType::MYSQL_TYPE_BLOB).with_character_set(63)),
             Some(MySqlType::Binary)
         );
-        // ENUM/SET are always text.
-        assert_eq!(
-            from_column(&col(ColumnType::MYSQL_TYPE_ENUM)),
-            Some(MySqlType::Text)
-        );
-        assert_eq!(
-            from_column(&col(ColumnType::MYSQL_TYPE_SET)),
-            Some(MySqlType::Text)
-        );
+        assert_eq!(from_column(&col(ColumnType::MYSQL_TYPE_ENUM)), None);
+        assert_eq!(from_column(&col(ColumnType::MYSQL_TYPE_SET)), None);
     }
 
     #[test]

@@ -12,13 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Streams rows from a remote MySQL table into a bounded channel.
-//!
-//! `mysql_async::QueryResult` borrows its `Conn`, so it is not `'static`. The
-//! connection is therefore owned by a dedicated spawned task; decoded rows are
-//! batched and sent over a bounded mpsc channel. The receiver is wrapped into a
-//! [`RecordBatchStreamWrapper`], whose downstream drop cancels the task (the
-//! `send` fails, the task disconnects and exits).
+//! Streams rows from a remote MySQL table into record batches.
 
 use common_error::ext::BoxedError;
 use common_recordbatch::error::{Error as RecordBatchError, Result as RecordBatchResult};
@@ -27,7 +21,6 @@ use datatypes::prelude::{ConcreteDataType, MutableVector, Value};
 use datatypes::schema::{ColumnSchema, SchemaRef};
 use mysql_async::prelude::Queryable;
 use snafu::{GenerateImplicitData, IntoError, Location, ResultExt};
-use tokio::sync::mpsc;
 
 use crate::error::{DecodeRowSnafu, Error, FetchRowsSnafu};
 
@@ -36,13 +29,9 @@ use crate::mysql::connection::{
 };
 use crate::mysql::{convert, decode};
 
-/// Flush a batch once either threshold is reached.
 const ROWS_PER_BATCH: usize = 8192;
 const BYTES_PER_BATCH: usize = 8 * 1024 * 1024;
-/// Bounded channel capacity: a few batches of backpressure (≈32 MiB).
-const CHANNEL_CAPACITY: usize = 4;
 
-/// Spawns the connection task and returns a stream of record batches.
 pub(crate) fn create_stream(
     opts: mysql_async::Opts,
     connection: String,
@@ -51,32 +40,92 @@ pub(crate) fn create_stream(
     schema: SchemaRef,
     scan_to_remote: Vec<Option<usize>>,
 ) -> SendableRecordBatchStream {
-    let (tx, mut rx) = mpsc::channel::<RecordBatchResult<RecordBatch>>(CHANNEL_CAPACITY);
-
     let wrapper_schema = schema.clone();
-    let stream = Box::pin(async_stream::stream! {
-        tokio::spawn(async move {
-            stream_task(
-                opts,
-                connection,
-                remote_table,
-                sql,
-                schema,
-                scan_to_remote,
-                tx,
-            )
-            .await;
-        });
+    let column_schemas = schema.column_schemas().to_vec();
 
-        while let Some(batch) = rx.recv().await {
+    let stream = async_stream::try_stream! {
+        let mut conn = match tokio::time::timeout(CONNECT_TIMEOUT, mysql_async::Conn::new(opts)).await {
+            Ok(Ok(conn)) => conn,
+            Ok(Err(e)) => Err(external(Error::ConnectRemote {
+                redacted_connection: table::requests::redact_connection(&connection),
+                source: box_foreign_error(e, &connection),
+                location: Location::generate(),
+            }))?,
+            Err(_) => Err(external(Error::ConnectRemote {
+                redacted_connection: table::requests::redact_connection(&connection),
+                source: box_timeout_error("connecting to the remote database", CONNECT_TIMEOUT),
+                location: Location::generate(),
+            }))?,
+        };
+
+        match tokio::time::timeout(
+            QUERY_TIMEOUT,
+            conn.exec_drop("SET SESSION time_zone = '+00:00'", ()),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => Err(external(
+                FetchRowsSnafu {
+                    remote_table: remote_table.clone(),
+                }
+                .into_error(box_foreign_error(e, &connection)),
+            ))?,
+            Err(_) => Err(external(
+                FetchRowsSnafu {
+                    remote_table: remote_table.clone(),
+                }
+                .into_error(box_timeout_error("setting the session time zone", QUERY_TIMEOUT)),
+            ))?,
+        }
+
+        let mut result =
+            match tokio::time::timeout(QUERY_TIMEOUT, conn.exec_iter(sql.as_str(), ())).await {
+                Ok(Ok(result)) => result,
+                Ok(Err(e)) => Err(external(
+                    FetchRowsSnafu {
+                        remote_table: remote_table.clone(),
+                    }
+                    .into_error(box_foreign_error(e, &connection)),
+                ))?,
+                Err(_) => Err(external(
+                    FetchRowsSnafu {
+                        remote_table: remote_table.clone(),
+                    }
+                    .into_error(box_timeout_error("querying the remote database", QUERY_TIMEOUT)),
+                ))?,
+            };
+
+        validate_remote_columns(result.columns_ref(), &column_schemas, &scan_to_remote)
+            .map_err(external)?;
+
+        let mut builder = BatchBuilder::new(schema, column_schemas, scan_to_remote);
+
+        loop {
+            let row = match result.next().await {
+                Ok(Some(row)) => row,
+                Ok(None) => break,
+                Err(e) => Err(external(
+                    FetchRowsSnafu {
+                        remote_table: remote_table.clone(),
+                    }
+                    .into_error(box_foreign_error(e, &connection)),
+                ))?,
+            };
+            if let Some(batch) = builder.push_row(&row)? {
+                yield batch;
+            }
+        }
+
+        if let Some(batch) = builder.finish()? {
             yield batch;
         }
-    });
+    };
 
+    let stream = Box::pin(stream);
     Box::pin(RecordBatchStreamWrapper::new(wrapper_schema, stream))
 }
 
-/// Maps a relational [`Error`] into the recordbatch error the stream carries.
 fn external(error: Error) -> RecordBatchError {
     RecordBatchError::External {
         source: BoxedError::new(error),
@@ -104,185 +153,10 @@ fn validate_remote_columns(
     Ok(())
 }
 
-enum Step {
-    Row(mysql_async::Row),
-    Done,
-    Cancelled,
-    Err(crate::error::Error),
-}
-
-/// Owns a single connection for the lifetime of this task. On any error or
-/// cancellation, the connection is disconnected and the task exits.
-///
-/// Cancellation is not yet complete: `disconnect()` drains the pending result
-/// before sending `COM_QUIT` (mysql_async 0.37), and the connect/exec/read
-/// phases do not observe `tx` closing until a batch send fails. A dropped
-/// consumer with a large remaining result can therefore still hold the
-/// connection while it is drained. Full cancellation is tracked in #9767.
-async fn stream_task(
-    opts: mysql_async::Opts,
-    connection: String,
-    remote_table: String,
-    sql: String,
-    schema: SchemaRef,
-    scan_to_remote: Vec<Option<usize>>,
-    tx: mpsc::Sender<RecordBatchResult<RecordBatch>>,
-) {
-    let column_schemas = schema.column_schemas().to_vec();
-    let mut conn = match tokio::time::timeout(CONNECT_TIMEOUT, mysql_async::Conn::new(opts)).await {
-        Ok(Ok(conn)) => conn,
-        Ok(Err(e)) => {
-            let _ = tx
-                .send(Err(external(Error::ConnectRemote {
-                    redacted_connection: table::requests::redact_connection(&connection),
-                    source: box_foreign_error(e, &connection),
-                    location: Location::generate(),
-                })))
-                .await;
-            return;
-        }
-        Err(_) => {
-            let _ = tx
-                .send(Err(external(Error::ConnectRemote {
-                    redacted_connection: table::requests::redact_connection(&connection),
-                    source: box_timeout_error("connecting to the remote database", CONNECT_TIMEOUT),
-                    location: Location::generate(),
-                })))
-                .await;
-            return;
-        }
-    };
-
-    if let Err(e) = conn.exec_drop("SET SESSION time_zone = '+00:00'", ()).await {
-        let _ = tx
-            .send(Err(external(
-                FetchRowsSnafu {
-                    remote_table: remote_table.clone(),
-                }
-                .into_error(box_foreign_error(e, &connection)),
-            )))
-            .await;
-        let _ = conn.disconnect().await;
-        return;
-    }
-
-    // `QueryResult` borrows `conn`; its inherent `next()` yields
-    // `Result<Option<Row>>` (no `StreamExt` / pinning needed).
-    let mut result =
-        match tokio::time::timeout(QUERY_TIMEOUT, conn.exec_iter(sql.as_str(), ())).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(e)) => {
-                let _ = tx
-                    .send(Err(external(
-                        FetchRowsSnafu {
-                            remote_table: remote_table.clone(),
-                        }
-                        .into_error(box_foreign_error(e, &connection)),
-                    )))
-                    .await;
-                let _ = conn.disconnect().await;
-                return;
-            }
-            Err(_) => {
-                let _ = tx
-                    .send(Err(external(
-                        FetchRowsSnafu {
-                            remote_table: remote_table.clone(),
-                        }
-                        .into_error(box_timeout_error(
-                            "querying the remote database",
-                            QUERY_TIMEOUT,
-                        )),
-                    )))
-                    .await;
-                let _ = conn.disconnect().await;
-                return;
-            }
-        };
-
-    let validation =
-        validate_remote_columns(result.columns_ref(), &column_schemas, &scan_to_remote);
-    if let Err(e) = validation {
-        let _ = tx.send(Err(external(e))).await;
-        drop(result);
-        let _ = conn.disconnect().await;
-        return;
-    }
-
-    let mut builder = BatchBuilder::new(schema, column_schemas, scan_to_remote);
-
-    loop {
-        let step = tokio::select! {
-            biased;
-            _ = tx.closed() => Step::Cancelled,
-            row = result.next() => match row {
-                Ok(Some(row)) => Step::Row(row),
-                Ok(None) => Step::Done,
-                Err(e) => Step::Err(
-                    FetchRowsSnafu {
-                        remote_table: remote_table.clone(),
-                    }
-                    .into_error(box_foreign_error(e, &connection)),
-                ),
-            },
-        };
-
-        match step {
-            Step::Row(row) => match builder.push_row(&row) {
-                Ok(Some(batch)) => {
-                    if tx.send(Ok(batch)).await.is_err() {
-                        drop(result);
-                        let _ = conn.disconnect().await;
-                        return;
-                    }
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    let _ = tx.send(Err(e)).await;
-                    drop(result);
-                    let _ = conn.disconnect().await;
-                    return;
-                }
-            },
-            Step::Done => break,
-            Step::Cancelled => {
-                drop(result);
-                let _ = conn.disconnect().await;
-                return;
-            }
-            Step::Err(e) => {
-                let _ = tx.send(Err(external(e))).await;
-                drop(result);
-                let _ = conn.disconnect().await;
-                return;
-            }
-        }
-    }
-
-    // Flush the final partial batch (if any), then close the channel normally.
-    match builder.finish() {
-        Ok(Some(batch)) => {
-            let _ = tx.send(Ok(batch)).await;
-        }
-        Ok(None) => {}
-        Err(e) => {
-            let _ = tx.send(Err(e)).await;
-        }
-    }
-    drop(result);
-    let _ = conn.disconnect().await;
-}
-
-/// Accumulates decoded rows into columnar mutable vectors and flushes them into
-/// [`RecordBatch`]es. Synthetic columns (mapped to `None`) are filled from their
-/// default constraint at flush time, mirroring the file engine's
-/// `FileToScanRegionStream`.
 struct BatchBuilder {
     schema: SchemaRef,
     column_schemas: Vec<ColumnSchema>,
-    /// `Some(idx)` = take remote column `idx`; `None` = synthetic column.
     scan_to_remote: Vec<Option<usize>>,
-    /// Per-column mutable vector; `None` for synthetic columns (filled at flush).
     mutable_vectors: Vec<Option<Box<dyn MutableVector>>>,
     num_rows: usize,
     num_bytes: usize,
@@ -313,20 +187,13 @@ impl BatchBuilder {
         }
     }
 
-    /// Decodes one driver row and appends it. Returns `Some(batch)` when a
-    /// threshold is reached and the batch should be emitted.
     fn push_row(&mut self, row: &mysql_async::Row) -> RecordBatchResult<Option<RecordBatch>> {
         for (i, column_schema) in self.column_schemas.iter().enumerate() {
             let Some(remote_idx) = self.scan_to_remote[i] else {
-                // Synthetic column: filled at flush time.
                 continue;
             };
             let vector = self.mutable_vectors[i].as_mut().unwrap();
             match row.as_ref(remote_idx) {
-                // `as_ref` returns `None` only for an out-of-bounds or
-                // already-consumed index; a SQL NULL is `Some(Value::NULL)`.
-                // A missing slot is a bug in our column mapping, so surface it
-                // as a decode error instead of silently emitting a null.
                 None => {
                     return Err(external(
                         DecodeRowSnafu {
@@ -337,9 +204,6 @@ impl BatchBuilder {
                     ));
                 }
                 Some(mysql_async::Value::NULL) => {
-                    // A declared NOT NULL column receiving a SQL NULL must fail
-                    // here, with the column name, rather than at Arrow batch
-                    // construction time.
                     if !column_schema.is_nullable() {
                         return Err(external(
                             DecodeRowSnafu {
@@ -379,7 +243,6 @@ impl BatchBuilder {
         Ok(None)
     }
 
-    /// Flushes the accumulated rows into a record batch and resets the buffers.
     fn flush(&mut self) -> RecordBatchResult<RecordBatch> {
         let mut columns = Vec::with_capacity(self.column_schemas.len());
         for (i, column_schema) in self.column_schemas.iter().enumerate() {
@@ -407,7 +270,6 @@ impl BatchBuilder {
             RecordBatch::new(self.schema.clone(), columns)?
         };
 
-        // Reset buffers for the next batch.
         for (i, remote) in self.scan_to_remote.iter().enumerate() {
             if remote.is_some() {
                 self.mutable_vectors[i] =
@@ -420,7 +282,6 @@ impl BatchBuilder {
         Ok(batch)
     }
 
-    /// Flushes a final non-empty partial batch.
     fn finish(&mut self) -> RecordBatchResult<Option<RecordBatch>> {
         if self.num_rows == 0 {
             return Ok(None);

@@ -27,39 +27,44 @@ use datatypes::prelude::ConcreteDataType;
 /// GreptimeDB mapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MySqlType {
-    /// `TINYINT`.
-    TinyInt { unsigned: bool },
-    /// `SMALLINT`.
-    SmallInt { unsigned: bool },
+    TinyInt {
+        unsigned: bool,
+    },
+    SmallInt {
+        unsigned: bool,
+    },
     /// `MEDIUMINT` (reported as `INT24` on the wire).
-    MediumInt { unsigned: bool },
-    /// `INT` / `INTEGER`.
-    Int { unsigned: bool },
-    /// `BIGINT`.
-    BigInt { unsigned: bool },
-    /// `YEAR`.
+    MediumInt {
+        unsigned: bool,
+    },
+    Int {
+        unsigned: bool,
+    },
+    BigInt {
+        unsigned: bool,
+    },
     Year,
-    /// `FLOAT`.
     Float,
-    /// `DOUBLE` / `REAL`.
     Double,
     /// `DECIMAL` / `NUMERIC`.
     ///
     /// `precision` is `None` on the scan side, where the wire protocol does not
     /// report a `DECIMAL`'s precision reliably; [`MySqlType::matches`] then
     /// falls back to a scale-only comparison.
-    Decimal { precision: Option<u8>, scale: i8 },
-    /// A character string: `CHAR`/`VARCHAR`/`*TEXT`/`ENUM`/`SET` with a
-    /// non-binary charset.
+    Decimal {
+        precision: Option<u8>,
+        scale: i8,
+    },
+    /// A character string: `CHAR`/`VARCHAR`/`*TEXT` with a non-binary charset.
     Text,
     /// A binary string: `BINARY`/`VARBINARY`/`*BLOB`, or a text type declared
     /// with the `BINARY` attribute (charset `binary`).
     Binary,
-    /// `DATE`.
     Date,
-    /// `DATETIME` / `TIMESTAMP`.
-    Timestamp { fsp: u8 },
-    /// `JSON`.
+    /// `DATETIME` / `TIMESTAMP`; `fsp` is the fractional-seconds precision.
+    Timestamp {
+        fsp: u8,
+    },
     Json,
 }
 
@@ -97,7 +102,7 @@ impl MySqlType {
                 // Defensive re-check; the adapters already validate before
                 // narrowing, but keep the invariant here so an invalid value
                 // is rejected rather than panicking `decimal128_datatype`.
-                if p > 38 || scale < 0 || scale as u8 > p {
+                if !(1..=38).contains(&p) || scale < 0 || scale as u8 > p {
                     return None;
                 }
                 ConcreteDataType::decimal128_datatype(p, scale)
@@ -191,7 +196,9 @@ pub fn from_mysql_type_name(
                 MySqlType::Text
             }
         }
-        "enum" | "set" => MySqlType::Text,
+        // `ENUM`/`SET` are intentionally unsupported: a binary-charset ENUM is
+        // reported as `MYSQL_TYPE_STRING` (charset 63) on the wire, which would
+        // diverge from the `Text` frozen here, so they are rejected at creation.
         "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob" => {
             MySqlType::Binary
         }
@@ -370,6 +377,14 @@ mod tests {
             .to_greptime_type(),
             None
         );
+        assert_eq!(
+            MySqlType::Decimal {
+                precision: Some(0),
+                scale: 0
+            }
+            .to_greptime_type(),
+            None
+        );
     }
 
     #[test]
@@ -383,14 +398,8 @@ mod tests {
             ty("text", false, None, None, None, "utf8mb4"),
             Some(MySqlType::Text)
         );
-        assert_eq!(
-            ty("enum", false, None, None, None, "utf8mb4"),
-            Some(MySqlType::Text)
-        );
-        assert_eq!(
-            ty("set", false, None, None, None, "utf8mb4"),
-            Some(MySqlType::Text)
-        );
+        assert_eq!(ty("enum", false, None, None, None, "utf8mb4"), None);
+        assert_eq!(ty("set", false, None, None, None, "utf8mb4"), None);
         // A `_bin` collation is still a text column: its charset stays utf8mb4.
         assert_eq!(
             ty("varchar", false, None, None, None, "utf8mb4"),

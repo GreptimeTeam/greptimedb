@@ -18,7 +18,7 @@
 use std::sync::Arc;
 
 use common_recordbatch::SendableRecordBatchStream;
-use datatypes::schema::{ColumnSchema, RELATIONAL_SYNTHETIC_KEY, SchemaRef};
+use datatypes::schema::SchemaRef;
 use snafu::{ResultExt, ensure};
 use store_api::storage::ScanRequest;
 
@@ -84,16 +84,17 @@ impl RelationalRegion {
         };
         let column_schemas = scan_schema.column_schemas().to_vec();
 
-        // Freeze the remote column mapping. A synthetic column (tagged at
-        // CREATE time via `RELATIONAL_SYNTHETIC_KEY`) is filled from its default
-        // at flush time; every other column is a real remote column.
-        // `scan_to_remote` and the SQL `SELECT` list are derived in the same
-        // region-schema order, so they cannot drift.
+        // Freeze the remote column mapping. A relational external table has
+        // exactly one synthetic column — the time index (`greptime_timestamp`,
+        // identified by `is_time_index()`), which is filled from its default at
+        // flush time; every other column is a real remote column. `scan_to_remote`
+        // and the SQL `SELECT` list are derived in the same region-schema order,
+        // so they cannot drift.
         let mut select_names: Vec<String> = Vec::new();
         let scan_to_remote: Vec<Option<usize>> = column_schemas
             .iter()
             .map(|column| {
-                if is_synthetic(column) {
+                if column.is_time_index() {
                     None
                 } else {
                     let idx = select_names.len();
@@ -114,10 +115,4 @@ impl RelationalRegion {
             scan_to_remote,
         })
     }
-}
-
-/// Returns whether a column is synthetic: tagged at `CREATE EXTERNAL TABLE`
-/// time and filled from its default constraint rather than the remote table.
-fn is_synthetic(column: &ColumnSchema) -> bool {
-    column.metadata().get(RELATIONAL_SYNTHETIC_KEY).is_some()
 }
