@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["RegionEditDispatch"],"fn":["edit_region","preload_narthex_files","prepare_region_edit"],"struct":["RegionEditQueue"],"type":["RegionEditQueues"]};

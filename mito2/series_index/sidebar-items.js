@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_TS_COLUMN","MIN_TS_COLUMN","ROW_COUNT_COLUMN"],"fn":["is_sparse_metric_metadata"],"mod":["artifact","artifact_writer","columnar","format","identity","samples","task","writer"],"struct":["MetricSeriesId"]};

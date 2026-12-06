@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["SeriesBatch","SeriesScanMode"],"fn":["new_legacy_channel_list","new_partition_metrics","primary_key_at"],"mod":["prepared","raw"],"struct":["FlatSeriesBatch","FlatSeriesBatchDivider","RawScanPreparation","SenderList","SeriesDistributor","SeriesScan"],"type":["LegacyReceiverList","PreflightCache"]};

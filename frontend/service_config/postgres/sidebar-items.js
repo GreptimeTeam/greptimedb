@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["default_max_copy_in_payload","deserialize_max_copy_in_payload"],"struct":["PostgresOptions"]};

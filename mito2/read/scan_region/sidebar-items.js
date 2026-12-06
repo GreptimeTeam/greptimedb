@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["Scanner"],"fn":["exact_sequence_range","explain_json_type","file_in_range","pre_filter_mode","request_preserves_rows","time_range_covers_file"],"mod":["aggr"],"struct":["ExplainString","FileLevelPruningStats","FileSummary","FirstPrimaryKeyStats","PredicateGroup","ScanAnalysis","ScanInput","ScanInputBuilder","ScanRegion","StreamContext"]};

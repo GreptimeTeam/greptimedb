@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["SamplesBatch"],"fn":["field_id","invalid","validate_series_schema"],"struct":["SamplesReadRequest","SeriesReadRequest"],"trait":["FormatReader","FormatWriter","SamplesFormatReader"]};
