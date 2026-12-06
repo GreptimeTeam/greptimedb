@@ -112,7 +112,13 @@ struct MockNode<T> {
 #[async_trait::async_trait]
 impl<T: MockDatanodeHandler> Datanode for MockNode<T> {
     async fn handle_request(&self, request: Arc<RegionRequest>) -> Result<RegionResponse> {
-        let request = Arc::try_unwrap(request).expect("mock request must be exclusively owned");
+        // The `Datanode` contract accepts owned or shared requests without
+        // copying, and first-round capture intentionally retains a shared
+        // request for the replay queue.
+        let request = match Arc::try_unwrap(request) {
+            Ok(request) => request,
+            Err(request) => (*request).clone(),
+        };
         self.handler.handle(&self.peer, request).await
     }
 
