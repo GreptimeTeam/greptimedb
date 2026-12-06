@@ -4967,6 +4967,13 @@ enable_cors = true
 enable_api_server = false
 api_server_addr = "127.0.0.1:4006"
 
+[http.tls]
+mode = "disable"
+cert_path = ""
+key_path = ""
+ca_cert_path = ""
+watch = false
+
 [grpc]
 bind_addr = "127.0.0.1:4001"
 server_addr = "127.0.0.1:4001"

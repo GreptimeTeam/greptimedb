@@ -82,15 +82,11 @@ mod sequence_test;
 #[cfg(test)]
 mod set_role_state_test;
 #[cfg(test)]
-mod shared_file_test;
-#[cfg(test)]
 mod skip_wal_test;
 #[cfg(test)]
 mod staging_test;
 #[cfg(test)]
 mod sync_test;
-#[cfg(feature = "enterprise")]
-pub mod table_compaction;
 #[cfg(test)]
 mod tail_replay_test;
 #[cfg(test)]

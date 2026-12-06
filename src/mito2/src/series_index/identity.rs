@@ -23,6 +23,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 
 use bytes::Bytes;
+use datatypes::arrow::buffer::Buffer;
 use mito_codec::row_converter::SparseOffsetsCache;
 use mito_codec::row_converter::sparse::SparsePrimaryKeyView;
 use snafu::ResultExt;
@@ -157,7 +158,12 @@ impl ExactSeriesKey {
 
     /// The canonical bytes; the only thing that decides identity.
     pub(crate) fn bytes(&self) -> &[u8] {
-        &self.key
+        self.key.as_ref()
+    }
+
+    /// Shares the canonical key bytes with Arrow output.
+    pub(crate) fn buffer(&self) -> Buffer {
+        Buffer::from(self.key.clone())
     }
 
     /// Builds the key from a view already validated against `key`.
@@ -177,7 +183,7 @@ impl ExactSeriesKey {
 
 impl PartialEq for ExactSeriesKey {
     fn eq(&self, other: &Self) -> bool {
-        self.key == other.key
+        self.bytes() == other.bytes()
     }
 }
 
@@ -191,7 +197,7 @@ impl PartialOrd for ExactSeriesKey {
 
 impl Ord for ExactSeriesKey {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.key.cmp(&other.key)
+        self.bytes().cmp(other.bytes())
     }
 }
 
@@ -199,7 +205,7 @@ impl fmt::Debug for ExactSeriesKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ExactSeriesKey")
             .field("id", &self.id)
-            .field("key", &Hex(&self.key))
+            .field("key", &Hex(self.bytes()))
             .finish()
     }
 }
@@ -209,7 +215,7 @@ impl fmt::Debug for ExactSeriesKey {
 /// comparisons, which is exactly `[u8]`'s order, so the borrow is consistent.
 impl std::borrow::Borrow<[u8]> for ExactSeriesKey {
     fn borrow(&self) -> &[u8] {
-        &self.key
+        self.bytes()
     }
 }
 
