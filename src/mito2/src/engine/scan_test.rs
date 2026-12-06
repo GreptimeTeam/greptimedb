@@ -295,23 +295,79 @@ const PRE_CHECK_TRUNCATED_PRECISION: i32 = 266;
 /// replays after the upgrade, on the dense and the sparse path, and keeps its value.
 #[tokio::test]
 async fn test_replay_wal_entry_with_truncated_decimal_type() -> WhateverResult<()> {
-    replay_wal_entry_with_truncated_decimal_type(false).await?;
-    replay_wal_entry_with_truncated_decimal_type(true).await
+    use datatypes::arrow::datatypes::Decimal128Type;
+
+    const UNSCALED_VALUE: i64 = 12345;
+
+    for is_sparse in [false, true] {
+        let decimal = ValueData::Decimal128Value(api::v1::Decimal128 {
+            hi: 0,
+            lo: UNSCALED_VALUE,
+        });
+        let (_env, engine, field, opened) =
+            open_region_after_pre_check_wal_entry(is_sparse, decimal).await?;
+        opened?;
+        let batches = RecordBatches::try_collect(
+            engine
+                .scan_to_stream(RegionId::new(1024, 0), ScanRequest::default())
+                .await?,
+        )
+        .await?;
+        let decimals: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| {
+                let column = batch.column_by_name(&field).unwrap();
+                assert_eq!(&DataType::Decimal128(10, 2), column.data_type());
+                column.as_primitive::<Decimal128Type>().values().to_vec()
+            })
+            .collect();
+        assert_eq!(
+            vec![i128::from(UNSCALED_VALUE)],
+            decimals,
+            "sparse: {is_sparse}"
+        );
+    }
+    Ok(())
 }
 
-async fn replay_wal_entry_with_truncated_decimal_type(is_sparse: bool) -> WhateverResult<()> {
+/// A replayed value that can't be decoded even with the region column's type fails the region
+/// open with an error instead of panicking the region worker.
+#[tokio::test]
+async fn test_replay_wal_entry_with_undecodable_value() -> WhateverResult<()> {
+    let list = ValueData::ListValue(api::v1::ListValue { items: vec![] });
+    let (_env, _engine, field, opened) = open_region_after_pre_check_wal_entry(false, list).await?;
+    // The open error wraps the replay error, which `Debug` prints with its sources.
+    let error = format!("{:?}", opened.unwrap_err());
+    assert!(
+        error.contains(&format!("invalid value in WAL column {field}")),
+        "{error}"
+    );
+    Ok(())
+}
+
+/// Creates a region whose field is `Decimal(10, 2)`, writes a WAL entry whose field column is
+/// `Decimal(266, 2)` and holds `field_value`, then reopens the region with WAL replay. Returns
+/// the field name and the result of the open.
+async fn open_region_after_pre_check_wal_entry(
+    is_sparse: bool,
+    field_value: ValueData,
+) -> WhateverResult<(
+    TestEnv,
+    crate::engine::MitoEngine,
+    String,
+    Result<(), common_error::ext::BoxedError>,
+)> {
     use api::v1::column_data_type_extension::TypeExt;
     use api::v1::{
         ColumnDataTypeExtension, DecimalTypeExtension, Mutation, OpType, Row, Value, WalEntry,
     };
-    use datatypes::arrow::datatypes::Decimal128Type;
     use store_api::logstore::provider::Provider;
+    use store_api::region_request::{PathType, RegionCloseRequest};
 
     use crate::test_util::LogStoreImpl;
     use crate::wal::Wal;
 
     const REPLAY_TIMEOUT: Duration = Duration::from_secs(30);
-    const UNSCALED_VALUE: i64 = 12345;
 
     let mut env = TestEnv::new().await;
     let engine = env.create_engine(MitoConfig::default()).await;
@@ -388,10 +444,7 @@ async fn replay_wal_entry_with_truncated_decimal_type(is_sparse: bool) -> Whatev
     let values = [
         key_value,
         ValueData::TimestampMillisecondValue(1000),
-        ValueData::Decimal128Value(api::v1::Decimal128 {
-            hi: 0,
-            lo: UNSCALED_VALUE,
-        }),
+        field_value,
     ]
     .into_iter()
     .map(|value| Value {
@@ -423,28 +476,29 @@ async fn replay_wal_entry_with_truncated_decimal_type(is_sparse: bool) -> Whatev
     )?;
     writer.write_to_wal().await?;
 
-    tokio::time::timeout(
-        REPLAY_TIMEOUT,
-        reopen_region(&engine, region_id, table_dir, true, options),
-    )
-    .await
-    .expect("WAL replay must open the region");
-    let batches = RecordBatches::try_collect(
-        engine
-            .scan_to_stream(region_id, ScanRequest::default())
-            .await?,
-    )
-    .await?;
-    let decimals: Vec<_> = batches
-        .iter()
-        .flat_map(|batch| {
-            let column = batch.column_by_name(&field).unwrap();
-            assert_eq!(&DataType::Decimal128(10, 2), column.data_type());
-            column.as_primitive::<Decimal128Type>().values().to_vec()
-        })
-        .collect();
-    assert_eq!(vec![i128::from(UNSCALED_VALUE)], decimals, "sparse: {is_sparse}");
-    Ok(())
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Close(RegionCloseRequest::default()),
+        )
+        .await?;
+    let open = engine.handle_request(
+        region_id,
+        RegionRequest::Open(RegionOpenRequest {
+            engine: String::new(),
+            table_dir,
+            options,
+            skip_wal_replay: false,
+            path_type: PathType::Bare,
+            checkpoint: None,
+            requirements: Default::default(),
+        }),
+    );
+    let opened = tokio::time::timeout(REPLAY_TIMEOUT, open)
+        .await
+        .expect("WAL replay must finish")
+        .map(|_| ());
+    Ok((env, engine, field, opened))
 }
 
 /// The bulk path refuses an oversized native histogram sample before its WAL entry or memtable
